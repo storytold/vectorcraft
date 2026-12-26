@@ -630,9 +630,10 @@ fn each_copys_shadow_on_a_shaper_group_expands_as_the_canvas_draws_it() {
 /// Expand Appearance and Flatten Transparency of a group whose own fill has an Offset Path keep that
 /// offset, and the shadow that each copy of the group's Transform effect carries. The red square
 /// (30..50 across) lies on the group's blue fill, 5 pt larger on every side (25..55), whose shadow is
-/// 60 pt to its right (85..115). The copy scaled 50 % and moved 110 pt right (145..155) lies on a fill
-/// 5 pt larger (140..160), whose shadow is 30 pt to its right (170..190). No effects are left, and
-/// each object has an id of its own.
+/// 60 pt to its right (85..115). The copy scaled 50 % about the center of the art with its shadow, 30
+/// pt to the right of the square's, and moved 95 pt right (145..155) lies on a fill 5 pt larger
+/// (140..160), whose shadow is 30 pt to its right (170..190). No effects are left, and each object
+/// has an id of its own.
 #[test]
 fn each_copys_shadow_on_a_group_whose_own_fill_is_offset_expands_as_the_canvas_draws_it() {
     for command in ["effect.expandAppearance", "object.flattenTransparency"] {
@@ -653,7 +654,7 @@ fn each_copys_shadow_on_a_group_whose_own_fill_is_offset_expands_as_the_canvas_d
         .unwrap();
         let shadow = json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
         run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [g], "item": null}));
-        let copies = json!({"scaleH": 50, "scaleV": 50, "moveH": 110, "copies": 1});
+        let copies = json!({"scaleH": 50, "scaleV": 50, "moveH": 95, "copies": 1});
         run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g], "item": null}));
         run(&mut s, "select.set", json!({"ids": [g]}));
         let (red, green, blue, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]);

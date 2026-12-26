@@ -5156,6 +5156,20 @@ fn clipped_members_survive_template_cleanup() {
     }
 }
 
+/// `doc` with the objects that have a red fill hidden.
+fn without_red(doc: &Document) -> Document {
+    fn hide(n: &mut Arc<Node>) {
+        let n = Arc::make_mut(n);
+        if matches!(n.appearance.fill_paint(), Paint::Solid { color, .. } if color == Color::rgb(1.0, 0.0, 0.0)) {
+            n.visible = false;
+        }
+        n.children_mut().into_iter().flatten().for_each(hide);
+    }
+    let mut doc = doc.clone();
+    doc.layers.iter_mut().for_each(hide);
+    doc
+}
+
 /// A Pathfinder effect of a group leaves the hidden objects in it where `hiddenObjects` puts them: in
 /// a hidden layer, visible in their places, or left out with a note. In a hidden layer they stay.
 #[test]
@@ -5177,7 +5191,11 @@ fn a_pathfinder_effect_keeps_the_hidden_objects_in_its_group() {
             for (left, right) in [(20.0, 50.0), (40.0, 80.0)] {
                 art.push(Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(left, 20.0, right, 80.0)), red(), Paint::None)));
             }
-            if on_top {
+            if on_top && nested {
+                // The united shape takes its look from the front object, so a square stays in front of the
+                // clipping group, whose path has no paint.
+                art.swap(0, 1);
+            } else if on_top {
                 art.reverse();
             }
             let mut group = Node::group(doc.alloc_id(), art);
@@ -5200,12 +5218,16 @@ fn a_pathfinder_effect_keeps_the_hidden_objects_in_its_group() {
             };
             let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
             assert_eq!(colored(&back, 30, red), !in_hidden, "{what}: the united squares");
-            assert_eq!(colored(&back, 90, blue), hidden == HiddenObjects::Visible && !in_hidden, "{what}: the hidden square shows");
+            // The clipping path of the group takes part in the operation, so the united shape can cover all
+            // that the group shows.
+            let alone = without_red(&back);
+            assert_eq!(colored(&alone, 90, blue), hidden == HiddenObjects::Visible && !in_hidden, "{what}: the hidden square shows");
             for layer in &mut back.layers {
                 Arc::make_mut(layer).visible = true;
             }
-            assert_eq!(colored(&back, 90, blue), !left_out, "{what}: the file holds the hidden square");
-            assert_eq!(colored(&back, 97, blue), !left_out && !nested, "{what}: its clipping path");
+            let alone = without_red(&back);
+            assert_eq!(colored(&alone, 90, blue), !left_out, "{what}: the file holds the hidden square");
+            assert_eq!(colored(&alone, 97, blue), !left_out && !nested, "{what}: its clipping path");
             // In its place, or in a hidden layer above.
             let covers = !left_out && (on_top || (hidden == HiddenObjects::Layer && !in_hidden));
             assert_eq!(colored(&back, 70, blue), covers, "{what}: the hidden square covers the others");
@@ -6262,8 +6284,10 @@ fn a_layer_with_crop_marks_stays_a_layer() {
     layer.name = Some("Cut".into());
     layer.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
     let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-    let back = crate::import(&out.bytes).unwrap().document;
+    let mut back = crate::import(&out.bytes).unwrap().document;
     assert_eq!(back.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Cut"]);
+    // The eight marks in process inks make the read document a CMYK one, which shows red in inks.
+    back.color_mode = ColorMode::Rgb;
     assert_eq!(red_columns(&back), Some((20, 79)), "the layer's art");
     let mut paths = 0;
     back.walk(|n| paths += usize::from(n.path_data().is_some()));

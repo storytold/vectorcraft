@@ -2212,13 +2212,14 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
 /// and down) with a green shadow 20 pt to its right has a copy at 200 % (35..55 across) moved 30 pt
 /// down (65..85 down). The copy's marks are scaled with it: they start 18 pt off and end 54 pt off,
 /// past the page. The shadow beside them is the copy's, 40 pt to its right (75..95 across), and the
-/// marks cast none.
+/// marks cast none. The effect scales about the center of the square with its shadow, 10 pt to the
+/// right of the square's own, so it also moves the copy 10 pt to the right.
 #[test]
 fn each_copy_of_a_transform_effect_draws_its_own_crop_marks() {
     let effects = vec![
         fx("cropMarks", json!({})),
         fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"})),
-        fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 30, "copies": 1})),
+        fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveH": 10, "moveV": 30, "copies": 1})),
     ];
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
     for kind in ["path", "group", "layer"] {
@@ -2508,21 +2509,23 @@ fn each_copy_of_an_intersection_draws_its_own_shadow() {
 /// shadow 20 pt to its right. The copy scaled 200 % and moved 60 pt down (8..32 across, 68..92 down)
 /// lies on a fill that reaches 4 pt past it (4..36 across), whose shadow is 40 pt to its right. The
 /// copies and the fill are in the same places without the shadow, and the bounds reach as far as
-/// the copy's fill, or its shadow, and no further.
+/// the copy's fill, or its shadow, and no further. The effect scales about the center of the art with
+/// its shadow, 10 pt to the right of the center without it, so it moves the copy 10 pt back.
 #[test]
 fn each_copy_draws_the_shadow_of_its_groups_own_offset_fill() {
     let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
-    let copies = fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1}));
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
     let mut blue = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
     blue.effects = vec![fx("path.offsetPath", json!({"offset": 4}))];
     for shadowed in [true, false] {
+        let back = if shadowed { 10 } else { 0 };
+        let copies = fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveH": back, "moveV": 60, "copies": 1}));
         let mut d = Document::new(100.0, 100.0);
         let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(14.0, 14.0, 26.0, 26.0)), red.clone());
         let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
         g.appearance.items = vec![AppearanceItem::Fill(blue.clone())];
         g.appearance.set_contents_at(1);
-        g.appearance.effects = shadowed.then(|| shadow.clone()).into_iter().chain([copies.clone()]).collect();
+        g.appearance.effects = shadowed.then(|| shadow.clone()).into_iter().chain([copies]).collect();
         let l = d.layers[0].id;
         d.insert(Some(l), 0, g).unwrap();
         let img = render(&d);

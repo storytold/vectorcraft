@@ -877,16 +877,25 @@ fn an_effect_on_a_group_bends_and_leaves_the_strokes_of_its_type_at_their_weight
     }
     fn stored_in_symbol(s: &mut Session) -> NodeId {
         let g = stored_outlines(s);
-        let instance = s
+        // Make Envelope measures an instance as the 20 by 20 square around its origin, so the instance
+        // is placed at the middle of its art, over a rectangle without paint in the place of the art.
+        let (instance, frame) = s
             .edit("symbol", |d, _| {
-                let art = d.remove(g)?;
+                let mut art = d.remove(g)?;
+                let middle = art.geometric_bounds().expect("the outlines").center().to_vec2();
+                let area = Node::path(d.alloc_id(), shapes::rectangle(art.geometric_bounds().expect("the outlines")), Default::default());
+                Arc::make_mut(&mut art).transform(Affine::translate(-middle), false);
                 d.symbols.push(Symbol { dynamic: false, name: "Outlines".into(), art });
                 let id = d.alloc_id();
-                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Outlines".into(), xf: Affine::IDENTITY }))?;
-                Ok(id)
+                let placed = Node::new(id, NodeKind::SymbolInstance { symbol: "Outlines".into(), xf: Affine::translate(middle) });
+                d.insert(d.default_layer(), 0, placed)?;
+                let frame = area.id;
+                d.insert(d.default_layer(), 0, area)?;
+                Ok((id, frame))
             })
             .unwrap();
-        group_of(s, instance)
+        sel(s, &[instance, frame]);
+        id_of(&s.execute("object.group", &json!({})).unwrap())
     }
     let width = |make: fn(&mut Session) -> NodeId| {
         let (mut s, e, middle) = squeezed(make, Stroked::No);
