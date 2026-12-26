@@ -1778,8 +1778,8 @@ impl<'a> Scene<'a> {
     /// that use spot inks. An off-center midpoint is a stop with the inks halfway between
     /// its two stops. Stop opacity is left out. The stops that color a stretch
     /// ([`vectorcraft_color::Gradient::reached_stops`]) name the spot inks above a tint of 0 or with
-    /// process plates; the other stops are written with no ink. A gradient with zero coverage and
-    /// only process-named spot links yields zero CMYK stops. `None` keeps stored colors when no
+    /// process plates that print ([`spot_stop_prints`]); the other stops are written with no ink. A gradient
+    /// with zero coverage and spot links with process plates yields zero CMYK stops. `None` keeps stored colors when no
     /// spot links apply or CMYK conversion would preserve no spot ink. It also keeps them, with a warning,
     /// when spot inks can't be kept or when the gradient mixes by the Perceptual method or around the hue wheel. At Level 2,
     /// also with a warning, spot inks that would share an RGB alternate at Level 3 give their tints
@@ -1787,11 +1787,15 @@ impl<'a> Scene<'a> {
     fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
         let reached = g.reached_stops();
         let (names, plate_named) = self.gradient_spots(g, &reached);
-        if names.is_empty() && !plate_named.contains(&true) {
+        // A stop with empty process plates names no ink, but is written with none.
+        if names.is_empty() && !g.stops.iter().zip(&reached).any(|(s, &r)| r && spot_stop_has_ink(s) && spot_link(self.doc, s).is_some()) {
             return None;
         }
+        let process_named_ink = has_process_named_ink(self.doc, g, &reached);
         if !g.method.is_classic() {
-            self.warn(if g.method.is_hue() { SPOT_GRADIENTS_HUE } else { SPOT_GRADIENTS_PERCEPTUAL });
+            if !names.is_empty() || process_named_ink {
+                self.warn(if g.method.is_hue() { SPOT_GRADIENTS_HUE } else { SPOT_GRADIENTS_PERCEPTUAL });
+            }
             return None;
         }
         // Without a solid color, a swatch named for a process plate is no ink.
@@ -1802,7 +1806,6 @@ impl<'a> Scene<'a> {
         }
         let (inks, separated) = self.stop_coverage(g, &reached, &names)?;
         let mut process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|v| v[i] > 0.0)).collect();
-        let process_named_ink = has_process_named_ink(self.doc, g, &reached);
         if names.is_empty() {
             if process.is_empty() {
                 // Tints of 0% alone print no ink, whatever colors the stops store.

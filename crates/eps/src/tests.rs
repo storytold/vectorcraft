@@ -1852,6 +1852,12 @@ fn a_spot_stop_with_empty_process_plates_adds_no_ink() {
     let ps = text(&out);
     assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
     assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Cyan)"), "{ps}");
+    // Beside a process color, whatever color the stop stores.
+    let stored = GradientStop { color: LEAF, ..bare.clone() };
+    let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::cmyk(0.2, 0.0, 0.6, 0.0)), stored]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.2 0 0.6 0] /C1 [0 0 0 0]"), "{ps}");
     let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::rgb(0.2, 0.7, 0.4)), bare]);
     let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
     let page = checked_page(&text(&out));
