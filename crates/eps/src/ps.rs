@@ -95,7 +95,7 @@ fn push_folded(out: &mut String, line: &str) {
     let (mut depth, mut escaped) = (0usize, false);
     if text.len() > MAX_LINE {
         // The end of the text ends its last token.
-        for (at, b) in text.bytes().chain([b' ']).enumerate() {
+        for (at, b) in text.bytes().chain(*b" ").enumerate() {
             match b {
                 _ if escaped => escaped = false,
                 b'\\' if depth > 0 => escaped = true,
