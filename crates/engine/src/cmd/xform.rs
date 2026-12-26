@@ -9,7 +9,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
-use vectorcraft_tools::distort::{bounds_in_perspective, project_node};
+use vectorcraft_tools::distort::{bounds_by_art, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};
@@ -564,7 +564,7 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Instances count by their symbols' art, and a blend's own keys where it draws them, as in the
     // source box.
-    let measure = |n: &Node| bounds_in_perspective(placed_within(n).as_ref().unwrap_or(n), &symbols);
+    let measure = |n: &Node| bounds_by_art(placed_within(n).as_ref().unwrap_or(n), &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
             for (id, pr) in &warps {
