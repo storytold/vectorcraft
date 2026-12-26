@@ -1178,6 +1178,16 @@ fn links_into_a_circle_are_read_also_in_images() {
         assert!(!w.iter().any(|w| w.starts_with("SVG images were left out")), "{last}: {w:?}");
         assert_eq!((rects(&d), opened(&w)), (2, last == "b"), "{last}: {w:?}");
     }
+    // The rule matches the image as written but not with the key import writes in place of its data URL,
+    // so only then is the filter that leads into the circle drawn.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
+    let filters = r##"<filter id="a" href="#b"/><filter id="b" href="#c"><feOffset/></filter><filter id="c" href="#b"/>"##;
+    let inner = format!(
+        r#"<style>image[href^="data:"]{{filter:none}}</style>{filters}<rect width="60" height="60"/><image href="data:image/png;base64,{png}" width="4" height="4" filter="url(#a)"/>"#
+    );
+    let (d, w) = import_with_report(&svg(&image_of("image/svg+xml", &svg(&inner)))).unwrap();
+    assert!(!w.iter().any(|w| w.starts_with("SVG images were left out")), "{w:?}");
+    assert!(rects(&d) > 0 && opened(&w), "{w:?}");
 }
 
 /// Long dashes count for each shape that takes them from the group around it, and stops for each shape

@@ -1023,11 +1023,6 @@ impl Files {
             return leave_out(&self.too_much_svg_read, true);
         };
         let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
-        if links::open_circles(text, &xml, &mut edits)
-            && let Ok(mut warnings) = self.changes.lock()
-        {
-            warnings.push(links::OPENED.into());
-        }
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);
@@ -1040,21 +1035,40 @@ impl Files {
             Cow::Owned(edited) => Some(super::parse(edited).ok()?),
             Cow::Borrowed(_) => None,
         };
+        let cost_of = |edited: &roxmltree::Document, cost| match self.measure_edited(edited, cost, spent) {
+            Ok(cost) => Some(cost),
+            // An image that nests too deep is left out, whatever other limit it is past, except the
+            // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
+            Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
+                self.within_limits(Err(SvgError::TooDeep(MAX_ELEMENT_DEPTH)))
+            }
+            past => self.within_limits(past),
+        };
         let cost = match &edited {
-            Some(edited) => match self.measure_edited(edited, cost, spent) {
-                Ok(cost) => cost,
-                // An image that nests too deep is left out, whatever other limit it is past, except the
-                // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
-                Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
-                    return leave_out(&self.too_deep, true);
-                }
-                past => self.within_limits(past)?,
-            },
+            Some(edited) => cost_of(edited, cost)?,
             None => cost,
         };
-        let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
+        let read = edited.as_ref().unwrap_or(&xml);
+        let reuse = circles::measure(read);
+        // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
+        let mut circles_opened = Edits::default();
+        let opens = reuse.as_ref().is_err_and(|lost| links::open_circles(&keyed, read, lost, &mut circles_opened));
+        let (opened, repeated) = circles_opened.apply_counting(&keyed);
+        if !self.count_text(self.text_with(&keyed, opened.len().saturating_add(repeated))) {
+            return leave_out(&self.too_much_svg_read, true);
+        }
+        let (cost, reuse) = if opens {
+            let xml = super::parse(&opened).ok()?;
+            (cost_of(&xml, cost)?, circles::measure(&xml))
+        } else {
+            (cost, reuse)
+        };
+        let Ok(reuse) = reuse else { return leave_out(&self.endless, true) };
+        if opens && let Ok(mut warnings) = self.changes.lock() {
+            warnings.push(links::OPENED.into());
+        }
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
-        let height = match super::height_as_read(&keyed, matches!(keyed, Cow::Owned(_)), height, left) {
+        let height = match super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left) {
             Ok(height) => height,
             Err(e) => {
                 // It isn't shown: only its text and selector tests stay counted.
@@ -1094,7 +1108,7 @@ impl Files {
             ..usvg::Options::default()
         };
         let around = self.set_images(inside);
-        let tree = usvg::Tree::from_str(&keyed, &nested);
+        let tree = usvg::Tree::from_str(&opened, &nested);
         self.set_images(around);
         if within && let Ok(mut w) = self.within.lock() {
             w.pop();
@@ -1589,17 +1603,17 @@ mod tests {
         }
     }
 
-    /// Once a link of each pair of patterns is left out, rules paint every pattern with the next one:
-    /// that chain is past the depth cap, in a file and in an SVG image. The circle that is drawn is one of
-    /// filters beside them.
+    /// Once the link of `y` is left out, rules paint every pattern in it with the next one: that chain is
+    /// past the depth cap, in a file and in an SVG image.
     #[test]
     fn patterns_nested_by_the_links_left_out_count_toward_the_depth_cap() {
-        let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#p{i}[href='']{{fill:url(#p{})}}", i + 1)).collect();
-        let pairs: String = (0..=MAX_ELEMENT_DEPTH)
-            .map(|i| format!("<pattern id='p{i}' href='#c{i}'><rect/></pattern><pattern id='c{i}' href='#p{i}'/><pattern id='e{i}' href='#c{i}'/>"))
-            .collect();
-        let drawn = "<filter id='x' href='#y'/><filter id='y' href='#z'/><filter id='z' href='#y'/><rect width='4' height='4' filter='url(#x)'/>";
-        assert_rules_nest_too_deep(&rules, &(pairs + drawn));
+        let rules: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("#y[href=''] #p{i}{{fill:url(#p{})}}", i + 1)).collect();
+        let patterns: String = (0..=MAX_ELEMENT_DEPTH).map(|i| format!("<pattern id='p{i}'><rect/></pattern>")).collect();
+        let body = format!(
+            "<pattern id='x' href='#y'/><pattern id='y' href='#z'>{patterns}</pattern><pattern id='z' href='#y'/>\
+             <rect width='4' height='4' fill='url(#x)'/>"
+        );
+        assert_rules_nest_too_deep(&rules, &body);
     }
 
     /// The same without a circle of links: the rules match the key written in place of a data URL, and

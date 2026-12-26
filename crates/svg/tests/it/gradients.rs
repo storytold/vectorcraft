@@ -203,21 +203,25 @@ fn a_pattern_on_an_opened_circle_keeps_the_size_it_takes_from_the_others() {
 }
 
 /// A circle of links stays while nothing drawn leads into it, so a rule that selects by the link still
-/// matches.
+/// matches, also when another circle in the file is opened.
 #[test]
 fn a_circle_nothing_drawn_leads_into_keeps_its_links() {
     let gradient = |defs: &str| {
         let svg = format!(
             "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><style>linearGradient[href='#c'] &gt; stop {{ stop-color: #f00 }}</style>\
              <defs>{defs}<linearGradient id='b' href='#c'><stop/><stop offset='1'/></linearGradient><linearGradient id='c' href='#b'/></defs>\
-             <rect width='10' height='10' fill='url(#b)'/></svg>"
+             <rect width='10' height='10' fill='url(#b)'/><rect width='5' height='5' fill='url(#t)'/></svg>"
         );
         imported_gradients(&svg)
     };
-    let read = gradient("<linearGradient id='a' href='#b'/>");
-    assert_eq!(read.len(), 1);
-    assert_eq!(read[0].stops[0].color, Color::rgb8(255, 0, 0));
-    assert_eq!(read, gradient(""));
+    let nothing_leads = gradient("");
+    assert_eq!(nothing_leads.len(), 1);
+    assert_eq!(nothing_leads[0].stops[0].color, Color::rgb8(255, 0, 0));
+    let leads = "<linearGradient id='a' href='#b'/>";
+    assert_eq!(gradient(leads), nothing_leads);
+    let drawn = "<pattern id='t' href='#u'/><pattern id='u' href='#v' width='2' height='2' patternUnits='userSpaceOnUse'>\
+                 <rect width='1' height='1'/></pattern><pattern id='v' href='#u'/>";
+    assert_eq!(gradient(&format!("{leads}{drawn}")), nothing_leads);
 }
 
 /// Whether or not a later element with the id that a gradient has ends the links to that id, `a` takes

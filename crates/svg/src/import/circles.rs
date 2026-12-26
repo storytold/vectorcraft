@@ -573,11 +573,12 @@ struct Reader<'a, 'i, 'm> {
     given: HashSet<(roxmltree::NodeId, roxmltree::NodeId, usize)>,
 }
 
-/// How often usvg converts the resources of `xml`: `None` when it would convert them without end.
+/// How often usvg converts the resources of `xml`. An error when it would convert them without end: the
+/// patterns, gradients and filters among them whose `href`s lead into a circle they aren't in, if any.
 /// Without recursion; each element is read once for each part that holds it, and a few times more
 /// when the properties given around it differ. `xml` has passed `budget::check`, which bounds the
 /// copies `<use>`s make.
-pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
+pub(super) fn measure(xml: &roxmltree::Document) -> Result<Reuse, Vec<roxmltree::NodeId>> {
     let elements = elements(xml.root_element());
     let measure = Measure::new(xml);
     // Without a resource, usvg makes each element once, but may copy its long values, make many
@@ -601,7 +602,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let given = measure.rules().iter().any(|rule| rule.declarations.iter().any(declared) || values::is_long_rule(rule));
     // The `<svg>` itself only counts for its filter and its long values.
     if !given && !has_filter(xml.root_element()) && !elements.iter().any(|n| has_long(*n)) && !elements.iter().skip(1).any(counts) {
-        return Some(Reuse::default());
+        return Ok(Reuse::default());
     }
     let held = Held::new(&measure, xml.root_element());
     let base = curves::base(&measure, &held);
@@ -694,7 +695,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     // Past the limit the SVG wasn't all read, so this alone has to refuse it.
     let looked = if reader.may_look() { reader.looked.get() / searches::LOOKS } else { u64::MAX };
     reuse.searched = reuse.searched.saturating_add(looked).saturating_add(searches::count(&mut reader, &held));
-    Some(reuse)
+    Ok(reuse)
 }
 
 /// The longest of `a` and `b` of each kind.
@@ -1827,9 +1828,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         to.node.id().get() < from.node.id().get() && back && !(prop <= STROKE && (twice(from) || twice(to)))
     }
 
-    /// How often usvg converts the parts the root leads to: `None` when a circle among them, or along
-    /// the `href`s of one, doesn't end, or nests too deep before it does.
-    fn reuse(&self) -> Option<Reuse> {
+    /// How often usvg converts the parts the root leads to. An error when a circle among them, or along
+    /// the `href`s of one, doesn't end, or nests too deep before it does: the elements of the parts with
+    /// such `href`s, if any.
+    fn reuse(&self) -> Result<Reuse, Vec<roxmltree::NodeId>> {
         // The parts each part leads to, and those leading to it.
         let (mut to, mut back) = (vec![vec![]; self.parts.len()], vec![vec![]; self.parts.len()]);
         // What each part leads to by each link, and how many times.
@@ -1854,25 +1856,27 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // to a part. What is around the first circle is left to `depth`.
         let mut around: Vec<Option<usize>> = vec![None; self.parts.len()];
         let groups = circles(&to, &back);
-        if groups.iter().flatten().any(|at| self.lost.contains(at)) {
-            return None;
+        let lost = groups.iter().flatten().filter(|at| self.lost.contains(*at));
+        let lost: Vec<_> = lost.filter_map(|at| self.parts.get(*at)).map(|part| part.node.id()).collect();
+        if !lost.is_empty() {
+            return Err(lost);
         }
         for circle in &groups {
             // How deep what is around each part nests: `None` before the first circle.
             let nested = if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
-                    return None;
+                    return Err(vec![]);
                 }
                 vec![(only, around.get(only).copied().flatten().filter(|before| *before > 0))]
             } else if circle.iter().all(|at| is_marker(*at)) {
                 self.marker_depths(circle, &to, &levels, &around).into_iter().map(|(at, before)| (at, Some(before))).collect()
             } else {
-                return None;
+                return Err(vec![]);
             };
             for (at, before) in nested {
                 if before.is_some_and(|before| before + self.height(at) > MAX_ELEMENT_DEPTH) {
-                    return None;
+                    return Err(vec![]);
                 }
                 for next in to.get(at).into_iter().flatten() {
                     let nested = before.map_or(0, |before| before + level(&levels, at, *next));
@@ -1882,7 +1886,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 }
             }
         }
-        Some(self.count(&groups, &uses))
+        Ok(self.count(&groups, &uses))
     }
 
     /// How deep the elements in the part at index `at` are, with the part itself.
@@ -2418,7 +2422,7 @@ mod tests {
 
     /// What [`measure`] counts in `body`.
     fn measured(body: &str) -> Option<Reuse> {
-        measure(&roxmltree::Document::parse(&svg(body)).unwrap())
+        measure(&roxmltree::Document::parse(&svg(body)).unwrap()).ok()
     }
 
     /// `body` isn't endless, and usvg reads it to the end.

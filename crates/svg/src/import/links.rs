@@ -3,8 +3,8 @@
 //! them until it is back at the element it started from (`HrefIter`,
 //! `usvg-0.48.1/src/parser/svgtree/mod.rs:619`), so from an element that links into a circle it is
 //! not part of (`a` → `b` → `c` → `b`) it never stops. Before usvg reads an SVG that draws with such
-//! an element, one link of each such circle is left out: the link of an element with stops or content of its own, or else the one that
-//! closes the circle. The attributes that element took through its link are written on it, so every
+//! an element, one link of the circle is left out: the link of an element with stops or content of its
+//! own, or else the one that closes the circle. The attributes that element took through its link are written on it, so every
 //! element of the circle is drawn as before. ([`super::server_transform`] has written the transforms.)
 //!
 //! These are the only links usvg follows from one element to the next this way. It reads `<use>`s (of
@@ -19,7 +19,7 @@ use craft_svg::tree::usvg::roxmltree;
 use super::css::XNode;
 use super::prepass::tag_name_end;
 use super::server_transform::quote;
-use super::{Edits, budget, circles};
+use super::{Edits, budget};
 
 /// The elements that take what they lack from the one they link to, by kind: usvg stops at a link
 /// to another kind.
@@ -155,16 +155,16 @@ impl<'a, 'i> Links<'a, 'i> {
         circles
     }
 
-    /// The links to leave out, so that usvg comes to an end from every id: one of each circle that
-    /// something leads into, with the attributes its element takes through it. Each link is followed
-    /// once.
-    fn closing(&self) -> Vec<Closing<'a, 'i>> {
+    /// The links to leave out, so that usvg comes to an end from every element that `leads` picks: one of
+    /// each circle that one of these leads into, with the attributes its element takes through it. Each
+    /// link is followed once.
+    fn closing(&self, leads: impl Fn(XNode) -> bool) -> Vec<Closing<'a, 'i>> {
         let circles = self.on_circles();
         let mut closing = vec![];
         let mut seen = HashSet::new();
         // Not from the circles themselves: one that nothing leads into stays, so each element of it
         // still takes what it lacks from the others.
-        for &start in self.order.iter().filter(|id| !circles.contains(*id)) {
+        for &start in self.order.iter().filter(|id| !circles.contains(*id) && self.of.get(*id).is_some_and(|link| leads(link.on))) {
             let mut at = Some(start);
             while let Some(id) = at.filter(|id| !circles.contains(id) && seen.insert(*id)) {
                 at = self.next(id);
@@ -260,17 +260,19 @@ fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     read_attributes(n).find(|a| a.name() == "id").map(|a| a.value()).filter(|id| !id.is_empty())
 }
 
-/// When something drawn leads usvg into a circle of links without end, leaves out a link of each such
-/// circle in `xml` (the text `svg`). An SVG that usvg reads to its end stays as it is: a style sheet can
-/// select by a link. `xml` has passed `budget::check` and has the ids that usvg reads: of an element that
-/// gets another id later, the one it has now would count. True when links are left out, which
+/// Leaves out a link of each circle in `xml` (the text `svg`) that one of the elements `lost` leads
+/// into: those drawn whose links usvg would follow without end ([`super::circles::measure`]). The other
+/// links stay, as a style sheet can select by them. `xml` has the ids that usvg reads: of an element
+/// that gets another id later, the one it has now would count. True when links are left out, which
 /// [`OPENED`] tells.
-pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> bool {
-    let closing = closing(xml);
-    let opens = !closing.is_empty() && circles::measure(xml).is_none();
-    if opens {
-        leave_out(svg, closing, edits);
+pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, lost: &[roxmltree::NodeId], edits: &mut Edits) -> bool {
+    if lost.is_empty() {
+        return false;
     }
+    let lost: HashSet<_> = lost.iter().collect();
+    let closing = closing(xml, |n| lost.contains(&n.id()));
+    let opens = !closing.is_empty();
+    leave_out(svg, closing, edits);
     opens
 }
 
@@ -278,9 +280,9 @@ pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, edits: &mut Edi
 /// place, can match other elements.
 pub(super) const OPENED: &str = "links of gradients, patterns or filters that lead into a circle were left out: style rules can apply differently";
 
-/// The links to leave out of `xml`, whether or not something drawn leads to them.
-fn closing<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<Closing<'a, 'i>> {
-    let closing = Links::read(xml, |_| None).closing();
+/// The links to leave out of `xml`, for the elements that `leads` picks.
+fn closing<'a, 'i>(xml: &'a roxmltree::Document<'i>, leads: impl Fn(XNode) -> bool) -> Vec<Closing<'a, 'i>> {
+    let closing = Links::read(xml, |_| None).closing(&leads);
     // The ids in what `<use>`s show can only end links, so they are looked up when there is a circle.
     if closing.is_empty() {
         return closing;
@@ -290,7 +292,7 @@ fn closing<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<Closing<'a, 'i>> {
         budget::Shows::All(n) => Some(n).filter(budget::is_part),
         _ => None,
     };
-    Links::read(xml, shows).closing()
+    Links::read(xml, shows).closing(&leads)
 }
 
 /// Leaves out the links `closing` of `svg` and writes the attributes taken through them.
@@ -313,11 +315,11 @@ mod tests {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">{body}</svg>"#)
     }
 
-    /// `body` with a link of each circle left out.
+    /// `body` with a link of each circle that something leads into left out.
     fn opened(body: &str) -> String {
         let svg = svg(body);
         let mut edits = Edits::default();
-        leave_out(&svg, closing(&roxmltree::Document::parse(&svg).unwrap()), &mut edits);
+        leave_out(&svg, closing(&roxmltree::Document::parse(&svg).unwrap(), |_| true), &mut edits);
         edits.apply(&svg).into_owned()
     }
 
