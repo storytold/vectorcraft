@@ -2351,10 +2351,10 @@ fn artboard_bounds_keep_a_stroke_past_a_layers_zero_radius_feather() {
     layer.set_clips(false);
     let piece = Arc::make_mut(&mut layer.children_mut().unwrap()[2]);
     *piece.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 40.0);
-    layer.appearance.effects.extend([
-        effect("distort.transform", serde_json::json!({"moveV": 200})),
-        effect("stylize.feather", serde_json::json!({"radius": 0})),
-    ]);
+    layer
+        .appearance
+        .effects
+        .extend([effect("distort.transform", serde_json::json!({"moveV": 200})), effect("stylize.feather", serde_json::json!({"radius": 0}))]);
 
     let mut renderer = Renderer::new();
     let image = renderer.render(&d, 640, 300, Affine::IDENTITY, &RenderOptions::default());
@@ -2397,11 +2397,7 @@ fn feather_reaches_past_a_layer_without_an_outline() {
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
     d.insert(Some(d.layers[0].id), 0, instance).unwrap();
     let layer = Arc::make_mut(&mut d.layers[0]);
-    layer.appearance.effects.push(vectorcraft_doc::Effect {
-        id: "stylize.feather".into(),
-        params: serde_json::json!({"radius": 10}),
-        visible: true,
-    });
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.feather".into(), params: serde_json::json!({"radius": 10}), visible: true });
     assert!(crate::effects::clip_outline(layer).is_none());
 
     let reach = crate::fx::reach_on_sides(&d.symbol_boxes(), &d.layers[0]);
@@ -2581,10 +2577,7 @@ fn artboard_bounds_hold_only_center_covered_pixels_of_a_hard_edged_rasterize() {
     layer.set_clips(false);
     layer.appearance.effects.extend([
         effect("distort.transform", serde_json::json!({"moveV": 200})),
-        effect(
-            "rasterize",
-            serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 4, "antiAlias": "none"}),
-        ),
+        effect("rasterize", serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 4, "antiAlias": "none"})),
     ]);
 
     let mut renderer = Renderer::new();
