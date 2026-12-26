@@ -149,10 +149,20 @@ impl TypeOutliner {
         let clipping = Regions::of(&doc.layers);
         self.keep_regions(&clipping, &mut texts);
         // The type that stays type past the limit on inline graphics, each with whether it shows. Type
-        // in a clipping path becomes a region without the graphics.
+        // in a clipping path, and a clipping path whose characters paint nothing, become a region without
+        // the graphics.
         let mut limited: HashMap<NodeId, bool> = HashMap::new();
         for id in &texts {
-            if doc.node(*id).is_some_and(needs_graphics_art) && !matches!(clips_by(doc, *id), Clips::Part { .. }) {
+            let Some(text) = doc.node(*id).filter(|n| needs_graphics_art(n)) else { continue };
+            let draws_graphics = match clips_by(doc, *id) {
+                Clips::Nothing => true,
+                Clips::Holder(_) => {
+                    let paint = text.clip_paint();
+                    paint.fill.is_some() || paint.stroke.is_some()
+                }
+                Clips::Part { .. } => false,
+            };
+            if draws_graphics {
                 limited.insert(*id, self.work.shows(doc, *id));
             }
         }
@@ -638,21 +648,19 @@ impl Wraps {
         }
     }
 
-    /// Add the type that shapes the wrap around `n`: a clip group is wrapped by its clipping path, and
-    /// a plain group by its members.
+    /// Add the type that shapes the wrap around `n`: a clip group, also one in a clipping path, is
+    /// wrapped by its clipping path, and a plain group by its members.
     fn shape(&mut self, n: &Node, first: usize) {
         match &n.kind {
             NodeKind::Group { children, clip: false } => children.iter().for_each(|c| self.shape(c, first)),
+            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|c| self.shape(c, first)),
             _ => {
-                let art = if n.clips() { n.children().and_then(|c| c.first()).map(Arc::as_ref) } else { Some(n) };
                 let below = first..self.flows.len();
-                if let Some(art) = art {
-                    art.walk(&mut |c| {
-                        if is_type(c) {
-                            self.shaping.push((c.id, below.clone()));
-                        }
-                    });
-                }
+                n.walk(&mut |c| {
+                    if is_type(c) {
+                        self.shaping.push((c.id, below.clone()));
+                    }
+                });
             }
         }
     }

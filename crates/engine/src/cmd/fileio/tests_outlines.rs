@@ -535,12 +535,12 @@ fn type_with_a_text_wrap_in_definitions_and_masks_stays_type_beside_area_type_th
 }
 
 /// In a layer and in a symbol, only type that shapes a text wrap above the area type stays type with
-/// it: a word with a wrap below that text, and one that a wrapped clip group clips, become outlines, and
-/// the clipping path of the clip group stays type.
+/// it: a word with a wrap below that text, and one that a wrapped clip group or a clip group in its
+/// clipping path clips, become outlines, and the clipping path of the clip group stays type.
 #[test]
 fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
     for in_symbol in [false, true] {
-        for (place, word_stays) in [("below", false), ("clipped", false), ("clipping path", true)] {
+        for (place, word_stays) in [("below", false), ("clipped", false), ("clipped in the clipping path", false), ("clipping path", true)] {
             let mut d = Document::new(200.0, 200.0);
             let mut objects = wrapped_card(&mut d, true, place == "below");
             let [area_type, word] = [objects[1].id, objects[2].id];
@@ -549,10 +549,15 @@ fn only_type_that_shapes_a_text_wrap_above_the_area_type_stays_type() {
             } else {
                 let word = objects.pop().unwrap();
                 let block = square(&mut d, Rect::new(10.0, 10.0, 100.0, 100.0), Color::BLACK);
-                let (mut clip, content) = if place == "clipped" { (block, word) } else { (word, block) };
+                let (mut clip, content) = if word_stays { (word, block) } else { (block, word) };
                 clip.set_clipping_path(true);
                 let mut art = group(&mut d, vec![clip, content]);
                 art.set_clips(true);
+                if place == "clipped in the clipping path" {
+                    let content = square(&mut d, Rect::new(10.0, 10.0, 100.0, 100.0), Color::BLACK);
+                    art = group(&mut d, vec![art, content]);
+                    art.set_clips(true);
+                }
                 art.extras_mut().wrap = Some(TextWrap::default());
                 objects.push(art);
             }
@@ -748,6 +753,38 @@ fn type_past_the_graphics_limit_leaves_the_limit_to_other_type() {
         assert_eq!(count(&out, is_type), 1, "hidden: {hidden}");
         assert!(out.node(large_id).is_some_and(is_type), "hidden: {hidden}");
         assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::SymbolInstance { .. })), 0, "the art of the other graphic, hidden: {hidden}");
+    }
+}
+
+/// When no objects are left for inline graphics, type with one on a perspective plane, turned by a shape
+/// effect, becomes a region where it is a clipping path whose characters paint nothing. With a fill, the
+/// letters that paint stay type.
+#[test]
+fn clipping_type_that_paints_nothing_becomes_a_region_past_the_graphics_limit() {
+    for painted in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let past = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let past = turned_on_a_plane(with_graphics(past, &["Dot"]));
+        let past_id = past.id;
+        add(&mut d, past);
+        let mut clip = label(&mut d, "B", (20.0, 160.0), Color::BLACK);
+        if !painted {
+            let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+            t.runs[0].style.fill = Paint::None;
+        }
+        let mut clip = turned_on_a_plane(with_graphics(clip, &["Dot"]));
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(10.0, 100.0, 100.0, 180.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        add(&mut d, art);
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(0, 0).document(&mut out);
+        assert!(out.node(past_id).is_some_and(is_type), "painted: {painted}");
+        assert_eq!(count(&out, is_type), 1 + usize::from(painted), "painted: {painted}");
     }
 }
 
