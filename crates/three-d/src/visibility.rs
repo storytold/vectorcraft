@@ -242,6 +242,12 @@ pub fn visible_faces(faces: &[Face]) -> Result<Vec<VisibleFace>, String> {
                     if let Some(cover) = covers.get(candidate)
                         && overlaps(source_bounds, cover.bounds)
                     {
+                        // Copying the fragments, finding their bounds and comparing them with what is
+                        // left each take a step for every point, even where the cover misses them.
+                        work = work.saturating_add(fragments.iter().map(Vec::len).sum::<usize>());
+                        if work > MAX_WORK {
+                            return Err("Revolve visibility exceeds its geometry work limit".into());
+                        }
                         let mut remaining = vec![];
                         for fragment in &fragments {
                             remaining.extend(subtract(fragment.clone(), cover, epsilon, &mut work)?);
@@ -397,5 +403,23 @@ mod tests {
         bad.points[0].x = f64::NAN;
         assert!(visible_faces(&[bad]).is_err());
         assert!(visible_faces(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn covers_that_miss_every_fragment_still_spend_the_work_limit() {
+        // A face of a thousand separate round pieces in a row, and covers between them whose
+        // bounds meet the face's but miss every piece's: no cut is made, yet each cover walks
+        // every piece's points.
+        let ring = |cx: f64| -> Vec<Point> {
+            (0..64).map(|k| (k as f64 / 64.0 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| Point::new(cx + 4.0 * c, 4.0 + 4.0 * s)).collect()
+        };
+        let mut source = face(Rect::new(0.0, 0.0, 1.0, 1.0), 0.1);
+        source.visibility_pieces = Some((0..1000).map(|i| ring(10.0 * i as f64)).collect());
+        let mut faces = vec![source];
+        faces.extend((0..400).map(|j| face(Rect::new(10.0 * j as f64 + 4.9, 3.9, 10.0 * j as f64 + 5.1, 4.1), 0.5)));
+        assert!(visible_faces(&faces).is_err());
+        // Few covers stay within it.
+        faces.truncate(20);
+        assert!(visible_faces(&faces).is_ok());
     }
 }
