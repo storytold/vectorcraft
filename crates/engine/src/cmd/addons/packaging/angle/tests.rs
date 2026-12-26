@@ -1,9 +1,9 @@
 //! Tests for Set Fold Angle: a fold line's own angle, where it is kept, and how the fold uses it.
 
 use serde_json::{Value, json};
+use vectorcraft_graph::testing::SERIES_COUNT_SCANS;
 
 use super::{FOLD_ANCESTRY_SCANS, KEY, fold_angles, own_angle};
-use crate::cmd::graph::SERIES_COUNT_SCANS;
 use crate::*;
 
 include!("../../../../tests/support/cmd/addons/packaging/angle/tests.rs");
