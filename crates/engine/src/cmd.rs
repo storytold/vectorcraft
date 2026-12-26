@@ -141,6 +141,7 @@ mod retype;
 mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
+mod textwrap_results;
 pub(crate) mod threads;
 pub mod toast;
 pub(crate) mod typecmd;
