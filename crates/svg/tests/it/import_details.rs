@@ -1488,15 +1488,23 @@ fn images_that_are_read_or_not_shown_give_no_warning_that_they_are_left_out() {
 
 /// The `<use>`s that link to art in another file are left out with one warning that counts them,
 /// each once however often the art or the SVG image it is in is shown or read. Distinct linked SVG
-/// files count separately. Those of art in the same SVG and those not shown give none.
+/// files count separately. Hidden art comes in as hidden objects, so one there counts, but not in hidden
+/// art that a link names or that an SVG image holds. Those of art in the same SVG and those in art that
+/// isn't imported give none.
 #[test]
 fn use_elements_linking_to_other_files_are_left_out_with_one_warning() {
     let one = "1 use element was left out: only links to art in the same SVG (href=\"#id\") are read";
     let two = "2 use elements were left out: only links to art in the same SVG (href=\"#id\") are read";
     let outside = r##"<use href="other.svg#a"/><use xlink:href="other.svg"/>"##;
     let embedded = image_of("image/svg+xml", &svg(r##"<use href="other.svg#a"/>"##));
+    let hidden = r##"<g display="none"><use href="other.svg#a"/></g>"##;
     let cases = [
         ("two", outside.to_string(), vec![two]),
+        ("in a hidden group", hidden.to_string(), vec![one]),
+        ("hidden itself", r##"<use display="none" href="other.svg#a"/>"##.to_string(), vec![one]),
+        ("hidden by a style", r##"<use style="display:none" href="other.svg#a"/>"##.to_string(), vec![one]),
+        ("in hidden art that a link names", format!(r##"<g id="h" display="none">{outside}</g><use href="#h"/>"##), vec![]),
+        ("in hidden art of an SVG image", image_of("image/svg+xml", &svg(hidden)), vec![]),
         ("in art shown twice", format!(r##"<defs><g id="g">{outside}</g></defs><use href="#g"/><use href="#g"/>"##), vec![two]),
         ("in an SVG image shown twice", embedded.repeat(2), vec![one]),
         ("the art of a switch", r#"<switch><use href="other.svg"/><g/></switch>"#.to_string(), vec![one]),

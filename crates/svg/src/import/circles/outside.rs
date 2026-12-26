@@ -3,7 +3,8 @@
 //!
 //! Only those usvg comes to while it converts the SVG count, each once: not one in `<defs>` or a
 //! `<symbol>` that nothing shows, in a `<switch>` that shows other art, or in a pattern or marker that
-//! no shape or text takes. The walk does not work out geometry or visibility, so links still count
+//! no shape or text takes. Hidden objects of the imported SVG count: the prepass shows them to usvg,
+//! and they come in hidden. The walk does not work out geometry or visibility, so links still count
 //! in art under a transform usvg cannot use (`scale(0)`), in a pattern without a size, in the mask
 //! of an element whose clip path is empty, and in the markers of a hidden shape.
 //! Past [`MAX_REPEAT_WORK`], so do those in every resource an element usvg comes to names,
