@@ -181,12 +181,17 @@ fn text_and_drawings_are_placed_from_one_form() {
     let unread = r#"<w:commentReference w:id="1"/><w:delText>C</w:delText><w:instrText>D</w:instrText><new:mark/>"#;
     let ruby = format!(r#"<w:ruby><w:rubyBase>{}</w:rubyBase></w:ruby><new:mark style="visibility:hidden"/>"#, run(&picture));
     let left_out = "1 picture in the Word document was left out: missing from the document or damaged".to_string();
+    let tiled = filled((30, 15), &picture_fill("<a:tile/>"));
+    let tiles = "1 picture in the Word document was left out: repeated as tiles to fill a shape".to_string();
     let cases = [
         (alternate(&[choice("wps", &[&a[..], &picture].concat()), fallback(&[&b[..], vml].concat())]), format!("A{ART}"), vec![]),
         (alternate(&[choice("new", &[&a[..], &picture].concat()), fallback(&[vml, &b[..]].concat())]), format!("{ART}B"), vec![]),
         (alternate(&[choice("new", &picture), fallback(&b)]), ART.to_string(), vec![]),
         (alternate(&[choice("wps", &damaged), fallback(&b)]), "B".to_string(), vec![]),
         (alternate(&[choice("new", &damaged), fallback(vml)]), ART.to_string(), vec![]),
+        // Neither is a picture that fills a shape as tiles placed.
+        (alternate(&[choice("wps", &tiled), fallback(&b)]), "B".to_string(), vec![]),
+        (alternate(&[choice("wps", &tiled), fallback("")]), String::new(), vec![tiles]),
         (alternate(&[choice("wps", &damaged), fallback("")]), String::new(), vec![left_out.clone()]),
         (alternate(&[choice("wps", &[&a[..], &damaged].concat()), fallback(vml)]), "A".to_string(), vec![left_out.clone()]),
         // What places nothing doesn't keep a form of a damaged picture, nor leave out one of a picture.

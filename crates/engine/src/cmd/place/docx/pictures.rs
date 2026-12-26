@@ -166,10 +166,11 @@ pub(super) struct Found<'e> {
 }
 
 impl Found<'_> {
-    /// Does it say neither which pictures nor which text boxes the drawing has? Something else can be
-    /// in its place in another form then.
+    /// Is nothing of it placed, though the document shows something of it? Something else can be in its
+    /// place in another form then.
     pub(super) fn unread(&self) -> bool {
-        !self.settles_pictures() && !self.settles_boxes()
+        let shows_nothing = self.unseen || (self.unplaced && self.left_out == LeftOutCounts::default());
+        self.pictures.is_empty() && self.boxes.is_empty() && !shows_nothing
     }
 
     /// Does it say which pictures the drawing shows? Those of another form aren't placed then. One
@@ -1071,8 +1072,9 @@ pub(super) fn shown_in_other_parts(doc: &El) -> bool {
 /// boxes of the first form that has any are placed whatever its pictures are, and a form with a
 /// reference or a field character is taken whatever they are. One in another element of that form, such
 /// as alternate content, isn't sure to be read. A picture that fills a shape decides on these two, but
-/// not on a text box ([`Found::settles_boxes`]). What a text box holds is in drawings of its own. The
-/// forms of a run that are never taken decide on nothing; those in a drawing are all read.
+/// not on a text box ([`Found::settles_boxes`]), unless something other than drawings is next to it.
+/// What a text box holds is in drawings of its own. The forms of a run that are never taken decide on
+/// nothing; those in a drawing are all read.
 pub(super) fn decide_references(body: &El) -> bool {
     #[derive(Clone, Copy, Default)]
     struct Holds {
@@ -1110,7 +1112,9 @@ pub(super) fn decide_references(body: &El) -> bool {
             }
             let next = held(c, drawing)?;
             // The forms are the children, in their order.
-            let decides = (all.picture && next.text_box) || ((all.picture || all.fill) && next.reference);
+            // A form with something other than drawings isn't one of the shape's.
+            let shares = || drawing || !super::alternate::is_content(c);
+            let decides = ((all.picture || all.fill) && next.reference) || (next.text_box && (all.picture || (all.fill && !shares())));
             if alternate && !all.settled && decides {
                 return None;
             }

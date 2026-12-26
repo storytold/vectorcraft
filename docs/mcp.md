@@ -19889,8 +19889,8 @@ code can have eight digits.
 Of content that a Word document holds in several forms (`mc:AlternateContent`), among its paragraphs, table rows and
 cells, runs, paragraph, section or run properties or what a run holds, one form is read, in the formatting around it:
 the first `mc:Choice` whose `Requires` names only namespaces that are read, else the `mc:Fallback`. Those are the namespaces of the document's
-text and drawings, of its shapes, groups and drawing canvases, and of extended symbols. When there is no such form, or
-it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be read leaves its place
+text and drawings, of its shapes, groups and drawing canvases, locked ones included, and of extended symbols. When there is no such form, or
+it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be placed leaves its place
 to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read.
 Alternate content inside such a Choice counts by the forms that would be taken there: text in a later one, which stands
 for its pictures, neither rules the Choice out nor is placed from it. These rules are VectorCraft's own. A Choice is

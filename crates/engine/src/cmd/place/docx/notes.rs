@@ -591,6 +591,10 @@ mod tests {
         // A picture that fills a shape shows with the text boxes of the next form.
         let filled = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><a:sp><a:spPr><a:xfrm><a:ext cx="12700" cy="12700"/></a:xfrm><a:blipFill><a:blip r:embed="a"/></a:blipFill></a:spPr></a:sp></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
         assert_eq!(referred(&forms(filled, boxed), &image), ([true, false], false));
+        // Not with those of a form with text.
+        let with_text = forms(filled, &format!("<w:t>a</w:t>{boxed}"));
+        assert_eq!(referred(&with_text, &image), ([false, false], true));
+        assert_eq!(referred(&with_text, b"damaged"), ([true, false], true));
         // It takes the place of a reference in the run.
         assert_eq!(referred(&forms(filled, reference), &image), ([false, false], true));
         assert_eq!(referred(&forms(filled, reference), b"damaged"), ([false, true], true));

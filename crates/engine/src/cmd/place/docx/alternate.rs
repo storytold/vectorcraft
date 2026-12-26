@@ -9,7 +9,7 @@
 //!
 //! The rest is VectorCraft's own, for the forms of what is inside a run:
 //!
-//! - A form that holds only drawings or symbols none of which can be read isn't taken, so that the
+//! - A form that holds only drawings or symbols none of which can be placed isn't taken, so that the
 //!   next one can be. When none is taken, what is left out is that of the first such form.
 //! - A Choice of other namespaces that holds only drawings is taken when one of them can be read. The
 //!   forms in it are read by these rules too, but nothing other than its drawings is placed: it holds
@@ -26,12 +26,14 @@ use craft_xml::Scope;
 use super::pictures::LeftOutCounts;
 use super::{Chars, El, NAMESPACES, Reader, attr};
 
-/// The namespaces, besides [`NAMESPACES`], of the shapes, groups and canvases whose text boxes and
-/// pictures are read.
-const SHAPES: [&str; 3] = [
+/// The namespaces, besides [`NAMESPACES`], of the shapes, groups and canvases, locked ones included,
+/// whose text boxes and pictures are read.
+const SHAPES: [&str; 5] = [
     "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
     "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
     "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
+    "http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas",
+    "http://purl.oclc.org/ooxml/drawingml/lockedCanvas",
 ];
 /// The most prefixes read of one `Requires`.
 const MAX_REQUIRED: usize = 16;
@@ -114,6 +116,11 @@ impl Form {
     }
 }
 
+/// Is `form`, a form of what is inside a run, read for itself, and not as a form of a drawing?
+pub(super) fn is_content(form: &El) -> bool {
+    Form::of(form) == Some(Form::Content)
+}
+
 /// The forms of the alternate content `n`, in a form of a drawing, that are read: those that hold
 /// drawings, up to the first one of something else that would be taken, or to an empty one that is.
 pub(super) fn drawn_forms(n: &El) -> Vec<&El> {
@@ -157,7 +164,7 @@ pub(super) fn contents(n: &El) -> impl Iterator<Item = &El> {
 pub(super) enum Held {
     /// It has nothing to place.
     Nothing,
-    /// It is a drawing or a symbol that can't be read. Nothing is placed.
+    /// It is a drawing or a symbol that can't be placed. Nothing is.
     Unread,
     /// Something in it is placed, is hidden or belongs to a field.
     Read,
@@ -324,7 +331,9 @@ mod tests {
         assert_eq!(NAMESPACES[12].0, "w16se");
         assert!(choice(r#"Requires="sx""#));
         assert!(choice("Requires=\" wps\n sx \""));
-        assert!(choice(&format!(r#"xmlns:new="{}" Requires="new""#, SHAPES[2])));
+        for canvas in [SHAPES[2], SHAPES[3], SHAPES[4]] {
+            assert!(choice(&format!(r#"xmlns:new="{canvas}" Requires="new""#)), "{canvas}");
+        }
         assert!(choice(&many(MAX_REQUIRED)));
         assert!(!choice(&many(MAX_REQUIRED + 1)));
         assert!(!choice(r#"Requires="sx new""#));
