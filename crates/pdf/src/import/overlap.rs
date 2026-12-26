@@ -51,11 +51,11 @@ fn spend(work: &mut usize, steps: usize) -> Option<()> {
 }
 
 /// Do two of `glyphs` paint over each other, one of them an element of its own
-/// ([`GlyphText::apart`](super::state::GlyphText::apart))? The stroke of a glyph over its own fill does not
-/// count. `with_fills`: they are strokes, and the fills of the same outlines are below them. Without them, glyphs
-/// with zero opacity do not count; with them they do, as such a stroke still knocks out its own fill.
-/// `work`: the steps left ([`MAX_OVERLAP_WORK`]), less those this takes. `None`: the work or memory limits
-/// prevent a decision.
+/// ([`GlyphText::apart`](super::state::GlyphText::apart))? A stroke over the fill of the same outline does
+/// not count when one operator does both. `with_fills`: they are strokes, and the fills of the same outlines
+/// are below them. Without them, glyphs with zero opacity do not count; with them they do, as such a stroke
+/// still knocks out its own fill. `work`: the steps left ([`MAX_OVERLAP_WORK`]), less those this takes.
+/// `None`: the work or memory limits prevent a decision.
 pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work: &mut usize) -> Option<bool> {
     if glyphs.len() < 2 {
         return Some(false);
@@ -102,6 +102,8 @@ struct Ink<'a> {
     error: Option<f64>,
     /// Its glyph is an element of its own.
     apart: bool,
+    /// The number of the operator that shows its glyph.
+    operator: usize,
 }
 
 impl<'a> Ink<'a> {
@@ -111,13 +113,14 @@ impl<'a> Ink<'a> {
 
     /// The fill of the outline of `g`, also when `g` is a stroke.
     fn of_fill(g: &'a GlyphRun) -> Self {
-        Self { path: &g.path, line: None, line_path: None, bounds: g.path.bounding_box(), edges: None, error: None, apart: g.text.apart }
+        let (path, bounds) = (&g.path, g.path.bounding_box());
+        Self { path, line: None, line_path: None, bounds, edges: None, error: None, apart: g.text.apart, operator: g.text.operator }
     }
 
     /// Does this paint where `other` does? `None`: the work or memory limits prevent a decision.
     fn overlaps(&mut self, other: &mut Self, work: &mut usize, edges_left: &mut usize) -> Option<bool> {
         let Some((_, least)) = self.shared_area(other) else { return Some(false) };
-        if self.line.is_some() != other.line.is_some() && self.path == other.path {
+        if self.operator == other.operator && self.line.is_some() != other.line.is_some() && self.path == other.path {
             return Some(false);
         }
         // One for both, so that a curve which is a side of both has the same chords in both. A power of two, so
@@ -426,6 +429,19 @@ mod tests {
                 glyph.text.apart = false;
             }
             assert_eq!(overlaps(&glyphs), over, "{x}");
+        }
+    }
+
+    /// A stroke and a fill of one outline are one element when one operator draws both, and overlap when two do.
+    #[test]
+    fn a_stroke_and_a_fill_of_two_operators_overlap() {
+        let line = StrokeProps { line_width: 2.0, ..StrokeProps::default() };
+        for (operator, over) in [(1, false), (2, true)] {
+            let mut glyphs = [Some(line.clone()), None].map(|stroke| glyph(square(0.0, 0.0, 10.0), stroke));
+            for (glyph, operator) in glyphs.iter_mut().zip([1, operator]) {
+                glyph.text.operator = operator;
+            }
+            assert_eq!(overlaps(&glyphs), over, "{operator}");
         }
     }
 
