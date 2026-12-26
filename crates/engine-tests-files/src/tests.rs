@@ -56,6 +56,7 @@ mod linkwatch;
 mod lossy_exports;
 mod missing_links;
 mod nativefile;
+mod nested_symbol_images;
 mod newdoc;
 mod newtype;
 mod overprint;
