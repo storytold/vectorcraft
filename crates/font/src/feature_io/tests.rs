@@ -4,6 +4,21 @@ fn mapped() -> BTreeSet<char> {
     "ABCVToaﬁfiÅÄᴀ😀,=कख".chars().collect()
 }
 
+fn classes() -> crate::kerning::KerningClasses {
+    let mut classes = crate::kerning::KerningClasses::default();
+    classes.add_class(true, "A", "AÅ").unwrap();
+    classes
+}
+
+#[test]
+fn a_kerning_block_takes_the_place_of_the_kerning_classes() {
+    let current = Features { kerning_classes: classes(), ..Default::default() };
+    let kerned = import("feature kern { pos A V -80; } kern;", &current, "", &mapped()).unwrap();
+    assert!(kerned.features.kerning_classes.is_empty());
+    let other = import("feature smcp { sub a by uni1D00; } smcp;", &current, "", &mapped()).unwrap();
+    assert_eq!(other.features.kerning_classes, current.kerning_classes);
+}
+
 #[test]
 fn supported_layout_rules_round_trip_using_exported_glyph_names() {
     let features = Features {
@@ -102,6 +117,7 @@ fn export_refuses_layout_settings_the_file_cannot_preserve() {
         Features { base_anchors: "A=top".into(), ..Default::default() },
         Features { mark_anchors: "A=top".into(), ..Default::default() },
         Features { ligature_carets: "ﬁ=100".into(), ..Default::default() },
+        Features { kerning_classes: classes(), ..Default::default() },
     ] {
         assert!(export(&features, "", &mapped()).unwrap_err().contains("does not yet support"));
     }

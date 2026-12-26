@@ -36,6 +36,7 @@ pub(crate) mod add_art;
 pub(crate) mod auto_kern;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
+mod kerning_classes;
 mod letter_grid;
 mod live_preview;
 mod master_view;
@@ -324,6 +325,8 @@ pub(crate) struct Studio {
     kern_right: String,
     #[serde(skip)]
     kern_delta: i16,
+    #[serde(skip)]
+    kerning_classes: kerning_classes::State,
     #[serde(skip)]
     palette_notice: Option<(bool, String)>,
     #[serde(skip)]
@@ -2348,7 +2351,9 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
         }
         let Some((left, right)) = studio.pair else { return };
         let index = pairs.iter().position(|&(a, b, _)| a == left && b == right);
-        let mut delta = index.map_or(0, |i| pairs[i].2);
+        // A pair without an adjustment of its own has that of its classes.
+        let by_class = || studio.features.kerning_classes.adjustment(left, right);
+        let mut delta = index.map(|i| pairs[i].2).or_else(by_class).unwrap_or(0);
         // Each pair has a field of its own, so a number being typed is not carried to another pair.
         let edited = ui.push_id((left, right), |ui| captioned_number(ui, tr("Kerning adjustment in font units"), &mut delta, i16::MIN..=i16::MAX));
         if edited.inner {
@@ -5701,6 +5706,10 @@ mod tests {
         studio.features.preview_width = 90;
         studio.features.slant_axis = true;
         studio.features.glyph_metrics.insert('A', GlyphMetrics { advance: 600, left_bearing: 20 });
+        let classes = &mut studio.features.kerning_classes;
+        classes.add_class(true, "Round", "A").unwrap();
+        classes.add_class(false, "Flat", "A").unwrap();
+        classes.pairs.push(vectorcraft_engine::font_export::PairAdjustment { left: "Round".into(), right: "Flat".into(), amount: -10 });
         drop(app);
         panel.frame();
         type TabControls = (&'static str, &'static [&'static str], &'static [&'static str], &'static [&'static str], &'static [&'static str]);
@@ -5759,7 +5768,7 @@ mod tests {
             ),
             (
                 "Kerning",
-                &["Edit kerning pairs", "Apply kerning to groups"],
+                &["Edit kerning pairs", "Apply kerning to groups", "Kerning classes"],
                 &[],
                 &[
                     "Target gap",
@@ -5769,6 +5778,18 @@ mod tests {
                     "Left characters",
                     "Right characters",
                     "Set all combinations",
+                    "Class side",
+                    "Class name",
+                    "Class characters",
+                    "Set class",
+                    "Edit class First character: Round",
+                    "Remove class Second character: Flat",
+                    "First class",
+                    "Second class",
+                    "Class kerning in font units",
+                    "Set class kerning",
+                    "Kerning Round, Flat",
+                    "Remove class kerning Round, Flat",
                 ],
                 &["Target gap", "Kerning adjustment in font units"],
             ),

@@ -408,15 +408,16 @@ fn add_positioning(
     font: &mut FontBuilder<'_>,
     ids: &BTreeMap<char, u16>,
     input: &str,
-    anchors: &crate::components::Anchors,
+    plan: &crate::opentype::Plan,
     mut gdef: Option<Gdef>,
 ) -> Result<(), String> {
     use write_fonts::tables::{
-        gpos::{Gpos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
+        gpos::{Gpos, PairPos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
         layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
     };
     use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
+    let anchors = &plan.anchors;
     let positions_marks = anchors.positions_marks();
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     for (a, b, value) in parse_pairs(input)? {
@@ -430,6 +431,8 @@ fn add_positioning(
     }
     let mut features = Vec::new();
     let mut lookups = Vec::new();
+    // A shaper takes the first subtable that has the pair, so the individual pairs come before the classes.
+    let mut subtables: Vec<PairPos> = Vec::new();
     if !pairs.is_empty() {
         let n = pairs.len() as u16;
         let power = n.ilog2() as u16;
@@ -444,12 +447,15 @@ fn add_positioning(
                 ValueRecord::default(),
             ));
         }
-        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
         let coverage = sets.keys().copied().collect();
-        let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
-        lookups.push(PositionLookup::Pair(Lookup::new(flags, vec![pos.into()])));
-        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
+        subtables.push(PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect()).into());
         font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
+    }
+    subtables.extend(plan.kerning_classes.positioning(ids)?.map(PairPos::from));
+    if !subtables.is_empty() {
+        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        lookups.push(PositionLookup::Pair(Lookup::new(flags, subtables)));
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
     }
     if let Some((lookup, classes)) = anchors.positioning(ids) {
         features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
@@ -498,7 +504,7 @@ pub fn validate_named_glyph_names<'a>(nominal: impl IntoIterator<Item = char>, n
     Ok(())
 }
 
-/// Checks the glyphs and the kerning pairs, as [`validate_settings`] does without a family name.
+/// Checks the glyphs, the kerning pairs and the kerning classes, as [`validate_settings`] does without a family name.
 pub fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), String> {
     if (letters.is_empty() && letters.named_glyphs.is_empty()) || letters.len() + letters.named_glyphs.len() > MAX_MAPPED_GLYPHS {
         return Err(GLYPH_LIMIT_ERROR.into());
@@ -516,9 +522,10 @@ pub fn validate_layout_settings(letters: &Letters, pairs: &str) -> Result<(), St
             return Err(format!("Use a glyph advance within 16,000 font units.\n{name}"));
         }
     }
+    letters.plan.kerning_classes.check_glyphs(letters)?;
     if !pairs.trim().is_empty() {
         let ids = letters.keys().enumerate().map(|(i, &c)| (c, i as u16 + 2)).collect();
-        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan.anchors, None)?;
+        add_positioning(&mut FontBuilder::new(), &ids, pairs, &letters.plan, None)?;
     }
     Ok(())
 }
@@ -769,7 +776,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let avg = metrics.iter().map(|m| u32::from(m.advance)).sum::<u32>() / u32::from(count);
     let ranges = unicode_ranges(ids.keys().copied().chain(['\u{a0}']));
     let code_pages = windows_code_pages(&ids);
-    let kern_context = if pairs.trim().is_empty() { 1 } else { 2 };
+    let kern_context = if pairs.trim().is_empty() && letters.plan.kerning_classes.pairs.is_empty() { 1 } else { 2 };
     let typographic = authored.has_typographic_override();
     let extended = typographic || authored.cap_height.is_some() || authored.x_height.is_some();
     if typographic {
@@ -838,7 +845,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
-    add_positioning(&mut font, &ids, pairs, &letters.plan.anchors, gdef)?;
+    add_positioning(&mut font, &ids, pairs, &letters.plan, gdef)?;
     let bytes = font.build();
     ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     Ok(bytes)

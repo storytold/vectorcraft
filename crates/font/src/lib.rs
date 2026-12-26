@@ -6,6 +6,7 @@
 //! - [`gradients`]: the gradients of color layers
 //! - [`formats`]: the file formats
 //! - [`feature_io`]: feature files
+//! - [`kerning`]: kerning between classes of glyphs
 //! - [`metadata`]: the names and links in a font
 //! - [`spacing`]: automatic margins and kerning suggestions
 //!
@@ -18,6 +19,7 @@ pub mod design;
 pub mod feature_io;
 pub mod formats;
 pub mod gradients;
+pub mod kerning;
 pub mod metadata;
 pub mod opentype;
 pub mod spacing;

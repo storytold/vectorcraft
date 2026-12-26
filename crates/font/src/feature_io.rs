@@ -11,7 +11,7 @@ use write_fonts::types::Tag as FontTag;
 
 /// The settings of a font after a feature file was read into them.
 pub struct LayoutFields {
-    /// The settings before, with the feature blocks that the file has replaced.
+    /// The settings before, with the feature blocks that the file has replaced. A kerning block clears the kerning classes.
     pub features: Features,
     /// The kerning pairs: those of the file, or the ones before when it has no kerning block.
     pub pairs: String,
@@ -147,6 +147,8 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
         if tag == "kern" {
             crate::design::parse_pairs(&text)?;
             result.pairs = text;
+            // The block is all the kerning of the file, so class adjustments do not add to it.
+            result.features.kerning_classes = Default::default();
             continue;
         }
         rules(&text)?;
@@ -204,6 +206,9 @@ pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Resu
         || !features.ligature_carets.trim().is_empty()
     {
         return Err("Feature-file export does not yet support fraction contexts, mark anchors or ligature carets.".into());
+    }
+    if !features.kerning_classes.is_empty() {
+        return Err("Feature-file export does not yet support kerning classes.".into());
     }
     let mut blocks = Vec::new();
     for (tag, text) in [("liga", &features.ligatures), ("salt", &features.alternates), ("smcp", &features.small_caps), ("calt", &features.contextual)]
