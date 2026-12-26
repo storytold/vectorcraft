@@ -29,7 +29,7 @@ use craft::suite_account::{Keychain, Store, TokenStore};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
-use craft::ui::dialog::{DialogHost, DialogId, DialogResult};
+use craft::ui::dialog::{DialogHost, DialogId, DialogResult, PromptChoice, StandardPrompt};
 use craft::ui::display::{Divider, Shade, Text};
 use egui::{Context, Ui};
 use sha2::{Digest as _, Sha256};
@@ -384,6 +384,8 @@ struct SigningOut {
     shown: Option<String>,
     /// The sign-in a try before this one was about.
     tried: Option<SavedSignIn>,
+    /// The person asked the job to remove the descriptions, too.
+    forget: bool,
 }
 
 /// A place that shows the account: the Preferences page, the Generate Image panel or the ArtCraft Library panel.
@@ -431,6 +433,8 @@ pub struct Runtime {
     panel: Seen,
     /// The account another Craft app signed in to, while the page says so.
     from_other_app: Option<String>,
+    /// The question whether to use another account while a picture is being made.
+    switching: Option<DialogId>,
     sign_in: Option<SignIn>,
     sign_out: Option<SigningOut>,
     /// Sessions ArtCraft still accepts, and whether the person was told since the last one came.
@@ -470,6 +474,7 @@ impl Default for Runtime {
             page: Seen::default(),
             panel: Seen::default(),
             from_other_app: None,
+            switching: None,
             sign_in: None,
             sign_out: None,
             left_open: Vec::new(),
@@ -1053,6 +1058,9 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
         }
         News::SignedOut => {
             remember(app, String::new());
+            if app.artcraft_account.sign_out.as_ref().is_some_and(|out| out.job == Some(job) && out.forget) {
+                crate::artcraft_generate::forget_description(app);
+            }
             let runtime = &mut app.artcraft_account;
             runtime.read = None;
             runtime.failures = 0;
@@ -1198,6 +1206,7 @@ fn settle(app: &mut VectorcraftApp, nested: Option<&mut DialogHost>) {
     runtime.sign_in.take_if(|sign_in| sign_in.dialog.is_some_and(|id| !open(id)));
     runtime.sign_out.take_if(|out| out.job.is_none() && !open(out.dialog));
     runtime.ending.take_if(|ending| ending.job.is_none() && !open(ending.dialog));
+    runtime.switching.take_if(|id| !open(*id));
     if runtime.copied.is_some() && runtime.sign_in.as_ref().is_none_or(|sign_in| sign_in.link.is_none()) {
         clear_copied_link(app);
     }
@@ -1276,6 +1285,15 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
 /// what automation presses, apart from a press that cancels.
 pub(crate) fn answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context) {
     app.artcraft_account.viewport = Some(ctx.viewport_id());
+    if let Some(id) = app.artcraft_account.switching
+        && let Some(answer) = nested.take_by_id::<StandardPrompt>(id)
+    {
+        app.artcraft_account.switching = None;
+        // Unlike the account's dialogs, this one also takes a press of automation.
+        if answer.ok().is_some_and(|answer| answer.choice == PromptChoice::Proceed) && by_person(app) {
+            begin_sign_in(app, nested, ctx, true);
+        }
+    }
     sign_in_answers(app, nested, ctx);
     let Some(host) = app.services.artcraft.clone() else { return };
     let runtime = &mut app.artcraft_account;
@@ -1322,6 +1340,7 @@ pub(crate) fn answers(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &C
         runtime.finishing.insert(job);
         if let Some(out) = &mut runtime.sign_out {
             out.job = Some(job);
+            out.forget = forget;
         }
     }
     if help {
@@ -1494,14 +1513,27 @@ fn act(app: &mut VectorcraftApp, nested: &mut DialogHost, ctx: &Context, install
     }
     match action {
         AccountAction::SignIn => begin_sign_in(app, nested, ctx, false),
+        AccountAction::UseAnother if crate::artcraft_generate::unfinished(app).0 => {
+            if app.artcraft_account.switching.is_none() {
+                let question = StandardPrompt::custom(tl!("Use another ArtCraft account?"))
+                    .paragraph(tl!(
+                        "A picture is still being made. If ArtCraft has the request, the picture will finish, and you can get it after you sign in to this account again. A request that has not gone out is stopped."
+                    ))
+                    .button(PromptChoice::Proceed, tl!("Continue"))
+                    .button(PromptChoice::Cancel, tl!("Cancel"))
+                    .instance("artcraft-use-another");
+                app.artcraft_account.switching = Some(nested.open(question));
+            }
+        }
         AccountAction::UseAnother => begin_sign_in(app, nested, ctx, true),
         AccountAction::SignOut => {
             if app.artcraft_account.sign_out.is_none() {
-                let (running, not_private) = crate::artcraft_generate::unfinished(app);
-                let dialog = SignOutDialog::new(crate::os_window::name(), installation).picture_running(running).not_private(not_private > 0);
+                let running = crate::artcraft_generate::unfinished(app).0;
+                let visible = crate::artcraft_generate::leaves_visible(app);
+                let dialog = SignOutDialog::new(crate::os_window::name(), installation).picture_running(running).not_private(visible);
                 let dialog = nested.open(dialog);
                 let shown = app.artcraft_account.shown.clone();
-                app.artcraft_account.sign_out = Some(SigningOut { dialog, job: None, shown, tried: None });
+                app.artcraft_account.sign_out = Some(SigningOut { dialog, job: None, shown, tried: None, forget: false });
             }
         }
         AccountAction::Refresh | AccountAction::TryAgain => start_reading(app, ctx, true),

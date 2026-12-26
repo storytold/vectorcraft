@@ -29,7 +29,9 @@ pub use desktop::Runtime;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use desktop::tests::open_sample;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use desktop::{asks_to_quit, finishing, forbid, forget_pictures, hides, permission, pump, tick, turn_off, unfinished};
+pub(crate) use desktop::{
+    asks_to_quit, finishing, forbid, forget_description, forget_pictures, hides, leaves_visible, permission, pump, tick, turn_off, unfinished,
+};
 
 /// The panel's id.
 pub const ID: &str = "generateImage";
