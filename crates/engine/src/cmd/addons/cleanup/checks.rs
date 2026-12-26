@@ -284,12 +284,12 @@ fn same_art(a: &NodeKind, b: &NodeKind) -> bool {
             let ([a0, a1, a2, a3, ax, ay], [b0, b1, b2, b3, bx, by]) = (a.xf.as_coeffs(), b.xf.as_coeffs());
             [a0, a1, a2, a3] == [b0, b1, b2, b3] && (ax - bx).hypot(ay - by) <= DOUBLED_TYPE && {
                 // `b` placed on `a`, with `a`'s layout caches (they are in document space).
-                let mut moved = (**b).clone();
+                let mut moved = b.without_new_type();
                 moved.xf = a.xf;
                 moved.cached_bounds = a.cached_bounds;
                 moved.cached_baselines.clone_from(&a.cached_baselines);
                 moved.cached_ink = a.cached_ink;
-                **a == moved
+                a.without_new_type() == moved
             }
         }
         _ => false,

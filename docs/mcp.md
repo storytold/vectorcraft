@@ -25341,10 +25341,12 @@ back to `[Normal Character Style]` with the `charAttrs` of `[Normal Paragraph St
 `glyphAlternate` are refused, naming the key.
 
 It returns `{attrs, warning?}`: `attrs` holds the settings chosen, by the names `charStyle.new` takes, without a value that
-those two styles gave already when it was chosen. A setting in it stays when one of the styles later gives the same value
-and other settings are chosen, until another value is chosen for it or `reset` clears it. `warning` names a font or style
-that is not available. Each document keeps its own settings until it closes. They are not saved and record no undo step.
-A plug-in may not call the command.
+new type had already when it was chosen. A `language` that new type had from Preferences › Hyphenation, and a `charAlign`
+that it had from a Japanese interface, are kept when chosen, and are overrides of the type made with them. English: USA
+is not kept when that preference is English: USA: it is the default language, and a style that sets a language replaces
+it, as it replaces other attributes at their defaults. A setting in it stays when one of the styles later gives the same value and other settings are chosen, until another value is chosen
+for it or `reset` clears it. `warning` names a font or style that is not available. Each document keeps its own
+settings until it closes. They are not saved and record no undo step. A plug-in may not call the command.
 
 `text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
 `font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
@@ -25364,7 +25366,13 @@ box top-to-top leading (`leadingModel: "emBoxTop"`) and em box centre character 
 in other languages it starts on the Roman baseline (#432). This covers the Type tools,
 `text.create` and `text.createInPath`, which also take `leadingModel` and `charAlign` to choose, and `paraStyle.new` /
 `charStyle.new` made with no `attrs` and no text selected. The values used are kept in the journal, so a replay sets the
-same in any language. Saved documents keep what they say, and imported text (PDF, SVG, DXF…) keeps the Roman baseline.
+same in any language. A `charAlign` that nobody chose gives way to that of a paragraph or character style;
+`charAlignFromInterface: true` makes a given `charAlign` such a one, as the journal does, and `false` with no `charAlign`
+makes the interface's alignment the type's own. New type gets the `charAlign` given, `"romanBaseline"` too, even when a
+redefined Normal style sets another; it is then an override, which a paragraph style applied later keeps. Where the type's
+styles set no `charAlign`, the Roman baseline is the default, and a style applied or changed later replaces it, also when
+it was given, as it replaces other attributes at their defaults. Saved documents keep what they say, and
+imported text (PDF, SVG, DXF…) keeps the Roman baseline.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.create","params":{"x":40,"y":60,"text":"雅楽","leadingModel":"emBoxTop","charAlign":"emBoxCenter"}}}
@@ -25578,7 +25586,13 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   characters to the value that their old style gives counts as the style's and takes the new value. With `clearOverrides`,
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
-  styles.
+  styles. So do one that still has the default language of Preferences › Hyphenation and one that still has the
+  Character Alignment of a Japanese interface that it was made with: a style's value replaces it. It comes back when a
+  changed style, another paragraph style or `clearOverrides` leaves the attribute unset. A character style that
+  does not set it, applied without `clearOverrides`, and a deleted style leave the characters as they are, as with the
+  other attributes. A document keeps which characters have such a value; setting the attribute on them, to the same
+  value too, makes it their own. A language that is the document's follows the styles also when it was set, and so does
+  English: USA, the default language, where no style sets a language.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.

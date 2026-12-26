@@ -751,6 +751,18 @@ fn type_layer_keeps_fractional_widths_off() {
     assert!(engine.windows(needle.len()).any(|w| w == needle), "whole-point advances, as the pixels are drawn");
 }
 
+/// The language type was made with, which a style replaced, is no part of its look.
+#[test]
+fn type_made_in_another_language_is_a_type_layer_once_a_style_replaced_it() {
+    use vectorcraft_doc::text::NewTypeDefaults;
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let made = NewTypeDefaults { language: Some("de"), char_align: None };
+    let t = type_node(&mut b, (10.0, 30.0), "Styled", |t| t.runs[0].style.new_type = made);
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    assert_eq!(parse(&file).records.iter().filter(|r| r.type_tool.is_some()).count(), 1);
+}
+
 #[test]
 fn type_layer_keeps_the_anti_aliasing_method() {
     use vectorcraft_doc::text::TypeAntiAlias;

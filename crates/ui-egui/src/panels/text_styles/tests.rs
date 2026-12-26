@@ -194,6 +194,36 @@ fn auto_leading_style_marks_only_real_overrides() {
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
 }
 
+/// The default language and the alignment of a Japanese interface that type was made with are no
+/// overrides, without and with a paragraph style that sets character attributes. The same values set
+/// by hand are.
+#[test]
+fn a_language_and_alignment_nobody_set_are_no_overrides() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.session.prefs.hyphenation_language = "German".into();
+    app.session.prefs.interface_language = "ja".into();
+    assert!(app.session.japanese_interface());
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let language = (json!({"language": null}), json!({"language": "de"}));
+    let align = (json!({"charAlign": "romanBaseline"}), json!({"charAlign": "emBoxCenter"}));
+    for (attrs, by_hand) in [language, align] {
+        let style = textstyles::StyleAttrs { attrs: attrs.as_object().unwrap().clone(), ..Default::default() };
+        assert!(!has_overrides(&app, Kind::Char, &style), "{attrs}");
+        app.run("text.setFormat", by_hand).unwrap();
+        assert!(has_overrides(&app, Kind::Char, &style), "{attrs} set by hand");
+        app.run("edit.undo", json!({})).unwrap();
+    }
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"language": "fr", "charAlign": "icfTop"}})).unwrap();
+    let normal = textstyles::StyleAttrs { attrs: [("language".to_string(), Value::Null)].into_iter().collect(), ..Default::default() };
+    assert!(!has_overrides(&app, Kind::Char, &normal), "beside a paragraph style with character attributes");
+    app.run("paraStyle.apply", json!({"name": "Body"})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Body"));
+    app.run("text.setFormat", json!({"language": "de"})).unwrap();
+    assert!(overridden(&mut app, Kind::Para, "Body"));
+}
+
 /// Type in a style whose file stores a size as a whole number shows no override until its size
 /// changes.
 #[test]

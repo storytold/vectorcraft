@@ -118,6 +118,8 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         language,
         glyph_alternate,
         glyph_form: _,
+        // Where the language and Character Alignment came from, not how the characters look.
+        new_type: _,
         fill,
         stroke,
         stroke_width,

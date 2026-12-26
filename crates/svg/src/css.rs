@@ -798,7 +798,8 @@ impl Rules<'_> {
         let fitted = vectorcraft_text::drawn(t);
         let t = &*fitted;
         let st = t.first_style();
-        if t.runs.iter().any(|r| r.style != st) {
+        // The values type was made with ([`CharStyle::new_type`]) are no part of its look.
+        if t.runs.iter().any(|r| CharStyle { new_type: st.new_type, ..r.style.clone() } != st) {
             self.warn("type with several character styles is written in its first one");
         }
         let face = FaceNames::of(&st);

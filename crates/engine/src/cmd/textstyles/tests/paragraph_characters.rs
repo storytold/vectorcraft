@@ -407,6 +407,328 @@ fn a_redefined_normal_paragraph_style_leaves_out_what_new_type_gets_without_a_st
     assert_eq!(given(&s, "Body")["language"], json!("de"));
 }
 
+/// The language and Character Alignment of the first run of type object `id`.
+fn language_and_align(s: &Session, id: u64) -> (Option<String>, vectorcraft_doc::CharAlign) {
+    let style = runs(s, id)[0].style.clone();
+    (style.language, style.char_align)
+}
+
+/// A document made with German as the default language in a Japanese interface: new type "One two",
+/// and paragraph style Body (French, aligned to the ICF box top).
+fn german_japanese_session() -> (Session, u64) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.prefs.hyphenation_language = "German".into();
+    s.ui_language = Some("ja".into());
+    let body = json!({"name": "Body", "attrs": {}, "charAttrs": {"language": "fr", "charAlign": "icfTop"}});
+    s.execute("paraStyle.new", &body).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "One two"})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(language_and_align(&s, id), made_with());
+    (s, id)
+}
+
+/// What new type of [`german_japanese_session`] has.
+fn made_with() -> (Option<String>, vectorcraft_doc::CharAlign) {
+    (Some("de".into()), vectorcraft_doc::CharAlign::EmBoxCenter)
+}
+
+/// What Body of [`german_japanese_session`] gives.
+fn body_gives() -> (Option<String>, vectorcraft_doc::CharAlign) {
+    (Some("fr".into()), vectorcraft_doc::CharAlign::IcfTop)
+}
+
+/// The default language of the preferences and the alignment of a Japanese interface are not
+/// overrides: a paragraph style's replace them, on type on a path too, and a style without them gives
+/// them back, also after the preference and the interface changed. Undo restores them.
+#[test]
+fn a_paragraph_style_replaces_the_language_and_alignment_nobody_set() {
+    let (mut s, id) = german_japanese_session();
+    let path = s.execute("path.create", &json!({"d": "M 10 200 L 400 200"})).unwrap()["id"].clone();
+    let on_path = json!({"path": path, "mode": "onPath", "text": "Along"});
+    let on_path = s.execute("text.createInPath", &on_path).unwrap()["id"].as_u64().unwrap();
+    for id in [id, on_path] {
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        assert_eq!(language_and_align(&s, id), body_gives());
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(language_and_align(&s, on_path), made_with());
+    s.prefs.hyphenation_language = "Turkish".into();
+    s.ui_language = Some("en".into());
+    s.execute("paraStyle.apply", &json!({"name": NORMAL_PARA, "id": id})).unwrap();
+    assert_eq!(language_and_align(&s, id), made_with());
+}
+
+/// A language and an alignment set by hand stay when a paragraph style is applied, also when they are
+/// the ones that the type was made with. Clear Overrides gives the style's.
+#[test]
+fn a_language_and_alignment_set_by_hand_are_overrides() {
+    for (language, align) in [("de", vectorcraft_doc::CharAlign::EmBoxCenter), ("tr", vectorcraft_doc::CharAlign::EmBoxTop)] {
+        for ranged in [false, true] {
+            let (mut s, id) = german_japanese_session();
+            if ranged {
+                let set = json!({"id": id, "start": 0, "end": 7, "language": language, "charAlign": align});
+                s.execute("text.setRangeStyle", &set).unwrap();
+            } else {
+                s.execute("text.setFormat", &json!({"ids": [id], "language": language, "charAlign": align})).unwrap();
+            }
+            s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+            assert_eq!(language_and_align(&s, id), (Some(language.to_string()), align), "ranged: {ranged}");
+            s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "clearOverrides": true})).unwrap();
+            assert_eq!(language_and_align(&s, id), body_gives(), "ranged: {ranged}");
+        }
+    }
+}
+
+/// The language and the alignment chosen for new type with no type selected are overrides, also when
+/// new type has the same ones from the preferences and the interface. They stay when another setting
+/// is chosen. A setting chosen alone leaves them to the styles, and `reset` does again.
+#[test]
+fn a_language_and_alignment_chosen_for_new_type_are_overrides() {
+    let (mut s, _) = german_japanese_session();
+    let choose = |s: &mut Session, p: Value| s.execute("text.newTypeStyle", &p).unwrap()["attrs"].clone();
+    // New type on a path and as point type, made with `attrs`, once Body is applied to it.
+    let styled = |s: &mut Session, attrs: &Value, clear: bool| {
+        let path = s.execute("path.create", &json!({"d": "M 10 200 L 400 200"})).unwrap()["id"].clone();
+        let on_path = json!({"path": path, "mode": "onPath", "text": "Along", "attrs": attrs});
+        let point = json!({"x": 10, "y": 90, "text": "Point", "attrs": attrs});
+        [("text.createInPath", on_path), ("text.create", point)].map(|(command, p)| {
+            let id = s.execute(command, &p).unwrap()["id"].as_u64().unwrap();
+            assert_eq!(language_and_align(s, id), made_with(), "{command}");
+            s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "clearOverrides": clear})).unwrap();
+            language_and_align(s, id)
+        })
+    };
+    let tracking = choose(&mut s, json!({"tracking": 50}));
+    assert_eq!(tracking, json!({"tracking": 50.0}));
+    assert_eq!(styled(&mut s, &tracking, false), [body_gives(), body_gives()]);
+
+    let chosen = json!({"language": "de", "charAlign": "emBoxCenter"});
+    assert_eq!(choose(&mut s, json!({"reset": true, "language": "German", "charAlign": "emBoxCenter"})), chosen);
+    assert_eq!(choose(&mut s, json!({"tracking": 50})), json!({"language": "de", "charAlign": "emBoxCenter", "tracking": 50.0}));
+    assert_eq!(styled(&mut s, &chosen, false), [made_with(), made_with()]);
+    assert_eq!(styled(&mut s, &chosen, true), [body_gives(), body_gives()]);
+    // One of them alone leaves the other to the style.
+    let language = choose(&mut s, json!({"reset": true, "language": "de"}));
+    assert_eq!(language, json!({"language": "de"}));
+    let mixed = (made_with().0, body_gives().1);
+    assert_eq!(styled(&mut s, &language, false), [mixed.clone(), mixed]);
+    assert_eq!(choose(&mut s, json!({"reset": true})), json!({}));
+
+    // What [Normal Paragraph Style] gives is a style's own, so choosing it keeps nothing.
+    s.execute("paraStyle.setAttrs", &json!({"name": NORMAL_PARA, "charAttrs": chosen})).unwrap();
+    assert_eq!(choose(&mut s, chosen), json!({}));
+}
+
+/// English: USA is the default language, so it follows a style like any attribute at its default,
+/// also when it was chosen for new type or set on the type.
+#[test]
+fn english_usa_follows_a_style_whoever_set_it() {
+    let (mut s, _) = german_japanese_session();
+    s.prefs.hyphenation_language = "English: USA".into();
+    let chosen = s.execute("text.newTypeStyle", &json!({"language": "en-US"})).unwrap()["attrs"].clone();
+    assert_eq!(chosen, json!({}));
+    for set in [false, true] {
+        let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Three", "attrs": chosen})).unwrap()["id"].as_u64().unwrap();
+        if set {
+            s.execute("text.setFormat", &json!({"ids": [id], "language": "en-US"})).unwrap();
+        }
+        assert_eq!(language_and_align(&s, id).0, None, "set: {set}");
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        assert_eq!(language_and_align(&s, id).0, body_gives().0, "set: {set}");
+    }
+}
+
+/// A language set on a part of the type, then on all of it, leaves one run: nothing keeps the parts
+/// apart anymore. So does a size set on all of the type. Setting on all of it what it has joins
+/// nothing and is no undo step.
+#[test]
+fn setting_all_of_the_type_joins_the_runs_it_makes_equal() {
+    let texts = |s: &Session, id: u64| runs(s, id).into_iter().map(|r| r.text).collect::<Vec<_>>();
+    for (part, command, whole) in
+        [(json!({"language": "de"}), "text.setFormat", json!({"language": "de"})), (json!({"size": 30.0}), "text.setStyle", json!({"size": 20.0}))]
+    {
+        let (mut s, id) = german_japanese_session();
+        let mut set = json!({"id": id, "start": 0, "end": 3});
+        set.as_object_mut().unwrap().extend(part.as_object().unwrap().clone());
+        s.execute("text.setRangeStyle", &set).unwrap();
+        assert_eq!(texts(&s, id), ["One", " two"], "{part}");
+        let mut all = json!({"ids": [id]});
+        all.as_object_mut().unwrap().extend(whole.as_object().unwrap().clone());
+        s.execute(command, &all).unwrap();
+        assert_eq!(texts(&s, id), ["One two"], "{whole}");
+        // Two equal runs, as a file can have them.
+        let first = runs(&s, id)[0].clone();
+        let two = ["One", " two"].map(|text| vectorcraft_doc::TextRun { text: text.into(), ..first.clone() });
+        let t = text_mut(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), NodeId(id)).unwrap();
+        t.runs = two.to_vec();
+        refresh_bounds(t);
+        let steps = undo_len(&s);
+        s.execute(command, &all).unwrap();
+        assert_eq!((texts(&s, id), undo_len(&s)), (vec!["One".to_string(), " two".into()], steps), "{whole}");
+    }
+}
+
+/// A saved file keeps which type has values that nobody set. In a file without that record, a
+/// language that is not the document's is an override.
+#[test]
+fn a_reopened_document_keeps_what_nobody_set() {
+    let (mut s, made) = german_japanese_session();
+    let by_hand = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "By hand"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [by_hand], "language": "de", "charAlign": "emBoxCenter"})).unwrap();
+    let saved = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    let mut unmarked = Document::clone(&s.doc().unwrap().doc);
+    for r in &mut text_mut(&mut unmarked, NodeId(made)).unwrap().runs {
+        r.style.new_type = Default::default();
+    }
+    for (file, of_made) in [(saved, body_gives()), (vectorcraft_format::save_file(&unmarked), made_with())] {
+        let mut s = Session::new();
+        s.add_document(vectorcraft_format::load(&file).unwrap(), None);
+        s.execute("paraStyle.apply", &json!({"name": "Body", "ids": [made, by_hand]})).unwrap();
+        assert_eq!([made, by_hand].map(|id| language_and_align(&s, id)), [of_made, made_with()]);
+    }
+}
+
+/// A character style, applied or redefined, and a redefined Normal style replace the language and
+/// alignment that nobody set. They come back when a redefined style no longer sets them, and with
+/// Clear Overrides. A style applied without it leaves them as the other attributes it does not set.
+#[test]
+fn a_character_style_replaces_the_language_and_alignment_nobody_set() {
+    let (mut s, id) = german_japanese_session();
+    let given = json!({"language": "fr", "charAlign": "icfTop"});
+    let define = |s: &mut Session, name: &str, attrs: Value| {
+        s.execute("charStyle.setAttrs", &json!({"name": name, "attrs": attrs})).unwrap();
+        language_and_align(s, id)
+    };
+    assert_eq!(define(&mut s, NORMAL_CHAR, given.clone()), body_gives());
+    assert_eq!(define(&mut s, NORMAL_CHAR, json!({})), made_with());
+    s.execute("charStyle.new", &json!({"name": "Emphasis", "attrs": {"tracking": 50.0}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Emphasis", "id": id})).unwrap();
+    assert_eq!(language_and_align(&s, id), made_with());
+    assert_eq!(define(&mut s, "Emphasis", given.clone()), body_gives());
+    assert_eq!(define(&mut s, "Emphasis", json!({"tracking": 20.0})), made_with());
+    s.execute("text.setStyle", &json!({"ids": [id], "tracking": 70.0})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Emphasis", "id": id, "clearOverrides": true})).unwrap();
+    assert_eq!(language_and_align(&s, id), made_with());
+    assert_eq!(runs(&s, id)[0].style.tracking, 20.0);
+    assert_eq!(define(&mut s, "Emphasis", given), body_gives());
+    for (clear, look) in [(false, body_gives()), (true, made_with())] {
+        s.execute("charStyle.apply", &json!({"name": NORMAL_CHAR, "id": id, "clearOverrides": clear})).unwrap();
+        assert_eq!(language_and_align(&s, id), look, "clear: {clear}");
+    }
+}
+
+/// A redefined character style or Normal style that sets a language reaches type in the document's
+/// language, and gives that language back when it no longer sets one.
+#[test]
+fn a_redefined_character_style_reaches_type_in_the_documents_language() {
+    for name in [NORMAL_CHAR, "Emphasis"] {
+        let (mut s, id) = session_with_text("One two");
+        s.execute("document.setup", &json!({"language": "German"})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [id], "language": "de"})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Emphasis", "attrs": {"tracking": 50.0}})).unwrap();
+        s.execute("charStyle.apply", &json!({"name": name, "id": id})).unwrap();
+        for (attrs, language) in [(json!({"language": "fr"}), "fr"), (json!({"tracking": 20.0}), "de")] {
+            s.execute("charStyle.setAttrs", &json!({"name": name, "attrs": attrs})).unwrap();
+            assert_eq!(language_and_align(&s, id).0.as_deref(), Some(language), "{name}");
+        }
+    }
+}
+
+/// Clear Overrides leaves type in the document's language where no style sets one.
+#[test]
+fn clearing_character_overrides_keeps_the_documents_language() {
+    let (mut s, id) = session_with_text("One two");
+    s.execute("document.setup", &json!({"language": "German"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "language": "de"})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "tracking": 70.0})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": NORMAL_CHAR, "id": id, "clearOverrides": true})).unwrap();
+    let style = runs(&s, id)[0].style.clone();
+    assert_eq!((style.language.as_deref(), style.tracking), (Some("de"), 0.0));
+}
+
+/// The alignment that a journal notes for new type is still the interface's in a replay, whatever
+/// the interface there; one that the command gave is the type's own. No style sets the record itself.
+#[test]
+fn a_noted_alignment_follows_a_style_in_a_replay() {
+    use vectorcraft_doc::CharAlign::{EmBoxCenter, IcfTop};
+    for (noted, after) in [(true, IcfTop), (false, EmBoxCenter)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"charAlign": "icfTop"}})).unwrap();
+        let mut p = json!({"x": 10, "y": 50, "text": "One two", "charAlign": "emBoxCenter"});
+        if noted {
+            p["charAlignFromInterface"] = json!(true);
+        }
+        let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(language_and_align(&s, id).1, EmBoxCenter);
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        assert_eq!(language_and_align(&s, id).1, after, "noted: {noted}");
+        let refused = s.execute("charStyle.new", &json!({"name": "Mark", "attrs": {"newType": {"language": "de"}}}));
+        assert!(refused.unwrap_err().to_string().contains("unknown attribute `newType`"));
+    }
+}
+
+/// `charAlignFromInterface: false` makes the alignment of a Japanese interface the type's own, also
+/// in a replay of the journal's entry in another interface language. Left out, it follows a style.
+#[test]
+fn the_alignment_of_the_interface_can_be_the_types_own() {
+    use vectorcraft_doc::CharAlign::{EmBoxCenter, IcfTop};
+    for (own, after) in [(false, IcfTop), (true, EmBoxCenter)] {
+        let mut p = json!({"x": 10, "y": 90, "text": "Three"});
+        if own {
+            p["charAlignFromInterface"] = json!(false);
+        }
+        for interface in ["ja", "en"] {
+            let (mut s, _) = german_japanese_session();
+            s.ui_language = Some(interface.into());
+            let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+            p = s.journal.last().unwrap().1.clone();
+            assert_eq!(language_and_align(&s, id).1, EmBoxCenter, "{interface}");
+            s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+            assert_eq!(language_and_align(&s, id).1, after, "own: {own}, {interface}");
+        }
+    }
+}
+
+/// The Roman baseline is the default alignment, so it follows a style also when it was given and
+/// when `charAlignFromInterface` is false.
+#[test]
+fn a_roman_baseline_follows_a_style_whoever_set_it() {
+    use vectorcraft_doc::CharAlign::{IcfTop, RomanBaseline};
+    for set in [json!({}), json!({"charAlignFromInterface": false}), json!({"charAlign": "romanBaseline"})] {
+        let (mut s, _) = german_japanese_session();
+        s.ui_language = Some("en".into());
+        let mut p = json!({"x": 10, "y": 90, "text": "Three"});
+        p.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(language_and_align(&s, id).1, RomanBaseline, "{set}");
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        assert_eq!(language_and_align(&s, id).1, IcfTop, "{set}");
+    }
+}
+
+/// New type gets the Roman baseline it is given, not the alignment of a redefined Normal style. It is
+/// then an override: another paragraph style leaves it, and Clear Overrides gives the style's.
+#[test]
+fn a_given_roman_baseline_wins_over_the_normal_style() {
+    use vectorcraft_doc::CharAlign::{EmBoxTop, IcfTop, RomanBaseline};
+    let (mut s, _) = german_japanese_session();
+    s.execute("paraStyle.edit", &json!({"name": NORMAL_PARA, "to": NORMAL_PARA, "charAttrs": {"charAlign": "emBoxTop"}})).unwrap();
+    let create = |s: &mut Session, set: Value| {
+        let mut p = json!({"x": 10, "y": 90, "text": "Three"});
+        p.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap()
+    };
+    let left_out = create(&mut s, json!({}));
+    assert_eq!(language_and_align(&s, left_out).1, EmBoxTop);
+    let id = create(&mut s, json!({"charAlign": "romanBaseline"}));
+    assert_eq!(language_and_align(&s, id).1, RomanBaseline);
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    assert_eq!(language_and_align(&s, id).1, RomanBaseline);
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "clearOverrides": true})).unwrap();
+    assert_eq!(language_and_align(&s, id).1, IcfTop);
+}
+
 /// Type in a character style that sets a language and a Character Alignment gives a paragraph style
 /// what new type has without that style, from the preferences and the interface too, unless a
 /// paragraph style sets them.

@@ -990,7 +990,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             st.small_caps = v;
         }
         if let Some(v) = char_align {
-            st.char_align = v;
+            st.choose_char_align(v);
         }
         if let Some(v) = char_direction {
             st.char_direction = v;
@@ -1002,7 +1002,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             st.set_glyph_form(v);
         }
         if let Some(v) = &language {
-            st.language.clone_from(v);
+            st.choose_language(v.clone());
         }
         if let Some(v) = flag("proportionalMetrics") {
             st.proportional_metrics = v;
