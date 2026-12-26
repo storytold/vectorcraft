@@ -1578,6 +1578,25 @@ fn revert_layer_leaves_the_settings_of_the_layer_below() {
     }
 }
 
+/// A value that isn't a size, a weight or a style overrides none, and `revert-layer` before it still
+/// leaves what the rules set.
+#[test]
+fn a_font_value_that_is_none_overrides_nothing() {
+    let sheet = "text{font-family:'Source Sans 3'}.r{font-size:20px;font-weight:bold;font-style:italic}";
+    for (style, size, name) in [
+        ("font-size:bogus;font-weight:bogus;font-style:bogus", 20.0, "Bold Italic"),
+        ("font-size:-1px;font-weight:0;font-style:12deg", 20.0, "Bold Italic"),
+        ("font-size:9px;font-size:revert-layer;font-size:bogus", 20.0, "Bold Italic"),
+        ("font-weight:normal;font-weight:revert-layer;font-weight:bogus", 20.0, "Bold Italic"),
+        ("font-style:normal;font-style:revert-layer;font-style:bogus", 20.0, "Bold Italic"),
+        ("font-size:revert-layer;font-weight:revert-layer;font-size:9px;font-weight:normal", 9.0, "Italic"),
+    ] {
+        let d = open(&format!(r#"<style>{sheet}</style><text y="20" class="r" style="{style}">a</text>"#));
+        let st = &only_text(&d).runs[0].style;
+        assert_eq!((st.size, st.font_style.as_str()), (size, name), "{style}");
+    }
+}
+
 /// The `font` shorthand sets the font features and variation settings back to none, with a variable
 /// in it too, and settings after it are kept.
 #[test]
