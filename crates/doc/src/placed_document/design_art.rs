@@ -144,8 +144,9 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
 /// made in the app, the art's box `b` is the 20 × 20 square around the origin that instances are
 /// measured by, and strokes keep their weight.
 fn symbol_instance(art: &Node, b: Rect, d: &mut Document, name: String) -> NodeKind {
-    // A graph fits a design by its box, so a thin one keeps its size. One without a size takes 1 pt.
-    let side_of = |v: f64| if v >= 1e-6 { v } else { 1.0 };
+    // A graph fits a design by its box, so a thin one keeps its size. One without a size that
+    // `GraphDesign::frame` takes gets 1 pt.
+    let side_of = |v: f64| if v > 1e-9 { v } else { 1.0 };
     let (w, h) = (side_of(b.width()), side_of(b.height()));
     let side = 2.0 * SYMBOL_HALF;
     let center = b.center().to_vec2();
@@ -526,14 +527,16 @@ mod tests {
     /// A graph fits the design by the instance's box, so a thin placed document keeps its size.
     #[test]
     fn a_thin_placed_document_keeps_its_box() {
-        let mut d = Document::new(200.0, 200.0);
-        let mut n = placement(&mut d, 7, GraphDesign::MAX_NODES);
-        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
-        p.height = 0.25;
-        let frame = n.geometric_bounds().unwrap();
-        design(&mut d, "Coin", n);
-        let older = saved_for_older_apps(&d);
-        let shown = older.graph_designs[0].art.geometric_bounds().unwrap();
-        assert!((shown.height() - 0.25).abs() < 1e-9 && (shown.y0 - frame.y0).abs() < 1e-9, "{shown:?} for {frame:?}");
+        for height in [0.25, 1e-7] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut n = placement(&mut d, 7, GraphDesign::MAX_NODES);
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+            p.height = height;
+            let frame = n.geometric_bounds().unwrap();
+            design(&mut d, "Coin", n);
+            let older = saved_for_older_apps(&d);
+            let shown = older.graph_designs[0].art.geometric_bounds().unwrap();
+            assert!((shown.height() - height).abs() < 1e-9 && (shown.y0 - frame.y0).abs() < 1e-9, "{shown:?} for {frame:?}");
+        }
     }
 }
