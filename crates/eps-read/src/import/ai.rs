@@ -58,11 +58,11 @@ pub use envelope::DRAWN as ENVELOPE_DRAWN;
 pub use envelope::MAX_COPY_CHECKS;
 pub(crate) use envelope::MAX_DASH_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
+pub(crate) use envelope::{ClipBoxes, MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType, shown_bounds, undrawn};
 pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
     outline as envelope_outline, upright as envelope_upright,
 };
-pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
@@ -83,7 +83,7 @@ pub(crate) use read::with_image_limits;
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list, symbol_art_member,
+    parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_parsed_style, read_style_list, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
