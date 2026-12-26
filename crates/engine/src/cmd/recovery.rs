@@ -2221,7 +2221,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // Linked files are looked for from the document's own folder, else from the file it was read from.
     let links_from = meta.path.clone().or_else(|| meta.links_from.clone());
     let base = super::links::LinkBase::file(links_from.as_deref());
-    let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    let links = super::links::resolve_in_own_colors(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
     let (fonts, looked, font_notes) =
         if s.prefs.load_document_fonts { super::documentfonts::load(&doc, links_from.as_deref()).unwrap_or_default() } else { Default::default() };

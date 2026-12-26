@@ -674,7 +674,7 @@ fn show_body(
         let view = app.view_info();
         let edited = app.session.tool_ime_target(view);
         let focused = ui.ctx().memory(|m| m.focused());
-        let editor = crate::type_editing::show(app, ui);
+        let editor = crate::type_editing::show(app, ui, tool.as_ref().map(|tool| tool.pass.id));
         app.canvas.type_editor = editor;
         // The edit takes the keys of a pass whose focus stays on its editor (`menus::model::last_press`).
         if editor.is_some_and(|id| craft::ui::runtime::focus::has(ui.ctx(), id)) && ui.ctx().memory(|m| m.focused()) == focused {
@@ -695,7 +695,7 @@ fn show_body(
         // the same pass, so the keys of the next frame are the edit's.
         let view = app.view_info();
         if app.session.tool_ime_target(view) != edited {
-            app.canvas.type_editor = crate::type_editing::show(app, ui);
+            app.canvas.type_editor = crate::type_editing::show(app, ui, None);
         }
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
