@@ -299,6 +299,49 @@ fn slices_of_an_overprinting_gradient_along_a_stroke_share_its_inks() {
 }
 
 #[test]
+fn a_diamond_gradient_along_an_overprinting_stroke_uses_only_cyan() {
+    let mut n = square(20.0, 60.0, Paint::None);
+    let gradient = Gradient { kind: GradientKind::Diamond, ..ramp(CYAN, TINT) };
+    n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint, stroke.opacity) = (StrokeGradientMode::Along, true, 1.0);
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains(CYAN_ALONE), "{pdf}");
+    assert!(!pdf.contains("/ColorSpace/DeviceCMYK"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+#[test]
+fn a_gradient_without_stops_along_a_stroke_draws_nothing() {
+    let mut n = square(20.0, 60.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(Gradient { stops: vec![], ..ramp(CYAN, TINT) }), 8.0).into();
+    n.appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, n);
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert!(!pdf.contains("/ShadingType"), "{pdf}");
+}
+
+/// The slices of a cyan ramp keep its ink halfway, so no color of the stroke is separated from RGB.
+#[test]
+fn a_moved_midpoint_along_a_stroke_adds_no_separation_warning() {
+    let mut gradient = ramp(CYAN, TINT);
+    gradient.stops[0].midpoint = 0.25;
+    let mut n = square(20.0, 60.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(text(&r).contains(CYAN_ALONE));
+    assert_eq!(r.warnings, ["gradients along or across strokes are exported as slices of linear gradients"]);
+}
+
+#[test]
 fn flat_cyan_stroke_slices_use_cmyk_when_the_ramp_mixes_cyan_with_rgb_or_spot_ink() {
     for (mode, end, spot) in [(ColorMode::Rgb, Color::rgb(1.0, 0.0, 0.0), false), (ColorMode::Cmyk, YELLOW, true)] {
         let mut d = magenta(mode);

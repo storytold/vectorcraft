@@ -1744,14 +1744,19 @@ impl Exporter<'_> {
         overprint: PaintOverprint,
         page: Rect,
     ) {
-        if self.area_paint(&st.paint, false) && st.path_gradient().is_none() {
+        let path_gradient = st.path_gradient();
+        if self.area_paint(&st.paint, false) && path_gradient.is_none() {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         // The line and its separate arrowheads take the stroke opacity once, as a group.
-        let grouped = matches!(&w.shape, WrittenShape::Fill(outlines) if outlines.len() > 1) && st.path_gradient().is_none() && st.opacity < 1.0;
-        let paint = if grouped && matches!(&st.paint, Paint::Gradient(_)) {
+        let grouped = matches!(&w.shape, WrittenShape::Fill(outlines) if outlines.len() > 1) && path_gradient.is_none() && st.opacity < 1.0;
+        // Slices convert their own pieces of the gradient ([`Self::stroke_slices`]).
+        let sliced = matches!(&w.shape, WrittenShape::Fill(_)) && path_gradient.is_some();
+        let paint = if sliced {
+            None
+        } else if grouped && matches!(&st.paint, Paint::Gradient(_)) {
             let outer_overprint = self.gradient_overprint(true, false);
             let paint = self.paint(s, &st.paint, st.paint_bounds(bounds));
             self.tiles_overprint = outer_overprint;
@@ -1759,7 +1764,14 @@ impl Exporter<'_> {
         } else {
             self.paint(s, &st.paint, st.paint_bounds(bounds))
         };
-        let Some(paint) = paint else { return };
+        // A gradient without stops draws nothing.
+        let blank = match path_gradient {
+            Some(g) if sliced => g.gradient.stops.is_empty(),
+            _ => paint.is_none(),
+        };
+        if blank {
+            return;
+        }
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1786,8 +1798,8 @@ impl Exporter<'_> {
             }
             _ => {}
         }
-        match (&w.shape, st.path_gradient()) {
-            (WrittenShape::Stroke { width }, _) => {
+        match (&w.shape, path_gradient, paint) {
+            (WrittenShape::Stroke { width }, _, Some(paint)) => {
                 let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
                     let mut pat: Vec<f32> = d.pattern.iter().map(|v| *v as f32).collect();
                     if pat.len() % 2 == 1 {
@@ -1818,8 +1830,8 @@ impl Exporter<'_> {
                 };
                 self.draw_stroke(s, (bp, path), written, opaque_paint(&st.paint), page);
             }
-            (WrittenShape::Fill(outlines), Some(g)) => self.stroke_slices(s, (bp, r), st, g, outlines, page),
-            (WrittenShape::Fill(outlines), None) => {
+            (WrittenShape::Fill(outlines), Some(g), _) => self.stroke_slices(s, (bp, r), st, g, outlines, page),
+            (WrittenShape::Fill(outlines), None, Some(paint)) => {
                 if grouped {
                     s.push_opacity(norm(st.opacity));
                     pushes += 1;
@@ -1833,6 +1845,7 @@ impl Exporter<'_> {
                 }
                 s.set_fill(None);
             }
+            (_, _, None) => {}
         }
         for _ in 0..pushes {
             s.pop();

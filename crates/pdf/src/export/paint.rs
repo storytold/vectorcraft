@@ -14,8 +14,8 @@ use super::{
 
 /// The warning for overprinting gradients that knock out.
 pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
-    "some overprinting gradients knock out the process inks below them: ones with RGB or Lab colors, ones in grays alone in an RGB document, ",
-    "contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
+    "some overprinting gradients knock out the process inks below them: ones with colors that are written in RGB or Lab, ",
+    "ones in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
     "ones in a fill or stroke below 100% opacity that are drawn as images or slices ",
     "or in a clipped area, ones in the art of a brush stroke below 100% opacity, ",
     "ones with spot colors that are exported as images or without the spot inks, ",
@@ -548,7 +548,7 @@ impl Exporter<'_> {
     /// sets every process plate, zeros included (ISO 32000-1, 8.6.7), and the plates a DeviceN space
     /// has no colorant for keep the inks below. No stops for one that puts no ink down, which paints
     /// nothing. `None` for a gradient that knocks out, and, with a warning, for one that can't be
-    /// written so: one with RGB or Lab colors, one converted to RGB, one in grays alone in an RGB
+    /// written so: one with colors that are written in RGB or Lab, one in grays alone in an RGB
     /// document, where black ink would show lighter than the grays, one whose colors between two
     /// stops are not mixes of their inks, one drawn as one color, one in the art of a translucent
     /// brush stroke, and any in PDF/A, where the PDF writer refuses the calculator function every
