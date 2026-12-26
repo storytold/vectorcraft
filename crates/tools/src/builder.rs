@@ -89,10 +89,12 @@ pub struct ShapeBuilderOptions {
     pub gap_length: f64,
     /// In Merge Mode, Clicking Stroke Splits the Path (`clickStrokeSplitsPath`, off): in merge mode,
     /// a click on a stroke splits its path into the run under the pointer
-    /// ([`BuilderMap::stroke_at`]) and the rest, and the pointer shows scissors over such a stroke.
+    /// ([`BuilderMap::stroke_at`]) and the rest, and the pointer shows scissors over such a stroke,
+    /// unless the command refuses it ([`GAPS_LIMITED`]).
     pub click_stroke_splits: bool,
     /// Highlight Stroke When Editable (`highlightStroke`, on): with `click_stroke_splits`, the run
-    /// of stroke a click would split is drawn in `stroke_color` while the pointer is over it.
+    /// of stroke a click would split is drawn in `stroke_color` while the pointer is over it. A
+    /// refused one is not.
     pub highlight_stroke: bool,
     /// The color of that highlight (`highlightColor`: `#rrggbb` or a layer color's name; the layer
     /// color Red by default).
@@ -191,7 +193,8 @@ fn swatch_chips(cx: &ToolContext, at: Point, paint: &Paint, last: Option<usize>,
 /// [`BuilderMap::regions_in_marquee`]): they merge, or with Alt they are deleted. Escape during a
 /// drag cancels it. When the gap search passes its work limit, the command refuses every gesture:
 /// nothing highlights, a tooltip over what a click would touch gives the reason ([`GAPS_LIMITED`]),
-/// and so does the status bar after a gesture. Its options are [`ShapeBuilderOptions`].
+/// and so does the status bar after a gesture that touched something. Its options are
+/// [`ShapeBuilderOptions`].
 #[derive(Default)]
 pub struct ShapeBuilderTool {
     cache: RegionCache,
@@ -399,10 +402,13 @@ impl ShapeBuilderTool {
         }
     }
 
-    /// Would the command refuse what the pointer is over, or what the drag has touched, because the
-    /// map's gap search passed its work limit? Not over a map that an option change put away.
+    /// Would the command refuse what the pointer is over, or what the drag has touched (or, still a
+    /// click, the stroke it would split), because the map's gap search passed its work limit? Not
+    /// over a map that an option change put away.
     fn refused(&self) -> bool {
-        let over = if self.dragging { !self.touched.is_empty() } else { self.hover.is_some() || self.stroke.is_some() };
+        let dragged = self.dragging && (self.far || self.marquee.is_some_and(|(a, b)| a != b));
+        let split = self.stroke.is_some() && !dragged;
+        let over = split || if self.dragging { !self.touched.is_empty() } else { self.hover.is_some() };
         over && self.cache.key.is_some() && self.cache.map.gaps_limited()
     }
 
@@ -527,13 +533,14 @@ impl ShapeBuilderTool {
         }
         let Some(d) = self.deferred.take() else { return vec![] };
         let mut acts = vec![];
-        let at = self.at;
+        let (at, alt) = (self.at, self.alt);
         for ev in &d.events {
             acts.extend(self.pointer(cx, ev));
         }
-        // The pointer may have moved on since the gesture.
-        self.at = at;
-        if self.cache.map.gaps_limited() {
+        // The pointer may have moved on since the gesture, with Alt pressed or released.
+        (self.at, self.alt) = (at, alt);
+        // After a gesture that built nothing, the hover is for where the pointer is now.
+        if self.merging.is_none() && !acts.iter().any(|a| matches!(a, Action::Exec(..))) {
             self.rehover(cx);
         }
         if wait {
@@ -632,6 +639,7 @@ impl Tool for ShapeBuilderTool {
                 self.points = vec![p];
                 self.far = false;
                 self.touched = Touched::default();
+                self.stroke = None;
                 // While the map is being built on another thread, the gesture is recorded and
                 // replayed once the map is there.
                 if self.map_building(cx) {
@@ -644,6 +652,8 @@ impl Tool for ShapeBuilderTool {
                     return vec![];
                 }
                 self.touch(cx, None, p);
+                // The press may be off the last hover, or in the other mode.
+                self.stroke = self.stroke_at(cx, p, self.alt);
                 vec![]
             }
             PointerKind::Drag if self.dragging => {
@@ -688,6 +698,8 @@ impl Tool for ShapeBuilderTool {
                     d.released = true;
                     self.points.clear();
                     self.marquee = None;
+                    // The replay takes the press's mode from its events; the hover follows the key.
+                    self.alt = ev.mods.alt;
                     return vec![];
                 }
                 if self.marquee.is_some() {
@@ -709,11 +721,14 @@ impl Tool for ShapeBuilderTool {
                 let press = points.first().copied().filter(|s| marquee.is_none() && !self.far && s.distance(p) <= cx.tol(CLICK_TOL_PX));
                 let split = press.filter(|q| self.stroke_at(cx, *q, erase).is_some());
                 let limited = self.cache.get(cx, self.opts.open_filled_as_closed).gaps_limited();
-                if limited {
-                    // Nothing is built, so the tooltip is for where the drag ended.
+                let nothing = std::mem::take(&mut self.touched).is_empty() && split.is_none();
+                if limited || nothing {
+                    // Nothing is built, so the hover is for where the drag ended, in the mode of the
+                    // key as it is at the release.
+                    self.alt = ev.mods.alt;
                     self.rehover(cx);
                 }
-                if std::mem::take(&mut self.touched).is_empty() && split.is_none() {
+                if nothing {
                     return vec![self.nothing_built(cx, p)];
                 }
                 if limited {

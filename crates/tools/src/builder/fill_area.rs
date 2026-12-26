@@ -51,11 +51,16 @@ const WINDOW_MAPS: usize = NEAR_ROUNDS + 2;
 /// an area no window finds is not found. The map of every path, once a search has needed it, is
 /// kept for the next search. When that map's gap search passed its work limit, the next search still
 /// maps the paths near its point first, and takes the kept map only in place of making it again.
-/// The last [`WINDOW_MAPS`] maps of windows are kept too.
+/// The last [`WINDOW_MAPS`] maps of windows are kept until the map of every path can answer on its
+/// own. A finder for one search keeps at most one window map ([`Self::one_shot`]).
 pub struct AreaFinder {
     /// The inputs back → front, as [`shape_builder_shapes`] gives them, with their bounds and the
     /// object directly in a layer that holds each one ([`outermost`]).
     inputs: Vec<(po::Shape, Rect, NodeId)>,
+    /// The segment count of each input, in input order.
+    input_segments: Vec<usize>,
+    /// Input indexes in descending segment count, with ties in input order.
+    largest_first: Vec<usize>,
     /// The bounds of every input.
     total: Option<Rect>,
     gap: f64,
@@ -66,9 +71,12 @@ pub struct AreaFinder {
     fits: bool,
     /// The map of every input, with the index of each of its shapes in `inputs`.
     full: Option<(BuilderMap, Vec<usize>)>,
-    /// The last [`WINDOW_MAPS`] maps of the paths in a window, each with the index of each of its
-    /// shapes in `inputs`: a search near the last one maps the same paths.
+    /// The last maps of the paths in a window, each with the index of each of its shapes in
+    /// `inputs`: a search near the last one maps the same paths. At most [`WINDOW_MAPS`], or one
+    /// with `one_shot`.
     windows: Vec<(BuilderMap, Vec<usize>)>,
+    /// Only one search is made, so a window's map goes before the next map is made.
+    one_shot: bool,
     /// The area [`Self::area_in`] gave last.
     last: std::cell::RefCell<Option<LastArea>>,
     /// Whether the last map's gap search passed a work limit.
@@ -88,7 +96,16 @@ struct LastArea {
     picked: Vec<usize>,
     left_out: Vec<bool>,
     region: usize,
-    area: EnclosedArea,
+    /// None when the region gives no area: a path left out of the map, or one that a clipping mask
+    /// could not cut ([`AreaFinder::unresolved_cuts`]), may cut it.
+    area: Option<EnclosedArea>,
+}
+
+impl LastArea {
+    /// Is it the region `region` of the map of the inputs `picked`, with `left_out` left out?
+    fn is(&self, region: usize, picked: &[usize], left_out: &[bool]) -> bool {
+        self.region == region && self.picked == picked && self.left_out == left_out
+    }
 }
 
 /// Does `r` hold `p`, edges included?
@@ -202,7 +219,11 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
         let Some(n) = doc.node(*a).filter(|n| n.clips()) else { continue };
         let Some(mask) = n.children().and_then(|c| c.first()) else { continue };
         let outline = masks.entry(*a).or_insert_with(|| {
-            vectorcraft_effects::clip_outline(mask).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)).filter(|(p, _)| !p.is_empty())
+            let (bp, rule) = vectorcraft_effects::clip_outline(mask)?;
+            let mut p = PathData::from_bezpath(&bp);
+            // A fill closes an open outline with a line, which is an edge of the mask as well.
+            p.subpaths.iter_mut().for_each(|sp| sp.closed = true);
+            (!p.is_empty()).then_some((p, rule))
         });
         // A mask that clips to nothing hides the subpaths no mask could cut, and its own paths, as
         // well.
@@ -463,15 +484,21 @@ impl AreaFinder {
             .collect();
         let total = inputs.iter().map(|(_, b, _)| *b).reduce(|a, b| a.union(b));
         let gap = if gap.is_finite() { gap.clamp(0.0, SHAPE_BUILDER_MAX_GAP) } else { 0.0 };
-        let segments: usize = inputs.iter().flat_map(|(s, ..)| &s.path.subpaths).map(|sp| sp.segment_count()).sum();
+        let input_segments: Vec<usize> = inputs.iter().map(|(s, ..)| s.path.subpaths.iter().map(|sp| sp.segment_count()).sum()).collect();
+        let mut largest_first: Vec<usize> = (0..inputs.len()).collect();
+        largest_first.sort_by_key(|&i| std::cmp::Reverse(input_segments.get(i).copied()));
+        let segments: usize = input_segments.iter().sum();
         Self {
             inputs,
+            input_segments,
+            largest_first,
             total,
             gap,
             segments,
             fits: segments <= po::SHAPE_BUILDER_MAX_SEGMENTS,
             full: None,
             windows: vec![],
+            one_shot: false,
             last: std::cell::RefCell::default(),
             unresolved,
             gaps_limited: false,
@@ -480,25 +507,22 @@ impl AreaFinder {
         }
     }
 
-    /// The area under `p`: the smallest region of the map of the paths that holds `p`. None when
-    /// `p` is in no enclosed area, or when a subpath that a clipping mask could not cut crosses the
-    /// area or comes within the gap of it where every mask around it may show it, since the part of
-    /// that subpath that shows may cut the area.
-    pub fn find(&mut self, p: Point) -> Option<EnclosedArea> {
-        let area = self.find_mapped(p)?;
-        (!self.unresolved_cuts(&area.path, p)).then_some(area)
+    /// The finder for a single search: it keeps no more than one window's map at a time, since no
+    /// later search takes them.
+    #[must_use]
+    pub fn one_shot(mut self) -> Self {
+        self.windows.clear();
+        self.one_shot = true;
+        self
     }
 
     /// What [`Self::find`] gives for `p`, when the maps made for earlier searches and the last area
     /// found answer it. `None` when the search has more to do: a map or the outline of another area
-    /// to make, or paths that may cut the area to check.
+    /// to make, with the paths that may cut it to check.
     fn find_made(&mut self, p: Point) -> Option<Option<EnclosedArea>> {
-        if !self.unresolved.is_empty() {
-            return None;
-        }
         self.missing.set(false);
         self.only_made = true;
-        let area = self.find_mapped(p);
+        let area = self.find(p);
         self.only_made = false;
         (!self.missing.get()).then_some(area)
     }
@@ -541,8 +565,11 @@ impl AreaFinder {
             .fold(self.segments, |n, (path, _, masks)| n.saturating_add(count(path)).saturating_add(masks.iter().map(|(m, _)| count(m)).sum()))
     }
 
-    /// [`AreaFinder::find`] among the paths in the maps.
-    fn find_mapped(&mut self, p: Point) -> Option<EnclosedArea> {
+    /// The area under `p`: the smallest region of the map of the paths that holds `p`. None when
+    /// `p` is in no enclosed area, or when a path left out to meet the segment limit may cut the
+    /// area. A subpath that a clipping mask could not cut also rules out the area if the subpath
+    /// crosses the area or comes within the gap of it where every mask around the subpath may show it.
+    pub fn find(&mut self, p: Point) -> Option<EnclosedArea> {
         // Past its work limit the map of every path does not answer for a point whose nearby paths
         // are within the limit: the windows are searched first, as `shapeBuilder.copyRegion` does.
         if let Some((map, picked)) = self.full.as_ref().filter(|(map, _)| !map.gaps_limited()) {
@@ -591,24 +618,20 @@ impl AreaFinder {
                 picked.retain(|&i| !left_out.get(i).is_some_and(|o| *o));
             }
             let every = picked.len() == self.inputs.len();
-            if self.only_made && (any_left_out || !self.made(&picked, every)) {
+            if self.only_made && !self.made(&picked, every) {
                 self.missing.set(true);
                 return None;
             }
             if every {
-                if self.full.is_none() {
-                    self.full = Some((self.map_of(&picked), picked));
-                }
-                let (map, picked) = self.full.as_ref()?;
-                self.gaps_limited = map.gaps_limited();
-                return self.area_in(map, picked, &[], p);
+                return self.find_in_full(p, picked);
             }
             // The map used last goes last; the first one goes when there are too many.
             if let Some(i) = self.windows.iter().position(|(_, of)| *of == picked) {
                 let kept = self.windows.remove(i);
                 self.windows.push(kept);
             } else {
-                if self.windows.len() >= WINDOW_MAPS {
+                let most = if self.one_shot { 1 } else { WINDOW_MAPS };
+                if self.windows.len() >= most {
                     self.windows.remove(0);
                 }
                 let map = self.map_of(&picked);
@@ -616,26 +639,29 @@ impl AreaFinder {
             }
             let (map, picked) = self.windows.last()?;
             self.gaps_limited = map.gaps_limited();
-            let face = map.region_at(p).and_then(|k| map.regions.get(k));
+            let region = map.region_at(p);
+            let face = region.and_then(|k| map.regions.get(k));
             let bounds = face.map(|(.., rb)| *rb);
             let before = window;
             match bounds {
                 // A path left out that crosses the area or comes within its reach could cut it, and
-                // only the map of every path holds both. A bridge reaches at most `gap`, so a path
-                // farther than that from the outline, give or take [`CONTACT`], does not change it.
+                // only the map of every path would hold both. With a path left out, the paths have
+                // too many segments for that map, so the region gives no area then.
                 Some(rb) if within(&rb, &window) => {
-                    let contact = self.gap + CONTACT;
-                    let reached = rb.inflate(contact, contact);
-                    let mut budget = CUT_BUDGET;
-                    let cut = any_left_out
-                        && face.is_none_or(|(region, bez, _)| {
-                            let area = Reach { face: &region.path, bez, zone: reached, reach: contact };
-                            self.inputs.iter().zip(&left_out).any(|((s, b, _), out)| *out && meet(b, &reached) && cuts(&s.path, &area, &mut budget))
-                        });
-                    if !cut {
-                        return self.area_in(map, picked, &left_out, p);
+                    let known = self.last.borrow().as_ref().is_some_and(|l| region.is_some_and(|k| l.is(k, picked, &left_out)));
+                    if any_left_out
+                        && !known
+                        && let Some((k, face)) = region.zip(face)
+                    {
+                        if self.only_made {
+                            self.missing.set(true);
+                            return None;
+                        }
+                        if self.left_out_cuts(face, &left_out) {
+                            self.last.replace(Some(LastArea { picked: picked.clone(), left_out: left_out.clone(), region: k, area: None }));
+                        }
                     }
-                    every_path = true;
+                    return self.area_in(map, picked, &left_out, p);
                 }
                 Some(rb) => window = window.union(rb),
                 // No area of the paths near the point holds it: an area that does is bounded by
@@ -656,6 +682,34 @@ impl AreaFinder {
         None
     }
 
+    /// Finds the area in the map of every input, making the map if needed.
+    fn find_in_full(&mut self, p: Point, picked: Vec<usize>) -> Option<EnclosedArea> {
+        if self.full.is_none() {
+            if self.one_shot {
+                self.windows.clear();
+            }
+            let map = self.map_of(&picked);
+            if !map.gaps_limited() {
+                self.windows.clear();
+            }
+            self.full = Some((map, picked));
+        }
+        let (map, picked) = self.full.as_ref()?;
+        self.gaps_limited = map.gaps_limited();
+        self.area_in(map, picked, &[], p)
+    }
+
+    /// Does one of the inputs that `left_out` marks cross the area `face`, or come within the gap of
+    /// it, give or take [`CONTACT`] ([`cuts`])? A bridge reaches at most the gap, so a path farther
+    /// than that from the outline does not change the area.
+    fn left_out_cuts(&self, (region, bez, bounds): &super::lookup::Face, left_out: &[bool]) -> bool {
+        let contact = self.gap + CONTACT;
+        let zone = bounds.inflate(contact, contact);
+        let area = Reach { face: &region.path, bez, zone, reach: contact };
+        let mut budget = CUT_BUDGET;
+        self.inputs.iter().zip(left_out).any(|((s, b, _), out)| *out && meet(b, &zone) && cuts(&s.path, &area, &mut budget))
+    }
+
     /// Is the map of the inputs `picked` kept from an earlier search? With `every`, they are all the
     /// inputs.
     fn made(&self, picked: &[usize], every: bool) -> bool {
@@ -671,28 +725,38 @@ impl AreaFinder {
     /// The inputs among `picked` to leave out of a map so that the rest fit the segment limit of
     /// one Shape Builder map: the ones with the most segments first. Empty when all of `picked` fit.
     fn over_limit(&self, picked: &[usize]) -> Vec<usize> {
-        let segments = |i: usize| self.inputs.get(i).map_or(0, |(s, ..)| s.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>());
+        let segments = |i: usize| self.input_segments.get(i).copied().unwrap_or(0);
         let mut sum: usize = picked.iter().map(|&i| segments(i)).sum();
-        let mut by_size: Vec<(usize, usize)> = picked.iter().map(|&i| (segments(i), i)).collect();
-        by_size.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+        // The usual case, which a hover meets at every move.
+        if sum <= po::SHAPE_BUILDER_MAX_SEGMENTS {
+            return vec![];
+        }
+        let mut candidates = vec![false; self.inputs.len()];
+        for &i in picked {
+            if let Some(c) = candidates.get_mut(i) {
+                *c = true;
+            }
+        }
         let mut out = vec![];
-        for (n, i) in by_size {
+        for &i in self.largest_first.iter().filter(|&&i| candidates.get(i).is_some_and(|c| *c)) {
+            sum -= segments(i);
+            out.push(i);
             if sum <= po::SHAPE_BUILDER_MAX_SEGMENTS {
                 break;
             }
-            sum -= n;
-            out.push(i);
         }
         out
     }
 
     /// The area under `p` in `map`, made of the inputs `picked` (in its order). `left_out` marks
-    /// the inputs left out of the map, by index, none of which comes near the area: the front-most
-    /// of them that covers the area decides where the new path goes when it is in front of the
-    /// shape the map gives. Every point of a region has the same area, so the last one is kept.
+    /// the inputs left out of the map, by index, none of which comes near an area that is not in
+    /// `last` yet: the front-most of them that covers the area decides where the new path goes when
+    /// it is in front of the shape the map gives. None when a path left out or one no clipping mask
+    /// could cut may cut the area. Every point of a region has the same answer, so the last one is
+    /// kept.
     fn area_in(&self, map: &BuilderMap, picked: &[usize], left_out: &[bool], p: Point) -> Option<EnclosedArea> {
         let region = map.region_at(p)?;
-        let same = |l: &LastArea| l.region == region && l.picked == picked && l.left_out == left_out;
+        let same = |l: &LastArea| l.is(region, picked, left_out);
         if self.only_made && !self.last.borrow().as_ref().is_some_and(same) {
             self.missing.set(true);
             return None;
@@ -700,13 +764,13 @@ impl AreaFinder {
         let last = match self.last.take().filter(same) {
             Some(last) => last,
             None => {
-                let area = self.area_of(map, region, picked, left_out, p)?;
+                let area = self.area_of(map, region, picked, left_out, p).filter(|a| !self.unresolved_cuts(&a.path, p));
                 LastArea { picked: picked.to_vec(), left_out: left_out.to_vec(), region, area }
             }
         };
         let area = last.area.clone();
         self.last.replace(Some(last));
-        Some(area)
+        area
     }
 
     /// The area that is the region `region` of `map`, which holds `p` ([`Self::area_in`]).
@@ -767,9 +831,10 @@ pub struct FillAreaTool {
     finder: Option<(FinderKey, AreaFinder)>,
     /// The area under the pointer, with the key of the finder that found it.
     hover: Option<(FinderKey, EnclosedArea)>,
-    /// The point the search that gave `hover` was for.
+    /// The point of the last search, whether or not it found an area. None also once a drag took
+    /// the answer of its press away.
     searched: Option<Point>,
-    /// Where the pointer last moved over the canvas.
+    /// Where the pointer last moved over the canvas, or pressed or was released since.
     at: Option<Point>,
     /// A hover search running on another thread.
     job: Option<HoverJob>,
@@ -777,7 +842,10 @@ pub struct FillAreaTool {
     failed: Option<FinderKey>,
     /// A press added the path as a preview, which the release keeps.
     pressing: bool,
-    /// The last press put [`GAPS_LIMITED`] in the status bar: the next one that fills clears it.
+    /// A press added nothing, so its release can update the hover.
+    hover_on_release: bool,
+    /// The last press put [`GAPS_LIMITED`] in the status bar: the next one not refused for that
+    /// reason clears it.
     refused: bool,
 }
 
@@ -966,7 +1034,7 @@ impl FillAreaTool {
             self.finder = Some((job.key, finder));
         }
         // The area found shows wherever the pointer moved meanwhile, as long as it holds it. With Gap
-        // Detection on, the search that follows for that point takes it away.
+        // Detection on, a search on another thread that follows for that point takes it away.
         let at = self.at;
         self.hover = area.filter(|a| current && at.is_some_and(|p| path_contains(&a.path, FillRule::NonZero, p))).map(|a| (job.key, a));
         self.searched = Some(job.p);
@@ -992,14 +1060,15 @@ impl Tool for FillAreaTool {
                 vec![]
             }
             PointerKind::Down => {
+                self.hover_on_release = true;
+                self.at = self.at.map(|_| ev.pos);
                 let (area, limited) = self.area_at(cx, ev.pos);
+                self.searched = Some(ev.pos);
                 if limited {
                     self.refused = true;
                     // The pointer shows the refusal of an area, whatever a search at another point
                     // found.
                     self.hover = area.map(|a| (self.finder_key(cx), a));
-                    self.searched = Some(ev.pos);
-                    self.at = self.at.map(|_| ev.pos);
                     return vec![Action::Status(GAPS_LIMITED.into())];
                 }
                 self.hover = None;
@@ -1017,15 +1086,37 @@ impl Tool for FillAreaTool {
                 // long or canceled touch, a second finger) or Escape before the release takes it
                 // back.
                 self.pressing = true;
+                self.hover_on_release = false;
                 clear.into_iter().chain([Action::Begin("Fill Area".into()), Action::Preview("shapeBuilder.copyRegion".into(), params)]).collect()
             }
             PointerKind::Up if std::mem::take(&mut self.pressing) => vec![Action::Commit],
+            // After a press that added nothing, its refusal goes when the pointer leaves the point,
+            // and the release hovers where it is.
+            PointerKind::Drag if !self.pressing => {
+                if self.hover.is_some() && self.hover_answering(cx, ev.pos).is_none() {
+                    (self.hover, self.searched) = (None, None);
+                }
+                vec![]
+            }
+            PointerKind::Up if std::mem::take(&mut self.hover_on_release) && self.at.is_some() => {
+                // Where the press was, the press has the answer, unless a drag took its refusal away.
+                if self.at != Some(ev.pos) || self.searched.is_none() {
+                    self.hover_at(cx, ev.pos);
+                }
+                vec![]
+            }
             _ => vec![],
         }
     }
 
     fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
-        if key == ToolKey::Escape && std::mem::take(&mut self.pressing) { vec![Action::Cancel] } else { vec![] }
+        if key == ToolKey::Escape {
+            self.hover_on_release = false;
+            if std::mem::take(&mut self.pressing) {
+                return vec![Action::Cancel];
+            }
+        }
+        vec![]
     }
 
     fn busy(&self) -> bool {
@@ -1046,7 +1137,7 @@ impl Tool for FillAreaTool {
     }
 
     fn cursor(&self, cx: &ToolContext, p: Point, _m: Mods) -> Cursor {
-        match self.hover_holding(cx, p) {
+        match self.hover_answering(cx, p) {
             Some(a) if a.gaps_limited => Cursor::NotAllowed,
             Some(_) => Cursor::LivePaintBucketFace,
             None => Cursor::LivePaintBucket,
@@ -1141,6 +1232,75 @@ mod mask_boundary_tests {
             tool.settle(&cx, false, false);
             assert!(tool.finder.is_none(), "the completed search used the old mask");
         });
+    }
+
+    /// A search that widens over several windows leaves a finder for one search with the last
+    /// window's map alone. A finder kept for the hover keeps several. Both find the same area and
+    /// both release their window maps when the map of every path answers.
+    #[test]
+    fn fill_area_one_shot_finder_keeps_one_window_map() {
+        let mut d = Document::new(800.0, 600.0);
+        let l = d.layers[0].id;
+        let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 5.0, y + 5.0));
+        let side = |a: (f64, f64), b: (f64, f64)| PathData::single(SubPath::polyline(&[a.into(), b.into()], false));
+        let art = [
+            // Larger and larger windows around (100, 100), which is in no area, reach these.
+            square(0.0, 100.0),
+            square(140.0, 100.0),
+            square(300.0, 100.0),
+            square(900.0, 100.0),
+            // Four lines enclose (5000, 5000), and the square there is nearer than they are.
+            square(5040.0, 5000.0),
+            side((4880.0, 4900.0), (5120.0, 4900.0)),
+            side((4880.0, 5100.0), (5120.0, 5100.0)),
+            side((4900.0, 4880.0), (4900.0, 5120.0)),
+            side((5100.0, 4880.0), (5100.0, 5120.0)),
+        ];
+        let roots = art.map(|path| {
+            let id = d.alloc_id();
+            d.insert(Some(l), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+            id
+        });
+        let new = || AreaFinder::new(&d, &roots, None, 0.0, false);
+        let mut kept = new();
+        for (p, found) in [(Point::new(5000.0, 5000.0), true), (Point::new(100.0, 100.0), false)] {
+            let mut once = new().one_shot();
+            let area = once.find(p);
+            assert_eq!(area.is_some(), found, "{p:?}");
+            assert_eq!(area, kept.find(p), "{p:?}");
+            if found {
+                assert!(kept.windows.len() > 1);
+                assert!(kept.full.is_none());
+            } else {
+                assert!(kept.windows.is_empty());
+                assert!(kept.full.is_some());
+            }
+            assert_eq!((once.windows.len(), once.full.is_some()), if found { (1, false) } else { (0, true) }, "{p:?}");
+        }
+    }
+
+    /// A path with too many segments for a window's map, checked against the area of the last
+    /// search, needs no other search for another point of that area, whether it crosses the area,
+    /// which is not found then, or not.
+    #[test]
+    fn fill_area_reuses_the_last_area_beside_a_path_left_out_of_its_map() {
+        // The path runs around two sides of the square, or into it.
+        for (end, crosses) in [(Point::new(150.0, 150.0), false), (Point::new(50.0, 50.0), true)] {
+            let mut d = Document::new(800.0, 600.0);
+            let l = d.layers[0].id;
+            let n = po::SHAPE_BUILDER_MAX_SEGMENTS;
+            let mut pts: Vec<Point> = (0..=n).map(|k| Point::new(-50.0 + 200.0 * k as f64 / n as f64, -50.0)).collect();
+            pts.push(end);
+            let roots = [PathData::single(SubPath::polyline(&pts, false)), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))].map(|path| {
+                let id = d.alloc_id();
+                d.insert(Some(l), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+                id
+            });
+            let mut finder = AreaFinder::new(&d, &roots, None, 0.0, false);
+            let area = finder.find(Point::new(20.0, 80.0));
+            assert_eq!(area.is_some(), !crosses);
+            assert_eq!(finder.find_made(Point::new(30.0, 70.0)), Some(area), "crosses: {crosses}");
+        }
     }
 
     #[test]

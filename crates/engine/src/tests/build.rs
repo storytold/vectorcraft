@@ -2001,13 +2001,54 @@ fn fill_area_keeps_the_maps_of_the_windows_around_a_point() {
     assert_eq!(maps_built(), maps, "no map is made again");
 }
 
+/// A press in an empty place is hovered at its release: back in the square the pointer came from,
+/// the square shows again without a move.
+#[test]
+fn fill_area_release_after_an_empty_press_hovers_where_it_is() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.select_tool("fillArea", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Move, 10.0, 10.0), v).unwrap();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Drag, 10.0), (PointerKind::Up, 10.0)] {
+        s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+    }
+    assert_eq!(s.cursor(Point::new(10.0, 10.0), Mods::default(), v), vectorcraft_tools::Cursor::LivePaintBucketFace);
+}
+
+/// A press in an empty place leaves the origin unhighlighted when the press is dropped or Escape ends it.
+#[test]
+fn fill_area_dropped_press_does_not_hover_the_origin() {
+    use vectorcraft_tools::{Cursor, Overlay};
+
+    let v = ViewInfo::default();
+    for escape in [false, true] {
+        let mut s = session();
+        rect(&mut s, -10.0, -10.0, 20.0, 20.0);
+        s.select_tool("fillArea", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Move, 0.0, 0.0), v).unwrap();
+        assert_eq!(s.cursor(Point::ZERO, Mods::default(), v), Cursor::LivePaintBucketFace);
+        s.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 100.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+        if escape {
+            s.forget_tool_press();
+            s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Up, 0.0, 0.0), v).unwrap();
+        } else {
+            s.drop_tool_press(v).unwrap();
+        }
+        assert!(!s.overlays(v).iter().any(|o| matches!(o, Overlay::Path { .. })));
+        assert_eq!(s.cursor(Point::ZERO, Mods::default(), v), Cursor::LivePaintBucket);
+    }
+}
+
 /// The command maps the paths near the point it gets, so one end of a square may be refused, near
 /// a line that reaches the crowded paths, and the other end not. Fill Area answers for the point
 /// under the pointer in either, whichever it hovers first and whether or not it hovers the point
 /// before the click.
 #[test]
 fn fill_area_refuses_a_point_and_fills_another_of_the_same_area() {
-    use vectorcraft_tools::{Cursor, builder::GAPS_LIMITED};
+    use vectorcraft_tools::{Cursor, Overlay, builder::GAPS_LIMITED};
     let v = ViewInfo::default();
     let (refused, filled) = (Point::new(240.0, 215.0), Point::new(280.0, 280.0));
     for hovered in [true, false] {
@@ -2045,9 +2086,21 @@ fn fill_area_refuses_a_point_and_fills_another_of_the_same_area() {
     s.pointer(&PointerEvent::new(PointerKind::Move, filled.x, filled.y), v).unwrap();
     let asks = s.pointer(&PointerEvent::new(PointerKind::Down, refused.x, refused.y), v).unwrap();
     assert_eq!(asks, vec![UiRequest::Status(GAPS_LIMITED.into())]);
-    s.pointer(&PointerEvent::new(PointerKind::Up, refused.x, refused.y), v).unwrap();
     assert_eq!(s.cursor(refused, Mods::default(), v), Cursor::NotAllowed);
-    assert!(!s.overlays(v).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. })), "no outline");
+    // It goes when the press is dragged off the point, and the release hovers where it is.
+    let shown = |s: &mut Session, at: Point| {
+        let outlines = s.overlays(v).iter().filter(|o| matches!(o, Overlay::Path { .. })).count();
+        let tips = s.overlays(v).iter().filter(|o| matches!(o, Overlay::HoverText { .. })).count();
+        (s.cursor(at, Mods::default(), v), outlines, tips)
+    };
+    s.pointer(&PointerEvent::new(PointerKind::Drag, filled.x, filled.y), v).unwrap();
+    assert_eq!(shown(&mut s, filled), (Cursor::LivePaintBucket, 0, 0), "dragged");
+    for (at, want) in [(refused, (Cursor::NotAllowed, 0, 1)), (filled, (Cursor::LivePaintBucketFace, 1, 0))] {
+        assert!(s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap().is_empty());
+        s.tool_poll(v, true).unwrap();
+        assert_eq!(shown(&mut s, at), want, "released at {at:?}");
+        s.pointer(&PointerEvent::new(PointerKind::Down, refused.x, refused.y), v).unwrap();
+    }
 }
 
 /// Shape Builder and its regions query run the checked gap search once, before building a map,
