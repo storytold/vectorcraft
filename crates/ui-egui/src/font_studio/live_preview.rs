@@ -1,11 +1,13 @@
 //! The Create Font preview, drawn on request or shortly after the settings change.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use vectorcraft_engine::font_export::{Letters, collect_for_preview};
 use vectorcraft_engine::font_sample::SampleArt;
 
-use super::Studio;
+use super::{Studio, letter_grid};
 use crate::VectorcraftApp;
 
 /// The seconds without a change before the preview is drawn again.
@@ -21,16 +23,55 @@ pub(super) struct Picture {
     pub(super) art: Arc<SampleArt>,
     /// The text of each line.
     pub(super) lines: Vec<String>,
+    /// The letters it shows no drawing of, if any.
+    pub(super) undrawn: Option<Undrawn>,
     /// A number no other picture has.
     pub(super) serial: u64,
 }
 
 impl Picture {
-    /// The picture of `art`.
-    pub(super) fn new(art: SampleArt) -> Self {
+    /// The picture of `art`, set in the font of `letters`.
+    pub(super) fn new(art: SampleArt, letters: &Letters) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let lines = art.texts().map(str::to_owned).collect();
-        Self { art: Arc::new(art), lines, serial: SERIAL.fetch_add(1, Ordering::Relaxed) }
+        let lines: Vec<String> = art.texts().map(str::to_owned).collect();
+        let undrawn = Undrawn::of(letters, &art);
+        Self { art: Arc::new(art), lines, undrawn, serial: SERIAL.fetch_add(1, Ordering::Relaxed) }
+    }
+}
+
+/// The letters of a font that are not drawn yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Undrawn {
+    /// The one to draw first: the first the sample needs, or else the first that has an artboard.
+    first: String,
+    /// How many others the letter grid shows as not drawn or the sample needs.
+    more: usize,
+}
+
+impl Undrawn {
+    /// The missing letters of the font of `letters`, set in the sample `art`; `None` while the sample needs none and no
+    /// artboard waits for its letter.
+    fn of(letters: &Letters, art: &SampleArt) -> Option<Self> {
+        let drawn: BTreeSet<char> = letters.drawn().collect();
+        let missing = |ch: &char| !drawn.contains(ch);
+        let shown = |ch: &char| !ch.is_whitespace() && !ch.is_control() && !vectorcraft_text::is_format_control(*ch);
+        let boxes = art.missing();
+        // The boxes in the order of the text, then those of letters that shape differently from how they are typed.
+        let sample = || art.texts().flat_map(str::chars).filter(|ch| boxes.contains(ch)).chain(boxes.iter().copied()).filter(shown);
+        let mapped = || letters.keys().copied().filter(missing);
+        let first = sample().chain(mapped()).next().map(String::from).or_else(|| letters.undrawn_names().next().map(str::to_owned))?;
+        let characters: BTreeSet<char> = letter_grid::basic().filter(missing).chain(sample()).chain(mapped()).collect();
+        Some(Self { first, more: (characters.len() + letters.undrawn_names().count()).saturating_sub(1) })
+    }
+
+    /// The note under the preview.
+    pub(super) fn text(&self, lang: crate::i18n::Lang) -> String {
+        let text = match self.more {
+            0 => tl_later!("{letter} is not drawn yet"),
+            1 => tl_later!("{letter} and 1 more letter are not drawn yet"),
+            _ => tl_later!("{letter} and {count} more letters are not drawn yet"),
+        };
+        crate::i18n::fmt(crate::i18n::tr(lang, text), &[("letter", &self.first), ("count", &self.more.to_string())])
     }
 }
 
@@ -111,9 +152,13 @@ impl Studio {
         Studio { family, sample: self.sample.clone(), ..self.font_settings() }
     }
 
-    /// The preview and mapped characters of these settings for `doc`.
+    /// The preview and the first drawn characters of these settings for `doc`.
     fn draw_preview(mut self, doc: &vectorcraft_doc::Document) -> Result<(Picture, String), String> {
-        let letters = self.compile_letters(doc, "")?;
+        let baseline = self.baseline.unwrap_or(800);
+        let mut letters = collect_for_preview(doc, &self.sequence, baseline, self.auto_space, self.margin, &self.features)?;
+        self.features.apply(&mut letters)?;
+        vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
+        self.mapped = letters.drawn().take(80).collect();
         Ok((self.proof_picture(&letters)?.1, self.mapped))
     }
 }
@@ -210,6 +255,15 @@ mod tests {
         assert_eq!(error(&panel), None);
         assert!(panel.shows(PICTURE));
         assert!(!panel.shows_role("Preview", craft::ui::contract::Role::BUTTON));
+    }
+
+    /// The note counts the other letters, and reads as a sentence for none, one and more of them.
+    #[test]
+    fn the_note_names_a_letter_and_counts_the_rest() {
+        let note = |more| super::Undrawn { first: "B".into(), more }.text(crate::i18n::Lang::EN);
+        assert_eq!(note(0), "B is not drawn yet");
+        assert_eq!(note(1), "B and 1 more letter are not drawn yet");
+        assert_eq!(note(58), "B and 58 more letters are not drawn yet");
     }
 
     /// Inline jobs draw only when Preview is pressed.
@@ -548,6 +602,8 @@ mod tests {
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.open = false;
         }
+        // The letters were asked for while the window was open.
+        crate::background::wait_lookups(&mut panel.app());
         for _ in 0..3 {
             panel.advance(1.);
             panel.frame();
