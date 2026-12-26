@@ -1622,13 +1622,14 @@ impl Writer<'_> {
             return NO_BLENDS;
         }
         let numbers = tiles.iter().map(|(i, _)| *i).collect();
-        // Each tile is drawn whatever its own visibility, and its strokes without their own brushes.
+        // Each tile is drawn whatever its own visibility, its strokes without their own brushes, and
+        // without the instances whose art draws with a brush.
         let art = || {
-            let tiles = tiles.iter().map(|(_, tile)| {
-                let mut tile = (*tile).clone();
+            let tiles = tiles.iter().filter_map(|(_, tile)| {
+                let mut tile = vectorcraft_brush::drawn_tile(self.doc, tile)?;
                 tile.visible = true;
                 vectorcraft_brush::colorize(&mut tile, vectorcraft_brush::Colorization::None, &Paint::None);
-                Arc::new(tile)
+                Some(Arc::new(tile))
             });
             Arc::new(Node::group(vectorcraft_doc::NodeId(u64::MAX), tiles.collect()))
         };

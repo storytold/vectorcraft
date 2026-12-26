@@ -1283,6 +1283,48 @@ fn blending_in_a_brush_tile_that_no_stroke_draws_is_not_reported() {
     }
 }
 
+/// A stroke draws nothing of a brush tile at no opacity, and leaves out an instance in a tile whose own
+/// art draws with a brush. Their blend modes are not lost, and type in the layer stays editable.
+#[test]
+fn blending_that_a_stroke_leaves_out_of_its_brush_tile_is_not_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, NodeKind, Symbol};
+
+    for (nested_brush, opacity, blend, lost) in [
+        (false, 1.0, BlendMode::Normal, true),
+        (true, 1.0, BlendMode::Normal, false),
+        (false, 0.0, BlendMode::Normal, false),
+        (false, 0.0, BlendMode::Multiply, false),
+    ] {
+        let doc = shaded(|b| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Brush".into());
+            let line = Node::path(b.alloc(), craft_geom::shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look);
+            let mut members = vec![Arc::new(multiply(grey(b, "Shade")))];
+            if nested_brush {
+                members.push(Arc::new(line.clone()));
+            }
+            let art = Arc::new(Node::group(b.alloc(), members));
+            b.doc.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+            let mark = Node::new(b.alloc(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+            let plain = grey(b, "Plain");
+            let mut art = Node::group(b.alloc(), vec![Arc::new(plain), Arc::new(mark)]);
+            (art.opacity, art.blend) = (opacity, blend);
+            store(&mut b.doc, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            b.add(line);
+            let typed = type_node(b, (10.0, 55.0), "Type", |_| {});
+            b.add(typed);
+        });
+        let what = format!("a brush in the symbol: {nested_brush}, the tile in {blend:?} at {opacity}");
+        let want: &[&str] = if lost { &["Shading"] } else { &[] };
+        let (file, reported) = export_lost(&doc, PsdOptions { preserve_text: true, ..PsdOptions::default() });
+        assert_eq!(reported, want, "{what}");
+        let records = parse(&file).records;
+        assert_eq!(records.iter().filter(|r| r.type_tool.is_some()).count(), usize::from(!lost), "{what}: type layers");
+    }
+}
+
 /// An instance that stretches its symbol turns a shallow bend into a corner, and the corner tile that
 /// the brush then draws multiplies.
 #[test]

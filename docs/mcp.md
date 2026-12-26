@@ -22162,7 +22162,8 @@ file splits out of its layers. A brush tile that the path is too short for count
 for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
 path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
 symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
-A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
+A brush tile at no opacity and an instance in a tile whose symbol draws with a brush don't count, because a stroke draws
+neither. A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
 and brushes, every inline graphic and saved preview counts. When the layers split this
 way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
 pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,

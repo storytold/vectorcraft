@@ -4427,6 +4427,29 @@ fn nested_brushes_are_removed_from_stamp_text_frames() {
     }
 }
 
+/// [`drawn_tile`] keeps of a tile what the pieces of a stroke draw: not an instance whose symbol draws
+/// with a brush, and nothing of a tile at no opacity.
+#[test]
+fn a_drawn_tile_has_no_instance_that_draws_with_a_brush() {
+    use vectorcraft_doc::Symbol;
+
+    let mut doc = Document::new(20.0, 20.0);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let brushed = Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), look);
+    for (name, art) in [("Brushed", brushed), ("Plain", rect_art(4.0, 4.0))] {
+        doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let shown = |name: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    assert!(drawn_tile(&doc, &shown("Brushed")).is_none(), "the tile is such an instance");
+    let mut tile = Node::group(NodeId(0), vec![Arc::new(shown("Brushed")), Arc::new(shown("Plain"))]);
+    let drawn = drawn_tile(&doc, &tile).unwrap();
+    let [kept] = drawn.children().unwrap().as_slice() else { panic!("one member is left") };
+    assert!(matches!(&kept.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Plain"));
+    tile.opacity = 0.0;
+    assert!(drawn_tile(&doc, &tile).is_none(), "a tile at no opacity");
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};
@@ -5059,11 +5082,9 @@ fn drawn_art_is_the_tiles_that_the_path_takes() {
 /// An end tile whose art or frame has no width is not drawn, and [`Brush::drawn_art`] leaves it out.
 #[test]
 fn an_end_tile_without_a_width_is_not_among_the_drawn_art() {
-    let tile = |gray: u8| {
-        let look = Appearance::basic(Paint::solid(Color::rgb8(gray, gray, gray)), Paint::None, 0.0);
-        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
-    };
-    let upright = Node::path(NodeId(0), shapes::line((0.0, -2.0).into(), (0.0, 2.0).into()), tile(110).appearance);
+    let look = |gray: u8| Appearance::basic(Paint::solid(Color::rgb8(gray, gray, gray)), Paint::None, 0.0);
+    let tile = |gray: u8| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look(gray));
+    let upright = Node::path(NodeId(0), shapes::line((0.0, -2.0).into(), (0.0, 2.0).into()), look(110));
     let thin = Some(Rect::new(1.0, -2.0, 1.0, 2.0));
     let (doc, path) = (Document::new(1.0, 1.0), line(0.0, 0.0, 100.0, 0.0));
     let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), Appearance::default());

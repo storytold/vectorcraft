@@ -1518,6 +1518,42 @@ fn a_brush_tile_that_a_stroke_does_not_draw_reports_no_lost_blend_mode() {
     }
 }
 
+/// A stroke draws nothing of a brush tile at no opacity, and leaves out an instance in a tile whose own
+/// art draws with a brush. A masked group loses no blend mode of theirs.
+#[test]
+fn blend_modes_that_a_stroke_leaves_out_of_its_brush_tile_are_not_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for (nested_brush, opacity, lost) in [(false, 1.0, true), (true, 1.0, false), (false, 0.0, false)] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, mut top, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]), rect(&mut d, r, [255; 3]));
+        top.blend = BlendMode::Multiply;
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Brush".into());
+        let line = Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 10.0), Point::new(20.0, 10.0)), look);
+        let mut members = vec![top.into()];
+        if nested_brush {
+            members.push(line.clone().into());
+        }
+        let art = Node::group(d.alloc_id(), members);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+        let badge = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let plain = rect(&mut d, r, [200, 0, 0]);
+        let mut art = Node::group(d.alloc_id(), vec![plain.into(), badge.into()]);
+        art.opacity = opacity;
+        store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut group = Node::group(d.alloc_id(), vec![line.into()]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        add(&mut d, yellow);
+        add(&mut d, group);
+        let (warnings, svg) = lost_blends(&d);
+        let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+        let want: &[&str] = if lost { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "a brush in the symbol: {nested_brush}, the tile at {opacity}: {svg}");
+    }
+}
+
 /// A masked group loses the blend mode of the corner tile used by the flipped copy in a repeat.
 #[test]
 fn a_corner_tile_of_a_flipped_repeat_reports_a_lost_blend_mode() {

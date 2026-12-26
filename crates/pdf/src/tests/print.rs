@@ -1439,7 +1439,8 @@ fn an_overprinting_brushed_stroke_in_a_half_opaque_group_keeps_the_ink_below_on_
         let mut around = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(line)]);
         around.opacity = 0.5;
         let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() };
-        let p = plan(&over_cyan(vec![around]), &opts).unwrap();
+        let d = over_cyan(vec![around]);
+        let p = plan(&d, &opts).unwrap();
         render_region(&p.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(100, 50)[0]
     };
     for opacity in [1.0, 0.5] {

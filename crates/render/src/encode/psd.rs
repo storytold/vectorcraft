@@ -479,7 +479,7 @@ pub(crate) fn export_within(
         let mut base = doc.clone();
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
-        let boxes = doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush);
+        let boxes = doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile);
         let brushes = BrushBlends::default();
         let symbols = blending_symbols(doc, &boxes, &brushes);
         let mut parts = Parts {
@@ -1113,12 +1113,17 @@ impl BrushBlends {
         let Some(name) = &stroke.brush else { return false };
         let Some((brush, resolved)) = self.lookup.resolved_stroke(by.boxes.document(), stroke) else { return false };
         let placement = &resolved.brush_placement;
-        // Every stroke with the brush shares this answer, whatever its own art.
-        let inside = Blending { brushes: None, in_symbol: true, ..by };
+        // Every stroke with the brush shares this answer, whatever its own art. The tile as drawn is a
+        // copy, so the type in it is not kept by address in `by.placed`.
+        let own_tile_blends = |tile: Node| {
+            let placed = RefCell::default();
+            let inside = Blending { brushes: None, in_symbol: true, placed: &placed, ..by };
+            tile.blend != BlendMode::Normal || !tile.isolate && blends_through(&tile, inside)
+        };
         // The art of a placed file's brush can name symbols of that file, which `by.symbols` lacks.
         let blends = |tile: &Node| match placement {
             Some(_) => by.boxes.brush_tile_blends(tile),
-            None => tile.blend != BlendMode::Normal || !tile.isolate && blends_through(tile, inside),
+            None => vectorcraft_brush::drawn_tile(by.boxes.document(), tile).is_some_and(own_tile_blends),
         };
         let mut cache = self.tiles.borrow_mut();
         let tiles = cache

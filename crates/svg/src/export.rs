@@ -275,7 +275,7 @@ fn write(
         exact_type: false,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
-        symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush),
+        symbol_lookup: doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile),
         symbol_nest: 0,
         symbol_nodes: 0,
         inline_graphic: None,

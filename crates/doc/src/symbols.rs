@@ -301,6 +301,8 @@ pub struct SymbolBoxes<'a> {
     blending: RefCell<HashMap<blending::Shown, bool>>,
     /// Checks whether an entry can be read as a brush when numbering brushes of the same name.
     is_brush: Option<fn(&serde_json::Value) -> bool>,
+    /// Takes out of a brush tile what strokes do not draw of it ([`Self::with_drawn_tiles`]).
+    drawn_tile: Option<fn(&Document, &Node) -> Option<Node>>,
     /// How many files the document is placed in, for the boxes [`Self::in_file`] makes.
     file_depth: usize,
     /// Whether an answer about blending came from a file placed in the document
@@ -612,6 +614,7 @@ impl Document {
             outlined_layers: RefCell::default(),
             blending: RefCell::default(),
             is_brush: None,
+            drawn_tile: None,
             file_depth: 0,
             reads_files: Cell::new(false),
             darkens_files: false,

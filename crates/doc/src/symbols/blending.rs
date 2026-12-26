@@ -43,8 +43,8 @@ pub(super) enum Shown {
 }
 
 /// Identifies a placed file answer by document address, nesting depth, optional brush name,
-/// overprint settings, and the address of the brush check, if any.
-type FileAnswerKey = (usize, usize, Option<String>, (bool, bool), Option<usize>);
+/// overprint settings, and the addresses of the brush check and of the tile filter, if any.
+type FileAnswerKey = (usize, usize, Option<String>, (bool, bool), [Option<usize>; 2]);
 
 /// What [`SymbolBoxes::in_file`] found. Each answer comes with the document, held weakly so that
 /// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
@@ -154,6 +154,15 @@ impl SymbolBoxes<'_> {
         self
     }
 
+    /// Uses `drawn_tile` to take out of each brush tile what strokes do not draw of it before blending
+    /// in the tile counts, for a caller that reports lost blend modes. It returns `None` for a tile that
+    /// draws nothing. Without it that art counts too, which draws the same picture.
+    pub fn with_drawn_tiles(mut self, drawn_tile: fn(&Document, &Node) -> Option<Node>) -> Self {
+        self.drawn_tile = Some(drawn_tile);
+        self.blending.get_mut().clear();
+        self
+    }
+
     /// The overprints that [`Self::shown_art_blends`] counts as blending although the art is stored
     /// without a blend mode: those in placed files ([`Self::with_darkened_files`]), and those of
     /// brushed strokes, on a print plate.
@@ -204,10 +213,19 @@ impl SymbolBoxes<'_> {
     /// the art below the stroke, as [`Self::shown_art_blends`] counts the tiles of a brush.
     pub fn brush_tile_blends(&self, art: &Node) -> bool {
         let mut shows = HashSet::new();
-        self.root_blends(art, &mut shows) || {
-            without_brushes(&mut shows);
-            shows.iter().any(|shown| self.art_blends(shown))
-        }
+        self.tile_blends(art, &mut shows) || shows.iter().any(|shown| self.art_blends(shown))
+    }
+
+    /// [`Self::root_blends`] of `art`, a tile of a brush, as strokes draw it
+    /// ([`Self::with_drawn_tiles`]).
+    fn tile_blends(&self, art: &Node, shows: &mut HashSet<Shown>) -> bool {
+        let drawn = match self.drawn_tile {
+            Some(drawn_tile) => drawn_tile(self.doc, art).map(Cow::Owned),
+            None => Some(Cow::Borrowed(art)),
+        };
+        let blends = drawn.is_some_and(|art| self.root_blends(&art, shows));
+        without_brushes(shows);
+        blends
     }
 
     /// Whether blending in the art of the file placed as `p`, which this document has not mounted,
@@ -248,8 +266,8 @@ impl SymbolBoxes<'_> {
         if self.file_depth >= MAX_DEPTH {
             return false;
         }
-        let check = self.is_brush.map(|check| check as usize);
-        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned), self.darkened_overprints(), check);
+        let rules = [self.is_brush.map(|check| check as usize), self.drawn_tile.map(|drawn| drawn as usize)];
+        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned), self.darkened_overprints(), rules);
         let revision = reads_revision();
         let holds = |at: Option<u64>| at.is_none_or(|at| at == revision);
         let known = FILE_ANSWERS.with_borrow(|kept| kept.get(&key).filter(|(_, at, _)| holds(*at)).map(|(_, _, blends)| *blends));
@@ -259,6 +277,7 @@ impl SymbolBoxes<'_> {
         let _reads = doc.use_prepared_placed_reads();
         let mut file = doc.symbol_boxes().with_darkened_files(self.darkens_files);
         file.is_brush = self.is_brush;
+        file.drawn_tile = self.drawn_tile;
         file.brush_plate |= self.brush_plate;
         file.file_depth = self.file_depth + 1;
         let blends = answer(&file);
@@ -330,11 +349,7 @@ impl SymbolBoxes<'_> {
             Shown::Symbol(name) => self.symbol_art(name).is_some_and(|art| self.root_blends(&self.darkened(art), shows)),
             // A mounted file that could not be read draws nothing.
             Shown::Mounted(key) => self.doc.mounted_file_art(key, self.darkens_files).is_some_and(|art| self.root_blends(&art, shows)),
-            Shown::Brush(name) => {
-                let blends = brush_art(self.doc, name, self.is_brush).iter().any(|art| self.root_blends(art, shows));
-                without_brushes(shows);
-                blends
-            }
+            Shown::Brush(name) => brush_art(self.doc, name, self.is_brush).iter().any(|art| self.tile_blends(art, shows)),
             Shown::FileBrush(key, name) => {
                 let Some(file) = self.doc.placed_brush_owner(key) else { return false };
                 // The document's own brush of that name can take its place.
@@ -741,6 +756,39 @@ mod tests {
         assert!(!line.blends_through_in(&boxes));
         let boxes = boxes.with_brush_check(|entry| entry.get("scale").is_none_or(Value::is_number));
         assert!(line.blends_through_in(&boxes));
+    }
+
+    /// With a filter for brush tiles, the instance that it takes out of a tile and a tile at no opacity
+    /// do not count, in the document's own brush and in that of a placed file.
+    #[test]
+    fn art_that_strokes_leave_out_of_a_brush_tile_does_not_count() {
+        fn drawn(_: &Document, art: &Node) -> Option<Node> {
+            let mut art = Some(art.clone()).filter(|art| art.opacity > 0.0)?;
+            let left_out = |n: &Node| matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Left out");
+            art.children_mut()?.retain(|c| !left_out(c));
+            Some(art)
+        }
+        for (case, (name, opacity, blends)) in [("Kept", 1.0, true), ("Left out", 1.0, false), ("Kept", 0.0, false)].into_iter().enumerate() {
+            let mut file = Document::new(10.0, 10.0);
+            let stamp = square(&mut file, BlendMode::Multiply);
+            symbol(&mut file, name, vec![stamp]);
+            let members = vec![square(&mut file, BlendMode::Normal), instance(&mut file, name)];
+            let mut tile = group(&mut file, members);
+            tile.opacity = opacity;
+            brush(&mut file, "Brush", "art", &tile);
+            let line = brushed(&mut file, "Brush");
+            let page = group(&mut file, vec![line.clone()]);
+            let what = format!("{name} at {opacity}");
+            let boxes = file.symbol_boxes();
+            assert!(line.blends_through_in(&boxes) && boxes.brush_tile_blends(&tile), "{what}, without the filter");
+            let boxes = boxes.with_drawn_tiles(drawn);
+            assert_eq!([line.blends_through_in(&boxes), boxes.brush_tile_blends(&tile)], [blends; 2], "{what}");
+            let mut d = Document::new(100.0, 100.0);
+            let (p, shown) = placed(&mut d, &format!("blending-drawn-tiles {case}"));
+            read_as(&p, file.clone(), page);
+            assert!(shown.blends_through_in(&d.symbol_boxes()), "{what}, in a file, without the filter");
+            assert_eq!(shown.blends_through_in(&d.symbol_boxes().with_drawn_tiles(drawn)), blends, "{what}, in a file");
+        }
     }
 
     /// A stroke of a placed file's art draws with the file's brush, or with the document's own brush

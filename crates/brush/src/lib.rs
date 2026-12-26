@@ -2070,6 +2070,18 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
     }
 }
 
+/// `art`, a tile of a brush that a stroke of `doc` draws with, without what the stroke's pieces leave
+/// out: the instances and pattern paints that draw a brushed stroke ([`draws_brushed`]). `None` when
+/// that is all of it, or when the tile is at no opacity.
+pub fn drawn_tile(doc: &Document, art: &Node) -> Option<Node> {
+    if art.opacity <= 0.0 {
+        return None;
+    }
+    let mut nodes = vec![art.clone()];
+    leave_out_brushed(doc, &mut nodes, &mut Known::new());
+    nodes.pop()
+}
+
 /// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
 /// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
 /// preserving each piece's own transparency. `None` if nothing is brushed.
