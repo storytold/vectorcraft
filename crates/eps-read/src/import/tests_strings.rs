@@ -321,7 +321,6 @@ fn operators_that_go_through_a_long_array_count_its_elements() {
     for (operands, op, least, broken) in [
         ("sh", Op::ShFill, read, false),
         ("<< /PatternType 2 /Shading sh >> matrix makepattern", Op::SetPattern, read, false),
-        ("<< /PatternType 2 /Shading sh >> matrix makepattern setpattern 2 1 true [2 0 0 1 0 0] <40>", Op::ImageMask, read, false),
         ("<< /BBox a /PaintProc { } >>", Op::ExecForm, read, false),
         ("/Helvetica findfont 10 scalefont setfont 0 0 moveto (a) a", Op::XShow, read, false),
         ("65536 array 0 a", Op::PutInterval, 65536, false),
@@ -371,6 +370,8 @@ fn a_long_array_counts_only_where_it_is_read() {
         (axial("", "/Encode a"), axial("", "/Domain a"), Op::ShFill),
         (axial("/Decode a", ""), axial("/Extend a", ""), Op::ShFill),
         (selected(axial("", "/Coords a")), selected(axial("", "/C1 a")), Op::SetPattern),
+        (selected(axial("/Decode a", "")), selected(axial("/Extend a", "")), Op::SetPattern),
+        (selected(axial("/Decode a", "")), selected(axial("/Background a", "")), Op::SetPattern),
         (stitched("/Bounds [] /Encode [0 1] /C0 a"), stitched("/Bounds [] /Encode a"), Op::ShFill),
         (sampled("/Bounds a"), sampled("/Decode a"), Op::ShFill),
         (by_function("/Decode a"), by_function("/Domain a"), Op::ShFill),
@@ -394,6 +395,12 @@ fn a_long_array_counts_only_where_it_is_read() {
         assert_eq!(without, with, "{unused} {op:?}");
         assert!(spent(&used) >= read, "{used} {op:?}");
     }
+    // The ends of a gradient are read with its pattern: art painted with it doesn't read them again.
+    let mask = |coords: &str| {
+        let sh = format!("<< /ShadingType 2 /ColorSpace /DeviceGray /Coords {coords} /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>");
+        cost(&format!("/a 65536 array def {} setpattern 2 1 true [2 0 0 1 0 0] <40>", selected(sh)), Op::ImageMask)
+    };
+    assert_eq!(mask("a"), mask("[]"));
 }
 
 /// The most bytes the program may still ask for.

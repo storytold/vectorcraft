@@ -7,7 +7,10 @@
 //! selected or was dropped). The ids of the dropped art (without them, the selection's) stay with
 //! the dialog's OK.
 
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+use craft::ui::display::{Picture, PictureSize};
+use craft::ui::layout_components::Row;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::Label;
 use serde_json::Value;
@@ -61,7 +64,22 @@ fn chosen(d: &DialogFields) -> &'static str {
     TYPES.into_iter().find(|t| *t == ty).unwrap_or("calligraphic")
 }
 
-/// The rows: the five types, those that need art off when there is none, and the note that says why.
+/// A representative built-in brush definition for previewing brush type `ty` in New Brush.
+fn sample_def(ty: &str) -> Value {
+    let preferred = match ty {
+        "calligraphic" => "6 pt. Flat",
+        "scatter" => "Confetti",
+        "art" => "Tapered Stroke",
+        "bristle" => "Bristle Round",
+        _ => "Chain",
+    };
+    let lib = vectorcraft_brush::defaults();
+    let brush = lib.iter().find(|b| b.name == preferred).or_else(|| lib.iter().find(|b| b.kind.type_id() == ty));
+    brush.and_then(|b| serde_json::to_value(b).ok()).unwrap_or_default()
+}
+
+/// The rows: the five types, a live stroke sample of the chosen type, those that need art off when
+/// there is none, and the note that says why.
 fn params(art: bool) -> Vec<Param> {
     let labels = [tl!("Calligraphic Brush"), tl!("Scatter Brush"), tl!("Art Brush"), tl!("Bristle Brush"), tl!("Pattern Brush")];
     let options = TYPES.into_iter().zip(labels).map(|(ty, label)| (ty.to_string(), Label::from(label))).collect();
@@ -69,8 +87,22 @@ fn params(art: bool) -> Vec<Param> {
     if !art {
         kind = kind.disabled_options(TYPES.into_iter().filter(|ty| needs_art(ty)));
     }
+    let preview = Param::custom("preview", "", |ui, fields, _| {
+        let def = sample_def(chosen(fields));
+        Row::new()
+            .show(ui, |ui, _| {
+                Picture::painter("", ThumbAspect::new(40, 10), |cx, rect| {
+                    crate::panels::brushes::paint_definition(cx, rect, None, &def);
+                })
+                .extent(PictureSize::Sample(ThumbSize::Large))
+                .show(ui);
+            })
+            .output
+    })
+    .full_width();
     vec![
         kind,
+        preview,
         Param::read_only_text("note", "", tl!("Select art to make a scatter, art or pattern brush.")).full_width().visible_when("__art", false),
     ]
 }

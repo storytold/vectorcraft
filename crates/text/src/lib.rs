@@ -79,10 +79,11 @@ pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
     decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+    take_source_composer,
 };
 pub use shape::{
-    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, kinsoku_set_from, line_breaks, line_start_space,
-    repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
+    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_mark, kinsoku_set_from, line_breaks,
+    line_start_space, repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

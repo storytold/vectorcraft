@@ -716,8 +716,9 @@ fn an_object_out_of_view_follows_its_symbol_and_brush() {
     for limit in [4.0, 400.0] {
         let art = corner(&mut d, limit);
         vectorcraft_brush::store(&mut d, &[Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
-        // The view is far from the path, and measures it to cull it.
-        r.render(&d, TILE, TILE, Affine::translate((-40.0, 200.0)), &opts);
+        // The view is far from the path, past the room for the point a brush can draw at so sharp a
+        // corner, and measures it to cull it.
+        r.render(&d, TILE, TILE, Affine::translate((-40.0, 2000.0)), &opts);
         let kept: Vec<f64> = r.geom.values().filter(|e| matches!(e.node.kind, NodeKind::Path { .. })).filter_map(|e| e.hairlines).collect();
         assert_eq!(kept.len(), 1, "the path's reach is kept with its bounds");
         hairlines.extend(kept);

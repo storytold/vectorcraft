@@ -2,6 +2,60 @@ use super::*;
 
 include!("../../tests/support/cmd/threads/tests.rs");
 
+/// Duplicate copies a thread as a thread when every frame of it is copied, as Paste does: the
+/// copies are linked in the same order, and typing in the first copy flows on into the second.
+/// A copy of one frame alone is in no thread. Undo takes the copied thread away again.
+#[test]
+fn duplicating_every_frame_of_a_thread_threads_the_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap();
+    assert_eq!(threads(&s), [[a, b]], "a copy of one frame is in no thread");
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let ids = s.execute("edit.duplicate", &json!({"dx": 0, "dy": 100})).unwrap()["ids"].clone();
+    let copies: Vec<u64> = ids.as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies.clone()]);
+    assert_eq!(first_line(&s, copies[1]), first_line(&s, b), "the second copy continues the paragraph as the second frame does");
+    let before = text(&s, copies[1]);
+    s.execute("text.editRange", &json!({"id": copies[0], "start": 0, "end": 0, "insert": "NEW WORDS HERE "})).unwrap();
+    assert_ne!(text(&s, copies[1]), before, "typing in the first copy flows on into the second");
+    assert_eq!(text(&s, b), before, "the original thread is left as it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[a, b]]);
+}
+
+/// Duplicate Artboard copies the frames of a thread on the artboard as a thread of their own.
+#[test]
+fn duplicating_an_artboard_threads_its_copied_frames() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let r = s.execute("artboard.duplicate", &json!({"index": 0})).unwrap();
+    let copies: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(threads(&s), [vec![a, b], copies]);
+}
+
+/// Two artboards copied together, by Duplicate Artboards or an Alt-drag, with a frame of one thread
+/// on each: the copied frames are a thread too.
+#[test]
+fn copying_two_artboards_threads_the_frames_that_run_between_them() {
+    for (command, params, key) in [
+        ("artboard.duplicate", json!({"indices": [0, 1], "art": true}), "ids"),
+        ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 1000, "copy": true, "moveArt": true}), "moved"),
+    ] {
+        let (mut s, a, b) = setup();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 600, "height": 300})).unwrap();
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        s.execute("object.move", &json!({"dx": 1000, "dy": 0})).unwrap();
+        let r = s.execute(command, &params).unwrap();
+        let copies: Vec<u64> = r[key].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert_eq!(copies.len(), 2, "{command}");
+        assert_eq!(threads(&s), [vec![a, b], copies], "{command}");
+    }
+}
+
 /// A file that lists a frame more than once, in its own thread or in another, flows the story
 /// through each frame once: repeated places would copy its text again and again.
 #[test]
@@ -1991,4 +2045,64 @@ fn review_settled_thread_does_not_rewrite_its_opacity_mask() {
     assert!(!super::super::maskedit::sync(&mut doc), "a settled thread must leave the stored mask art alone");
     assert!(doc.mask_edit.is_some());
     assert!([a, b].into_iter().all(|id| std::ptr::eq(editing.node(id).unwrap(), doc.node(id).unwrap())));
+}
+
+/// A group listed twice is copied twice, and the thread inside each copy is a thread of its own.
+#[test]
+fn copying_a_threaded_group_listed_twice_threads_both_copies() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute("object.transform", &json!({"ids": [group, group], "matrix": [1, 0, 0, 1, 0, 100], "copy": true})).unwrap();
+    let mut want = vec![vec![a, b]];
+    for id in r["ids"].as_array().unwrap() {
+        let copy = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        want.push(copy.children().unwrap().iter().map(|k| k.id.0).collect());
+    }
+    assert_eq!(want.len(), 3, "two copies");
+    assert_eq!(threads(&s), want);
+}
+
+/// Threading a frame that keeps the lines its file laid it out in composes its text: it shows all
+/// of its share, and one that holds the whole story keeps no lines of its own either.
+#[test]
+fn threading_a_frame_with_its_files_lines_composes_the_story() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let db = vectorcraft_text::FontDb::global();
+    let boxed = |x: f64, text: &str, width: f64, height: f64| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        t.xf = kurbo::Affine::IDENTITY;
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + width, height)) };
+        t
+    };
+    let long = TEXT.repeat(4);
+    let ends = |t: &TextObject| -> Vec<usize> { vectorcraft_text::layout(db, t).lines.iter().map(|l| l.end).collect() };
+    let from_file = |text: &str, w: f64, height: f64| {
+        let mut t = boxed(0.0, text, w, height);
+        t.keep_source_lines(ends(&boxed(0.0, text, w * 1.008, 2000.0)), vec![]);
+        t
+    };
+    // A frame whose file's lines, a little wider, show more of the text than fits once it is composed.
+    let width = (240..480)
+        .map(|w| f64::from(w) / 2.0)
+        .find(|&w| {
+            ends(&from_file(&long, w, 60.0)).last().is_some_and(|&end| vectorcraft_text::layout(db, &boxed(0.0, &long[..end], w, 60.0)).overflow)
+        })
+        .expect("a width whose file's lines show more");
+    for (text, height) in [(long.as_str(), 60.0), (long.as_str(), 2000.0)] {
+        let mut doc = Document::new(900.0, 2000.0);
+        let ids = [from_file(text, width, height), boxed(400.0, "", 200.0, 2000.0)].map(|t| {
+            let id = doc.alloc_id();
+            let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+            layer.children_mut().unwrap().push(std::sync::Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))));
+            id
+        });
+        doc.text_threads = vec![ids.to_vec()];
+        reflow(&Document::new(1.0, 1.0), &mut doc);
+        let [first, second] = ids.map(|id| text_of(&doc, id).unwrap().clone());
+        assert!(first.source_lines.is_none(), "{height}");
+        assert!(!vectorcraft_text::layout(db, &first).overflow, "{height}: the frame shows all of its share");
+        assert_eq!(first.plain_text() + &second.plain_text(), text, "{height}");
+    }
 }
