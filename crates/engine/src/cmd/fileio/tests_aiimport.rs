@@ -4376,6 +4376,46 @@ fn type_restyled_into_the_carried_font_as_a_thread_flows_is_measured_in_it() {
     }
 }
 
+/// A frame that keeps its text can return to the font its file carries after a family change.
+#[test]
+fn a_restyled_frame_can_return_to_its_carried_font() {
+    let (mut doc, a, b) = thread_with_carried_font("wide\nw");
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    for (id, text) in [(a, "wide\n"), (b, "w")] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let mut style = t.runs[0].style.clone();
+        if id == b {
+            // The last paragraph's line is taller than the first frame.
+            style.size = 130.0;
+        }
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, style)];
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], text)));
+    }
+    load::initialize_file_threads(&mut doc, false, true);
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(&doc, id));
+    }
+
+    for family in ["Source Sans 3", font.family.as_str()] {
+        let before = doc.clone();
+        let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+        for r in &mut t.runs {
+            r.style.font_family = family.into();
+        }
+
+        crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+        assert_eq!(imported_frame(&doc, a).plain_text(), "wide\n");
+        assert_eq!(imported_frame(&doc, b).plain_text(), "w");
+        if family == "Source Sans 3" {
+            assert_frame_in_named_font(&doc, b);
+        }
+    }
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(&doc, id));
+    }
+}
+
 /// Give the frames of `parts` their text in the carried font, the first frame's in capitals by its
 /// paragraph style. Returns the document as it was before the first frame took that style.
 fn style_first_frame_in_capitals(doc: &mut Document, parts: &[(NodeId, &str)]) -> Document {

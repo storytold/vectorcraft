@@ -629,8 +629,14 @@ fn changed_threads_name_file_fonts(before: &Document, doc: &Document) -> bool {
 /// most that many chosen for its thread, whose type in the rest is measured and drawn in the
 /// substitute.
 fn reflow_in_file_fonts(before: &Document, doc: &mut Document, source: ThreadSource, flows: impl Fn(&Document, &[NodeId], bool) -> bool) {
+    let mut seen = HashSet::new();
     let many = doc.text_threads.iter().any(|thread| {
-        let saved = thread.iter().filter_map(|id| crate::cmd::threads::story_part(before, doc, *id)?.file_fonts.as_deref());
+        let kept: Vec<_> = thread.iter().copied().filter(|id| seen.insert(*id)).collect();
+        let lost = kept.len() != thread.len();
+        if !flows(doc, &kept, lost) {
+            return false;
+        }
+        let saved = kept.iter().filter_map(|id| crate::cmd::threads::story_part(before, doc, *id)?.file_fonts.as_deref());
         saved.flat_map(|s| s.fonts.iter().take(MAX_FILE_FONTS)).map(|f| (&f.family, &f.style)).collect::<HashSet<_>>().len() > MAX_FILE_FONTS
     });
     let original = many.then(|| doc.clone());
@@ -744,13 +750,13 @@ fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
         && shaped_texts(&t.runs).iter().filter(|(st, _)| set_in(st)).all(|(st, text)| subset_chars(text, st).all(|ch| face.covers(ch)))
 }
 
-/// A thread frame with its text and active saved font keys from before native reflow, and all of a
+/// A thread frame with its text and active saved fonts before reflow, and all of a
 /// frame that the edit left alone and that is bound to a measuring subset.
 struct ThreadFrame {
     id: NodeId,
     original_text: Option<String>,
     untouched: Option<TextObject>,
-    active_keys: HashSet<String>,
+    active: Vec<FileFont>,
 }
 
 /// A thread's frames and the fonts its type is drawn in that the file carries.
@@ -887,11 +893,11 @@ fn carry_file_fonts_through_threads(
             .into_iter()
             .filter_map(|id| {
                 let t = crate::cmd::threads::text_of(doc, id)?;
-                let active_keys = if imported { HashSet::new() } else { t.file_fonts_in_use().iter().map(|font| font.key.clone()).collect() };
+                let active = if imported { vec![] } else { t.file_fonts_in_use().to_vec() };
                 let untouched = crate::cmd::threads::text_of(before, id).is_some_and(|old| std::ptr::eq(old, t));
-                let measured = fonts.iter().any(|f| f.measure.is_some() && active_keys.contains(&f.reference.key));
+                let measured = fonts.iter().any(|f| f.measure.is_some() && active.iter().any(|font| font.key == f.reference.key));
                 let untouched = (untouched && measured).then(|| t.clone());
-                Some(ThreadFrame { id, original_text: (!imported).then(|| t.plain_text()), untouched, active_keys })
+                Some(ThreadFrame { id, original_text: (!imported).then(|| t.plain_text()), untouched, active })
             })
             .collect();
         for frame in &frames {
@@ -923,7 +929,9 @@ fn name_deleted_frames(before: &Document, doc: &Document, thread: &[NodeId], fon
 /// a chosen subset, keep previously active references for other families and styles only if the
 /// frame's text is unchanged. Without a chosen subset, its remaining saved bindings keep their
 /// old hash. A frame of a subset that was given up is put back whole when neither the edit nor the
-/// flow changed it ([`same_flowed_frame`]).
+/// flow changed it ([`same_flowed_frame`]). After an edit, a frame whose text is unchanged also
+/// keeps its active references to thread fonts it no longer uses. Fonts used by its runs take
+/// priority within the frame's limit, and a frame keeping the same references keeps their order.
 fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, source: ThreadSource) {
     if carried.is_empty() {
         return;
@@ -933,13 +941,13 @@ fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, sou
         for frame in frames {
             let Some(NodeKind::Text(t)) = doc.node_mut(frame.id).map(|n| &mut n.kind) else { continue };
             if let Some(saved) = frame.untouched
-                && fonts.iter().any(|f| f.measure.is_none() && frame.active_keys.contains(&f.reference.key))
+                && fonts.iter().any(|f| f.measure.is_none() && frame.active.iter().any(|font| font.key == f.reference.key))
                 && same_flowed_frame(&saved, t)
             {
                 **t = saved;
                 continue;
             }
-            rebind_frame(t, &fonts, frame.original_text.as_deref(), &frame.active_keys, &images, source);
+            rebind_frame(t, &fonts, frame.original_text.as_deref(), &frame.active, &images, source);
         }
     }
     doc.images = images;
@@ -967,7 +975,7 @@ fn rebind_frame(
     t: &mut TextObject,
     fonts: &[ThreadFont],
     original_text: Option<&str>,
-    active_keys: &HashSet<String>,
+    active: &[FileFont],
     images: &BTreeMap<String, ImageBlob>,
     source: ThreadSource,
 ) {
@@ -976,21 +984,38 @@ fn rebind_frame(
         r.style.file_font_id = None;
     }
     let mut kept = file_fonts_for_frame(t, fonts);
-    if !kept.is_empty() {
+    let edit = source == ThreadSource::Edit;
+    if !kept.is_empty() || (edit && !active.is_empty()) {
         let text = t.plain_text();
-        let saved = if original_text == Some(text.as_str()) { t.file_fonts.take() } else { None };
-        if let Some(saved) = &saved {
-            kept.extend(saved.fonts.iter().filter(|font| active_keys.contains(&font.key)).cloned());
+        let unchanged = original_text == Some(text.as_str());
+        if edit && unchanged {
+            let unused = active.iter().filter(|font| fonts.iter().any(|f| f.reference == **font && !t.runs.iter().any(|r| f.matches(&r.style))));
+            kept.extend(unused.cloned());
         }
-        let mut file_fonts = FileFonts::new(kept, &text);
-        if source == ThreadSource::Edit {
-            // These faces already draw the thread. Binding them here leaves [`FontDb::generation`]
-            // as it is, so the layouts of all other type stay valid while a frame is dragged.
-            let faces = faces_in_use(t, &file_fonts.fonts, fonts, saved.as_deref());
-            file_fonts.bind(faces);
+        if !kept.is_empty() {
+            let saved = if unchanged { t.file_fonts.take() } else { None };
+            if let Some(saved) = &saved {
+                kept.extend(saved.fonts.iter().filter(|font| active.iter().any(|f| f.key == font.key)).cloned());
+            }
+            if edit && unchanged {
+                kept.sort_by_key(|font| {
+                    !t.runs.iter().any(|r| !r.text.is_empty() && r.style.font_family == font.family && r.style.font_style == font.style)
+                });
+                kept.truncate(MAX_FILE_FONTS);
+                if kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
+                    kept.sort_by_key(|font| active.iter().position(|f| f == font));
+                }
+            }
+            let mut file_fonts = FileFonts::new(kept, &text);
+            if edit {
+                // Bind the thread's faces without changing the font database generation, so
+                // other layouts stay valid while a frame is dragged.
+                let faces = faces_in_use(t, &file_fonts.fonts, fonts, saved.as_deref());
+                file_fonts.bind(faces);
+            }
+            t.file_fonts = Some(Box::new(file_fonts));
+            db.bind_file_fonts(t, |key| images.get(key));
         }
-        t.file_fonts = Some(Box::new(file_fonts));
-        db.bind_file_fonts(t, |key| images.get(key));
     }
     // Bounds, baselines and ink are all measured again in the faces now bound.
     let (lay, ink) = vectorcraft_text::layout_and_ink(db, t);
@@ -1055,9 +1080,8 @@ pub(crate) fn name_story_fonts(runs: &mut [TextRun], fonts: &[ThreadFont]) {
 /// `next`, what `frame` becomes in a story whose runs [`name_story_fonts`] named, bound to `fonts`
 /// from `doc`. `None` when that is `frame` itself.
 pub(crate) fn fitted_in_story_fonts(doc: &Document, frame: &TextObject, mut next: TextObject, fonts: &[ThreadFont]) -> Option<TextObject> {
-    let active_keys: HashSet<_> = frame.file_fonts_in_use().iter().map(|font| font.key.clone()).collect();
     drop_bindings_named_as(&mut next, fonts);
-    rebind_frame(&mut next, fonts, Some(&frame.plain_text()), &active_keys, &doc.images, ThreadSource::Edit);
+    rebind_frame(&mut next, fonts, Some(&frame.plain_text()), frame.file_fonts_in_use(), &doc.images, ThreadSource::Edit);
     (next != *frame).then_some(next)
 }
 
