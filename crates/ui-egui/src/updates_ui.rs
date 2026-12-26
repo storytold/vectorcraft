@@ -58,7 +58,9 @@ impl Runtime {
 
     /// The updater, built on the first call in a build that allows one; `None` in a nightly.
     fn updater(&mut self) -> Option<&mut Updater> {
-        if self.updater.is_none() && self.allowed {
+        // The installer starts the new build without this one's command line, so the folders
+        // automation is confined to would be forgotten by it: a confined app takes no update.
+        if self.updater.is_none() && self.allowed && !vectorcraft_engine::file_access::process_confined() {
             self.updater = Some(Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")));
         }
         self.updater.as_mut()
@@ -116,6 +118,20 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
     {
         let at_start = app.updates_rt.startup_wait.take().is_some();
         app.updates_rt.startup_done = true;
+        if app.updates_rt.allowed && vectorcraft_engine::file_access::process_confined() {
+            // A check at start says nothing; one asked for says why there is no update.
+            if !at_start {
+                dialogs.with(|h| {
+                    if !h.is_open::<HostedAlert>() {
+                        h.open(HostedAlert::new(Alert::new(
+                            tl!("VectorCraft Updates").to_string(),
+                            tl!("This window runs with the folders automation may use set, and an update would start again without them. Update from a window started without them.").to_string(),
+                        )));
+                    }
+                });
+            }
+            return Ok(Value::Null);
+        }
         let Some(updater) = app.updates_rt.updater() else {
             // A nightly's updates are the Launcher's: say so, rather than offer a stable release
             // that would install over the profile this build has to stay inside.
