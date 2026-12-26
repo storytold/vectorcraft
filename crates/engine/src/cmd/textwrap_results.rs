@@ -966,11 +966,8 @@ mod tests {
     /// options within the limit, and past it Expand Appearance warns, with that effect or without it.
     #[test]
     fn expanded_clipping_path_with_a_stroke_warns_when_its_group_has_an_effect() {
-        let zig_zag = vectorcraft_doc::Effect {
-            id: "distort.zigZag".into(),
-            params: json!({"size": 0.2, "ridges": 3, "points": "corner"}),
-            visible: true,
-        };
+        let zig_zag =
+            vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({"size": 0.2, "ridges": 3, "points": "corner"}), visible: true };
         let shift = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true };
         for (count, kept) in [(10, true), (2000, false)] {
             for effects in [vec![], vec![shift.clone()]] {
