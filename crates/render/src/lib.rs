@@ -209,7 +209,7 @@ pub struct Renderer {
     clips: FrameCache<usize, ClipEntry>,
     /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
     /// view's coefficients (see [`Self::drawn_clip_of`]).
-    snapped_clips: FrameCache<(usize, [u64; 6]), ClipEntry>,
+    snapped_clips: FrameCache<(usize, [u64; 6]), SnappedClipEntry>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
@@ -642,8 +642,8 @@ pub use bounds::{
 };
 pub use frame::FrameStats;
 use frame::{
-    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, StrokeEntry, StrokeKey,
-    TypeEdgeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, SnappedClipEntry, StrokeEntry,
+    StrokeKey, TypeEdgeEntry,
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};

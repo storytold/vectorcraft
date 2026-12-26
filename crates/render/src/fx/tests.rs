@@ -7894,6 +7894,8 @@ fn effects_clip_type_on_whole_pixels_to_the_letters_as_drawn() {
     }
 }
 
+/// An inline symbol that widens moves the letter after it, and Feather clips to the moved letter in
+/// a renderer that drew the narrow one: the art it clips to is made again with the symbol.
 #[test]
 fn feather_follows_type_on_whole_pixels_when_an_inline_symbol_widens() {
     use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
@@ -7937,7 +7939,8 @@ fn a_rasterize_image_with_type_between_pixels_clips_it_there() {
     let d = type_page(Point::new(10.37, 40.61), "H", true, &[point_pixels("art", true)]);
     let draw = |anti_alias| Renderer::new().render(&d, 480, 480, Affine::scale(8.0), &page_options(anti_alias)).pixels;
     let (art, snapped) = with_fonts_unchanged(|| (draw(crate::AntiAlias::Art), draw(crate::AntiAlias::Type)));
-    assert!(art.iter().any(|v| *v > 0), "the image shows");
+    let row_bytes = 480 * 4;
+    assert!(art[160 * row_bytes..320 * row_bytes].iter().any(|v| *v > 0), "the letter shows");
     let off = most_off(&art, &snapped);
     assert!(off <= 1, "a pixel is {off} levels off");
 }
@@ -7946,7 +7949,7 @@ fn a_rasterize_image_with_type_between_pixels_clips_it_there() {
 /// both without bands and when the image takes too many bands: the image's own grid draws nothing.
 #[test]
 fn effects_after_a_rasterize_image_over_its_limits_clip_type_as_the_frame_draws_it() {
-    use super::raster::RASTERIZE_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
 
     let _fonts = fonts_steady();
     let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
@@ -7955,16 +7958,22 @@ fn effects_after_a_rasterize_image_over_its_limits_clip_type_as_the_frame_draws_
             let opts = RenderOptions { rasterize_bands, ..page_options(crate::AntiAlias::Art) };
             let draw = |smoothing: &str| {
                 let d = type_page(Point::new(10.37, 40.61), "H", true, &[point_pixels(smoothing, false), effect.clone()]);
-                Renderer::new().render(&d, 480, 480, Affine::scale(8.0), &opts).pixels
+                let from_frame = RASTERIZED_FROM_FRAME.get();
+                let pixels = Renderer::new().render(&d, 480, 480, Affine::scale(8.0), &opts).pixels;
+                (pixels, RASTERIZED_FROM_FRAME.get() - from_frame)
             };
-            let (on_grid, snapped, plain) = with_fonts_unchanged(|| {
+            let ((native, on_grid), (snapped, over), (plain, _)) = with_fonts_unchanged(|| {
                 let on_grid = draw("type");
                 let budget = RASTERIZE_BUDGET.replace(50.0);
                 let over = (draw("type"), draw("art"));
                 RASTERIZE_BUDGET.set(budget);
                 (on_grid, over.0, over.1)
             });
-            assert!(most_off(&on_grid, &snapped) > 100, "{}: the image falls back to the frame's resolution", effect.0);
+            assert_eq!(on_grid, 0, "{}: an image within its limits has its own grid", effect.0);
+            assert!(over > 0, "{} with bands {rasterize_bands}: the image falls back to the frame's resolution", effect.0);
+            assert!(most_off(&native, &snapped) > 40, "{}: the image's own grid gives different pixels than the frame's resolution", effect.0);
+            let row_bytes = 480 * 4;
+            assert!(snapped[160 * row_bytes..320 * row_bytes].iter().any(|v| *v > 0), "{}: the letter shows", effect.0);
             let off = most_off(&snapped, &plain);
             assert!(off <= 1, "{} with bands {rasterize_bands}: a pixel is {off} levels off", effect.0);
         }
@@ -8033,6 +8042,43 @@ fn a_clipping_mask_after_feather_clips_to_the_letter_that_feather_drew() {
     assert!(first == second, "the kept raster gives the same pixels");
 }
 
+/// Create Clipping Mask after Feather leaves the letters down to the baseline that Feather's
+/// lower-resolution raster put them on. The image's own pixels move the baseline by half a pixel at
+/// most, so a mask that followed them, or the letters between pixels, would clear the rows below.
+/// The view shows a few rows around the baseline, which fit the budget at full resolution.
+#[test]
+fn a_clipping_mask_after_feather_leaves_the_letters_down_to_the_baseline_that_feather_drew() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let effects = [("stylize.feather", json!({"radius": 2})), point_pixels("type", true)];
+    let d = type_page(Point::new(10.37, 40.45), &"H".repeat(24), false, &effects);
+    let opts = page_options(crate::AntiAlias::Art);
+    let mut below = 0;
+    for step in 0..24 {
+        let budget = 400.0 + 15.0 * f64::from(step);
+        let (pixels, regions) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            let whole = PIXEL_CONTENT_BUDGET.replace(budget);
+            let pixels = r.render(&d, 24, 4, Affine::translate((-20.0, -40.0)), &opts).pixels;
+            PIXEL_CONTENT_BUDGET.set(whole);
+            let made = r.snapped_clips.used_in(r.stamp);
+            let regions: Vec<Rect> = made.filter_map(|(_, region, _)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
+            (pixels, regions)
+        });
+        // An H stands on its baseline, so the region ends there.
+        let [region] = regions[..] else { panic!("with {budget} pixels both effects clip to one region: {regions:?}") };
+        if region.y1 < 42.05 {
+            continue;
+        }
+        below += 1;
+        // The row from 41 to 42 lies below 40.95, the lowest baseline on the image's own pixels.
+        let row = &pixels.as_chunks::<96>().0[1];
+        assert!(row.iter().any(|v| *v > 0), "with {budget} pixels the mask clears letters that end at {}", region.y1);
+    }
+    assert!(below > 0, "a raster of Feather puts the letters more than a pixel lower");
+}
+
 /// Type that is drawn on whole pixels moves against its letters and its anchor as the view pans by
 /// part of a pixel: its shadow and its filtered content are made again there, as a new renderer
 /// makes them. A pan by whole pixels draws the kept ones.
@@ -8050,34 +8096,36 @@ fn effects_on_type_on_whole_pixels_follow_a_pan_by_part_of_a_pixel() {
     for effect in effects {
         let name = effect.0;
         let d = type_page(Point::new(4.2, 40.3), "HI", false, &[effect]);
-        with_fonts_unchanged(|| {
-            for step in 1..10 {
-                let part = f64::from(step) / 10.0;
+        for step in 1..10 {
+            let part = f64::from(step) / 10.0;
+            let (still, moving) = with_fonts_unchanged(|| {
                 let mut kept = Renderer::new();
                 let _ = kept.render(&d, 60, 60, view(0.0, 0.0), &opts);
-                let panned = kept.render(&d, 60, 60, view(part, part), &opts).pixels;
-                let fresh = Renderer::new().render(&d, 60, 60, view(part, part), &opts).pixels;
-                let off = most_off(&panned, &fresh);
-                assert!(off <= 1, "{name}: a pixel is {off} levels off after a pan by {part}");
+                let still = kept.render(&d, 60, 60, view(part, part), &opts).pixels;
                 let _ = kept.render(&d, 60, 60, view(0.0, 0.0), &dragged);
-                let panned = kept.render(&d, 60, 60, view(part, part), &dragged).pixels;
-                let off = most_off(&panned, &fresh);
-                assert!(off <= 1, "{name}: a pixel is {off} levels off after a pan by {part} while the view moves");
-            }
+                let moving = kept.render(&d, 60, 60, view(part, part), &dragged).pixels;
+                let fresh = Renderer::new().render(&d, 60, 60, view(part, part), &opts).pixels;
+                (most_off(&still, &fresh), most_off(&moving, &fresh))
+            });
+            assert!(still <= 1, "{name}: a pixel is {still} levels off after a pan by {part}");
+            assert!(moving <= 1, "{name}: a pixel is {moving} levels off after a pan by {part} while the view moves");
+        }
+        let (made, before, after, off) = with_fonts_unchanged(|| {
+            let images = |r: &Renderer| r.pixel_fx.values().map(|e| e.image.clone()).collect::<Vec<_>>();
             let mut kept = Renderer::new();
             let _ = kept.render(&d, 60, 60, view(0.4, 0.4), &opts);
-            let images: Vec<_> = kept.pixel_fx.values().map(|e| e.image.clone()).collect();
-            let made = super::renderer::silhouettes();
+            let (before, silhouettes) = (images(&kept), super::renderer::silhouettes());
             let panned = kept.render(&d, 60, 60, view(3.4, 2.4), &opts).pixels;
-            assert_eq!(super::renderer::silhouettes(), made, "{name}: a pan by whole pixels makes no silhouette");
-            assert_eq!(kept.pixel_fx.len(), images.len(), "{name}: a pan by whole pixels adds no raster");
-            for e in kept.pixel_fx.values() {
-                assert!(images.iter().any(|image| Arc::ptr_eq(image, &e.image)), "{name}: a pan by whole pixels filters nothing again");
-            }
+            let made = super::renderer::silhouettes() - silhouettes;
             let fresh = Renderer::new().render(&d, 60, 60, view(3.4, 2.4), &opts).pixels;
-            let off = most_off(&panned, &fresh);
-            assert!(off <= 1, "{name}: a pixel is {off} levels off after a pan by whole pixels");
+            (made, before, images(&kept), most_off(&panned, &fresh))
         });
+        assert_eq!(made, 0, "{name}: a pan by whole pixels makes no silhouette");
+        assert_eq!(after.len(), before.len(), "{name}: a pan by whole pixels adds no raster");
+        for image in &after {
+            assert!(before.iter().any(|kept| Arc::ptr_eq(kept, image)), "{name}: a pan by whole pixels filters nothing again");
+        }
+        assert!(off <= 1, "{name}: a pixel is {off} levels off after a pan by whole pixels");
     }
 }
 

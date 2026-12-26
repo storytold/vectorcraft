@@ -3,9 +3,9 @@ use vectorcraft_doc::Appearance;
 
 use super::{
     Affine, AntiAlias, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink,
-    MAX_GUIDE_DASHES, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx,
-    effects, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image, polygon_length,
-    rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    MAX_GUIDE_DASHES, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SnappedClipEntry, SymbolBoxes, TraceView,
+    blend_mode, brush_fx, effects, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image,
+    polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::text_snap;
@@ -505,8 +505,9 @@ impl Renderer {
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type are
-    /// dropped when the fonts have changed ([`crate::fx::rasterize_stage`]).
+    /// apply to bounds kept for a pass over artboards. The places of the Rasterize images of type
+    /// ([`crate::fx::rasterize_stage`]) and the regions that clipping paths of type clip to
+    /// ([`Self::clip_of`]) are dropped when the fonts have changed.
     pub(crate) fn check_reads_and_fonts(&mut self) {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         if reads != self.placed_reads {
@@ -526,10 +527,8 @@ impl Renderer {
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
-            // The regions that type clips to are the outlines of its glyphs.
-            let keeps = |n: &Node| !crate::holds_type(n) && !crate::holds_placed_document(n) && !holds_instance(n);
-            self.clips.retain(|(node, ..)| keeps(node));
-            self.snapped_clips.retain(|(node, ..)| keeps(node));
+            // The region that a clipping path of type clips to is the outlines of its glyphs.
+            self.clips.retain(|(node, ..)| !crate::holds_type(node) && !crate::holds_placed_document(node) && !holds_instance(node));
             // The places of the Rasterize image of type follow the outlines of its glyphs.
             self.fx_stages.retain(|_, e| !crate::holds_type(&e.0));
         }
@@ -563,7 +562,6 @@ impl Renderer {
             let shows_symbols = |n: &Node| holds_instance(n) || holds_inline_graphic(n);
             self.geom.retain(|_, e| !shows_symbols(&e.node));
             self.fx_stages.retain(|_, e| !shows_symbols(&e.0));
-            self.snapped_clips.retain(|(node, ..)| !holds_inline_graphic(node));
             self.forget_wide_layers(shows_symbols);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
@@ -684,7 +682,6 @@ impl Renderer {
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
             self.clips.retain(|(node, ..)| !holds_plugin_effect(node));
-            self.snapped_clips.retain(|(node, ..)| !holds_plugin_effect(node));
         }
     }
 
@@ -707,11 +704,13 @@ impl Renderer {
     }
 
     /// [`Self::clip_of`] for art `a` of `doc` drawn through `view` with type on whole pixels
-    /// ([`AntiAlias::Type`]): its live type clips where that drawing puts the glyphs.
+    /// ([`AntiAlias::Type`]): its live type clips where that drawing puts the glyphs. `a` is art that
+    /// the effects of an object are drawn around, which is made again when the fonts, symbols or
+    /// plug-ins it reads change, so its regions are kept by its address and the view alone.
     pub(crate) fn drawn_clip_of(&mut self, doc: &Document, a: &Arc<Node>, view: Affine) -> Option<Arc<(BezPath, FillRule)>> {
         let key = (Arc::as_ptr(a) as usize, view.as_coeffs().map(f64::to_bits));
         if let Some((node, region, fallback)) = self.snapped_clips.get(&key, self.stamp)
-            && Arc::ptr_eq(node, a)
+            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
         {
             if *fallback {
                 effects::stroke::note_lobe_fallback();
@@ -720,8 +719,8 @@ impl Renderer {
         }
         let Some(snapped) = with_snapped_type(doc, a, view) else { return self.clip_of(a) };
         let (region, fallback) = effects::stroke::with_lobe_fallback(|| effects::clip_outline_for_output(&snapped).map(Arc::new));
-        let bytes = size_of::<ClipEntry>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
-        self.snapped_clips.insert(key, (a.clone(), region.clone(), fallback), bytes, self.stamp);
+        let bytes = size_of::<((usize, [u64; 6]), SnappedClipEntry, Node)>() + region.as_ref().map_or(0, |r| lru::path_bytes(&r.0));
+        self.snapped_clips.insert(key, (Arc::downgrade(a), region.clone(), fallback), bytes, self.stamp);
         region
     }
 

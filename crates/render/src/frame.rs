@@ -124,6 +124,10 @@ pub(crate) struct GeomEntry {
 /// a trimmed stroke fell back to keeping its lobes.
 pub(crate) type ClipEntry = (Arc<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
 
+/// The art is held weakly so its address cannot be reused. The entry also holds the clip region
+/// and whether a trimmed stroke fell back to keeping its lobes.
+pub(crate) type SnappedClipEntry = (std::sync::Weak<Node>, Option<Arc<(BezPath, FillRule)>>, bool);
+
 /// A clipping path (kept alive) and what it paints: its background, fills and strokes ([`Node::clip_paint`]).
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
