@@ -9881,7 +9881,7 @@ fn the_transparency_after_a_group_is_over_that_of_type_beside_the_paths_in_it() 
         art.iter().map(|n| (matches!(n.kind, NodeKind::Text(_)), n.opacity, n.blend)).collect()
     };
     // Between the start and the end of the outer compound path.
-    let cases: [(&str, String, Looks); 9] = [
+    let cases: [(&str, String, Looks); _] = [
         ("none", format!("u\n{}U\n", inner(half)), [(1.0, Normal), (0.5, Normal)]),
         ("equal blending", format!("u\n{}U\n{multiply}", inner(multiply)), [(1.0, Multiply), (1.0, Multiply)]),
         ("equal opacity", format!("u\n{}U\n{half}", inner(half)), [(0.5, Normal), (0.25, Normal)]),
