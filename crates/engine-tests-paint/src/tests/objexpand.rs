@@ -596,6 +596,48 @@ fn each_copys_shadow_on_type_expands_as_the_canvas_draws_it() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
+/// Each copy of the Transform effect of a blend, repeat or Intertwine group draws the drop shadow
+/// listed before the effect under itself, and Expand Appearance keeps those shadows: the red squares'
+/// green shadow falls 20 pt to their right on the copy, 10 pt to the right and 5 pt down. The expanded
+/// art has no effects left, and each object in it an id of its own.
+#[test]
+fn each_copys_shadow_on_a_live_object_expands_as_the_canvas_draws_it() {
+    let grid = json!({"rows": 2, "cols": 1, "vSpacing": 60});
+    for (command, params) in [("object.blend.make", json!({})), ("object.repeat.grid", grid), ("object.intertwine.make", json!({}))] {
+        let mut s = session();
+        let mut ids = vec![];
+        for x in [20, 30] {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 30, "height": 30}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+        }
+        run(&mut s, "select.set", json!({"ids": ids}));
+        run(&mut s, command, params);
+        let shadow = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 10, "moveV": 5, "copies": 1}}));
+        let before = render(&s);
+        // The squares end at 60 pt and their copy at 70 pt: between them the squares' shadow is on
+        // the copy, and below the shadow the copy shows.
+        assert_eq!(before.pixel(40, 35), [255, 0, 0, 255], "{command}: the squares");
+        assert_eq!(before.pixel(65, 35), [0, 255, 0, 255], "{command}: their shadow, on the copy");
+        assert_eq!(before.pixel(65, 52), [255, 0, 0, 255], "{command}: the copy, below that shadow");
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let diff = differing(&before, &render(&s), 64);
+        assert_eq!(diff, 0, "{command}: {diff} pixels differ");
+        let (mut seen, mut count, mut effects) = (std::collections::HashSet::new(), 0, 0);
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                effects += n.appearance.effects.len();
+            });
+        }
+        assert_eq!(seen.len(), count, "{command}: each object has an id of its own");
+        assert_eq!(effects, 0, "{command}: no effects are left");
+    }
+}
+
 /// A group's Transform effect runs after its member's own Offset Path in Expand Appearance as on
 /// the canvas: the 100 pt square offset to 120 pt and scaled by half expands 60 pt wide.
 #[test]
@@ -613,6 +655,53 @@ fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
     let doc = &s.doc().unwrap().doc;
     let w = doc.node(doc.layers[0].id).and_then(|l| l.geometric_bounds()).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "{w}");
+}
+
+/// Expand Appearance preserves the placed file's image in each copy and preserves shadows between copies.
+#[test]
+fn expanding_copies_of_a_placed_document_with_raster_effects_keeps_its_embedded_image() {
+    let mut source = session();
+    let red = [255, 0, 0, 255].repeat(40 * 40);
+    let pixels =
+        craft_image_codecs::Image::from_raw(40, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, red).unwrap();
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    run(&mut source, "file.place", json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [65, 100], "link": false}));
+    let dir = vectorcraft_testkit::TempDir::new("expand-placed-image");
+    let path = dir.join("image.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
+
+    for (effect, params, transform) in [
+        ("blur.gaussian", json!({"radius": 3}), json!({"moveH": 70, "copies": 1})),
+        (
+            "stylize.dropShadow",
+            json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}),
+            json!({"moveH": 30, "moveV": 10, "copies": 1}),
+        ),
+    ] {
+        let mut s = session();
+        let placed = run(&mut s, "file.place", json!({"path": path, "at": [100, 100], "link": true}));
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        assert!(matches!(node(&s, id).kind, NodeKind::PlacedDocument(_)));
+        run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": effect, "params": params}));
+        run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": transform}));
+        let before = render(&s);
+        let red_pixels = if effect == "stylize.dropShadow" {
+            let [r, g, b, _] = before.pixel(95, 100);
+            assert!(r < 60 && g > 200 && b < 60, "the original's shadow covers the copy at (95, 100)");
+            [(55, 100), (95, 125)]
+        } else {
+            [(65, 100), (135, 100)]
+        };
+        for (x, y) in red_pixels {
+            let [r, g, b, _] = before.pixel(x, y);
+            assert!(r > 200 && g < 60 && b < 60, "{effect}: the image is visible at ({x}, {y})");
+        }
+
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        assert!(matches!(node(&s, id).kind, NodeKind::Image(_)), "{effect}: the object becomes an image");
+        let diff = differing(&before, &render(&s), 64);
+        assert!(diff < 100, "{effect}: {diff} pixels differ");
+    }
 }
 
 /// A group's Transform effect runs after the own Offset Path of an image in it in Expand Appearance

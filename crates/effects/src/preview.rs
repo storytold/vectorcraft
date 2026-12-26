@@ -2402,6 +2402,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some((solids, around)) = self.solids_of(n) {
             return Some(self.grown_extent(self.raster_extent(&solids)?, &around));
         }
+        // The copies of a live object that carry its raster effects are measured with them in its art.
+        if vectorcraft_doc::live::is_live(n)
+            && copies_carry_raster(n)
+            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, None))
+        {
+            return self.member_extent(&art);
+        }
         // The copies of a group or layer that carry its raster effects are measured with them.
         let ran = self.ran(n);
         let own = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {

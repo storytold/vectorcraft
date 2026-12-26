@@ -8615,8 +8615,13 @@ objects overlap by the bounds they are drawn in. The 3D effects of paths, type a
 opacity masks and inline graphics in type do not change the areas.
 
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
-in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
-Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
+in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
+Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, visible
+Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, a visible 3D effect listed after that
+Transform effect, or a visible Rasterize effect or
+color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
+exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
+overlap areas are found before the group's own effects, so `at` and `area`, and the
 Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
 and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
@@ -13814,7 +13819,12 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
+glow replaces the object with the image). When the copies of a live object carry raster effects, listed before the
+Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
+copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
+the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
+raster effects of their own an image.
+Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
 members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
@@ -14429,10 +14439,10 @@ with the copy; one listed after it is drawn once around all the copies. A copy's
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
 object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect, Crop Marks,
 Vector Halftone, or a painted fill or stroke with
-geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
-do not carry, such as a color adjustment, is also listed before the Transform effect; on a Shaper Group with a
-painted fill or stroke of its own and a geometry effect listed after the copies; and on any object other than a path,
-compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of the solids
+geometry effects of its own; when a path, group, layer, blend, envelope, repeat, gradient mesh, Intertwine group or
+placed document has a live-effect plug-in that paints; when an effect that copies
+do not carry, such as a color adjustment, is also listed before the Transform effect; and on a Shaper Group with a
+painted fill or stroke of its own and a geometry effect listed after the copies. The copies of the solids
 that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
 a symbol instance in perspective are made flat, each with its own filter, and then projected. When each copy places the
 image that a Rasterize effect made, as the description of Effect › Rasterize below says, the image includes a filter
