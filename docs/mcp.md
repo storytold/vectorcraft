@@ -13351,6 +13351,7 @@ and the Pathfinder operations, the geometry effects of a group, layer or compoun
 or a Transform with its copies, within the limits of the live effects) reshape what takes part too, after its Pathfinder
 effects. Blends, envelopes and symbol instances inside it then take part as the art they draw, and groups inside it pass
 their opacity and blend mode to their shapes. A shape in it that its effects leave nothing of is an operand without area.
+Trap makes its traps from the shapes without those geometry effects.
 Hidden objects take no part. The result replaces a group with everything in it, so a hidden member goes with the group,
 as an image in it does; a selected object that is hidden, that is inside a hidden group or layer, or that shows nothing
 because all its members are hidden, stays as it is, and an operation on such objects alone reports an error. In a clipping layer
