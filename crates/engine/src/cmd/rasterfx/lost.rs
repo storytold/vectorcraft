@@ -108,8 +108,11 @@ pub(in crate::cmd) fn any_undecodable<'a>(images: impl IntoIterator<Item = &'a P
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use craft_geom::Affine;
-    use vectorcraft_doc::{Appearance, Effect, ImageObject, LinkInfo, Node, NodeKind, OpacityMask};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, ImageObject, LinkInfo, Node, NodeKind, OpacityMask, PatternDef, Symbol};
 
     use super::*;
 
@@ -140,9 +143,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_missing_image_under_a_raster_effect_in_an_omitted_mask_is_not_noted() {
-        let mut doc = Document::new(100.0, 100.0);
+    fn radial() -> Effect {
+        Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 4}), visible: true }
+    }
+
+    /// An image without pixels, with a raster effect of its own.
+    fn blurred_missing_image(doc: &mut Document) -> Node {
         let image = ImageObject {
             key: "none".into(),
             width: 20,
@@ -152,23 +158,97 @@ mod tests {
             placement: Default::default(),
             pixels: None,
         };
-        let mut mask = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
-        mask.appearance.effects.push(Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 4}), visible: true });
-        let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 20.0));
-        let masked = Node::path(doc.alloc_id(), shape, Appearance::default_art()).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
-        doc.insert(Some(doc.layers[0].id), 0, masked).unwrap();
+        let mut n = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        n.appearance.effects.push(radial());
+        n
+    }
 
+    /// A rectangle whose opacity mask is [`blurred_missing_image`].
+    fn masked_rectangle(doc: &mut Document) -> Node {
+        let mask = blurred_missing_image(doc);
+        let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 20.0));
+        Node::path(doc.alloc_id(), shape, Appearance::default_art()).with_mask(Some(Box::new(OpacityMask::new(mask, true))))
+    }
+
+    /// The warnings of an export of `doc` that lost an image in a piece the flattening made.
+    fn noted(doc: &Document, which: Which, omit_masks: bool) -> Vec<String> {
         let piece = NodeId(doc.peek_next_id());
+        let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
+        let mut warnings = vec![];
+        lost.note_over(doc, None, HiddenArtwork::Omitted, omit_masks, &mut warnings);
+        warnings
+    }
+
+    const TINY: Which = Which::Pixel { cmyk: false, filters: false };
+
+    #[test]
+    fn a_missing_image_under_a_raster_effect_in_an_omitted_mask_is_not_noted() {
+        let mut doc = Document::new(100.0, 100.0);
+        let masked = masked_rectangle(&mut doc);
+        doc.insert(Some(doc.layers[0].id), 0, masked).unwrap();
         for (which, omit_masks, expected) in [
-            (Which::Pixel { cmyk: false, filters: false }, true, vec![]),
+            (TINY, true, vec![]),
             (Which::Pixel { cmyk: false, filters: true }, false, vec![UNDECODED]),
             (Which::All, true, vec![]),
             (Which::All, false, vec![UNDECODED]),
         ] {
-            let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
-            let mut warnings = vec![];
-            lost.note_over(&doc, None, HiddenArtwork::Omitted, omit_masks, &mut warnings);
-            assert_eq!(warnings, expected);
+            assert_eq!(noted(&doc, which, omit_masks), expected);
         }
+    }
+
+    /// An effect on a group draws its members with their opacity masks into an image, also in a file
+    /// without opacity masks. An effect on the group's own fill draws only that fill, except in a
+    /// symbol, whose groups become images whole, and on a stroke without weight, which paints
+    /// nothing beside the members.
+    #[test]
+    fn a_group_effect_counts_the_masks_of_its_members_and_a_fill_effect_does_not() {
+        let mut on_group = Appearance::default();
+        on_group.effects.push(radial());
+        let mut on_fill = Appearance::default_art();
+        on_fill.items[0].effects_mut().push(radial());
+        let mut on_empty_stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        on_empty_stroke.items[1].effects_mut().push(radial());
+        let mut on_both = on_fill.clone();
+        on_both.effects.push(radial());
+        for (what, appearance, in_symbol, expected) in [
+            ("group", &on_group, false, vec![UNDECODED]),
+            ("fill", &on_fill, false, vec![]),
+            ("fill in a symbol", &on_fill, true, vec![UNDECODED]),
+            ("stroke without weight", &on_empty_stroke, false, vec![UNDECODED]),
+            ("group and fill", &on_both, false, vec![UNDECODED]),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let masked = masked_rectangle(&mut doc);
+            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(masked)]);
+            art.appearance = appearance.clone().into();
+            if in_symbol {
+                doc.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(art), dynamic: false });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+            }
+            doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+            for which in [TINY, Which::All] {
+                assert_eq!(noted(&doc, which, true), expected, "effect on the {what}");
+                assert_eq!(noted(&doc, which, false), vec![UNDECODED], "effect on the {what}, in a file with opacity masks");
+            }
+        }
+    }
+
+    /// The pattern of a group's blurred fill is drawn into the image of that fill.
+    #[test]
+    fn a_missing_image_in_the_pattern_of_a_blurred_group_fill_is_noted() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut tile = blurred_missing_image(&mut doc);
+        tile.appearance.effects.clear();
+        doc.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 20.0));
+        let member = Node::path(doc.alloc_id(), shape, Appearance::default_art());
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        group.appearance = Appearance::basic(paint, Paint::None, 1.0).into();
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        assert_eq!(noted(&doc, Which::All, true), Vec::<String>::new());
+        doc.node_mut(id).unwrap().appearance.items[0].effects_mut().push(radial());
+        assert_eq!(noted(&doc, Which::All, true), vec![UNDECODED]);
     }
 }

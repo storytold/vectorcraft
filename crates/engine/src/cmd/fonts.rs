@@ -978,6 +978,24 @@ impl<'a> Printed<'a> {
         self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
     }
 
+    /// Whether that image holds the members of `n` too. An export turns the fills and strokes that a
+    /// group or layer among the objects of the document has of its own into art beside its members,
+    /// so their effects leave the members out of the image. The art of symbols, patterns and opacity
+    /// masks keeps such groups whole.
+    fn members_drawn_as_image(&self, n: &Node) -> bool {
+        use vectorcraft_render::effects::{has_geometry, has_pathfinder, paints};
+        if !self.drawn_as_image(n) {
+            return false;
+        }
+        let evaluated = || has_pathfinder(n) || has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(paints);
+        if self.makes_image.is_none() || !self.own || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || !evaluated() {
+            return true;
+        }
+        let mut unpainted = n.clone();
+        unpainted.appearance.items.clear();
+        self.drawn_as_image(&unpainted)
+    }
+
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
     /// while [`Printed::own`] is set: those whose bounds meet one of `areas`, or with `None` (in the
     /// art of a symbol, opacity mask, pattern or placed document, in brush pieces, or in a live
@@ -1007,7 +1025,7 @@ impl<'a> Printed<'a> {
         if overprints.is_some() && !draws_art_as_is(n) {
             self.skip_overprints = None;
         }
-        self.in_effect |= self.drawn_as_image(n);
+        self.in_effect |= self.members_drawn_as_image(n);
         self.knockout = n.knocks_out(knockout);
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
@@ -1386,10 +1404,15 @@ impl<'a> Printed<'a> {
             self.skip_overprints = overprints;
             self.own = own;
         }
-        self.paint_art(paint);
+        let in_effect = self.in_effect;
+        if !paint.is_empty() {
+            // The fills and strokes of a group or layer can have raster effects that leave its members out.
+            self.in_effect |= self.drawn_as_image(n);
+            self.paint_art(paint);
+            self.in_effect = in_effect;
+        }
         if !frame.is_empty() {
             // The frame or path of type has raster effects of its own.
-            let in_effect = self.in_effect;
             self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| self.drawn_as_image(&shape));
             self.paint_art(frame);
             self.in_effect = in_effect;
