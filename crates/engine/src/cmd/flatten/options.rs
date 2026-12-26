@@ -11,7 +11,7 @@ use super::super::textwrap_results::drop_costly_wraps;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
+    Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, hidden_keys_draw, needs_selected_repeat_placement,
     place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
@@ -265,9 +265,11 @@ impl FlattenOptions {
 
     /// Whether `n`, art of `d`, shows transparency these options flatten
     /// ([`Node::shows_transparency`], colorized images as [`Self::counts_colorize`] says, but for
-    /// [`Self::overprinting_colorize`]).
+    /// [`Self::overprinting_colorize`]), or a blend in it can draw some from its hidden keys
+    /// ([`hidden_keys_draw`]).
     pub(crate) fn shows_transparency(&self, d: &Document, n: &Node) -> bool {
-        n.shows_transparency_with(&|c| self.counts_colorize(d, c) && !self.is_overprinting_colorize(c))
+        let colorize = |c: &Node| self.counts_colorize(d, c) && !self.is_overprinting_colorize(c);
+        n.shows_transparency_with(&colorize) || hidden_keys_draw(n, &|key| key.shows_transparency_with(&colorize))
     }
 
     /// Whether `n` is one of [`Self::overprinting_colorize`]: the same id showing the same image
@@ -377,9 +379,15 @@ impl FlattenOptions {
         !self.keeps_colorize || !solid || blob.is_some_and(|b| b.gray_source().is_none())
     }
 
-    /// `n` shows an image whose see-through pixels count as transparency.
+    /// `n` shows an image whose see-through pixels count as transparency, also in the steps that a
+    /// blend in it can draw from its hidden keys ([`hidden_keys_draw`]).
     pub(crate) fn draws_see_through_image(&self, n: &Node) -> bool {
-        self.no_transparency.as_ref().is_some_and(|keys| draws_image(n, keys)) || self.over_white.as_ref().is_some_and(|w| w.drawn_by(n))
+        let (keys, over_white) = (self.no_transparency.as_ref(), self.over_white.as_ref());
+        if keys.is_none_or(BTreeSet::is_empty) && over_white.is_none_or(|w| w.keys.is_empty()) {
+            return false;
+        }
+        let draws = |n: &Node| keys.is_some_and(|keys| draws_image(n, keys)) || over_white.is_some_and(|w| w.drawn_by(n));
+        draws(n) || hidden_keys_draw(n, &draws)
     }
 
     /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).

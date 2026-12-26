@@ -7974,6 +7974,12 @@ pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, each: impl 
     blend_steps_from_undrawn(keys, spec, |n| !n.visible, |_| false, each);
 }
 
+/// Whether `shows` holds for a step of [`blend_steps_from_hidden`]. No step after the first such one is
+/// made.
+pub fn any_blend_step_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, shows: impl FnMut(Node) -> bool) -> bool {
+    any_blend_step_from_undrawn(keys, spec, |n| !n.visible, |_| false, shows)
+}
+
 /// [`blend_steps_from_hidden`] for the pairs of keys that hold an object `undrawn` picks, such as one
 /// at 0% opacity: its steps draw above 0% next to a key that is not. A pair without one that holds an
 /// object `drawn` picks gives only the first and the last step for each combination of its keys, with
@@ -7986,6 +7992,21 @@ pub fn blend_steps_from_undrawn(
     drawn: impl Fn(&Node) -> bool,
     mut each: impl FnMut(Node),
 ) {
+    any_blend_step_from_undrawn(keys, spec, undrawn, drawn, |step| {
+        each(step);
+        false
+    });
+}
+
+/// Whether `shows` holds for a step of [`blend_steps_from_undrawn`]. No step after the first such one
+/// is made.
+fn any_blend_step_from_undrawn(
+    keys: &[Arc<Node>],
+    spec: &BlendSpec,
+    undrawn: impl Fn(&Node) -> bool,
+    drawn: impl Fn(&Node) -> bool,
+    mut shows: impl FnMut(Node) -> bool,
+) -> bool {
     /// What a key holds.
     #[derive(Default)]
     struct Holds {
@@ -8007,7 +8028,7 @@ pub fn blend_steps_from_undrawn(
         })
         .collect();
     if keys.len() < 2 || !holds.iter().any(|h| h.undrawn || h.drawn) {
-        return;
+        return false;
     }
     let CountedBlend { rail, steps, mut pairs } = CountedBlend::new(keys, spec);
     let stored = stored_matches(keys, spec);
@@ -8029,15 +8050,18 @@ pub fn blend_steps_from_undrawn(
         };
         for j in 1..=n {
             if crate::cancel::is_cancelled() {
-                return;
+                return false;
             }
             if every || sides(j) != sides(j - 1) || sides(j) != sides(j + 1) {
                 let (t, tc) = step_position(spec, rail.is_some(), j, n);
                 let lerp = lerp.get_or_insert_with(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
-                each(lerp.step(t, tc, true));
+                if shows(lerp.step(t, tc, true)) {
+                    return true;
+                }
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -8106,6 +8130,15 @@ mod tests {
         let shown = frames(steps_from_hidden(&keys, &spec));
         assert_eq!(shown.len(), 9);
         assert_eq!(shown, frames(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
+        // A search ends at the step it looks for.
+        for (stop, found) in [(3, true), (10, false)] {
+            let mut made = 0;
+            let any = any_blend_step_from_hidden(&keys, &spec, |_| {
+                made += 1;
+                made == stop
+            });
+            assert_eq!((any, made), (found, stop.min(9)));
+        }
     }
 
     /// Area type picked as drawn gives the first and the last step nearer each key, however many

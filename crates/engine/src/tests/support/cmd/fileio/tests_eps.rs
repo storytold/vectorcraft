@@ -64,6 +64,40 @@ fn the_opacity_of_a_top_layer_is_flattened_as_that_of_a_sublayer_or_group() {
     }
 }
 
+/// The step that a blend draws between two hidden keys at half opacity is flattened over the art below
+/// it, and the file prints the step as the document shows it. Between hidden opaque keys nothing is
+/// flattened.
+#[test]
+fn a_step_between_hidden_see_through_keys_is_flattened() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Node, NodeKind};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (opacity, flattened) in [(0.5, true), (1.0, false)] {
+        let mut s = session(400.0, 200.0, 1);
+        filled_rect(&mut s, [20.0, 20.0, 200.0, 120.0], "#ff0000");
+        filled_rect(&mut s, [30.0, 60.0, 40.0, 40.0], "#0000ff");
+        filled_rect(&mut s, [170.0, 60.0, 40.0, 40.0], "#0000ff");
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = doc.alloc_id();
+        let members = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+        let mut keys = members.split_off(1);
+        assert_eq!(keys.len(), 2, "the two blue squares");
+        for key in &mut keys {
+            let key = Arc::make_mut(key);
+            (key.opacity, key.visible) = (opacity, false);
+        }
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        members.push(Arc::new(Node::new(id, NodeKind::Blend { children: keys, spec })));
+        let (bytes, _, w) = flat_eps(&mut s, "high");
+        assert_eq!(image_notes(&w).0, flattened, "opacity {opacity}: {w:?}");
+        assert!(!w.iter().any(|w| w.contains("written opaque")), "opacity {opacity}: {w:?}");
+        let near = |v: f64, edges: &[f64]| edges.iter().any(|e| (v - e).abs() < 2.0);
+        let edge = |x: f64, y: f64| near(x, &[20.0, 100.0, 140.0, 220.0]) || near(y, &[20.0, 60.0, 100.0, 140.0]);
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(10.0, 10.0, 230.0, 150.0), edge);
+        assert!(off <= 6, "opacity {opacity}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
 /// The blend mode and the opacity mask of a layer at the top of the document print over the art of
 /// the layer below as the document shows them.
 #[test]

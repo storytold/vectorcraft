@@ -265,6 +265,103 @@ fn a_flattened_document_shows_a_top_layer_with_its_own_transparency() {
     }
 }
 
+/// Asserts that `flat` shows `points` as the document of `s` does.
+fn assert_shown_as(s: &Session, flat: &vectorcraft_doc::Document, points: &[(f64, f64)], what: &str) {
+    let before = picture(s);
+    let after = Renderer::new().render_region(flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    for &(x, y) in points {
+        let (want, got) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+        for (a, b) in want.into_iter().zip(got) {
+            assert!(a.abs_diff(b) <= 3, "{what}: at {x}, {y} the art shows {want:?}, flattened {got:?}");
+        }
+    }
+}
+
+/// In a flattened document, Knockout Group of a top layer acts on a see-through stroke of the layer
+/// itself, and Isolate Blending acts on a Multiply stroke of a group in the layer.
+#[test]
+fn a_flattened_document_applies_the_settings_of_a_layer_to_strokes_of_layers_and_groups() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::{Appearance, Knockout};
+    let _settings = settings_lock();
+    // A point where the setting changes what shows: the stroke over the red, and the stroke beside it.
+    for (kind, changed_at) in [("knockout", (65.0, 100.0)), ("isolate", (55.0, 100.0))] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
+        let red = rect(&mut s, 60.0, 60.0, 80.0, 80.0, "#ff0000");
+        let layer = move_to_layer_above(&mut s, &[red]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 221, 0)), 20.0);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let group = doc.alloc_id();
+        let above = doc.node_mut(layer).unwrap();
+        if kind == "knockout" {
+            look.stroke_mut().unwrap().opacity = 0.5;
+            above.appearance = look.into();
+        } else {
+            look.stroke_mut().unwrap().blend = BlendMode::Multiply;
+            let mut group = Node::group(group, std::mem::take(above.children_mut().unwrap()));
+            group.appearance = look.into();
+            above.children_mut().unwrap().push(std::sync::Arc::new(group));
+        }
+        let at = Point::new(changed_at.0, changed_at.1);
+        let without = pixel(&picture(&s), at);
+        let above = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(layer).unwrap();
+        (above.knockout, above.isolate) = if kind == "knockout" { (Knockout::On, false) } else { (Knockout::Neutral, true) };
+        assert_ne!(pixel(&picture(&s), at), without, "{kind}: the setting changes the art");
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        let flat = flat.unwrap_or_else(|| panic!("{kind}: the layer is flattened"));
+        assert!(!flat.layers.iter().any(|l| l.shows_transparency()), "{kind}: no transparency is left");
+        // The blue, the stroke beside the red, the stroke over the red, and the red.
+        assert_shown_as(&s, &flat, &[(25.0, 25.0), (55.0, 100.0), (65.0, 100.0), (100.0, 100.0)], kind);
+    }
+}
+
+/// A flattened document shows the step that a blend draws from hidden keys that are see-through, blend,
+/// or show a symbol with see-through art. Between hidden opaque keys there is nothing to flatten.
+#[test]
+fn a_flattened_document_shows_the_steps_between_hidden_see_through_keys() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Symbol};
+    let _settings = settings_lock();
+    for (kind, flattens) in [("opacity", true), ("blend", true), ("symbol", true), ("opaque", false)] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
+        let keys = [20.0, 140.0].map(|x| NodeId(rect(&mut s, x, 80.0, 40.0, 40.0, "#ffdd00")));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut children = vec![];
+        for (id, x) in keys.into_iter().zip([0.0, 120.0]) {
+            let mut key = std::sync::Arc::unwrap_or_clone(doc.remove(id).unwrap());
+            match kind {
+                "opacity" => key.opacity = 0.5,
+                "blend" => key.blend = vectorcraft_color::BlendMode::Multiply,
+                // Both keys are instances of the symbol made from the first square.
+                "symbol" => {
+                    let instance = NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::translate((x, 0.0)) };
+                    let mut art = std::mem::replace(&mut key, Node::new(id, instance));
+                    if x == 0.0 {
+                        art.id = doc.alloc_id();
+                        art.opacity = 0.5;
+                        doc.symbols.push(Symbol { name: "Square".into(), art: std::sync::Arc::new(art), dynamic: false });
+                    }
+                }
+                _ => {}
+            }
+            key.visible = false;
+            children.push(std::sync::Arc::new(key));
+        }
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+        std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(blend));
+        let shown = picture(&s);
+        assert_ne!(pixel(&shown, Point::new(100.0, 100.0)), pixel(&shown, Point::new(25.0, 25.0)), "{kind}: the step shows");
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        assert_eq!(flat.is_some(), flattens, "{kind}");
+        if let Some(flat) = flat {
+            // The blue, the place of a hidden key, and the step.
+            assert_shown_as(&s, &flat, &[(25.0, 25.0), (40.0, 100.0), (100.0, 100.0)], kind);
+        }
+    }
+}
+
 /// See-through art that stays in an isolated layer with a clipping mask shows the opaque art of the layer
 /// below it, also when Knockout Group of that layer is on.
 #[test]
@@ -723,6 +820,151 @@ fn a_preview_counts_an_isolated_layer_with_one_child_when_its_own_overprint_is_d
     layer.appearance = fill.into();
     let layer = layer.id.0;
     assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer]);
+}
+
+/// The Flattener Preview counts nothing in a top layer whose fill paints without an overprint, when only
+/// a hidden stroke of the layer has one.
+#[test]
+fn a_preview_counts_nothing_in_a_layer_with_an_overprint_on_a_hidden_stroke() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut look = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::solid(Color::BLACK), 4.0);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.overprint, stroke.visible) = (true, false);
+    std::sync::Arc::make_mut(&mut doc.layers[0]).appearance = look.into();
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0]);
+}
+
+/// The Flattener Preview does not count a guide path in a top layer whose own fill loses its overprint,
+/// and counts a painted square beside the guide once.
+#[test]
+fn a_preview_counts_only_the_painted_set_in_a_layer_that_loses_its_own_overprint() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    let mut s = session();
+    let guide_path = NodeId(rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000"));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { guide, .. } = &mut doc.node_mut(guide_path).unwrap().kind else { panic!("a path") };
+    *guide = true;
+    let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    *fill.items[0].overprint_mut() = true;
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.appearance = fill.into();
+    let layer = layer.id.0;
+    let options = json!({"overprints": "discard"});
+    assert_eq!(previewed(&mut s, "allAffected", options.clone()), [0u64; 0]);
+
+    let square = NodeId(rect(&mut s, 120.0, 20.0, 60.0, 60.0, "#0080ff"));
+    assert_eq!(previewed(&mut s, "allAffected", options.clone()), [layer]);
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.remove(guide_path).unwrap();
+    let mut clip = std::sync::Arc::unwrap_or_clone(doc.remove(square).unwrap());
+    clip.appearance = Appearance::default().into();
+    clip.visible = false;
+    clip.set_clipping_path(true);
+    let mut group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(clip)]);
+    group.set_clips(true);
+    doc.node_mut(NodeId(layer)).unwrap().children_mut().unwrap().push(std::sync::Arc::new(group));
+    assert_eq!(previewed(&mut s, "allAffected", options), [layer]);
+}
+
+/// The Flattener Preview counts a layer whose own fill loses its overprint and paints a blend step between hidden keys or guides.
+#[test]
+fn a_preview_counts_a_layer_with_only_a_blend_between_hidden_or_guide_keys_when_its_own_overprint_is_discarded() {
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
+    let _settings = settings_lock();
+    for guide_keys in [false, true] {
+        let mut s = session();
+        let keys = [20.0, 120.0].map(|x| NodeId(rect(&mut s, x, 20.0, 60.0, 60.0, "#ff0000")));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let children = keys
+            .into_iter()
+            .map(|id| {
+                let mut key = std::sync::Arc::unwrap_or_clone(doc.remove(id).unwrap());
+                key.visible = guide_keys;
+                let NodeKind::Path { guide, .. } = &mut key.kind else { panic!("expected a path") };
+                *guide = guide_keys;
+                std::sync::Arc::new(key)
+            })
+            .collect();
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+        let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+        *fill.items[0].overprint_mut() = true;
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        layer.children_mut().unwrap().push(std::sync::Arc::new(blend));
+        layer.appearance = fill.into();
+        let layer = layer.id.0;
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer], "guide keys: {guide_keys}");
+    }
+}
+
+/// The Flattener Preview counts the art of a top layer without other settings when the overprint of the
+/// layer's own fill is discarded, once for each set of objects apart from the others, where a flattened
+/// document loses that overprint. A hidden fill of the layer paints nothing, so its overprint stays.
+#[test]
+fn a_preview_counts_a_plain_layer_that_loses_the_overprint_of_its_own_fill() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    for (kind, changes) in [("overprint", true), ("hidden overprint", false), ("no overprint", false)] {
+        let mut s = session();
+        rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        rect(&mut s, 120.0, 20.0, 60.0, 60.0, "#0080ff");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+        *fill.items[0].overprint_mut() = kind != "no overprint";
+        fill.fill_mut().unwrap().visible = kind != "hidden overprint";
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        layer.appearance = fill.into();
+        let layer = layer.id.0;
+        let want = if changes { vec![layer, layer] } else { vec![] };
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "{kind}");
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "preserve"})), [0u64; 0], "{kind}, preserved");
+        let options = crate::cmd::flatten::FlattenOptions { preserve_overprints: false, ..Default::default() };
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap();
+        assert_eq!(flat.is_some(), changes, "{kind}: what a flattened document changes");
+        if let Some(flat) = flat {
+            assert!(!flat.any_node(|n| n.appearance.items.iter().any(AppearanceItem::overprint)), "{kind}: the overprint is dropped");
+        }
+    }
+}
+
+/// A layer's own fill paints its clipping path even when the layer holds no other objects.
+#[test]
+fn a_preview_counts_a_layer_with_only_a_clipping_path_when_its_own_overprint_is_discarded() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    let mut s = session();
+    let window = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ffffff");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let clip = doc.node_mut(NodeId(window)).unwrap();
+    clip.appearance = Appearance::default().into();
+    clip.set_clipping_path(true);
+    let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    *fill.items[0].overprint_mut() = true;
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.set_clips(true);
+    layer.appearance = fill.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "preserve"})), [0u64; 0]);
+    let options = crate::cmd::flatten::FlattenOptions { preserve_overprints: false, ..Default::default() };
+    let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+    assert!(!flat.any_node(|n| n.appearance.items.iter().any(AppearanceItem::overprint)));
+
+    let apart = rect(&mut s, 120.0, 20.0, 60.0, 60.0, "#ffffff");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(window)).unwrap().set_clipping_path(false);
+    let children = vec![doc.remove(NodeId(window)).unwrap(), doc.remove(NodeId(apart)).unwrap()];
+    let mut clip = Node::group(doc.alloc_id(), children);
+    clip.extras_mut().clip_intersect = true;
+    clip.set_clipping_path(true);
+    doc.node_mut(NodeId(layer)).unwrap().children_mut().unwrap().push(std::sync::Arc::new(clip));
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0]);
 }
 
 /// The Flattener Preview counts a see-through path without paint in a top layer with Knockout Group on by

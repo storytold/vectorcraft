@@ -773,8 +773,9 @@ fn run_bounds_seen() {}
 
 /// Whether `n` paints something in a blend mode other than Normal over the art below it, its
 /// shadows and outer glows included. Guides and groups or layers that contain only guides paint
-/// nothing on their own. A stroke without width counts if it has a visible effect or can gain
-/// width in a blend step. Blend steps can use the blend modes of hidden keys and guide paths.
+/// nothing on their own. The fills and strokes of a group or layer count as those of an object do.
+/// A stroke without width counts if it has a visible effect or can gain width in a blend step. Blend
+/// steps can use the blend modes of hidden keys and guide paths.
 fn reads_backdrop(n: &Node) -> bool {
     if !n.visible || n.is_guide() {
         return false;
@@ -782,10 +783,18 @@ fn reads_backdrop(n: &Node) -> bool {
     let blends = |fx: &[Effect]| effects::raster_effects(fx).iter().any(|fx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal));
     // The pieces of a compound path don't paint.
     let walks_members = n.children().is_some() && !matches!(n.kind, NodeKind::Compound { .. });
+    let paint_blends = || {
+        let n = without_empty_strokes(n);
+        let blends = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && i.blend() != BlendMode::Normal;
+        match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => n.appearance.items.iter().any(blends),
+            _ => !walks_members && n.blends_through_with(&mut |_| false),
+        }
+    };
     let blends_here = n.blend != BlendMode::Normal
         || blends(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
-        || (!n.isolate && !walks_members && without_empty_strokes(n).blends_through_with(&mut |_| false));
+        || (!n.isolate && paint_blends());
     (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, reads_backdrop))
 }
 
@@ -3507,6 +3516,25 @@ impl<'a> SymbolScan<'a> {
         if let NodeKind::Repeat(r) = &n.kind {
             return r.repeated().iter().any(|c| self.draws_transparent_symbol(c));
         }
+        // The steps of a blend draw the instances and patterns of its hidden keys. Their objects count
+        // toward the limit, since a step can hold another blend.
+        if let NodeKind::Blend { children, spec } = &n.kind
+            && vectorcraft_doc::blend::any_blend_step_from_hidden(children, spec, |step| {
+                let count = step.count_with_masks() as u64;
+                let fits = count <= self.nodes_left;
+                self.nodes_left = self.nodes_left.saturating_sub(count);
+                if !fits {
+                    return true;
+                }
+                // The tile expansion pass does not see generated steps.
+                let scope = std::mem::replace(&mut self.pattern_scope, true);
+                let shows = self.draws_transparent_symbol_at(&step, painted_clip);
+                self.pattern_scope = scope;
+                shows
+            })
+        {
+            return true;
+        }
         let NodeKind::SymbolInstance { symbol: name, xf } = &n.kind else {
             // The pieces of a clipping path are painted like the path.
             return n.children().into_iter().flatten().enumerate().any(|(i, c)| {
@@ -3704,14 +3732,58 @@ pub(super) fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool
 /// what is below all of its outline ([`Node::knockout_outline`]). Guides, and groups and layers that
 /// hold only guides, do not count, but the keys of a blend do when they are hidden or guides: its
 /// steps draw with their opacity and blend modes. Strokes without width count if they have a
-/// visible effect or can gain width in a blend step.
+/// visible effect or can gain width in a blend step. The fills and strokes of the layer itself count
+/// as art in it.
 fn setting_changes_art(n: &Node) -> bool {
-    let members = || n.children().into_iter().flatten();
-    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, &|m| counts(m) && holds_visible_objects(m)));
-    (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(&draws_other_art)))
+    if !n.isolate && n.knockout != Knockout::On {
+        return false;
+    }
+    // The art and the paint of the layer without its settings, opacity, mask and effects.
+    let mut art = Node::group(n.id, n.children().cloned().unwrap_or_default());
+    art.appearance = n.appearance.clone();
+    art.appearance.effects.clear();
+    let holds = |counts: &dyn Fn(&Node) -> bool| any_shown(&art, &|m| counts(m) && holds_visible_objects(m));
+    (n.isolate && (reads_backdrop(&art) || holds(&draws_other_art)))
         || (n.knockout == Knockout::On
             && holds(&|m| without_empty_strokes(m).shows_own_transparency() || m.knockout_outline().is_some() || draws_other_art(m)))
 }
+
+/// Whether the steps of a blend in `n` draw art that `counts` accepts from objects that its keys hide
+/// ([`vectorcraft_doc::blend::blend_steps_from_hidden`]). True too when the steps hold more than
+/// [`MAX_STEP_NODES`] objects: the steps of blends inside others multiply.
+pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool {
+    fn draws(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &mut usize) -> bool {
+        if !n.visible || matches!(n.kind, NodeKind::Compound { .. }) {
+            return false;
+        }
+        if let NodeKind::Blend { children, spec } = &n.kind
+            && vectorcraft_doc::blend::any_blend_step_from_hidden(children, spec, |step| {
+                let count = step.count_with_masks();
+                let fits = count <= *left;
+                *left = left.saturating_sub(count);
+                !fits || counts(&step) || draws(&step, counts, left)
+            })
+        {
+            return true;
+        }
+        n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+            if i != 0 || !n.clips() {
+                return draws(c, counts, left);
+            }
+            // Only a group of clipping path pieces can paint a blend as part of the clip paint.
+            if !matches!(c.kind, NodeKind::Group { clip: false, .. }) || !c.extras().clip_pieces {
+                return false;
+            }
+            let paint = c.clip_paint();
+            paint.fill.iter().chain(paint.stroke.iter()).any(|part| draws(part, counts, left))
+        })
+    }
+    let mut left = MAX_STEP_NODES;
+    draws(n, counts, &mut left)
+}
+
+/// Most objects that [`hidden_keys_draw`] looks at in the steps of blends.
+const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
 /// skips hidden objects and guides except where a blend uses them in its steps.
@@ -3784,7 +3856,7 @@ fn draws_other_art(n: &Node) -> bool {
 /// Whether `n` is a visible object or holds one: an empty layer or group and a guide draw nothing.
 /// Compound paths, blends, envelopes and repeats draw art made from the objects in them, which can
 /// show when those are hidden or guides.
-fn holds_visible_objects(n: &Node) -> bool {
+pub(super) fn holds_visible_objects(n: &Node) -> bool {
     fn has_object(n: &Node) -> bool {
         n.children().is_none_or(|members| members.iter().any(|c| has_object(c)))
     }
@@ -5018,6 +5090,119 @@ mod tests {
         }
     }
 
+    /// The fills and strokes of a layer, and those of a group in it, count for its Isolate Blending and
+    /// Knockout Group where they paint art of the layer: a blend mode counts for both, see-through paint
+    /// for Knockout Group, and a pattern for both.
+    #[test]
+    fn a_layers_settings_count_with_fills_and_strokes_of_layers_and_groups() {
+        let square = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let stroke = |change: &dyn Fn(&mut vectorcraft_doc::StrokeLayer)| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            change(look.stroke_mut().unwrap());
+            look
+        };
+        let tile = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        let cases = [
+            ("an opaque stroke", stroke(&|_| ()), (false, false)),
+            ("a see-through stroke", stroke(&|s| s.opacity = 0.5), (false, true)),
+            ("a Multiply stroke", stroke(&|s| s.blend = BlendMode::Multiply), (true, true)),
+            ("a hidden Multiply stroke", stroke(&|s| (s.blend, s.visible) = (BlendMode::Multiply, false)), (false, false)),
+            ("a zero-width Multiply stroke", stroke(&|s| (s.blend, s.width) = (BlendMode::Multiply, 0.0)), (false, false)),
+            ("a pattern stroke", stroke(&|s| s.paint = tile.clone()), (true, true)),
+        ];
+        for (what, look, (isolated, knocked_out)) in cases {
+            for on_layer in [true, false] {
+                let mut group = Node::group(NodeId(2), vec![Arc::new(square.clone())]);
+                let mut layer = Node::layer(NodeId(3), "Art", vectorcraft_doc::LayerColor::Preset(0));
+                let painted = if on_layer { &mut layer } else { &mut group };
+                painted.appearance = look.clone().into();
+                layer.children_mut().unwrap().push(Arc::new(group));
+                assert!(!setting_changes_art(&layer), "{what} without settings, on the layer {on_layer}");
+                layer.isolate = true;
+                assert_eq!(setting_changes_art(&layer), isolated, "{what} with Isolate Blending, on the layer {on_layer}");
+                (layer.isolate, layer.knockout) = (false, Knockout::On);
+                assert_eq!(setting_changes_art(&layer), knocked_out, "{what} with Knockout Group, on the layer {on_layer}");
+                layer.isolate = true;
+                layer.children_mut().unwrap().clear();
+                assert!(!setting_changes_art(&layer), "{what} without art, on the layer {on_layer}");
+            }
+        }
+    }
+
+    /// An image with see-through pixels counts when it is a hidden key of a blend, whose steps draw it,
+    /// and not when it is hidden outside a blend or the only key.
+    #[test]
+    fn a_see_through_image_in_a_hidden_blend_key_counts() {
+        let image =
+            ImageObject { key: "photo".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut hidden = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        hidden.visible = false;
+        let hidden = Arc::new(hidden);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = |children| Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+        let o = FlattenOptions { no_transparency: Some(BTreeSet::from(["photo".to_owned()])), ..Default::default() };
+        assert!(o.draws_see_through_image(&blend(vec![hidden.clone(), hidden.clone()])));
+        assert!(!o.draws_see_through_image(&blend(vec![hidden.clone()])));
+        assert!(!o.draws_see_through_image(&Node::group(NodeId(2), vec![hidden.clone(), hidden])));
+    }
+
+    /// A see-through member of a hidden key counts when the step of a blend copies that key, and not when
+    /// the step copies the other key. A step between a group and a group that clips copies the nearer
+    /// key, and the one in the middle copies the second.
+    #[test]
+    fn a_hidden_see_through_key_that_no_step_draws_does_not_count() {
+        let square = |id| {
+            Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            )
+        };
+        let mut faded = square(2);
+        faded.opacity = 0.5;
+        let mut hidden = Node::group(NodeId(1), vec![Arc::new(faded)]);
+        hidden.visible = false;
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(square(4)), Arc::new(square(5))]);
+        clip.set_clips(true);
+        let (hidden, clip) = (Arc::new(hidden), Arc::new(clip));
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let shows = |children| {
+            let blend = Node::new(NodeId(6), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+            FlattenOptions::default().shows_transparency(&Document::new(10.0, 10.0), &blend)
+        };
+        assert!(!shows(vec![hidden.clone(), clip.clone()]), "the step copies the opaque key");
+        assert!(shows(vec![clip.clone(), hidden.clone()]), "the step copies the see-through key");
+        // The step of a hidden blend holds a copy of a blend in it, whose own step counts the same way.
+        for (inner, want) in [(vec![hidden.clone(), clip.clone()], false), (vec![clip, hidden], true)] {
+            let nested = NodeKind::Blend { children: inner, spec: Box::new(spec.clone()) };
+            let mut key = Node::group(NodeId(7), vec![Arc::new(Node::new(NodeId(8), nested))]);
+            key.visible = false;
+            let key = Arc::new(key);
+            assert_eq!(shows(vec![key.clone(), key]), want, "a blend in a hidden key");
+        }
+
+        let hidden_square = |id| {
+            let mut key = square(id);
+            key.visible = false;
+            key.opacity = 0.5;
+            Arc::new(key)
+        };
+        let children = vec![hidden_square(9), hidden_square(10)];
+        let blend = Arc::new(Node::new(NodeId(11), NodeKind::Blend { children, spec: Box::new(spec) }));
+        let opaque = Arc::new(square(12));
+        let mut group = Node::group(NodeId(13), vec![blend, opaque]);
+        group.set_clips(true);
+        let options = FlattenOptions::default();
+        let doc = Document::new(10.0, 10.0);
+        assert!(!options.shows_transparency(&doc, &group), "the blend clips the opaque square");
+        group.children_mut().unwrap().swap(0, 1);
+        assert!(options.shows_transparency(&doc, &group), "the square clips the see-through blend");
+    }
+
     #[test]
     fn symbol_transparency_scan_limits_modified_instances() {
         // Each level's art is a group of four instances: five nodes.
@@ -5199,6 +5384,37 @@ mod tests {
             assert_eq!(symbol_art_shows_transparency(&d, &options), expected, "{case}");
             assert_eq!(flatten_document(&d, &options).unwrap().is_some(), expected, "{case}: flattening changes the drawing");
         }
+    }
+
+    #[test]
+    fn pattern_preflight_checks_fills_on_generated_blend_steps() {
+        let mut doc = Document::new(30.0, 20.0);
+        let mut tile = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        tile.opacity = 0.5;
+        doc.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        let children = [0.0, 10.0]
+            .into_iter()
+            .map(|x| {
+                let rect = Rect::new(x, 0.0, x + 10.0, 10.0);
+                let mut key = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::basic(paint.clone(), Paint::None, 0.0));
+                key.visible = false;
+                Arc::new(key)
+            })
+            .collect();
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        doc.insert(Some(doc.layers[0].id), 0, blend).unwrap();
+
+        let options = FlattenOptions::default();
+        assert!(symbol_art_shows_transparency(&doc, &options));
+        Arc::make_mut(&mut doc.patterns[0].art[0]).opacity = 1.0;
+        assert!(!symbol_art_shows_transparency(&doc, &options));
     }
 
     #[test]

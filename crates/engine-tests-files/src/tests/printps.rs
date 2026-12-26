@@ -163,6 +163,31 @@ fn the_transparency_of_a_top_layer_is_flattened_for_postscript() {
     }
 }
 
+/// A print job says that transparency is flattened when a blend draws a step between hidden keys at half
+/// opacity, and does not when the hidden keys are opaque.
+#[test]
+fn a_step_between_hidden_see_through_keys_is_flattened_for_postscript() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Node, NodeKind};
+    for (opacity, flattened) in [(0.5, true), (1.0, false)] {
+        let mut s = session(1);
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 20, "height": 20})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 80, "y": 30, "width": 20, "height": 20})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = doc.alloc_id();
+        let members = std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+        let mut keys = members.split_off(members.len() - 2);
+        for key in &mut keys {
+            let key = std::sync::Arc::make_mut(key);
+            (key.opacity, key.visible) = (opacity, false);
+        }
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        members.push(std::sync::Arc::new(Node::new(id, NodeKind::Blend { children: keys, spec })));
+        let (_, v) = print_ps(&mut s, json!({}));
+        let warned = v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("transparency is flattened"));
+        assert_eq!(warned, flattened, "opacity {opacity}: {v}");
+    }
+}
+
 /// A rectangle with an opacity mask made of a smaller gray rectangle, on the first artboard.
 fn masked_rectangle(s: &mut Session) -> Vec<u64> {
     let id = |v: Value| v["id"].as_u64().unwrap();

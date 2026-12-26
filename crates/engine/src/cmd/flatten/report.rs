@@ -2,12 +2,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::BrushLookup;
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{Selection, SymbolBoxes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::analysis::{has_effects, painted};
 use super::apply::{
-    Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, knocks_out_nothing,
+    Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, holds_visible_objects, knocks_out_nothing,
     needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan, plan_placed_sources,
     see_through_clip_layers, stroked,
 };
@@ -130,24 +130,49 @@ fn paints(d: &Document, n: &Node) -> bool {
     painted(n).is_some() && d.symbol_boxes().holds_art(n, &mut std::collections::HashMap::new())
 }
 
+/// Whether `n` holds visible art, including blend steps made from hidden keys or guides and regions made by visible clipping containers.
+fn holds_painted_art<'a>(n: &'a Node, symbols: &SymbolBoxes<'a>, known: &mut HashMap<&'a str, bool>) -> bool {
+    fn holds_visible_clip(n: &Node) -> bool {
+        n.visible && (n.clips() || n.children().into_iter().flatten().any(|c| holds_visible_clip(c)))
+    }
+
+    (holds_visible_objects(n) || holds_visible_clip(n)) && symbols.holds_art(n, known)
+}
+
 /// Moves the art of each layer of `art` with a look that EPS and print output flatten in a group
 /// ([`flattens_own_look`]) into such groups, those of objects that do not overlap apart: a layer whose
 /// Isolate Blending or Knockout Group can change how its art looks, and one with effects that only
-/// reshape it. A layer with transparency of its own ([`composites`]) stays as it is, and so does one
-/// without an object in `targets`. Knockout Group that does not change the art of its layer is turned
-/// off. In `targets`, the groups take the place of the objects in them. → those groups.
+/// reshape it. The art of a layer moves too when `o` drops the overprint of a fill or stroke of the
+/// layer itself that paints. A layer with transparency of its own ([`composites`]) stays as it is, and so
+/// does one without a targeted object unless it has a targeted clipping path and loses an overprint
+/// of its own. Knockout Group that does not change the art of its layer is turned off. In `targets`,
+/// the groups take the place of the objects in them. → those groups.
 fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &FlattenOptions) -> HashMap<NodeId, LayerGroup> {
     let brushes = BrushLookup::default();
-    let objects: HashSet<NodeId> = targets.roots.iter().copied().collect();
+    let mut objects: HashSet<NodeId> = targets.roots.iter().copied().collect();
     // The layers whose art moves into groups, by position: a group with a random effect takes the id of
     // its layer.
     let mut moved: HashMap<usize, NodeId> = HashMap::new();
     for i in 0..art.layers.len() {
         let layer = &art.layers[i];
-        if composites(layer) || !layer.children().into_iter().flatten().any(|c| objects.contains(&c.id)) {
+        if composites(layer) {
             continue;
         }
-        let (moves, idle) = (flattens_own_look(layer, o, true), knocks_out_nothing(layer));
+        let drops_overprint = !o.preserve_overprints
+            && layer.visible
+            && !layer.is_template()
+            && layer.appearance.items.iter().any(|i| i.overprint() && effects::paints(i))
+            && holds_painted_art(layer, &art.symbol_boxes(), &mut HashMap::new());
+        if !layer.children().into_iter().flatten().any(|c| objects.contains(&c.id)) {
+            let clip = layer.children().and_then(|c| c.first());
+            let Some(clip) = clip.filter(|_| drops_overprint && targets.clip_layers.contains(&layer.id) && paints(art, layer)) else {
+                continue;
+            };
+            // The clipping path stands for the group that carries the layer's paint.
+            objects.insert(clip.id);
+            targets.roots.push(clip.id);
+        }
+        let (moves, idle) = (drops_overprint || flattens_own_look(layer, o, true), knocks_out_nothing(layer));
         if !moves && !idle {
             continue;
         }
@@ -172,12 +197,18 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
     targets.clip_layers.retain(|id| !moved_layers.contains(id));
     let mut paths = art.index_paths(objects.iter().copied());
     let mut roots = vec![];
+    let symbols = art.symbol_boxes();
+    let mut known = HashMap::new();
+    let mut group_paints = HashMap::new();
     for id in std::mem::take(&mut targets.roots) {
         let holder = paths.get(&id).filter(|p| p.len() > 2).and_then(|p| {
             let layer = *moved.get(&p[0])?;
             Some((layer, art.layers[p[0]].children()?.get(p[1])?, vec![p[0], p[1]]))
         });
-        let Some((layer, g, path)) = holder else {
+        // A group that paints nothing leaves its members as individual targets.
+        let Some((layer, g, path)) =
+            holder.filter(|(_, g, _)| *group_paints.entry(g.id).or_insert_with(|| holds_painted_art(g, &symbols, &mut known)))
+        else {
             roots.push(id);
             continue;
         };

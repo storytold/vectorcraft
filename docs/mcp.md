@@ -13965,10 +13965,12 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
-Two kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
-One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The other is a layer with an
-effect that only reshapes its art, such as Transform. Overlapping objects in such a layer form a set. If the layer has
-a clipping mask, an effect, or a gradient or pattern in a fill or stroke of its own, all its art forms one set.
+Three kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
+One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The second is a layer with an
+effect that only reshapes its art, such as Transform. The third is a layer whose own visible fills or strokes lose an
+overprint because `overprints` is `discard` or `simulate`, or `preserveOverprints` is off.
+Overlapping objects in such a layer form a set. If the layer has a clipping mask, an effect, or a gradient or
+pattern in a fill or stroke of its own, all its art forms one set.
 A locked object is in the set of the objects it overlaps. When all the art of the layer forms one set, a locked object
 is in it also when it overlaps nothing. When a set is flattened, its locked objects are flattened too, and
 `expandedPatterns`, `outlinedStrokes` and `outlinedText` can list them. A set in which every object is locked is not
