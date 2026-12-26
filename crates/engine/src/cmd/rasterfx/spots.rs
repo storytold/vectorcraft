@@ -70,7 +70,7 @@ impl FlattenedSpots {
 
 /// Whether `a` and `b` are the private names ([`Document::private_placed_swatches`]) of one spot ink
 /// that two files placed in `d` define in the same way: it has one plate, so the art of both blends
-/// on it.
+/// on it. An ink that `d` defines in that way too has the name it has in `d`.
 fn same_placed_ink(d: &Document, a: &str, b: &str) -> bool {
     let placed = d.private_placed_swatches();
     placed.get(a).zip(placed.get(b)).is_some_and(|(a, b)| a == b) && spot_color(d, a) == spot_color(d, b)
