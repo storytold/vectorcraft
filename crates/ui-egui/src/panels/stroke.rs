@@ -20,7 +20,7 @@ use craft::ui::contract::{
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
@@ -848,7 +848,14 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
                 let select = Select::new(*label, Bind::given(head.clone()), &entries)
                     .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
                     .picture_only()
-                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1));
+                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
+                    // The rows' pictures are a size up from a picker's usual, so the heads are told apart at a glance (#13762).
+                    .decorate(move |a, row| {
+                        let head = a.clone();
+                        row.thumb_aspect(ThumbSize::Medium, ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1), move |cx, rect| {
+                            arrow_thumb(cx, rect, head.as_ref(), start)
+                        })
+                    });
                 // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
                 let listed = entries.iter().any(|entry| entry.value() == Some(head));
                 let out = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) }.show(ui);
@@ -1613,6 +1620,19 @@ mod tests {
         let st = current_stroke(&panel.app()).unwrap();
         assert_eq!(st.start_arrow, Some(Arrowhead::Barbed), "the picture's head is the stroke's start head");
         assert_eq!(st.end_arrow, Some(Arrowhead::Chevron), "the picture's head is the stroke's end head");
+    }
+
+    /// The arrowhead rows' pictures are a size up from a picker's usual small thumbnail (18 points in both size
+    /// sets), so the heads read apart (#13762).
+    #[test]
+    fn arrowhead_pictures_are_larger_than_a_small_thumbnail() {
+        use craft::ui::contract::Role;
+        use craft::ui::list::ThumbTarget;
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Start arrowhead"));
+        let thumb = panel.part_rect_role("Barbed", Role::LIST_BOX_OPTION, ThumbTarget::First.part()).expect("the Barbed row has a picture");
+        assert!(thumb.height() > 18.0, "the picture {thumb:?} stands taller than a small thumbnail");
     }
 
     /// Whether the latest frame paints the Profile select's tooltip.
