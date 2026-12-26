@@ -56,19 +56,25 @@ pub fn symbols_note() -> String {
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
 /// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
 /// token in effect here is in effect on that thread too, and the progress `f` reports there reaches
-/// the sink in effect here ([`crate::cancel::scope`]).
+/// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
+/// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
+/// ([`crate::source_icc::watch_inks`]).
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use crate::source_icc::Handed;
         let carried = crate::cancel::carried();
+        let colors = Handed::over();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
             let f = &f;
-            let thread =
-                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || crate::cancel::run_carried(carried, relay, f)).ok()?;
+            let work = move || crate::cancel::run_carried(carried, relay, || colors.run(f));
+            let thread = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, work).ok()?;
             // Returns once the thread has ended.
             handover.pass_on();
-            Some(thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            let (done, inks) = thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Handed::take_back(inks);
+            Some(done)
         });
         if let Some(done) = threaded {
             return done;

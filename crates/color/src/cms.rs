@@ -2158,6 +2158,12 @@ pub fn with_active<R>(cms: Arc<Cms>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The settings [`with_active`] has in effect on this thread, to run part of its work under them on
+/// another thread. `None` outside it, where a thread has the active settings of the process.
+pub fn scoped() -> Option<Arc<Cms>> {
+    SCOPED.with(|s| s.borrow().clone())
+}
+
 fn install(cms: Arc<Cms>, requested: [Option<String>; 2]) {
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
     let current = active.insert(ActiveCms { cms, requested });

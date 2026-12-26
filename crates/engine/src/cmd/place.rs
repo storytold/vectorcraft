@@ -1355,8 +1355,7 @@ pub struct PlaceRead {
     before: Option<BeforePolicies>,
     /// How many of the first `loaded.warnings` the reader gave, before those of the policies.
     reader_warnings: usize,
-    /// The colors inks of the image, or of the layers of a PSD or PSB file, have. `None` when none became
-    /// RGB, and for other files.
+    /// The colors inks of the art have. `None` when none became RGB, and for a linked placed document.
     inks: Option<fileio::InkColors>,
 }
 
@@ -1402,13 +1401,14 @@ impl PlaceJob {
     }
 
     /// The file's art and slices, with the document's color settings for the inks that become RGB, and
-    /// the colors those of an image or of a PSD or PSB file's layers have.
+    /// the colors those have. A linked placed document gives none: its art is kept apart from the color
+    /// settings, and reading the file again gives the same art.
     fn decode(&self) -> Result<(Loaded, Slices, Option<fileio::InkColors>)> {
         let bytes: Option<&[u8]> = self.bytes.as_deref().map(AsRef::as_ref);
         let read = || load_sliced(&self.params, PLACE, self.target, true, bytes, self.limit);
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
         let (loaded, slices) = read?;
-        let inks = inks.filter(|_| holds_images(&loaded));
+        let inks = inks.filter(|_| !matches!(loaded.art, Art::Document(..)));
         Ok((loaded, slices, inks))
     }
 }
@@ -1423,6 +1423,20 @@ fn holds_images(loaded: &Loaded) -> bool {
     }
 }
 
+/// Whether each image object was read ([`fileio::images_read`]). Every shown text picture was read.
+/// Art that is one image gives an empty list because a read without that image is an error.
+fn images_read(art: &Art) -> Vec<bool> {
+    match art {
+        Art::Vector { src, nodes, .. } => {
+            let mut doc = (**src).clone();
+            doc.layers = nodes.iter().cloned().map(Arc::new).collect();
+            fileio::images_read(&doc)
+        }
+        Art::Text(story) => vec![true; story.pictures.shown.len()],
+        _ => Vec::new(),
+    }
+}
+
 impl PlaceRead {
     /// Whether the art comes into a document as `policies` take it, so that
     /// [`Self::with_policies`] has nothing to change.
@@ -1432,8 +1446,9 @@ impl PlaceRead {
     }
 
     /// Decode the file again when its inks would become other colors in the color settings of the job's
-    /// policies. When it can't be decoded again, such as for lack of memory, its art keeps the colors it
-    /// has, with a note ([`fileio::InkColors::kept`]). An error when the work is canceled.
+    /// policies. When it can't be decoded again, such as for lack of memory, or comes without an image it
+    /// had, such as one it links to whose file is gone, its art keeps the colors it has, with a note
+    /// ([`fileio::InkColors::kept`]). An error when the work is canceled.
     fn decode_again(&mut self) -> Result<()> {
         let Some(inks) = self.inks.clone() else { return Ok(()) };
         let now = self.job.policies.color_settings().clone();
@@ -1441,9 +1456,10 @@ impl PlaceRead {
             let again = self.job.decode();
             crate::cancel::check()?;
             // A file whose layers can't be read this time gives its merged image, which doesn't replace
-            // them.
+            // them, and neither does art that lost images.
             if let Ok((loaded, slices, inks)) = again
                 && std::mem::discriminant(&loaded.art) == std::mem::discriminant(&self.loaded.art)
+                && !fileio::lost_images(&images_read(&self.loaded.art), &images_read(&loaded.art))
             {
                 // The link is the one to the file as it was when its bytes were read.
                 let link = self.loaded.link.take();
