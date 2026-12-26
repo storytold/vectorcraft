@@ -1,11 +1,12 @@
 //! The `unheld-answer` rule: a test turns `hold_answers` off and then asserts that the comparison of a
 //! save is still pending.
 //!
-//! A save in place compares the document's file on a thread. `app.saves.hold_answers = true` keeps the
-//! answer of the next save or pick until the test calls `wait_for_checks`. With
-//! `app.saves.hold_answers = false`, the thread can answer before `io::save::checking(&app, uid)` is
-//! read, so `assert!(io::save::checking(&app, uid))` passes on some runs and fails on others. The test
-//! has to hold the answer before the save or the pick that starts the comparison.
+//! A save in place compares the document's file on a thread. `app.saves.hold_answers = true` keeps
+//! an answer that comes while the next save or pick starts, until the next frame of the app or
+//! `wait_for_checks` takes it. With `app.saves.hold_answers = false`, the thread can answer before
+//! `io::save::checking(&app, uid)` is read, so `assert!(io::save::checking(&app, uid))` passes on some
+//! runs and fails on others. The test has to hold the answer before the save or the pick that starts
+//! the comparison, and read it before the next frame.
 //!
 //! The rule reads the block of the assignment from there to the next code that can set
 //! `hold_answers`, or to the next `wait_for_checks` or `wait_for_answers`. It reports a `checking(…)` or a

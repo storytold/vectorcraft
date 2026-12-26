@@ -2538,6 +2538,52 @@ fn rgb_layers_carry_the_embedded_profile() {
     }
 }
 
+/// An RGB profile assigned as a file without one opens goes to the images of its layers, whose color
+/// numbers stay. The image of a layer mask holds amounts of coverage and carries none, as it does
+/// in a file with a profile.
+#[test]
+fn an_assigned_profile_leaves_the_layer_masks_alone() {
+    use super::tests_psdread::tagged_png;
+    let mut masked = layer("Masked", [0, 0, 2, 2], [200, 40, 90, 255]);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
+    let icc = vectorcraft_color::cms::icc_bytes(wide).unwrap();
+    let (s, r) = open(&file(4, 4, &[masked], 8, false, false), json!({"profileChoice": "assign", "assignProfile": wide}));
+    assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "rgb", "choice": "assign"}), "{r}");
+    let d = &s.doc().unwrap().doc;
+    let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "the layer carries the assigned profile");
+    assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "the layer's numbers");
+    let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+    let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+    assert!(stored.is_none(), "the mask carries no profile");
+    assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "the mask's coverage");
+}
+
+/// A layer whose image has the very pixels of its mask shares one stored image with it. The assigned
+/// profile goes to the layer's alone, and the mask keeps the stored one.
+#[test]
+fn an_assigned_profile_leaves_a_mask_with_the_pixels_of_its_layer_alone() {
+    use super::tests_psdread::tagged_png;
+    let mut masked = layer("Masked", [0, 0, 1, 1], [128, 128, 128, 255]);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let wide = vectorcraft_color::cms::WIDE_GAMUT_RGB;
+    let icc = vectorcraft_color::cms::icc_bytes(wide).unwrap();
+    let f = file(4, 4, &[masked], 8, false, false);
+    let (s, _) = open(&f, json!({"profileChoice": "leave"}));
+    assert_eq!(s.doc().unwrap().doc.images.len(), 1, "the layer and its mask share an image");
+    let (s, _) = open(&f, json!({"profileChoice": "assign", "assignProfile": wide}));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.images.len(), 2, "one image for the layer and one for the mask");
+    let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+    let own = d.layers[0].children().unwrap()[0].clone();
+    for (what, node, want) in [("layer", &*own, Some(&icc[..])), ("mask", &*mask.art, None)] {
+        let (stored, px) = tagged_png(cmyk_blob(d, node));
+        assert!(stored.as_deref() == want, "{what}: the profile");
+        assert_eq!(px.get_pixel(0, 0).0, [128, 128, 128, 255], "{what}: the numbers");
+    }
+}
+
 /// A Grayscale fill keeps its tone in a file tagged with a profile of another curve: 50% black is
 /// half of sRGB's range, linear 0.214, which ProPhoto RGB's gamma of 1.8 stores as 108.
 #[test]
@@ -3124,6 +3170,99 @@ fn a_transparent_cmyk_layer_decodes_its_transparency_once() {
     assert_eq!(pixels_of(&s, &image).1.get_pixel(1, 1).0[3], 128);
 }
 
+/// The answer about the profile a layered CMYK file doesn't have stays when the working CMYK space
+/// changes before the file opens. Left without a profile, the layers whose inks became RGB are decoded
+/// again through the new space. Given one, they show through that one, as its other layers do.
+#[test]
+fn an_answered_cmyk_file_decodes_its_transparent_layers_through_the_space_it_opens_in() {
+    use crate::cmd::colormgmt::ProfileChoice;
+    use vectorcraft_color::cms;
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let under = |cmyk: &str| {
+        let settings = cms::ColorSettings { cmyk: cmyk.into(), ask_missing_open: true, ..Default::default() };
+        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
+    };
+    let faded = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        let blob = cmyk_blob(d, &layer.children().unwrap()[0]);
+        assert!(!blob.is_cmyk(), "transparency isn't kept with inks");
+        blob.bytes.clone()
+    };
+    let opened = |cmyk: &str| {
+        let (s, r) = cms::with_active(under(cmyk), || open(&f, json!({})));
+        let st = s.doc().unwrap();
+        (faded(&st.doc), r["warnings"].clone(), st.is_dirty())
+    };
+    let (generic, device, coated) = (opened(cms::GENERIC_CMYK), opened(cms::DEVICE_CMYK), opened(cms::FOGRA51_CMYK));
+    assert!(generic.0 != device.0 && generic.0 != coated.0 && device.0 != coated.0, "each space gives the inks other colors");
+    for (choice, first, last) in [(ProfileChoice::Leave, &generic, &coated), (ProfileChoice::Assign(cms::DEVICE_CMYK.into()), &device, &device)] {
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), || {
+            let mut read = read_for_open_asking("layers.psd", &f, None, &json!({}), false, false, true).unwrap();
+            assert!(read.ask().is_some(), "{choice:?}: the file has no profile");
+            read.answer(choice.clone()).unwrap();
+            read.finish_read().unwrap();
+            read
+        });
+        assert!(faded(read.document()) == first.0, "{choice:?}: as answered");
+        cms::with_active(under(cms::FOGRA51_CMYK), || {
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "{choice:?}: done");
+            assert!(faded(read.document()) == last.0, "{choice:?}: after the working space changed");
+            // The other answer would put its profile in use for the whole process.
+            if choice == ProfileChoice::Leave {
+                let mut s = Session::new();
+                let r = open_read(&mut s, read).unwrap();
+                assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "cmyk", "choice": "leave"}));
+                assert_eq!((&r["warnings"], s.doc().unwrap().is_dirty()), (&last.1, last.2), "as opened under the new space");
+            }
+        });
+    }
+}
+
+/// A profile that an answer assigns and that is removed before the file opens leaves the layers whose
+/// inks became RGB in the colors they were last decoded in, with one warning, and the file opens.
+#[test]
+fn an_answered_cmyk_file_opens_after_its_assigned_profile_is_removed() {
+    use crate::cmd::colormgmt::ProfileChoice;
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::an_answered_cmyk_file_opens_after_its_assigned_profile_is_removed") {
+        return;
+    }
+    const ASSIGNED: &str = "Test CMYK Assigned Then Removed";
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    // The opaque layer keeps its inks, which the profile question is about.
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let pixels = |d: &vectorcraft_doc::Document| {
+        let layer = d.layers.iter().find(|l| name(l) == "Faded").unwrap();
+        let blob = cmyk_blob(d, &layer.children().unwrap()[0]);
+        assert!(!blob.is_cmyk(), "transparency isn't kept with inks");
+        blob.bytes.clone()
+    };
+    let set = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ask_missing_open: true, ..Default::default() }).unwrap();
+    // Removed once the layer was decoded through it, or before that.
+    for decoded in [true, false] {
+        cms::register_icc(&cms::icc_bytes(cms::FOGRA51_CMYK).unwrap(), Some(ASSIGNED.into())).unwrap();
+        set(cms::GENERIC_CMYK);
+        let mut read = read_for_open_asking("layers.psd", &f, None, &json!({}), false, false, true).unwrap();
+        let generic = pixels(read.document());
+        assert!(read.ask().is_some(), "the file has no profile");
+        read.answer(ProfileChoice::Assign(ASSIGNED.into())).unwrap();
+        if decoded {
+            read.finish_read().unwrap();
+        }
+        let last = pixels(read.document());
+        assert_eq!(last != generic, decoded, "through the assigned profile once decoded again");
+        assert!(cms::unregister_icc(ASSIGNED));
+        set(cms::DEVICE_CMYK);
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "decoded: {decoded}: it isn't tried again");
+        assert!(pixels(read.document()) == last, "decoded: {decoded}: the colors it was last decoded in");
+        let r = open_read(&mut Session::new(), read).unwrap();
+        assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count(), 1, "decoded: {decoded}: {r}");
+    }
+}
+
 /// A 16-bit CMYK file's opaque layers keep their 16-bit inks, high and low bytes alike.
 #[test]
 fn sixteen_bit_cmyk_layers_keep_their_inks() {
@@ -3387,6 +3526,65 @@ fn place(f: &[u8], p: Value) -> (Session, crate::cmd::Result<Value>) {
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let r = s.execute("file.place", &merge(json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(f), "at": [50, 50]}), p));
     (s, r)
+}
+
+/// The layers of a CMYK file whose inks became RGB, placed as objects, have the pixels of a place under
+/// the CMYK space in force when they are placed, also when the file was read under another. An opaque
+/// layer keeps its inks. When a second read gives the merged image instead of the layers, the layers of
+/// the first one are placed in the colors they have, and the reply says so once.
+#[test]
+fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force") {
+        return;
+    }
+    /// A file with other bytes once it was read.
+    struct Rewritten(Vec<u8>, Vec<u8>, AtomicBool);
+    impl AsRef<[u8]> for Rewritten {
+        fn as_ref(&self) -> &[u8] {
+            if self.2.swap(true, Ordering::Relaxed) { &self.1 } else { &self.0 }
+        }
+    }
+    let ink = |name, alpha| L { inks: Some([255, 127, 255, 55]), ..layer(name, [0, 0, 2, 2], [0, 0, 0, alpha]) };
+    let f = cmyk_file(2, 2, &[ink("Opaque", 255), ink("Faded", 128)], 8, &[]);
+    let use_cmyk = |cmyk: &str| cms::set_active(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap();
+    let images = |s: &Session, r: &Value| {
+        let group = placed(s, r);
+        let layers: Vec<_> = group.children().unwrap().iter().map(|l| cmyk_blob(&s.doc().unwrap().doc, l).clone()).collect();
+        assert_eq!(layers.iter().map(vectorcraft_doc::ImageBlob::is_cmyk).collect::<Vec<_>>(), [true, false], "{r}");
+        layers.into_iter().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>()
+    };
+    let at_once = |cmyk: &str| {
+        use_cmyk(cmyk);
+        let (s, r) = place(&f, json!({"layers": true}));
+        images(&s, &r.unwrap())
+    };
+    let (generic, device) = (at_once(cms::GENERIC_CMYK), at_once(cms::DEVICE_CMYK));
+    assert!(generic[0] == device[0] && generic[1] != device[1], "the spaces give the faded layer other colors");
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "at": [50, 50], "layers": true});
+    use_cmyk(cms::GENERIC_CMYK);
+    let read = s.prepare_place(&p).unwrap().read().unwrap();
+    use_cmyk(cms::DEVICE_CMYK);
+    let r = s.place_read(read).unwrap();
+    assert!(images(&s, &r) == device, "decoded again");
+
+    let merged = cmyk_file(2, 2, &[], 8, &[]);
+    let (s, r) = place(&merged, json!({"layers": true}));
+    assert!(matches!(placed(&s, &r.unwrap()).kind, NodeKind::Image(_)), "a file without layers gives its merged image");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    use_cmyk(cms::GENERIC_CMYK);
+    let job = s.prepare_place(&json!({"path": "layers.psd", "at": [50, 50], "layers": true})).unwrap();
+    let read = job.with_bytes(std::sync::Arc::new(Rewritten(f, merged, AtomicBool::new(false)))).read().unwrap();
+    use_cmyk(cms::DEVICE_CMYK);
+    let r = s.place_read(read).unwrap();
+    assert!(images(&s, &r) == generic, "the layers of the first read");
+    let kept = r["warnings"].as_array().unwrap().iter().filter(|w| *w == load::OLD_INK_COLORS).count();
+    assert_eq!(kept, 1, "{r}");
 }
 
 /// The one object `file.place` placed.
