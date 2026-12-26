@@ -17281,7 +17281,8 @@ fn a_cmyk_documents_rgb_freeform_gradient_is_a_mesh_of_cmyk_colors() {
     for p in points {
         assert!(matches!(p.color, Color::Cmyk { .. }), "{:?}", p.color);
         let want = crate::ai_ops::in_mode(freeform_shows(&g, at, p.p).0, ColorMode::Cmyk).to_rgb();
-        assert!(p.color.to_rgb().iter().zip(want).all(|(a, b)| (a - b).abs() < 5e-3), "{:?} shows as {want:?}", p.color);
+        let off = p.color.to_rgb().iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off < 5e-3, "{:?} shows as {want:?}", p.color);
     }
 }
 
