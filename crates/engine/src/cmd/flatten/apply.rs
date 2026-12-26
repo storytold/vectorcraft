@@ -1620,6 +1620,10 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
     Some((inside.to_vec(), under.to_vec()))
 }
 
+/// The regions, the image area, the outlines of covered wrap parts and the erased areas that
+/// [`flatten_group`] makes.
+type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<ReplacedArt>);
+
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
 /// composited; `cmyk`: in a CMYK document; `grid`: the pixels it is drawn in; `clip_art`: the image
 /// is clipped to the art with Clip Complex Regions off too; `spots`: the names of the swatches that
@@ -1634,7 +1638,7 @@ fn flatten_group(
     cmyk: bool,
     grid: effects::PixelGrid,
     (clip_art, spots): (bool, &HashSet<String>),
-) -> Option<(Regions, Option<Area>, Vec<PathData>, Vec<ReplacedArt>)> {
+) -> Option<FlatGroup> {
     let mut b = Builder { cmyk, grid, see_through_images: o.no_transparency.as_ref(), spots: Some(spots), ..Default::default() };
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
         b.counts_wraps = wraps_from.is_some_and(|first| k >= first);
