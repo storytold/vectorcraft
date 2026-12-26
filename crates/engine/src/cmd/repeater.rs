@@ -771,7 +771,7 @@ fn refresh_stored_backdrops(
 }
 
 /// A stored brush's artwork and the fields in its original library entry that carry it.
-fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
+pub(crate) fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
     use vectorcraft_brush::BrushKind;
     match &brush.kind {
         BrushKind::Scatter(scatter) => vec![("art", &scatter.art)],

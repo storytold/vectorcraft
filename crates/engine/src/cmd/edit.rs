@@ -1471,7 +1471,8 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     // bounds can straddle an artboard even when all of its members are on the pasteboard.
     if !clip.nodes.is_empty() {
         clip.source_artboard = clip.source_artboard.filter(|_| {
-            let symbols = st.doc.symbol_boxes();
+            let copied = (!st.doc.unresolved_fonts.is_empty()).then(|| clip.measuring_document());
+            let symbols = copied.as_ref().unwrap_or(&st.doc).symbol_boxes();
             clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, &st.doc, &symbols))
         });
     }
