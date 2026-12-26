@@ -69,7 +69,8 @@ impl<'a> Exporter<'a> {
             flattened: false,
             masked: false,
             translucent_contour: false,
-            sweeps: set.standard != Standard::PdfA2b,
+            calculators: set.standard != Standard::PdfA2b,
+            shown_colors: false,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
             compression: &set.compression,
