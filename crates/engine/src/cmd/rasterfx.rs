@@ -673,20 +673,20 @@ pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) 
     if below { 1 } else { spots::Spots::of(d, &effect_art(n, below, members)).map_or(1, |s| s.images()) }
 }
 
-/// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
-pub(crate) fn images_made(n: &Node) -> u32 {
-    fn keys(n: &Node, found: &mut std::collections::BTreeSet<String>) {
+/// The keys of the images `n` shows, an opacity mask's included.
+pub(crate) fn image_keys(n: &Node) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         if let NodeKind::Image(im) = &n.kind {
             found.insert(im.key.clone());
         }
-        if let Some(m) = &n.extras().mask {
-            keys(&m.art, found);
-        }
-        n.children().into_iter().flatten().for_each(|c| keys(c, found));
-    }
-    let mut found = Default::default();
-    keys(n, &mut found);
-    u32::try_from(found.len()).unwrap_or(u32::MAX)
+    });
+    found
+}
+
+/// The images [`raster_image`] made in `n`: those it shows ([`image_keys`]), each once.
+pub(crate) fn images_made(n: &Node) -> u32 {
+    u32::try_from(image_keys(n).len()).unwrap_or(u32::MAX)
 }
 
 /// The pixels of each image [`raster_image`] makes of the raster effects of `n` in `d` with `below`

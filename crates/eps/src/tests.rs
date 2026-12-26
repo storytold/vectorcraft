@@ -4506,7 +4506,7 @@ fn eps_contour_keeps_a_band_that_falls_between_the_cells_a_page_allows() {
     };
     let band = |center: f32, plate: bool| {
         let clear = |offset| {
-            if plate { GradientStop::new(offset, Color::gray(1.0)) } else { GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) } }
+            if plate { GradientStop::new(offset, Color::gray(0.0)) } else { GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) } }
         };
         let ink = |offset| GradientStop::new(offset, Color::BLACK);
         make(vec![clear(0.0), clear(center - 0.006), ink(center - 0.003), ink(center + 0.003), clear(center + 0.006), clear(1.0)], plate)
@@ -4524,6 +4524,42 @@ fn eps_contour_keeps_a_band_that_falls_between_the_cells_a_page_allows() {
         let whole = page(&make(vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::gray(0.5))], plate));
         assert!(has(&whole, "/Width 1024 ") && reduced(&whole), "{level:?}, plate={plate}: {:?}", whole.warnings);
     }
+}
+
+/// An object that passes the page limit takes back the image of its contour gradient and the note on
+/// the lower resolution of that image. An object after it leaves the note.
+#[test]
+fn eps_takes_back_the_note_on_a_coarser_contour_with_its_image() {
+    use vectorcraft_doc::FillLayer;
+
+    // A contour gradient, with so many fills over it in the same object or in one of their own.
+    let make = |same: usize, after: usize| {
+        let mut doc = doc_with(|d| {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::gray(0.5))];
+            let contour = vectorcraft_color::ContourGradient { distance: 2.0, ..Default::default() };
+            let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+            let rect = shapes::rectangle(Rect::from_origin_size((20.0, 20.0), (128.0, 4.0)));
+            let fills = |n| (0..n).map(|_| AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+            let mut node = path(d, rect.clone(), Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+            node.appearance.items.extend(fills(same));
+            let mut next = path(d, rect, Paint::None, Paint::None, 0.0);
+            next.appearance.items.extend(fills(after));
+            vec![node, next]
+        });
+        doc.raster_effects_ppi = 72.0 * 32.0;
+        doc
+    };
+    let page = |doc: &Document, max| crate::scene::Scene::new(doc, &EpsOptions { level: Level::Three, ..opts(doc) }).with_max_body(max).run();
+    let told = |page: &crate::scene::Page| {
+        let has = |note: &str| page.warnings.iter().any(|w| w.contains(note));
+        (page.body.contains("/Width "), has(vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING), has("too large"))
+    };
+    let alone = page(&make(0, 0), 16 << 20);
+    assert_eq!(told(&alone), (true, true, false), "{:?}", alone.warnings);
+    let max = alone.body.len() + 2000;
+    let (same, after) = (page(&make(400, 0), max), page(&make(0, 400), max));
+    assert_eq!(told(&same), (false, false, true), "{:?}", same.warnings);
+    assert_eq!(told(&after), (true, true, true), "{:?}", after.warnings);
 }
 
 #[test]

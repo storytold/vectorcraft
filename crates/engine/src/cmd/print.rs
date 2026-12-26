@@ -1112,7 +1112,9 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let job_format = if postscript { JobFormat::PostScript(level) } else { JobFormat::Pdf(colors) };
     let prepared = super::printadvanced::prepare_noting(PRINT, doc, &set, &flattener_presets, rich_black, job_format, &mut prepared_notes)?;
-    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
+    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, images_flattened, flattened_contours } =
+        prepared_notes;
+    let contours = PrintedContours { before: contours[0], prepared: contours[1], flattened: flattened_contours };
     // The type is read before raster effects and Print as Bitmap turn it into images.
     if !postscript {
         let printed = prepared.as_ref().unwrap_or(doc);
@@ -1146,7 +1148,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
-        note_printed_contours(warning_art, &printed_areas, contours, bitmap, &mut warnings);
+        note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1230,7 +1232,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(transparency_warning);
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
-    note_printed_contours(warning_art, &areas, contours, bitmap, &mut warnings);
+    note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1291,21 +1293,32 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
 }
 
 /// The areas whose objects print: vector pages write objects within 1 pt of theirs.
-fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
+pub(super) fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
     if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) }
+}
+
+/// The contour gradients counted ([`super::rasterfx::contour_counts`]) while a print job is made.
+struct PrintedContours {
+    /// The counts before the raster effects of the art were prepared.
+    before: (usize, usize),
+    /// The counts after that.
+    prepared: (usize, usize),
+    /// How many of the later ones the flattener drew. The notes for those that print are among what the
+    /// flattened art lost.
+    flattened: (usize, usize),
 }
 
 /// Add to `warnings` those for contour gradients that a print job draws into images with their first
 /// stop or at a lower resolution. As with [`printed_band_warning`], the gradients drawn while the
-/// raster effects of all of `art` are prepared, from the first of `counts` to the second, count
-/// only when the art over the printed `areas` draws them too.
-fn note_printed_contours(art: &Document, areas: &[Rect], counts: [(usize, usize); 2], bitmap: bool, warnings: &mut Vec<String>) {
+/// raster effects of all of `art` are prepared count only when the art over the printed `areas`
+/// draws them too. Those of the flattener do not count here.
+fn note_printed_contours(art: &Document, areas: &[Rect], counts: &PrintedContours, bitmap: bool, warnings: &mut Vec<String>) {
     // No area means that no artwork was printed.
     if areas.is_empty() {
         return;
     }
-    let [before, prepared] = counts;
-    let mut found: Vec<_> = super::rasterfx::contour_warnings(prepared).collect();
+    let PrintedContours { before, prepared, flattened } = *counts;
+    let mut found: Vec<_> = super::rasterfx::contour_warnings((prepared.0 + flattened.0, prepared.1 + flattened.1)).collect();
     if prepared != before {
         let hidden = super::fileio::HiddenArtwork::Omitted;
         found.extend(super::fileio::contour_warnings_over(art, &shown_areas(areas, bitmap), hidden, super::rasterfx::flatten_raster_effects));

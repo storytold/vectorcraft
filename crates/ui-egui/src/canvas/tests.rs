@@ -9465,6 +9465,10 @@ fn the_canvas_reports_a_reduced_contour_gradient() {
     assert_eq!(shown(done(false, true, true)), (FALLBACK.into(), Some(true), Some(true)), "only the fallback is new");
     assert_eq!(shown(done(false, false, false)), quiet(false), "a frame without either");
     assert_eq!(shown(done(false, true, true)), (BOTH.into(), Some(true), Some(true)), "both are new");
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let told = crate::control::inspect(&app, &ctx);
+    let flags = [told["contourGradientReduced"].as_bool(), told["contourGradientFallback"].as_bool()];
+    assert_eq!(flags, [Some(false), Some(false)], "a document without a frame yet");
 }
 
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a

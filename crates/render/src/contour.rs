@@ -252,10 +252,13 @@ fn key(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling, cms: 
     for s in &g.gradient.stops {
         (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut key);
     }
+    // In millionths of a unit, so the rounding of a move does not count as an edit, or in thousandths
+    // of a pixel where those are smaller, so an edit that the view shows does.
+    let steps = (grid.edge_scale * 1024.0).max(1_048_576.0);
     for el in path.elements() {
         std::mem::discriminant(el).hash(&mut key);
-        // In millionths of a unit, so the rounding of a move does not count as an edit.
-        let mut point = |p: &craft_geom::Point| [p.x, p.y].map(|v| (v * 1_048_576.0).round() as i64).hash(&mut key);
+        // Adding 0 gives a step of -0 the bits of 0.
+        let mut point = |p: &craft_geom::Point| [p.x, p.y].map(|v| ((v * steps).round() + 0.0).to_bits()).hash(&mut key);
         match el {
             PathEl::MoveTo(p) | PathEl::LineTo(p) => point(p),
             PathEl::QuadTo(p, q) => {
@@ -939,6 +942,24 @@ mod tests {
             Renderer::new().render(&square((at, at).into()), 900, 900, view, &crate::RenderOptions::default());
             assert_eq!(sampled_cells(), before, "moved to {at}");
         }
+    }
+
+    /// An edit too small to see keeps the picture, but one that the view enlarges gets its own.
+    #[test]
+    fn an_edit_that_the_view_shows_gets_a_picture_of_its_own() {
+        let paint = paint(ContourDirection::Inward);
+        let context = Arc::new(cms::Cms::default());
+        let notched = |zoom: f64, x: f64| {
+            let mut path = BezPath::new();
+            path.move_to((0.0, 0.0));
+            [(10.0, 0.0), (10.0, 10.0), (x, 5.0), (0.0, 10.0)].into_iter().for_each(|p| path.line_to(p));
+            path.close_path();
+            let view = Affine::scale(zoom) * Affine::translate((-0.5, -5.0));
+            let grid = Grid::new(view, Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(0.0, 0.0, 100.0, 100.0), MAX_CELLS).unwrap();
+            key(&paint, &path, &grid, SAMPLING, &context)
+        };
+        assert_eq!(notched(1.0, 0.5), notched(1.0, 0.500_000_4), "less than a millionth of a pixel");
+        assert_ne!(notched(1e8, 0.5), notched(1e8, 0.500_000_4), "40 pixels");
     }
 
     /// Two copies of a shape that show different parts of it each keep their picture, so the next

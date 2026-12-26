@@ -196,10 +196,11 @@ impl ContourField {
     /// About how many bytes the field holds.
     pub fn bytes(&self) -> usize {
         let anchors: usize = self.region.subpaths.iter().map(|s| s.anchors.len()).sum();
-        let region = std::mem::size_of_val(self.region.subpaths.as_slice()) + anchors * std::mem::size_of::<craft_geom::Anchor>();
+        let region =
+            self.region.subpaths.capacity() * std::mem::size_of::<craft_geom::SubPath>() + anchors * std::mem::size_of::<craft_geom::Anchor>();
         std::mem::size_of::<Self>()
-            + std::mem::size_of_val(self.edges.as_slice())
-            + std::mem::size_of_val(self.exact_depths.as_slice())
+            + self.edges.capacity() * std::mem::size_of::<Edge>()
+            + self.exact_depths.capacity() * std::mem::size_of::<(f64, f64)>()
             + region
             + self.ramp.heap_bytes()
     }

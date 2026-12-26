@@ -4094,7 +4094,9 @@ EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written.
 `ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop, and
 `contourGradientReduced` when it draws a contour gradient at a lower resolution, which can leave out
-its thin parts. The status bar says so too. Renders and exports give the same two warnings, also for
+its thin parts. After such a frame, `contourGradientReduced` stays true while something is dragged,
+until a still frame draws none. Both are false until the active document has a frame of its own.
+The status bar says so too. Renders and exports give the same two warnings, also for
 the gradients that their raster effects turn into images. `object.rasterize`, Flatten Transparency and
 Expand Appearance give them in `warning`.
 Rasterize includes the outward band unless you enable Create Clipping Mask.

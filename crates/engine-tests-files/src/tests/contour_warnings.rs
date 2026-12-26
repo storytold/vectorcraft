@@ -1,10 +1,10 @@
 //! What exports, print jobs and commands say about a contour gradient that a raster effect draws at a
 //! lower resolution.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol};
 use vectorcraft_render::effects::contour::ContourRaster;
 use vectorcraft_render::with_contour_work_limit;
 
@@ -55,6 +55,95 @@ fn files_say_that_the_contour_in_an_effects_image_has_a_lower_resolution() {
         let limited = |x: f64| with_contour_work_limit(1 << 14, || export(x, format));
         assert_eq!([limited(20.0), limited(600.0)], [1, 0], "{format}: on the page, off it");
         assert_eq!(export(20.0, format), 0, "{format}: at the resolution asked for");
+    }
+}
+
+/// A symbol that no instance shows gives no note, also when its name is that of a field of the file.
+#[test]
+fn a_contour_in_an_unused_symbol_is_not_told() {
+    let export = |placed: bool| {
+        let mut d = Document::new(200.0, 200.0);
+        let id = add_square(&mut d, 20.0);
+        let art = d.remove(id).unwrap();
+        d.symbols.push(Symbol { name: "title".into(), art, dynamic: false });
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut nodes = vec![Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 10.0, 10.0)), black)];
+        if placed {
+            nodes.push(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "title".into(), xf: Affine::IDENTITY }));
+        }
+        let layer = d.layers[0].id;
+        for node in nodes {
+            d.insert(Some(layer), usize::MAX, node).unwrap();
+        }
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "emf", &json!({"artboard": 0})).unwrap();
+        told(warnings.iter().map(String::as_str))
+    };
+    assert_eq!([true, false].map(|placed| with_contour_work_limit(1 << 14, || export(placed))), [1, 0], "with an instance, without one");
+}
+
+/// An `.ai` file of version 7 that leaves out see-through images gives no note on a gradient in one.
+#[test]
+fn a_contour_in_an_image_left_out_is_not_told() {
+    let export = |images: &str| {
+        let mut d = Document::new(200.0, 200.0);
+        let id = add_square(&mut d, 20.0);
+        if let Some(Paint::Gradient(g)) = d.node_mut(id).and_then(|n| n.appearance.fill_mut()).map(|fill| &mut fill.paint) {
+            g.gradient.stops[0].opacity = 0.5;
+        }
+        let params = json!({"aiVersion": 7, "transparentImages": images});
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "ai", &params).unwrap();
+        told(warnings.iter().map(String::as_str))
+    };
+    assert_eq!(["flatten", "omit"].map(|images| with_contour_work_limit(1 << 14, || export(images))), [1, 0], "flattened, left out");
+}
+
+/// An export of slices gives the note only when one of its images shows the gradient.
+#[test]
+fn slices_give_the_note_only_when_they_show_the_contour() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    s.edit("square", |d, _| Ok(add_square(d, 20.0))).unwrap();
+    let mut slice = |x: f64| s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 200, "height": 200})).unwrap()["id"].clone();
+    let slices = [slice(0.0), slice(200.0)];
+    let export = |s: &mut Session, scope: &str| {
+        let reply = with_contour_work_limit(1 << 14, || s.execute("document.exportForWeb", &json!({"slices": scope}))).unwrap();
+        told(list(&reply, "warnings"))
+    };
+    let found = slices.map(|id| {
+        s.execute("object.slice.select", &json!({"slices": [id]})).unwrap();
+        export(&mut s, "selected")
+    });
+    assert_eq!(found, [1, 0], "the slice over the square, the one beside it");
+    assert_eq!(export(&mut s, "none"), 1, "the whole image");
+}
+
+/// The flattener preset of a print job prepares all of the art, and the job gives the note only for
+/// the gradients on its pages.
+#[test]
+fn a_flattened_print_job_tells_only_of_the_contours_on_its_pages() {
+    // A see-through black rectangle over the square.
+    let print = |x: f64, (left, right): (f64, f64), format: &str| {
+        let (mut s, id) = session(x);
+        s.edit("see-through", |d, _| {
+            d.node_mut(id).unwrap().appearance.effects.clear();
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut over = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(left, 30.0, right, 170.0)), black);
+            over.opacity = 0.5;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), usize::MAX, over).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("flattener.presets.save", &json!({"name": "All Raster", "preset": "high", "balance": 0})).unwrap();
+        let settings = json!({"advanced": {"flattenerPreset": "All Raster"}});
+        let reply = s.execute("file.print", &json!({"settings": settings, "format": format})).unwrap();
+        told(list(&reply, "warnings"))
+    };
+    for format in ["pdf", "postscript"] {
+        let limited = |x: f64, over: (f64, f64)| with_contour_work_limit(1 << 14, || print(x, over, format));
+        assert_eq!([limited(20.0, (30.0, 170.0)), limited(700.0, (710.0, 850.0))], [1, 0], "{format}: on the page, off it");
+        assert_eq!(limited(100.0, (230.0, 250.0)), 1, "{format}: on the page, made into an image by art off it");
+        assert_eq!(limited(700.0, (100.0, 850.0)), 0, "{format}: off the page, under art that reaches it");
     }
 }
 
