@@ -454,7 +454,7 @@ fn gold_to(mode: ColorMode, other: Color, perceptual: bool, settings: Value) -> 
 /// Does an array under `key` (`/C0` or `/C1`) of a function in `text` hold the numbers `want`?
 fn has_tints(text: &str, key: &str, want: &[f32]) -> bool {
     text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).any(|array| {
-        let got: Vec<f32> = array.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        let got: Vec<f32> = array.split_whitespace().map(|v| v.parse().unwrap()).collect();
         got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4)
     })
 }
