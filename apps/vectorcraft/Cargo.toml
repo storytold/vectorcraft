@@ -35,6 +35,11 @@ log = { workspace = true }
 # The system clipboard with every format Copy offers and Paste reads (src/clipboard.rs), and the ArtCraft
 # account service with the Craft apps' shared sign-in (src/host_services.rs).
 craft = { workspace = true, features = ["artcraft-account", "artcraft-ui", "platform-clipboard-system", "suite-account"] }
+# The enlarging model Image Trace's AI Enlarge runs on this computer, and its download into the Craft apps' shared
+# model folder (src/enlarger.rs).
+craft-ai-client = { workspace = true, features = ["rten"] }
+craft-ai-features = { workspace = true }
+craft-ai-native = { workspace = true }
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
@@ -158,6 +163,7 @@ pollster = "1"
 # Every selection that holds this crate, as one for a change to the engine or the panels does, keeps
 # them. `cargo xtask shards` names a missing feature. `cargo build` leaves dev-dependencies out, so
 # the app ships without them.
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 craft-cdr = { workspace = true, features = ["synth"] }
 craft-svg = { workspace = true, features = ["tree-text"] }
 getrandom = { version = "0.4", features = ["std", "sys_rng"] }

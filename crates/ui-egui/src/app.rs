@@ -310,6 +310,7 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
@@ -785,6 +786,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
+        crate::ai_enlarge::tick(self);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
