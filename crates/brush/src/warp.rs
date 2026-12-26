@@ -1049,11 +1049,8 @@ pub(crate) fn profile_sides(stroke: &StrokeLayer, closed: bool, profile: &WidthP
 fn profile_has_step(stroke: &StrokeLayer, closed: bool, profile: &WidthProfile, fraction: f64) -> bool {
     let at = if closed { fraction.rem_euclid(1.0) } else { fraction.clamp(0.0, 1.0) };
     let seam = at - stroke.profile_start_norm();
-    let (before, after) = if closed && (seam - seam.round()).abs() <= 1e-12 {
-        profile.seam_limits()
-    } else {
-        profile.drawn_around(stroke.profile_t(at, closed))
-    };
+    let (before, after) =
+        if closed && (seam - seam.round()).abs() <= 1e-12 { profile.seam_limits() } else { profile.drawn_around(stroke.profile_t(at, closed)) };
     before != after
 }
 
@@ -1341,8 +1338,8 @@ fn outline_profile_art(
         return out;
     }
 
-    let Some((rule, path)) = outlined_rule(node, cache.one_width)
-        .and_then(|rule| node.stroke_path().map(|path| (rule, PathData::from_bezpath(&path))))
+    let Some((rule, path)) =
+        outlined_rule(node, cache.one_width).and_then(|rule| node.stroke_path().map(|path| (rule, PathData::from_bezpath(&path))))
     else {
         // Widen the object while the mask follows its own outline rules.
         let mask = out.extras_if_any().and_then(|e| e.mask.take());
@@ -1864,8 +1861,7 @@ pub(crate) fn art_count(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &Stroke
             // ([`outline_profile_art`]), also for a stroke that draws nothing. At an uneven width, each
             // path is bent and a retained stroke, including a guide stroke, may be read again for
             // its profile ([`taper_rows`]).
-            let Some(outlines) = outlined.filter(|o| (!n.is_guide() || !o.one_width) && n.appearance.painted_strokes().next().is_some())
-            else {
+            let Some(outlines) = outlined.filter(|o| (!n.is_guide() || !o.one_width) && n.appearance.painted_strokes().next().is_some()) else {
                 return;
             };
             let split = n.appearance.items.len();
