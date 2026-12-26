@@ -2294,18 +2294,78 @@ fn a_new_float_closed_before_it_is_drawn_grows_when_it_opens_again() {
     }
 }
 
-/// An OS window keeps the size of the placement a layout action gives it.
-#[cfg(not(target_arch = "wasm32"))]
+/// Floats the Stroke panel in a window of its own 380 pt tall and adds Image Trace to it as a tab.
+fn share_a_window_with_stroke(h: &mut Harness) {
+    h.app.run("window.panel.float", json!({"panel": "stroke", "x": 500, "y": 300, "width": 340, "height": 380})).unwrap();
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "onto": "stroke"})).unwrap();
+    h.frames(2);
+    assert_eq!(window_of(&h.layout(), "stroke").len(), 2, "Stroke and Image Trace share a window");
+    assert!(h.app.ui.float_rects.contains_key("imageTrace"), "the shared window is recorded for Image Trace");
+}
+
+/// A tab floated out of a window it shares opens at its default height and grows, though the shared window's rect is
+/// remembered for it: while it is open there, after it was closed there, and with a left edge given.
 #[test]
-fn a_new_os_float_given_a_placement_does_not_grow() {
-    let panel = "imageTrace";
-    let mut h = super::native_tests::Harness::new();
-    assert!(float_host(&h.app), "the host opens OS windows");
-    h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
-    assert!(h.app.dock_rt.float_growth.is_some(), "a new window waits to grow");
-    let placement = float_placement(Rect::from_min_size(pos2(200.0, 100.0), floating_size(panel)));
-    h.app.run("window.panel.layout", json!({"action": Action::set_native(panel.to_owned(), Some(placement))})).unwrap();
-    assert!(h.app.dock_rt.float_growth.is_none(), "the placement gives the window its height");
+fn a_float_split_off_a_shared_window_grows() {
+    let start = floating_size("imageTrace").y;
+    for (closed, params) in
+        [(false, json!({"panel": "imageTrace"})), (true, json!({"panel": "imageTrace"})), (false, json!({"panel": "imageTrace", "x": 200}))]
+    {
+        let mut h = tall_trace_harness();
+        share_a_window_with_stroke(&mut h);
+        let shared = float_rect(&h, "stroke");
+        if closed {
+            h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+            h.frames(2);
+        }
+        h.app.run("window.panel.float", params.clone()).unwrap();
+        h.frames(4);
+        assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"], "it floats alone: closed {closed}, {params}");
+        let height = float_rect(&h, "imageTrace").height();
+        assert!(height > start, "the window grew from {start} to {height}: closed {closed}, {params}");
+        let heading = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+        let (text, clip) = painted_text(&h, |text| text == heading).expect("the heading is painted");
+        assert!(clip.expand(0.5).contains_rect(text), "{text:?} is cut off at {clip:?}: closed {closed}, {params}");
+        assert_eq!(float_rect(&h, "stroke"), shared, "the window it left stays");
+    }
+}
+
+/// A tab docked from a window it shared floats again at the remembered rect of that window, which it keeps, and one
+/// split off with a height keeps that height.
+#[test]
+fn a_float_that_left_a_shared_window_keeps_a_remembered_or_given_height() {
+    let mut h = tall_trace_harness();
+    share_a_window_with_stroke(&mut h);
+    let shared = float_rect(&h, "stroke");
+    h.app.run("window.panel.dock", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(2);
+    assert!(floating_window(&h.layout(), "imageTrace").is_none(), "Image Trace docked");
+    h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace"), shared);
+
+    let mut h = tall_trace_harness();
+    share_a_window_with_stroke(&mut h);
+    h.app.run("window.panel.float", json!({"panel": "imageTrace", "height": 300})).unwrap();
+    h.frames(4);
+    assert_eq!(float_rect(&h, "imageTrace").height(), 300.0);
+}
+
+/// The room the panel asks for counts only once it is drawn in a window of its own: a command of the same pass can float
+/// it after its body was drawn as a tab.
+#[test]
+fn a_tab_of_a_shared_window_asks_for_no_room() {
+    let mut h = Harness::new();
+    share_a_window_with_stroke(&mut h);
+    let asked = |h: &mut Harness| {
+        h.app.dock_rt.float_growth = Some(FloatGrowth { panel: "imageTrace".into(), keeps_top: false, more: None });
+        let input = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
+        h.ctx.run_ui(input, |ui| ask_float_room(&mut h.app, ui, "imageTrace", SCREEN.bottom() + 50.0)).textures_delta.clear();
+        h.app.dock_rt.float_growth.take().unwrap().more.is_some()
+    };
+    assert!(!asked(&mut h), "a tab of a shared window");
+    h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
+    assert!(asked(&mut h), "alone in its window");
 }
 
 /// A new window keeps the top a command gives it, whether before or after it opens: it grows down to the bottom of the

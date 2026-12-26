@@ -136,9 +136,13 @@ struct FloatGrowth {
 }
 
 /// Asks that the new floating window of `panel` show its content down to `bottom`, a y in `ui`, which is in the panel's
-/// scrolling part. The window grows after the pass ([`grow_new_float`]). A window that is not new keeps its height.
+/// scrolling part. The window grows after the pass ([`grow_new_float`]). A window that is not new keeps its height, and a
+/// panel drawn where it was before the pass floats it alone asks for nothing yet.
 pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &str, bottom: f32) {
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    if floating_window(layout_of(&app.ui), panel).is_none_or(|window| window.panels().count() > 1) {
         return;
     }
     if let Some(growth) = app.dock_rt.float_growth.as_mut().filter(|growth| growth.panel == panel) {
@@ -1420,15 +1424,6 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
     };
     let native = remembered.and_then(|_| remembered_native(&app.ui, &panel, os_windows));
     let shown = ws.layout().contains(&panel);
-    // A panel this floats at its default height: no height is given or remembered, and it does not float alone already. A
-    // panel that was closed comes back at the height it had.
-    let reopens = id == "window.panel.activate" && ws.hidden().iter().any(|(hidden, _)| hidden == &panel);
-    let grows = MEASURED_FLOATS.contains(&panel.as_str())
-        && matches!(id, "window.panel.float" | "window.panel.activate")
-        && !reopens
-        && p.height.is_none()
-        && remembered.is_none()
-        && floating_window(ws.layout(), &panel).is_none_or(|window| window.panels().count() > 1);
     let mut actions = match id {
         _ if shown => Vec::new(),
         "window.panel.close" | "window.panel.minimize" => Vec::new(),
@@ -1466,6 +1461,18 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         _ if p.group => DragUnit::Group(panel.clone()),
         _ => DragUnit::Panel(panel.clone()),
     };
+    // A panel this floats at its default height: no height is given or remembered, and it does not float alone already. A
+    // panel that was closed comes back at the height it had. A tab split off a floating window opens at the default
+    // height too: what is remembered for it is the window it shared.
+    let shares_window = |layout: &Layout<String>| floating_window(layout, &panel).is_some_and(|window| window.panels().count() > 1);
+    let reopens = id == "window.panel.activate" && ws.hidden().iter().any(|(hidden, _)| hidden == &panel);
+    let splits = id == "window.panel.float" && extra.legacy.is_none() && matches!(unit, DragUnit::Panel(_)) && shares_window(layout);
+    let floats_new = remembered.is_none() && (floating_window(ws.layout(), &panel).is_none() || shares_window(ws.layout()));
+    let grows = MEASURED_FLOATS.contains(&panel.as_str())
+        && matches!(id, "window.panel.float" | "window.panel.activate")
+        && !reopens
+        && p.height.is_none()
+        && (splits || floats_new);
     let dock_error = |e: craft::behavior::dock::DockError| e.to_string();
     let mut more = match (id, &extra.legacy) {
         ("window.panel.float" | "window.panel.dock", Some(legacy)) => legacy.actions(layout, &panel, p.group)?,
