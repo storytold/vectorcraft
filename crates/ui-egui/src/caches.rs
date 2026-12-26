@@ -210,6 +210,9 @@ pub struct CanvasCache {
     /// [`CacheKey::fonts`] by document uid, with the layout inputs
     /// ([`vectorcraft_text::shared_layout_inputs`]) it was last checked at.
     pub font_keys: std::collections::HashMap<u64, (u64, u64)>,
+    /// [`CacheKey::stand_ins`] by document uid, with the revision
+    /// ([`vectorcraft_doc::placed_document::stand_ins_revision`]) it was last checked at.
+    pub stand_in_keys: std::collections::HashMap<u64, (u64, u64)>,
     /// [`CacheKey::placed`] by document uid ([`canvas::raster::placed_key`]).
     pub placed_keys: std::collections::HashMap<u64, PlacedKey>,
     /// The view the canvas last drew and when it last changed (egui's input time): while it moves,
@@ -628,6 +631,11 @@ pub struct CacheKey {
     /// draws in the fonts there were then ([`canvas::raster::font_key`]). 0 until then. The
     /// document's own type is redrawn through the edits Type › Refresh Font List makes to it.
     pub fonts: u64,
+    /// The revision ([`vectorcraft_doc::placed_document::stand_ins_revision`]) of the last change
+    /// after which the document showed a placed document
+    /// ([`vectorcraft_render::draws_placed_documents`]): a frame drawn before it can show art kept
+    /// while a file that the placed one links to was missing. 0 until then.
+    pub stand_ins: u64,
     /// View › Pixel Preview: the document pixels rendered (x0, y0, x1, y1), one per point, shown
     /// with hard edges. None: the art is rendered for the screen.
     pub pixel: Option<[i64; 4]>,

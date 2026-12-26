@@ -4739,6 +4739,64 @@ fn the_canvas_key_takes_the_documents_font_value() {
     assert_eq!(app.canvas.key.as_ref().map(|k| k.fonts), Some(marked));
 }
 
+/// A frame is drawn again when art that a placed document showed while a linked file was missing was
+/// replaced ([`CacheKey::stand_ins`]), and not in a document that shows no placed document.
+#[test]
+fn a_frame_follows_the_replaced_art_of_the_documents_placed_documents() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let uid = app.session.active().unwrap().uid;
+    let ctx = crate::testing::ui_context();
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key.as_ref().map(|k| k.stand_ins), Some(0), "no placed document");
+    let shown = app.canvas.key.clone();
+
+    let marked = 0x5eed_u64;
+    app.canvas.stand_in_keys.insert(uid, (vectorcraft_doc::placed_document::stand_ins_revision(), marked));
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key.as_ref().map(|k| k.stand_ins), Some(marked), "the canvas takes the document's value");
+    assert!(app.canvas.key != shown, "another frame");
+
+    // A document that shows a placed file, and a read that finds what the file links to.
+    app.canvas.stand_in_keys.clear();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-stand-in-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&app.session.active().unwrap().doc)).unwrap();
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [60, 50]})).unwrap();
+    let mut placed = None;
+    app.session.active().unwrap().doc.walk(|n| {
+        if let vectorcraft_doc::NodeKind::PlacedDocument(p) = &n.kind {
+            placed = Some((**p).clone());
+        }
+    });
+    let mut placed = placed.expect("a placed document");
+    placed.key = "stand-in-key".into();
+    let bytes = std::sync::Arc::new(vec![1_u8]);
+    let read = |found: bool| {
+        let mut blob = vectorcraft_doc::ImageBlob::new("image/png", vec![1]);
+        blob.proxy = (!found).then(|| blob.bytes.clone());
+        let mut d = vectorcraft_doc::Document::new(10.0, 10.0);
+        d.images.insert("linked".into(), blob);
+        let art = vectorcraft_doc::Node::group(vectorcraft_doc::NodeId(0), vec![]);
+        vectorcraft_doc::placed_document::prime(&placed, bytes.clone(), (d, art, craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+    };
+    let mut keys = || {
+        let values = app.session.documents().iter().map(|st| super::raster::followed_keys(&mut app.canvas, &app.session, st)[2]);
+        values.collect::<Vec<_>>()
+    };
+    read(false);
+    let before = keys();
+    read(true);
+    let after = keys();
+    assert_eq!((before.len(), before[0], after[0]), (2, 0, 0), "no placed document");
+    assert!(after[1] > before[1], "the linked file was found: {before:?}, then {after:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A frame shown at one [`CacheKey::placed`] value and drawn again at the next looks at the
 /// bitmaps made since the last check before the change: those made earlier were of other
 /// documents' files, and past 256 bitmaps they are no longer known ([`placed_since`]).

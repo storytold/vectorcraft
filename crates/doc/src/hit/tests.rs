@@ -1180,6 +1180,8 @@ fn a_placed_documents_drawn_art_is_kept_until_a_file_is_read() {
     let evaluated = || DRAWN_EVALUATED.with(std::cell::Cell::get);
     let hover = |x: f64| assert!(hit_at(&d, x, 25.0, HitOptions::default()).is_some(), "at {x}");
     let revision = crate::placed_document::reads_revision;
+    let caller = crate::placed_document::tests::stand_for;
+    caller(0);
     // A test on another thread can read a file, which lets the kept art go once.
     let again = loop {
         let read = revision();
@@ -1201,6 +1203,23 @@ fn a_placed_documents_drawn_art_is_kept_until_a_file_is_read() {
     let before = evaluated();
     hover(110.0);
     assert!(evaluated() > before, "evaluated again after a read");
+
+    // A caller that may read other files gets art of its own, which is kept too.
+    let evaluations = loop {
+        let read = revision();
+        caller(0);
+        hover(110.0);
+        let first = evaluated();
+        caller(1);
+        hover(120.0);
+        let second = evaluated();
+        hover(130.0);
+        caller(0);
+        if revision() == read {
+            break (second > first, evaluated() - second);
+        }
+    };
+    assert_eq!(evaluations, (true, 0), "evaluated again for another caller, once");
 }
 
 /// Direct and Group Selection find a key of a blend with a geometry effect of its own where it is

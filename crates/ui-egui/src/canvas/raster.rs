@@ -1120,9 +1120,9 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
     let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
-    let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
+    let followed = followed_keys(&mut app.canvas, &app.session, st);
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
-    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
+    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, followed, placed));
     // Placed documents' bitmaps are being made: draw again when they are ready.
     if vectorcraft_render::placed_document::busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
@@ -1197,7 +1197,7 @@ pub(super) fn cache_key(
     t: &Tokens,
     v: &CanvasView,
     (w, h, ppp): (u32, u32, f32),
-    (pixel, smooth_images, (plugins, fonts), placed): (Option<[i64; 4]>, bool, (u64, u64), u64),
+    (pixel, smooth_images, [plugins, fonts, stand_ins], placed): (Option<[i64; 4]>, bool, [u64; 3], u64),
 ) -> CacheKey {
     // Paths made into guides are drawn as the ruler guides are (Preferences › Guides & Grid).
     let [r, g, b, _] = guide_color(&app.session.prefs, t).0;
@@ -1225,6 +1225,7 @@ pub(super) fn cache_key(
         placed,
         plugins,
         fonts,
+        stand_ins,
         pixel,
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
@@ -1247,6 +1248,16 @@ fn color_key() -> (vectorcraft_color::cms::ColorSettings, vectorcraft_color::cms
     (vectorcraft_color::cms::active_settings(), vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation())
 }
 
+/// [`CacheKey::plugins`], [`CacheKey::fonts`] and [`CacheKey::stand_ins`] of document `st`, one of the
+/// documents open in `session`.
+pub(super) fn followed_keys(canvas: &mut crate::CanvasCache, session: &vectorcraft_engine::Session, st: &vectorcraft_engine::DocState) -> [u64; 3] {
+    [
+        plugin_key(&mut canvas.plugin_keys, session, st),
+        font_key(&mut canvas.font_keys, session, st),
+        stand_in_key(&mut canvas.stand_in_keys, session, st),
+    ]
+}
+
 /// [`CacheKey::plugins`] of document `st`, one of the documents open in `session`. `keys` holds each
 /// document's value and the plug-in revision it was checked at, so a document is looked through only
 /// once after each change of the plug-in revision.
@@ -1267,6 +1278,16 @@ pub(super) fn font_key(
     st: &vectorcraft_engine::DocState,
 ) -> u64 {
     follow_key(keys, session, st, vectorcraft_text::shared_layout_inputs(), vectorcraft_render::draws_placed_documents)
+}
+
+/// [`CacheKey::stand_ins`] of document `st`, one of the documents open in `session`. `keys` holds each
+/// document's value and the revision it was checked at.
+fn stand_in_key(
+    keys: &mut std::collections::HashMap<u64, (u64, u64)>,
+    session: &vectorcraft_engine::Session,
+    st: &vectorcraft_engine::DocState,
+) -> u64 {
+    follow_key(keys, session, st, vectorcraft_doc::placed_document::stand_ins_revision(), vectorcraft_render::draws_placed_documents)
 }
 
 /// A key field of document `st`, one of the documents open in `session`: when `st` was not checked
@@ -1549,7 +1570,7 @@ pub(super) fn sample_color(app: &mut VectorcraftApp, ui: &Ui, view: &CanvasView,
     let ppp = frame_ppp(view.rect.size(), ppp, max_side);
     let (w, h) = frame_size(view.rect.size(), ppp);
     let smooth = smooth_images(&app.session.prefs, pixel.is_some());
-    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, (0, 0), 0));
+    let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), view, (w, h, ppp), (pixel, smooth, [0; 3], 0));
     let opts = frame_options(app, &key, st.shown_mask(), smooth);
     let (w, h, matrix) = frame_view(pixel, (w, h), view, ppp);
     let point = matrix * at;

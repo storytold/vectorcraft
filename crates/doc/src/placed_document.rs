@@ -707,6 +707,11 @@ pub fn set_read_scope(capture: fn() -> Arc<dyn ReadScope>) {
     let _ = READ_SCOPE.set(capture);
 }
 
+/// What the calling thread may read. `None` when nothing is registered ([`set_read_scope`]).
+pub(crate) fn caller_scope() -> Option<Arc<dyn ReadScope>> {
+    READ_SCOPE.get().map(|capture| capture())
+}
+
 /// The most bytes of files read again kept.
 const FULL_BYTES: usize = 512 << 20;
 
@@ -1325,6 +1330,16 @@ pub fn unread_links(d: &Document) -> usize {
     d.images.values().filter(|b| b.is_proxy()).count()
 }
 
+/// The keys of the linked files that [`unread_links`] counts.
+fn missing_links(d: &Document) -> BTreeSet<String> {
+    d.images.iter().filter(|(_, b)| b.is_proxy()).map(|(key, _)| key.clone()).collect()
+}
+
+/// The path of the file that a read was made for.
+fn placed_path(p: Option<&PlacedDocument>) -> Option<&str> {
+    p.map(|p| p.link.path.as_str())
+}
+
 /// A kept read, as [`kept_read`] finds it.
 struct KeptRead {
     read: Arc<ReadDocument>,
@@ -1336,9 +1351,16 @@ struct KeptRead {
     cached: bool,
 }
 
-/// The key of a file that earlier art stood in for, and what the caller that was given that art may
-/// read.
-type StandIn = (String, Option<Arc<dyn ReadScope>>);
+/// A file read while files it links to were missing.
+struct StandIn {
+    key: String,
+    /// Where the file is: its relative links start in that folder.
+    path: Option<String>,
+    /// What the caller that was given that art, or earlier art in its place, may read.
+    scope: Option<Arc<dyn ReadScope>>,
+    /// The missing files ([`missing_links`]).
+    missing: BTreeSet<String>,
+}
 
 /// The most [`StandIn`] records kept.
 const MAX_STAND_INS: usize = 4096;
@@ -1349,7 +1371,7 @@ const MAX_STAND_INS: usize = 4096;
 #[derive(Default)]
 struct Cache {
     entries: BTreeMap<(String, bool), Vec<Entry>>,
-    /// Files and caller scopes whose earlier art may still be drawn after eviction.
+    /// Files and caller scopes whose art without a linked file may still be drawn after eviction.
     stand_ins: Vec<StandIn>,
     clock: u64,
 }
@@ -1390,25 +1412,40 @@ fn cache() -> MutexGuard<'static, Cache> {
 }
 
 impl Cache {
-    /// Track stand-in reads across eviction and report when their art needs to be redrawn.
-    fn update_stand_ins(stand_ins: &mut Vec<StandIn>, e: &ReadDocument, found: bool, unread: usize) -> bool {
-        let is_here = |(key, scope): &StandIn| key == &e.key && scope.as_ref().is_none_or(|s| s.same_here());
-        if found {
-            if e.preview || unread != 0 {
+    /// Track the reads that miss linked files, and the art that stands in for them, across eviction,
+    /// and report when their art needs to be redrawn. `missing` are the files that the read for `p`
+    /// which gave `e` misses, and `found` is whether `e` is that read.
+    fn update_stand_ins(stand_ins: &mut Vec<StandIn>, p: Option<&PlacedDocument>, e: &ReadDocument, found: bool, missing: &BTreeSet<String>) -> bool {
+        if found && e.preview {
+            return false;
+        }
+        let path = placed_path(p);
+        let is_here = |r: &StandIn| r.key == e.key && r.path.as_deref() == path && r.scope.as_ref().is_none_or(|s| s.same_here());
+        if let Some(at) = stand_ins.iter().position(is_here) {
+            let record = &mut stand_ins[at];
+            if !found || record.missing.is_subset(missing) {
+                record.missing.extend(missing.iter().cloned());
                 return false;
             }
-            let count = stand_ins.len();
-            stand_ins.retain(|record| !is_here(record));
-            return stand_ins.len() != count;
+            // One of the files is back. All art is drawn again, from reads that miss these alone.
+            record.missing.clone_from(missing);
+            if missing.is_empty() {
+                stand_ins.swap_remove(at);
+            }
+            return true;
         }
-        if stand_ins.iter().any(is_here) {
+        if missing.is_empty() {
             return false;
         }
         let cleared = stand_ins.len() >= MAX_STAND_INS;
+        // Its art is right as it is: without a record it stays until something else redraws it.
+        if cleared && found {
+            return false;
+        }
         if cleared {
             stand_ins.clear();
         }
-        stand_ins.push((e.key.clone(), READ_SCOPE.get().map(|capture| capture())));
+        stand_ins.push(StandIn { key: e.key.clone(), path: path.map(str::to_owned), scope: caller_scope(), missing: missing.clone() });
         cleared
     }
 
@@ -1436,14 +1473,16 @@ impl Cache {
 
     /// Keep `e`, made on this thread for `p` (`None`: a preview). A preview replaces a read of the
     /// same byte buffer. A full read replaces reads of its key that show the same colors and find
-    /// the linked files that the calling thread would ([`Entry::is_here`]). While a linked file
-    /// is missing, use the art of the most recent read for this caller from the same bytes with
-    /// fewer unread links.
+    /// the linked files that the calling thread would ([`Entry::is_here`]), and those of the same
+    /// placed file in any colors that miss a linked file it found and found none that it misses.
+    /// While a linked file is missing, use the art of the most recent read for this caller from the
+    /// same bytes with fewer unread links.
     fn insert(&mut self, p: Option<&PlacedDocument>, mut e: Arc<ReadDocument>) -> Arc<ReadDocument> {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let kept = self.entries.entry((e.key.clone(), e.preview)).or_default();
-        let unread = unread_links(&e.doc);
+        let missing = missing_links(&e.doc);
+        let unread = missing.len();
         let last = kept
             .iter()
             .filter(|x| unread > 0 && Arc::ptr_eq(&x.e.bytes, &e.bytes) && x.is_here() && unread_links(&x.e.doc) < unread)
@@ -1459,8 +1498,14 @@ impl Cache {
         });
         let found = earlier.is_none();
         e = earlier.unwrap_or(e);
-        let redraw = Self::update_stand_ins(&mut self.stand_ins, &e, found, unread);
-        if redraw || (found && kept.iter().any(|x| x.e.inks.stand_in && x.is_here())) {
+        let redraw = Self::update_stand_ins(&mut self.stand_ins, p, &e, found, &missing);
+        // Reads in other color settings go too when this one finds every linked file that they did,
+        // and more. A relative link of an equal file in another folder is to another file.
+        let finds_more = |x: &Entry| {
+            unread_links(&x.e.doc) > unread && placed_path(x.placed.as_ref()) == placed_path(p) && missing.is_subset(&missing_links(&x.e.doc))
+        };
+        let outdated = |x: &Entry| found && (x.e.inks.stand_in || (!e.preview && finds_more(x)));
+        if redraw || kept.iter().any(|x| x.is_here() && outdated(x)) {
             STAND_INS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let now = e.inks.through.is_some().then(cms::active);
@@ -1468,14 +1513,13 @@ impl Cache {
             if e.preview {
                 return !Arc::ptr_eq(&x.e.bytes, &e.bytes);
             }
-            !x.is_here() || (!(found && x.e.inks.stand_in) && now.as_ref().is_some_and(|now| x.e.inks.changed(now)))
+            !x.is_here() || (!outdated(x) && now.as_ref().is_some_and(|now| x.e.inks.changed(now)))
         });
         drop_oldest(kept, COLOR_READS, Entry::is_here);
         drop_oldest(kept, FILE_READS, |_| true);
         // Files that the placed file links to become images of it.
         let shared = e.preview || e.doc.images.is_empty();
-        let scope = READ_SCOPE.get().map(|capture| capture());
-        kept.push(Entry { e: e.clone(), used: self.clock, placed: p.cloned(), scope, shared });
+        kept.push(Entry { e: e.clone(), used: self.clock, placed: p.cloned(), scope: caller_scope(), shared });
         // The least recently used go while over both limits.
         let mut count: usize = self.entries.values().map(Vec::len).sum();
         let mut total: usize = self.entries.values().flatten().map(|x| x.e.bytes.len()).sum();
@@ -2549,7 +2593,7 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::NodeId;
 
@@ -3682,9 +3726,93 @@ mod tests {
         assert_eq!(stand_ins_revision(), revision.wrapping_add(1));
     }
 
+    /// A read that finds a linked file replaces the reads that this caller made while it was gone in
+    /// other color settings, whose bitmaps are drawn again. Complete reads and those of another
+    /// caller stay.
+    #[test]
+    fn a_read_that_finds_a_linked_file_replaces_those_without_it_in_other_colors() {
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        let settings = |cmyk: &str| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+        let [a, b, c] = [cms::GENERIC_CMYK, cms::FOGRA51_CMYK, cms::FOGRA52_CMYK].map(settings);
+        let p = placed("found-in-other-colors");
+        let bytes = Arc::new(b"found in other colors".to_vec());
+        let read = |cms: &Arc<Cms>, found: bool| {
+            let mut blob = ImageBlob::new("image/png", vec![1]);
+            blob.proxy = (!found).then(|| blob.bytes.clone());
+            let mut d = Document::new(40.0, 20.0);
+            d.images.insert("linked".into(), blob);
+            cms::with_active(cms.clone(), || {
+                let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+                prime_with_inks(&p, bytes.clone(), inks, (d, Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0)))
+            });
+        };
+        let kept = |cms: &Arc<Cms>| cms::with_active(cms.clone(), || read_cached_file(&p, &bytes)).map(|e| unread_links(&e.doc));
+        CALLER.set(1);
+        read(&a, false);
+        CALLER.set(0);
+        read(&a, false);
+        read(&b, false);
+        assert_eq!([&a, &b, &c].map(kept), [Some(1), Some(1), None], "the linked file is gone");
+
+        let revision = stand_ins_revision();
+        read(&b, true);
+        assert_eq!([&a, &b, &c].map(kept), [None, Some(0), None], "read again in the other colors");
+        assert_ne!(stand_ins_revision(), revision, "bitmaps of the art without the file are drawn again");
+        read(&c, true);
+        assert_eq!([&a, &b, &c].map(kept), [None, Some(0), Some(0)], "a complete read stays");
+        CALLER.set(1);
+        assert_eq!(kept(&a), Some(1), "another caller's read stays");
+        CALLER.set(0);
+    }
+
+    /// Art read while a linked file was missing is drawn again once the file is found, also when its
+    /// read is no longer kept or came from another copy of the bytes, and when another file is still
+    /// missing. A read that misses no fewer files leaves it, and so does one of an equal file in
+    /// another folder.
+    #[test]
+    fn a_read_that_finds_a_linked_file_outdates_those_without_it_after_eviction() {
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        let p = placed("found-after-eviction");
+        let elsewhere = PlacedDocument { link: LinkInfo::new("/other/logo.vectorcraft"), ..p.clone() };
+        let read = |missing: &[&str]| {
+            let mut d = Document::new(40.0, 20.0);
+            for name in ["a", "b"] {
+                let mut blob = ImageBlob::new("image/png", vec![1]);
+                blob.proxy = missing.contains(&name).then(|| blob.bytes.clone());
+                d.images.insert(name.into(), blob);
+            }
+            let read = (d, Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+            prime_with_inks(&p, Arc::new(b"found after eviction".to_vec()), None, read)
+        };
+        let [both, a, b, none] = [&["a", "b"][..], &["a"], &["b"], &[]].map(read);
+        assert_eq!([&both, &a, &b, &none].map(|e| unread_links(&e.doc)), [2, 1, 1, 0]);
+
+        let mut cache = cache();
+        for evicted in [true, false] {
+            cache.remove(&p.key, false);
+            cache.insert(Some(&p), both.clone());
+            // Each read, where the file is, and whether art drawn before it is drawn again.
+            let reads = [(&none, &elsewhere, false), (&both, &p, false), (&b, &p, true), (&b, &p, false), (&a, &p, true), (&none, &p, true)];
+            for (i, (read, at, again)) in reads.into_iter().enumerate() {
+                if evicted {
+                    cache.remove(&p.key, false);
+                }
+                let revision = stand_ins_revision();
+                cache.insert(Some(at), read.clone());
+                assert_eq!(stand_ins_revision() != revision, again, "read {i}, evicted {evicted}");
+            }
+        }
+    }
+
     thread_local! {
         /// The caller this thread stands for ([`Caller`]).
         static CALLER: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// Makes this thread stand for `caller`, which may read files of its own.
+    pub(crate) fn stand_for(caller: u8) {
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        CALLER.set(caller);
     }
 
     /// A caller that may read files of its own.
