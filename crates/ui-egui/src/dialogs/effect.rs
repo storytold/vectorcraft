@@ -2246,7 +2246,7 @@ mod tests {
     }
 
     /// The control port's confirm of an edit whose effect was replaced fails with the request to reopen, also after a
-    /// frame has run on the changed effects and with no field changed: the 3D dialog has refused its values by then.
+    /// frame has run on the changed effects and with no field changed.
     #[test]
     fn a_control_confirm_after_the_effect_was_replaced_replies_the_request_to_reopen() {
         let extrude = vectorcraft_effects::EXTRUDE;
@@ -2272,6 +2272,32 @@ mod tests {
                 assert_eq!(steps(&app), history, "{at}");
                 assert!(!app.dialogs().unwrap().with(|h| h.is_empty()), "{at}: the dialog closed");
             }
+        }
+    }
+
+    /// A replacement that was undone before OK refuses nothing, also when a frame ran on the replacement and the
+    /// confirm comes before the next frame, alone or as a set's `action`. Preview is off: with it on, the replacement
+    /// would run inside the preview and undo would change the confirmed drawing.
+    #[test]
+    fn a_control_confirm_of_the_3d_dialog_after_a_replacement_was_undone_is_taken() {
+        use craft::ui::dialog::StackDialog as _;
+
+        let extrude = vectorcraft_effects::EXTRUDE;
+        for (method, params) in [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"action": "confirm"}))] {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("effect.apply", json!({"ids": [node], "effect": extrude, "item": null, "params": {"rotationX": 12}})).unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.run("effect.dialog", json!({"effect": extrude, "index": 0, "item": null})).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            super::super::three_d::with_fields(&mut app, |d| d.set_json_field(&ctx, "preview", json!(false))).unwrap().unwrap();
+            effect_frame(&mut app);
+            replace_first_effect(&mut app, node, extrude, json!({"rotationX": 40, "rotationY": 30}));
+            effect_frame(&mut app);
+            app.run("edit.undo", json!({})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            let r = crate::testing::control_reply(&mut app, method, params);
+            assert_eq!(r["ok"], true, "{method}: {r}");
         }
     }
 }

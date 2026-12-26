@@ -281,8 +281,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
 }
 
 /// The reason `ui.dialog.confirm` of the dialog `id` fails, when `id` is the 3D dialog and the effects it read have
-/// changed. A frame that ran since the change has refused the dialog's values, which turns its OK off: the confirm
-/// would then fail without the reason.
+/// changed: the reply comes at once, as the question's does, and not after the held OK.
 pub(crate) fn check_confirm(app: &VectorcraftApp, id: DialogId) -> Result<(), String> {
     let Some(s) = app.three_d_dialog.as_ref().filter(|s| s.id == id) else { return Ok(()) };
     s.check_source(app).and_then(|()| super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target))
@@ -466,12 +465,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.three_d_dialog = Some(s);
         return;
     }
-    let verdict = if let Err(why) = super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target) {
-        // Nothing previews on, or is tried against, an effect that is not the one the dialog read: the dialog says
-        // why OK will not run.
+    let verdict = if super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target).is_err() {
+        // Nothing previews on, or is tried against, an effect that is not the one the dialog read. OK stays on, as in
+        // the other effect dialogs: a refusal here would outlast a change that is taken back before OK, which OK
+        // checks itself.
         s.cancel_preview(app);
         s.tried = None;
-        Some(Err(why))
+        None
     } else if previewing {
         s.tried = None;
         s.run_preview(app, cmd, &p)
