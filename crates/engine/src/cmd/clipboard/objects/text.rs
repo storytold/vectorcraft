@@ -50,11 +50,13 @@ pub(super) fn to_objects(w: &mut Writer<'_>, n: &Node, t: &TextObject, mode: Mod
 pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], unit: f64) -> Option<Fallback> {
     let outlines_do = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK, needs::INLINE_ART, needs::PERSPECTIVE].contains(f));
     if outlines_do && let Some(outlines) = outlined_text(&w.doc, local, w.clipping) {
+        let mark = w.mark();
         let mut lost = Vec::new();
         let nodes = outlines.children().into_iter().flatten().filter_map(|c| w.node(c, false, Mode::Core, &mut lost)).collect();
         if lost.is_empty() {
             return Some(Fallback::Nodes(nodes));
         }
+        w.drop_since(mark);
     }
     w.fallback(local, unit)
 }

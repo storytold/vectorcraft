@@ -12,6 +12,7 @@
 //! takes as it takes a same-app copy.
 
 mod budget;
+mod images;
 mod read;
 mod text;
 mod write;

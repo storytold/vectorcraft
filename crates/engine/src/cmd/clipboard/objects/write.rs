@@ -18,6 +18,7 @@ use vectorcraft_render::effects;
 
 use super::super::{Clipboard, SymbolOptions};
 use super::budget::{NoRoom, SymbolBudget, paint_weight, weight};
+use super::images::ImageFiles;
 use super::text;
 use crate::cmd::expand::NOTHING_TO_EXPAND;
 use crate::cmd::flatten::{draws_faces, instance_group, with_three_d_art};
@@ -91,17 +92,34 @@ pub(super) enum Mode {
     Core,
 }
 
+/// What a [`Writer`] holds before it writes nodes that it may drop ([`Writer::mark`]).
+pub(super) struct Mark {
+    images: usize,
+    stored_image_bytes: usize,
+    swatches: usize,
+    /// The room for symbol art ([`SymbolBudget::left`]).
+    room: u64,
+}
+
 pub(super) struct Writer<'a> {
     pub(super) clip: &'a Clipboard,
     /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
     pub(super) doc: Document,
     /// The objects' text styles, over the Normal ones they were copied with.
     pub(super) styles: TypeStyles,
+    /// The payload, without the files of its images ([`Self::images`]) until all is written.
     pub(super) payload: Payload,
+    /// The files of the payload's images. Their ids follow those of the profiles, the only files in
+    /// [`Self::payload`] until then.
+    pub(super) images: ImageFiles,
     next_id: u32,
     text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
+    /// The bytes of [`Self::images`], or more than any limit once a file did not fit.
     stored_image_bytes: usize,
     offer_limit: usize,
+    /// How many times nodes were dropped after an image in them did not fit in the offer limit, and how
+    /// many times distorted images could not get pictures ([`Self::draw_distorted_images`]).
+    too_large: u64,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
     /// outside an open document.
@@ -132,10 +150,12 @@ impl<'a> Writer<'a> {
             doc: clip.to_document(),
             styles: text::type_styles(clip),
             payload: Payload::new(generator),
+            images: ImageFiles::default(),
             next_id: 0,
             text_frames: HashMap::new(),
             stored_image_bytes: 0,
             offer_limit,
+            too_large: 0,
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
@@ -186,7 +206,34 @@ impl<'a> Writer<'a> {
         self.join_text_threads(&mut roots);
         self.payload.bounds = bounds;
         self.payload.nodes = roots;
+        for file in self.images.into_files() {
+            self.payload.add_asset(file.mime, file.bytes);
+        }
         Some(self.payload)
+    }
+
+    /// What the writer holds now, for [`Self::drop_since`].
+    pub(super) fn mark(&self) -> Mark {
+        Mark {
+            images: self.images.len(),
+            stored_image_bytes: self.stored_image_bytes,
+            swatches: self.payload.swatches.len(),
+            room: self.symbols.left(),
+        }
+    }
+
+    /// Drop what the nodes written in [`Mode::Core`] since `mark` added to the payload, when the payload
+    /// goes without those nodes: the images and swatches that no node had before. The room for symbol
+    /// art is given back too, and counts with the fallbacks ([`SymbolBudget::give_back`]). Nodes of the
+    /// core kinds add no stories, fonts or text styles. Their ids are not used again.
+    pub(super) fn drop_since(&mut self, mark: Mark) {
+        self.too_large += u64::from(self.over_offer_limit());
+        self.images.truncate(mark.images);
+        self.stored_image_bytes = mark.stored_image_bytes;
+        for swatch in self.payload.swatches.drain(mark.swatches..) {
+            self.swatches.remove(&swatch.name);
+        }
+        self.symbols.give_back(mark.room);
     }
 
     fn over_offer_limit(&self) -> bool {
@@ -202,19 +249,19 @@ impl<'a> Writer<'a> {
     }
 
     /// PNG and JPEG members are stored verbatim in the bundle. Count their bytes only when
-    /// the asset table adds a new entry, since equal images are stored once.
+    /// [`Self::images`] adds a new file, since equal images are stored once.
     fn store_image(&mut self, mime: String, bytes: Vec<u8>) -> Option<co::AssetId> {
         let len = bytes.len();
         if self.over_offer_limit() || len > self.offer_limit {
             self.stored_image_bytes = usize::MAX;
             return None;
         }
-        let before = self.payload.assets.len();
-        let asset = self.payload.add_asset(mime, bytes);
-        if self.payload.assets.len() != before {
+        let (at, new) = self.images.add(mime, bytes);
+        if new {
             self.stored_image_bytes = self.stored_image_bytes.saturating_add(len);
         }
-        (!self.over_offer_limit()).then_some(asset)
+        let id = u32::try_from(self.payload.assets.len().saturating_add(at)).ok()?;
+        (!self.over_offer_limit()).then_some(co::AssetId(id))
     }
 
     fn join_text_threads(&mut self, roots: &mut [co::Node]) {
@@ -335,6 +382,7 @@ impl<'a> Writer<'a> {
             self.text_frames.insert(n.id, (node.id, text.story));
         }
         let refusals = self.symbols.refusals();
+        let too_large = self.too_large;
         match mode {
             Mode::Core => lost.append(&mut own),
             Mode::Full if self.clipping && !own.is_empty() => {
@@ -353,10 +401,11 @@ impl<'a> Writer<'a> {
             }
             Mode::Full => {}
         }
-        // Without room to expand the node, only a PNG could show the features in `own`, such as a group's
-        // own fill. That one shows only on members it can paint.
+        // Without room to expand the node, or for the images of what it expands to, only a PNG could show
+        // the features in `own`, such as a group's own fill. That one shows only on members it can paint.
+        let no_room = self.too_large > too_large || self.symbols.refusals() > refusals;
         let shows = || own.iter().any(|f| *f != needs::CONTAINER_PAINT) || may_paint(n);
-        let missing = undrawn || missing_inner || (self.symbols.refusals() > refusals && shows());
+        let missing = undrawn || missing_inner || (no_room && shows());
         if node.fallback.is_some() {
             node.requires = own.into_iter().map(String::from).collect();
         } else if missing && mode == Mode::Full && !self.clipping && self.drawn_bounds(&unshown(n)).is_some() {
@@ -751,7 +800,7 @@ impl<'a> Writer<'a> {
             return None;
         }
         let plain = unshown(n);
-        let room = self.symbols.left();
+        let mark = self.mark();
         if let Some((mut expanded, clip)) = self.expanded(&plain)
             && self.draw_distorted_images(&mut expanded, unit, clip.as_ref()).is_some()
         {
@@ -761,7 +810,7 @@ impl<'a> Writer<'a> {
                 return Some(Fallback::Nodes(nodes));
             }
         }
-        self.symbols.give_back(room);
+        self.drop_since(mark);
         self.rendered(plain, unit)
     }
 
@@ -802,7 +851,7 @@ impl<'a> Writer<'a> {
             art.walk(&mut |c| found |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
             found
         };
-        let room = self.symbols.left();
+        let mark = self.mark();
         if let Some(mut drawn) = plain.then(|| self.on_plane(n)).flatten().filter(|d| !unresolved(d))
             && self.draw_distorted_images(std::slice::from_mut(&mut drawn), 1.0, None).is_some()
             && let Some((local, _)) = own_space(&drawn, transform)
@@ -813,7 +862,7 @@ impl<'a> Writer<'a> {
                 return Some(Fallback::Nodes(nodes));
             }
         }
-        self.symbols.give_back(room);
+        self.drop_since(mark);
         // Drawn on the page, then placed in the node's space.
         match self.rendered(unshown(n), 1.0) {
             Some(Fallback::Image { asset, transform }) => Some(Fallback::Image { asset, transform: to_local * transform }),
@@ -955,14 +1004,16 @@ impl<'a> Writer<'a> {
     /// path stays. Measure and draw with the resources in `clip`, or the writer's clipboard when
     /// it is absent. Returns `None` when the core cannot carry the rest of `art`, `art` holds more than
     /// [`MAX_DISTORTED_IMAGES`] of them, one cannot be drawn at that scale, or together they exceed
-    /// the pixel or payload limits. They must also fit the symbol fallback budget.
+    /// the pixel or payload limits. They must also fit the symbol fallback budget. When the images are
+    /// why it fails, that counts in [`Self::too_large`].
     pub(super) fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64, clip: Option<&Clipboard>) -> Option<()> {
         let count = art.iter().map(distorted_images).sum::<usize>();
-        if count == 0 || count > MAX_DISTORTED_IMAGES {
-            return (count == 0).then_some(());
+        if count == 0 {
+            return Some(());
         }
         let scale = FALLBACK_SCALE * unit;
-        if scale < MIN_FALLBACK_SCALE {
+        if count > MAX_DISTORTED_IMAGES || scale < MIN_FALLBACK_SCALE {
+            self.too_large += 1;
             return None;
         }
         // Every image is measured before the first one is drawn.
@@ -971,17 +1022,19 @@ impl<'a> Writer<'a> {
         let mut rest = art.to_vec();
         let resources = clip.map(Clipboard::to_document);
         let doc = resources.as_ref().unwrap_or(&self.doc);
-        for n in &mut rest {
-            each_distorted_image(n, &mut |n| {
-                let b = vectorcraft_render::drawn_bounds_with_brush_art(doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-                pixels -= b.area() * scale * scale;
-                if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
-                    return None;
-                }
-                bounds.push_back(b);
-                *n = Node::group(n.id, Vec::new());
-                Some(())
-            })?;
+        let mut measure = |n: &mut Node| {
+            let b = vectorcraft_render::drawn_bounds_with_brush_art(doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            pixels -= b.area() * scale * scale;
+            if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
+                return None;
+            }
+            bounds.push_back(b);
+            *n = Node::group(n.id, Vec::new());
+            Some(())
+        };
+        if rest.iter_mut().try_for_each(|n| each_distorted_image(n, &mut measure)).is_none() {
+            self.too_large += 1;
+            return None;
         }
         let stored = self.stored_image_bytes.checked_add(self.core_image_bytes(&rest)?)?;
         let mut bytes = self.offer_limit.checked_sub(stored)?;
@@ -996,13 +1049,18 @@ impl<'a> Writer<'a> {
         let mut draw = |n: &mut Node| {
             let b = bounds.pop_front()?;
             self.symbols.fallback(doc, n, true, inside).ok()?;
-            let (png, (width, height), xf) = Self::picture(clip, unshown(n), b, scale)?;
+            let Some((png, (width, height), xf)) = Self::picture(clip, unshown(n), b, scale) else {
+                self.too_large += 1;
+                return None;
+            };
             let blob = ImageBlob::png(png);
             let key = blob.content_key();
-            if keys.insert(key.clone())
-                && !self.payload.assets.iter().any(|(_, asset)| asset.mime == "image/png" && asset.bytes[..] == blob.bytes[..])
-            {
-                bytes = bytes.checked_sub(blob.bytes.len())?;
+            if keys.insert(key.clone()) && !self.images.contains("image/png", &blob.bytes) {
+                let Some(left) = bytes.checked_sub(blob.bytes.len()) else {
+                    self.too_large += 1;
+                    return None;
+                };
+                bytes = left;
             }
             let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: Some(Arc::new(blob)) };
             let mut drawn = Node::new(n.id, NodeKind::Image(Box::new(image)));
@@ -1019,26 +1077,18 @@ impl<'a> Writer<'a> {
     }
 
     /// The bytes of the images that writing `art` in [`Mode::Core`] would add to the payload; `None` when
-    /// the core cannot carry all of `art`, or when its images alone pass the offer limit. The payload
-    /// stays as it is.
+    /// the core cannot carry all of `art`, or when the payload would pass the offer limit with them. The
+    /// payload stays as it is.
     pub(super) fn core_image_bytes(&mut self, art: &[Node]) -> Option<usize> {
-        let assets = std::mem::take(&mut self.payload.assets);
-        let stored = std::mem::take(&mut self.stored_image_bytes);
-        let swatches = self.payload.swatches.len();
-        let room = self.symbols.left();
+        let mark = self.mark();
         let mut lost = Vec::new();
         for n in art {
             self.node(n, false, Mode::Core, &mut lost);
         }
-        self.symbols.give_back(room);
         let carried = lost.is_empty() && !self.over_offer_limit();
-        let tried = std::mem::replace(&mut self.payload.assets, assets);
-        self.stored_image_bytes = stored;
-        self.payload.swatches.truncate(swatches);
-        self.swatches.retain(|_, id| id.is_none_or(|id| (id.0 as usize) < swatches));
-        let kept = &self.payload.assets;
-        let added = tried.iter().filter(|(_, new)| !kept.iter().any(|(_, old)| old == *new));
-        carried.then(|| added.fold(0_usize, |sum, (_, new)| sum.saturating_add(new.bytes.len())))
+        let added = self.stored_image_bytes.saturating_sub(mark.stored_image_bytes);
+        self.drop_since(mark);
+        carried.then_some(added)
     }
 }
 
