@@ -12731,8 +12731,23 @@ an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
 changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". For a symbol instance that
-shows, the message is "Flatten Transparency: the symbol instances make too many objects". The objects the command
-flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+shows, the message is "Flatten Transparency: the symbol instances make too many objects".
+Visible type with inline graphics takes from the same limit, also in objects that the command then keeps, unless it is on
+a perspective plane or only clips. The objects of its graphics and the outlines of its letters both count. When they do
+not fit, the graphics count as instances of their symbols, which take from that limit too, so the command can fail with
+the message for symbol instances.
+When `textToOutlines` then outlines the type of the objects that the command keeps, type with inline graphics also has
+two limits of its own of 16,000,000 objects each: one for visible type, and one for hidden type, type at 0% opacity that
+draws nothing and, in EPS, PDF and print output, type outside the exported area. Except in that output, type that a
+clipping path around it hides by its bounding box takes from the second one too, unless a group or layer around the type
+has a fill or stroke of its own. Each counts the objects of the graphics and the outlines of the letters. Type in a
+clipping path that becomes only a region takes nothing from them. Past either
+limit, graphics become instances of their symbols. Type on a perspective plane that has a shape effect cannot use
+instances. Past the limit for visible type, visible type of that kind makes the command fail without changes: "Flatten
+Transparency: the inline graphics of type make too many objects". Past the other limit, and past either one in EPS, PDF
+and print output, type of that kind stays type, without an error.
+The objects the command
+flattens take from the shared limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
 paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
@@ -13489,8 +13504,9 @@ The list must resolve to at least one paintable object. With `ids` omitted and `
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
 the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
-samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
-The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
+samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
+rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
+the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}
@@ -19081,8 +19097,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
-goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there. Without `at`, with or without `indices`, the first artboard laid out stays where it is, and the grid
+goes right and down from it: left and down with `order` `rightToLeft` in a grid or a row, and up with `bottomToTop`. A `spacing` below minus a column's width or a row's height reverses the step past that column or row, so the artboards past it go the other way. `at` is still the top-left of the cell in the grid's first row and column (with `rightToLeft`, the column where a full row ends; an incomplete row ends before it), which is then not always the top-left of the whole arrangement. With `indices`, the grid can overlap an artboard that is not listed. A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -19094,11 +19110,11 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the first selected artboard stays where it is).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
-artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
-corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
+artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the first artboard staying
+where it is without `at` and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
 

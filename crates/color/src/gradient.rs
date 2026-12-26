@@ -1254,6 +1254,15 @@ fn determinant(m: [f64; 4]) -> (f64, i32) {
 }
 
 impl GradientGeom {
+    /// The aspect ratios a command or a plug-in may set, by size (a conic's may be negative). A
+    /// transform can take a placement's aspect past them.
+    pub const ASPECT_RANGE: std::ops::RangeInclusive<f64> = 0.005..=327.67;
+
+    /// Aspect `a` with its size held to [`Self::ASPECT_RANGE`] and its sign kept.
+    pub fn clamp_aspect(a: f64) -> f64 {
+        a.abs().clamp(*Self::ASPECT_RANGE.start(), *Self::ASPECT_RANGE.end()).copysign(a)
+    }
+
     /// Default placement for a bounding box: linear spans the box through the centre at `angle_deg`,
     /// radial and conic are centered with radius = half the larger dimension and their vector at
     /// `angle_deg`, and diamond is centered with its vector at `angle_deg`, its square's edge
