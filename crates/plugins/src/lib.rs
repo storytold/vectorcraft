@@ -54,6 +54,7 @@ pub mod effect;
 pub mod events;
 pub mod export;
 pub mod generate;
+pub mod gradients;
 pub mod host;
 pub mod import;
 pub mod js;

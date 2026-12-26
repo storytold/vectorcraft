@@ -609,20 +609,22 @@ fn no_art_at(app: &VectorcraftApp, p: Point, zoom: f64) -> bool {
 
 /// The selected, editable gradient mesh and its points that a solid color dropped at document
 /// point `p` at `zoom` recolors: the topmost object within 5 screen pixels of `p` must be that mesh
-/// (fills count even with Object Selection by Path Only, and clipping applies), and the points are
-/// its point within 5 screen pixels, else the four points around its patch under `p`.
+/// (fills count even with Object Selection by Path Only, and clipping applies), or `p` lies on the
+/// grid that the mesh's own effects draw it away from
+/// ([`vectorcraft_tools::meshedit::moved_grid_at`]), and the points are its point within 5 screen
+/// pixels, else the four points around its patch under `p`.
 fn selected_mesh_drop(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<(NodeId, Vec<usize>)> {
     let tol = 5.0 / zoom.max(1e-9);
-    let leaf = hit_with(app, p, zoom, |doc, p, opt| {
-        vectorcraft_doc::hit::hit_test(doc, p, vectorcraft_doc::hit::HitOptions { path_only: false, tol: opt.tol.max(tol), ..opt })
-    })?
-    .leaf;
     let st = app.session.active()?;
+    let leaf = hit_with(app, p, zoom, |doc, p, opt| {
+        let opt = vectorcraft_doc::hit::HitOptions { path_only: false, tol: opt.tol.max(tol), ..opt };
+        let hit = vectorcraft_doc::hit::hit_test(doc, p, opt).map(|h| h.leaf);
+        vectorcraft_tools::meshedit::moved_grid_at(doc, &st.selection, p, opt, hit, vectorcraft_tools::meshedit::is_gradient_mesh).or(hit)
+    })?;
     if !st.selection.contains(leaf) || !st.doc.editable()(leaf) {
         return None;
     }
-    let Some(vectorcraft_doc::NodeKind::Mesh(m)) = st.doc.node(leaf).map(|n| &n.kind) else { return None };
-    Some((leaf, vectorcraft_tools::meshedit::color_points(m, p, tol)?))
+    Some((leaf, vectorcraft_tools::meshedit::color_points(&st.doc, leaf, p, tol)?))
 }
 
 #[cfg(test)]
