@@ -1939,14 +1939,13 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
-    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } =
-        match handed_in {
-            Some(traced) if traced.inputs == inputs => traced,
-            _ => {
-                let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
-                trace_image(&inputs, &trace, TraceLimits::ALL, s.trace_enlarger.as_deref(), &go_on)?
-            }
-        };
+    let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } = match handed_in {
+        Some(traced) if traced.inputs == inputs => traced,
+        _ => {
+            let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
+            trace_image(&inputs, &trace, TraceLimits::ALL, s.trace_enlarger.as_deref(), &go_on)?
+        }
+    };
     let TraceInputs { target, image: img, .. } = inputs;
     warnings.extend(keep_warnings(&trace, &res));
     warnings.extend(trace_warnings((img.width, img.height), raster, res.worked_at));
