@@ -526,6 +526,7 @@ impl Renderer {
                 if e.lobe_fallback {
                     crate::effects::stroke::note_lobe_fallback();
                 }
+                e.nesting.note();
                 fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
                 (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
             })
@@ -539,8 +540,10 @@ impl Renderer {
             None => {
                 let before = self.stats.contour_fallbacks;
                 let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
-                let ((pm, lobe_fallback), band_pixels) = self.record_band_pixels(|r| {
-                    crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
+                    crate::pattern::with_nesting(|| {
+                        crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                    })
                 });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
@@ -556,6 +559,7 @@ impl Renderer {
                         shift,
                         origin: (x0, y0),
                         lobe_fallback,
+                        nesting,
                         image: image.clone(),
                         contour_fallbacks,
                         rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),

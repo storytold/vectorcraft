@@ -1321,9 +1321,7 @@ impl<'a> Walk<'a> {
             Paint::None => [0; 3],
             Paint::Solid { color, .. } => rgb8(color),
             Paint::Gradient(g) => average(g.gradient.stops.iter().map(|s| rgb8(&s.color))),
-            Paint::Pattern { pattern, .. } => {
-                self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a))).map_or([128; 3], |c| rgb8(&c))
-            }
+            Paint::Pattern { pattern, .. } => self.doc.pattern(pattern).and_then(|def| def.first_solid()).map_or([128; 3], |c| rgb8(&c)),
         }
     }
 
@@ -1586,19 +1584,6 @@ fn rgb8(c: &vectorcraft_color::Color) -> [u8; 3] {
 fn average(colors: impl Iterator<Item = [u8; 3]>) -> [u8; 3] {
     let (sum, n) = colors.fold(([0.0; 3], 0.0), |(a, n), c| ([0, 1, 2].map(|i| a[i] + f64::from(c[i])), n + 1.0));
     sum.map(|v| (v / f64::max(n, 1.0)).round().clamp(0.0, 255.0) as u8)
-}
-
-/// The first visible solid fill color in `n` (a pattern tile's art), hidden objects and objects
-/// or fills at 0% opacity left out.
-fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    if !n.visible || n.opacity <= 0.0 {
-        return None;
-    }
-    let own = n.appearance.items.iter().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => f.paint.color(),
-        _ => None,
-    });
-    own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
 /// The topmost stroke of `n` that paints: visible, with a paint that draws ([`draws_color`]), a

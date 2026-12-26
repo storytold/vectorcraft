@@ -394,6 +394,25 @@ fn font_licences_are_respected() {
     assert!(o.setting_notes.iter().any(|w| w.contains("Wholed Sans 3") && w.contains("whole")), "{:?}", o.setting_notes);
 }
 
+/// The own fill of unpainted type goes on the text when its font is embedded, and stays on the glyph
+/// outlines when the font was to be embedded and can't, or draws the type without the kerning that a
+/// subset leaves out.
+#[test]
+fn an_own_fill_stays_on_outlines_without_its_font() {
+    for (family, fs_type) in [("Banned Sans 3", 0x0002), ("Allows Sans 3", 0)] {
+        vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
+    }
+    for (family, chars, live) in [("Banned Sans 3", "HHH", false), ("Allows Sans 3", "HHH", true), ("Allows Sans 3", "AVA", false)] {
+        let mut n = text(Point::new(20.0, 60.0), &[(chars, CharStyle { fill: Paint::None, ..style(family, "Regular") })]);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, n);
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {chars}: {}", o.svg);
+        assert_eq!(o.svg.contains("<path"), !live, "{family}, {chars}: {:?}: {}", o.warnings, o.svg);
+    }
+}
+
 /// The family of the fonts only a document carries: no machine has it.
 const CARRIED: &str = "Zyxwvu Carried Blocks";
 

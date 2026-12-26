@@ -1,3 +1,5 @@
+use craft::font_catalog::LocalizedName;
+
 use super::build::base_values;
 use super::names::{all_names, localized, name, norm};
 use super::traits::{FaceKeys, FontTraits};
@@ -249,9 +251,9 @@ pub struct FontFace {
     pub(super) id: u32,
     /// Typographic family name (e.g. "Source Sans 3").
     pub family: String,
-    /// Non-English family name from the name table (`ヒラギノ角ゴシック`), when the font has one.
-    /// Used when Preferences › Type › Show Font Names in English is off.
-    pub native_family: Option<String>,
+    /// The family's names in every language of the name table (`ヒラギノ角ゴシック`), for font menus
+    /// when Preferences › Type › Show Font Names in English is off.
+    pub(super) family_names: Arc<[LocalizedName]>,
     /// Typographic style name (e.g. "Semibold", "Italic").
     pub style: String,
     /// The font's version string (name ID 5, e.g. "Version 7.200"; empty when it has none). Two

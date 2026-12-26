@@ -290,8 +290,8 @@ pub(crate) fn carried_names_hidden_file(format: &str, copied: bool, d: &vectorcr
 /// ([`names_linked_scripts`]) also hold the art of placed documents with the files of the linked
 /// images in it? A native file or template does in a version without placed documents, and a copy of
 /// the art for other apps does: a `.ai` or `.ait` file has one unless its `editingData` is off or its
-/// form is version 14's, which embeds the images, an EPS file has one with `editableEps`, and a PDF
-/// can have one. Options the encoder refuses count as holding it.
+/// form is an older version's, which embeds the images, an EPS file has one with `editableEps`, and a
+/// PDF can have one. Options the encoder refuses count as holding it.
 pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
     match format {
         "vectorcraft" | "template" => {
@@ -299,7 +299,7 @@ pub(crate) fn copies_art(cmd: &str, format: &str, p: &Value) -> bool {
         }
         "ai" | "ait" => {
             let version = super::format(format).and_then(|f| super::legacy_ai::editing_version(cmd, f, p).ok());
-            p.get("editingData").and_then(Value::as_bool) != Some(false) && version != Some(vectorcraft_eps::AiVersion::V14)
+            p.get("editingData").and_then(Value::as_bool) != Some(false) && version.is_none_or(|v| v.number().is_none())
         }
         "eps" => p.get("editableEps").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
         "pdf" => true,
@@ -359,6 +359,11 @@ pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
     f()
+}
+
+/// The limit [`with_read_limit`] set on the calling thread, to set on a thread that reads for it.
+pub(crate) fn read_limit() -> Option<usize> {
+    READ_LIMIT.with(std::cell::Cell::get)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -626,6 +631,22 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     may_write(path)?;
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
     write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// [`write_file`] for a file whose contents the session keeps too, and takes back when the write
+/// fails: a file that is in place counts as written, also when only flushing its folder failed
+/// afterwards ([`vectorcraft_format::put_in_place`]), which is logged.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_placed_file(path: &str, bytes: &[u8]) -> Result<()> {
+    vectorcraft_doc::cancel::check()?;
+    may_write(path)?;
+    match write_checked(path, |f| std::io::Write::write_all(f, bytes)) {
+        Err(e) if vectorcraft_format::put_in_place(&e) => {
+            log::warn!("{e}");
+            Ok(())
+        }
+        written => written.map_err(|e| write_error(path, e)),
+    }
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
@@ -1130,6 +1151,11 @@ pub(crate) fn read_file_head(path: &str, _: usize) -> Result<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_placed_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
 }
 

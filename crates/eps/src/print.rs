@@ -270,13 +270,13 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     let _ = writeln!(s, "[1 0 0 -1 0 {}] cm", ps::num(h));
     let _ = writeln!(s, "{} cm", ps::matrix(p.view));
     if let Some(t) = p.window {
-        ps::push_path(&mut s, &t.to_path(0.1));
+        ps::push_path(&mut s, &t.to_path(0.1), ps::PLACES);
         s.push_str("W\n");
     }
     for (i, m) in moves.iter().enumerate() {
         s.push_str("q\n");
         let _ = writeln!(s, "{} cm", ps::matrix(place_at(*m)));
-        ps::push_path(&mut s, &r.to_path(0.1));
+        ps::push_path(&mut s, &r.to_path(0.1), ps::PLACES);
         s.push_str("W\n");
         // The setup defines the spot color spaces once; each copy draws the same body.
         if i == 0 {

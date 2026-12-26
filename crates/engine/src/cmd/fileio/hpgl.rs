@@ -136,7 +136,8 @@ fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect
     let use_artboards = super::encode::use_artboards(C, p)?;
     let brushes = vectorcraft_brush::BrushLookup::default();
     if use_artboards == Some(false)
-        && let Some((art, q)) = super::encode::art_page(C, doc, p, true, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))?
+        && let Some((art, q)) =
+            super::encode::art_page(C, format.id, doc, p, true, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))?
     {
         let (_, regions) = boards(&art, &q, None)?;
         return f(&art, regions);

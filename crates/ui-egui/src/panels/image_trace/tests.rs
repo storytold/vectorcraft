@@ -274,6 +274,20 @@ fn scroll_settings(panel: &mut Panel, dy: f32) {
     panel.frame();
 }
 
+/// Turns the wheel down until the settings stop moving. The settings are taller than one turn scrolls.
+fn scroll_to_last_setting(panel: &mut Panel) {
+    let mut top = panel.rect("Ignore Color").top();
+    for _ in 0..10 {
+        scroll_settings(panel, -1000.0);
+        let next = panel.rect("Ignore Color").top();
+        if next == top {
+            return;
+        }
+        top = next;
+    }
+    panic!("the settings still scroll after ten turns of the wheel");
+}
+
 #[test]
 fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     let mut app = traced_app();
@@ -302,7 +316,7 @@ fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
 
     let action = panel.rect("Trace");
     let first_preset = panel.rect("Auto Color").top();
-    scroll_settings(&mut panel, -1000.0);
+    scroll_to_last_setting(&mut panel);
     assert!(!panel.shows("Auto Color") || panel.rect("Auto Color").top() < first_preset, "the settings scroll");
     assert_eq!(panel.rect("Trace"), action, "scrolling settings leaves the action in place");
     let ignore = shown(&panel).params["ignoreWhite"].clone();
@@ -338,7 +352,7 @@ fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     panel.click("Preview");
     assert_ne!(panel.app().ui.image_trace_preview, preview, "Preview starts in view in a very short panel");
     let ignore = shown(&panel).params["ignoreWhite"].clone();
-    scroll_settings(&mut panel, -1000.0);
+    scroll_to_last_setting(&mut panel);
     panel.click("Ignore Color");
     assert_ne!(shown(&panel).params["ignoreWhite"], ignore, "a very short panel still scrolls to the last setting");
 
@@ -1047,6 +1061,20 @@ fn create_strokes_traces_again_and_keeps_one_kind_on() {
     assert_eq!(create(&panel), (Some(json!(false)), Some(json!(true))));
     panel.click("Strokes");
     assert_eq!(create(&panel), (Some(json!(false)), Some(json!(true))), "Strokes alone stays on");
+}
+
+#[test]
+fn variable_width_traces_again_with_strokes_on_only() {
+    let mut panel = panel_over(traced_app());
+    let on = |panel: &Panel| param(&panel.app(), "variableWidth");
+    // It is an option of the strokes: dimmed without them.
+    panel.click("Variable Width");
+    assert_ne!(on(&panel), Some(json!(true)));
+    panel.click("Strokes");
+    panel.click("Variable Width");
+    assert_eq!(on(&panel), Some(json!(true)));
+    panel.click("Variable Width");
+    assert_eq!(on(&panel), Some(json!(false)));
 }
 
 #[test]

@@ -89,24 +89,29 @@ fn plastic_wrap_is_held_down_by_a_partly_covered_outline() {
     assert!(lit[30] > lit[4] + 25, "{lit:?}");
 }
 
-/// The mean difference from the flat color `v` that Rough Pastels makes in pixels of `px` points.
-fn pastel_relief(params: Value, v: [u8; 4], px: f64) -> f64 {
+/// The mean difference from the flat color `v` that Rough Pastels makes in pixels of `px` points, the
+/// first of which starts `down` points down.
+fn pastel_relief(params: Value, v: [u8; 4], px: f64, down: f64) -> f64 {
     let mut out = image(60, 60, |_, _| v);
-    fx("artistic.roughPastels", params).apply(&mut out, 60, 60, &PixelSpace { px, to_doc: Affine::scale(px), ..space(60, 60) });
+    let to_doc = Affine::translate((0.0, down)) * Affine::scale(px);
+    fx("artistic.roughPastels", params).apply(&mut out, 60, 60, &PixelSpace { px, to_doc, ..space(60, 60) });
     out.as_chunks::<4>().0.iter().map(|p| f64::from(p[0].abs_diff(v[0]))).sum::<f64>() / 3600.0
 }
 
 #[test]
 fn bricks_wider_than_a_pixel_stay_as_strong_zoomed_out() {
-    let relief = |px: f64| pastel_relief(json!({"texture": "brick", "relief": 50}), grey(150), px);
-    assert!(relief(4.0) > 0.8 * relief(1.0), "{} and {}", relief(4.0), relief(1.0));
+    let relief = |px: f64, down: f64| pastel_relief(json!({"texture": "brick", "relief": 20}), grey(200), px, down);
+    // Rows of bricks lie 8 points apart, so pixels of 4 points can all lie where the two edges of a
+    // joint cancel out: the mean over pixels that start at each point down a pixel.
+    let coarse = [0.0, 1.0, 2.0, 3.0].map(|down| relief(4.0, down)).iter().sum::<f64>() / 4.0;
+    assert!(coarse > relief(1.0, 0.0), "{coarse} and {}", relief(1.0, 0.0));
 }
 
 #[test]
 fn pastel_heather_shows_its_canvas_on_flat_color() {
     let library = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap();
     let params = library.style("Pastel Heather").unwrap().appearance.effects[0].params.clone();
-    let relief = pastel_relief(params, [167, 140, 165, 255], 1.0);
+    let relief = pastel_relief(params, [167, 140, 165, 255], 1.0, 0.0);
     assert!(relief > 3.0, "{relief}");
 }
 

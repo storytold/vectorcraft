@@ -112,56 +112,32 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Value {
     json!({ "dialog": KIND })
 }
 
-/// A text file File › Open asks about: its name, bytes, path and `document.open` params.
-#[derive(Clone, Debug)]
-pub struct TextOpen {
-    name: String,
-    bytes: Vec<u8>,
-    path: Option<String>,
-    params: Value,
+/// Whether File › Open of the file `name` holding `bytes` with `document.open`'s params `p` asks how
+/// to read it first: it is a text file that opens as text (not a PDF or Affinity file named `.txt`),
+/// and `p` gives no `text` options and names no importer.
+pub(super) fn asks(app: &VectorcraftApp, name: &str, bytes: &[u8], p: &Value) -> bool {
+    is_text_name(name)
+        && vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
+        && p.get("text").is_none()
+        && p.get("importer").is_none_or(Value::is_null)
+        && app.ui_ctx.is_some()
 }
 
 /// File › Open of the file `name` holding `bytes` (read from `path`) with `document.open`'s params
-/// `p` asks how to read it first (true) when it is a text file that opens as text (not a PDF or
-/// Affinity file named `.txt`) and `p` gives no `text` options and names no importer: OK opens it as a new document with the options and remembers them for the
-/// next text file, and an error keeps the dialog open. The dialog starts from the options
-/// confirmed last. While a modal dialog or popup is open, the file waits its turn ([`open_next`]); a
-/// panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
-pub fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
-    if !is_text_name(name)
-        || !vectorcraft_engine::cmd::place::opens_as_text(name, bytes)
-        || p.get("text").is_some()
-        || p.get("importer").is_some_and(|v| !v.is_null())
-        || app.ui_ctx.is_none()
-    {
+/// `p` asks how to read it first (true) when it is a text file with a question ([`asks`]): OK opens
+/// it as a new document with the options and remembers them for the next text file, and an error
+/// keeps the dialog open. The dialog starts from the options confirmed last.
+pub(super) fn offer_open(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> bool {
+    if !asks(app, name, bytes, p) {
         return false;
     }
-    let file = TextOpen { name: name.to_string(), bytes: bytes.to_vec(), path, params: p.clone() };
-    if app.dialog_has_keys() || !app.ui.text_opens.is_empty() {
-        app.ui.text_opens.push(file);
-        return true;
-    }
-    ask_open(app, file)
-}
-
-/// Asks about the next text file File › Open waits to open, once no modal dialog or popup is open (a
-/// panel in an icon column's flyout does not count).
-pub(crate) fn open_next(app: &mut VectorcraftApp) {
-    if app.ui.text_opens.is_empty() || app.dialog_has_keys() {
-        return;
-    }
-    let file = app.ui.text_opens.remove(0);
-    ask_open(app, file);
-}
-
-/// Text Import Options for the text file `file` File › Open opens.
-fn ask_open(app: &mut VectorcraftApp, file: TextOpen) -> bool {
+    let (name, bytes, params) = (name.to_string(), bytes.to_vec(), p.clone());
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, starting_fields(app), build).held_ok();
     open_held(app, dialog, move |app, result| {
-        let mut p = file.params.clone();
+        let mut p = params.clone();
         p["text"] = options(&result.fields);
-        crate::io::open_document(app, &file.name, &file.bytes, file.path.clone(), &p)?;
+        crate::io::open_document(app, &name, &bytes, path.clone(), &p)?;
         app.ui.text_import = p["text"].clone();
         Ok(())
     })
