@@ -708,6 +708,29 @@ fn quitting_asks_about_the_picture_before_any_drawing_closes() {
     assert!(matches!(rig.app.close_decision(), CloseDecision::Close), "the window that closes asks nothing more");
 }
 
+/// The answer about the picture does not make a client's Quit the person's: the closed drawing is listed for reopening
+/// only when a person asked to quit.
+#[test]
+fn a_quit_after_the_answer_about_a_picture_is_still_by_who_asked() {
+    for (asked, listed) in [(vec![By::Other], 0), (vec![By::Other, By::Person(None)], 1), (vec![By::Person(None), By::Other], 1)] {
+        let (mut rig, _state) = Rig::making();
+        rig.app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        for by in asked {
+            assert!(asks_to_quit(&mut rig.app, by));
+        }
+        rig.settle();
+        rig.click("Quit");
+        let ctx = rig.app.ui_ctx.clone().unwrap();
+        rig.app.dialogs().unwrap().with(|host| {
+            host.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
+            assert!(host.confirm::<HostedUnsavedChangesDialog>(&ctx));
+        });
+        rig.settle();
+        assert!(rig.quits());
+        assert_eq!(rig.app.session.closed_documents().len(), listed);
+    }
+}
+
 #[test]
 fn a_picture_is_not_placed_under_an_open_dialog() {
     let mut rig = Rig::ready();
@@ -971,7 +994,7 @@ fn news_of_a_picture_does_not_take_back_an_answered_quit() {
     rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
     let mut job = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
     job.state = JobState::Unsure;
-    crate::unsaved::quit_with_picture(&mut rig.app).unwrap();
+    crate::unsaved::quit_with_picture(&mut rig.app, By::Person(None)).unwrap();
     let update = Update { account: "user_1".to_owned(), opening: rig.app.artcraft_generate.opening, news: News::Job(Box::new(job)) };
     rig.app.artcraft_generate.updates.0.send(update).unwrap();
     tick(&mut rig.app, &ctx);

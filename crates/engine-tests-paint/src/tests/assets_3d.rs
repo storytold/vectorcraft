@@ -993,6 +993,123 @@ fn only_graphics_that_draw_count_as_textures() {
     assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Box.obj", "Box.mtl"]);
 }
 
+/// The count of a 3D asset's files is what `assets.export3D` writes: an OBJ's MTL, and the textures and opacity maps an
+/// OBJ or a USDA keeps beside it.
+#[test]
+fn the_mesh_file_count_is_the_number_of_files_the_export_writes() {
+    let count = |s: &Session, asset: u64| {
+        let d = &s.doc().unwrap().doc;
+        crate::cmd::mesh_file_count(d, d.asset(asset).unwrap())
+    };
+    for format in crate::cmd::fileio::FORMATS_3D {
+        let (mut s, asset) = mapped(format);
+        let object = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+        for opacity in [100, 50] {
+            run(&mut s, "transparency.set", json!({"ids": [object], "opacity": opacity}));
+            let written = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len();
+            assert_eq!(count(&s, asset), Ok(written), "{format} at opacity {opacity}");
+        }
+        // Without its graphics the asset has no textures.
+        run(&mut s, "symbol.delete", json!({"name": "Mark"}));
+        let written = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len();
+        assert_eq!(count(&s, asset), Ok(written), "{format} without graphics");
+    }
+    // The opacity map of a translucent face is a file of an OBJ alone.
+    let (mut s, asset) = mapped("obj");
+    let opaque = count(&s, asset).unwrap();
+    let object = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "transparency.set", json!({"ids": [object], "opacity": 50}));
+    assert!(opaque > 2 && count(&s, asset).unwrap() > opaque, "{opaque}");
+}
+
+/// Two graphics that look the same at 128 pixels and differ at the default texture size are two files, and the count says
+/// so. One graphic on both caps is one file at every size.
+#[test]
+fn the_mesh_file_count_tells_graphics_apart_that_only_differ_at_the_export_size() {
+    let mut s = session();
+    let mark = |s: &mut Session, name: &str, dot: bool| {
+        let red = run(s, "path.create", json!({"d": "M300 300L310 300L310 320L300 320Z"}))["id"].clone();
+        run(s, "paint.setFill", json!({"color": "#ff0000"}));
+        let mut ids = json!([red]);
+        if dot {
+            // 0.05 pt wide in the middle: a few hundredths of a 128-pixel texture's pixel, half a pixel at 1024.
+            let green = run(s, "path.create", json!({"d": "M304.975 309.975L305.025 309.975L305.025 310.025L304.975 310.025Z"}))["id"].clone();
+            run(s, "paint.setFill", json!({"color": "#00ff00"}));
+            ids = json!([red, green]);
+        }
+        run(s, "threeD.addGraphic", json!({"name": name, "ids": ids}));
+    };
+    mark(&mut s, "Plain", false);
+    mark(&mut s, "Dotted", true);
+    let id = run(&mut s, "path.create", json!({"d": "M100 100L200 100L200 200L100 200Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "depth": 20.0}}));
+    let asset = run(&mut s, "assets.add3D", json!({"ids": [id], "format": "usda"}))["assets"][0].as_u64().unwrap();
+    for (back, small, full) in [("Plain", 2, 2), ("Dotted", 2, 3)] {
+        let graphics = json!([{"symbol": "Plain"}, {"symbol": back, "face": "back"}]);
+        run(&mut s, "effect.setParams", json!({"ids": [id], "index": 0, "params": {"graphics": graphics}}));
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len(), small, "{back} at 128");
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({}))).len(), full, "{back} at the default size");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(crate::cmd::mesh_file_count(d, d.asset(asset).unwrap()), Ok(full), "{back}");
+    }
+}
+
+/// The count has the pictures of a gradient, one that follows the outline included, and a pattern, and the opacity map of a
+/// pattern's gaps in an OBJ.
+#[test]
+fn the_mesh_file_count_has_the_pictures_of_gradients_and_patterns() {
+    let counted = |s: &Session, asset: u64| {
+        let d = &s.doc().unwrap().doc;
+        crate::cmd::mesh_file_count(d, d.asset(asset).unwrap())
+    };
+    for (format, gradient, pattern) in [("usda", 2, 2), ("usdz", 1, 1), ("gltf", 1, 1), ("obj", 3, 4)] {
+        let (mut s, asset) = painted(format);
+        for (kind, params) in [("linear", red_to_blue()), ("contour", contour_from("#00ff00"))] {
+            fill_with_gradient(&mut s, asset, params);
+            assert_eq!(files(&run(&mut s, "assets.export3D", json!({}))).len(), gradient, "{format} {kind} gradient");
+            assert_eq!(counted(&s, asset), Ok(gradient), "{format} {kind} gradient");
+        }
+        fill_with_bars(&mut s, asset);
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({}))).len(), pattern, "{format} pattern");
+        assert_eq!(counted(&s, asset), Ok(pattern), "{format} pattern");
+    }
+}
+
+/// Two halves that meet inside a pixel at 128 pixels, and between two pixels at the default texture size, let the face show
+/// through at 128 alone. The count then has neither the second picture nor the opacity map that only 128 pixels would need.
+#[test]
+fn the_mesh_file_count_leaves_out_files_that_only_a_small_texture_needs() {
+    let mut s = session();
+    let red = |s: &mut Session, d: &str| {
+        let id = run(s, "path.create", json!({"d": d}))["id"].clone();
+        run(s, "paint.setFill", json!({"color": "#ff0000"}));
+        id
+    };
+    let whole = red(&mut s, "M400 100L656 100L656 356L400 356Z");
+    run(&mut s, "threeD.addGraphic", json!({"name": "Whole", "ids": [whole]}));
+    // The face is 256 pt wide: 101 pt from its side is pixel 50.5 of 128, and 404 of 1024.
+    let halves = [red(&mut s, "M400 100L501 100L501 356L400 356Z"), red(&mut s, "M501 100L656 100L656 356L501 356Z")];
+    run(&mut s, "threeD.addGraphic", json!({"name": "Halves", "ids": halves}));
+    let id = run(&mut s, "path.create", json!({"d": "M100 100L356 100L356 356L100 356Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "depth": 20.0}}));
+    let asset = run(&mut s, "assets.add3D", json!({"ids": [id], "format": "usda"}))["assets"][0].as_u64().unwrap();
+    let clear = json!({"stops": [{"offset": 0, "color": "#0000ff", "opacity": 0}, {"offset": 1, "color": "#0000ff", "opacity": 0}]});
+    let both = json!([{"symbol": "Whole"}, {"symbol": "Halves", "face": "back"}]);
+    for (format, fill, graphics, small, full) in
+        [("usda", json!({"color": "#0000ff"}), both, 3, 2), ("obj", json!({"gradient": clear}), json!([{"symbol": "Halves"}]), 6, 5)]
+    {
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        run(&mut s, "paint.setFill", fill);
+        run(&mut s, "effect.setParams", json!({"ids": [id], "index": 0, "params": {"graphics": graphics}}));
+        run(&mut s, "assets.set3DFormat", json!({"assets": [asset], "format": format}));
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len(), small, "{format} at 128");
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({}))).len(), full, "{format} at the default size");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(crate::cmd::mesh_file_count(d, d.asset(asset).unwrap()), Ok(full), "{format}");
+    }
+}
+
 #[test]
 fn three_d_assets_round_trip_through_the_native_format() {
     let mut s = session();

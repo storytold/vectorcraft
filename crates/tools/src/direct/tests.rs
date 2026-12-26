@@ -2873,6 +2873,22 @@ fn turned_bar() -> (vectorcraft_doc::Document, NodeId, Affine) {
     (d, id, m)
 }
 
+/// With a blend and anchors of its turned key selected, Snap to Grid goes by the box round both where
+/// they are drawn, (-210, -110)–(110, 130), and not by the anchors' stored place, 20 pt to the right.
+#[test]
+fn a_blend_moved_with_anchors_of_its_turned_key_snaps_by_the_drawn_box() {
+    let (mut d, bar, _) = turned_bar();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 70.0, subdivisions: 1 };
+    let mut s = anchors_of(bar, &[(0, 1), (0, 2)]);
+    s.objects.insert(0, d.parent_of(bar).unwrap());
+    let p = paint();
+    let c = ToolContext { snap_to_grid: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let snap = PointSnap::moving(&c, || Targets::for_move(&c, &s.objects));
+    // The left side goes back to the gridline it is on, and the bottom goes on to y = 140.
+    let (moved, _) = partial_grid(&c).snap_grid_only(&c, &snap, Point::new(100.0, 130.0), Vec2::new(8.0, 0.0), false);
+    assert!((moved - Vec2::new(0.0, 10.0)).hypot() < 1e-6, "{moved:?}");
+}
+
 /// The offset on the canvas (`drawn`) a drag's last preview sends.
 fn previewed_offset(actions: &[Action], cmd: &str) -> Vec2 {
     match actions.last() {

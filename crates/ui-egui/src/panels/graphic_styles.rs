@@ -947,7 +947,10 @@ pub(crate) fn style_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     if open != declared {
         ui.ctx().request_repaint();
     }
-    ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
+    // A run that only measures the bar also visits a pair that a narrow bar leaves out, so it does not count as showing it.
+    if !super::measuring(ui) {
+        ui.data_mut(|d| d.insert_temp(slot, (opener.filter(|_| open), pass)));
+    }
 }
 
 /// The Style chip: the thumbnail of the style the selection is linked to, white while it is linked to none, beside the

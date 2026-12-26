@@ -39,6 +39,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if waiting_for_print(app) {
         return;
     }
+    // A script reads and measures type in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);

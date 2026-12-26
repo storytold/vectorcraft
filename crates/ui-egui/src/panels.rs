@@ -38,6 +38,7 @@ pub mod magic_wand;
 pub(crate) mod memo;
 pub mod navigator;
 pub mod opentype;
+pub(crate) mod option_rows;
 pub mod paragraph;
 pub mod path_length;
 pub mod pathfinder;
@@ -970,7 +971,7 @@ pub(crate) fn run_menu_command(app: &mut VectorcraftApp, id: &str, params: &Valu
     if id == "ui.libraryPanel.add" {
         return Some(library_panel::run(app, id, params));
     }
-    PANEL_MENUS.iter().find_map(|menu| (menu.run)(app, id, params))
+    option_rows::run(app, id, params).or_else(|| PANEL_MENUS.iter().find_map(|menu| (menu.run)(app, id, params)))
 }
 
 pub fn libraries(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -1496,14 +1497,13 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
     let wells = paint_wells(&p.fill_display, &p.stroke_display, mixed, &p.names);
     let active = if p.fill_active { Well::Primary } else { Well::Secondary };
     let current = p.current.map(|[uid, reverts]| (uid, reverts));
-    let source = current.map(|c| c.0);
     let pair = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(p.names[2].clone())
         .default_button(p.names[3].clone())
         .popover(false)
         .fill_width(p.fill_width)
         .enabled(p.enabled)
-        .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
+        .drags([Some(PanelDrag::paint_from(p.fill.clone(), current)), Some(PanelDrag::paint_from(p.stroke.clone(), current))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current));
     let pair = if let Some(colors) = p.default_colors { pair.default_button_colors(colors) } else { pair };
     pair.show(ui)
@@ -1571,8 +1571,13 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         app.status(tl!("A linked color swatch can only be applied in its own document."));
         return;
     }
-    if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
-        let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
+    let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
+    if let Some(dragged) = drag.pattern_to_bring(destination) {
+        let paint = |app: &mut VectorcraftApp, _: &str, swatch: &str| app.run(cmd, json!({ "swatch": swatch })).map(drop);
+        if let Err(e) = crate::panel_drag::run_with_pattern(app, &dragged, paint) {
+            app.status(e);
+        }
+    } else if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
         run_or_report(app, cmd, params);
     }
 }
@@ -1593,6 +1598,13 @@ enum PaintPopoverHost {
     Panel,
     Properties,
     TaskBar { document: u64, view: u32, viewport: egui::ViewportId, stroke: bool },
+}
+
+/// Puts away the palette opened from a Fill or Stroke chip of the Control bar that is not `drawn`.
+pub(crate) fn close_hidden_bar_palette(app: &mut VectorcraftApp, drawn: impl Fn(egui::Id) -> bool) {
+    if app.ui.paint_popover.is_some_and(|p| p.host == PaintPopoverHost::Panel && !drawn(p.chip)) {
+        app.ui.paint_popover = None;
+    }
 }
 
 pub(super) fn close_properties_paint_popover(app: &mut VectorcraftApp) {
@@ -1687,6 +1699,9 @@ fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, pai
         return;
     }
     let chip = out.edit.response.id;
+    if !task_bar && !properties {
+        crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::PaintChip(chip));
+    }
     if task_bar
         && app
             .ui
@@ -2403,6 +2418,31 @@ mod tests {
         let fresh = drag(&app);
         drop_paint(&mut app, Well::Primary, &fresh);
         assert_eq!(current_paints(&app).0, app.session.active().unwrap().doc.swatch(name).unwrap().paint, "a fresh drag applies");
+    }
+
+    /// A pattern dragged from another document's Fill/Stroke proxy onto a well paints with that document's pattern,
+    /// added here in the same undo step, not with this document's pattern of the same name.
+    #[test]
+    fn a_pattern_dropped_on_a_well_from_another_document_brings_its_own_art() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let make = |app: &mut VectorcraftApp, color: &str| {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+            app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+            app.run("object.pattern.make", json!({"ids": [id], "name": "Checks", "edit": false})).unwrap();
+        };
+        make(&mut app, "#ff0000");
+        let source = app.session.active().map(|st| (st.uid, st.reverts));
+        let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), source);
+        make(&mut app, "#0000ff");
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        drop_paint(&mut app, Well::Primary, &drag);
+        let st = app.session.active().unwrap();
+        let Paint::Pattern { pattern, .. } = current_paints(&app).0 else { panic!("a pattern fill: {}", app.ui.status) };
+        let art = &st.doc.pattern(&pattern).unwrap().art[0];
+        assert_eq!(art.appearance.fill_paint().color().map(|c| c.to_hex()), Some("#ff0000".into()), "the dragged pattern");
+        assert_eq!(st.history.undo.len(), undo + 1, "added and applied in one step");
     }
 
     #[test]
