@@ -86,7 +86,7 @@ pub(crate) use bounds::{
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use brush_reach::made_brush_art_bounds;
-pub(crate) use brush_reach::{brush_art_bounds, pieces_bounds, pieces_outline};
+pub(crate) use brush_reach::{brush_art_bounds, brush_art_bounds_each, pieces_bounds, pieces_outline};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};

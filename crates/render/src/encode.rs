@@ -316,6 +316,13 @@ pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     fx::sharing_live_brushes(|| drawn.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l))))
 }
 
+/// [`art_bounds_as_held`] without the brush art of the objects in live objects and symbols either:
+/// each brushed stroke is measured by its width, as [`crate::effect_bounds_without_brush_art`]
+/// measures it. The page of a file that writes plain paths.
+pub fn plain_art_bounds_as_held(doc: &Document) -> Option<Rect> {
+    crate::brush_fx::without_brush_art(|| art_bounds_as_held(doc))
+}
+
 /// [`art_bounds`] grown to the brush art that brushed strokes draw: the page of an export that is
 /// the size of its art. `None` when nothing would be drawn.
 pub fn output_bounds(doc: &Document) -> Option<Rect> {
@@ -323,11 +330,13 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 }
 
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
-/// measures it.
+/// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]).
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = doc.with_open_fills_hidden();
     let symbols = drawn.symbol_boxes();
-    drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
+    fx::brush_art_bounds_each(&symbols, |brush_art| {
+        drawn.layers.iter().fold(art_bounds_as_held(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+    })
 }
 
 /// The slices of `doc` as laid out ([`Document::slice_layout`]), with auto slices that also hold the

@@ -221,6 +221,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let mut params = fileio::with_black_output(&app.session, cmd, params).map_err(|e| e.to_string())?;
     let rich_black = params["richBlack"].clone();
     let target = path.clone();
+    if selection {
+        params = fileio::selection_page_params(cmd, f, &params).map_err(|e| e.to_string())?;
+    }
     if let Some(o) = params.as_object_mut() {
         o.insert("path".into(), json!(path));
         if f.id == "pdf" {

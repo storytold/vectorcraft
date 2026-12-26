@@ -19,11 +19,6 @@ fn clipped(s: &mut Session) -> (u64, u64) {
     (square, group)
 }
 
-fn rect_of(v: &Value) -> Rect {
-    let n = |i: usize| v[i].as_f64().unwrap_or_else(|| panic!("bad bounds {v}"));
-    Rect::new(n(0), n(1), n(0) + n(2), n(1) + n(3))
-}
-
 /// Export Selection of what is selected, as a PNG, matches the canvas over its crop: fewer than 200
 /// pixels differ (anti-aliased edges), or 200 times `edges` with [`selection_png_matches_canvas_with`].
 fn selection_png_matches_canvas(s: &mut Session, want: Rect, what: &str) {
@@ -148,11 +143,174 @@ fn export_selection_across_clip_groups_and_of_whole_ones() {
     // The clip groups themselves.
     run(&mut s, "select.set", json!({"ids": [ga, gb]}));
     selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 470.0, 470.0), "two clip groups");
-    // Nested clip groups: the inner group's member is clipped by both, cropped to the outer clip.
+    // Nested clip groups: the inner group's member is clipped by both, and cropped to where the
+    // outer clip shows the inner clip's art.
     let strip = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 200, "width": 500, "height": 100})));
     run(&mut s, "object.clippingMask.make", json!({"ids": [strip, ga]}));
     run(&mut s, "select.set", json!({"ids": [a]}));
-    selection_png_matches_canvas(&mut s, Rect::new(0.0, 200.0, 500.0, 300.0), "a member of nested clip groups");
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 200.0, 350.0, 300.0), "a member of nested clip groups");
+}
+
+#[test]
+fn members_of_nested_clip_groups_are_cropped_by_every_outline() {
+    // A square clip inside a circle.
+    let mut s = session();
+    let shown = dot(&mut s, (60.0, 60.0));
+    let hidden = dot(&mut s, (2.0, 2.0));
+    let square = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let inner = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [square, hidden, shown]})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, inner]}));
+    assert_crop(crop(&mut s, &[hidden, shown]), Rect::new(60.0, 60.0, 70.0, 70.0));
+
+    // Two circles 100 pt apart overlap in a lens 173.2 pt high.
+    let mut s = session();
+    let art = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 400, "height": 400})));
+    let mut group = art;
+    for x in [0, 100] {
+        let circle = id(&run(&mut s, "shape.ellipse", json!({"x": x, "y": 0, "width": 200, "height": 200})));
+        group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [circle, group]})));
+    }
+    assert_crop(crop(&mut s, &[art]), Rect::new(100.0, 13.4, 200.0, 186.6));
+}
+
+/// `useArtboards` does not change a selection's page, and is refused when it is not true or false.
+#[test]
+fn export_selection_refuses_a_use_artboards_that_is_not_a_switch() {
+    let mut s = session();
+    let square = dot(&mut s, (90.0, 90.0));
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    for p in [json!({"format": "png", "useArtboards": "yes"}), json!({"format": "svg", "svg": {"useArtboards": "yes"}})] {
+        let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+        assert!(e.contains("useArtboards must be true or false"), "{p}: {e}");
+    }
+}
+
+/// Every format's page is the crop, also when the options ask for artboards or the art's bounds.
+#[test]
+fn the_page_of_a_clipped_member_is_its_crop_in_every_format() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    for asked in [Value::Null, json!(false), json!(true)] {
+        let mut export = |format: &str| {
+            let p = json!({"format": format, "scale": 1, "useArtboards": asked, "svg": {"useArtboards": asked}});
+            b64(&run(&mut s, "document.exportSelection", p))
+        };
+        let eps = export("eps");
+        let ps = String::from_utf8(vectorcraft_eps::sections(&eps).unwrap().0.to_vec()).unwrap();
+        assert!(ps.contains("%%BoundingBox: 0 0 10 10"), "eps, useArtboards {asked}");
+        let svg = String::from_utf8(export("svg")).unwrap();
+        assert!(svg.contains(r#"viewBox="0 0 10 10""#), "svg, useArtboards {asked}: {svg}");
+        let png = craft_image_codecs::decode(&export("png")).unwrap();
+        assert_eq!(png.dimensions(), (10, 10), "png, useArtboards {asked}");
+    }
+}
+
+/// `useArtboards: false` keeps the page of a selection's PDF or `.ai` file on its crop and leaves out
+/// the editing data, so an `.ai` file without PDF content is refused.
+#[test]
+fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    for format in ["pdf", "ai"] {
+        for (asked, carried) in [(Value::Null, true), (json!(true), true), (json!(false), false)] {
+            let mut p = json!({"format": format, "useArtboards": asked});
+            if format == "pdf" {
+                p["preserveEditing"] = json!(true);
+            }
+            let r = run(&mut s, "document.exportSelection", p);
+            let bytes = b64(&r);
+            assert_eq!(vectorcraft_pdf::editing(&bytes).is_some(), carried, "{format}, useArtboards {asked}: {}", r["warnings"]);
+            let page = vectorcraft_pdf::import(&bytes).unwrap().artboards[0].rect;
+            assert_eq!((page.width().round(), page.height().round()), (10.0, 10.0), "{format}, useArtboards {asked}");
+        }
+    }
+    let p = json!({"format": "ai", "useArtboards": false, "pdfCompatible": false});
+    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+    assert!(e.contains("pdfCompatible: false needs the artboards"), "{e}");
+    // A version 7 file has no editing data to leave out, so it is written on its artboard as any other format.
+    let ai = writable_format(Some("ai"), None).unwrap();
+    for (version, kept) in [("7", false), ("14", true)] {
+        let p = selection_page_params("document.exportSelection", ai, &json!({"useArtboards": false, "aiVersion": version})).unwrap();
+        assert_eq!(p.get("useArtboards").is_some(), kept, "{version}: {p}");
+    }
+    // A selected layer that the PDF leaves out has nothing to show.
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "layer.setProps", json!({"id": layer, "printable": false}));
+    run(&mut s, "select.set", json!({"ids": [layer]}));
+    let p = json!({"format": "pdf", "useArtboards": false, "createLayers": false, "includeNonPrinting": false});
+    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+    assert!(e.contains("nothing to export"), "{e}");
+}
+
+/// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also
+/// when the clip group itself is selected; HP-GL cuts it.
+#[test]
+fn drawing_exports_measure_clipped_members_whole() {
+    let mut s = session();
+    let (across, hidden) = (dot(&mut s, (195.0, 95.0)), dot(&mut s, (300.0, 300.0)));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [circle, across, hidden]})));
+    let page = |s: &mut Session, ids: Value, format: &str| {
+        run(s, "select.set", json!({"ids": ids}));
+        selection_doc(s.doc().unwrap(), "document.exportSelection", format).map(|(_, r)| r)
+    };
+    for format in ["dxf", "dwg", "wmf", "pict", "cmx"] {
+        for picked in [json!([across, hidden]), json!([group])] {
+            assert_crop(page(&mut s, picked, format).unwrap(), Rect::new(195.0, 95.0, 310.0, 310.0));
+        }
+        assert_crop(page(&mut s, json!([hidden]), format).unwrap(), Rect::new(300.0, 300.0, 310.0, 310.0));
+    }
+    let plot = page(&mut s, json!([across, hidden]), "hpgl").unwrap();
+    assert!(plot.x1 < 201.0, "the clip cuts the plot: {plot:?}");
+    assert!(page(&mut s, json!([hidden]), "hpgl").is_err());
+}
+
+/// A rasterized CSS rule of an object that its clip hides is its box without a picture, and the
+/// other objects keep their pictures.
+#[test]
+fn css_rules_of_objects_their_clip_hides_have_no_picture() {
+    let mut s = session();
+    let mut star = |x: f64| id(&run(&mut s, "shape.star", json!({"cx": x, "cy": 100, "radius1": 10, "radius2": 5, "points": 5})));
+    let (shown, hidden) = (star(100.0), star(400.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, shown, hidden]}));
+    let r = run(&mut s, "css.export", json!({"ids": [shown, hidden], "rasterize": true, "unnamed": true}));
+    assert_eq!(r["rules"], json!(2), "{r}");
+    assert_eq!(r["images"].as_array().map(Vec::len), Some(1), "{r}");
+    let css = r["data"].as_str().unwrap();
+    assert_eq!(css.matches("background-image").count(), 1, "{css}");
+    let warnings = r["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("without a picture"))), "{r}");
+}
+
+/// A text export writes selected type that its clip hides. A picture of it fails, and so does one of
+/// blank type whose layout box the clip hides.
+#[test]
+fn a_text_export_writes_selected_type_that_its_clip_hides() {
+    let mut s = session();
+    let hidden = id(&run(&mut s, "text.create", json!({"x": 300, "y": 300, "text": "Hidden"})));
+    let blank = id(&run(&mut s, "text.create", json!({"x": 300, "y": 300, "text": " ", "area": {"width": 80, "height": 60}})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, blank, hidden]}));
+    run(&mut s, "select.set", json!({"ids": [hidden]}));
+    for (cmd, params) in
+        [("document.exportSelection", json!({"format": "txt"})), ("document.export", json!({"format": "txt", "selectionOnly": true}))]
+    {
+        let txt = b64(&run(&mut s, cmd, params));
+        assert_eq!(String::from_utf8(txt).unwrap(), "Hidden\n", "{cmd}");
+    }
+    for picked in [hidden, blank] {
+        run(&mut s, "select.set", json!({"ids": [picked]}));
+        let e = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap_err().to_string();
+        assert!(e.contains("select something to export"), "{e}");
+    }
 }
 
 #[test]
@@ -397,7 +555,8 @@ fn deep_clip_groups_symbols_and_large_selections_keep_their_clips() {
         group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [clip, group]})));
     }
     run(&mut s, "select.set", json!({"ids": [square]}));
-    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 590.0), "a member of five nested clip groups");
+    // The rectangles are taller than the circle in them, so the circle ends the crop at the bottom.
+    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 350.0), "a member of five nested clip groups");
 
     // A symbol instance in a clip group.
     let mut s = session();

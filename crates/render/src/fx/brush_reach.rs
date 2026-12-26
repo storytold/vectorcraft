@@ -34,7 +34,13 @@ pub(super) const PLACEMENTS: usize = 4096;
 /// fallback when evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    measured(symbols, |m| m.object(n))
+    brush_art_bounds_each(symbols, |measure| measure(n))
+}
+
+/// What `f` returns, given the measure of [`brush_art_bounds`]. The objects it measures count as one
+/// measurement: they share the brushes read, the placement budget and the cached source bounds.
+pub(crate) fn brush_art_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    measured(symbols, |m| f(&|n| m.object(n)))
 }
 
 /// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
@@ -68,18 +74,13 @@ pub(crate) fn made_brush_art_bounds(symbols: &SymbolBoxes, n: &Node, left: &Cell
 }
 
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
-fn measured<'d>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> Option<Rect>) -> Option<Rect> {
+fn measured<'d, R>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> R) -> R {
     measured_with(symbols, &Cell::new(PLACEMENTS), None, f)
 }
 
 /// [`measured`] with the budget `left`, and with `estimated` for a measure of made brush art only
 /// ([`Measure::estimated`]).
-fn measured_with<'d>(
-    symbols: &SymbolBoxes<'d>,
-    left: &Cell<usize>,
-    estimated: Option<&Cell<bool>>,
-    f: impl FnOnce(&Measure<'_, 'd>) -> Option<Rect>,
-) -> Option<Rect> {
+fn measured_with<'d, R>(symbols: &SymbolBoxes<'d>, left: &Cell<usize>, estimated: Option<&Cell<bool>>, f: impl FnOnce(&Measure<'_, 'd>) -> R) -> R {
     f(&Measure {
         symbols,
         brushes: Default::default(),

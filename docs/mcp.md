@@ -3254,7 +3254,7 @@ art of those symbols, so the page can be larger than the plot.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin;
 only with `useArtboards: true` do they omit the objects wholly outside the artboard. All three measure the art or
-selection by its plain paths and strokes, except that they hold the brush art of the brushed strokes in a blend,
+selection by its plain paths and strokes, except that DXF and DWG hold the brush art of the brushed strokes in a blend,
 envelope or repeat.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
@@ -3262,6 +3262,8 @@ is in VectorCraft Default), the export comes back with a warning that says so. A
 apps (`editingData`), and always comes back with the warning `Preserve editing was left out: an .ai file of the art's
 bounds would replace the document's artboards when reopened`; with `pdfCompatible: false` or `aiVersion: "14"`, `"15"` or `"16"` it is refused, whatever
 `editingData` says. A legacy version 7 `.ai` (`aiVersion: "7"`) of the art's bounds is written as before.
+`document.exportSelection` with `useArtboards: false` follows the same rules, and its page is the selection's crop.
+`file.exportAs` with `exportSelection: true` does not use the option.
 Export As PDF continues in the Save PDF dialog with Use Artboards on or off; with it off, the dialog has no
 Artboards section and the page is the bounds of the visible art. `document.exportSelection` run in the app with no
 params or `{}` (a shortcut, or an automation call) opens the save panel, and the picked format's options dialog
@@ -17261,8 +17263,9 @@ With Use Preview Bounds off, these commands measure the paths. The three Align c
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
-of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
-instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
+of a brushed stroke, except in HP-GL, and in DXF and DWG outside blends, envelopes and repeats. One measurement evaluates
+the brush art of up to 4,096 symbol instances, inline graphics, placed files, blends, envelopes and repeats, which the
+layers of a document share, from the bottom layer up. It estimates the brush art of the rest from
 their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
 brushed stroke by its width, and holds the brush art of the brushed strokes in a blend, envelope or repeat.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
@@ -21170,8 +21173,14 @@ Batch exports (#1935):
 - **What:** `layers: [id…]` (each layer's art alone) or `selection: "one" | "each"` instead of artboards
   (`assets`, `fullDocument` as before). A selected object, a layer's object or an asset's object stays in the layers
   and groups that hold it, so their clipping paths, opacity masks, effects, opacity and blend modes apply to it as on
-  the canvas, and the file is cropped to the bounds the renderer measures for that art (a clip group by its clip); an
-  object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
+  the canvas, and the file is cropped to the bounds the renderer measures for that art. An object in a clip group or
+  clipping layer counts by the part of its bounds that the outline of the clip shows, and not at all when the outline
+  shows none of it. A part that the outline shows by less than 0.01 pt along the edge of the object's bounds does not
+  count. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
+  the group or layer has effects, fills or strokes of its own. `selection: "each"` writes no file for an object that
+  its clips hide, and any other export whose objects are all hidden that way fails; a text export still writes the type.
+  Export Selection to DXF, DWG, WMF, PICT and CMX, which write clipped objects whole, measures them whole.
+  An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
   `document.exportSelection` and the pictures of `css.export {rasterize: true}` draw the selected objects the same way.
 - **Names:** `name` is a pattern for every file: `<filename>` (the document's file name without its extension, or
@@ -22647,6 +22656,9 @@ written as its box, or with `rasterize: true` as `background-image: url(<class>.
 `left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. For rasterized art
 these are the position and size of the picture, effects and brush art included; `left` and `top` start at the artboard
 that holds the center of the object's art, measured without brush art.
+With `rasterize: true`, art that CSS can't describe exactly and that paints nothing, or that its clips hide, is written as
+its box without a picture, and `warnings` says so. Art that CSS can describe keeps its own properties, without that
+warning, also when its clips hide it.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With

@@ -16,6 +16,31 @@ fn b64(v: &Value) -> Vec<u8> {
     vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap_or_else(|| panic!("no dataBase64 in {v}"))).unwrap()
 }
 
+fn rect_of(v: &Value) -> Rect {
+    let n = |i: usize| v[i].as_f64().unwrap_or_else(|| panic!("bad bounds {v}"));
+    Rect::new(n(0), n(1), n(0) + n(2), n(1) + n(3))
+}
+
+/// A 10 pt square whose top-left corner is at `at`, without a stroke.
+fn dot(s: &mut Session, at: (f64, f64)) -> u64 {
+    let dot = id(&run(s, "shape.rectangle", json!({"x": at.0, "y": at.1, "width": 10, "height": 10})));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"none": true}));
+    dot
+}
+
+/// The crop of an Export Selection of `ids`.
+fn crop(s: &mut Session, ids: &[u64]) -> Rect {
+    run(s, "select.set", json!({"ids": ids}));
+    rect_of(&run(s, "document.exportSelection", json!({"format": "png", "scale": 1}))["bounds"])
+}
+
+#[track_caller]
+fn assert_crop(got: Rect, want: Rect) {
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 1.1), "crop {got:?}, want {want:?}");
+}
+
 /// What the canvas draws of the whole document over `r`, at 1 px per point.
 fn canvas(s: &Session, r: Rect) -> image::RgbaImage {
     let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, r, 1.0, false);

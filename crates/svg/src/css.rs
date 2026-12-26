@@ -383,7 +383,8 @@ pub struct CssRule {
     pub unsupported: Option<&'static str>,
     /// With [`CssOptions::rasterize`], the file name of the PNG `background-image` refers to for
     /// unsupported art: the writer of the CSS file writes the object's picture under it at
-    /// 1 px per point. `left`/`top`/`width`/`height` describe the picture's bounds.
+    /// 1 px per point. `left`/`top`/`width`/`height` describe the picture's bounds. `None` for
+    /// art that draws nothing.
     pub image: Option<String>,
 }
 
@@ -426,13 +427,14 @@ impl CssSheet {
 /// paragraph's alignment; shadows and glows give `box-shadow` (`text-shadow`), a Gaussian blur
 /// `filter: blur()`. Other art is described as its box (see [`CssOptions::rasterize`]).
 pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet {
-    css_rules_with(doc, ids, opts, &|_| None)
+    let symbols = doc.symbol_boxes();
+    css_rules_with(doc, ids, opts, &|n| n.visual_bounds_with(&symbols).map(|b| (b, b)))
 }
 
 /// As [`css_rules`], using `picture` for the pictures the caller writes for rasterized art: the
 /// bounds of the object's picture, and those of its art without brush art, whose center picks the
-/// artboard the rule is positioned from. An object it gives none for has its visual bounds, a symbol
-/// instance those of its symbol's art.
+/// artboard the rule is positioned from. Art for which it gives `None` has no picture: its rule is
+/// its visual bounds, a symbol instance's those of its symbol's art, and a warning says so.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
     let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
@@ -524,17 +526,20 @@ impl Rules<'_> {
         };
         let class = self.class_name(&name);
         let art = self.art(n);
-        let image = art.unsupported.filter(|_| self.opts.rasterize).map(|_| format!("{class}.png"));
+        let rasterized = self.opts.rasterize && art.unsupported.is_some();
+        let picture = if rasterized { (self.picture)(n) } else { None };
+        let image = picture.map(|_| format!("{class}.png"));
         // The rule's box matches the bounds of the picture the caller writes. Brush art can take that
         // box's center to another artboard than the object's.
         let own = |b: Rect| (b, b);
-        let boxes = if image.is_some() {
-            (self.picture)(n).or_else(|| n.visual_bounds_with(&self.doc.symbol_boxes()).map(own))
-        } else {
-            n.geometric_bounds().map(own)
-        };
+        let boxes =
+            if rasterized { picture.or_else(|| n.visual_bounds_with(&self.doc.symbol_boxes()).map(own)) } else { n.geometric_bounds().map(own) };
         let mut props = boxes.map(|(b, art)| self.box_props(b, art.center())).unwrap_or_default();
         match &image {
+            None if rasterized => {
+                props.extend(transparency(n));
+                self.warn("art that paints nothing, or that its clips hide, is written as its box without a picture");
+            }
             Some(file) => {
                 props.push(("background-image", format!("url({file})")));
                 // The picture has the object's opacity; its blend mode stays a property.

@@ -91,6 +91,63 @@ fn export_selection_to_text_writes_the_selected_type() {
     assert_eq!(last_text(&written), if cfg!(windows) { "Selected\r\n" } else { "Selected\n" });
 }
 
+/// The EPS of one object of a clip group has the page of that object, not of the clip.
+#[test]
+fn export_selection_to_eps_has_the_page_of_a_clipped_member() {
+    let (mut app, written) = app_saving(1, |_| "/out/sel.eps".into());
+    let member = app.run("shape.rectangle", json!({"x": 20, "y": 10, "width": 10, "height": 5})).unwrap()["id"].clone();
+    let clip = app.run("shape.ellipse", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap()["id"].clone();
+    app.run("object.clippingMask.make", json!({"ids": [clip, member]})).unwrap();
+    app.run("select.set", json!({"ids": [member]})).unwrap();
+    app.run("file.exportAs", json!({"path": "/out/sel.eps", "exportSelection": true})).unwrap();
+    let text = last_text(&written);
+    assert!(text.contains("%%BoundingBox: 0 0 10 5"), "{text}");
+}
+
+/// Selected type that a clip hides reaches Text Export Options, and picking a picture format for it
+/// opens no options and writes nothing.
+#[test]
+fn export_selection_of_hidden_type_writes_text_only() {
+    let (mut app, written) = app_saving(1, |_| "/out/sel.txt".into());
+    let text = app.run("text.create", json!({"x": 200, "y": 200, "text": "Hidden"})).unwrap()["id"].clone();
+    let clip = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("object.clippingMask.make", json!({"ids": [clip, text]})).unwrap();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    app.run("document.exportSelection", json!({})).unwrap();
+    answer_saves(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("txtOptions"));
+    frame(&mut app);
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/sel.txt"]);
+    picking("/out/sel.png");
+    app.run("document.exportSelection", json!({})).unwrap();
+    answer_saves(&mut app);
+    assert!(kind(&app).is_none());
+    assert_eq!(names(&written), ["/out/sel.txt"]);
+}
+
+/// A selected rectangle that a clip hides reaches DXF Options, as a DXF writes clipped objects whole,
+/// and picking a picture format for it opens no options and writes nothing.
+#[test]
+fn export_selection_of_a_hidden_object_writes_dxf() {
+    let (mut app, written) = app_saving(1, |_| "/out/sel.dxf".into());
+    let hidden = app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 10, "height": 5})).unwrap()["id"].clone();
+    let clip = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("object.clippingMask.make", json!({"ids": [clip, hidden]})).unwrap();
+    app.run("select.set", json!({"ids": [hidden]})).unwrap();
+    app.run("document.exportSelection", json!({})).unwrap();
+    answer_saves(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("dxfOptions"));
+    frame(&mut app);
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/sel.dxf"]);
+    picking("/out/sel.png");
+    app.run("document.exportSelection", json!({})).unwrap();
+    answer_saves(&mut app);
+    assert!(kind(&app).is_none());
+    assert_eq!(names(&written), ["/out/sel.dxf"]);
+}
+
 /// SVG Options opened by Export Selection hides Use Artboards, and its OK leaves the Use
 /// Artboards setting that the next Export As SVG starts from as it was.
 #[test]
