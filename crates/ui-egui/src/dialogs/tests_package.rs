@@ -1094,6 +1094,9 @@ fn a_package_leaves_an_open_save_panel_alone() {
     close_all(&app);
     picker.answer_saved(&second, None);
     crate::tests::picks::poll(&mut app, &ctx);
+    // Save As asks for the format's options once the file is picked.
+    let options = question_id(&app).unwrap_or_else(|| panic!("the options dialog is open: {}", app.ui.status));
+    crate::tests::picks::answer_dialog(&mut app, options, &[], true);
     background::wait_all(&mut app);
     assert!(std::path::Path::new(&second).is_file(), "Save As goes on: {}", app.ui.status);
     assert_eq!(std::fs::read(&doc).unwrap(), before, "the package saved nothing");
@@ -1304,7 +1307,9 @@ fn check_refused_location(queued: bool, end: &str) {
     app.saves.hold_answers = true;
     app.run("file.save", json!({})).unwrap();
     package_dialog(&mut app, &out);
-    assert!(press_ok(&mut app), "OK closes the dialog");
+    // OK without a pump, which would take the comparison's answer first when it has come.
+    assert_eq!(reply(&mut app).unwrap()["pending"], "checkingFile", "the package follows the save that compares the file");
+    close_all(&app);
     if queued {
         hold_document(&mut app, &gate);
     }
@@ -1333,7 +1338,7 @@ fn check_refused_location(queued: bool, end: &str) {
         crate::tests::picks::poll(&mut app, &ctx);
     }
     background::wait_all(&mut app);
-    assert!(!app.session.active().unwrap().is_dirty(), "{queued}, {end}: the document is saved");
+    assert!(!app.session.active().unwrap().is_dirty(), "{queued}, {end}: the document is saved: {}", app.ui.status);
     let picks = end.starts_with("pick");
     assert_eq!(packaged.is_file(), picks, "{queued}, {end}: {}", app.ui.status);
     assert_eq!(std::path::Path::new(&out).join("card Folder").exists(), picks, "{queued}, {end}");
