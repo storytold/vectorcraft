@@ -397,6 +397,51 @@ mod tests {
         assert!(placed_groups(&s).is_empty());
     }
 
+    /// A batch or a script that runs as a step of a `command.batch` leaves the rest of that batch running as a batch: an
+    /// edit after it stays when a later step makes another document active.
+    #[test]
+    fn a_batch_goes_on_after_a_step_that_runs_steps_of_its_own() {
+        for step in steps_that_run_steps() {
+            let mut s = with_data_sets(&["A"]);
+            s.execute("file.new", &json!({})).unwrap();
+            s.execute("document.activate", &json!({"index": 0})).unwrap();
+            let commands = json!([
+                step,
+                {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}},
+                {"command": "document.activate", "params": {"index": 1}},
+            ]);
+            s.execute("command.batch", &json!({"commands": commands})).unwrap();
+            assert_eq!(s.documents()[0].doc.layers[0].children().unwrap().len(), 1, "{step}: the rectangle stays");
+        }
+    }
+
+    /// When a step after a nested batch or a script fails, the undo group that an earlier step canceled is open again,
+    /// with its journal entries.
+    #[test]
+    fn a_batch_that_fails_after_a_nested_run_gives_back_the_canceled_undo_group() {
+        for step in steps_that_run_steps() {
+            let mut s = with_data_sets(&["A"]);
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+            let journal = s.journal.clone();
+            let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+            let commands = json!([end, step, {"command": "object.align", "params": {}}]);
+            let error = s.execute("command.batch", &json!({"commands": commands})).unwrap_err().to_string();
+            assert!(error.contains("batch step 2 (`object.align`) failed"), "{step}: {error}");
+            assert_eq!(s.journal, journal, "{step}");
+            assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1, "{step}: the rectangle is back");
+            s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        }
+    }
+
+    /// Batch steps that run commands of their own.
+    fn steps_that_run_steps() -> [Value; 2] {
+        [
+            json!({"command": "action.batch", "params": {"source": "datasets", "commands": [{"command": "object.unlockAll"}]}}),
+            json!({"command": "script.run", "params": {"source": "vc.run('object.unlockAll', {});", "name": "t.js"}}),
+        ]
+    }
+
     /// The row of a placed file names the linked file that was not found; other rows have no warnings.
     #[test]
     fn batch_placing_gives_the_warnings_of_each_file() {

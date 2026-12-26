@@ -528,11 +528,38 @@ pub(crate) enum BatchUndoStep {
 /// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
-    /// The documents its steps closed or replaced (Revert).
+    /// The documents open when it started ([`crate::DocState::uid`]).
+    open: Vec<u64>,
+    /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+}
+
+impl BatchStash {
+    /// The stash of a batch that starts with `docs` open.
+    pub(crate) fn of(docs: &[crate::DocState]) -> Self {
+        Self { open: docs.iter().map(|st| st.uid).collect(), ..Self::default() }
+    }
+
+    /// Keeps `st`, which a step closed or replaced. An error does not bring back a document the batch opened itself, so
+    /// that one is let go: an `action.batch` step can open and close thousands of files.
+    pub(crate) fn keep(&mut self, st: crate::DocState) {
+        if self.open.contains(&st.uid) {
+            self.docs.push(st);
+        }
+    }
+
+    /// Adds what a batch that ran as a step of this one kept.
+    pub(crate) fn include(&mut self, step: Self) {
+        for st in step.docs {
+            self.keep(st);
+        }
+        if self.journal.is_none() {
+            self.journal = step.journal;
+        }
+    }
 }
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.

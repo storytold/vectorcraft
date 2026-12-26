@@ -239,7 +239,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
-    s.batch_stash = Some(BatchStash::default());
+    // An `action.batch` step runs its own batch inside another one, whose stash comes back after it.
+    let outer_stash = s.batch_stash.replace(BatchStash::of(&start));
     let mut grouped = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
@@ -247,13 +248,20 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let (r, panic) =
         run_unwinding(s, |s| crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook)));
     let stash = s.batch_stash.take().unwrap_or_default();
+    if r.is_ok() {
+        s.prune_concept_jobs();
+    }
+    s.batch_stash = outer_stash;
     let results = match r {
         Ok(results) => {
+            // A later step of the enclosing batch can still fail and roll these steps back too.
+            if let Some(outer) = &mut s.batch_stash {
+                outer.include(stash);
+            }
             s.notify_text_tool("batch.end");
             if !keep_shape_selection {
                 s.batch_steps = Some(grouped);
             }
-            s.prune_concept_jobs();
             results
         }
         Err(e) => {
