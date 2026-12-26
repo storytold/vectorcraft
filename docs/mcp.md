@@ -13787,9 +13787,9 @@ leaves out the effects on its members' fills and strokes, which it does not draw
 A compound shape with a visible Pathfinder effect of its own takes part as one path of the area it draws, painted with
 the compound shape's fills and strokes: two squares apart with Divide stay one shape, and Outline adds no stroke to it.
 One with Crop, which has nothing below its area to crop, takes part without area. With Outline and a visible fill that
-has a paint, a hole in the area takes part filled, as on the canvas. A hidden fill, or one without a paint, does not fill
-it. When no visible fill has a paint and `removeUnpainted` is on, Outline and Divide leave nothing of the area, so the
-compound shape takes part without area. When the members of the compound shape are past the limits of a live Pathfinder,
+has a paint, a hole in the area takes part filled, as on the canvas. A hidden fill, one without a paint, or one that
+paints only closed paths does not fill it. When no visible fill has a paint and `removeUnpainted` is on, Outline and
+Divide leave nothing of the area, so the compound shape takes part without area. When the members of the compound shape are past the limits of a live Pathfinder,
 they take part with their own shapes and paint instead, with Crop too. When only the effect on the area is past them, the
 area takes part as it is. A hidden Pathfinder effect, or a Trap effect, does not change how the group, layer or compound
 shape takes part: a compound shape with only those takes part as its area, whose holes stay open. Crop crops to the whole
