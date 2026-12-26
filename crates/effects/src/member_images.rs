@@ -403,6 +403,18 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
     let art = applied_own_effects(doc, &stage)?;
     let effects = art.appearance.effects.clone();
     let mut leaf = only_path(art)?;
+    // Placement maps the current outline without rebuilding live shapes.
+    match &mut leaf.kind {
+        NodeKind::Path { live, .. } => *live = None,
+        NodeKind::Compound { children, .. } => {
+            for child in children.iter_mut().filter(|child| child.live_shape().is_some()) {
+                if let NodeKind::Path { live, .. } = &mut Arc::make_mut(child).kind {
+                    *live = None;
+                }
+            }
+        }
+        _ => {}
+    }
     leaf.extras_mut().image_marks = None;
     let look = Rc::new(Look { effects, items: leaf.appearance.items.clone() });
     let budget = Budget::EFFECTS.shared_by(maps.len());
@@ -430,7 +442,7 @@ mod tests {
     use craft_geom::{Rect, shapes};
     use serde_json::Value;
     use vectorcraft_doc::color::Color;
-    use vectorcraft_doc::{Appearance, StrokeLayer};
+    use vectorcraft_doc::{Appearance, LiveShape, StrokeLayer};
 
     use super::*;
 
@@ -581,6 +593,45 @@ mod tests {
                 assert_near(b.origin(), (17.0, -2.0), &what);
                 assert_near((b.x1, b.y1).into(), (33.0, 38.0), &what);
                 plain.walk(&mut |c| assert!(!ids(c).contains(&PLACED) && !ids(c).contains(&"distort.transform"), "{what}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_move_preserves_the_outline_of_a_stretched_rounded_rectangles_image() {
+        let live = LiveShape::Rectangle {
+            w: 20.0,
+            h: 16.0,
+            radii: [4.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::translate((10.0, 10.0)),
+        };
+        let outline = live.to_path();
+        let mut member = Node::path(NodeId(1), outline.clone(), Appearance::default());
+        let NodeKind::Path { live: shape, .. } = &mut member.kind else { panic!("a path") };
+        *shape = Some(Box::new(live));
+        member.appearance.items = vec![fill()];
+        member.appearance.effects = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 200}))];
+        let mut g = Node::group(NodeId(2), vec![Arc::new(member)]);
+        g.appearance.effects = vec![transform(json!({"moveH": 5}))];
+
+        let art = drawn_container(None, &g).unwrap();
+        let made = paths(&art);
+        let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
+        assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
+        assert_near(placed(image, (20.0, 18.0)), (25.0, 18.0), "moved center");
+        assert_near(placed(image, (30.0, 18.0)), (45.0, 18.0), "stretched right edge");
+
+        let actual = image.path_data().unwrap();
+        assert_eq!(actual.subpaths.len(), outline.subpaths.len());
+        for (actual, expected) in actual.subpaths.iter().zip(&outline.subpaths) {
+            assert_eq!(actual.closed, expected.closed);
+            assert_eq!(actual.anchors.len(), expected.anchors.len());
+            for (actual, expected) in actual.anchors.iter().zip(&expected.anchors) {
+                let points = [(actual.p, expected.p), (actual.h_in, expected.h_in), (actual.h_out, expected.h_out)];
+                let off = points.into_iter().map(|(a, b)| a.distance(b)).fold(0.0, f64::max);
+                assert!(off < 1e-9, "{actual:?}, expected {expected:?}");
             }
         }
     }
