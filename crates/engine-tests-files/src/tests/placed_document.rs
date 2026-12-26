@@ -937,6 +937,31 @@ fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     assert!(fills.iter().any(|c| matches!(c, craft_cdr::model::Color::Spot { name, .. } if name == "Gold")), "{fills:?}");
 }
 
+/// The thumbnail `file.place.info` draws lacks a CMYK image without the memory for its inks, and the
+/// warnings say so.
+#[test]
+fn a_placed_files_thumbnail_says_that_it_lacks_an_image() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [184, 0, 95, 29].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let mut lacks = |thumbnail: bool| {
+        let mut p = json!({"name": "card.vectorcraft", "dataBase64": data});
+        if thumbnail {
+            p["thumbnail"] = json!(64);
+        }
+        let r = s.execute("file.place.info", &p).unwrap();
+        r["warnings"].as_array().unwrap().contains(&json!(crate::cmd::rasterfx::UNDECODED))
+    };
+    assert!(with_image_room(1, || lacks(true)));
+    assert!(!with_image_room(1, || lacks(false)), "nothing is drawn");
+    assert!(!lacks(true), "the thumbnail shows the image");
+}
+
 /// The round calligraphic brush `Nib`, `size` points across.
 fn nib(size: f64) -> vectorcraft_brush::Brush {
     let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };

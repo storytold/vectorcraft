@@ -1,10 +1,12 @@
-use super::exporter::{OWN_COLORS, UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
+use super::exporter::{
+    OWN_COLORS, UNCONVERTED, UNCONVERTED_NO_MEMORY, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf,
+};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Standard, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 use vectorcraft_doc::NodeExtras;
 
-use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
+use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
@@ -280,8 +282,10 @@ impl Exporter<'_> {
     /// says. `None`, with [`UNDECODED`] among the warnings, for an image that is missing, can't be
     /// decoded or is in [`Self::left_out`]; `None`, with [`UNCONVERTED`], for one whose colors the
     /// Output settings convert but that can only be written in its own
-    /// ([`crate::images::Recoded::unconverted`]); a print job in sRGB ([`Self::plain_rgb`]) writes
-    /// that one as it is, with [`OWN_COLORS`]. An image of more pixels than are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// ([`crate::images::Recoded::unconverted`]), or [`UNCONVERTED_NO_MEMORY`] for one whose inks
+    /// there isn't enough memory for; a print job in sRGB ([`Self::plain_rgb`]) writes that one as it
+    /// is, with [`OWN_COLORS`]. An image of more pixels than are written
+    /// ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
     /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
     /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
     /// recoded or decoded to be written as it is ([`embed_or_refusal`]); neither a too large nor a
@@ -301,7 +305,8 @@ impl Exporter<'_> {
         let then = out.converts_tagged_pixels().then_some(&*out);
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
-        let mut unconverted = false;
+        // The warning for an image left out because its colors weren't converted.
+        let mut unconverted = None;
         let mut budget_refused = None;
         let mut oversize = None;
         let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
@@ -323,6 +328,7 @@ impl Exporter<'_> {
                     crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
                 )
             };
+            self.lacks_inks |= r.no_memory && self.image_left_out.is_none();
             budget_refused = r.budget_refused;
             oversize = r.oversize;
             let keep_original = budget_refused.is_none() && oversize.is_none();
@@ -338,17 +344,18 @@ impl Exporter<'_> {
                 }
             };
             if left_unconverted {
-                let own = keep_original.then(|| original(profiles)).flatten();
+                let own = (keep_original && (self.plain_rgb || !r.no_memory)).then(|| original(profiles)).flatten();
                 // A print job in sRGB draws the image in its own colors.
-                if self.plain_rgb {
-                    for w in [Some(OWN_COLORS), embed_warning].into_iter().flatten().filter(|_| own.is_some()) {
+                if self.plain_rgb && own.is_some() {
+                    for w in [Some(OWN_COLORS), embed_warning].into_iter().flatten() {
                         self.warn(w);
                     }
                     return own;
                 }
                 // The source image would be written in its own colors: it is left out, with a
-                // warning that names the conversion when it could have been written.
-                unconverted = own.is_some();
+                // warning that names the memory it lacked, or the conversion when it could have
+                // been written.
+                unconverted = if r.no_memory { Some(UNCONVERTED_NO_MEMORY) } else { own.is_some().then_some(UNCONVERTED) };
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
@@ -367,8 +374,8 @@ impl Exporter<'_> {
         });
         if let Some(source) = budget_refused {
             self.warn(over_budget(source));
-        } else if unconverted {
-            self.warn(UNCONVERTED);
+        } else if let Some(warning) = unconverted {
+            self.warn(warning);
         } else if let Some(source) = oversize {
             self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {
@@ -441,6 +448,7 @@ impl Exporter<'_> {
             Some(b) if shown.key != im.key && !b.is_cmyk() => (doc.image_blob(im), Some(b)),
             b => (b, None),
         };
+        let mut shown_instead = false;
         let img = source.filter(|b| b.is_cmyk()).and_then(|blob| {
             let mut alpha = crate::images::mask_alpha(doc.image_blob(mi)?, im.width, im.height, m.clip)?;
             if let Some(hidden) = hidden {
@@ -449,13 +457,30 @@ impl Exporter<'_> {
                     *a = ((u32::from(*a) * u32::from(s) + 127) / 255) as u8;
                 }
             }
+            let shows = alpha.iter().any(|a| *a > 0);
             let r = self.out.recode_cmyk_image(blob, size, self.compression, interpolate, Some(alpha), inks);
+            // The shown RGB pixels are used instead of the inks. Without a color mask the image is
+            // loaded again by itself, which reports the memory it lacks.
+            shown_instead = shows && hidden.is_some() && (r.no_memory || r.warning == Some(CMYK_KEPT_NO_MEMORY));
             for w in [r.warning, r.note].into_iter().flatten().filter(|_| r.image.is_some()) {
                 self.warn(w);
             }
             let written = r.written_alpha.filter(|(_, _, a)| retain_alpha && a.iter().any(|v| *v < 255));
             r.image.map(|i| (i, written))
         });
+        if shown_instead {
+            // A colorized image is drawn from the shown pixels anyway.
+            let colorized = matches!(extras.colorize.as_deref(), Some(Paint::Solid { .. })) && hidden.is_some_and(|b| b.takes_colorize());
+            if !colorized {
+                self.lacks_inks |= self.image_left_out.is_none();
+                self.warn(CMYK_SHOWN_NO_MEMORY);
+            }
+            // Not cached until reported for the page: another object can show the image there in its
+            // own colors.
+            if colorized || self.image_left_out.is_some() {
+                return None;
+            }
+        }
         if retain_alpha && let Some((_, a)) = &img {
             self.mask_alphas.insert(cache.clone(), a.clone());
         }

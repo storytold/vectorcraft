@@ -46,6 +46,24 @@ fn make_refuses_when_mask_writeback_would_exceed_the_depth_limit() {
     assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document is unchanged");
 }
 
+/// A backdrop isn't sampled without the memory for the inks of a CMYK image in it, where the white
+/// drawn for the image left out would be read, and is once there is memory.
+#[test]
+fn a_backdrop_is_not_sampled_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node};
+
+    let mut d = Document::new_with_mode(40.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 214, 199, 9].repeat(16)).unwrap()).unwrap());
+    let xf = craft_geom::Affine::scale(10.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let boundary = Node::new(NodeId(70), NodeKind::Image(Box::new(im)));
+    let sample = || crate::cmd::repeater::sample_backdrop(&d, &boundary);
+    let e = with_image_room(1, sample).unwrap_err().to_string();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    assert!(sample().unwrap().is_some(), "the image's colors");
+}
+
 #[test]
 fn the_backdrop_refresh_opens_only_the_changed_layer_of_shapes() {
     let mut s = session();

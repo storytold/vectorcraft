@@ -6,6 +6,7 @@ use super::{
     base64_encode, blend_css, css, fmt_num, stroke,
 };
 use std::borrow::Cow;
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, NESTED_WARNING};
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
@@ -14,13 +15,22 @@ use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
 const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
 /// The warning for CMYK images the file only links to.
 const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
+/// The warning for embedded CMYK images whose inks there isn't enough memory for.
+const CMYK_NO_MEMORY: &str =
+    "there isn't enough memory for the inks of a CMYK image: it isn't written with the colors the canvas shows, and browsers may not show it";
 
-/// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]):
-/// a JPEG stays a JPEG, as a photo is many times larger as PNG; other images become PNG. `None`
-/// for other images and when its inks can't be read.
-fn cmyk_web_image(b: &ImageBlob, embedded: bool) -> Option<ImageBlob> {
+/// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]),
+/// as [`encoded_srgb`] writes them. `None` for other images and when its inks can't be read, and an
+/// error when there isn't enough memory for them.
+fn cmyk_web_image(b: &ImageBlob, embedded: bool) -> Result<Option<ImageBlob>, TooLarge> {
+    Ok(vectorcraft_render::cmyk_rgba(b, embedded)?.and_then(|pixels| encoded_srgb(b, pixels)))
+}
+
+/// The straight RGBA pixels of image `b`, with their width and height, as a file: a JPEG stays a
+/// JPEG, as a photo is many times larger as PNG; other images become PNG. `None` when they can't be
+/// encoded.
+fn encoded_srgb(b: &ImageBlob, (width, height, mut data): (u32, u32, Vec<u8>)) -> Option<ImageBlob> {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
-    let (width, height, mut data) = vectorcraft_render::cmyk_rgba(b, embedded)?;
     let opaque = data.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     if opaque {
         // The RGB samples move up in place.
@@ -318,9 +328,13 @@ impl Writer<'_> {
             if self.opts.editor_markers {
                 return Some(self.blob_href(blob));
             }
-            if let Some(image) = cmyk_web_image(blob, embedded) {
-                self.warn(CMYK_IMAGES);
-                return Some(self.blob_href(&image));
+            match cmyk_web_image(blob, embedded) {
+                Ok(Some(image)) => {
+                    self.warn(CMYK_IMAGES);
+                    return Some(self.blob_href(&image));
+                }
+                Ok(None) => {}
+                Err(TooLarge) => self.warn(CMYK_NO_MEMORY),
             }
         }
         Some(self.blob_href(&web_image(blob)))

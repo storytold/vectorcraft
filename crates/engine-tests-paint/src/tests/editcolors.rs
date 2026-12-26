@@ -1212,8 +1212,8 @@ fn recoloring_a_deep_cmyk_image_shows_the_color_asked_for() {
         let shown = |s: &Session| -> [[u8; 3]; 2] {
             let d = &s.doc().unwrap().doc;
             let blob = &d.images[&image_key(s, id)];
-            let (_, _, px) =
-                cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(blob, embedded)).expect("a CMYK image");
+            let pixels = cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(blob, embedded));
+            let (_, _, px) = pixels.unwrap().expect("a CMYK image");
             [[px[0], px[1], px[2]], [px[4], px[5], px[6]]]
         };
         let before = shown(&s);

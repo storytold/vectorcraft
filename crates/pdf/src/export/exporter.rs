@@ -16,6 +16,11 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
 
+/// [`UNCONVERTED`] for a CMYK image whose inks there isn't enough memory for
+/// ([`crate::images::Recoded::no_memory`]).
+pub(super) const UNCONVERTED_NO_MEMORY: &str =
+    "there isn't enough memory to convert the inks of a CMYK image to the Output destination: it is missing from the picture";
+
 /// The warning for an image that a print job in sRGB ([`Exporter::plain_rgb`]) can't convert, and
 /// prints as it is.
 pub(super) const OWN_COLORS: &str = "an image couldn't be converted to sRGB: it prints in its own colors";
@@ -52,6 +57,7 @@ impl<'a> Exporter<'a> {
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,
+            lacks_inks: false,
             shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),

@@ -124,6 +124,9 @@ thread_local! {
     /// [`MAX_NO_ROOM`] that failed last. Shared, so that a [`DecodeMark`] copies them only when one
     /// is added before it is dropped.
     static NO_ROOM: std::cell::RefCell<Rc<BTreeMap<Arc<str>, u64>>> = std::cell::RefCell::default();
+    /// [`decode_failures`] as the last image was refused for want of memory for its inks
+    /// ([`refuse_inks`]) on this thread.
+    static INKS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The room [`with_decode_room`] leaves on this thread.
     static DECODE_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
@@ -785,6 +788,12 @@ pub(crate) fn note_undecoded(content: &Arc<str>, why: Undecoded) {
     }
 }
 
+/// Count the image with content key `content` as one there was no room for ([`Undecoded::NoRoom`]):
+/// there isn't enough memory for its inks or its own plates, so it isn't drawn.
+pub(crate) fn refuse_inks(content: &Arc<str>) {
+    DecodeFailures { count: 1, no_room: vec![content.clone()], room: None, inks: true }.count_again();
+}
+
 /// Record that there was no room for the images with content keys `names`, whose failures were just
 /// counted, and drop the oldest names over [`MAX_NO_ROOM`].
 fn name_no_room(names: &[Arc<str>]) {
@@ -812,6 +821,8 @@ pub struct DecodeFailures {
     /// For a raster kept in a cache without an image there was no room for, the room there was when
     /// the image was refused ([`Self::in_raster`]).
     room: Option<u64>,
+    /// Whether one of them was left out for want of memory for its inks or plates ([`refuse_inks`]).
+    inks: bool,
 }
 
 impl DecodeFailures {
@@ -822,7 +833,7 @@ impl DecodeFailures {
             return Self::default();
         }
         let no_room = NO_ROOM.with(|c| c.borrow().iter().filter(|(_, at)| **at > before).map(|(name, _)| name.clone()).collect());
-        Self { count, no_room, room: None }
+        Self { count, no_room, room: None, inks: INKS_REFUSED.get() > before }
     }
 
     /// These failures, of a raster drawn under `raster` whose render context is dropped, with the
@@ -834,9 +845,11 @@ impl DecodeFailures {
 
     /// Whether a kept raster made with these failures has to be drawn again: there was no room for
     /// an image in it, and there is more room now than when it was refused. With the same room or
-    /// less the raster is kept, so one whose images never fit together is not drawn each frame.
+    /// less the raster is kept, so one whose images never fit together is not drawn each frame. That
+    /// room doesn't tell when there is memory for an image's inks again, so a raster without them
+    /// is always drawn again.
     pub(crate) fn has_more_room(&self) -> bool {
-        self.any_no_room() && self.room.is_some_and(|room| decode_room() > room)
+        self.inks || (self.any_no_room() && self.room.is_some_and(|room| decode_room() > room))
     }
 
     /// Whether an image failed to decode.
@@ -847,6 +860,12 @@ impl DecodeFailures {
     /// Whether there was no room to decode one of the images.
     pub fn any_no_room(&self) -> bool {
         !self.no_room.is_empty()
+    }
+
+    /// Whether an image was left out because there isn't enough memory for its inks or its own
+    /// plates: the draw can succeed once there is.
+    pub fn no_memory_for_inks(&self) -> bool {
+        self.inks
     }
 
     /// Whether there was no room to decode `blob`.
@@ -874,6 +893,9 @@ impl DecodeFailures {
     /// drawn with it leaves the same images out, and notes the room there is for them now.
     pub(crate) fn count_again(&self) {
         add_decode_failures(self.count);
+        if self.inks {
+            INKS_REFUSED.set(decode_failures());
+        }
         if !self.no_room.is_empty() {
             name_no_room(&self.no_room);
             if crate::images::drawing_raster() {
@@ -888,17 +910,19 @@ impl DecodeFailures {
 pub(crate) struct DecodeMark {
     count: u64,
     no_room: Rc<BTreeMap<Arc<str>, u64>>,
+    inks: u64,
 }
 
 impl DecodeMark {
     pub(crate) fn now() -> Self {
-        Self { count: decode_failures(), no_room: NO_ROOM.with(|c| c.borrow().clone()) }
+        Self { count: decode_failures(), no_room: NO_ROOM.with(|c| c.borrow().clone()), inks: INKS_REFUSED.get() }
     }
 
     /// Take back the failures counted since, for a draw that is discarded.
     pub(crate) fn restore(self) {
         DECODE_FAILURES.set(self.count);
         NO_ROOM.set(self.no_room);
+        INKS_REFUSED.set(self.inks);
     }
 
     /// The failures counted since, taken back: the draw that shows them counts them

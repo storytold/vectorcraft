@@ -1150,11 +1150,8 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len())
-        .filter_map(|p| job.ink(Some(p)))
-        .map(|i| sep.plate_cancellable(&i.name))
-        .collect::<Result<_, _>>()
-        .map_err(|_| PdfError::Cancelled)?;
+    let plates: Vec<Document> =
+        (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate_cancellable(&i.name)).collect::<Result<_, _>>()?;
     let marks = crate::printer_marks(&set.marks);
     let in_rip = (set.output.mode == OutputMode::InRip).then(|| plates::in_rip_document(&job.doc, set));
     let device_inks = if in_rip.is_some() { job.inks.clone() } else { vec![] };
@@ -1294,6 +1291,10 @@ fn print_inner(
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
+        // The output device would make the plates without the image, or from its RGB preview.
+        if opts.settings.output.mode == OutputMode::InRip && ex.lacks_inks {
+            return Err(PdfError::NoPlateMemory);
+        }
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     if w.masked_pages.len() > masked.len() {

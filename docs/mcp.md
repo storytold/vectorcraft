@@ -3254,6 +3254,8 @@ destination and written without the source profile. A malformed profile or one t
 selected rendering intent leaves the values unchanged and produces a warning. If the PDF version cannot embed the
 source profile after a failed conversion, the warning reports that the profile was omitted. If the JPEG metadata
 cannot be stripped and the CMYK samples cannot be decoded, export leaves the image out and reports it.
+When there isn't enough memory for the inks of an image with a color mask and an opacity mask on its pixel grid, the
+RGB pixels the color mask shows are used instead, and a warning says so.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
 When `tagged` is true, the result includes `tagged: true` alongside `settings`, and the `changed` list has the entry
 `{"option": "tagged", "value": true}`.
@@ -18828,7 +18830,7 @@ page after a cursor click places that page at its own size; a drag keeps the cho
 The cursor keeps an encrypted PDF, `.ai`
 or `.ait` file that it cannot read without the password, at 612 × 792 pt (VectorCraft's own size) with
 `needsPassword: true` and no thumbnail; in the app a click or drag on it asks for the password, and headless it places
-nothing. `file.place`, `file.place.queue` and
+nothing. When a `thumbnail` lacks an image that could not be decoded, the `warnings` of the file say so. `file.place`, `file.place.queue` and
 `file.place.info` refuse, of the keys each one takes, a `link`, `replace` or `template` that is not true or false and a `thumbnail` that is not a
 number, naming the key, and place nothing; null is the same as leaving the key out.
 
@@ -21028,8 +21030,10 @@ prints. The warnings also give the ids of the area type and type on a path that 
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). Both commands say once when an
 image that prints can't be decoded or isn't in the document. `file.print` also says it when a raster effect that
-prints left an image out because there was no memory to decode it. It doesn't say it of a JPEG whose data the
-PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
+prints left an image out because there was no memory to decode it. With `output.mode` `separations` or
+`inRipSeparations` the job is an error instead when there isn't enough memory for the inks of an image that prints, also
+one that a raster effect or the flattener draws. `file.print` doesn't name a JPEG whose data the
+PDF holds as it is, or an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
 doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
 pattern tiles, without working out which images the flattener draws. The warnings of `file.print` and `print.preview`
 list what the job leaves out of the document or prints differently first (art outside the imageable area or type in a

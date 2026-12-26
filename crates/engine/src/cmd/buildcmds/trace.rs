@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use vectorcraft_color::Swatch;
 use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
-use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::cmyk::{Inks, TooLarge};
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
 
 use super::{
@@ -128,26 +128,23 @@ impl Session {
     /// canvas dimension limit, display sRGB through the gray or RGB profile of an image that
     /// embeds one ([`TaggedSource`]), decoded RGB
     /// otherwise. A trace group samples its source image. Transparent pixels and coordinates that
-    /// are not finite have no sample.
+    /// are not finite have no sample, and neither does a CMYK image whose inks there isn't enough
+    /// memory for ([`Self::try_trace_ignore_sample`]).
     pub fn trace_ignore_sample(&self, id: NodeId, pixel: Point) -> Option<[u8; 3]> {
-        if !pixel.is_finite() {
-            return None;
-        }
-        let d = &self.active()?.doc;
-        let node = d.node(id)?;
-        let node = if is_trace_group(node) { node.children()?.first()? } else { node };
-        let NodeKind::Image(image) = &node.kind else { return None };
-        let blob = d.images.get(&image.key)?;
-        let object = (image.width, image.height);
-        let (mut sample, icc, model) = blob.sample_object_with_profile(pixel.x, pixel.y, object, 1)?;
-        if sample[3] == 0 {
-            return None;
-        }
+        self.try_trace_ignore_sample(id, pixel).ok().flatten()
+    }
+
+    /// [`Self::trace_ignore_sample`], with an error when there isn't enough memory for the inks of a
+    /// CMYK image: its decoded RGB is not what is traced.
+    pub fn try_trace_ignore_sample(&self, id: NodeId, pixel: Point) -> std::result::Result<Option<[u8; 3]>, TooLarge> {
+        let Some((d, node, blob, object)) = self.trace_source_image(id) else { return Ok(None) };
+        let decoded = if pixel.is_finite() { blob.sample_object_with_profile(pixel.x, pixel.y, object, 1) } else { None };
+        let Some((mut sample, icc, model)) = decoded.filter(|(sample, ..)| sample[3] != 0) else { return Ok(None) };
         if cmyk_canvas_size(blob)
-            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1)
+            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1)?
         {
             let source = CmykSource::new(d, node, blob, false);
-            return Some(source.sample_shown(inks));
+            return Ok(Some(source.sample_shown(inks)));
         }
         let gray = model == vectorcraft_color::cms::ProfileKind::Gray;
         if !blob.is_cmyk()
@@ -157,7 +154,17 @@ impl Session {
             let _converted = source_icc::rgba_in_srgb(std::slice::from_mut(&mut sample), &profile, gray, &mut source_icc::Scratch::default());
         }
         let [r, g, b, _] = sample;
-        Some([r, g, b])
+        Ok(Some([r, g, b]))
+    }
+
+    /// The image that image or trace group `id` of the active document traces: the document, the
+    /// image object, its file and its size in pixels.
+    fn trace_source_image(&self, id: NodeId) -> Option<(&Document, &Node, &ImageBlob, (u32, u32))> {
+        let d: &Document = &self.active()?.doc;
+        let node = d.node(id)?;
+        let node: &Node = if is_trace_group(node) { node.children()?.first()? } else { node };
+        let NodeKind::Image(image) = &node.kind else { return None };
+        Some((d, node, d.images.get(&image.key)?, (image.width, image.height)))
     }
 
     /// A number that grows each time the saved tracing presets change: saved, renamed or deleted
@@ -2748,6 +2755,21 @@ mod cmyk_tests {
         assert_eq!(s.trace_ignore_sample(id, Point::new(3.0, 0.0)), None);
     }
 
+    /// Without the memory for its inks, a CMYK image gives no Ignore Color, rather than the RGB its
+    /// decoder makes of the pixel.
+    #[test]
+    fn ignore_color_is_not_sampled_as_rgb_without_the_memory_for_the_inks() {
+        use vectorcraft_doc::cmyk::with_image_room;
+        let mut s = session(true);
+        let blob = ImageBlob::cmyk_tiff(&Inks::new(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 0]).unwrap()).unwrap();
+        let id = place(&mut s, blob, 2, 1);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc)).rgb8([255, 0, 0, 0]);
+        assert_eq!(with_image_room(7, || s.trace_ignore_sample(id, Point::new(0.0, 0.0))), None);
+        assert_eq!(with_image_room(7, || s.try_trace_ignore_sample(id, Point::new(0.0, 0.0))), Err(TooLarge));
+        assert_eq!(with_image_room(7, || s.try_trace_ignore_sample(id, Point::new(2.0, 0.0))), Ok(None), "outside the image");
+        assert_eq!(with_image_room(8, || s.trace_ignore_sample(id, Point::new(0.0, 0.0))), Some(shown));
+    }
+
     #[test]
     fn cmyk_alpha_survives_tracing_reduction_and_ink_matching() {
         for associated in [false, true] {
@@ -2774,7 +2796,8 @@ mod cmyk_tests {
             let blob = alpha_tiff(3, 1, associated, &[255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255]);
             let (inks, alpha) = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).unwrap().unwrap();
             assert_eq!(inks.data[7], if associated { 255 } else { 128 }, "associated inks are straightened");
-            assert_eq!(blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
+            let sampled = blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap().unwrap();
+            assert_eq!(sampled, inks.data[4..8], "sampling uses the same straight inks");
             let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
             let sample_id = place(&mut s, blob, 3, 1);
             assert_eq!(s.trace_ignore_sample(sample_id, Point::new(1.0, 0.0)), Some(shown.rgb8(inks.data[4..8].try_into().unwrap())));

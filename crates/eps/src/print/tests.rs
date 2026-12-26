@@ -1698,6 +1698,39 @@ fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
     assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
 }
 
+/// An in-RIP page isn't printed without an image there isn't enough memory for the inks of: the job
+/// is refused with the reason, for a CMYK image and for one that holds the plates of its file.
+#[test]
+fn an_in_rip_page_without_the_memory_for_an_images_inks_is_refused() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let photo = ImageBlob::cmyk_tiff(&Inks::new(2, 1, [[200, 30, 90, 40], [0, 0, 0, 255]].concat()).unwrap()).unwrap();
+    let plate = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![70, 180] };
+    let plates = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![plate]).unwrap(), None, &[]).unwrap();
+    for (what, image) in [("photo", photo), ("plates", plates)] {
+        let mut d = over(None, &[]);
+        d.images.insert("pic".into(), image);
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+        let job = PrintJob { device_inks: vec![black], ..PrintJob::default() };
+        let printed = |room| with_image_room(room, || print(&[page(&d, None)], &[0], &job));
+        assert_eq!(printed(1).err().as_deref(), Some("there isn't enough memory for the ink plates of an image"), "{what}");
+        assert_eq!(cmyk_pixels(&printed(usize::MAX).unwrap()).len(), 2, "{what}");
+    }
+}
+
 #[test]
 fn a_registration_gradient_stop_on_an_in_rip_page_prints_on_every_plate() {
     let registration = GradientStop {

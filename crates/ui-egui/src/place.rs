@@ -733,7 +733,31 @@ fn queue_files(app: &mut VectorcraftApp, p: &Value, read: Read, asks: bool) -> R
     }
     let r = engine(app, "file.place.queue", &p)?;
     show_thumbnails(app, &r, asks);
+    if matches!(read, Read::ForUser { .. }) {
+        report_thumbnails(app, &r);
+    }
     Ok(r)
+}
+
+/// Say in the status bar what the thumbnails of `file.place.queue`'s reply `r` lack: the first
+/// file's warning with its name and how many there are, and all of them in the status bar's hover.
+/// Without warnings the status bar stays as it is.
+pub(crate) fn report_thumbnails(app: &mut VectorcraftApp, r: &Value) {
+    let files = r["files"].as_array().into_iter().flatten();
+    let notes: Vec<String> = files
+        .flat_map(|f| {
+            let name = f["name"].as_str().unwrap_or_default();
+            crate::placing::warnings(f).into_iter().map(move |w| format!("{name}: {w}"))
+        })
+        .collect();
+    let Some(first) = notes.first() else { return };
+    let status = crate::i18n::msg_n(
+        notes.len() as u64,
+        "Loaded the place cursor with {n} note on its thumbnails: {first}",
+        "Loaded the place cursor with {n} notes on its thumbnails: {first}",
+        &[("first", first)],
+    );
+    crate::io::show_with_notes(app, status, notes);
 }
 
 /// The file a click or drag of the place cursor places (`file.place` with `p`, its `rect` set):

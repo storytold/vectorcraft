@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
 use vectorcraft_color::cms::{self, Cms, ColorSettings};
-use vectorcraft_doc::cmyk::{jpeg_components, jpeg_with_icc};
+use vectorcraft_doc::cmyk::{jpeg_components, jpeg_with_icc, with_image_room};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
@@ -160,6 +160,21 @@ fn a_cmyk_image_with_alpha_is_written_with_it() {
     let (got, want) = (areas(&images[0].rgba().unwrap().2), canvas(&d));
     assert_eq!(got.map(|p| p[3]), [128; 4]);
     assert!(near(got, want, 2), "{got:?}, the canvas shows {want:?}");
+}
+
+/// Without the memory for a CMYK image's inks a warning says that the image isn't written with the
+/// colors the canvas shows, and no warning says that it is. With the memory it is the other way round.
+#[test]
+fn a_cmyk_image_without_the_memory_for_its_inks_is_reported() {
+    for image in [blob(Format::Jpeg, file(Format::Jpeg)), blob(Format::Tiff, file(Format::Tiff)), blob(Format::Tiff, tiff_with_alpha())] {
+        let d = page(ColorMode::Cmyk, image, &[false]);
+        for (room, lacking) in [(1, true), (usize::MAX, false)] {
+            let warnings = with_image_room(room, || export_full(&d, &ExportOptions::default(), None)).warnings;
+            let what = &d.images["pic"].mime;
+            assert_eq!(warnings.iter().any(|w| w.contains("isn't enough memory for the inks")), lacking, "{what}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("CMYK images are written as sRGB")), !lacking, "{what}: {warnings:?}");
+        }
+    }
 }
 
 /// Linked CMYK files that stay links are named in a warning. With linked images, an embedded CMYK

@@ -7,6 +7,18 @@ use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, P
 
 use crate::*;
 
+/// A 4×4 CMYK image in magenta and yellow inks.
+static RED_INKS: std::sync::LazyLock<ImageBlob> = std::sync::LazyLock::new(|| {
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 4, [0, 233, 219, 3].repeat(16)).unwrap();
+    ImageBlob::cmyk_tiff(&inks).unwrap()
+});
+
+/// Drop the decoded pixels of [`RED_INKS`], so that the next draw reads its inks.
+fn forget_red_inks() {
+    let (key, ..) = crate::blobs::blob_key(&RED_INKS);
+    crate::images::store().remove(&key);
+}
+
 /// What a `nested-extent` file reads as ([`blue_page`]).
 fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
     let mut d = Document::new(40.0, 20.0);
@@ -47,6 +59,7 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// With the `nib` suffix the inner file is a `nib` file under a key of its own.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `red-inks` also shows [`RED_INKS`] over its left half.
 /// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
 /// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
 /// the file's own [`nib`] of 8 or 2 points. A `-symbol` suffix puts the line in a symbol of the file.
@@ -169,6 +182,19 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
             height: 4,
             xf: Affine::scale(5.0),
             link: Some(LinkInfo::new("/art/red.png")),
+            placement: Default::default(),
+            pixels: None,
+        };
+        children.push(Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(im)))));
+    }
+    if bytes.starts_with(b"red-inks") {
+        d.images.insert("red-inks-image".into(), RED_INKS.clone());
+        let im = vectorcraft_doc::ImageObject {
+            key: "red-inks-image".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(5.0),
+            link: None,
             placement: Default::default(),
             pixels: None,
         };
@@ -1852,6 +1878,110 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
     assert_eq!(placed_document::generation(), generation.wrapping_add(1), "the duplicate request makes the bitmap once");
     assert_eq!(placed_document::scheduled("inline-retry-1"), 0, "the pending request queues no job");
     assert!(!placed_document::pending_for("inline-retry-1"), "the make finishes before the job stops being pending");
+}
+
+/// A bitmap made without the memory for the inks of a CMYK image in its file lacks the image and is
+/// out of date: the next frame asks for it again, and it shows the image once there is memory. The
+/// screen isn't told of one that comes out the same again, so it doesn't draw over and over. A frame
+/// that draws it counts the image as left out, so a raster kept with it is drawn again too.
+#[test]
+fn a_bitmap_without_the_memory_for_an_images_inks_is_made_again() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let d = doc_with("no-inks-1", b"red-inks bitmap");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |scope| placed_document::make_here(p, d.images["no-inks-1"].clone(), 2.0, scope);
+    let generation = placed_document::generation();
+    let state = || (placed_document::scheduled("no-inks-1"), placed_document::generation().wrapping_sub(generation));
+    make(Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    assert_eq!(state(), (0, 1), "a bitmap was made");
+    let during = d.clone();
+    make(Box::new(move |make| {
+        // The bitmap is pending, so this frame only draws the one made before.
+        let before = decode_failures();
+        assert_eq!(&render(&during, true).pixel(30, 30)[..3], &[0, 0, 255], "the page without the image");
+        assert!(DecodeFailures::since(before).no_memory_for_inks(), "the frame lacks the image");
+        vectorcraft_doc::cmyk::with_image_room(1, make);
+    }));
+    assert_eq!(state(), (0, 1), "the same bitmap again");
+    placed_document::make_here_for("no-inks-1");
+    let [r, g, b, _] = render(&d, true).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "the image is drawn: {r} {g} {b}");
+    assert_eq!(state(), (1, 2), "the frame asked for a new bitmap");
+    render(&d, true);
+    assert_eq!(state(), (1, 2), "the bitmap is up to date");
+}
+
+/// A frame that shows another zoom step's bitmap while its own is made counts an image missing from
+/// the one it shows, not from the one it asked for.
+#[test]
+fn a_stand_in_bitmap_without_an_images_inks_counts_as_lacking_it() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let d = doc_with("no-inks-stand-in-1", b"red-inks stand-in");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |step, scope| placed_document::make_here(p, d.images["no-inks-stand-in-1"].clone(), step, scope);
+    make(4.0, Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    let during = d.clone();
+    // The frame draws at step 2, whose bitmap is pending.
+    make(
+        2.0,
+        Box::new(move |make| {
+            let before = decode_failures();
+            assert_eq!(&render(&during, true).pixel(30, 30)[..3], &[0, 0, 255], "step 4's bitmap, without the image");
+            assert!(DecodeFailures::since(before).no_memory_for_inks(), "the frame lacks the image");
+            make();
+        }),
+    );
+    let before = decode_failures();
+    let [r, g, b, _] = render(&d, true).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "the image is drawn: {r} {g} {b}");
+    assert!(!DecodeFailures::since(before).no_memory_for_inks(), "step 4's bitmap isn't shown");
+}
+
+/// Where no worker makes the bitmap, the frame that asks for it makes it on its own thread. An image
+/// missing from that bitmap isn't counted in the frame, which shows another zoom step's bitmap with
+/// the image.
+#[test]
+fn a_bitmap_made_in_the_frame_without_an_images_inks_is_not_counted_in_the_one_shown() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let key = "no-inks-in-frame-1";
+    let d = doc_with(key, b"red-inks in the frame");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    placed_document::make_here(p, d.images[key].clone(), 4.0, Box::new(|make| make()));
+    // The decoded image would let the frame's bitmap draw it without reading its inks.
+    forget_red_inks();
+    placed_document::make_here_for(key);
+    let generation = placed_document::generation();
+    let before = decode_failures();
+    let [r, g, b, _] = vectorcraft_doc::cmyk::with_image_room(1, || render(&d, true)).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "step 4's bitmap, with the image: {r} {g} {b}");
+    assert_eq!(decode_failures(), before, "the bitmap shown lacks no image");
+    assert_eq!((placed_document::scheduled(key), placed_document::generation().wrapping_sub(generation)), (1, 1), "the frame made its own");
+    render(&d, true);
+    assert_eq!(placed_document::scheduled(key), 2, "the one it made lacks the image, so it is made again");
+}
+
+/// Another zoom step's bitmap that lacks an image isn't counted once the frame's own can't be made:
+/// nothing would make either again, so the screen would draw over and over.
+#[test]
+fn a_stand_in_bitmap_without_an_images_inks_settles_when_no_other_can_be_made() {
+    let _serial = serial();
+    settle();
+    forget_red_inks();
+    let d = doc_with("no-inks-stand-in-2", b"red-inks failed stand-in");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |step, scope| placed_document::make_here(p, d.images["no-inks-stand-in-2"].clone(), step, scope);
+    make(4.0, Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(2.0, Box::new(|_| panic!("the job fails")))));
+    assert!(made.is_err() && placed_document::failed_for("no-inks-stand-in-2"));
+    let before = decode_failures();
+    assert_eq!(&render(&d, true).pixel(30, 30)[..3], &[0, 0, 255], "step 4's bitmap, without the image");
+    assert!(!DecodeFailures::since(before).no_memory_for_inks(), "the frame isn't drawn again for nothing");
 }
 
 /// A bitmap asked for again after its drawn inputs become stale is made again before it stops

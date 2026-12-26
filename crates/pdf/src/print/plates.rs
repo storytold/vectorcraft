@@ -11,6 +11,7 @@ use vectorcraft_brush::serde_json::{Value, to_value};
 use vectorcraft_color::cms::{self, Cms, Model, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, visit_node_colors};
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, colorized_shown_key, darken_overprints_except, image_overprints_whole, image_row_draws, is_black_ink,
@@ -18,13 +19,16 @@ use vectorcraft_doc::overprint::{
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
+use vectorcraft_doc::separated::{PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
+use super::depth::{drawn_inline_symbols, drawn_nodes};
 use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
+use crate::PdfError;
 use crate::output::CmykImages;
 
 /// The options of [`super::PrintOutput::inks`] by ink name, the first for a name winning: looked
@@ -794,18 +798,43 @@ impl<'a> Separator<'a> {
     /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
     /// darken so the underlying plate shows through where they have none of this ink.
     pub fn plate(&self, plate: &str) -> Document {
-        self.plate_inner(plate, false)
+        let Ok(document) = self.plate_inner(plate, |_, _, blob| Ok::<_, std::convert::Infallible>(blob.separated()), |_, _| Ok(true));
+        document
     }
 
-    /// Print planning stops between native plane reads and returns no partial document.
-    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
-        cancel::check()?;
-        let document = self.plate_inner(plate, true);
-        cancel::check()?;
+    /// Print planning stops between native plane reads and returns no partial document. It is
+    /// refused when there isn't enough memory for the own plates or the ink amounts of an image that
+    /// it draws ([`DrawnImages`]).
+    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, PdfError> {
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
+        // Both callbacks get the same art for every image of the plate.
+        let drawn = std::cell::OnceCell::new();
+        let no_memory = |art: &Document, key: &str| {
+            let draws = drawn.get_or_init(|| DrawnImages::of(art, self.doc)).contains(key);
+            if draws { Err(PdfError::NoPlateMemory) } else { Ok(false) }
+        };
+        let own_plates = |art: &Document, key: &str, blob: &ImageBlob| match blob.separated_cancellable() {
+            Err(PlatesStopped::Cancelled) => Err(PdfError::Cancelled),
+            Err(PlatesStopped::TooLarge) => no_memory(art, key).map(|_| None),
+            Ok(plates) => Ok(plates),
+        };
+        let document = self.plate_inner(plate, own_plates, no_memory)?;
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
         Ok(document)
     }
 
-    fn plate_inner(&self, plate: &str, cancellable: bool) -> Document {
+    /// [`Self::plate`], with `own_plates` reading the plates an image holds itself, and `no_memory`
+    /// called for an image whose ink amounts there isn't enough memory for: the image is separated from
+    /// its RGB pixels when it returns `true` and stays as it is when it returns `false`. Both get the
+    /// plate's art, in which the opacity masks and colorized images of the layers, symbols and patterns
+    /// already use copies of their images under other keys, and the key the image is stored as. The
+    /// first error of either ends the plate.
+    fn plate_inner<E>(
+        &self,
+        plate: &str,
+        own_plates: impl Fn(&Document, &str, &ImageBlob) -> Result<Option<Arc<Separated>>, E>,
+        no_memory: impl Fn(&Document, &str) -> Result<bool, E>,
+    ) -> Result<Document, E> {
         let mask_brushes = self.mask_brushes.get_or_init(|| MaskBrushes::new(self.doc));
         let source = self.doc;
         let mut d = source.clone();
@@ -861,29 +890,26 @@ impl<'a> Separator<'a> {
             }
             None => p.cmyk,
         };
+        let mut images = std::mem::take(&mut d.images);
         let mut warned = BTreeMap::new();
-        for (key, blob) in &mut d.images {
-            let separated = if cancellable {
-                match blob.separated_cancellable() {
-                    Ok(planes) => planes,
-                    // The wrapper checks cancellation and discards this unfinished document.
-                    Err(_) => return d,
-                }
-            } else {
-                blob.separated()
-            };
-            if let Some(s) = separated {
+        for (key, blob) in &mut images {
+            if let Some(s) = own_plates(&d, key, blob)? {
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }
                 continue;
             }
-            if let Some((inks, warning)) = self.cmyk_images.read(blob) {
-                warned.extend(warning.map(|w| (key.clone(), w)));
-                if let Some(gray) = plate_image(plate, &inks) {
-                    *blob = gray;
+            match self.cmyk_images.read(blob) {
+                Ok(Some((inks, warning))) => {
+                    warned.extend(warning.map(|w| (key.clone(), w)));
+                    if let Some(gray) = plate_image(plate, &inks) {
+                        *blob = gray;
+                    }
+                    continue;
                 }
-                continue;
+                Ok(None) => {}
+                Err(TooLarge) if no_memory(&d, key)? => {}
+                Err(TooLarge) => continue,
             }
             let gray = blob.map_rgb(|[r, g, b]| {
                 let rgb = |v: u8| v as f32 / 255.0;
@@ -894,6 +920,7 @@ impl<'a> Separator<'a> {
                 *blob = gray;
             }
         }
+        d.images = images;
         // The images of layers that don't print and those of masks don't warn: no art names them here.
         if !warned.is_empty() {
             for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art)) {
@@ -910,7 +937,96 @@ impl<'a> Separator<'a> {
         // The separated artwork uses RGB gray values. Masks retain their source colors.
         d.color_mode = ColorMode::Rgb;
         d.brush_plate = Some(self.brush_plate(plate, discard_white, brush_symbols));
-        d
+        Ok(d)
+    }
+}
+
+/// The images that the art of a plate draws in the gray of its ink. Opacity masks and colorized images
+/// draw from the source pixels ([`MaskArt`]), so theirs are left out.
+#[derive(Default)]
+struct DrawnImages {
+    /// The keys of the pixels that image objects show.
+    keys: HashSet<String>,
+    /// The keys of placed documents, without the [`RESOURCE_PREFIX`]es of the files they are placed in.
+    placed: HashSet<String>,
+}
+
+impl DrawnImages {
+    /// The images in the layers of `doc` that draw and in the symbols, patterns and brushes that they
+    /// draw with, at any depth. Hidden objects count only where the writer shows them ([`drawn_nodes`]).
+    /// `source` is the document that `doc` is a plate of, with its images.
+    fn of(doc: &Document, source: &Document) -> Self {
+        let mut found = Self::default();
+        let brushes = BrushLookup::default();
+        let (mut symbols, mut patterns, mut stamps) = (HashSet::new(), HashSet::new(), HashSet::new());
+        // The art to visit, and whether it draws when it is hidden itself, as that of a definition does.
+        let mut pending: Vec<(Arc<Node>, bool)> = doc.layers.iter().map(|n| (n.clone(), false)).collect();
+        while let Some((root, force)) = pending.pop() {
+            for (n, _) in drawn_nodes(doc, &root, (1, force), false) {
+                let (mut instances, mut type_path) = (vec![], &[][..]);
+                match &n.kind {
+                    NodeKind::Image(_) if is_colorized_image(n) && !refuses_colorize(n, &source.images) => {}
+                    NodeKind::Image(im) => {
+                        found.keys.insert(source.shown_image(n, im).key.clone());
+                    }
+                    NodeKind::PlacedDocument(p) => {
+                        found.keys.insert(p.key.clone());
+                        found.placed.insert(p.key.trim_start_matches(RESOURCE_PREFIX).to_owned());
+                    }
+                    NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.as_str()),
+                    NodeKind::Text(t) => {
+                        instances.extend(drawn_inline_symbols(doc, t));
+                        type_path = t.type_path_appearance().map_or(&[][..], |a| a.items.as_slice());
+                    }
+                    _ => {}
+                }
+                for name in instances {
+                    if symbols.insert(name.to_owned())
+                        && let Some(symbol) = doc.symbol(name)
+                    {
+                        pending.push((symbol.art.clone(), true));
+                    }
+                }
+                let rows = || n.appearance.items.iter().chain(type_path).filter(|row| row.visible());
+                for row in rows() {
+                    if let AppearanceItem::Stroke(st) = row
+                        && st.brush.is_some()
+                        && stamps.insert((st.brush_placement.clone(), st.brush.clone()))
+                        && let Some(brush) = brushes.stroke(source, st)
+                    {
+                        pending.extend(brush.art().into_iter().map(|art| (Arc::new(art.clone()), true)));
+                    }
+                }
+                let runs = match &n.kind {
+                    NodeKind::Text(t) => t.runs.as_slice(),
+                    _ => &[],
+                };
+                let paints = rows()
+                    .map(AppearanceItem::paint)
+                    .chain(runs.iter().flat_map(|r| [Some(&r.style.fill), r.style.has_stroke().then_some(&r.style.stroke)]).flatten())
+                    .chain(n.extras().colorize.as_deref())
+                    .chain(n.extras().repeater_color.as_deref())
+                    .chain(override_paints(n));
+                for paint in paints {
+                    if let Paint::Pattern { pattern, .. } = paint
+                        && patterns.insert(pattern.clone())
+                        && let Some(tile) = doc.pattern(pattern)
+                    {
+                        pending.extend(tile.art.iter().map(|art| (art.clone(), true)));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the image stored as `key` draws: one of the art's own, or one of a file it places.
+    fn contains(&self, key: &str) -> bool {
+        let of_file = || {
+            let inside = key.trim_start_matches(RESOURCE_PREFIX);
+            self.placed.iter().any(|file| inside.strip_prefix(file.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        };
+        self.keys.contains(key) || (key.starts_with(RESOURCE_PREFIX) && of_file())
     }
 }
 
