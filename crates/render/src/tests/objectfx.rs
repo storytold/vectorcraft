@@ -694,6 +694,24 @@ fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
     }
 }
 
+/// The shadow of a group's own fill in an envelope draws in a view that holds only the shadow, with
+/// Distort Appearance off and on. The group has no effect other than the one on its fill.
+#[test]
+fn an_envelope_draws_the_shadow_of_the_own_fill_of_a_group_in_it() {
+    let square = live_squares()[0].1.children().unwrap()[0].clone();
+    let mut group = Node::group(NodeId(500), vec![square]);
+    group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let shadow = fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    group.appearance.items[0].effects_mut().push(shadow);
+    for distort in [false, true] {
+        let d = envelope_doc(group.clone(), distort);
+        assert!(lum(render(&d).pixel(70, 30)) < 100, "distort {distort}: the shadow is drawn");
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+        assert!(lum(part.pixel(5, 5)) < 100, "distort {distort}: the shadow is drawn in a view of it alone");
+    }
+}
+
 /// An envelope makes a 4 point square 80 points wide and high, from 20 to 100 points. A zoom Radial
 /// Blur on the square paints past the bent square, farther than it would past the 4 point one, and
 /// draws in a view that holds only that part.
@@ -1106,6 +1124,65 @@ fn an_envelope_moves_a_live_object_in_it_once_by_its_transform_effect() {
                 assert_eq!(lum(img.pixel(30, 30)), WHITE, "{name}, distort {distort}, {output}: not where it was");
             }
         }
+    }
+}
+
+/// The baked document an export writes shows an envelope, a blend and a repeat as the canvas does when
+/// their contents have a geometry effect: the envelope maps the contents from their box without the
+/// effect, and the blend's steps and the repeat's cells come from the paths without it.
+#[test]
+fn a_baked_live_object_is_evaluated_before_the_effects_of_its_contents() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, EnvelopeKind, RepeatKind, RepeatSpec};
+
+    let wide = || fx("distort.transform", json!({"scaleH": 200, "moveH": 8}));
+    let square = |x: f64, side: f64| {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 40.0, x + side, 40.0 + side)), black)
+    };
+    let on_the_object = |mut n: Node| {
+        n.appearance.effects.push(wide());
+        n
+    };
+    let on_its_fill = |mut n: Node| {
+        n.appearance.items[0].effects_mut().push(wide());
+        n
+    };
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let points = [(30.0, 40.0), (50.0, 30.0), (30.0, 60.0), (44.0, 60.0)].map(Point::from).to_vec();
+    let mesh = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+    let circle = EnvelopeKind::TopObject { path: shapes::ellipse(Rect::new(25.0, 35.0, 60.0, 70.0)), corners: None };
+
+    let mut cases = vec![];
+    for (kind_name, kind) in [("warp", warp), ("mesh", mesh), ("top object", circle)] {
+        for distort in [false, true] {
+            for (art_name, art) in [
+                ("a path with an effect", on_the_object(square(30.0, 20.0))),
+                ("a path whose fill has an effect", on_its_fill(square(30.0, 20.0))),
+                ("a group with an effect", on_the_object(Node::group(NodeId(0), vec![Arc::new(square(30.0, 20.0))]))),
+            ] {
+                let mut d = envelope_doc(art, distort);
+                let id = d.layers[0].children().unwrap()[0].id;
+                let NodeKind::Envelope { kind: of_doc, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("an envelope") };
+                **of_doc = kind.clone();
+                cases.push((format!("{kind_name} envelope of {art_name}, distort {distort}"), d));
+            }
+        }
+    }
+    let keys = vec![Arc::new(on_the_object(square(10.0, 10.0))), Arc::new(square(70.0, 20.0))];
+    let blend = NodeKind::Blend { children: keys, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }) };
+    let mut grid = RepeatSpec::grid(vec![Arc::new(on_its_fill(square(15.0, 10.0)))], 20.0, 5.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols) = (1, 2);
+    for (name, kind) in [("blend", blend), ("grid repeat", NodeKind::Repeat(grid))] {
+        cases.push((name.to_string(), doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), kind))));
+    }
+
+    for (name, d) in cases {
+        let canvas = render(&d);
+        assert!(canvas.pixels.as_chunks::<4>().0.iter().filter(|p| lum(**p) < 100).count() > 50, "{name}: the canvas draws the art");
+        let exported = render(&vectorcraft_effects::bake_document(&d).unwrap());
+        let off = differing(&canvas, &exported);
+        assert!(off < 20, "{name}: {off} pixels of the export differ from the canvas");
     }
 }
 

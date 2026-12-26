@@ -62,10 +62,12 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
 pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let resized = resized(file);
     let around = Later::around(file);
-    let corrected = around != Later::NONE && follows_around(&file.read.art);
-    if !(holds_instance(&file.read.art) || resized && holds_sized_effect(&file.read.art) || corrected) {
+    let corrected = around != Later::NONE && follows_around(file.source());
+    if !(holds_instance(file.source()) || resized && holds_sized_effect(file.source()) || corrected) {
         return None;
     }
+    // The file's art is evaluated in the file's coordinates, so its symbols keep their own origin.
+    let _origin = crate::live::Mounted::enter(Vec2::ZERO);
     let host = file.resources(doc);
     let symbols = host.symbol_boxes();
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));
@@ -74,7 +76,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     if around != Later::NONE {
         // The art of these symbols counts as that of the others does.
         if nodes.left() > 0 {
-            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(file, true)) };
+            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(&host, file, true)) };
             live.nodes.restart_with(nodes.left());
             live.outline_in(&mut art, &mut shown.to_vec(), 0);
             nodes.restart_with(live.nodes.left());
@@ -104,8 +106,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
     let around = Later::around(file);
     let resized = resized(file) || around != Later::NONE;
-    let sized = resized && holds_sized_effect(&file.read.art) || around != Later::NONE && follows_around(&file.read.art);
-    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(file, resized)));
+    let sized = resized && holds_sized_effect(file.source()) || around != Later::NONE && follows_around(file.source());
+    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(doc, file, resized)));
     let placed = placed.filter(|(_, symbols)| !symbols.is_empty());
     if !sized && placed.is_none() {
         return None;
@@ -130,8 +132,12 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
-/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art.
-fn placed_symbols(file: &FileArt<'_>, resized: bool) -> HashSet<String> {
+/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. `doc` holds
+/// the symbols of baked art under those names.
+fn placed_symbols(doc: &Document, file: &FileArt<'_>, resized: bool) -> HashSet<String> {
+    if let Some(art) = file.baked {
+        return symbols_to_place(doc, art, resized, file.changes_slices()).into_iter().map(str::to_owned).collect();
+    }
     let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
     let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
@@ -1151,7 +1157,7 @@ fn members_as_art(
             let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
                 crate::take_live_effects(doc, &mut expanded, n, false);
-                if crate::builds_solid(n) {
+                if crate::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
                     expanded.knockout = vectorcraft_doc::Knockout::Off;
                 }
                 expanded
@@ -1198,7 +1204,7 @@ fn holds_placed(n: &Node) -> bool {
 }
 
 /// Whether `n` shows a symbol instance, in its opacity masks included.
-fn holds_instance(n: &Node) -> bool {
+pub(crate) fn holds_instance(n: &Node) -> bool {
     let mut found = false;
     walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
     found

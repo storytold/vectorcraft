@@ -209,13 +209,17 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
 /// What baking has left out on this thread so far, for [`left_out_warnings`].
 #[derive(Clone, Copy)]
 pub(crate) struct LeftOut {
+    /// [`effects::group_effects_left_out`].
     group_effects: u64,
+    /// [`effects::blend_steps_left_out`].
     blend_steps: u64,
+    /// [`effects::files_shown_unbaked`].
+    files: u64,
 }
 
 impl LeftOut {
     pub(crate) fn so_far() -> Self {
-        Self { group_effects: effects::group_effects_left_out(), blend_steps: effects::blend_steps_left_out() }
+        Self { group_effects: effects::group_effects_left_out(), blend_steps: effects::blend_steps_left_out(), files: effects::files_shown_unbaked() }
     }
 
     /// Whether baking has left out the steps of a blend since then.
@@ -238,19 +242,22 @@ impl LeftOut {
     }
 }
 
-/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
-/// `before`, unless one of the warnings `given` says that they can be missing, and
-/// [`effects::BLEND_STEPS_LEFT_OUT`] when it has left a blend to be blended from its baked keys, unless
-/// that is one of `given`.
+/// The warnings for what baking has left out since `before`, without those that the warnings `given`
+/// tell already. [`effects::REPEATER_UNDISTORTED`] when placed files were taken into other art without
+/// the distortion of their Repeaters, which no writer sees, or else
+/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when the effects of a group or layer were left out. And
+/// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys.
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
-    let (mut group_effects, mut blend_steps) = (now.group_effects != before.group_effects, now.blend_steps != before.blend_steps);
+    let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
+    let mut blend_steps = now.blend_steps != before.blend_steps;
     for w in given {
+        undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
         blend_steps &= w != effects::BLEND_STEPS_LEFT_OUT;
     }
-    let group_effects = group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT);
-    group_effects.into_iter().chain(blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT)).collect()
+    let left_out = if undistorted { Some(effects::REPEATER_UNDISTORTED) } else { group_effects.then_some(effects::GROUP_EFFECTS_LEFT_OUT) };
+    left_out.into_iter().chain(blend_steps.then_some(effects::BLEND_STEPS_LEFT_OUT)).collect()
 }
 
 /// Add [`left_out_warnings`] to `warnings`.
@@ -1764,6 +1771,55 @@ mod tests {
     use crate::Session;
 
     include!("../tests/support/cmd/rasterfx/tests.rs");
+
+    /// An export says that Repeaters are not distorted when baking took placed files into other art as
+    /// the files have them, which no writer sees. One such warning is enough.
+    #[test]
+    fn placed_files_taken_into_art_unbaked_are_reported_once() {
+        use std::sync::Arc;
+
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument};
+        use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, expand_live_deep};
+
+        use super::{LeftOut, left_out_warnings};
+
+        let squares = |n| {
+            let square = Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+            Node::group(NodeId(0), vec![square; n])
+        };
+        let p = PlacedDocument {
+            link: LinkInfo::new("squares.vectorcraft"),
+            key: "engine-baked-too-large".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let key = p.key.clone();
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let read = (Document::new(100.0, 100.0), squares(1), Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.images.insert(key.clone(), blob);
+        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        doc.insert(Some(doc.layers[0].id), 0, placed.clone()).unwrap();
+        let mut doc = doc.with_placed_art().into_owned();
+        doc.bake_placed_art(&key, squares(200));
+
+        let before = LeftOut::so_far();
+        let expand = |room| vectorcraft_doc::live::with_generation_budget(room, || expand_live_deep(Some(&doc), &placed));
+        expand(1_000);
+        assert!(left_out_warnings(before, std::iter::empty()).is_empty(), "the baked art fits");
+        expand(150);
+        for (given, want) in
+            [(None, Some(REPEATER_UNDISTORTED)), (Some(GROUP_EFFECTS_LEFT_OUT), Some(REPEATER_UNDISTORTED)), (Some(REPEATER_UNDISTORTED), None)]
+        {
+            assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "after {given:?}");
+        }
+    }
 
     /// Named frames keep their source identity only on the wrapper after raster preparation.
     fn named_raster_type_ids(stage: bool) {

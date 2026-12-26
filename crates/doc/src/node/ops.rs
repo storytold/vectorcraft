@@ -147,9 +147,10 @@ impl Node {
         if three_d(&self.appearance.effects) { self.effects_as_group() } else { self.appearance.effects_on_art() }
     }
 
-    /// Give this group of flat pieces the effects of `from`, the object they are pieces of
-    /// ([`Self::effects_on_pieces`]), marked so that a Pathfinder effect among them combines only
-    /// faces ([`crate::NodeExtras::object_pieces`]).
+    /// Give this group of flat pieces the effects of `from`, the object they are pieces of: all of
+    /// them with a visible 3D effect on the object itself, otherwise the ones that go on its art
+    /// ([`Appearance::effects_on_art`]). The group is marked so that a Pathfinder effect among them
+    /// combines only faces ([`crate::NodeExtras::object_pieces`]).
     pub(crate) fn take_effects_on_pieces(&mut self, from: &Node) {
         self.appearance.effects.clear();
         self.add_effects_on_pieces(from);
@@ -1450,6 +1451,14 @@ impl Node {
     /// where that is `enclosing`.
     pub fn knocks_out(&self, enclosing: bool) -> bool {
         matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.knockout.resolve(enclosing)
+    }
+
+    /// Whether the objects in this node knock each other out, inside a group (or page) where that
+    /// is `enclosing`: as [`Self::knocks_out`] for a group or layer, and by the same rule for the
+    /// steps of a blend. Those of any other object never do
+    /// ([`crate::live::draws_as_one_element`]).
+    pub fn members_knock_out(&self, enclosing: bool) -> bool {
+        self.knocks_out(enclosing) || (matches!(self.kind, NodeKind::Blend { .. }) && self.knockout.resolve(enclosing))
     }
 
     /// A plain group or layer that is neutral to knockout and has no transparency or appearance

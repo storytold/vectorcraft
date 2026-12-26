@@ -2284,7 +2284,7 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = trace_targets(s, p)?;
-    let ids = s.edit("Release Image Trace", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Image Trace", &targets, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
         for g in &targets {
@@ -2318,7 +2318,7 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, LIVE_PATHFINDER_BY_COLOR));
         }
     }
-    let wrap_dropped = s.edit("Expand Image Trace", |d, sel| {
+    let wrap_dropped = s.edit_keeping_template_sources("Expand Image Trace", &targets, |d, sel| {
         let mut wrap_dropped = false;
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;

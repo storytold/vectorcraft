@@ -2232,15 +2232,15 @@ fn member_art_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64)
 /// as their symbols' art from `doc`; a clip group or clipping layer (`n` itself or one among its
 /// members) as the region its clipping path clips to ([`crate::clip::clip_outline`]), so members
 /// it hides add nothing. Images and other symbol instances, also those drawn with their own effects
-/// ([`crate::reshape::is_drawn_image`], [`vectorcraft_doc::NodeExtras::drawn_instance`]), and guides
-/// add nothing. A Repeat
+/// ([`crate::reshape::is_drawn_image`], [`vectorcraft_doc::NodeExtras::drawn_instance`]) or bent by an
+/// envelope ([`vectorcraft_doc::NodeExtras::symbol_art`]), and guides add nothing. A Repeat
 /// counts the Repeats in the art of `doc`'s symbols that its instances show toward its instance
 /// budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     // `live` is the count of placed art that the live objects so far have reached. They share one total,
     // which leaves the areas of the compound shapes between them their own.
     fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>, live: &mut Option<u64>) {
-        if !n.visible || n.extras().drawn_instance || crate::reshape::is_drawn_image(n) {
+        if !n.visible || n.extras().symbol_art || n.extras().drawn_instance || crate::reshape::is_drawn_image(n) {
             return;
         }
         match &n.kind {
@@ -2627,6 +2627,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
 /// Pathfinder effect, whose result those paint, not there either: the art holds the shapes the group
 /// draws and is no Shaper group. The art of a clipping layer whose members a Pathfinder effect
 /// replaces ([`cuts_members`]) does not clip: every piece draws, as without other effects.
+/// `None` as well when the placement work limit refuses the art of its own fills and strokes.
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     evaluate_container_rows(doc, n, paints)
 }
@@ -2703,6 +2704,11 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         let charges = RepeaterCharges::now();
         let mut shapes = sources.map_or_else(Vec::new, |s| member_shapes(doc, &s));
         shapes.extend(member_shapes(doc, &m));
+        // Every fill and stroke paints a copy of each shape, in a group.
+        let rows = m.appearance.items.iter().filter(|i| keep(i)).count();
+        if !vectorcraft_doc::live::reserve_placement_work(|| rows.saturating_mul(shapes.len().saturating_add(1))) {
+            return None;
+        }
         drop_shaper_sources(&mut m);
         let bounds = crate::reshape::clip_bounds(doc, &m);
         charges.take_back();
@@ -3044,6 +3050,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         }
         #[cfg(test)]
         OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
+        let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
         let image = matches!(c.kind, NodeKind::Image(_)) && crate::reshape::has_own_effects_art(c);
         let instance = matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::reshape::has_own_effects_art(c);
         if (image || instance) && (doc.is_none() || instance && instances_stay() || DrawnPlaced::stays(c)) {
@@ -3265,10 +3272,10 @@ pub(crate) fn has_placed_mask(n: &Node) -> bool {
 /// that [`members_as_drawn`] replaces ([`is_undrawn`]), itself or in a linked mask inside it? Hidden
 /// members of the art and unlinked masks inside it do not count; the art's own root draws, shown or
 /// hidden. `false` when `n` itself keeps its own geometry effects past the effects around it (an
-/// object that still has a 3D effect), so that its mask keeps its effects as `n` does. The callers ask
-/// only about the images and symbol instances with effects of their own that take them first
-/// ([`DrawnPlaced::stays`]).
-fn has_undrawn_mask(n: &Node) -> bool {
+/// object that still has a 3D effect), so that its mask keeps its effects as `n` does. The callers that
+/// draw the mask ask only about the images and symbol instances with effects of their own that take them
+/// first ([`DrawnPlaced::stays`]).
+pub(crate) fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
         || crate::has_revolve(n)
@@ -3288,9 +3295,10 @@ fn holds_live(n: &Node) -> bool {
 /// What the art of linked opacity mask `mask` draws: type and live objects outlined and evaluated, with
 /// the own effects of its objects applied ([`members_as_drawn`]). An enabled mask draws the root of its
 /// art whether it is shown or hidden ([`vectorcraft_doc::OpacityMask::drawn_art`]), and the root keeps
-/// its visibility. `None` when the calls running have no more members to visit
-/// ([`DrawnFrame::spent`]) before all of the art is drawn.
+/// its visibility. The art of a disabled mask does not draw ([`crate::HiddenArt`]). `None` when the
+/// calls running have no more members to visit ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Option<Node> {
+    let _hidden = mask.disabled.then(crate::HiddenArt::enter);
     let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
     let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
     let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
@@ -3509,6 +3517,18 @@ impl Drop for PlacedTotal {
     fn drop(&mut self) {
         PLACED_TOTAL.set(false);
     }
+}
+
+/// Restore member work when the expanded art is discarded.
+pub(crate) fn undoing_failed_member_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let drawn = DRAWN.get();
+    let placed = PlacedTotal::placed();
+    let out = three_d::undoing_failed_work(attempt);
+    if out.is_err() {
+        DRAWN.set(drawn);
+        PlacedTotal::restore(placed);
+    }
+    out
 }
 
 /// While it lives, the art that effects make of the symbol instances and images nested in what

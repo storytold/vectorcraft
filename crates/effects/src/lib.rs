@@ -80,12 +80,13 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     BLEND_STEPS_LEFT_OUT, BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers,
-    bake_appearance, bake_art, bake_art_within, bake_copies_again, bake_document, bake_document_before_raster, bake_document_placing_symbols,
+    bake_appearance, bake_art, bake_art_within, bake_container_appearance, bake_copies_again, bake_document, bake_document_before_raster,
+    bake_document_leaving_files, bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks,
     bake_isolated_document, bake_type_appearance, bake_whole_appearance, before_raster, blend_steps_left_out, blends_left_out_since, builds_faces,
-    drawn_patterns, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
-    group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path,
-    settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, type_rows_need_frame,
-    with_copied_anchor_limit, written_anchors,
+    drawn_patterns, expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_with_undistorted_copies, fresh_ids,
+    fresh_ids_with, group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, keeping_failed_outlines, keeping_spot_blends,
+    needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
+    try_bake_appearance, type_rows_need_frame, with_copied_anchor_limit, written_anchors,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -108,10 +109,10 @@ pub use group::{
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    GROUP_PAINT_LEFT_OUT, bake_clip_appearance, expand_knockout_blend_mounted, expand_live, expand_live_deep, expand_live_deep_for_drawing,
-    expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing, expand_painted, expanded_clipping_live_group, expanded_live_group,
-    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object,
-    paint_groups_charged, paint_groups_charged_where, text_outliner,
+    GROUP_PAINT_LEFT_OUT, bake_clip_appearance, expand_knockout_blend_mounted, expand_live, expand_live_counted, expand_live_deep,
+    expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing, expand_painted,
+    expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with,
+    expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, without_carried_marks, without_outer_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
@@ -124,6 +125,7 @@ pub use raster::{
     pin_transforms, placed_outline, raster_effects, raster_effects_draw, raster_effects_of, raster_fx_below, rasterize_stage, stage_maps, staged,
     valid_stored_raster_effects, white_image_outline, without_geometry,
 };
+pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,

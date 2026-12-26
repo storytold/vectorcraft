@@ -495,10 +495,10 @@ impl<'a> Writer<'a> {
                 if self.nest < MAX_NEST {
                     let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
                     let written = vectorcraft_effects::WrittenArt { hidden, clear: false, masks: false, nested: true };
-                    if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    let (g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, || self.live_art(n));
+                    if undistorted {
                         self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                     }
-                    let g = self.live_art(n);
                     self.nest += 1;
                     if let Some(children) = g.children() {
                         self.group(children, false, locked);

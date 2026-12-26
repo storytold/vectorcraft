@@ -456,8 +456,7 @@ impl<'a> Scene<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
-                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = self.live_art(n);
+                let (g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, || self.live_art(n));
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }

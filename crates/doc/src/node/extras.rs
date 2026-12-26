@@ -138,6 +138,11 @@ pub struct NodeExtras {
     /// While an effect runs on the art of a group: the effect left this object as it was, with all in
     /// it, for example past the limits on the art. The run takes the mark off. Documents do not save it.
     pub kept_shape: bool,
+    /// While a Pathfinder operation or an effect makes the art that an envelope bends: this group is
+    /// the flat art of a symbol instance in perspective, which is drawn through this map
+    /// ([`Node::projection`]). The envelope draws the art through the map before it bends it, and
+    /// clears the mark. Documents do not save it.
+    pub flat_of: Option<Box<craft_geom::Homography>>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -338,6 +343,11 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
+    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
+    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
+    /// mark.
+    pub symbol_art: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
     /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
     /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
@@ -399,6 +409,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     measured_by_last: false,
     inside_symbols: None,
     kept_shape: false,
+    flat_of: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,
@@ -460,6 +471,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    symbol_art: false,
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,

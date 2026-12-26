@@ -1,5 +1,9 @@
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
+
+use craft_geom::Homography;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
@@ -47,6 +51,9 @@ pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any
 /// A value held while art that does not draw is evaluated (see [`Hooks::enter_hidden`]).
 pub type EnterHiddenHook<'a> = &'a dyn Fn() -> Box<dyn std::any::Any>;
 
+/// Whether the outline hooks draw an object on its plane already (see [`Hooks::on_plane`]).
+pub type OnPlaneHook<'a> = &'a dyn Fn(&Node, bool) -> bool;
+
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
@@ -61,16 +68,17 @@ pub struct Hooks<'a> {
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing and
     /// a placed document gives its frame instead of its art.
     pub clipping: bool,
-    /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
-    /// when it has none to bake).
+    /// Distort Appearance: a path's strokes and geometry effects baked into filled art, or a
+    /// group's or layer's geometry effects, Pathfinder effects, fills and strokes into art its
+    /// members make, whose own strokes are baked in turn (`None` when it has none to bake).
     pub appearance: Outliner<'a>,
     /// Distort Appearance for the pieces of type's glyph outlines: their geometry effects baked
     /// as [`Hooks::appearance`] bakes them, their strokes left as strokes, which then paint along
     /// the bent outlines at their own weight (#6644). `None` when a piece has nothing to bake, and
     /// without this hook nothing in type's outlines is baked.
     pub type_appearance: Outliner<'a>,
-    /// Distort Appearance for a clipping path: bake geometry effects into the shape it clips to,
-    /// whether or not it paints, and keep its fills and strokes.
+    /// Distort Appearance for a clipping path of any kind: bake geometry effects into the shape it
+    /// clips to, whether or not it paints, and keep a path's fills and strokes.
     pub clip_appearance: Outliner<'a>,
     /// A live object that supplies a clip region in the art that [`expand_deep_hooks`] evaluates, as
     /// a path of that region with the object's own geometry effects and those in its source applied
@@ -115,7 +123,8 @@ pub struct Hooks<'a> {
     /// For [`expand_deep_hooks`] and [`expand_deep_mounted_hooks`]: whether the members of the group
     /// around the object knock each other out. Each live object then becomes one element of the group
     /// around it, as the canvas draws it: a blend object's group knocks out where its steps do, and
-    /// the group of any other live object does not. `None` keeps the objects' knockout settings.
+    /// the group of any other live object does not. `None` keeps the setting of a blend object, and
+    /// gives the group of any other live object the one of [`group_knockout`].
     pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
@@ -153,6 +162,18 @@ pub struct Hooks<'a> {
     /// that is disabled or masks such an object. What it
     /// returns is dropped once that art is evaluated.
     pub enter_hidden: Option<EnterHiddenHook<'a>>,
+    /// Do the outline hooks give the art of this type or symbol instance in perspective as the page
+    /// shows it: drawn on its plane ([`Node::projection`]) already, or of an object that draws without
+    /// its perspective? The flag is set for art that supplies a clipping region. An envelope draws all
+    /// other art on its plane before it bends it, and the art of every object without this hook.
+    pub on_plane: Option<OnPlaneHook<'a>>,
+    /// A path or compound path in flat art with the fills and strokes that their own effects make
+    /// objects of (Transform effects that move patterns or scale strokes among them) as those objects,
+    /// before an envelope draws it on its plane. `None` when it stays one object.
+    pub item_pieces: Outliner<'a>,
+    /// Distort Appearance: the group of [`Self::item_pieces`], drawn on the plane, with the geometry
+    /// effects of the object baked into it. `None` when it has none to bake.
+    pub piece_group_effects: Outliner<'a>,
     /// The anchors of art that a repeat or blend is about to copy, for a caller that evaluates more
     /// than the live objects in the copies, such as the symbol instances. Without this hook, the live
     /// objects alone are evaluated to count them ([`copy_anchors`]).
@@ -250,6 +271,102 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 /// the rest is left as it is: a file can make a symbol contain itself.
 pub const MAX_HOOK_DEPTH: u32 = 16;
 
+/// The perspective plane that flat art of type or a symbol instance is drawn on before an envelope
+/// bends it.
+#[derive(Clone, Copy)]
+pub(super) struct Plane {
+    /// From the flat art to the page, through the planes of the instances around it too.
+    map: Homography,
+    /// Longest piece a segment of the flat art is cut into before mapping.
+    piece: f64,
+}
+
+impl Plane {
+    /// The plane `own` of an object whose flat art is `art`, inside art on the plane `around`. An
+    /// object whose two maps do not make one together keeps its own.
+    fn of(own: Homography, art: &Node, around: Option<Self>) -> Self {
+        let map = around.and_then(|p| p.map.checked_then_after(&own)).and_then(|map| Homography::from_array(map.to_array())).unwrap_or(own);
+        Self { map, piece: art.geometric_bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25)) }
+    }
+
+    /// Mark `n`, flat art on this plane, as such ([`crate::NodeExtras::flat_of`]), for a group on the page.
+    fn mark(&self, n: &mut Node) {
+        let map = n.extras().flat_of.as_deref().map_or(self.map, |own| Self::of(*own, n, Some(*self)).map);
+        n.extras_mut().flat_of = Some(Box::new(map));
+    }
+
+    /// Where the plane has `p`. A point past its horizon stays where it is.
+    fn at(&self, p: Point) -> Point {
+        self.map.apply(p).unwrap_or(p)
+    }
+
+    /// Where the plane has the triangle `t`, whose sides stay straight. `None` with a corner past the
+    /// horizon.
+    fn triangle(&self, t: [Point; 3]) -> Option<[Point; 3]> {
+        let [a, b, c] = t.map(|p| self.map.apply(p));
+        Some([a?, b?, c?])
+    }
+
+    /// `n` drawn on this plane, without its opacity mask, when it is a path, compound path, gradient
+    /// mesh or image. `None` for an object that is drawn by drawing its members or its art. A gradient
+    /// that `n` fits to its box fits the box of what it becomes, turned as the plane turns it, so it
+    /// goes with the art through effects and envelopes.
+    fn draw(&self, n: &Node) -> Option<Node> {
+        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Mesh(_) | NodeKind::Image(_)) {
+            return None;
+        }
+        let mut out = n.clone();
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            out.pin_gradients();
+            out.appearance.warp_gradients(&|p| self.map.affine_at(p).unwrap_or(Affine::IDENTITY));
+            out.appearance.refit_gradients_of(&n.appearance);
+        }
+        self.move_shape(&mut out);
+        Some(out)
+    }
+
+    /// Draw the shape of `n` on this plane: its path or those of its contours, its points or its corners.
+    fn move_shape(&self, n: &mut Node) {
+        match &mut n.kind {
+            NodeKind::Path { path, live, .. } => {
+                *path = map_nonlinear(path, self.piece, |p| self.at(p));
+                *live = None;
+            }
+            NodeKind::Compound { children, .. } => children.iter_mut().for_each(|c| self.move_shape(Arc::make_mut(c))),
+            NodeKind::Mesh(m) => m.map(&|p| self.at(p)),
+            // An image with a corner past the horizon keeps its place.
+            NodeKind::Image(_) => {
+                if let Some([Some(a), Some(b), Some(c), Some(d)]) = n.image_corners().map(|q| q.map(|p| self.map.apply(p))) {
+                    let _ = n.set_image_corners([a, b, c, d]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Draw `n`, a path, a compound path or a group of them, on this plane.
+    fn draw_pieces(&self, n: &mut Node) {
+        if let Some(drawn) = self.draw(n) {
+            *n = drawn;
+        } else {
+            n.children_mut().into_iter().flatten().for_each(|c| self.draw_pieces(Arc::make_mut(c)));
+        }
+    }
+
+    /// Clip group `n`, flat art on this plane, as a group on the page: its clipping path, or the pieces
+    /// that is made of ([`crate::NodeExtras::clip_pieces`]), drawn on the plane, so that geometry
+    /// effects reshape its region and its paint alike, and the art it clips still flat ([`Self::mark`]).
+    fn with_drawn_clip(&self, n: &Node) -> Node {
+        let mut out = n.clone();
+        for (index, c) in out.children_mut().into_iter().flatten().enumerate() {
+            let c = Arc::make_mut(c);
+            let drawn = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || c.extras().clip_pieces;
+            if index == 0 && drawn { self.draw_pieces(c) } else { self.mark(c) }
+        }
+        out
+    }
+}
+
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]
 pub(super) struct Warper<'a> {
@@ -262,18 +379,19 @@ pub(super) struct Warper<'a> {
     pub(super) cells: usize,
     /// The corners of the triangle that clips the image piece ([`warp_piece_corners`]) whose art is
     /// being mapped, before the bend: an image in it is cut only where it reaches into the box of the
-    /// triangle in its pixels. `None` also when an effect between the clip and the art can show more
-    /// of it.
+    /// triangle in its pixels. They are where the art is: flat with [`Self::plane`], else on the page.
+    /// `None` also when an effect between the clip and the art can show more of it.
     pub(super) shown: Option<[Point; 3]>,
     pub(super) hooks: Hooks<'a>,
     pub(super) options: EnvelopeOptions,
     /// How many hooks the art being mapped came through.
     pub(super) depth: u32,
     /// Are groups marked as type's glyph outlines ([`crate::NodeExtras::type_outlines`]) in the art
-    /// being mapped type that live evaluation outlined: the type of the envelope's contents, or of
-    /// a live object in them, such as an envelope inside the envelope? Their strokes then paint
-    /// along the bent outlines at their own weight (#6644). Groups so marked in the contents as
-    /// they are, art an earlier Expand made of type, are plain art.
+    /// being mapped type that live evaluation outlined: the type of the envelope's contents, of a
+    /// live object in them, such as an envelope inside the envelope, or of a group or layer whose
+    /// appearance [`Hooks::appearance`] baked? Their strokes then paint along the bent outlines at
+    /// their own weight (#6644). Groups so marked in the contents as they are, art an earlier
+    /// Expand made of type, are plain art.
     pub(super) type_outlines: bool,
     /// Reservations made by the expansion or hook whose result the envelope is mapping.
     pub(super) prepaid: Option<&'a Cell<usize>>,
@@ -283,6 +401,15 @@ pub(super) struct Warper<'a> {
     pub(super) scope: MaskScope,
     /// What the art being mapped has to do with the tiles of a pattern fill.
     pub(super) tiles: Tiles,
+    /// Is the art being mapped a member of a knockout group in the envelope's contents?
+    pub(super) knocks_out: bool,
+    /// The plane the art being mapped is drawn on first. `None` for art that is on the page.
+    pub(super) plane: Option<Plane>,
+    /// The plane of the opacity mask of the object being mapped, when the mask bends with it. The mask
+    /// of type or a symbol instance is outside the plane of its art.
+    pub(super) mask_plane: Option<Plane>,
+    /// The plane of the masks of the object's members, when the members are on the page.
+    pub(super) member_mask_plane: Option<Plane>,
 }
 
 /// How far Distort Pattern Fills is with the art being mapped: it evaluates a tile's art where the
@@ -334,12 +461,20 @@ impl Warper<'_> {
         let hooks = Hooks { appearance, ..self.hooks };
         let (scope, tiles) = (MaskScope::TILE, Tiles::Evaluate(placed));
         let hidden = self.hidden || hooks.skips(art) || (hooks.reserve.is_some() && !art.visible);
-        map_node(art, &Warper { shown: None, hooks, options, type_outlines: false, prepaid: None, hidden, scope, tiles, ..*self })
+        // The art is flat where the pattern stores it, on none of the planes of the object it fills.
+        let tile = Warper { knocks_out: false, plane: None, mask_plane: None, member_mask_plane: None, ..*self };
+        map_node(art, &Warper { shown: None, hooks, options, type_outlines: false, prepaid: None, hidden, scope, tiles, ..tile })
     }
 
     /// This warper one hook deeper (`None` past [`MAX_HOOK_DEPTH`]).
     fn deeper(&self) -> Option<Self> {
         (self.depth < MAX_HOOK_DEPTH).then_some(Self { depth: self.depth + 1, ..*self })
+    }
+
+    /// This warper for art that [`Self::plane`] has drawn on the page, whose members' masks are still
+    /// flat, without the flat triangle of [`Self::shown`].
+    fn on_page(&self) -> Self {
+        Self { plane: None, member_mask_plane: self.plane, shown: None, ..*self }
     }
 
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
@@ -471,11 +606,12 @@ fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
     !items.is_empty() && piece.path_data().is_some() && painted.len() == items.len() && painted.iter().zip(items).all(|(a, b)| same(a, b))
 }
 
-/// Give `to`, the group of the flat pieces of `from`, the effects of `from`
-/// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
+/// Give `to`, the group of the flat pieces of `from`, the effects of `from`: all of them with a
+/// visible 3D effect on `from` itself, otherwise the ones that go on its art. A Pathfinder effect
+/// never combines the flat pieces. With a 3D effect only on a fill or stroke of `from`, each piece
 /// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
 /// those pieces and combine the faces of each.
-fn dress_pieces(from: &Node, to: &mut Node) {
+pub fn dress_pieces(from: &Node, to: &mut Node) {
     to.take_effects_on_pieces(from);
     if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
         let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
@@ -500,18 +636,141 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
     }
 }
 
-/// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
-/// with `n`'s own effects that go on its pieces ([`Node::add_effects_on_pieces`]), which run on the
-/// bent art as those of type and symbol instances do ([`carry_look`]). They follow the distortion
-/// effects that a Repeater's group keeps from its boundary. In a clipping path they reshape the region
-/// it clips to, and the frame that a placed document clips by has them already.
+/// The plain art of `n`, a live object or placed document that an envelope bends
+/// ([`expanded_group_hooks`]), with `n`'s own effects that go on its pieces
+/// ([`Node::add_effects_on_pieces`]), which apply as those of type and symbol instances do
+/// ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
+/// boundary. The crossed box that Outline mode shows for a placed document draws flat, so its 3D
+/// effects are left out there ([`crate::placed_document::Crossed`]). In a clipping path they reshape
+/// the region it clips to, and the frame that a placed document clips by has them already.
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     let framed = hooks.clipping && matches!(n.kind, NodeKind::PlacedDocument(_));
     if !framed && !n.appearance.effects.is_empty() {
         group.add_effects_on_pieces(n);
+        if matches!(n.kind, NodeKind::PlacedDocument(_)) && crate::placed_document::crossed() {
+            group.appearance.effects.retain(|e| !e.id.starts_with("threeD."));
+        }
     }
     group
+}
+
+/// The marked glyph outlines of type in some art and in the art of the symbols it shows, by the ids
+/// of the document they come from. An id names one object only within its own document, so each
+/// placed document has its own.
+#[derive(Default)]
+struct OutlineMarks {
+    /// The ids of the groups marked as type's glyph outlines.
+    stored: HashSet<NodeId>,
+    /// The ids of the type.
+    live: HashSet<NodeId>,
+    /// The marks in the art of each placed document, by the id of the object that places it.
+    placed: HashMap<NodeId, Rc<OutlineMarks>>,
+    /// All of these together, when there are placed documents, for the art of an object without an
+    /// id, such as a step of a blend: nothing tells which document it came from.
+    generated: Option<Rc<OutlineMarks>>,
+}
+
+/// A placed document, under the key it has in the document that shows it, and its file's resources.
+type InFile<'a> = Option<(&'a crate::PlacedDocument, &'a crate::Document)>;
+
+impl OutlineMarks {
+    /// The marks in `n`, art of `doc` or of the file `within` that `doc` shows. `files` has those of
+    /// the placed documents read already, by their keys, and none for one that is being read.
+    fn of(n: &Node, doc: Option<&crate::Document>, within: InFile, files: &mut HashMap<String, Rc<Self>>) -> Self {
+        let mut marks = Self::default();
+        marks.add(n, doc, within, &mut HashSet::new(), files);
+        marks.stored.retain(|id| !marks.live.contains(id));
+        if !marks.placed.is_empty() {
+            let mut all = Self { stored: marks.stored.clone(), placed: marks.placed.clone(), ..Self::default() };
+            for file in marks.placed.values() {
+                all.stored.extend(&file.stored);
+                for (id, inner) in &file.placed {
+                    all.placed.entry(*id).or_insert_with(|| Rc::clone(inner));
+                }
+            }
+            // An id that is type's in one of them keeps the mark, so that its strokes keep their weight.
+            let typed = |id: &NodeId| marks.live.contains(id) || marks.placed.values().any(|file| file.live.contains(id));
+            all.stored.retain(|id| !typed(id));
+            marks.generated = Some(Rc::new(all));
+        }
+        marks
+    }
+
+    /// Add those in `n` and in the symbols it shows. `seen` has the names of the symbols added.
+    fn add(&mut self, n: &Node, doc: Option<&crate::Document>, within: InFile, seen: &mut HashSet<String>, files: &mut HashMap<String, Rc<Self>>) {
+        let (mut instances, mut placed) = (vec![], vec![]);
+        crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+            NodeKind::Text(_) => {
+                self.live.insert(c.id);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer)))),
+            _ if c.extras().type_outlines => {
+                self.stored.insert(c.id);
+            }
+            _ => {}
+        });
+        let symbols = within.map(|(_, file)| file).or(doc);
+        for name in instances {
+            if let Some(symbol) = symbols.and_then(|d| d.symbols.iter().find(|s| s.name == name))
+                && seen.insert(name)
+            {
+                self.add(&symbol.art, doc, within, seen, files);
+            }
+        }
+        for (id, p) in placed {
+            let marks = match files.get(&p.key) {
+                Some(marks) => Rc::clone(marks),
+                None => {
+                    let (Some(read), _) = p.art_read(doc) else { continue };
+                    files.insert(p.key.clone(), Rc::default());
+                    let marks = Rc::new(Self::of(&read.art, doc, Some((&p, &read.doc)), files));
+                    files.insert(p.key.clone(), Rc::clone(&marks));
+                    marks
+                }
+            };
+            if !(marks.is_empty() && marks.live.is_empty()) {
+                self.placed.insert(id, marks);
+            }
+        }
+    }
+
+    /// Are there no marked outlines?
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty() && self.placed.values().all(|file| file.is_empty())
+    }
+
+    /// Take the marks off the groups in `art` that had them. `placed` is the id of the object whose
+    /// placed document has these marks, when `art` is directly in the group of its art: the root of
+    /// the file's art has that id as well.
+    fn remove_from(&self, art: &mut Node, placed: Option<NodeId>) {
+        let (marks, placed) = match self.placed.get(&art.id) {
+            Some(file) if placed != Some(art.id) => (&**file, Some(art.id)),
+            _ => (self.generated.as_deref().filter(|_| art.id == NodeId(0)).unwrap_or(self), None),
+        };
+        if art.extras().type_outlines && marks.stored.contains(&art.id) {
+            art.extras_mut().type_outlines = false;
+        }
+        if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            // The mask of a placed document is art of the document that places it.
+            self.remove_from(Arc::make_mut(&mut mask.art), None);
+        }
+        for c in art.children_mut().into_iter().flatten() {
+            marks.remove_from(Arc::make_mut(c), placed);
+        }
+    }
+}
+
+/// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
+/// `art`, made of group, layer, symbol instance or placed document `n`, that marked groups in `n`
+/// became, or those in the art of the symbols and placed documents it shows: an earlier Expand made
+/// those of type. The outlines that making `art` gave live type keep theirs.
+fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut Node) {
+    let marks = OutlineMarks::of(n, symbols, None, &mut HashMap::new());
+    if !marks.is_empty() {
+        marks.remove_from(art, None);
+    }
 }
 
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
@@ -520,9 +779,58 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     // The art generated from `n` below bends in the scope of `n`.
     let w = &Warper { scope: w.scope.at(n), ..*w };
+    // Flat art that stands for an instance in perspective is on the instance's plane. The art made
+    // from it below is on that plane too, without the mark.
+    let flat = n.extras().flat_of.as_deref().map(|own| {
+        let mut art = n.clone();
+        art.extras_mut().flat_of = None;
+        (art, Warper { plane: Some(Plane::of(*own, n, w.plane)), shown: None, ..*w })
+    });
+    let (n, w) = flat.as_ref().map_or((n, w), |(art, w)| (art, w));
+    // The effects of fills and strokes that make objects of them run on the plane, as on the page.
+    let before = PlacementBudget::left();
+    if let Some(plane) = &w.plane
+        && !(w.hidden || w.hooks.clipping || w.hooks.skips(n))
+        && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && let Some(d) = w.deeper()
+        && let Some(mut pieces) = w.hooks.item_pieces.and_then(|h| h(n))
+    {
+        let mut d = d;
+        // The object's own effects run on what the plane draws, and bend with it.
+        if w.options.distort_appearance
+            && let Some(bake) = w.hooks.piece_group_effects
+        {
+            plane.draw_pieces(&mut pieces);
+            // The solid that a 3D effect builds comes between the geometry effects around it. Without
+            // one, they all reshape the flat pieces.
+            let solid = w.hooks.appearance.and_then(|h| h(&pieces));
+            pieces = solid.or_else(|| bake(&pieces)).unwrap_or(pieces);
+            d = d.on_page();
+        }
+        let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
+        let _charging = RepeaterCharging::enter(n);
+        return if Generating::charge_unplaced(added) { d.map_generated(&pieces, before) } else { None };
+    }
+    // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
+    // the envelope bends it, as the page shows it.
+    // The plane takes the triangle that clips an image piece along with the image.
+    let drawn = w.plane.and_then(|plane| {
+        let shown = w.shown.and_then(|corners| plane.triangle(corners));
+        Some((plane.draw(n)?, Warper { shown, ..w.on_page() }))
+    });
+    let (n, w) = drawn.as_ref().map_or((n, w), |(drawn, on_page)| (drawn, on_page));
     if w.hidden {
         return map_plain_node(n, w);
     }
+    let settled;
+    let n = match group_knockout(n, w.knocks_out) {
+        knockout if knockout != n.knockout => {
+            settled = Node { knockout, ..n.clone() };
+            &settled
+        }
+        _ => n,
+    };
+    // This goes by the address of `n`, so it takes the object that is expanded below.
     let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
@@ -566,10 +874,12 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return w.map_separated(n, &separated);
     }
     // A bent stroke outline or pattern tile in the clipping path itself would change its region.
-    if w.clip_paint_bends(n)
-        && let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n))
-    {
-        return w.map_separated(n, &separated);
+    if w.clip_paint_bends(n) {
+        let drawn = w.plane.map(|plane| (plane.with_drawn_clip(n), w.on_page()));
+        let (n, w) = drawn.as_ref().map_or((n, w), |(n, w)| (n, w));
+        if let Some(separated) = w.hooks.separate_clip_paint.and_then(|h| h(n)) {
+            return w.map_separated(n, &separated);
+        }
     }
     let deeper = w.deeper();
     // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
@@ -578,9 +888,31 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.options.distort_appearance
         && w.tiles != Tiles::Bend
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
+        && let Some(bake) = w.hooks.appearance
     {
-        return d.map_generated(&o, before);
+        // The hook draws the art of a group on the plane when it makes a solid of it. The other art it
+        // makes of a group is flat and marked as the group is. What it makes of a path is on the plane,
+        // as the path was above.
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
+        let flat = w.plane.filter(|_| effects && container).map(|plane| {
+            let mut n = n.clone();
+            plane.mark(&mut n);
+            n
+        });
+        if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
+            // The pieces of a path have copies of its own mask. The masks in a solid drawn on the plane
+            // are on it already.
+            let (plane, member_mask_plane, shown) = if flat.is_some() { (None, None, None) } else { (d.plane, d.mask_plane, d.shown) };
+            let d = Warper { plane, member_mask_plane, shown, ..*d };
+            // Baking a group or layer outlines the type in it, whose strokes keep their own weight
+            // (#6644). Outlines already in its members are plain art.
+            if !d.type_outlines && container {
+                unmark_stored_outlines(n, w.hooks.symbols, &mut o);
+                return Warper { type_outlines: true, ..d }.map_generated(&o, before);
+            }
+            return d.map_generated(&o, before);
+        }
     }
     if PlacementBudget::refused() {
         return None;
@@ -592,7 +924,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles, &|art, placed| d.tile_art(art, placed)))
     {
         let options = EnvelopeOptions { distort_pattern_fills: false, ..d.options };
-        let inner = Warper { options, tiles: Tiles::Around, ..*d };
+        // The tiles lie over the object on the page, with any masks of their own.
+        let inner = Warper { options, tiles: Tiles::Around, member_mask_plane: None, ..*d };
         return inner.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -613,8 +946,15 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 // An instance of a symbol in that symbol's own art bends without end, so it is left
                 // out, as the canvas leaves it out.
                 let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
-                let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
-                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
+                let Some(mut o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
+                if d.type_outlines && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    unmark_stored_outlines(n, w.hooks.symbols, &mut o);
+                }
+                let region = w.hooks.clipping && !w.hooks.clipped_art;
+                let own = n.projection().filter(|_| !w.hooks.on_plane.is_some_and(|on_plane| on_plane(n, region)));
+                let plane = own.map(|own| Plane::of(own, &o, w.plane)).or(w.plane);
+                let type_outlines = d.type_outlines || matches!(n.kind, NodeKind::Text(_));
+                let d = Warper { type_outlines, plane, member_mask_plane: None, shown: None, ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
         }
@@ -628,7 +968,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 }
                 return map_plain_node(&kept, w);
             }
-            return Warper { hooks, ..*w }.map_generated(&expanded_member(n, hooks), before);
+            let mut art = expanded_member(n, hooks);
+            if w.type_outlines {
+                unmark_stored_outlines(n, hooks.symbols, &mut art);
+            }
+            return Warper { hooks, ..*w }.map_generated(&art, before);
         }
         _ => {}
     }
@@ -680,8 +1024,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        let mapped = map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, tiles: w.tiles.mask(), ..*w })?;
-        m.art = Arc::new(Node { visible, ..mapped });
+        let (scope, plane, tiles) = (w.scope.mask_art(), w.mask_plane, w.tiles.mask());
+        let mask = Warper { hidden, hooks, scope, shown: None, tiles, knocks_out: false, plane, member_mask_plane: None, ..*w };
+        m.art = Arc::new(Node { visible, ..map_node(&art, &mask)? });
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
@@ -713,12 +1058,14 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
             let clips = n.clips();
+            let mask_plane = w.plane.or(w.member_mask_plane);
             let piece_clip = n.children().filter(|_| clips && n.extras().warp_piece).and_then(|c| c.first());
             // An effect on the clip, or on what it clips, can show the image outside the clip.
             let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
             // In a clipping path, a clip group gives only its first member's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            let knocks_out = n.knocks_out(w.knocks_out);
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
@@ -730,7 +1077,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 let type_outlines = w.type_outlines || tiles == Tiles::Bend;
                 // The masks in a tile, unlinked ones too, were placed with it and bend with it.
                 let scope = if tiles == Tiles::Bend { MaskScope::TILE } else { w.scope };
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, tiles, type_outlines, scope, ..*w })?);
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, tiles, type_outlines, scope, knocks_out, mask_plane, ..*w })?);
             }
         }
         NodeKind::Mesh(m) if in_tile.is_none() => {
@@ -789,15 +1136,21 @@ fn warp_image(n: &Node, im: &ImageObject, w: &Warper) -> Node {
 type Cells = (Range<usize>, Range<usize>);
 
 /// The cells of image `n` (`im`), cut into `k`² cells, that reach into the box, in its pixels, of
-/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image is
-/// distorted ([`Node::image_quad`]) or its placement has no inverse.
+/// `shown`, a triangle of the page before the warp. `None`, for all of them, when the image's
+/// placement or distortion ([`Node::image_map`]) has no inverse or does not reach a corner of `shown`.
 fn cells_in(n: &Node, im: &ImageObject, k: usize, shown: [Point; 3]) -> Option<Cells> {
-    let det = im.xf.determinant();
-    if n.is_distorted_image() || !det.is_finite() || det == 0.0 {
-        return None;
-    }
-    let to_pixels = im.xf.inverse();
-    let [p, q, r] = shown.map(|p| to_pixels * p);
+    let [p, q, r] = if n.is_distorted_image() {
+        let to_pixels = n.image_map()?.inverse()?;
+        let [p, q, r] = shown.map(|p| to_pixels.apply(p));
+        [p?, q?, r?]
+    } else {
+        let det = im.xf.determinant();
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
+        let to_pixels = im.xf.inverse();
+        shown.map(|p| to_pixels * p)
+    };
     let b = Rect::from_points(p, q).union_pt(r);
     if !b.is_finite() {
         return None;
@@ -1201,6 +1554,21 @@ pub fn is_live(n: &Node) -> bool {
     )
 }
 
+/// Is this a live object whose parts never knock each other out, whatever its Knockout Group and
+/// the group around it: an envelope, a gradient mesh, a repeat, a placed document or an Intertwine
+/// group? The steps of a blend do as its setting says ([`Node::members_knock_out`]).
+pub fn draws_as_one_element(n: &Node) -> bool {
+    is_live(n) && !matches!(n.kind, NodeKind::Blend { .. })
+}
+
+/// The Knockout Group that a group taking the place of live object `n` needs to draw as `n` does.
+/// `enclosing` is whether the objects around `n` knock each other out. The parts of an object that
+/// [`draws_as_one_element`] never do, so On becomes Off, and so does Neutral when it would take on
+/// the setting of a knockout group around it. A blend keeps its setting.
+pub fn group_knockout(n: &Node, enclosing: bool) -> crate::Knockout {
+    if draws_as_one_element(n) && n.knockout.resolve(enclosing) { crate::Knockout::Off } else { n.knockout }
+}
+
 /// Is this drawn and written as evaluated art: a live object ([`is_live`]) or a distorted image
 /// ([`Node::image_quad`]), whose art is [`crate::image_quad::distorted_art`]. Effects and
 /// container paint treat a distorted image as an image, not as live art.
@@ -1274,7 +1642,8 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
     if !reserve(0) {
         return vec![];
     }
-    match &n.kind {
+    let left_out = LEFT_OUT.get();
+    let expand = || match &n.kind {
         NodeKind::Blend { children, spec } => {
             let mut counted = None;
             if let Some(charge) = hooks.reserve {
@@ -1340,7 +1709,13 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             crate::image_quad::distorted_art_budgeted(n, density, hooks.reserve).into_iter().collect()
         }
         _ => vec![n.clone()],
+    };
+    let art: Vec<Node> = expand();
+    // Art refused in a member can leave the whole object out, as in an envelope.
+    if art.is_empty() && LEFT_OUT.get() != left_out {
+        left_out_since(left_out, n, hooks);
     }
+    art
 }
 
 /// The most objects that may be evaluated to count the anchors of the copies of one live object
@@ -1477,12 +1852,13 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 /// thread keeps its own budgets and its count of refusals, and its room for copies
 /// ([`super::with_copy_room`]) neither limits the measured art nor is taken by it.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
-    let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
+    let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
     let budget = PlacementBudget::enter(limit, true);
     let art = super::without_copy_room(|| expand_deep(n, outline));
     let over = PlacementBudget::refused();
     drop(budget);
     GENERATED_LEFT.set(left);
+    LEFT_OUT.set(left_out);
     let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
     (!over && !refused).then_some(art)
 }
@@ -1569,7 +1945,8 @@ fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
 /// ([`crate::NodeExtras::graph_design_art`]) when `n` is one. Its effects and other extras are left
 /// to the caller. A Repeater that expands
 /// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
-/// the boundary's distortion effects it carries.
+/// the boundary's distortion effects it carries. The group has the Knockout Group that
+/// [`group_knockout`] gives outside a knockout group.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     let one_group = |r: &crate::RepeatSpec| r.expands_to_one_group() && (r.distorted() || expanded[0].clips());
     let mut g = if expanded.len() == 1 && matches!(&n.kind, NodeKind::Repeat(r) if one_group(r)) {
@@ -1585,7 +1962,7 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
     g.opacity = n.opacity;
     g.blend = n.blend;
     g.isolate = n.isolate;
-    g.knockout = n.knockout;
+    g.knockout = group_knockout(n, false);
     // Knocking out opaque blend steps changes nothing: don't make the outputs work for it.
     if matches!(n.kind, NodeKind::Blend { .. }) && g.knockout == crate::Knockout::On && !crate::blend::knockout_shows(&g) {
         g.knockout = crate::Knockout::Off;
@@ -1631,17 +2008,20 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
 /// [`Hooks::live_member`] gives as the art they draw with them, or [`Hooks::clip_region`] as the
-/// region they clip to.
+/// region they clip to. When `n` itself [`draws_as_one_element`], its group has Knockout Group Off
+/// whatever its own setting, so its parts do not knock each other out in a knockout group either.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, false)
+    expand_deep_drawing(n, hooks, false, true)
 }
 
 /// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
 pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, true)
+    expand_deep_drawing(n, hooks, true, true)
 }
 
-fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
+/// `enclosing` is whether the objects around `n` can knock each other out: true for the object
+/// being expanded, as nothing here tells what is around it.
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool, enclosing: bool) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
@@ -1657,6 +2037,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     }
     let mut out = if is_drawn_live(n) {
         let before = PlacementBudget::left();
+        let left_out = LEFT_OUT.get();
         let mut g = {
             let _unfinished = Unfinished::enter();
             expanded_group_hooks(n, Hooks { in_knockout: None, ..hooks })
@@ -1665,11 +2046,14 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         // A budget that counts anchors takes only what the expansion did not reserve itself.
         let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
         if !Generating::charge_after_placement(count, PlacementBudget::reserve(placed)) {
+            left_out_since(left_out, n, hooks);
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
         if let Some(enclosing) = hooks.in_knockout {
             let steps = matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(enclosing) && crate::blend::knockout_shows(&g);
             g.knockout = if steps { crate::Knockout::On } else { crate::Knockout::Off };
+        } else if draws_as_one_element(n) {
+            g.knockout = group_knockout(n, enclosing);
         }
         g
     } else {
@@ -1678,6 +2062,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     let hooks = Hooks { in_knockout: hooks.in_knockout.map(|enclosing| out.knocks_out(enclosing)), ..hooks };
     let geometry_children = geometry_children(&out);
     let clips = out.clips();
+    let knocks_out = !draws_as_one_element(n) && out.knocks_out(enclosing);
     if let Some(ch) = out.children_mut() {
         for (index, c) in ch.iter_mut().enumerate() {
             if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
@@ -1692,6 +2077,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
+                if draws_as_one_element(c) && c.knockout != group_knockout(c, knocks_out) {
+                    Arc::make_mut(c).knockout = group_knockout(c, knocks_out);
+                }
                 let hooks = hooks.members_of(n).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
                 // The group of a live object's art does not take the object's own effects, so an
@@ -1702,7 +2090,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 let region = hooks.clip_region.filter(|_| clips_by).and_then(|h| h(c));
                 let art = region.or_else(|| live_member_art(c, hooks)).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
-                    expand_deep_drawing(c, hooks, keep_mounted)
+                    expand_deep_drawing(c, hooks, keep_mounted, knocks_out)
                 });
                 *c = Arc::new(art);
             }
@@ -1717,7 +2105,9 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 /// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
 pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
     let _generating = Generating::enter();
-    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+    // `text` gives the shapes that type clips to, which are on the plane of type in perspective.
+    let hooks = Hooks { outline: text, on_plane: Some(&|_, _| true), clipping: true, ..Default::default() };
+    let Some(mut art) = expanded_clip_group(n, hooks) else {
         return Node::group(n.id, vec![]);
     };
     if let Some(framed) = art.placed_frames_pass(text, region_only) {
@@ -1742,10 +2132,12 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
         return None;
     }
     let hook = hooks.live_member?;
+    let left_out = LEFT_OUT.get();
     let left = GENERATED_LEFT.get().unwrap_or(0);
     let art = hook(n, hooks.outline_at_depth.map_or(0, |o| o.level))?;
     let charged = left.saturating_sub(GENERATED_LEFT.get().unwrap_or(0));
     if !Generating::charge(art.count().saturating_sub(charged)) {
+        left_out_since(left_out, n, hooks);
         return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
     }
     Some(art)
@@ -1816,6 +2208,11 @@ std::thread_local! {
     static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How often a budget on this thread has got back what was taken from it ([`note_budget_restored`]).
     static BUDGETS_RESTORED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many objects those refusals left out, in the running [`counting_left_out`].
+    static LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// What the placed files hold ([`crate::placed_document::held_objects`]), for the running
+    /// [`counting_left_out`]; `None` outside one.
+    static FILES_HOLD: std::cell::Cell<Option<std::collections::HashMap<String, u64>>> = const { std::cell::Cell::new(None) };
 }
 
 /// The number of a budget that is running ([`budget_running`]). It holds the number of the budget
@@ -1833,6 +2230,46 @@ impl Drop for BudgetNumber {
     fn drop(&mut self) {
         BUDGET.set(self.0);
     }
+}
+
+/// Count a refusal ([`generation_refusals`]). It leaves out one object until [`left_out_since`] says
+/// otherwise.
+fn count_refusal() {
+    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+    LEFT_OUT.set(LEFT_OUT.get().saturating_add(1));
+}
+
+/// Count the whole of `n`, evaluated with `hooks`, as left out in place of what was counted since
+/// `before`, the [`LEFT_OUT`] when its evaluation started: art refused inside `n` is part of it. In a
+/// clipping path a placed document is its frame alone. Outside [`counting_left_out`] the count stays
+/// as it is.
+fn left_out_since(before: u64, n: &Node, hooks: Hooks) {
+    if let Some(mut files) = FILES_HOLD.take() {
+        let held = crate::placed_document::held_objects(n, hooks.symbols, hooks.clipping, &mut files);
+        LEFT_OUT.set(before.saturating_add(held));
+        FILES_HOLD.set(Some(files));
+    }
+}
+
+/// Run `run` and return its result with how many objects live evaluation left out in it because they
+/// did not fit in its budget: 0 when [`generation_refusals`] stays the same. An object that is left out
+/// counts with everything it holds, and a placed document with the art of its file as the file has it,
+/// so the count does not depend on what baking made of the art. Each copy that is left out counts.
+/// Where only a part of an object is left out, as the pieces of a warped image, that is one object.
+pub fn counting_left_out<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    /// The files and the count around this one, which takes the count of this one too.
+    struct Scope(Option<std::collections::HashMap<String, u64>>, u64);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            FILES_HOLD.set(self.0.take());
+            LEFT_OUT.set(self.1.saturating_add(LEFT_OUT.get()));
+        }
+    }
+
+    let _scope = Scope(FILES_HOLD.replace(Some(std::collections::HashMap::new())), LEFT_OUT.replace(0));
+    let out = run();
+    (out, LEFT_OUT.get())
 }
 
 /// How often live evaluation on this thread has left art out because it would make more objects
@@ -1855,9 +2292,10 @@ fn note_budget_restored() {
     BUDGETS_RESTORED.set(BUDGETS_RESTORED.get().wrapping_add(1));
 }
 
-/// Count a refusal ([`generation_refusals`]) for kept art that an evaluation left incomplete.
-pub(crate) fn note_generation_refusal() {
-    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+/// Count a refusal ([`generation_refusals`]) for kept art that an evaluation left incomplete, or for
+/// art that a hook left out for a limit of its own. Takes nothing from the budget.
+pub fn note_generation_refusal() {
+    count_refusal();
 }
 
 /// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
@@ -2267,7 +2705,7 @@ impl TileWork {
             let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1)).saturating_add(masked.saturating_mul(copies));
             if more.saturating_add(objects.saturating_mul(copies)) > left {
                 PlacementBudget::refuse();
-                GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+                count_refusal();
                 return false;
             }
             GENERATED_LEFT.set(Some(left - more));
@@ -2287,7 +2725,7 @@ impl TileWork {
 /// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
 /// evaluation has what it had.
 pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get());
+    let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get(), LEFT_OUT.get());
     let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
@@ -2296,6 +2734,7 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
         GENERATED_LEFT.set(before.1);
         GENERATION_REFUSALS.set(before.2);
         REPEATER_WORK.set(before.3);
+        LEFT_OUT.set(before.4);
         copies.put_back();
     }
     out
@@ -2321,7 +2760,7 @@ pub fn fits_generation(count: usize) -> bool {
     });
     if !fits {
         PlacementBudget::refuse();
-        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+        count_refusal();
     }
     fits
 }
@@ -2423,7 +2862,7 @@ impl Generating {
         if placed {
             return Self::charge_unplaced(n);
         }
-        GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+        count_refusal();
         false
     }
 
@@ -2433,7 +2872,7 @@ impl Generating {
         GENERATED_LEFT.set(Some(left.saturating_sub(n)));
         if n > left {
             PlacementBudget::refuse();
-            GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
+            count_refusal();
         }
         n <= left
     }
@@ -2502,6 +2941,11 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         };
         if let NodeKind::Text(t) = &c.kind {
             o = o.max(t.char_paint_outset());
+            // The plane draws outlined strokes, which it can widen ([`Node::char_stroke_outsets`]).
+            if c.projection().is_some() {
+                let strokes = c.char_stroke_outsets();
+                o = o.max(t.outlined_char_paint_outset()).max(strokes.x).max(strokes.y);
+            }
             if c.extras().perspective.is_none() {
                 o = o.max(t.type_path_outset());
             }
@@ -2754,6 +3198,51 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// A repeat that becomes a group never knocks out its copies: On becomes Off, and so does
+    /// Neutral in a knockout group, in a plain group and in the contents of an envelope alike. The
+    /// groups around it keep their setting. A repeat expanded without what is around it gives a
+    /// group with Off, which draws the same in any group.
+    #[test]
+    fn a_repeat_in_other_art_never_knocks_out_its_copies() {
+        use crate::Knockout::{Neutral, Off, On};
+        let mark = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (own, around, want) in [(On, Off, Off), (Neutral, Off, Neutral), (Off, Off, Off), (On, On, Off), (Neutral, On, Off)] {
+            let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(mark.clone())], 2.0, 2.0)));
+            repeat.knockout = own;
+            assert_eq!(expand_deep(&repeat, None).knockout, Off, "a repeat with {own:?} expanded on its own");
+            let mut group = Node::group(NodeId(3), vec![Arc::new(repeat)]);
+            group.knockout = around;
+            let kind = crate::live::EnvelopeKind::Mesh {
+                rows: 1,
+                cols: 1,
+                points: crate::live::grid_points(Rect::new(0.0, 0.0, 40.0, 40.0), 1, 1),
+                handles: vec![],
+            };
+            let envelope = Node::new(
+                NodeId(4),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(group.clone())],
+                    kind: Box::new(kind),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: Default::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                },
+            );
+            for (what, art) in [("group", group), ("envelope", envelope)] {
+                let art = expand_deep(&art, None);
+                let mut found = vec![];
+                art.walk(&mut |n| {
+                    if n.id == NodeId(3) {
+                        assert_eq!(n.knockout, around, "{what}: the group keeps its setting");
+                        found.push(n.children().unwrap()[0].knockout);
+                    }
+                });
+                assert_eq!(found, [want], "{what}: the repeat has {own:?} in a group with {around:?}");
+            }
+        }
     }
 
     /// An attempt that ends in `Err` gives back the objects it charged and its refusals; one that ends in
@@ -3267,6 +3756,40 @@ mod tests {
         }
     }
 
+    /// An envelope gives no art when one of its members does not fit, nor does a blend when its keys do
+    /// not fit, so all of it counts as left out.
+    #[test]
+    fn an_envelope_or_blend_that_gives_no_art_counts_whole() {
+        let square = |id| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "a", crate::CharStyle::default()))));
+        let clip = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(text), square(3)], clip: true });
+        let kind = crate::EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: crate::live::WARP_NET };
+        let envelope = Node::new(
+            NodeId(5),
+            NodeKind::Envelope {
+                content: vec![square(4), Arc::new(clip)],
+                kind: Box::new(kind),
+                fidelity: 100.0,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        // What the clipping type paints becomes more objects than there is room for.
+        let separate = |_: &Node| Some(Node::group(NodeId(6), vec![square(7); 20]));
+        let hooks = Hooks { separate_clip: Some(&separate), ..Default::default() };
+        let (art, left_out) = with_generation_budget(5, || counting_left_out(|| expand_live_hooks(&envelope, hooks)));
+        assert!(art.is_empty());
+        assert_eq!(left_out, 5, "the envelope, its square, and the clip group with its two members");
+
+        // A blend is refused before any of its art is made.
+        let blend = Node::new(NodeId(8), NodeKind::Blend { children: vec![square(9), square(10)], spec: Default::default() });
+        let hooks = Hooks { reserve: Some(&fits_generation), ..Default::default() };
+        let (art, left_out) = with_generation_budget(1, || counting_left_out(|| expand_live_hooks(&blend, hooks)));
+        assert!(art.is_empty());
+        assert_eq!(left_out, 3, "the blend and its two keys");
+    }
+
     /// A budget that counts anchors reserves, before anything is copied, the anchors of the paths an
     /// expansion clips by: the areas of an Intertwine group and the boundary of a clipped Repeater.
     #[test]
@@ -3549,6 +4072,84 @@ mod tests {
         assert_eq!(group.blend, BlendMode::Normal);
         assert!(!group.extras().pattern_tiles);
         assert_ne!(group.children().unwrap()[1].kind, tile.kind, "the mask's tile bends with the art");
+    }
+
+    /// A piece of a warped image in flat art shows the same cells of the image in an envelope as the
+    /// same piece placed on the page by the affine map of the plane: those that its triangle reaches
+    /// into. A plane that distorts the image leaves the same cells.
+    #[test]
+    fn an_image_piece_on_a_plane_is_cut_where_its_clip_shows_it() {
+        let triangle = [(22.0, 12.0), (43.0, 12.0), (43.0, 33.0)].map(Point::from);
+        let piece = || {
+            let clip = Node::path(NodeId(3), PathData::single(SubPath::polyline(&triangle, true)), Appearance::default());
+            let xf = Affine::IDENTITY;
+            let image = ImageObject { key: "image".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+            let image = Node::new(NodeId(4), NodeKind::Image(Box::new(image)));
+            let mut piece = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
+            piece.extras_mut().warp_piece = true;
+            piece
+        };
+        let on_plane = |mut n: Node, map: Homography| {
+            n.extras_mut().flat_of = Some(Box::new(map));
+            n
+        };
+        // The corners and the image placement of each piece that the envelope makes of the image.
+        let pieces = |n: Node| {
+            // The box of the envelope, the same around each piece.
+            let around = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default());
+            let envelope = Node::new(
+                NodeId(2),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(around), Arc::new(n)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 30.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 50.0,
+                    options: EnvelopeOptions::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            );
+            let mut pieces = vec![];
+            for n in expand_live(&envelope) {
+                n.walk(&mut |n| {
+                    if let Some(corners) = warp_piece_corners(n)
+                        && let Some(NodeKind::Image(im)) = n.warp_piece_image().map(|image| &image.kind)
+                    {
+                        pieces.push((corners, im.xf));
+                    }
+                });
+            }
+            pieces
+        };
+        // Drawn 1.5 times as large at (60, 40), away from where the piece is flat.
+        let placed = {
+            let mut n = piece();
+            n.transform(Affine::new([1.5, 0.0, 0.0, 1.5, 60.0, 40.0]), false);
+            pieces(n)
+        };
+        // The triangle reaches into 3 columns and 3 rows of the 10 of each, two pieces a cell.
+        assert_eq!(placed.len(), 18);
+        let map = Homography([[1.5, 0.0, 60.0], [0.0, 1.5, 40.0], [0.0, 0.0, 1.0]]);
+        for (what, n) in [("the piece", on_plane(piece(), map)), ("its group", on_plane(Node::group(NodeId(6), vec![Arc::new(piece())]), map))] {
+            let drawn = pieces(n);
+            assert_eq!(drawn.len(), placed.len(), "{what}");
+            for ((corners, xf), (want, want_xf)) in drawn.iter().zip(&placed) {
+                for (p, q) in corners.iter().zip(want) {
+                    assert!(p.distance(*q) < 1e-6, "{what}: {corners:?}, not {want:?}");
+                }
+                let off = xf.as_coeffs().iter().zip(want_xf.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{what}: {xf:?}, not {want_xf:?}");
+            }
+        }
+        // Drawn at x / (1 + x / 100), the triangle's corner at 43 is at 30, where the flat image has other cells.
+        let distorted = pieces(on_plane(piece(), Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]])));
+        assert_eq!(distorted.len(), 18, "the same cells of an image that the plane distorts");
     }
 
     #[test]

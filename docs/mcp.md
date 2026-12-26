@@ -13342,9 +13342,10 @@ below. With `selectShapesOnly: true` it selects only the shapes, inside that gro
 unselected. Outside saved-step playback, the `repeaterReleaseSelectsShapes` preference sets the default for
 `selectShapesOnly`. The
 effects of the Repeat itself go on a
-group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation, knockout and opacity mask
-go on a single released object that has none of its own, or else on a new group. A Repeat with none of these gives its
-objects back as they are, without a group. `object.repeat.expand` keeps the
+group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation and opacity mask
+go on a single released object that has none of its own, or else on a new group. Knockout Group is off on what takes
+them where the Repeat's setting would make its shapes knock each other out, which the copies of a Repeat never do. A Repeat with none of these, a neutral Knockout Group and
+Opacity & Mask Define Knockout Shape off gives its objects back as they are, without a group. `object.repeat.expand` keeps the
 effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
 stays the same and the effects stay live; Object › Expand Appearance expands them. With a visible 3D effect on the
 Repeat, the group that Release or Expand makes has Knockout Group off ([three-d.md](three-d.md)). The Object › Expand menu item is
@@ -13593,6 +13594,15 @@ pasting inside that source. The last original shape of a Shaper Group that is th
 `shaper.releaseSource`; `object.transform` with `releaseOutside` then moves that shape, leaves it in the group and
 gives the reason in the reply's `warning`. A source has the name of one of the Repeater's areas, and positive width and height measured along the Repeater's own axes. A Repeater that keeps a source
 for any of its areas, or had none before the command, does not refuse it.
+Taking that source apart is refused in the same way when nothing left in its place is a source: `object.ungroup`,
+`addon.cleanup.deepUngroup`, `symbol.breakLink`, `symbol.delete` when it expands the instances,
+`addon.type.releasePath`, `livePaint.expand`, `imageTrace.expand`, `shaper.expand`, and the release commands of
+compound paths, clipping masks, compound shapes, repeats, envelopes, Live Paint, Image Trace, Intertwine and Shaper
+Groups. So are `addon.arrange.replace` and `symbol.replace` when what takes the source's place is not a source.
+`addon.cleanup.check` and `addon.cleanup.fix` leave out a needless group, clip group or compound path in the Repeater
+when unwrapping it would change which shapes the Repeater can place, or the box it fits to an area. They leave
+the boundary of any Repeater out of the objects they remove or unwrap. Deleting the last source is allowed, and the
+Repeater then draws no copies.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
@@ -13608,15 +13618,17 @@ reopen it. While another document is active, OK closes the dialog without saving
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
-objects together; each pass that flattens transparency for a print job counts its own. A Repeater that does not fit is
+objects together, with those of the envelopes, blends and repeats whose contents have geometry effects; each pass that
+flattens transparency for a print job, a PDF or an EPS, and each pass that makes the editing data for other apps in an
+`.ai`, PDF or EPS file, counts its own. A Repeater that does not fit is
 written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
 object is written without that effect too, and a compound shape as a group of its objects. Fills and strokes of the
 group, layer or compound shape itself then paint its objects without the effect. The distorted Repeaters in the art of a
-symbol instance count as well when the instance has a geometry effect of its own, and in PDF, print, SVG, EPS, DXF, EMF
-and WMF output also when a compound shape or a Pathfinder effect takes the instance in. An instance whose Repeaters do
-not fit is written as its symbol's art without its own geometry effects. When such an object or instance, or a Repeater
+symbol instance count as well when the instance has a geometry effect of its own, and in PDF, print, SVG, EPS, DXF, EMF,
+WMF and legacy `.ai` output also when a compound shape or a Pathfinder effect takes the instance in. An instance whose
+Repeaters do not fit is written as its symbol's art without its own geometry effects. When such an object or instance, or a Repeater
 in it, is at 0% opacity or is hidden and left out of the file, the Repeater does not count, unless a blend's steps can
 show it: in a blend of two or more keys, they can show a key that is hidden or at 0% opacity, and such an object in a
 group that is a key. A Repeater at 0% opacity that is in no such object or instance does count when the file includes
@@ -13627,10 +13639,31 @@ fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect
 masks that the file holds (SVG other than SVG Tiny, PDF and print) count with the object that has the mask, for each
 object with that mask, and formats without masks do not count them. Those in the pattern tiles that its art uses (SVG,
 PDF, print, EPS and EMF) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
-effects, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each
-distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents that
-way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
-the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
+effects, so it gives no such warning. A legacy
+`.ai` file (`aiVersion: "7"`) holds each distorted Repeater in the art of a linked placed document undistorted, with the
+same warning. It also holds those in the pattern tiles it writes that way, even when they fit. In the other files, a Repeater in the art of a
+linked placed document keeps its distortion within the same limit, which counts it before the document's own Repeaters,
+and once however often the file is placed, also when the file is only in an opacity mask of the document. The Repeaters of
+a file that does not draw count after the document's own: one placed only at 0% opacity, only with an empty frame,
+only among the original shapes of a Shaper group, only in a Repeater without copies or among the sources of a Template
+Repeater that no area draws, or only in opacity masks when the export leaves those out, as SVG Tiny 1.2, EPS, DXF, EMF, WMF, PICT and HP-GL do. A file at 0% opacity that a visible blend
+of two or more keys can show in its steps counts as one that draws. So does one in an inline graphic that fits in its type,
+also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
+more than four deep in one another. A Repeater in an opacity mask or a pattern tile of the
+placed art is written undistorted, with the warning, when the export writes that mask or tile. An export that leaves the
+mask or tile out does not write the Repeater and gives no warning about it. A file that is placed only in pattern tiles
+of the document is written undistorted too. Where a PDF file or print job has no room left
+for the distorted copies of a file, it writes the art as the file holds it, without live geometry effects, when that art
+fits in what is left, and leaves out the copies of a Repeater that do not fit either. When that art does not fit, the
+placed document is left out. In both cases a warning says that the placed artwork exceeded the limit. Every other export,
+and every expansion of a Repeat, blend, envelope or placed document into its art, may also make 4,000,000 objects. If the art
+does not fit, the placed files with the most objects once distorted are written with the art as they hold it until the rest fits. When
+eight such tries are not enough, all of them are. When nothing fits, the export writes the try in which the limit leaves
+out the fewest objects, and the earlier one, with more distortion, where that is equal. A placed document that is left out
+counts with the art its file holds, without the copies that a Repeater or distortion in it makes. `warnings` says when a Repeater was written without its distortion.
+When a file whose art holds a distorted Repeater is placed in another placed file, the distances of effects such as Roughen
+in it do not follow the Transform effects around it. Outside placed documents, the
+art of an EPS file keeps the distortion, as an image when the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
 in color separations with `colorizer: "backdropContent"`, or one whose repeated art holds such a Repeater or a symbol
 instance that the separations recolor. It is expanded before the transparency is flattened, so it is written without the
 distortion, and `warnings` says so. Where the Repeater is drawn, a group, layer or compound shape around it with a fill
@@ -17413,8 +17446,8 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are drawn on the bent art and measured with it, except in a clipping path, which takes
-only the object's shape. A 100 pt square without a stroke,
+in the contents of an envelope are measured as they draw there: a placed document draws without its 3D effect, and an
+object that is itself a clipping path gives only its shape, without its own effects. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -27675,9 +27708,10 @@ New envelopes have no margins, and no command sets them.
 envelopes, the path for a top-object envelope); the content keeps the envelope's opacity, blend mode and opacity mask
 (a group around it carries them when there are several objects). An envelope with effects of its own gives the content
 back in a group that has the envelope's id, effects and transparency. `object.envelope.expand`, and `object.expand` with
-`object` on, replace envelopes by groups of their distorted content that keep the name, transparency, knockout,
-opacity mask and object attributes (text wrap included). With a visible 3D effect on the envelope, the group that Release
-or Expand makes has Knockout Group off ([three-d.md](three-d.md)). `object.envelope.expand` keeps the envelope's effects live on
+`object` on, replace envelopes by groups of their distorted content that keep the name, transparency, opacity mask and
+object attributes (text wrap included). The distorted content never knocks itself out, so the group has Knockout Group
+off when the envelope has it on, or neutral in a knockout group. With a visible 3D effect on the envelope, the group that
+Release or Expand makes has Knockout Group off ([three-d.md](three-d.md)). `object.envelope.expand` keeps the envelope's effects live on
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
@@ -27689,6 +27723,10 @@ by which the path keeps clipping. A clip group in the envelope keeps its own cli
 documents that it clips gets no clip group of its own.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
+Type and symbol instances in perspective are drawn on their plane first, and the envelope distorts the result. Those with
+a 3D effect of their own are not: the envelope distorts the solid of their flat art. Type in perspective in a group with
+a 3D effect is not either: the group's solid takes its flat outlines, and the envelope distorts that solid. A symbol
+instance in such a group is taken from its plane unless it has a 3D effect of its own. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of
@@ -27699,13 +27737,34 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art
 (an instance in a clipping path stays an instance and adds nothing to the region, and one among the clipped art bends
-as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects. With
-Distort Appearance, an image or gradient mesh with geometry effects bends as the art those effects make of it outside
-an envelope: each copy of a Transform effect bends where it stands, and the gradient mesh bends as flat pieces.
-When the bent pieces of an object's images need more room than one evaluation has left of its 4,000,000 objects, a
-Warp effect on it leaves its images unwarped. The pieces count when they are made and again in the finished art.
-Without Distort Appearance, the effects apply to the bent image or mesh. Also with Distort Appearance, Distort Linear
-Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. A tile is placed before it bends, and its
+as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of
+paths, groups, type, symbol instances, images, gradient meshes, blends, envelopes, repeats, Intertwine objects and
+placed documents, and a group's own fills and strokes. An image or gradient mesh with geometry effects bends as the art
+those effects make of it outside an envelope: each copy of a Transform effect bends where it stands, and the gradient
+mesh bends as flat pieces. When the bent pieces of an object's images need more room than one evaluation has left of
+its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The pieces count when they are made and again in
+the finished art. In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its
+weight through that envelope and bends as a filled outline only with the envelopes around the group. A 3D effect builds
+its solid from the bent art, and the effects listed with it apply in order, with
+Distort Appearance on too. The own geometry
+effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
+effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
+and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
+art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
+printing and Flatten Transparency also draw envelopes, blends and repeats as the canvas does when their contents have
+geometry effects. They write such an object as a group of the art it draws, also in the editing data of `.ai` files,
+where the reply's `warnings` reports it. Flatten Transparency does so only for objects it flattens and keeps the others
+as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
+4,000,000 at most. Past that limit, which is VectorCraft's own, the geometry effects of the contents apply first, and
+the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used as a clipping path
+whose contents have geometry effects is written as the region that the canvas clips to. Separations also print a blend between different spot colors, and a live object that holds
+one, that way, and the steps blend on the plate of each ink. Each pass that flattens transparency for a print job, a
+PDF or an EPS counts its own objects toward the limit. So does each pass that makes the editing data for other apps in
+an `.ai`, PDF or EPS file: one for the layers, one for the art of symbols and patterns, one for each level of nested
+opacity masks, and the same again for template sublayers and for each page of an EPS. Flatten Transparency also applies
+the limits of `object.flattenTransparency`: when an envelope, blend or repeat that shows does not fit in them, the
+command fails without changes. With Distort Appearance, Distort Linear Gradients bends linear gradients and Distort
+Pattern Fills the pattern tiles. A tile is placed before it bends, and its
 strokes, dashes and effects scale and stretch with the pattern. Brushed strokes and the strokes of type in it stay
 strokes, at the scaled weight; type's become outlines where the pattern is stretched or slanted. In a pattern that is
 stretched more in one direction, raster effects such as Drop Shadow in the tiles scale by the geometric mean of the two

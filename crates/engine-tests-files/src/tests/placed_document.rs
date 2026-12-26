@@ -666,6 +666,86 @@ fn without_link_or_a_file_a_document_places_as_an_editable_copy() {
     assert!(!s.doc().unwrap().doc.has_placed());
 }
 
+/// The parts of a placed document never knock each other out, so Object › Expand and Break Link
+/// leave translucent art that overlaps in it drawing as it did, with Knockout Group On or neutral
+/// in a knockout group.
+#[test]
+fn an_editable_copy_of_a_document_with_a_knockout_group_draws_the_same() {
+    use vectorcraft_doc::Knockout;
+    let dir = Folder::new("placed-knockout");
+    let src = dir.file("overlap.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let layer = d.layers[0].id;
+    for (i, (x, rgb)) in [(10.0, RED), (40.0, BLUE)].into_iter().enumerate() {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 5.0, x + 50.0, 45.0)), look(rgb));
+        n.opacity = 0.5;
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+    for command in ["object.expand", "links.embed"] {
+        for grouped in [false, true] {
+            let what = format!("{command}, in a knockout group: {grouped}");
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let mut holder = id;
+            if grouped {
+                holder = NodeId(s.execute("object.group", &json!({"ids": [id.0]})).unwrap()["id"].as_u64().unwrap());
+            }
+            s.execute("transparency.set", &json!({"ids": [holder.0], "knockout": "on"})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            // Where the squares overlap, and the blue one alone.
+            let shown = |s: &Session| {
+                let d = &s.doc().unwrap().doc;
+                [200.0, 230.0].map(|x| colour_at(d, Rect::new(x - 2.0, 148.0, x + 2.0, 152.0)))
+            };
+            let before = shown(&s);
+            assert!(!near(before[0], before[1]), "{what}: the red square shows through the blue one: {before:?}");
+            s.execute(command, &json!({})).unwrap();
+            let group = s.doc().unwrap().doc.node(id).unwrap();
+            assert_eq!((group.kind_label(), group.knockout), ("Clip Group", Knockout::Off), "{what}");
+            for (got, want) in shown(&s).into_iter().zip(before) {
+                assert!(near(got, want), "{what}: {got:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// Break Link where a placed document is stored gives a neutral one Knockout Group Off in a symbol's
+/// art, which an instance in a knockout group draws too. It stays neutral in a group with the setting
+/// off, in a pattern's tile and in opacity-mask art.
+#[test]
+fn an_editable_copy_in_stored_art_gets_the_knockout_it_needs() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Knockout::{Neutral, Off, On};
+    let dir = Folder::new("placed-stored-knockout");
+    let src = dir.file("art.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    for (stored, want) in [("symbol", Off), ("group in a symbol", Neutral), ("pattern", Neutral), ("opacity mask", Neutral)] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = d.node(id).unwrap().clone();
+        d.remove(id).unwrap();
+        let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        match stored {
+            "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
+            "opacity mask" => owner.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))),
+            _ => {
+                let mut root = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+                root.knockout = if stored == "symbol" { Neutral } else { Off };
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(root), dynamic: false });
+            }
+        }
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(owner)]);
+        around.knockout = On;
+        d.insert(Some(d.layers[0].id), 0, around).unwrap();
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{stored}: {r}");
+        let copy = s.doc().unwrap().doc.stored_node(id).unwrap().0;
+        assert_eq!((copy.kind_label(), copy.knockout), ("Clip Group", want), "{stored}");
+    }
+}
+
 /// The number of RGBA pixels of `a` and `b` that differ, and the index of the first.
 fn changed_pixels(a: &[u8], b: &[u8]) -> (usize, Option<usize>) {
     assert_eq!(a.len(), b.len(), "the same size");

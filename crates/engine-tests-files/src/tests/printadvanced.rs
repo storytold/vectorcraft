@@ -156,6 +156,33 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
     }
 }
 
+/// The middle step of a blend from one spot color to another prints on the first one's plate when a
+/// key has a geometry effect, also with a raster effect elsewhere on the page, which is rendered first.
+#[test]
+fn separations_blend_spot_colors_with_effects_beside_a_raster_effect() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let mut rect = |x: i32, y: i32, side: i32| {
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (keys, beside) = ([rect(10, 10, 40), rect(130, 10, 40)], rect(150, 70, 20));
+    for (id, name) in keys.into_iter().zip(["Ink A", "Ink B"]) {
+        s.execute("swatch.new", &json!({"name": name, "color": "#c08040", "spot": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "swatch": name})).unwrap();
+    }
+    s.execute("effect.apply", &json!({"ids": [keys[0]], "effect": "distort.transform", "params": {"moveH": 2}})).unwrap();
+    s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let inks: Vec<Value> = ["Cyan", "Magenta", "Yellow", "Black", "Ink B"].map(|name| json!({"name": name, "print": false})).into();
+    let set = json!({"output": {"mode": "separations", "inks": inks}});
+    for shadow in [false, true] {
+        if shadow {
+            s.execute("effect.apply", &json!({"ids": [beside], "effect": "stylize.dropShadow"})).unwrap();
+        }
+        let step = printed_pixel(&mut s, set.clone(), (90.0, 30.0));
+        assert!((40..=215).contains(&step[0]), "a raster effect beside it: {shadow}, {step:?}");
+    }
+}
+
 /// A group with a fill and a Transform effect loses the effect when the distorted Repeater in it does
 /// not fit in the allowance. Flattening and Print as Bitmap then draw the Repeater, so no writer
 /// finds it, and the reply still says once that the effect can be missing. A group without a fill

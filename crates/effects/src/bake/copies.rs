@@ -179,7 +179,7 @@ fn holds_members(n: &Node) -> bool {
 /// What the bakes of one document have spent of their limits so far, how many groups lost their
 /// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
 /// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
-struct Spent {
+pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
@@ -192,7 +192,7 @@ struct Spent {
 }
 
 impl Spent {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
@@ -213,7 +213,7 @@ impl Spent {
         Self { lost_since: (kept, BLEND_STEPS_LOST.with_borrow(|lost| lost.since(kept))), ..Self::now() }
     }
 
-    fn put_back(&self) {
+    pub(crate) fn put_back(&self) {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);

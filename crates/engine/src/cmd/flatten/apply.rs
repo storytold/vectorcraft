@@ -292,15 +292,10 @@ fn plan_noting(
     // are rendered only once the plan stops changing.
     let mut draw = render;
     loop {
-        let (plan, backdrops) = plan_keeping(
-            src,
-            roots,
-            &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() },
-            draw,
-            regions,
-            note_regions,
-            preserve_source_order,
-        )?;
+        // A live object with a stroke that can't be outlined is left for the plan to report.
+        let options = FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() };
+        let (plan, backdrops) =
+            effects::keeping_failed_outlines(|| plan_keeping(src, roots, &options, draw, regions, note_regions, preserve_source_order))?;
         let before = kept_colorize.len();
         for (n, extent) in backdrops.iter().filter_map(|(id, extent)| src.node(*id).map(|n| (n, *extent))) {
             n.walk(&mut |c| {
@@ -336,7 +331,8 @@ fn plan_keeping(
     tmp.separate_placed_swatches();
     vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
-    // Geometry effects first: what is left on the art are raster effects. The groups and layers around
+    // Geometry effects first: what is left on the art are raster effects. The planner reads the files of
+    // the placed documents that stay and bakes their art itself. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
     let baked = effects::bake_isolated_document(&tmp, &faces).unwrap_or(tmp);
@@ -6417,9 +6413,10 @@ mod tests {
         let placed = s.execute("file.place", &json!({"path": path, "at": [10, 10]})).unwrap();
         let id = NodeId(placed["ids"][0].as_u64().unwrap());
         let doc = s.doc().unwrap().doc.with_placed_art().into_owned();
-        for knockout in [Knockout::On, Knockout::Neutral, Knockout::Off] {
+        // The art of a placement never knocks itself out.
+        for (set, knockout) in [(Knockout::On, Knockout::Off), (Knockout::Neutral, Knockout::Neutral), (Knockout::Off, Knockout::Off)] {
             let mut n = doc.node(id).unwrap().clone();
-            n.knockout = knockout;
+            n.knockout = set;
             let mut scratch = None;
             expand_see_through(&doc, &mut scratch, &mut n);
             assert!(n.is_container(), "translucent source art is exposed");
