@@ -957,10 +957,8 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
             match (open.readings, open.stale, list) {
                 (0, true, _) => read_rows(app, ctx),
                 (0, false, Ok(list)) => take_list(app, ctx, list),
-                (0, false, Err(_)) => {
-                    if open.list.unreadable > 0 || app.artcraft_generate.untold.as_deref() == Some(account) {
-                        look_if_unscheduled(app, ctx);
-                    }
+                (0, false, Err(_)) if open.list.unreadable > 0 || app.artcraft_generate.untold.as_deref() == Some(account) => {
+                    look_if_unscheduled(app, ctx);
                 }
                 _ => {}
             }
