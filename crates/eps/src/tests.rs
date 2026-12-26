@@ -9,6 +9,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, Ima
 
 use crate::*;
 
+mod long_ink_names;
 mod nested_patterns;
 mod scaled_patterns;
 

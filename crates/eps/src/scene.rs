@@ -21,7 +21,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_pdf::CmykImages;
 
-use crate::print::HALFTONE_KEYS;
+use crate::colorants::Colorants;
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
 use crate::ps::{self, clip_op, fill_op, push_nums, push_unpainted};
 use crate::{EpsOptions, Level, Overprint};
@@ -279,7 +279,7 @@ enum Ink {
 struct SpotInk {
     /// The swatch's name.
     name: String,
-    /// The colorant the space names ([`colorant_name`]).
+    /// The colorant the space names ([`Colorants::name`]).
     colorant: String,
     /// The ink's CMYK equivalent at 100%.
     cmyk: [f32; 4],
@@ -460,24 +460,6 @@ fn lines_meet(a: kurbo::Line, b: kurbo::Line) -> bool {
     overlaps(a.bounding_box(), b.bounding_box()) && !beside(a, b) && !beside(b, a)
 }
 
-/// The colorant name spot swatch `name` of `doc` is written under: its own name, except that `All`
-/// (every plate in PostScript) and `None` (no plate) become `All Spot` and `None Spot`, numbered
-/// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches. On a page that the
-/// output device separates (`in_rip`) the names in [`HALFTONE_KEYS`] change the same way.
-pub(crate) fn colorant_name(doc: &Document, name: &str, in_rip: bool) -> String {
-    if name != "All" && name != "None" && !(in_rip && HALFTONE_KEYS.contains(&name)) {
-        return name.to_string();
-    }
-    let taken = |c: &str| doc.swatches_iter().any(|s| s.spot && s.name == c);
-    let mut colorant = format!("{name} Spot");
-    let mut n = 2;
-    while taken(&colorant) {
-        colorant = format!("{name} Spot {n}");
-        n += 1;
-    }
-    colorant
-}
-
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
@@ -501,6 +483,8 @@ pub(crate) struct Scene<'a> {
     setup: String,
     /// Spot colour spaces defined in the setup (`VCsp<i>`).
     spots: Vec<SpotInk>,
+    /// The names the spot inks are written under.
+    colorants: Colorants<'a>,
     /// DeviceN color spaces defined in the setup (`VCdn<i>`), as their definitions.
     device_n: Vec<String>,
     /// The name of each color space of several inks that [`Self::device_n_space`] defined → its
@@ -592,6 +576,7 @@ impl<'a> Scene<'a> {
             body: String::new(),
             setup: String::new(),
             spots: vec![],
+            colorants: Colorants::new(doc),
             device_n: vec![],
             device_n_inks: HashMap::new(),
             warnings: vec![],
@@ -734,6 +719,12 @@ impl<'a> Scene<'a> {
                 has_image_arrays |= level == Level::Two;
             }
         }
+        // A page that the output device separates names every ink in its request, which warns of them.
+        if !self.in_rip {
+            for w in self.colorants.shortened_warnings(self.spots.iter().map(|s| s.name.as_str())) {
+                self.warn(&w);
+            }
+        }
         let custom = self.spots.iter().filter(|s| s.name != vectorcraft_color::swatch::REGISTRATION).map(|s| (s.colorant.clone(), s.cmyk)).collect();
         Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, has_image_arrays, fonts: self.used }
     }
@@ -841,7 +832,7 @@ impl<'a> Scene<'a> {
             let sw = doc.swatch(name).filter(|s| s.spot)?;
             let color = doc.linked_color(sw.paint.color()?, true);
             let cmyk = self.cms.to_cmyk(&color, self.cms.settings().intent).map(unit);
-            let colorant = colorant_name(doc, name, self.in_rip);
+            let colorant = self.colorants.name(name, self.in_rip);
             let rgb = self.rgb_alternate(&color, &colorant);
             let spot = SpotInk { name: name.to_string(), colorant, cmyk, rgb };
             let _ = writeln!(self.setup, "/VCsp{i} [/Separation {} cvn {}] def", ps::string(&spot.colorant), spot.alternate());
@@ -872,7 +863,7 @@ impl<'a> Scene<'a> {
             return None;
         }
         let sw = self.doc.swatch(name).filter(|s| s.spot)?;
-        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &colorant_name(self.doc, name, self.in_rip))
+        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &self.colorants.name(name, self.in_rip))
     }
 
     /// Draw with `draw` in solid paint `p`: once in its color, or, for a process color overprinting
@@ -1928,7 +1919,7 @@ impl<'a> Scene<'a> {
         }
         let mut colorants: Vec<String> = process.iter().map(|&i| PROCESS_PLATES[i].to_string()).collect();
         let mut weights: Vec<[f32; 4]> = process.iter().map(|&i| [0, 1, 2, 3].map(|j| if i == j { 1.0 } else { 0.0 })).collect();
-        let spots: Vec<String> = names.iter().map(|n| colorant_name(self.doc, n, self.in_rip)).collect();
+        let spots: Vec<String> = names.iter().map(|n| self.colorants.name(n, self.in_rip)).collect();
         for (i, name) in spots.iter().enumerate() {
             if PROCESS_PLATES.contains(&name.as_str()) || name == "All" || name == "None" || spots[..i].contains(name) {
                 return None;

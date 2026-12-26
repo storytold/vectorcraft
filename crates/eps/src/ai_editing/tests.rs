@@ -1000,6 +1000,41 @@ fn artboards_of_different_sizes_keep_their_names_and_places() {
     assert_eq!(bounds, Rect::new(50.0, 50.0, 590.0, 100.0));
 }
 
+/// The PDF part of a file shortens the names of its spot inks that are past 127 bytes. A file that
+/// comes in as its PDF part, here because the page has another size than the artboard, has each ink
+/// once, under the full name the editing data gives, and its art links to it.
+#[test]
+fn spot_inks_of_a_pdf_part_take_their_full_names_from_the_editing_data() {
+    let stem = "v".repeat(127);
+    let full = [format!("{stem}A"), format!("{stem}B")];
+    let short = [stem.clone(), format!("{} 2", "v".repeat(115))];
+    let inked = |size: (f64, f64), names: &[String; 2]| {
+        let mut doc = Document::new(size.0, size.1);
+        doc.swatches.extend(names.each_ref().map(|name| Swatch { name: name.clone(), paint: solid(GOLD), global: true, spot: true }));
+        let layer = doc.layers[0].id;
+        for (y, name) in [(10.0, &names[0]), (50.0, &names[1])] {
+            let rect = shapes::rectangle(Rect::new(10.0, y, 60.0, y + 30.0));
+            let rect = Node::path(doc.alloc_id(), rect, Appearance::basic(linked(name, GOLD, 1.0), Paint::None, 0.0));
+            doc.insert(Some(layer), usize::MAX, rect).unwrap();
+        }
+        doc
+    };
+    let (p, _) = private_data(&inked((200.0, 100.0), &full), &opts()).unwrap();
+    let (read, notes, layers) = crate::layered_ai(&p.data, inked((300.0, 250.0), &short), vec![], false, false, 1.0).unwrap();
+    assert!(!layers, "{notes:?}");
+    let inks: Vec<&str> = read.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+    assert_eq!(inks, full.each_ref().map(String::as_str), "{notes:?}");
+    let mut links = vec![];
+    for layer in &read.layers {
+        vectorcraft_doc::swatches::visit_node_paints(layer, &mut |paint| {
+            if let Paint::Solid { swatch: Some(name), .. } = paint {
+                links.push(name.clone());
+            }
+        });
+    }
+    assert_eq!(links, full, "{notes:?}");
+}
+
 /// An artboard larger than the canvas (20,000 points square): the data is written on a large
 /// canvas, at 1/10 of the size, so the artboard lies on the canvas; read beside a page of the
 /// artboard's size in points, it comes back at its size.

@@ -313,6 +313,72 @@ fn a_lab_spot_ink_named_all_keeps_its_lab_alternate() {
     assert!(!text.contains("[/Separation/All/") && !text.contains("[/Separation/All["), "{text}");
 }
 
+/// Add a rectangle filled with all of spot swatch `name` of `color`, a new swatch.
+fn add_spot(d: &mut Document, name: &str, color: Color) {
+    d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    let fill = Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+    let (layer, at) = (d.layers[0].id, d.node_count());
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 40.0, 30.0, 60.0)), Appearance::basic(fill, Paint::None, 0.0));
+    d.insert(Some(layer), at, n).unwrap();
+}
+
+/// Two spot inks whose names share their first 127 bytes, the most a PDF name has, are written
+/// under a name each, the same in the Separation spaces and the DeviceN space of a gradient.
+#[test]
+fn spot_inks_with_names_past_127_bytes_have_one_shortened_name_each() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let stem = "v".repeat(127);
+    let long = [format!("{stem}A"), format!("{stem}B")];
+    let mut d = doc(ColorMode::Cmyk, &[]);
+    for name in &long {
+        add_spot(&mut d, name, gold);
+    }
+    let stop = |offset: f32, name: &String| GradientStop { swatch: Some(name.clone()), ..GradientStop::new(offset, gold) };
+    let both = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0, &long[0]), stop(1.0, &long[1])]));
+    let look = Appearance::basic(Paint::Gradient(Box::new(both)), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 70.0, 140.0, 90.0)), look);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 2, n).unwrap();
+    let out = pdf(&d, json!({}));
+    let text = String::from_utf8_lossy(&out.bytes);
+    let numbered = format!("{}#202", "v".repeat(115));
+    assert!(text.contains(&gold_separation(&format!("/{stem}"))) && text.contains(&gold_separation(&format!("/{numbered}"))), "{text}");
+    assert!(text.contains(&format!("[/DeviceN[/{stem}/{numbered}]")), "{text}");
+    assert!(!text.contains(&"v".repeat(128)) && !text.contains(&format!("/{stem}A")), "no name is past 127 bytes: {text}");
+    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).collect();
+    assert_eq!(shortened.len(), 2, "one warning an ink: {:?}", out.warnings);
+    assert!(shortened[0].contains(&format!("`{stem}`")) && shortened[1].contains(&format!("`{} 2`", "v".repeat(115))), "{shortened:?}");
+}
+
+/// A name is cut between two characters. One of up to 127 bytes is whole, however many characters
+/// its `#` escapes take.
+#[test]
+fn an_ink_name_is_cut_only_past_127_bytes() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    for (name, written) in [("é".repeat(64), "#C3#A9".repeat(63)), ("é".repeat(63), "#C3#A9".repeat(63)), ("v".repeat(127), "v".repeat(127))] {
+        let mut d = doc(ColorMode::Cmyk, &[]);
+        add_spot(&mut d, &name, gold);
+        let out = pdf(&d, json!({}));
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert!(text.contains(&gold_separation(&format!("/{written}"))), "{name}: {text}");
+        assert_eq!(out.warnings.iter().filter(|w| w.contains("127 bytes")).count(), usize::from(name.len() > 127), "{name}: {:?}", out.warnings);
+    }
+}
+
+/// The Lab and RGB alternates are written into the spaces that have the shortened names.
+#[test]
+fn a_spot_ink_with_a_shortened_name_keeps_its_lab_or_rgb_alternate() {
+    let name = "v".repeat(128);
+    let lab = Color::Lab { l: 60.0, a: 40.0, b: 50.0 };
+    for (mode, color, alternate) in [(ColorMode::Cmyk, lab, "[/Lab<<"), (ColorMode::Rgb, Color::rgb(0.25, 0.0, 0.5), "/DeviceRGB<<")] {
+        let mut d = doc(mode, &[]);
+        add_spot(&mut d, &name, color);
+        let out = pdf(&d, json!({}));
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert!(text.contains(&format!("[/Separation/{}{alternate}", &name[..127])), "{text}");
+    }
+}
+
 /// The middle of a gradient between two amounts of black ink stays black ink alone when its
 /// midpoint is moved, also when a stop with other inks follows the grays.
 #[test]

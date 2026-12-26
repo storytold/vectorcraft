@@ -4,13 +4,16 @@
 //! page into, the flatness, and film negatives.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::{Affine, Rect};
 use kurbo::{Shape, Vec2};
+use vectorcraft_doc::ink_names::{NameLimit, shortened_name_warnings};
 use vectorcraft_doc::{Document, Node};
 
-use crate::scene::{Page, Scene, colorant_name};
+use crate::colorants::Colorants;
+use crate::scene::{Page, Scene};
 use crate::{EpsOptions, EpsOutput, Level, comments, ps};
 
 pub(crate) mod fonts;
@@ -81,26 +84,26 @@ pub struct DeviceInk {
 }
 
 impl DeviceInk {
-    /// The PostScript name of the ink's colorant in the pages of `doc`.
-    fn colorant(&self, doc: &Document) -> String {
-        if self.spot { format!("{} cvn", ps::string(&colorant_name(doc, &self.name, true))) } else { format!("/{}", self.name) }
+    /// The PostScript name of the ink's colorant in the pages of the document of `colorants`.
+    fn colorant(&self, colorants: &Colorants) -> String {
+        if self.spot { format!("{} cvn", ps::string(&colorants.name(&self.name, true))) } else { format!("/{}", self.name) }
     }
 }
 
 /// A round halftone dot.
 const SPOT_FUNCTION: &str = "{dup mul exch dup mul add 1 exch sub}";
 /// The keys of a type 5 halftone dictionary that name no colorant's screen: a spot ink with one of
-/// these names is written under another ([`colorant_name`]).
+/// these names is written under another ([`Colorants::name`]).
 pub(crate) const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
 
-/// The page device entries that ask the output device to separate a page of `doc` into `inks`
-/// (PostScript Language Reference, third edition, 6.2.5): a CMYK device with separations, the spot
-/// inks it also has, and the inks it makes plates of, in the order listed. All but `Separations`
-/// are LanguageLevel 3 entries, which a Level 2 device can lack. A device's usual policy is to
-/// ignore an entry it doesn't know (6.2.7).
-fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
+/// The page device entries that ask the output device to separate a page into `inks`, named as
+/// `colorants` has them (PostScript Language Reference, third edition, 6.2.5): a CMYK device with
+/// separations, the spot inks it also has, and the inks it makes plates of, in the order listed.
+/// All but `Separations` are LanguageLevel 3 entries, which a Level 2 device can lack. A device's
+/// usual policy is to ignore an entry it doesn't know (6.2.7).
+fn separation_request(colorants: &Colorants, inks: &[DeviceInk]) -> String {
     let names = |shown: &dyn Fn(&DeviceInk) -> bool| {
-        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(doc)).collect();
+        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(colorants)).collect();
         // One name a line: a page can have many inks, and DSC lines are short.
         names.join("\n")
     };
@@ -115,7 +118,7 @@ fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
 /// third edition, 7.4.6); a colorant without one takes Black's. `negative` inverts the tones. The
 /// screens of spot inks and the default one need a transfer function of their own; a positive
 /// process ink keeps the device's.
-fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
+fn halftone(colorants: &Colorants, inks: &[DeviceInk], negative: bool) -> String {
     let screen = |i: &DeviceInk, spot: bool| {
         let transfer = match (negative, spot) {
             (true, _) => " /TransferFunction {1 exch sub}",
@@ -126,7 +129,7 @@ fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
     };
     let mut s = String::from("<< /HalftoneType 5\n");
     for i in inks {
-        let _ = writeln!(s, "{} {}", i.colorant(doc), screen(i, i.spot));
+        let _ = writeln!(s, "{} {}", i.colorant(colorants), screen(i, i.spot));
     }
     if let Some(i) = inks.iter().find(|i| i.name == "Black").or(inks.first()) {
         let _ = writeln!(s, "/Default {}", screen(i, true));
@@ -191,6 +194,30 @@ fn to_binary(program: &str) -> (Vec<u8>, bool) {
     (out, any)
 }
 
+/// The page comment that names the ink of a plate.
+const PLATE_COLOR: &str = "%%PlateColor: ";
+
+/// What [`PLATE_COLOR`] calls the ink of each plate of `pages`, by the ink's name: the name as it is,
+/// or as a string when it is too long for the line, has characters outside printable ASCII or starts
+/// as a string does. A string too long for the line is shortened, to a name of its own
+/// ([`NameLimit::shortened`]). Warnings cover the shortened labels of the inks printed by `order`.
+fn plate_colors<'a>(pages: &[PrintPage<'a>], order: &[usize]) -> (HashMap<&'a str, String>, Vec<String>) {
+    let room = ps::MAX_COMMENT - PLATE_COLOR.len();
+    let plain = |name: &str| name.len() <= room && !name.starts_with('(') && name.bytes().all(|b| (b' '..=b'~').contains(&b));
+    let names = || pages.iter().filter_map(|p| p.ink).map(|(name, _, _)| name);
+    let limit = NameLimit { bytes: usize::MAX, escaped: room - 2 };
+    let shortened = limit.shortened(names());
+    let value = |name: &str| if plain(name) { name.to_string() } else { ps::string(shortened.get(name).map_or(name, String::as_str)) };
+    let colors = names().map(|name| (name, value(name))).collect();
+    let mut seen = HashSet::new();
+    let printed = order.iter().filter_map(|&i| pages.get(i)?.ink).map(|(name, _, _)| name);
+    let changes = printed.filter(|&name| !plain(name)).filter_map(|name| Some((name, shortened.get(name)?)));
+    let changes = changes.filter(|&(name, _)| seen.insert(name));
+    let comments = "PostScript's plate comments";
+    let warnings = shortened_name_warnings(changes, comments, |_| format!("a line of {comments} holds"));
+    (colors, warnings)
+}
+
 /// Every number of `a` finite?
 fn finite(a: Affine) -> bool {
     a.as_coeffs().iter().all(|v| v.is_finite())
@@ -198,8 +225,9 @@ fn finite(a: Affine) -> bool {
 
 /// The program that draws sheet `p` (its page setup and content, without the DSC page comment),
 /// and what its walks found. Its type is shown through the job's `fonts`; the page setup defines
-/// the fonts it shows, except the ones a Complete job defines in its setup.
-fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Result<(String, Vec<Page>), String> {
+/// the fonts it shows, except the ones a Complete job defines in its setup. `plates`: the
+/// [`plate_colors`] of the job.
+fn sheet(p: &PrintPage, job: &PrintJob, plates: &HashMap<&str, String>, fonts: Option<&RefCell<FontJob>>) -> Result<(String, Vec<Page>), String> {
     let (w, h) = p.size;
     let r = p.area;
     if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite())) {
@@ -239,17 +267,17 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     let mut s = String::with_capacity(art.body.len() + art.setup.len() + 1024);
     let (wi, hi) = (w.ceil() as i64, h.ceil() as i64);
     let _ = writeln!(s, "%%PageBoundingBox: 0 0 {wi} {hi}");
-    if let Some((name, _, _)) = p.ink {
-        // A line break would end the comment and the rest would run as PostScript.
-        let _ = writeln!(s, "%%PlateColor: {}", name.replace(['\r', '\n'], " "));
+    if let Some(color) = p.ink.and_then(|(name, _, _)| plates.get(name)) {
+        let _ = writeln!(s, "{PLATE_COLOR}{color}");
     }
     s.push_str("%%BeginPageSetup\n");
-    let request = if in_rip { separation_request(p.doc, inks) } else { String::new() };
+    let colorants = Colorants::new(p.doc);
+    let request = if in_rip { separation_request(&colorants, inks) } else { String::new() };
     let _ = writeln!(s, "/setpagedevice where {{pop << /PageSize [{} {}]{request} >> setpagedevice}} if", ps::num(w), ps::num(h));
     s.push_str(&page_fonts);
     s.push_str("%%EndPageSetup\nVCdict begin\nq\n");
     if in_rip {
-        s.push_str(&halftone(p.doc, inks, p.negative));
+        s.push_str(&halftone(&colorants, inks, p.negative));
         if p.negative {
             // The clear ink of paper, black on every plate once the tones are inverted.
             let _ = writeln!(s, "{{1 exch sub}} settransfer [/Separation /All /DeviceCMYK {{dup dup dup}}] setcolorspace 0 setcolor");
@@ -285,6 +313,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         s.push_str(&art.body);
         s.push_str("Q\n");
     }
+    let mut art = art;
+    art.warnings.extend(colorants.shortened_warnings(inks.iter().filter(|i| i.spot).map(|i| i.name.as_str())));
     let mut found = vec![art];
     if let Some(marks) = marks {
         // The marks' spot colour spaces are defined after the art is drawn: names may be reused.
@@ -325,8 +355,8 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
     }
     let mut drawn = Vec::with_capacity(pages.len());
     let mut custom: Vec<(String, [f32; 4])> = vec![];
-    let mut warnings: Vec<String> = vec![];
     let mut has_image_arrays = false;
+    let (plates, mut warnings) = plate_colors(pages, order);
     let fonts = (job.fonts != PrintFonts::Outlines).then(|| RefCell::new(FontJob::new(job.fonts)));
     let mut used = UsedGlyphs::new();
     // Only the sheets `order` prints are drawn: the fonts, warnings and colors of the others stay
@@ -343,7 +373,7 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
             continue;
         }
         vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
-        let (s, found) = sheet(p, job, fonts.as_ref())?;
+        let (s, found) = sheet(p, job, &plates, fonts.as_ref())?;
         for (face, gids) in used_glyphs(&found) {
             used.entry(face).or_default().extend(gids);
         }

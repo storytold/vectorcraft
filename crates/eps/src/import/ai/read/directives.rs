@@ -362,10 +362,14 @@ impl<'a> Reader<'a> {
     fn custom_color(&mut self, v: &[u8], cmyk: bool) {
         self.custom_more = Some(cmyk);
         if self.custom_colors.len() >= MAX_CUSTOM_COLORS {
+            self.custom_colors_left_out = true;
             return;
         }
         let Some(open) = v.iter().position(|&b| b == b'(') else { return };
-        let (Some(head), Some(name)) = (v.get(..open), v.get(open..).and_then(ps_bytes)) else { return };
+        let (Some(head), Some(name)) = (v.get(..open), v.get(open..).and_then(ps_bytes)) else {
+            self.custom_colors_left_out = true;
+            return;
+        };
         // One more than a color has, so that too many are seen.
         let parts: Vec<Option<f32>> = head
             .split(u8::is_ascii_whitespace)

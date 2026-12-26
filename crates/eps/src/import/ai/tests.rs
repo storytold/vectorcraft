@@ -5,6 +5,7 @@ use std::sync::Arc;
 use kurbo::{Affine, Point, Rect};
 use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, PatternDef, Unit};
 use vectorcraft_testkit::raster::{diff, render_artboard};
@@ -1235,6 +1236,51 @@ fn pattern_names_are_shown_up_to_their_newline() {
     assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Outer Ink 2", "[None] 2"]);
     assert!(matches!(doc.swatch("Outer Ink").unwrap().paint, Paint::Solid { .. }));
     assert!(matches!(fill(&art(&doc)[0]), Paint::Pattern { pattern, .. } if pattern == "Outer Ink 2"));
+}
+
+#[test]
+fn read_beside_keeps_distinct_inks_with_a_shared_prefix_for_another_creator() {
+    let program_ink = "v".repeat(127);
+    let editing_ink = format!("{program_ink}A");
+    let ps = format!("%!PS-Adobe-3.0\n%%CMYKCustomColor: 0 0 1 0 ({program_ink})\n%%EndComments\n");
+    let art = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let data = stream(&art).replacen("%%EndComments\n", &format!("%%CMYKCustomColor: 1 0 0 0 ({editing_ink})\n%%EndComments\n"), 1);
+    let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+    assert!(doc.swatch(&editing_ink).unwrap().spot);
+    assert!(doc.swatch(&program_ink).unwrap().spot);
+}
+
+#[test]
+fn shortened_inks_returns_none_for_our_header_over_the_custom_color_limit() {
+    let full = "v".repeat(128);
+    let creator = crate::ai_editing::CREATOR_TEXT;
+    let limit = 1000;
+    let mut header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({full})\n");
+    for index in 1..limit {
+        header.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
+    }
+    let data = format!("{header}%%EndComments\n");
+    for name_limit in [NameLimit::POSTSCRIPT, NameLimit::PDF] {
+        let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default(), name_limit).unwrap();
+        assert_eq!(inks.len(), 1);
+        assert_eq!(inks.get(&full[..127]), Some(&full));
+    }
+
+    header.push_str(&format!("%%+ 1 0 0 0 (Ink {limit})\n%%EndComments\n"));
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
+
+    let other = header.replacen(creator, "Another Program", 1);
+    let inks = super::shortened_inks(other.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT);
+    assert_eq!(inks, Some(std::collections::HashMap::new()));
+}
+
+#[test]
+fn shortened_inks_returns_none_for_our_header_with_an_unreadable_custom_color_name() {
+    let creator = crate::ai_editing::CREATOR_TEXT;
+    let unreadable = "v".repeat(5000);
+    let full = "v".repeat(128);
+    let header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({unreadable})\n%%+ 0 1 0 0 ({full})\n%%EndComments\n");
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
 }
 
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
