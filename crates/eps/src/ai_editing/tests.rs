@@ -13021,6 +13021,240 @@ fn type_keeps_fills_strokes_and_effects_of_its_own() {
     }
 }
 
+/// `doc` with its first layer's objects as the art of the symbol `Badge`, in a group when `grouped` and
+/// else the first of them alone, and one instance of it on the layer.
+fn layer_as_symbol(mut doc: Document, grouped: bool) -> Document {
+    let objects = std::mem::take(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap());
+    let art = if grouped { Arc::new(Node::group(doc.alloc_id(), objects)) } else { objects.into_iter().next().unwrap() };
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art });
+    let one = instance(&mut doc, "Badge", Affine::translate((5.0, 5.0)));
+    put(&mut doc, one);
+    doc
+}
+
+/// `doc` with the art of its first symbol in place of its layers.
+fn symbol_as_layer(doc: &Document) -> Document {
+    let mut out = doc.clone();
+    out.layers = vec![doc.symbols[0].art.clone()];
+    out
+}
+
+/// Fails unless the type objects of `got`'s layers are those of `want`'s, in order, with the same
+/// appearances.
+#[track_caller]
+fn same_styled_type(got: &Document, want: &Document, what: &str) {
+    same_lines(&type_lines(got), &type_lines(want));
+    let (mut a, mut b) = (vec![], vec![]);
+    paths(&got.layers, &mut a);
+    paths(&want.layers, &mut b);
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (a, b) in a.iter().zip(&b) {
+        assert!(writer::same_appearance(&a.appearance, &b.appearance), "{what}, {:?}:\n{:?}\n{:?}", b.name, a.appearance, b.appearance);
+    }
+}
+
+/// Clones `doc` with the given layers.
+fn with_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut out = doc.clone();
+    out.layers = layers;
+    out
+}
+
+/// Type with fills, strokes and live effects of its own in a symbol's art is written as type with an
+/// art style, without a warning, and the symbol comes back with the same type and its instance live,
+/// from the editing data alone and beside the page.
+#[test]
+fn type_in_a_symbols_art_keeps_fills_strokes_and_effects_of_its_own() {
+    let doc = layer_as_symbol(type_with_appearances(), true);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 5, "one text object each: {text}");
+    for i in 1..=5 {
+        assert_eq!(text.matches(&format!("\n1 (Anon {i}) XW\n")).count(), 1, "one style each: {text}");
+    }
+    let back = read_back(&doc);
+    assert_eq!(back.symbols.len(), 1);
+    same_styled_type(&symbol_as_layer(&back), &symbol_as_layer(&doc), "alone");
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    let (paged, _, notes) = read_with_page(&doc);
+    assert_eq!(paged.len(), 1, "{notes:?}");
+    assert!(matches!(paged[0].kind, NodeKind::SymbolInstance { .. }), "{:?} {notes:?}", paged[0]);
+}
+
+/// [`type_with_appearances`] without the objects `left_out` names.
+fn type_with_appearances_but(left_out: &[&str]) -> Document {
+    let mut doc = type_with_appearances();
+    let objects = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    objects.retain(|n| !left_out.contains(&n.name.as_deref().unwrap_or_default()));
+    assert_eq!(objects.len(), 5 - left_out.len());
+    doc
+}
+
+/// Two isolated instances of a symbol of type with fills, strokes and effects of its own are written
+/// as their symbol's art, where each type object is type with its art style, as in the definition.
+/// They come back as the type the canvas draws, with the same appearances.
+#[test]
+fn type_in_an_instance_written_as_its_art_keeps_its_appearance() {
+    let mut doc = layer_as_symbol(type_with_appearances_but(&["Offset", "Moved"]), true);
+    let second = instance(&mut doc, "Badge", Affine::translate((10.0, 40.0)));
+    put(&mut doc, second);
+    for n in Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() {
+        Arc::make_mut(n).isolate = true;
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::SYMBOL_ART]);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 9, "three in the symbol and in each instance: {text}");
+    assert!(!text.contains("/SymbolInstance :"), "{text}");
+    let drawn: Vec<Arc<Node>> = doc.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let NodeKind::SymbolInstance { xf, .. } = &n.kind else { panic!("{:?}", n.kind) };
+            let mut art = (*doc.symbols[0].art).clone();
+            art.transform(*xf, false);
+            Arc::new(art)
+        })
+        .collect();
+    let want = with_layers(&doc, drawn);
+    let back = read_back(&doc);
+    same_styled_type(&back, &want, "alone");
+    let (paged, _, notes) = read_with_page(&doc);
+    same_styled_type(&with_layers(&doc, paged), &want, &format!("beside the page: {notes:?}"));
+}
+
+/// An instance of a dynamic symbol that gives type with an appearance of its own another fill is
+/// written as the symbol's art, where that type is type of the new color with its art style.
+#[test]
+fn type_repainted_by_a_dynamic_instance_stays_type() {
+    let mut doc = layer_as_symbol(type_with_appearances_but(&["Offset", "Moved", "Unseen"]), true);
+    doc.symbols[0].dynamic = true;
+    let id = doc.layers[0].children().unwrap()[0].id;
+    let green = vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(0.0, 1.0, 0.0))), ..Default::default() };
+    doc.node_mut(id).unwrap().extras_mut().symbol_overrides = vec![green];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 4, "two in the symbol and two in the instance: {text}");
+    let mut art = vectorcraft_doc::symbol_overrides::instance_art(&doc.symbols[0].art, doc.node(id).unwrap());
+    let NodeKind::Text(changed) = &art.children().unwrap()[0].kind else { panic!("type") };
+    assert_eq!(changed.runs[0].style.fill, solid(Color::rgb(0.0, 1.0, 0.0)));
+    art.transform(Affine::translate((5.0, 5.0)), false);
+    same_styled_type(&read_back(&doc), &with_layers(&doc, vec![Arc::new(art)]), "the instance");
+}
+
+/// Type with an appearance of its own that the 9-slice guides of its symbol cut into pieces is written
+/// as its outlines in an instance written as the symbol's art.
+#[test]
+fn type_that_nine_slice_guides_cut_is_written_as_its_outlines_in_an_instances_art() {
+    let mut doc = layer_as_symbol(type_with_appearances_but(&["Hidden parts", "Offset", "Moved", "Unseen"]), true);
+    doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let id = doc.layers[0].children().unwrap()[0].id;
+    let one = doc.node_mut(id).unwrap();
+    one.isolate = true;
+    one.kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::scale_non_uniform(2.0, 1.0) };
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    for warning in [writer::SYMBOL_ART, writer::TYPE] {
+        assert!(out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+    let mut all = vec![];
+    paths(&read_back(&doc).layers, &mut all);
+    assert!(all.len() > 1, "{all:?}");
+    assert!(!all.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "{all:?}");
+}
+
+/// Type whose fill has Offset Path is written as its outlines in an instance that is written as its
+/// symbol's art, and the type beside it as type.
+#[test]
+fn type_with_an_offset_path_in_an_instance_written_as_its_art_is_written_as_its_outlines() {
+    let mut doc = layer_as_symbol(type_with_appearances_but(&["Moved", "Unseen"]), true);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().isolate = true;
+    let mut all = vec![];
+    paths(&read_back(&doc).layers, &mut all);
+    let typed: Vec<_> = all.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).filter_map(|n| n.name.as_deref()).collect();
+    assert_eq!(typed, ["Stacked", "Hidden parts"]);
+}
+
+/// Type that is a symbol's whole art keeps its appearance too, also type whose Offset Path fill makes
+/// its drawn look a group, and hidden type, which the canvas draws as a symbol's art and which comes
+/// back shown.
+#[test]
+fn type_that_is_a_symbols_whole_art_keeps_its_appearance() {
+    let all = type_with_appearances();
+    let count = all.layers[0].children().unwrap().len();
+    assert_eq!(count, 5);
+    for i in 0..count {
+        let mut one = all.clone();
+        let kept = one.layers[0].children().unwrap()[i].clone();
+        *Arc::make_mut(&mut one.layers[0]).children_mut().unwrap() = vec![kept];
+        let mut doc = layer_as_symbol(one, false);
+        let what = format!("{:?}", doc.symbols[0].art.name);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), 1, "{what}");
+        let back = read_back(&doc);
+        assert_eq!(back.symbols.len(), 1, "{what}");
+        for s in doc.symbols.iter_mut() {
+            Arc::make_mut(&mut s.art).visible = true;
+        }
+        same_styled_type(&symbol_as_layer(&back), &symbol_as_layer(&doc), &what);
+        assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), "{what}");
+    }
+}
+
+/// Type on a large canvas, written at 1/10, comes back with the weights and dashes of its strokes and
+/// the sizes of its effects in the document's points, with its opacity mask, and without a warning.
+#[test]
+fn type_on_a_large_canvas_keeps_its_appearance_at_its_size() {
+    let mut doc = on_large_canvas(type_with_appearances());
+    let dash = Dash { pattern: vec![12.0, 6.0], offset: 3.0, align_corners: false };
+    let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(solid(SKY), 5.0) };
+    let effects = vec![fx("stylize.dropShadow", serde_json::json!({"x": 20.0, "y": 30.0, "blur": 10.0}))];
+    for linked in [true, false] {
+        let mut n = label(&mut doc, 20.0, 130.0, if linked { "Linked" } else { "Unlinked" });
+        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], effects: effects.clone(), contents_index: None }.into();
+        let mask = rect_mask(doc.alloc_id().0, Rect::new(12.0, 90.0, 60.0, 140.0), solid(Color::WHITE), true, false, linked);
+        n.extras_mut().mask = Some(Box::new(mask));
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE || w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(text.contains("%AI24_LargeCanvasScale: 10\n"), "{text}");
+    assert_eq!(text.matches("/AI11Text :").count(), 7, "{text}");
+    let back = read_back(&doc);
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        let (NodeKind::Text(g), NodeKind::Text(w)) = (&got.kind, &want.kind) else { panic!("{:?}: {:?}", want.name, got.kind) };
+        assert_eq!(g.plain_text(), w.plain_text());
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "{:?}\n{:?}\n{:?}", want.name, got.appearance, want.appearance);
+        let mask_box = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| [b.x0, b.y0, b.x1, b.y1]);
+        let (g, w) = (mask_box(got), mask_box(want));
+        assert_eq!(g.is_some(), w.is_some(), "{:?}", want.name);
+        for (g, w) in g.into_iter().flatten().zip(w.into_iter().flatten()) {
+            assert!((g - w).abs() < 1e-2, "{:?}: the mask is at {g}, not {w}", want.name);
+        }
+    }
+}
+
+/// On a large canvas, type with a stroke of its own in a symbol's art, and in the instance written as
+/// that art, is still written as its outlines, with the warnings about type and about styles there.
+#[test]
+fn type_in_a_symbol_of_a_large_canvas_is_written_as_its_outlines() {
+    let doc = on_large_canvas(layer_as_symbol(type_with_appearances(), true));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    for warning in [writer::TYPE, writer::LARGE_CANVAS_STYLES] {
+        assert!(out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+    let text = program(&doc);
+    assert!(!text.contains("/AI11Text :") && !text.contains("(Anon "), "{text}");
+}
+
 /// Type linked to a graphic style names it and comes back linked. Type whose appearance is no
 /// longer the style's comes back with its own appearance and without the link, with a warning.
 #[test]
@@ -13100,8 +13334,8 @@ fn type_with_an_effect_keeps_its_variable() {
 /// its story leaves out what it paints (an underline, its type path's fill, a character's pattern that
 /// can't be written as a pattern: bricks, one repeat of them past the object limit), it is in a thread
 /// with a frame whose appearance is one of these, or it is somewhere a style isn't written on type (in
-/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
-/// nor a style of its own is left behind.
+/// perspective, an opacity mask's art, a clipping object). So is such type in a symbol's art and on a
+/// large canvas. Neither its story nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
@@ -13196,15 +13430,15 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
             put(doc, n);
         }),
-        ("a symbol", |doc| {
-            let art = with(doc, vec![], vec![drop_shadow()]);
+        ("a Warp in a symbol", |doc| {
+            let art = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({}))]);
             doc.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(art) });
             let n = instance(doc, "Label", Affine::IDENTITY);
             put(doc, n);
         }),
-        ("a large canvas", |doc| {
+        ("a Warp on a large canvas", |doc| {
             doc.artboards[0].rect = Rect::new(0.0, 0.0, 20_000.0, 20_000.0);
-            let n = with(doc, vec![], vec![drop_shadow()]);
+            let n = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({}))]);
             put(doc, n);
         }),
     ];
@@ -13566,20 +13800,27 @@ fn a_long_thread_with_appearances_is_looked_at_once_for_each_frame() {
     assert!(some > 0 && twice < 3 * some, "{some} layouts for 12 frames, {twice} for 24");
 }
 
-/// A graph with a label that has an effect of its own is still written as a graph, its label as
-/// outlines.
+/// A graph with a label that has an effect of its own is still written as a graph, and its label as
+/// type with an art style: both come back.
 #[test]
 fn a_graph_with_a_shadowed_label_stays_a_graph() {
     use crate::ai_graph::sample;
     let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
     let mut n = label(&mut doc, 150.0, 200.0, "Q");
     n.appearance.effects = vec![drop_shadow()];
+    let own = n.appearance.clone();
     let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
     doc.insert(Some(axes), usize::MAX, n).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
-    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    assert_eq!(sample::graphs(&read_back(&doc)).len(), 1);
+    assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS || w == writer::TYPE), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("\n1 (Anon 1) XW\n").count(), 1);
+    let back = read_back(&doc);
+    assert_eq!(sample::graphs(&back).len(), 1);
+    let mut all = vec![];
+    paths(&back.layers, &mut all);
+    let labels: Vec<_> = all.iter().filter(|n| matches!(&n.kind, NodeKind::Text(t) if t.plain_text() == "Q")).collect();
+    assert_eq!(labels.len(), 1);
+    assert!(writer::same_appearance(&labels[0].appearance, &own), "{:?}", labels[0].appearance);
 }
 
 /// Type objects with one appearance share one style, whose text a save parses once however many
@@ -16030,10 +16271,9 @@ fn the_nested_mask_of_a_styled_object_is_written_as_it_draws() {
     }
 }
 
-/// On a large canvas no art style of an object is written (the reader scales the styles of a large
-/// canvas): objects with effects are written as their vector art with their geometry effects
-/// applied, with a warning. Type's colors keep their swatch links there: the styles of swatch links
-/// hold no lengths.
+/// On a large canvas no art style of an object other than type is written: paths with effects are
+/// written as their vector art with their geometry effects applied, with a warning. Type's colors keep
+/// their swatch links there: the styles of swatch links hold no lengths.
 #[test]
 fn a_large_canvas_writes_only_the_art_styles_of_type_colors() {
     let mut doc = Document::new(20000.0, 100.0);
@@ -24961,6 +25201,125 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
     }
 }
 
+/// Type with a fill and a stroke of its own in an envelope's contents stays type with its art style:
+/// the envelope is written live, with Edit Contents off and on, and opens live with that type, again
+/// when saved as it opened.
+#[test]
+fn type_in_an_envelope_keeps_fills_and_strokes_of_its_own() {
+    let own = Appearance {
+        items: vec![
+            AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), 3.0)),
+            AppearanceItem::Fill(FillLayer::new(solid(SKY))),
+        ],
+        contents_index: Some(1),
+        effects: vec![],
+    };
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        Arc::make_mut(content.last_mut().unwrap()).appearance = own.clone().into();
+        for round in ["saved", "saved again"] {
+            let what = format!("editing {editing}, {round}");
+            let doc = alone(envelope);
+            let (top, warnings, notes) = read_with_page(&doc);
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::TYPE), "{what}: {warnings:?}");
+            let text = program(&doc);
+            assert_eq!(text.matches("/AI11Text :").count(), 1, "{what}: {text}");
+            assert_eq!(text.matches("1 (Anon 1) XW\n").count(), 1, "{what}: {text}");
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+            assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
+            let kept: Vec<_> = content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| &c.appearance).collect();
+            assert_eq!(kept.len(), 1, "{what}");
+            assert!(writer::same_appearance(kept[0], &own), "{what}: {:?}", kept[0]);
+            envelope = (**back).clone();
+        }
+    }
+}
+
+/// Type with a stroke of its own in an envelope's contents keeps its text variable, and a visibility
+/// variable it is bound to is left out with the warning, as for other type there: the envelope opens
+/// live.
+#[test]
+fn stroked_type_in_an_envelope_keeps_its_text_variable_alone() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = Arc::make_mut(content.last_mut().unwrap());
+        text.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(solid(SKY), 2.0))];
+        let text_id = text.id;
+        let mut doc = alone(envelope);
+        for (name, kind) in [("name", VariableKind::Text), ("shown", VariableKind::Visibility)] {
+            doc.variables.variables.push(Variable { name: name.into(), kind });
+            doc.variables.bind(text_id, name);
+        }
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(warnings.iter().any(|w| w == writer::BINDINGS), "editing {editing}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::TYPE), "editing {editing}: {warnings:?}");
+        let mut page = doc.clone();
+        let id = page.layers[0].children().unwrap()[0].id;
+        let envelope = page.node_mut(id).unwrap();
+        *envelope = vectorcraft_effects::expand_live_deep(Some(&doc), envelope);
+        let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
+        assert!(layers, "editing {editing}: {notes:?}");
+        let NodeKind::Envelope { content, .. } = &read.layers[0].children().unwrap()[0].kind else { panic!("editing {editing}: {notes:?}") };
+        let typed: Vec<NodeId> = content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect();
+        assert_eq!(typed.len(), 1, "editing {editing}");
+        assert_eq!(read.variables.objects_of("name"), typed, "editing {editing}: {notes:?}");
+        assert!(read.variables.objects_of("shown").is_empty(), "editing {editing}: {notes:?}");
+    }
+}
+
+/// A live envelope keeps the stroke and graphic style link of the type in its contents.
+#[test]
+fn stroked_type_in_an_envelope_keeps_its_graphic_style_link() {
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = Arc::make_mut(content.last_mut().unwrap());
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(solid(SKY), 2.0))], ..Appearance::default() };
+        let mut style = vectorcraft_doc::GraphicStyle::new("Stroked", appearance.clone());
+        style.id = 7;
+        text.extras_mut().graphic_style = Some(style.id);
+        text.appearance = appearance.clone().into();
+        doc.graphic_styles.push(style);
+        put(&mut doc, envelope);
+        let (top, warnings, notes) = read_with_page(&doc);
+        for warning in [writer::STYLE_LINKS, writer::ENVELOPES, writer::TYPE] {
+            assert!(!warnings.iter().any(|w| w == warning), "editing {editing}: {warnings:?}");
+        }
+        let [back] = top.as_slice() else { panic!("editing {editing}: {top:#?} {notes:?}") };
+        let NodeKind::Envelope { content, .. } = &back.kind else { panic!("editing {editing}: {back:#?} {notes:?}") };
+        let typed: Vec<_> = content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).collect();
+        let [text] = typed.as_slice() else { panic!("editing {editing}: {content:#?} {notes:?}") };
+        assert!(writer::same_appearance(&text.appearance, &appearance), "editing {editing}: {:?}", text.appearance);
+        assert!(text.extras().graphic_style.is_some(), "editing {editing}: {notes:?}");
+    }
+}
+
+/// Type with an effect of its own in an envelope's contents is written as its outlines, and the
+/// envelope as its art with the warning, without a style or a story left behind.
+#[test]
+fn an_envelope_of_type_with_a_shadow_is_written_as_its_art() {
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        Arc::make_mut(content.last_mut().unwrap()).appearance.effects = vec![drop_shadow()];
+        let doc = alone(envelope);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES), "editing {editing}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert!(!text.contains("/AI11Text :") && !text.contains("%AI11_BeginTextDocument"), "editing {editing}: {text}");
+        let back = read_back(&doc);
+        assert!(!matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::Envelope { .. }), "editing {editing}");
+    }
+}
+
 /// Type with an opacity mask in an envelope's contents stays type with its mask there: the envelope
 /// is written live, with Edit Contents off and on, and opens live again.
 #[test]
@@ -25903,7 +26262,7 @@ fn area_type_wrapped_by_objects_with_art_styles_stays_type() {
     }
 }
 
-/// On a large canvas no object has an art style: area type wrapped by a path with a half opaque fill
+/// On a large canvas no path has an art style: area type wrapped by a path with a half opaque fill
 /// and a stroke, which is a group of two there, is written as outlines.
 #[test]
 fn area_type_wrapped_by_a_split_path_on_a_large_canvas_is_written_as_outlines() {
@@ -26736,10 +27095,10 @@ fn a_graph_with_painted_axis_lines_in_a_see_through_group_is_written_as_its_art(
     assert_eq!(faded, 1, "the group of the axis lines");
 }
 
-/// Type with a stroke of its own in a live graph is written as its outlines, and those of an E are level and
-/// upright lines, as axis lines are: the reader would find two strokes for painted axis lines, so the graph
-/// gets no records and is written as its art from the start, where the E stays type with its stroke. The
-/// outlines of an O are curves, and the graph stays live.
+/// Type with a stroke of its own stays type in a live graph and in one written as its art. It may be
+/// written as its outlines, and those of an E are level and upright lines, as axis lines are, so the graph
+/// with an E gets no records and is written as its art. The outlines of an O are curves, and the graph
+/// stays live.
 #[test]
 fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_reads_back_so() {
     use crate::ai_graph::sample;
@@ -26750,7 +27109,7 @@ fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_read
         let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
         doc.insert(Some(axes), usize::MAX, n).unwrap();
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), live, "{text}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{text}: {:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{text}: {:?}", out.warnings);
         assert_eq!(program(&doc).contains("%_Gs"), live, "{text}");
         let read = read_back(&doc);
@@ -26767,8 +27126,7 @@ fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_read
                 typed.push(strokes.collect::<Vec<_>>());
             }
         });
-        let expected = if live { vec![] } else { vec![vec![(solid(Color::BLACK), 1.0)]] };
-        assert_eq!(typed, expected, "{text}: type with its stroke");
+        assert_eq!(typed, [vec![(solid(Color::BLACK), 1.0)]], "{text}: type with its stroke");
     }
 }
 
@@ -30437,9 +30795,9 @@ fn a_stroke_given_to_type_keeps_its_width() {
     }
 }
 
-/// Type with a stroke of its object's own is a group of its outlines in the definition, which a new
-/// fill would paint over: an instance that gives it one is written as its art, with the fill under
-/// the stroke. One that changes its opacity stays live.
+/// Type with a stroke of its object's own can be a group of its outlines in the definition, which a new
+/// fill would paint over: an instance that gives it one is written as its art, where the type has the
+/// fill under its stroke. One that changes its opacity stays live.
 #[test]
 fn a_fill_given_to_type_with_a_stroke_of_its_own_is_written_as_its_art() {
     let red = solid(Color::rgb(1.0, 0.0, 0.0));
@@ -30462,7 +30820,7 @@ fn a_fill_given_to_type_with_a_stroke_of_its_own_is_written_as_its_art() {
 }
 
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
-/// returns the fills of the paths it reads back as and the opacities of all its objects.
+/// returns the fills of the paths and characters it reads back as and the opacities of all its objects.
 fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {
     let out = export_ai_editing(doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
@@ -30479,6 +30837,8 @@ fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {
                     AppearanceItem::Fill(f) => Some(f.paint.clone()),
                     _ => None,
                 }));
+            } else if let NodeKind::Text(t) = &n.kind {
+                fills.extend(t.runs.iter().map(|r| r.style.fill.clone()));
             }
         });
     }

@@ -357,7 +357,9 @@ impl Writer<'_> {
         let id = self.bound_id(n);
         let in_marks = id != n.id;
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
-        let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
+        // Type with an art style is on `%_` lines of its own, one level deeper than the contents it is in.
+        let hidden = if self.bound_type == Some(n.id) { self.hidden.saturating_sub(1) } else { self.hidden };
+        let contents = self.contents_level.filter(|contents| contents.level == (hidden, self.nest));
         let in_contents = contents.is_some();
         let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
         let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
