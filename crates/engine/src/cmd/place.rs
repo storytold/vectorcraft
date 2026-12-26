@@ -1688,7 +1688,8 @@ impl Session {
                 return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
             }
         }
-        let uses_psd = read.psd_uses_cmyk_context
+        // Inks that became RGB are decoded again in the document's current settings ([`PlaceRead::with_policies`]).
+        let uses_psd = (read.psd_uses_cmyk_context && read.inks.is_none())
             || match &read.loaded.art {
                 Art::Image(img, _) => matches!(read.loaded.format.id, "psd" | "psb") && img.blob.is_psd_separated(),
                 Art::Vector { src, .. } => src.images.values().any(ImageBlob::is_psd_separated),
