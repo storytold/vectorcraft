@@ -43,6 +43,12 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// placed, it gets the objects of the symbol's art, and then the most that 9-slice guides can make of
 /// them.
 pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
+    outline_placed(doc, n, true, fits)
+}
+
+/// [`outline_object_within`], which clips the cells of 9-slice guides or, without `clip_slices`,
+/// places each object once by them ([`Document::place_symbol_art_unclipped`]).
+fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
@@ -69,9 +75,19 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
                 return None;
             }
             let art = fitting.unwrap_or_else(shown);
-            let mut art = doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, |most| {
+            let reserve = |most: u64| {
                 fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count() as u64) as usize)
-            })?;
+            };
+            let unclipped = if clip_slices { None } else { doc.symbol_slice_map(symbol, *xf) };
+            let mut art = match unclipped {
+                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve)?,
+                Some(map) => {
+                    if !reserve(map.most_placed_unclipped(&art, doc)) {
+                        return None;
+                    }
+                    doc.place_symbol_art_unclipped(symbol, &art, *xf)?
+                }
+            };
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
             let mut out = Node::group(n.id, vec![Arc::new(art)]);
@@ -110,9 +126,10 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
     separate_clipping_text_paint(n, true)
 }
 
-/// [`outline_object`], with the art of a symbol instance rebased to `origin`.
+/// [`outline_object`], with the art of a symbol instance rebased to `origin`. Its 9-slice cells are
+/// clipped only for a writer that clips ([`crate::bake::clips_slices`]).
 fn outline_rebased(doc: Option<&Document>, n: &Node, origin: Vec2) -> Option<Node> {
-    let mut placed = outline_object(doc, n)?;
+    let mut placed = outline_placed(doc, n, crate::bake::clips_slices(), None)?;
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         rebase_materialized_art(&mut placed, origin);
     }
@@ -471,17 +488,18 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 }
 
 /// [`expand_live_deep`] for a live member of a group or layer being baked, leaving the objects that
-/// do not draw as they are with `visible_only` ([`Hooks::visible_appearance_only`]). A stroke at 0%
-/// opacity stays a stroke, and one too complex to outline in art that does not draw is not reported
-/// ([`crate::HiddenArt`]). A visible live object inside `n` with effects of its own becomes the art
-/// it draws with them ([`crate::reshape::bent_member_art`], which `nodes` limits). In a group or
-/// layer that takes the shapes of its members ([`crate::reshape::PathShapes`]), strokes stay strokes
-/// on the bent paths.
+/// do not draw as they are with `visible_only` ([`Hooks::visible_appearance_only`]). A stroke with a
+/// gradient along or across it stays a stroke on the bent path, which the effects of the group or
+/// layer reshape, and so does one at 0% opacity ([`bake_appearance_for_effects`]). One too complex
+/// to outline in art that does not draw is not reported ([`crate::HiddenArt`]). A visible live
+/// object inside `n` with effects of its own becomes the art it draws with them
+/// ([`crate::reshape::bent_member_art`], which `nodes` limits). In a group or layer that takes the
+/// shapes of its members ([`crate::reshape::PathShapes`]), strokes stay strokes on the bent paths.
 pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool, nodes: &crate::reshape::SymbolNodes) -> Node {
     let open = || !crate::reshape::PathShapes::on();
     let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
     let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
-    let appearance = |n: &Node| bake(&|| crate::bake::bake_appearance_showing(doc, n).or_else(|| container(n)));
+    let appearance = |n: &Node| bake(&|| bake_appearance_for_effects(doc, n).or_else(|| container(n)));
     let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n).or_else(|| container(n)));
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let clip_region = |n: &Node| crate::HiddenArt::bake(|| crate::clip::live_clip_region(n));

@@ -543,6 +543,92 @@ fn an_effect_on_a_group_keeps_the_transform_effect_of_an_intertwine_in_it() {
     }
 }
 
+/// The stroke of its own of a group in an envelope, and a Pathfinder operation there, take the bent
+/// shape of the path of an envelope in the group, not the outline of that path's stroke.
+#[test]
+fn a_group_in_an_envelope_leaves_stroke_outlines_out_of_its_own_stroke() {
+    let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.x1 - b.x1, a.y0 - b.y0, a.y1 - b.y1].iter().all(|e| e.abs() < 1.0);
+    let inner = squeezed(stroked(), bending());
+    let bent = painted(&expand_live_deep(None, &inner))[0].0;
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    for by in [None, Some(40.0)] {
+        let expected = bent + Vec2::new(by.unwrap_or(0.0), 0.0);
+        let effected = |mut group: Node| {
+            group.appearance.effects.extend(by.map(moved));
+            crate::bake_container_appearance(None, &group, true).expect("the group's appearance is baked")
+        };
+        let mut own = Node::group(NodeId(103), vec![Arc::new(inner.clone())]);
+        own.appearance.items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(green.clone(), 2.0)));
+        let mut rows = vec![];
+        effected(own).walk(&mut |n| {
+            rows.extend(n.appearance.items.iter().filter(|i| *i.paint() == green).map(|_| n.geometric_bounds().expect("a shape")));
+        });
+        assert!(matches!(rows[..], [b] if near(b, expected)), "moved by {by:?}: {rows:?}, and the path {expected:?}");
+
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let above = Node::path(NodeId(106), shapes::rectangle(Rect::new(95.0, 80.0, 105.0, 120.0)), look);
+        let mut united = Node::group(NodeId(103), vec![Arc::new(inner.clone()), Arc::new(above)]);
+        united.appearance.effects.push(fx("pathfinder.add", json!({})));
+        let bounds = painted(&effected(united)).into_iter().map(|(b, _)| b).reduce(|a, b| a.union(b)).expect("the united shape");
+        assert!(near(bounds, expected), "moved by {by:?}: the united shape {bounds:?}, and the path {expected:?}");
+    }
+}
+
+/// An effect on a group in an envelope reshapes a stroke with a gradient along or across it in an
+/// envelope in the group, and what the outer envelope draws of the stroke moves with it.
+#[test]
+fn an_effect_on_a_group_moves_a_gradient_stroke_in_an_envelope_in_it() {
+    use vectorcraft_doc::StrokeGradientMode;
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let doc = Document::new(400.0, 400.0);
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(gradient, 16.0);
+        stroke.gradient_mode = mode;
+        let mut path = stroked();
+        path.appearance.items.retain(|i| matches!(i, AppearanceItem::Fill(_)));
+        path.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let group = |by: f64| {
+            let mut group = Node::group(NodeId(103), vec![Arc::new(squeezed(path.clone(), bending()))]);
+            group.appearance.effects.push(moved(by));
+            group
+        };
+        let baked = |by: f64| crate::bake_container_appearance(None, &group(by), true).expect("the group's effect is baked");
+        let (moved_art, plain) = (baked(40.0), baked(10.0));
+        assert!(painted(&plain).iter().any(|(_, stroke)| *stroke), "{mode:?}: the stroke stays one for the group's effect");
+        assert_moved(&moved_art, &plain, 30.0, &format!("{mode:?}, the group's art"));
+
+        // The outer envelope makes the stroke gradient meshes, which lie where the stroke is.
+        let meshes = |by: f64| {
+            let mut bounds = vec![];
+            bent_in(&doc, &group(by)).walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Mesh(_)) {
+                    bounds.push(n.geometric_bounds().expect("a mesh"));
+                }
+            });
+            bounds.into_iter().reduce(|a: Rect, b| a.union(b)).expect("the stroke's meshes")
+        };
+        // A path with that stroke alone is its own art, so an envelope does not bake it again and again.
+        let mut alone = path.clone();
+        alone.appearance.items.retain(|i| matches!(i, AppearanceItem::Stroke(_)));
+        assert!(crate::bake::bake_appearance_for_effects(None, &alone).is_none(), "{mode:?}: the stroke alone");
+        assert!(crate::bake::bake_appearance_for_effects(None, &path).is_some(), "{mode:?}: the fill and the stroke apart");
+
+        // A compound path becomes one path, whatever paint its contours have of their own.
+        let mut compound = Node::new(NodeId(104), NodeKind::Compound { children: vec![Arc::new(stroked())], rule: craft_geom::FillRule::NonZero });
+        compound.appearance = alone.appearance.clone();
+        assert!(crate::bake::bake_appearance_for_effects(None, &compound).is_some(), "{mode:?}: a compound path with the stroke alone");
+
+        // The outer envelope bends the art it moves over, so the meshes move by about the 30 pt between
+        // the two effects and not by all of them.
+        let (far, close) = (meshes(40.0), meshes(10.0));
+        let shifts = [far.x0 - close.x0, far.x1 - close.x1];
+        assert!(shifts.iter().all(|s| (15.0..45.0).contains(s)), "{mode:?}: the meshes {far:?} and {close:?}");
+    }
+}
+
 /// The fill of a group and a compound shape or Pathfinder operation take the bent shape of an
 /// envelope's path, not the outline of its stroke.
 #[test]

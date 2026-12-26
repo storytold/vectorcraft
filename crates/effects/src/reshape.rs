@@ -2917,10 +2917,11 @@ fn live_member_art(
 /// of its groups and layers outside clipping paths, and in the opacity masks that move with those,
 /// as the art they draw with their own effects:
 /// - each envelope, and each live object that holds one, other than a distorted Repeater. The
-///   envelope's art also bends the symbol instances in it and its strokes with a gradient along or
-///   across them, as [`crate::expand_live_deep`] gives it. In a group that takes the shapes of its
-///   members ([`PathShapes`]) only the symbol instances become art, and all of them stay as they are
-///   while strokes are marked ([`MarkedStrokes`]).
+///   envelope's art also bends the symbol instances in it, as [`crate::expand_live_deep`] gives it.
+///   Its strokes with a gradient along or across them stay strokes on the bent paths, because the
+///   effects of `n` do not reshape gradient meshes. In a group that takes the shapes of its members
+///   ([`PathShapes`]) only the symbol instances become art, and all of them stay as they are while
+///   strokes are marked ([`MarkedStrokes`]).
 /// - without `visible_only`, each hidden live object with visible effects of its own, still hidden.
 ///   The effects of `n` can then reshape it and leave its raster effects on it.
 ///

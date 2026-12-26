@@ -555,8 +555,8 @@ fn geometry_effects_in_an_envelope_reshape_the_region_it_clips_to() {
         let mut late = crate::reshape::clip_region_path(&plain).unwrap();
         late.appearance.effects.push(offset());
         assert_same_region(&off, &late, what);
-        // With it, the envelope bends the paths with their effects applied.
-        assert_eq!(region(&on) == region(&off), matches!(what, "group" | "blend"), "{what}");
+        // With it, the envelope bends the paths, groups and live objects with their effects applied.
+        assert_ne!(region(&on), region(&off), "{what}");
     }
 }
 

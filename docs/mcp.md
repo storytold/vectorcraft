@@ -13519,7 +13519,9 @@ reopen it. While another document is active, OK closes the dialog without saving
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
-objects together; each pass that flattens transparency for a print job counts its own. A Repeater that does not fit is
+objects together, with those of the envelopes, blends and repeats whose contents have geometry effects; each pass that
+flattens transparency for a print job, a PDF or an EPS, and each pass that makes the editing data for other apps in an
+`.ai`, PDF or EPS file, counts its own. A Repeater that does not fit is
 written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. The limit also counts the distorted Repeaters in a group, layer or live object with a geometry effect, and those
 in a compound shape or in a group or layer with a Pathfinder effect. When they do not fit, that group, layer or live
@@ -27423,21 +27425,28 @@ placed documents, and a group's own fills and strokes. An image or gradient mesh
 those effects make of it outside an envelope: each copy of a Transform effect bends where it stands, and the gradient
 mesh bends as flat pieces. When the bent pieces of an object's images need more room than one evaluation has left of
 its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The pieces count when they are made and again in
-the finished art. A 3D effect builds its solid from the bent art, and the effects listed with it apply in order, with
-Distort Appearance on too. As outside an envelope, a placed document draws without its 3D effect. The own effects of a
-live object that is itself a clipping path do not change the region it clips to. Without Distort Appearance all these
+the finished art. In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its
+weight through that envelope and bends as a filled outline only with the envelopes around the group. A 3D effect builds
+its solid from the bent art, and the effects listed with it apply in order, with
+Distort Appearance on too. As outside an envelope, a placed document draws without its 3D effect. The own geometry
+effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
-printing and Flatten Transparency differ from the canvas here: with the option on or off, they apply the geometry
-effects of the contents first and then fit the envelope to the result. There a Transform effect that moves all the
-contents of an envelope made with a mesh or a top object does not move them, because the mesh or the top object's path
-stays where it is. A warp envelope moves with its contents, by the full distance. Three kinds of effects follow the
-canvas in these outputs too, so with Distort Appearance they bend with the art: those inside the art of a symbol
-instance that has no effects of its own, in HP-GL files, Flatten Transparency and output that flattens transparency;
-those in an envelope inside symbol art, in printing that flattens transparency and simulates overprint; and those in
-a linked opacity mask of an object in the envelope, in PDF and SVG files. With Distort Appearance, Distort Linear
-Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+printing and Flatten Transparency also draw envelopes, blends and repeats as the canvas does when their contents have
+geometry effects. They write such an object as a group of the art it draws, also in the editing data of `.ai` files,
+where the reply's `warnings` reports it. Flatten Transparency does so only for objects it flattens and keeps the others
+as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
+4,000,000 at most. Past that limit, which is VectorCraft's own, the geometry effects of the contents apply first, and
+the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used as a clipping path
+whose contents have geometry effects is written as the region that the canvas clips to. Separations also print a blend between different spot colors, and a live object that holds
+one, that way, and the steps blend on the plate of each ink. Each pass that flattens transparency for a print job, a
+PDF or an EPS counts its own objects toward the limit. So does each pass that makes the editing data for other apps in
+an `.ai`, PDF or EPS file: one for the layers, one for the art of symbols and patterns, one for each level of nested
+opacity masks, and the same again for template sublayers and for each page of an EPS. Flatten Transparency also applies
+the limits of `object.flattenTransparency`: when an envelope, blend or repeat that shows does not fit in them, the
+command fails without changes. With Distort Appearance, Distort Linear Gradients bends linear gradients and Distort
+Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless

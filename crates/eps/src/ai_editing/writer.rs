@@ -36,9 +36,7 @@ mod symbols;
 mod texts;
 mod variables;
 
-#[cfg(test)]
-pub(super) use blends::BLENDS;
-pub(super) use blends::unbaked_blends;
+pub(super) use blends::{BLENDS, unbaked_blends};
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
@@ -47,7 +45,6 @@ pub(super) use copies::{
     TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
 pub(super) use copies::{copied_anchor_limit, instance_ids};
-#[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
 pub(super) use folds::FOLD_LIMIT;
@@ -732,6 +729,9 @@ pub(super) struct Writer<'a> {
     pub(super) unbaked_on_path: HashSet<NodeId>,
     /// The Objects on Path groups written ([`on_path`]).
     on_path: on_path::OnPath,
+    /// The objects in the live objects that baking replaced by their art ([`super::ExpandedLive`]),
+    /// which that art holds only copies of.
+    pub(super) expanded: HashSet<NodeId>,
     /// The id each object an asset holds is written with ([`assets`]).
     asset_ids: HashMap<NodeId, u64>,
     /// The objects of assets written with their id, and the same in the order they were written,
@@ -925,6 +925,7 @@ impl<'a> Writer<'a> {
             unbaked_blends: HashSet::new(),
             unbaked_on_path: HashSet::new(),
             on_path: on_path::OnPath::default(),
+            expanded: HashSet::new(),
         }
     }
 
@@ -1189,7 +1190,13 @@ impl<'a> Writer<'a> {
         true
     }
 
-    fn warn(&mut self, w: &str) {
+    /// Whether the document has an object with this `id`, also one in a live object that is written
+    /// as its art ([`Self::expanded`]).
+    fn in_document(&self, id: NodeId) -> bool {
+        self.expanded.contains(&id) || self.doc.node(id).is_some()
+    }
+
+    pub(super) fn warn(&mut self, w: &str) {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
