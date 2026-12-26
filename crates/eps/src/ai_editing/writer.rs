@@ -59,7 +59,7 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_objects};
+pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, leave_out_masks, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{
     OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
@@ -101,7 +101,7 @@ pub(super) const PATTERN_DETAIL: &str =
     "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles and in art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask or an instance written as its symbol's art, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -601,8 +601,8 @@ pub(super) struct Writer<'a> {
     /// The objects that may be written with an art style, as they were before baking, by id
     /// ([`styles::styled_objects`]).
     pub(super) styled: HashMap<NodeId, Arc<Node>>,
-    /// The objects of the opacity masks' art in each symbol's art and each pattern's tile art that
-    /// may be written with an art style, by the symbol's or pattern's name
+    /// The type in each symbol's art and the objects of the opacity masks' art there and in each
+    /// pattern's tile art that may be written with an art style, by the symbol's or pattern's name
     /// ([`styles::styled_definitions`]). [`Self::define_symbol`] and [`Self::define_pattern`] write
     /// a definition's art with its own as [`Self::styled`].
     pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
@@ -1554,14 +1554,7 @@ impl<'a> Writer<'a> {
         if n.extras().graph.is_some() && !self.in_look && graph.is_none() {
             self.warn(GRAPHS);
         }
-        // On the layers or in an opacity mask's art (a symbol's and a pattern tile's included),
-        // outside art cut to a clipping object: with its art style, when it has one (type on the
-        // layers only, and nothing of a graph written as a graph but its opacity masks' art).
-        if !self.in_look
-            && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest)))
-            && self.clip.is_none()
-            && self.with_any_style(n, graph.is_some() || (self.in_graph && self.mask_level.is_none()))
-        {
+        if !self.in_look && self.placed_with_style(n, graph.is_some()) {
             return;
         }
         self.effects(n);
@@ -1601,19 +1594,8 @@ impl<'a> Writer<'a> {
                     self.end_group("U", xy);
                 }
             }
-            NodeKind::Path { path, rule, guide, .. } => {
-                if *guide {
-                    // A path for each subpath with points, with the guide's own transparency, not
-                    // the one the object before it set.
-                    let subpaths = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
-                    if subpaths > 0 && self.take_art(subpaths, copies::anchor_count(&path.subpaths)) {
-                        self.set_object_xy(xy.object());
-                        ai_ops::guide(&mut self.body, self.to_art, path, true);
-                    }
-                } else {
-                    self.shape(n, path, *rule, xy);
-                }
-            }
+            NodeKind::Path { path, guide: true, .. } => self.guide_path(path, xy),
+            NodeKind::Path { path, rule, .. } => self.shape(n, path, *rule, xy),
             NodeKind::Compound { rule, .. } => self.shape(n, &compound_path(n), *rule, xy),
             NodeKind::Text(_) => self.text(n, xy),
             NodeKind::Image(im) if n.is_distorted_image() => self.distorted_image(n, im, xy),
@@ -2534,6 +2516,16 @@ impl<'a> Writer<'a> {
 
     // ---------- paths ----------
 
+    /// The guide `path`: a path for each subpath with points, with the guide's own transparency `xy`,
+    /// not the one the object before it set.
+    fn guide_path(&mut self, path: &PathData, xy: Xy) {
+        let subpaths = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
+        if subpaths > 0 && self.take_art(subpaths, copies::anchor_count(&path.subpaths)) {
+            self.set_object_xy(xy.object());
+            ai_ops::guide(&mut self.body, self.to_art, path, true);
+        }
+    }
+
     /// A path's fills and strokes, with the path's transparency `xy`: one object with one fill and
     /// a plain stroke over it where it can be, else [`Self::paint_items`].
     fn shape(&mut self, n: &Node, path: &PathData, rule: FillRule, xy: Xy) {
@@ -2994,7 +2986,7 @@ impl<'a> Writer<'a> {
         let blend_key = self.blend_level == Some((self.hidden, self.nest));
         if (self.hidden > 0 && contents.is_none() && !blend_key && !(in_mask && thread.is_none()))
             || self.clip.is_some()
-            || (self.in_symbol && (!self.symbols_live || contents.is_some()))
+            || (self.in_symbol && contents.is_some())
             || (thread.is_none() && !(texts::holds(n, &unfitted, wrap_held) && self.texts.has_room(t)))
         {
             self.outlined += 1;

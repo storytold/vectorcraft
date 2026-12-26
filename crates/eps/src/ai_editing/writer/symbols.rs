@@ -242,9 +242,9 @@ fn changes_kept(
                 return false;
             }
         }
-        // Type with fills, strokes or effects of its object's own is a group of its outlines, which a
-        // new fill or stroke would paint over, and a path past it names an object in the group. A
-        // stroke that type is given must keep its weight.
+        // Type with fills, strokes or effects of its object's own is a group of its outlines where it
+        // has no art style, which a new fill or stroke would paint over, and a path past it names an
+        // object in the group. A stroke that type is given must keep its weight.
         if let NodeKind::Text(t) = &n.kind
             && !o.is_empty()
         {
@@ -758,10 +758,11 @@ impl Writer<'_> {
             std::mem::take(&mut self.wrote_pattern),
             (std::mem::take(&mut self.wrote_fixed), std::mem::replace(&mut self.inner_scale, 1.0)),
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
-            // The art's masks' objects are written with their art styles, those of no other art.
+            // The art's type and its masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
-            // The styles that hold its type's patterns place them in this art's space.
-            std::mem::take(&mut self.texts.links),
+            // The styles that hold its type's patterns place them in this art's space, and its type is at
+            // its own size on a large canvas too.
+            (std::mem::take(&mut self.texts.links), std::mem::replace(&mut self.texts.canvas_scale, 1.0)),
         );
         // The matrices of gradients, instances and type's patterns are written about the canvas point
         // of art space's origin, y up; `Bg` places a gradient on the art as it lies in the symbol's space.
@@ -808,14 +809,13 @@ impl Writer<'_> {
             &shown
         };
         // A definition holds a group: art of another kind, and a plain group of one object (which
-        // the reader takes for that group), are written in one.
+        // the reader takes for that group), are written in one, and so is type written with an art
+        // style ([`Self::wrapped_symbol_art`]).
         let wrap = !matches!(root.kind, NodeKind::Group { clip: false, .. }) || crate::import::symbol_art_member(root).is_some();
         let nest = std::mem::replace(&mut self.nest, 1);
         let pattern_depth = std::mem::take(&mut self.pattern_depth);
         let rebound = std::mem::take(&mut self.on_path.rebound);
-        if wrap {
-            self.line("u");
-            self.node(root);
+        if self.wrapped_symbol_art(root, wrap) {
             if self.symbols_live && self.wrote_pattern {
                 let _ = writeln!(entries, "%_1 /Int ({PATTERN_SPACE_KEY}) ,");
             }
@@ -848,7 +848,7 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
-            self.texts.links,
+            (self.texts.links, self.texts.canvas_scale),
         ) = saved;
         self.doc = page_doc;
         (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;

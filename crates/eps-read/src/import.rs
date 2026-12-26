@@ -134,13 +134,13 @@ pub use ate::{
     dictionary_language_code, justification_percent, linked_own_scales, record_version, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
-pub(crate) use native::scale_symbols;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
     layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
-pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document};
+pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_object};
+pub(crate) use native::{data_effect_scaling, scale_symbols};
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
 pub use text::{document_font_kept, postscript_face, postscript_form, postscript_word};

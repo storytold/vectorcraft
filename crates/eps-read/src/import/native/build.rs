@@ -11,8 +11,8 @@ use super::slots::{
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
-    without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSpace, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type,
+    take_symbol_type, without_instance_type,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -309,7 +309,8 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too: the page isn't there to draw it.
-    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
+    let space = SymbolSpace { frames: &structure.slot_frames, template, scale: structure.symbol_scale };
+    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, space) else { return false };
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
     // Each slot needs its story, and the layers, symbols and masks share the text limit.
     let Some(text_left) = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)) else { return false };
@@ -537,8 +538,8 @@ pub(super) fn build_weighing(
         bbox,
         artboard,
         template,
-        hidden_unread,
-        unread,
+        mut hidden_unread,
+        mut unread,
         unread_elsewhere,
         slot_names,
         slot_frames,
@@ -554,6 +555,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_scale,
         symbol_guides,
         template_layers_flagged: _,
         xml_ids,
@@ -583,7 +585,7 @@ pub(super) fn build_weighing(
     let unit = scaled.unwrap_or(unit);
     let small = visible.filter(|_| scaled.is_some()).map(|v| {
         let mut v = Box::new(v.clone());
-        scale_document(&mut v, 1.0 / unit, false);
+        scale_document(&mut v, 1.0 / unit, false, symbols_own_size);
         v
     });
     let visible = small.as_deref().or(visible);
@@ -726,15 +728,17 @@ pub(super) fn build_weighing(
     let none_drawn = none_shown || (symbols_own_size && only_empty_shown(&infos, &mut read));
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
+    let aside = warped_type.symbols_aside(symbol_scale, frame.is_some(), &envelopes_drawn, typed_blends.own_art(&doc));
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } = take_symbol_type(
         &mut doc,
         &mut read,
-        (&slot_frames, center),
+        SymbolSpace { frames: &slot_frames, template: center, scale: symbol_scale },
         &slot_names,
         [(&mut shown, none_drawn), (&mut hidden, no_slots)],
         &mut page_fonts,
         &mut warnings,
     )?;
+    left_out.mark(&mut unread, &mut hidden_unread, &aside)?;
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
@@ -831,8 +835,8 @@ pub(super) fn build_weighing(
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
-    // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
-    // other live envelopes, one opens live only where the layers with it draw as the page.
+    // Waiting envelopes keep their drawn art unless the layers have a page for comparison or
+    // a previous comparison identified envelopes that can open live without a page.
     let warped_type = warped_type.compared(frame.is_some(), page.includes_non_printing(), &mut notes);
     let kept = [&threaded_frames, &bound_text, &bound_visible];
     let slots = (&filled, &mask_type.filled, &text_looks);
@@ -978,12 +982,15 @@ pub(super) fn build_weighing(
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
         let kept = kept.chain(in_masks.iter().copied());
-        // The symbols' type is made without the art's scale, which the styles are defined at.
+        // The symbols' type is made at their own scale, and the styles are defined at the art's. On a
+        // large canvas VectorCraft wrote, whose symbols are at their own size, the styles are in the
+        // units of the canvas whatever type in a symbol they set.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+        let styles_of_symbols = !(symbols_own_size && canvas_scale != 1.0);
+        let in_symbols = symbol_made.iter().filter(|_| styles_of_symbols).filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)? / scale, &**t))
+            Some((read.own_scale(*story, *frame)? * symbol_scale / scale, &**t))
         });
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
@@ -3232,14 +3239,12 @@ fn drop_guides_off_boards(doc: &mut Document) {
 
 /// Draw `doc`'s layers, artboards, guides and perspective grid `k` times as large, from the origin,
 /// with their strokes, effects and pattern tiles, and with `styles` the strokes and effects of its graphic
-/// styles.
-pub fn scale_document(doc: &mut Document, k: f64, styles: bool) {
+/// styles. `own`: the data is VectorCraft's own (as for `data_effect_scaling`).
+pub fn scale_document(doc: &mut Document, k: f64, styles: bool, own: bool) {
     let a = Affine::scale(k);
-    let scaling = document_scaling();
     for layer in &mut doc.layers {
         let layer = Arc::make_mut(layer);
-        layer.transform(a, scaling);
-        scale_wrap_offsets(layer, k);
+        scale_object(layer, k, own);
         // A transform leaves ruler guides where they are: their positions scale here.
         layer.map_ruler_guide_positions(&mut |_, pos| *pos *= k);
     }
@@ -3249,15 +3254,45 @@ pub fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     ai::scale_perspective(doc, k);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
-            scale_style(g, k);
+            scale_style(g, k, own);
         }
     }
 }
 
-pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64) {
+/// Draw `n` and what it holds `k` times as large, from the origin, with their strokes, effects,
+/// pattern tiles and text wrap offsets, as [`scale_document`] draws a document's layers.
+pub fn scale_object(n: &mut Node, k: f64, own: bool) {
+    n.transform(Affine::scale(k), document_scaling(own));
+    scale_wrap_offsets(n, k);
+}
+
+pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64, own: bool) {
     style.appearance.scale_strokes(scale);
-    style.appearance.scale_effects(scale, vectorcraft_effects::scale_effect);
+    style.appearance.scale_effects(scale, data_effect_scaling(own));
     transform_style_patterns(style, Affine::scale(scale));
+}
+
+/// What scales the effects of editing data between its units and the document's points. `own`: the
+/// data is VectorCraft's own, which holds the default Precision of a Pathfinder effect whatever its
+/// canvas's scale is ([`scale_own_effect`]). Other data holds every length in its units.
+pub(crate) fn data_effect_scaling(own: bool) -> fn(&mut vectorcraft_doc::Effect, f64) {
+    if own { scale_own_effect } else { vectorcraft_effects::scale_effect }
+}
+
+/// Scales the lengths of `e` by `s` as [`vectorcraft_effects::scale_effect`] does, but keeps the
+/// Precision of a Pathfinder effect, which is in the document's points.
+fn scale_own_effect(e: &mut vectorcraft_doc::Effect, s: f64) {
+    let precision = vectorcraft_effects::takes_pathfinder_options(&e.id).then(|| e.params.get("precision").cloned());
+    vectorcraft_effects::scale_effect(e, s);
+    let (Some(precision), Some(params)) = (precision, e.params.as_object_mut()) else { return };
+    match precision {
+        Some(p) => {
+            params.insert("precision".to_string(), p);
+        }
+        None => {
+            params.remove("precision");
+        }
+    }
 }
 
 pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle, transform: Affine) {
@@ -3269,9 +3304,9 @@ pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle
 }
 
 /// What [`scale_document`] and [`scale_symbols`] scale with the art: strokes, effects and pattern
-/// tiles.
-fn document_scaling() -> Scaling {
-    Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), patterns: true, ..Default::default() }
+/// tiles. `own`: as [`data_effect_scaling`] takes it.
+fn document_scaling(own: bool) -> Scaling {
+    Scaling { strokes: true, effects: Some(data_effect_scaling(own)), patterns: true, ..Default::default() }
 }
 
 /// A document read in units of `1/k` points drawn at its size: [`scale_document`], and its wrapped
@@ -3280,7 +3315,7 @@ fn document_scaling() -> Scaling {
 /// layers and its symbols ([`scale_symbols`]). The scaled strokes are kept within the ranges a
 /// document takes ([`Node::keep_strokes_in_range`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
-    scale_document(doc, k, styles);
+    scale_document(doc, k, styles, own_size);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
             g.appearance.keep_strokes_in_range();
@@ -3288,7 +3323,7 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool)
     }
     if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(own_size), own_size);
         }
     }
     for layer in &mut doc.layers {
@@ -3326,8 +3361,8 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     let (a, back) = (Affine::scale(k), Affine::scale(1.0 / k));
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
-        art.transform(a, document_scaling());
-        transform_unlinked_masks(art, a, document_scaling(), false);
+        art.transform(a, document_scaling(false));
+        transform_unlinked_masks(art, a, document_scaling(false), false);
         art.keep_strokes_in_range();
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
@@ -3364,7 +3399,7 @@ fn compact_masks_present(doc: &Document) -> bool {
 pub(super) fn clear_compact_masks(doc: &mut Document) {
     if compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(), true);
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(false), true);
         }
     }
 }
@@ -4360,10 +4395,26 @@ mod candidate_tests {
             doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             ids.push(id);
         }
-        scale_document(&mut doc, 10.0, false);
+        scale_document(&mut doc, 10.0, false, false);
         let offsets: Vec<_> = ids.iter().map(|id| doc.node(*id).and_then(|n| n.extras().wrap)).collect();
         let wrap = |offset| Some(vectorcraft_doc::TextWrap { offset, invert: true });
         assert_eq!(offsets, [wrap(60.0), wrap(1000.0), wrap(-1000.0)]);
+    }
+
+    /// The Precision of a Pathfinder effect is in the document's points in VectorCraft's own data, set
+    /// or missing, and in the data's units in other files, as an effect's other lengths are in both.
+    #[test]
+    fn only_other_apps_data_scales_a_pathfinder_precision() {
+        let scaled = |own: bool, id: &str, params: serde_json::Value, key: &str| {
+            let mut e = vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            data_effect_scaling(own)(&mut e, 10.0);
+            e.params.get(key).and_then(serde_json::Value::as_f64)
+        };
+        for (own, set, missing) in [(true, Some(0.5), None), (false, Some(5.0), Some(0.1))] {
+            assert_eq!(scaled(own, "pathfinder.add", serde_json::json!({"precision": 0.5}), "precision"), set, "own: {own}");
+            assert_eq!(scaled(own, "pathfinder.add", serde_json::json!({}), "precision"), missing, "own: {own}");
+            assert_eq!(scaled(own, "stylize.feather", serde_json::json!({"radius": 2.0}), "radius"), Some(20.0), "own: {own}");
+        }
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
