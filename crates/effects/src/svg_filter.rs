@@ -5,6 +5,7 @@
 //! skewed user space), its object bounding box is the box of the drawn pixels, and it runs at the
 //! Document Raster Effects resolution when the view shows the object at a finer one.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -206,10 +207,11 @@ fn rebuilt(f: roxmltree::Node) -> String {
 fn write_rebuilt(n: roxmltree::Node, out: &mut String) {
     let name = n.tag_name().name();
     let mut attrs: Vec<(&str, String)> = vec![];
+    let mut taken = HashSet::new();
     // An attribute without a prefix comes first, as usvg takes it.
     for ns in [None, Some(SVG_NS), Some(XLINK_NS)] {
         for a in n.attributes().filter(|a| a.namespace() == ns && (ns != Some(XLINK_NS) || a.name() == "href")) {
-            if FILTER_ATTRIBUTES.contains(&a.name()) && !attrs.iter().any(|(k, _)| *k == a.name()) {
+            if FILTER_ATTRIBUTES.contains(&a.name()) && taken.insert(a.name()) {
                 attrs.push((a.name(), rebuilt_value(a)));
             }
         }
