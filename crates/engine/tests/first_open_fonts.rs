@@ -16,7 +16,7 @@ use vectorcraft_doc::{
     CharStyle, ColorMode, CompositeFont, CompositePart, CompositeParts, Document, LinkInfo, Node, NodeKind, PlacedDocument, TextObject,
     placed_document,
 };
-use vectorcraft_engine::cmd::clipboard;
+use vectorcraft_engine::cmd::{clipboard, fileio};
 use vectorcraft_engine::{DocState, Session, waits_for_fonts};
 use vectorcraft_testkit::pdf::{PdfPage, pdf};
 use vectorcraft_testkit::wait_until;
@@ -105,6 +105,24 @@ fn settled_by_the_installed_fonts(folder: &std::path::Path) -> Vec<(&'static str
             "a dimension drawn again",
             Box::new(|| {
                 open(&mut Session::new(), "dimension.vectorcraft", &dimension_file());
+            }),
+        ),
+        (
+            "the read that comes before a file with a dimension to draw again opens",
+            Box::new(|| {
+                fileio::read_for_open("dimension.vectorcraft", &dimension_file(), None, &json!({}), false, false).unwrap();
+            }),
+        ),
+        (
+            "type copied while its FreeHand font name is still to be looked up",
+            Box::new(|| {
+                let mut s = Session::new();
+                open(&mut s, "type.fh8", &vectorcraft_freehand::synth::repeated_paragraph("Two lines", 1));
+                let st = s.doc().unwrap();
+                let mut type_id = None;
+                st.doc.walk(|n| type_id = type_id.or_else(|| matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+                let clip = clipboard::Clipboard::of_type(st, type_id.unwrap(), None).unwrap();
+                assert_eq!(clip.type_range.unwrap().runs[0].style.font_family, FAMILY);
             }),
         ),
         (

@@ -2,7 +2,7 @@
 //! placed images from `vectorcraft-freehand`, mapped to editable VectorCraft art. The file is
 //! never written back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
@@ -501,16 +501,14 @@ pub(crate) fn freehand_font(name: &str, requested: &str) -> (String, String) {
 
 /// The style of `run`. While its font can't be looked up among the installed fonts, it keeps the
 /// name the file gives it, noted in `unresolved` ([`Document::unresolved_fonts`]).
-fn style_of(run: &fh::TextRun, unresolved: &mut Vec<(String, String)>) -> CharStyle {
+fn style_of(run: &fh::TextRun, unresolved: &mut BTreeSet<(String, String)>) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
         // FreeHand stores the family name for this face. Its upright style is Light.
         let requested_style = if run.font.eq_ignore_ascii_case("BookmanITC Lt BT") { "Light" } else { &style.font_style };
         (style.font_family, style.font_style) = if vectorcraft_text::FontDb::global().answers_without_installed() {
             let name = (run.font.clone(), requested_style.to_string());
-            if !unresolved.contains(&name) {
-                unresolved.push(name.clone());
-            }
+            unresolved.insert(name.clone());
             name
         } else {
             freehand_font(&run.font, requested_style)

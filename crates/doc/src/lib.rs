@@ -526,7 +526,7 @@ pub struct Document {
     /// style once they are. Copies of the document carry them, the undo history's included. Never
     /// saved.
     #[serde(skip)]
-    pub unresolved_fonts: Vec<(String, String)>,
+    pub unresolved_fonts: BTreeSet<(String, String)>,
     /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
     /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
     /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo

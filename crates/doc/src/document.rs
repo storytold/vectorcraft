@@ -370,7 +370,7 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
-            unresolved_fonts: vec![],
+            unresolved_fonts: Default::default(),
             plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,

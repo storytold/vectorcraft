@@ -3019,7 +3019,7 @@ fn a_save_during_a_dialog_preview_writes_the_names_of_fonts_still_to_be_looked_u
     let mut s = session(200.0, 100.0, 1);
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let style = vectorcraft_doc::CharStyle { font_family: AS_IN_THE_FILE.into(), ..Default::default() };
-    doc.unresolved_fonts = vec![(AS_IN_THE_FILE.into(), style.font_style.clone())];
+    doc.unresolved_fonts = [(AS_IN_THE_FILE.into(), style.font_style.clone())].into();
     let (layer, id) = (doc.layers[0].id, doc.alloc_id());
     let text = vectorcraft_doc::TextObject::point((20.0, 60.0).into(), "Words", style);
     doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();

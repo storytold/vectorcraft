@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
@@ -637,6 +638,33 @@ impl Session {
             resolve_fonts(doc);
         }
         looks
+    }
+
+    /// Look up the font names that `runs`, copied out of `doc`, still have as its file gave them
+    /// ([`Document::unresolved_fonts`]). A copy does not carry the list of those names, so this waits
+    /// for the installed fonts when `runs` have some.
+    pub(crate) fn resolve_copied_fonts(doc: &Document, runs: &mut [TextRun]) {
+        if !doc.unresolved_fonts.is_empty() {
+            let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
+            NamedFonts::of(&doc.unresolved_fonts).resolve(runs);
+        }
+    }
+
+    /// Resolve copied font names, carry their composite definitions, and refresh cached text bounds.
+    pub(crate) fn resolve_clipboard_fonts(doc: &Document, clip: Clipboard) -> Clipboard {
+        if doc.unresolved_fonts.is_empty() {
+            return clip;
+        }
+        let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
+        let mut d = clip.measuring_document();
+        if !NamedFonts::of(&doc.unresolved_fonts).resolve_in(&mut d) {
+            return clip;
+        }
+        // Measured at the coordinates `doc` allows.
+        let mut named = Clipboard { source_canvas: doc.canvas, ..clip.with_type_of(d) };
+        named.refresh_composite_fonts_from(doc);
+        let measured = clipboard_in_fonts_now(&named).unwrap_or(named);
+        Clipboard { source_canvas: clip.source_canvas, ..measured }
     }
 
     /// Text layout bounds are a cache (not saved): compute them after its fonts are registered, or
@@ -1322,33 +1350,60 @@ impl DocState {
     }
 }
 
+type FontStyles<'a> = HashMap<&'a str, OnceCell<(String, String)>>;
+
+/// File font names and their styles, with resolutions cached on first use.
+struct NamedFonts<'a>(HashMap<&'a str, FontStyles<'a>>);
+
+impl<'a> NamedFonts<'a> {
+    fn of(names: &'a BTreeSet<(String, String)>) -> Self {
+        let mut fonts = HashMap::<&str, FontStyles<'_>>::new();
+        for (name, style) in names {
+            fonts.entry(name).or_default().insert(style, OnceCell::new());
+        }
+        Self(fonts)
+    }
+
+    /// The font of `run`, when it has one of the names.
+    fn of_run(&self, run: &TextRun) -> Option<&OnceCell<(String, String)>> {
+        self.0.get(run.style.font_family.as_str())?.get(run.style.font_style.as_str())
+    }
+
+    /// Give the `runs` that have one of the names its family and style.
+    fn resolve(&self, runs: &mut [TextRun]) {
+        for run in runs {
+            if let Some(font) = self.of_run(run) {
+                let (family, style) = font.get_or_init(|| cmd::fileio::freehand_font(&run.style.font_family, &run.style.font_style));
+                run.style.font_family.clone_from(family);
+                run.style.font_style.clone_from(style);
+            }
+        }
+    }
+
+    /// Give the type of `doc` that has one of the names its family and style → whether some had one.
+    fn resolve_in(&self, doc: &mut Document) -> bool {
+        let mut found = false;
+        let mut named = |t: &TextObject| t.runs.iter().any(|r| self.of_run(r).is_some());
+        let mut resolve = |t: &mut TextObject| {
+            self.resolve(&mut t.runs);
+            found = true;
+        };
+        for tree in text_trees_mut(doc) {
+            each_text_where(tree, &mut named, &mut resolve);
+        }
+        let art = doc.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()).flat_map(|p| p.art.iter_mut());
+        for tree in art {
+            each_text_where(tree, &mut named, &mut resolve);
+        }
+        found
+    }
+}
+
 /// Give the type of `doc` that still has a font name as its file gave it
 /// ([`Document::unresolved_fonts`]) the family and style reading the file now would give it.
 fn resolve_fonts(doc: &mut Document) {
-    let names: Vec<_> = std::mem::take(&mut doc.unresolved_fonts)
-        .into_iter()
-        .map(|(name, style)| {
-            let font = cmd::fileio::freehand_font(&name, &style);
-            (name, style, font)
-        })
-        .collect();
-    let font_of = |r: &TextRun| names.iter().find(|(name, style, _)| r.style.font_family == *name && r.style.font_style == *style);
-    let mut named = |t: &TextObject| t.runs.iter().any(|r| font_of(r).is_some());
-    let mut resolve = |t: &mut TextObject| {
-        for r in &mut t.runs {
-            if let Some((.., (family, style))) = font_of(r) {
-                r.style.font_family.clone_from(family);
-                r.style.font_style.clone_from(style);
-            }
-        }
-    };
-    for tree in text_trees_mut(doc) {
-        each_text_where(tree, &mut named, &mut resolve);
-    }
-    let art = doc.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()).flat_map(|p| p.art.iter_mut());
-    for tree in art {
-        each_text_where(tree, &mut named, &mut resolve);
-    }
+    let names = std::mem::take(&mut doc.unresolved_fonts);
+    NamedFonts::of(&names).resolve_in(doc);
 }
 
 /// Whether `clip` holds no type measured before the fonts changed to those of count `now`

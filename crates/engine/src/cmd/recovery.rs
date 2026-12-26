@@ -1242,8 +1242,8 @@ struct Meta {
     links_from: Option<String>,
     /// The font names the copy has as the document's file gave them, still to be looked up
     /// ([`Document::unresolved_fonts`]): it was written before the installed fonts had been read.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    unresolved_fonts: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    unresolved_fonts: BTreeSet<(String, String)>,
     /// The copy has type that may be laid out without the installed fonts, still being read as it
     /// was made ([`DocState::awaits_fonts`]): the restored document is laid out again, with the
     /// Repeater backdrops sampled from such type.

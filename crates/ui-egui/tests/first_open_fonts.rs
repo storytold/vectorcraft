@@ -156,7 +156,7 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     assert_eq!(copies(&soon), 2, "it waits for the fonts or the next round again");
     // An app that closes now copies both: there is no later round.
     let (mut closing, left) = with_modified_documents();
-    Arc::make_mut(&mut closing.session.doc_mut().unwrap().doc).unresolved_fonts = vec![(FAMILY.into(), "Regular".into())];
+    Arc::make_mut(&mut closing.session.doc_mut().unwrap().doc).unresolved_fonts = [(FAMILY.into(), "Regular".into())].into();
     save_within(&mut closing.session, std::time::Duration::from_secs(120)).unwrap();
     assert_eq!(copies(&left), 2);
     let listed = |name: &String| name.ends_with(".json") && String::from_utf8_lossy(&left.read(name).unwrap()).contains("unresolved_fonts");

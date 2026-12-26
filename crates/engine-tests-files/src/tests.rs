@@ -94,4 +94,5 @@ mod typeglyphbounds;
 mod typepath;
 mod typescale;
 mod typeundo;
+mod unresolved_fonts;
 mod webexport;
