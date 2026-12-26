@@ -96,6 +96,13 @@ pub(crate) struct Exporter<'a> {
     /// distorted images are cut, and strokes and the clips outside them are outlined for their size
     /// under it.
     tile_placement: craft_geom::Affine,
+    /// The space of the cell of the tiling pattern being drawn → the page: the cell's stream starts
+    /// without the transform the pattern is painted under ([`Exporter::on_page`]). The identity
+    /// outside of such cells.
+    cell_space: craft_geom::Affine,
+    /// How large the canvas draws the image of the pattern tiles being drawn, as a share of their
+    /// size on the page ([`vectorcraft_doc::PatternDef::drawn_share`]). 1 outside of patterns.
+    drawn_share: f64,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
