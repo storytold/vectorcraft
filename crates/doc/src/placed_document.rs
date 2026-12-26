@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde::{Deserialize, Serialize};
@@ -1620,6 +1620,47 @@ impl PlacedSource {
     }
 }
 
+/// The image resources and kept reads that a document gives its placed files from
+/// ([`Document::placed_inputs`]), held weakly: none of them gets the address of another.
+pub struct PlacedInputs {
+    images: Vec<PlacedInput>,
+    prepared: Weak<BTreeMap<String, Arc<ReadDocument>>>,
+    mounted: Weak<PlacementFiles>,
+}
+
+/// The bytes that an image resource holds under `key`.
+struct PlacedInput {
+    key: String,
+    bytes: Weak<Vec<u8>>,
+    proxy: Option<Weak<Vec<u8>>>,
+}
+
+impl PlacedInput {
+    fn is_of(&self, key: &str, blob: &ImageBlob) -> bool {
+        let same_proxy = match (&self.proxy, &blob.proxy) {
+            (Some(held), Some(now)) => holds(held, now),
+            (None, None) => true,
+            _ => false,
+        };
+        self.key == key && holds(&self.bytes, &blob.bytes) && same_proxy
+    }
+}
+
+impl PlacedInputs {
+    /// Whether `doc` gives its placed files from the same resources and reads.
+    pub fn are_of(&self, doc: &Document) -> bool {
+        holds(&self.prepared, &doc.prepared_placed)
+            && holds(&self.mounted, &doc.placed_reads.files)
+            && self.images.len() == doc.images.len()
+            && self.images.iter().zip(&doc.images).all(|(held, (key, blob))| held.is_of(key, blob))
+    }
+}
+
+/// Whether `held` was made from `now`.
+fn holds<T>(held: &Weak<T>, now: &Arc<T>) -> bool {
+    std::ptr::eq(held.as_ptr(), Arc::as_ptr(now))
+}
+
 /// A file that [`Document::placed_swatches`] has still to look in: its placements, one for each path
 /// they link it by, its blob, the read that the document placing it keeps, and how many files it is
 /// placed in.
@@ -1701,6 +1742,21 @@ impl Document {
     /// without looking through its art.
     pub fn may_show_placed_reads(&self) -> bool {
         !self.images.is_empty() && (!self.prepared_placed.is_empty() || !read_keys(self).is_empty())
+    }
+
+    /// What this document gives its placed files from, to tell later whether another document gives
+    /// them from the same.
+    pub fn placed_inputs(&self) -> PlacedInputs {
+        let image = |(key, blob): (&String, &ImageBlob)| PlacedInput {
+            key: key.clone(),
+            bytes: Arc::downgrade(&blob.bytes),
+            proxy: blob.proxy.as_ref().map(Arc::downgrade),
+        };
+        PlacedInputs {
+            images: self.images.iter().map(image).collect(),
+            prepared: Arc::downgrade(&self.prepared_placed),
+            mounted: Arc::downgrade(&self.placed_reads.files),
+        }
     }
 
     /// The swatches that the art of the placed files brings to this document, in the order
@@ -2412,6 +2468,29 @@ mod tests {
         let found = host.placed_swatches(PlacedFiles::Every);
         assert!(found.swatches.is_empty());
         assert!(found.complete);
+    }
+
+    /// A copy of a document gives its placed files from the same resources until an image, its
+    /// preview or a kept read is replaced.
+    #[test]
+    fn placed_inputs_follow_the_images_and_the_kept_reads() {
+        let blob = |bytes: &[u8]| ImageBlob::new("application/json", bytes.to_vec());
+        let mut d = Document::new(40.0, 20.0);
+        d.images.insert("inputs".into(), blob(b"file"));
+        let inputs = d.placed_inputs();
+        assert!(inputs.are_of(&d.clone()));
+
+        let mut image = d.clone();
+        image.images.insert("inputs".into(), blob(b"file"));
+        assert!(!inputs.are_of(&image), "another image under the key");
+        let mut preview = d.clone();
+        preview.images.get_mut("inputs").unwrap().proxy = Some(Arc::new(vec![0]));
+        assert!(!inputs.are_of(&preview), "a preview");
+        let mut read = d.clone();
+        let file = (Document::new(40.0, 20.0), Node::group(NodeId(60), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        read.keep_placed_read(&placed("inputs"), d.images["inputs"].bytes.clone(), file);
+        assert!(!inputs.are_of(&read), "a kept read");
+        assert!(inputs.are_of(&d));
     }
 
     /// An overprint in the art of a placed document, or in a symbol that art uses, counts once the

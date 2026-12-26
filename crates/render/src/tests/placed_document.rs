@@ -520,8 +520,7 @@ fn cmyk_host(key: &str, read: (Document, Node, Rect)) -> Document {
 fn on_plates(renderer: &mut Renderer, d: &Document, plates: &[&str]) -> [u8; 3] {
     let _reads = d.use_prepared_placed_reads();
     let proof = proof::ProofSetup { separations: Some(plates.iter().map(|p| p.to_string()).collect()), ..Default::default() };
-    let opts =
-        RenderOptions { background: Some([255; 4]), proof: Some(proof), overprint_preview: true, smooth_images: false, ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), overprint_preview: true, smooth_images: false, ..Default::default() };
     let [r, g, b, _] = renderer.render(d, 100, 100, Affine::IDENTITY, &opts).pixel(30, 30);
     [r, g, b]
 }
@@ -590,6 +589,25 @@ fn a_placed_files_ink_follows_the_documents_swatch_of_its_name() {
         assert!(r < 100 && b > 150, "pass {pass}: the document's cyan ink: {r}, {b}");
         let [r, _, b] = on_plates(&mut renderer, &without, &all);
         assert!(r > 150 && b < 100, "pass {pass}: the file's red ink: {r}, {b}");
+    }
+}
+
+/// One renderer shows the ink of the read that each document keeps, also when two documents share
+/// their art, swatches and image and only the kept read of the file differs.
+#[test]
+fn a_placed_files_ink_follows_the_read_that_the_document_keeps() {
+    let _serial = serial();
+    let first = cmyk_host("own-spot-kept", spot_page("First Ink"));
+    let mut second = first.clone();
+    let mut placed = None;
+    first.visit_placed(|_, p| placed = Some(p.clone()));
+    second.keep_placed_read(&placed.expect("the placed file"), first.images["own-spot-kept"].bytes.clone(), spot_page("Second Ink"));
+    let mut renderer = Renderer::new();
+    for pass in 0..2 {
+        for (d, ink) in [(&first, "First Ink"), (&second, "Second Ink")] {
+            let [r, g, b] = on_plates(&mut renderer, d, &[ink]);
+            assert!(r < 20 && g < 20 && b < 20, "pass {pass}: solid {ink} on its own plate: {r}, {g}, {b}");
+        }
     }
 }
 
@@ -700,11 +718,7 @@ fn an_images_spot_plate_in_a_placed_file_shows_on_its_own_plate() {
     let plain = cmyk_host("own-spot-image", (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     let mut moved = plain.clone();
     let params = serde_json::json!({"moveV": 1});
-    moved.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
-        id: "distort.transform".into(),
-        params,
-        visible: true,
-    });
+    moved.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
     for (what, d) in [("plain", &plain), ("with an effect", &moved)] {
         let mut renderer = Renderer::new();
         assert_eq!(on_plates(&mut renderer, d, &PROCESS), [255; 3], "{what}: nothing on the process plates");

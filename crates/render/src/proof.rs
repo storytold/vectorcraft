@@ -44,7 +44,7 @@ use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
-use vectorcraft_doc::placed_document::{PlacedSources, reads_revision};
+use vectorcraft_doc::placed_document::{PlacedInputs, PlacedSources, reads_revision};
 use vectorcraft_doc::symbol_overrides::changed_parts;
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
@@ -130,6 +130,8 @@ pub(crate) struct PlacedInks {
     library: Shared<Map<String, Value>>,
     own: Shared<Vec<Swatch>>,
     groups: Shared<Vec<SwatchGroup>>,
+    /// The images and kept reads the placed files came from.
+    inputs: PlacedInputs,
     /// The placed-file cache revision before the swatch scan.
     reads: u64,
     complete: bool,
@@ -144,6 +146,7 @@ impl PlacedInks {
             && Shared::ptr_eq(&self.groups, &doc.swatch_groups)
             && Shared::ptr_eq(&self.library, &doc.unknown)
             && self.roots.iter().map(Arc::as_ptr).eq(doc.art_roots().map(Arc::as_ptr))
+            && self.inputs.are_of(doc)
             && placed_scan_is_current(self.reads, self.complete, &self.sources)
     }
 }
@@ -171,6 +174,7 @@ pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut 
             library: doc.unknown.clone(),
             own: doc.swatches.clone(),
             groups: doc.swatch_groups.clone(),
+            inputs: doc.placed_inputs(),
             reads,
             complete: found.complete,
             sources: found.sources,

@@ -2958,6 +2958,10 @@ A spot ink that only a placed file has, or a file placed in it, has a plate of i
 `color.plates` and `color.samplePlate`, as in printed separations. An ink that the document also names is one ink. If the document's swatch of that
 name is a spot color, it defines the ink. If it is a process color, there is no spot plate of that name: art separates the color it holds onto the
 process plates, and an image's own plate of that ink prints there in the swatch's color, as in print.
+When the document has no swatch of that name and several placed files do, the first of those files in the order that output adds them defines the ink
+in the same way: a process color there means no spot plate of that name. Files on template layers and on layers with Print turned off come last.
+Files placed only on hidden layers bring no plate. Hiding a layer inside a group or turning its Print off changes neither:
+its files bring their inks in their usual order.
 `color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file
 and a file could not be read, exceeded nesting limits, or had only its preview available after the scan.
 The key is omitted otherwise, including when `view.separationsPreview` lists only placed files that are already cached.

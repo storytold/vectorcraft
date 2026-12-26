@@ -182,6 +182,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 vectorcraft_color::cms::profiles_generation(),
                 app.host.files().can_pick(),
                 app.hover_doc,
+                // A placed file read in the background can bring an ink to the plate list.
+                session.active().filter(|st| !st.doc.images.is_empty()).map(|_| vectorcraft_doc::placed_document::reads_revision()),
             ),
         ),
         "stroke" => {

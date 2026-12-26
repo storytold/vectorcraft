@@ -99,22 +99,25 @@ fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
 
 /// One row of the Plates list: the CMYK composite or a plate.
 struct PlateRow {
+    /// The plate's name; the composite has none.
+    plate: Option<String>,
     shown: String,
     /// The plate's ink; the composite has none.
     chip: Option<Color32>,
     visible: bool,
 }
 
-/// The Plates list's rows: the CMYK composite (key 0), then plate `n` at key `n + 1`.
+/// The Plates list's rows: the CMYK composite, then the plates. The key of a row is its plate's name,
+/// so the keyboard focus stays on a plate when another is listed before it.
 struct Plates(Vec<PlateRow>);
 
-impl DisplayOrder<usize> for Plates {
+impl DisplayOrder<Option<String>> for Plates {
     fn len(&self) -> usize {
         self.0.len()
     }
 
-    fn key(&self, at: usize) -> usize {
-        at
+    fn key(&self, at: usize) -> Option<String> {
+        self.0.get(at).and_then(|row| row.plate.clone())
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
@@ -122,7 +125,7 @@ impl DisplayOrder<usize> for Plates {
     }
 }
 
-impl ItemSource<usize> for Plates {
+impl ItemSource<Option<String>> for Plates {
     fn toggled(&self, at: usize, column: &ColumnKey) -> bool {
         *column == EYE && self.0.get(at).is_some_and(|row| row.visible)
     }
@@ -296,8 +299,9 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     let coverage = coverage(app, ui, &v);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
-    let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
+    let mut rows = vec![PlateRow { plate: None, shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
     rows.extend(plates.iter().map(|p| PlateRow {
+        plate: Some(p.name.clone()),
         shown: if p.spot { crate::i18n::fmt(tl!("{name} (spot)"), &[("name", &p.name)]) } else { p.name.clone() },
         chip: Some(chip(p.rgb)),
         visible: visible(&p.name),
@@ -318,9 +322,9 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         .enabled(on)
         .columns(columns)
         .show_items(ui, &rows, &mut |key, item| {
-            let Some(row) = rows.0.get(*key) else { return ListRow::new(Label::Empty) };
+            let Some(row) = rows.0.get(item.at) else { return ListRow::new(Label::Empty) };
             let tooltip =
-                if *key == 0 { tl!("Show all plates") } else { tl!("Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)") };
+                if key.is_none() { tl!("Show all plates") } else { tl!("Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)") };
             let mut list_row = ListRow::new(row.shown.clone()).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
             if let Some(ink) = row.chip {
                 list_row = list_row.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
@@ -328,7 +332,7 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(percent) = key.checked_sub(1).and_then(|i| coverage.as_ref()?.get(i).copied().flatten()) {
+            if let Some(percent) = item.at.checked_sub(1).and_then(|i| coverage.as_ref()?.get(i).copied().flatten()) {
                 list_row = list_row.cell(COVERAGE, format!("{percent:.0}%"));
             }
             list_row.cells(item.cells()).state(item.row.clone())
@@ -342,18 +346,17 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let target_id = out.response.id.with("ink-menu-target");
     for event in out.events {
         if let CollectionEvent::ContextMenu(request) = &event {
-            let ink = request.key.checked_sub(1).and_then(|i| plates.get(i));
             ui.ctx().data_mut(|data| {
                 data.remove::<String>(target_id);
-                if let Some(ink) = ink {
-                    data.insert_temp(target_id, ink.name.clone());
+                if let Some(ink) = &request.key {
+                    data.insert_temp(target_id, ink.clone());
                 }
             });
         }
         // A flip lands once: a click's set, or a sweep's commit at the release. It carries the Alt held at the press.
         let CollectionEvent::Toggle(EditEvent::Set { after: edit, .. } | EditEvent::Commit { after: edit, .. }) = event else { continue };
-        let p = match edit.key.checked_sub(1).and_then(|n| plates.get(n)) {
-            Some(plate) => eye_click(&plate.name, edit.mods.alt),
+        let p = match &edit.key {
+            Some(plate) => eye_click(plate, edit.mods.alt),
             None => json!({"plates": plates.iter().map(|p| p.name.clone()).collect::<Vec<_>>()}),
         };
         act(app, "view.separationsPreview", p);
@@ -769,6 +772,34 @@ mod tests {
         assert!(panel.focused("Show Only This Plate"));
         panel.key(Key::Enter, Modifiers::NONE);
         assert_eq!(proof::view().separations.unwrap(), ["Black"]);
+    }
+
+    /// The keyboard focus stays on a plate when an ink is listed before it.
+    #[test]
+    fn a_focused_plate_keeps_the_focus_when_an_ink_is_listed_before_it() {
+        if !crate::testing::in_own_process("panels::separations::tests::a_focused_plate_keeps_the_focus_when_an_ink_is_listed_before_it") {
+            return;
+        }
+        let ink = |name: &str| {
+            let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.6, 1.0, 0.0));
+            vectorcraft_color::Swatch { name: name.into(), paint, global: true, spot: true }
+        };
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut doc = Document::new(100.0, 100.0);
+        doc.swatches = vec![ink("Kept Ink")].into();
+        assert!(app.session.replace_document(0, doc.clone()));
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let mut panel = Panel::new(app, plates_section);
+        panel.focus("Kept Ink (spot)");
+        assert!(panel.focused("Kept Ink (spot)"));
+
+        doc.swatches.insert(0, ink("Earlier Ink"));
+        assert!(panel.app().session.replace_document(0, doc));
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows("Earlier Ink (spot)"));
+        assert!(panel.focused("Kept Ink (spot)"));
     }
 
     #[test]
