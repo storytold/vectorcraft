@@ -40,6 +40,7 @@
 mod ai_editing;
 mod ai_graph;
 mod ai_ops;
+mod colorants;
 pub mod dcs;
 mod gradient_key;
 mod import;
@@ -299,7 +300,8 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     let doc: &Document = &drawn;
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
-    let page = scene::Scene::new(doc, opts).run();
+    let mut page = scene::Scene::new(doc, opts).run();
+    page.warnings.extend(colorants::Colorants::new(doc).shortened_warnings(page.spots.iter().map(String::as_str)));
     let mut setting_notes = vec![];
     let thumb = thumbnail.and_then(|t| match tiff::png(t) {
         Ok(png) => Some(png),
