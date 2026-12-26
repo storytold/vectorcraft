@@ -1171,6 +1171,24 @@ mod tests {
         }
     }
 
+    /// Type at a point does not wrap, so of the copies that Build makes of it only the one in the lowest
+    /// layer has the group's text wrap options.
+    #[test]
+    fn build_gives_point_type_the_text_wrap_of_its_group_once() {
+        let (mut s, _, _) = type_page();
+        let point = run(&mut s, "text.create", json!({"x": 140, "y": 200, "text": "HH", "size": 90}))["id"].as_u64().unwrap();
+        let top = square(&mut s);
+        let group = apply(&mut s, &[point, top], "object.group", &json!({})).unwrap();
+        wrap_each(&mut s, &[(group, Some(WRAP))]);
+
+        run(&mut s, "layer.releaseToLayers", json!({"id": group, "build": true}));
+        let mut wraps = vec![];
+        for n in s.doc().unwrap().doc.layers[0].children().unwrap().iter().skip(1) {
+            n.walk(&mut |c| wraps.extend(matches!(c.kind, NodeKind::Text(_)).then_some(c.extras().wrap)));
+        }
+        assert_eq!(wraps, [Some(WRAP), None]);
+    }
+
     /// Deep Ungroup and Release All Containers on nested groups give each object the options of the
     /// outermost group that has some, which are the ones type uses. Ungroup gives them to the group inside.
     #[test]

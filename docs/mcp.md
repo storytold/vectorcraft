@@ -23014,11 +23014,13 @@ The group's options replace those that a member has, because type uses the optio
 group has none, the members keep theirs. With Invert Wrap on, each object holds the type inside it, so two objects that
 lie apart leave the type no room. Type wraps around the clipping path of a clip group, so that path has the group's
 options and the art it clipped has none; when the path is hidden, the objects keep the options they have. The lines
-below can move in two more cases. When a group of objects clipped to where they overlap, type wraps around all of them
-once the clip group is taken apart. Area type that was clipped then wraps around the wrap objects stacked above it, as
-other area type does. Build gives the group's options to each object in the lowest layer that holds it, and to type in
-every layer. A shape that `shaper.releaseSource` takes out of a Shaper Group has the group's options, and so has a shape
-without its own that is moved out in the Layers panel. The group keeps them.
+below can move in three more cases. With a negative offset and without Invert Wrap, type runs into the area of a whole
+group, and afterward into that of each object that takes the options, so it can go between objects that touch or
+overlap. When a group of objects clipped to where they overlap, type wraps around all of them once the clip group is
+taken apart. Area type that was clipped then wraps around the wrap objects stacked above it, as other area type does.
+Build gives the group's options to each object in the lowest layer that holds it, and to area type in every layer. A shape that `shaper.releaseSource` takes out of a Shaper
+Group has the group's options, and so has a shape without its own that is moved out in the Layers panel. The group keeps
+them.
 
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
