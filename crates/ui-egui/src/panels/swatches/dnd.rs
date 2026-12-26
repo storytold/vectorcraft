@@ -17,6 +17,8 @@ pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
         PanelDrag::Paint { rows: Some(rows), .. } => {
             (rows.document, rows.reverts) == (document, reverts) || drag.pattern_to_bring(Some(document)).is_some()
         }
+        // A pattern paint names a pattern of the contents it was dragged from.
+        PanelDrag::Paint { paint: Paint::Pattern { .. }, source: Some((uid, from)), .. } => *uid != document || *from == reverts,
         PanelDrag::Paint { .. } => true,
         _ => drag.artwork_for(document, reverts).is_some(),
     }

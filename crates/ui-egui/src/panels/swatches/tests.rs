@@ -1164,9 +1164,21 @@ fn a_pattern_dropped_from_another_document_brings_its_own_art() {
     // The swatch row, in a third document.
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     make(&mut app, "#0000ff");
-    dropped_below(&mut app, row, none());
+    dropped_below(&mut app, row.clone(), none());
     let made = newest_swatch(&app);
     assert_eq!(tile(&app, &made), "#ff0000", "the dragged swatch's pattern: {}", app.ui.status);
+    dropped(&mut app, row, "Checks", alt());
+    let own = doc(&app).swatch("Checks").cloned().unwrap();
+    assert_eq!(tile(&app, &own), "#ff0000", "the swatch Alt-dropped on this document's Checks: {}", app.ui.status);
+}
+
+/// The panel takes a pattern from the Fill or Stroke box until File › Revert replaces the contents of its document.
+#[test]
+fn a_pattern_of_reverted_contents_is_not_taken() {
+    let drag = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), Some((7, 1)));
+    assert!(dnd::accepts(&drag, 7, 1));
+    assert!(!dnd::accepts(&drag, 7, 2), "its own document, reverted since");
+    assert!(dnd::accepts(&drag, 8, 5), "another document");
 }
 
 #[test]
