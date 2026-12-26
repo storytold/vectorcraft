@@ -382,8 +382,10 @@ private editing data. VectorCraft:
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph
   names its style's sheet and writes only the attributes that differ from it. A character style's font, size, leading, scales,
   tracking, baseline shift, rotation, kerning of 0 or Optical, capitals, position, Insert Aki, Tate-chu-yoko, Standard
-  Vertical Roman Alignment, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
-  written, the colors with their links to spot colors, global process colors and Registration. Another manual kerning,
+  Vertical Roman Alignment, language, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
+  written, the colors with their links to spot colors, global process colors and Registration. A paragraph style's
+  hyphenation options, justification spacing, Auto Leading and tab stops (those of all the styles up to 65,536) are
+  written too. A character style's language that the text document has no number for, another manual kerning,
   small caps and a position at other proportions than Document Setup's, stroke attributes without a stroke and the
   Normal style's Standard Vertical Roman Alignment are not held. A style without a name, with the name of an earlier one (written or left out), with a
   name longer than 256 bytes, past the 4,095th or past half of the size the reader reads of the text document (counted
