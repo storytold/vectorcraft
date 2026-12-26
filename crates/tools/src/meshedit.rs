@@ -324,19 +324,26 @@ impl MeshEdit {
     /// The handle of the focused point, else the mesh point, under `p` among the meshes `ids`
     /// (editable ones, in order).
     pub fn hit(&self, cx: &ToolContext, ids: &[NodeId], p: Point) -> Option<MeshGrab> {
+        self.hit_shown(cx, ids, p, &|_| true)
+    }
+
+    /// [`Self::hit`] among the meshes that `shown` accepts, which is asked only for those with a handle or
+    /// point under `p`.
+    pub(crate) fn hit_shown(&self, cx: &ToolContext, ids: &[NodeId], p: Point, shown: &dyn Fn(NodeId) -> bool) -> Option<MeshGrab> {
         let tol = cx.tol(5.0);
         if let Some((id, index)) = self.focus
             && ids.contains(&id)
             && let Some(points) = EditPoints::drawn(cx.doc, id)
             && let Some((q, handles)) = points.get(index)
             && let Some(h) = handles.iter().position(|h| h.hypot() > 1e-6 && (q + *h).distance(p) <= tol)
+            && shown(id)
         {
             return Some(MeshGrab { id, index, handle: Some(h) });
         }
         let editable = cx.doc.editable();
         ids.iter().filter(|id| editable(**id)).find_map(|id| {
             let index = EditPoints::drawn(cx.doc, *id)?.near(p, tol)?;
-            Some(MeshGrab { id: *id, index, handle: None })
+            shown(*id).then_some(MeshGrab { id: *id, index, handle: None })
         })
     }
 
@@ -1239,7 +1246,17 @@ mod tests {
             d.node_mut(id).unwrap().appearance.effects.push(transform);
             let mut s = Selection::default();
             assert!(crate::create("mesh").pointer(&cx(&d, &s, &p), &down).is_empty(), "{kind}: unselected, nothing is drawn at the grid");
+            // Nor does a click on one of its points there pick or delete the point.
+            let corner = PointerEvent::new(PointerKind::Down, 100.0, 100.0);
+            let alt = Mods { alt: true, ..Default::default() };
+            for mods in [Mods::default(), alt] {
+                let clicked = crate::create("mesh").pointer(&cx(&d, &s, &p), &corner.with_mods(mods));
+                assert!(clicked.is_empty(), "{kind}: a point of an unselected grid, {mods:?}: {clicked:?}");
+            }
             s.set([id]);
+            let mut tool = crate::create("mesh");
+            tool.pointer(&cx(&d, &s, &p), &corner);
+            assert_eq!(picked(&*tool), [0], "{kind}: a point of the selected grid");
             let added = crate::create("mesh").pointer(&cx(&d, &s, &p), &down);
             assert!(
                 matches!(&added[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.addLine" && v["id"] == json!(id.0) && v["x"] == json!(125.0)),
@@ -1268,6 +1285,11 @@ mod tests {
                 adds,
                 "{kind}: Shift-click where it is drawn"
             );
+            // While isolation mode shows another object, a click on the grid leaves it alone.
+            let isolated = ToolContext { isolation: Some(other), ..cx(&d, &s, &p) };
+            assert!(crate::create("mesh").pointer(&isolated, &down).is_empty(), "{kind}: outside the isolated object");
+            let grid = |scope| moved_grid_at(&d, &s, Point::new(125.0, 125.0), HitOptions { scope, ..Default::default() }, None, may_have_grid);
+            assert_eq!((grid(Some(other)), grid(Some(layer))), (None, Some(id)), "{kind}: in isolation mode");
             // On a layer whose Preview is off the canvas draws no effects, and no fill takes the press.
             let mut outlined = d.clone();
             let layer = outlined.layers[0].id;
@@ -1286,6 +1308,35 @@ mod tests {
                 matches!(&made[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.create" && v["ids"] == json!([front.0])),
                 "{kind}: the object in front takes the click: {made:?}"
             );
+        }
+    }
+
+    /// A Transform that copies an unselected mesh still draws it at its grid: the Mesh tool picks the
+    /// points there, also those inside the mesh with Object Selection by Path Only on, and those under
+    /// another object are left alone.
+    #[test]
+    fn points_of_an_unselected_mesh_are_picked_where_its_effects_draw_it() {
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_effects::has_geometry(&n.appearance.effects));
+        let (mut d, id) = doc_with_mesh();
+        let copy = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 200, "copies": 1}), visible: true };
+        d.node_mut(id).unwrap().appearance.effects.push(copy);
+        let (s, p) = (Selection::default(), paint());
+        let middle = PointerEvent::new(PointerKind::Down, 150.0, 150.0);
+        for path_only in [false, true] {
+            let mut tool = crate::create("mesh");
+            tool.pointer(&ToolContext { path_only, ..cx(&d, &s, &p) }, &middle);
+            assert_eq!(picked(&*tool), [4], "path only {path_only}");
+        }
+        let front = d.alloc_id();
+        let cover = craft_geom::shapes::rectangle(Rect::new(140.0, 140.0, 160.0, 160.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::path(front, cover, vectorcraft_doc::Appearance::default_art())).unwrap();
+        for locked in [false, true] {
+            d.node_mut(front).unwrap().locked = locked;
+            let mut tool = crate::create("mesh");
+            tool.pointer(&cx(&d, &s, &p), &middle);
+            assert!(picked(&*tool).is_empty(), "under another object, locked {locked}");
         }
     }
 

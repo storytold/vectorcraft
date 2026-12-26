@@ -44,7 +44,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -93,6 +93,14 @@ impl V {
     }
 
     /// The value at the keys `path` of the dictionaries nested in `self`.
+    fn get(&self, path: &[u32]) -> Option<&V> {
+        path.iter().try_fold(self, |v, key| match v {
+            V::Dict(d) => d.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        })
+    }
+
+    /// [`Self::get`], to change it.
     fn at(&mut self, path: &[u32]) -> Option<&mut V> {
         path.iter().try_fold(self, |v, key| match v {
             V::Dict(d) => d.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -197,6 +205,31 @@ fn dict(pairs: Vec<(u32, V)>) -> V {
 /// here (0 Hard, 1 Soft), as the reader's `kinsoku_sets` reads them.
 const KINSOKU_SETS: [&str; 2] = ["PhotoshopKinsokuHard", "PhotoshopKinsokuSoft"];
 
+/// The key of a paragraph's Mojikumi set.
+const MOJIKUMI: u32 = 28;
+/// The document's Mojikumi sets, in order, each with its name: a paragraph's key 28 is its set's index
+/// here, as the reader's `mojikumi_sets` reads them. None is `/nil`, and Line-end Punctuation Half
+/// Width has no name there.
+const MOJIKUMI_SETS: [(Mojikumi, &str); 7] = [
+    (Mojikumi::GyomatsuYakumonoHankaku, "GyomatsuYakumonoHankaku"),
+    (Mojikumi::YakumonoHankaku, "YakumonoHankaku"),
+    (Mojikumi::GyomatsuYakumonoZenkaku, "GyomatsuYakumonoZenkaku"),
+    (Mojikumi::YakumonoZenkaku, "YakumonoZenkaku"),
+    (Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, "GyomatsuYakumonoZenkakuOrHankaku"),
+    (Mojikumi::TsumeGumi, "TsumeGumi"),
+    (Mojikumi::BetaGumi, "BetaGumi"),
+];
+
+/// The place of Mojikumi set `set` in the document's sets ([`MOJIKUMI_SETS`]), if it is one of them.
+fn mojikumi_index(set: Mojikumi) -> Option<i64> {
+    MOJIKUMI_SETS.iter().position(|(s, _)| *s == set).and_then(|i| i64::try_from(i).ok())
+}
+
+/// The index of the paragraph's Mojikumi set, or of the set its custom set is based on.
+fn para_mojikumi(p: &ParaStyle) -> Option<i64> {
+    mojikumi_index(p.mojikumi_set.as_ref().map_or(p.mojikumi, |custom| custom.base))
+}
+
 /// A resource set: its resources, each `<< /0 resource >>`, and its display list.
 fn set(resources: Vec<V>, display: bool) -> V {
     let mut d = vec![(0, V::List(resources.into_iter().map(|r| dict(vec![(0, r)])).collect()))];
@@ -273,21 +306,53 @@ fn placed_run(mut run: TextRun, xf: Affine) -> TextRun {
     run
 }
 
-/// The fills and strokes of type `t`'s runs, patterns placed in the document ([`placed_paint`]).
-/// Runs without characters aren't written, so their patterns are left out.
-fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
-    t.runs.iter().flat_map(|r| {
-        [&r.style.fill, &r.style.stroke]
-            .into_iter()
-            .filter(|p| !r.text.is_empty() || !matches!(p, Paint::Pattern { .. }))
-            .map(|p| placed_paint(p, t.xf))
+/// Has type `t` a character, white space included?
+fn has_characters(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| !r.text.is_empty())
+}
+
+/// Has type `t` characters other than white space?
+fn has_words(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
+}
+
+/// Is type `t` without words ([`has_words`]) area type or type on a path that draws nothing: no
+/// painted frame or path, and no line, tab leader or list marker on its white space? The reader makes
+/// an empty frame or path of such a story, and leaves blank point type out.
+fn blank_frame(t: &TextObject) -> bool {
+    if matches!(t.kind, TextKind::Point) || has_words(t) || t.type_path_appearance().is_some() {
+        return false;
+    }
+    let lined = |r: &TextRun| !r.text.is_empty() && (r.style.underline || r.style.strikethrough);
+    let (characters, tabbed) = (has_characters(t), t.runs.iter().any(|r| r.text.contains('\t')));
+    let marked = |p: &ParaStyle| (characters && p.list.is_some()) || (tabbed && p.tabs.iter().any(|s| !s.leader.is_empty()));
+    !t.runs.iter().any(lined) && !stored_paras(t).iter().any(marked)
+}
+
+/// The fills and strokes of the runs of `texts`, one text object or the frames of a thread, patterns
+/// placed in the document ([`placed_paint`]). Runs without characters aren't written, so their
+/// patterns are left out, but for the first run where no text has a character: its style is the
+/// story's.
+fn run_paints<'t>(texts: &[&'t TextObject]) -> impl Iterator<Item = Cow<'t, Paint>> {
+    let characters = texts.iter().any(|t| has_characters(t));
+    texts.iter().copied().enumerate().flat_map(move |(k, t)| {
+        t.runs.iter().enumerate().flat_map(move |(i, r)| {
+            let written = if characters { !r.text.is_empty() } else { (k, i) == (0, 0) };
+            [&r.style.fill, &r.style.stroke]
+                .into_iter()
+                .filter(move |p| written || !matches!(p, Paint::Pattern { .. }))
+                .map(move |p| placed_paint(p, t.xf))
+        })
     })
 }
 
-/// Has a character of type `t` a pattern fill or stroke?
+/// Has a character of type `t` a pattern fill or stroke, or its first run in type without
+/// characters?
 pub(super) fn patterned(t: &TextObject) -> bool {
     let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
-    t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
+    let characters = has_characters(t);
+    let written = |i: usize, r: &TextRun| if characters { !r.text.is_empty() } else { i == 0 };
+    t.runs.iter().enumerate().any(|(i, r)| written(i, r) && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }
 
 /// Can the text document hold type `t` of object `n` as it is: type it holds ([`holds_type`]) with
@@ -299,8 +364,8 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
 /// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
 /// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
 /// inline graphics and ruby; solid or pattern fills and strokes (each pattern needs an art style too,
-/// [`TextDoc::patterns_held`]); some text? Area type with wrap shapes only when `wrap_held`
-/// ([`wraps_held`]).
+/// [`TextDoc::patterns_held`]); some text, or an empty frame or path that draws nothing
+/// ([`blank_frame`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
 pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
@@ -318,7 +383,7 @@ pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool
         && (t.wrap.is_empty() || wrap_held)
         && t.ruby.is_empty()
         && !t.stacks_warichu()
-        && t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
+        && (has_words(t) || blank_frame(t))
         && runs_held(t)
         && within_reader(t, story_scale(t))
 }
@@ -410,9 +475,9 @@ fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
 }
 
 /// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room
-/// for them: manual kerning other than 0, language, hyphenation options, justification options and
-/// tab stops. Type with Block on keeps its justification options, whose word spacing its sizes are
-/// fitted with.
+/// for them: manual kerning other than 0, language, hyphenation options, justification options,
+/// tab stops and the Mojikumi set. Type with Block on keeps its justification options, whose word
+/// spacing its sizes are fitted with.
 fn without_options(t: &TextObject) -> TextObject {
     let mut bare = t.clone();
     for r in &mut bare.runs {
@@ -426,6 +491,10 @@ fn without_options(t: &TextObject) -> TextObject {
             p.justification = JustificationOptions::default();
         }
         p.tabs.clear();
+        if para_mojikumi(p).is_some() {
+            p.mojikumi = Mojikumi::None;
+            p.mojikumi_set = None;
+        }
     }
     bare
 }
@@ -444,9 +513,9 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
     if let Some(V::Dict(model)) = story.at(&[0]) {
         f(model, &[8]);
     }
-    // The hyphenation options and tab stops of a paragraph with its justification options, and the
-    // language of a run.
-    let para: [&[u32]; 3] = [&[10, 11, 12, 13, 14, 15], &[30], if block { &[] } else { &[7, 17, 18, 19] }];
+    // The hyphenation options, tab stops, Mojikumi set and justification options of a paragraph,
+    // and the language of a run.
+    let para: [&[u32]; 4] = [&[10, 11, 12, 13, 14, 15], &[30], &[MOJIKUMI], if block { &[] } else { &[7, 17, 18, 19] }];
     let char: [&[u32]; 1] = [&[38]];
     let (para_unset, char_unset) = (para_sheets::unset(&[]), char_sheets::unset(&[]));
     for (key, attributes, based_on, sheets, unset) in [(5, &para[..], 6, paras, &para_unset), (6, &char[..], 5, chars, &char_unset)] {
@@ -513,8 +582,10 @@ fn runs_held(t: &TextObject) -> bool {
 /// after another, and their paragraphs' attributes, a paragraph split between two frames once (a
 /// frame whose text before it doesn't end with a paragraph break continues that paragraph), and
 /// whether a paragraph split between two frames has other attributes in the second (left out:
-/// the story keeps the first's). Each frame's text has the word spacing its layout sets it in
-/// ([`block_spaced`]). Patterns are placed in the document, each by its own frame's matrix.
+/// the story keeps the first's). A thread without characters is one empty paragraph with the
+/// attributes of its first frame, and those of another frame that differ are left out too. Each
+/// frame's text has the word spacing its layout sets it in ([`block_spaced`]). Patterns are placed in
+/// the document, each by its own frame's matrix.
 fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
     let spaced: Vec<Cow<TextObject>> = texts.iter().map(|t| block_spaced(t)).collect();
     let texts: &[&TextObject] = &spaced.iter().map(AsRef::as_ref).collect::<Vec<_>>();
@@ -525,7 +596,7 @@ fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
     let mut differs = false;
     // Whether the story so far has text, and ends with a paragraph break.
     let (mut started, mut ended) = (false, false);
-    for t in texts.iter().filter(|t| t.runs.iter().any(|r| !r.text.is_empty())) {
+    for t in texts.iter().filter(|t| has_characters(t)) {
         let continues = started && !ended;
         (started, ended) = (true, t.plain_text().ends_with('\n'));
         let own = stored_paras(t);
@@ -536,7 +607,13 @@ fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
         whole.runs.extend(t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| placed_run(r.clone(), t.xf)));
     }
     if whole.runs.is_empty() {
-        whole.runs = texts.first()?.runs.clone();
+        let first: &TextObject = texts.first()?;
+        let paras = first.paragraph_styles();
+        let style = |t: &TextObject| t.runs.first().map(|r| placed_run(r.clone(), t.xf).style);
+        differs = texts.iter().any(|t| style(t) != style(first) || t.paragraph_styles() != paras);
+        whole.runs = first.runs.iter().map(|r| placed_run(r.clone(), first.xf)).collect();
+        whole.set_paragraph_styles(paras);
+        return Some((whole, differs));
     }
     whole.set_paragraph_styles(vectorcraft_text::thread::story_paras(texts, &[]));
     Some((whole, differs))
@@ -1018,9 +1095,10 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
         tabs: held_tabs(&p.tabs, scale),
         style_name,
         direction: p.direction.filter(|d| *d == ParaDirection::RightToLeft),
-        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported: it
-        // changes no other script's lines.
-        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf { p.mojikumi } else { ParaStyle::default().mojikumi },
+        // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported, though it
+        // reads back as None: it changes no other script's lines. A custom set isn't held: its
+        // paragraphs have the set it is based on.
+        mojikumi: p.mojikumi,
         kinsoku: p.kinsoku,
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
@@ -1620,8 +1698,16 @@ impl TextDoc {
         self.stories.is_empty() && !self.para_sheets.any() && !self.char_sheets.any()
     }
 
-    /// Has type `t` attributes the text document leaves out ([`loses`])?
+    /// Has type `t`, a story of its own, attributes the text document leaves out ([`loses`]), or
+    /// manual kerning and no character for key 8 of its text to hold it on?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
+        let kerned = |r: &TextRun| held_kerning(&r.style).is_some();
+        (!has_characters(t) && t.runs.first().is_some_and(kerned)) || self.loses_in_story(t)
+    }
+
+    /// Has type `t`, one of the frames of a story, attributes the text document leaves out
+    /// ([`loses`])?
+    pub(in crate::ai_editing) fn loses_in_story(&mut self, t: &TextObject) -> bool {
         let styles = [&self.char_sheets.sheets, &self.para_sheets.0];
         loses(t, &mut self.resolved, &self.links, self.scripts, styles, self.canvas_scale)
     }
@@ -1636,12 +1722,12 @@ impl TextDoc {
     /// [`Self::links`] yet, each once.
     pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<Cow<'t, Paint>> {
         let mut seen = HashSet::new();
-        texts.iter().flat_map(|t| run_paints(t)).filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k))).collect()
+        run_paints(texts).filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k))).collect()
     }
 
     /// Has every pattern of `texts`' characters an art style that holds it ([`Self::links`])?
     pub(in crate::ai_editing) fn patterns_held(&self, texts: &[&TextObject]) -> bool {
-        texts.iter().flat_map(|t| run_paints(t)).all(|p| !matches!(*p, Paint::Pattern { .. }) || self.link(&p).is_some())
+        run_paints(texts).all(|p| !matches!(*p, Paint::Pattern { .. }) || self.link(&p).is_some())
     }
 
     /// Record the art style `style` that holds the swatch link of colors linked as `p` is, or the
@@ -1891,6 +1977,8 @@ impl TextDoc {
                 },
             ),
         ]);
+        // Without a Mojikumi key the paragraph uses None or the set from its style ([`para_sheets::unset`]).
+        d.extend(para_mojikumi(p).map(|i| (MOJIKUMI, V::Int(i))));
         if !tabs.is_empty() {
             d.push(tab_entry(tabs, scale));
         }
@@ -1930,9 +2018,13 @@ impl TextDoc {
         text.push('\r');
         match char_runs.last_mut() {
             Some(last) => last.1 += 1,
+            // Without characters, it has the style of the first run, which the reader gives the empty
+            // type. The reader takes manual kerning only from characters.
             None => {
-                let features = self.char_features(&CharStyle::default(), scale);
-                char_runs.push((self.char_sheets.run(None, features), 1));
+                let style = t.runs.first().map(|r| r.style.clone()).unwrap_or_default();
+                self.lost |= held_kerning(&style).is_some();
+                let features = self.char_features(&style, scale);
+                char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features), 1));
             }
         }
         // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any:
@@ -2235,6 +2327,7 @@ impl TextDoc {
     /// them (`styled`, the style of each such frame); `writable` says which frames are written where
     /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
+    /// Every frame of a thread of only white space must draw nothing ([`blank_frame`]).
     /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
@@ -2282,7 +2375,8 @@ impl TextDoc {
         let own = !members.iter().all(|n| plain(n));
         // The attributes lost by joining the frames' text.
         let joining = split_differs || kerning_past_reader(&whole.runs);
-        if (own && joining) || !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
+        let blank = || texts.iter().all(|t| blank_frame(t));
+        if (own && joining) || !(has_words(&whole) || blank()) {
             return false;
         }
         let before = self.written();
@@ -2296,7 +2390,7 @@ impl TextDoc {
             }
             self.keep_options(story, before);
         }
-        let lost = joining || texts.iter().any(|t| self.loses(t));
+        let lost = joining || texts.iter().any(|t| self.loses_in_story(t));
         self.lost |= lost;
         for (k, i) in thread.iter().enumerate() {
             self.threaded.insert(*i, (story, k));
@@ -2377,7 +2471,9 @@ impl TextDoc {
     /// the document on comment lines, `%AI11_EndTextDocument`. `doc` gives the text settings.
     pub(in crate::ai_editing) fn section(&self, doc: &Document) -> String {
         let mut bytes = vec![];
-        let root: Vec<(u32, V)> = vec![(98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])), (0, self.resources()), (1, self.objects(doc))];
+        let stories: Vec<V> = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
+        let root: Vec<(u32, V)> =
+            vec![(98, dict(vec![(0, V::Int(i64::from(STREAM_VERSION)))])), (0, self.resources(&stories)), (1, self.objects(doc, stories))];
         for (i, (k, v)) in root.iter().enumerate() {
             if i > 0 {
                 bytes.push(b' ');
@@ -2398,7 +2494,17 @@ impl TextDoc {
         if self.fonts.is_empty() { Cow::Owned(vec![font_name(&CharStyle::default())]) } else { Cow::Borrowed(&self.fonts) }
     }
 
-    fn resources(&self) -> V {
+    /// Whether a paragraph in the finalized stories or a paragraph style names one of the
+    /// document's Mojikumi sets ([`MOJIKUMI_SETS`]).
+    fn names_mojikumi_set(&self, stories: &[V]) -> bool {
+        let runs = |story: &V| match story.get(&[0, 5, 0]) {
+            Some(V::List(runs)) => runs.iter().any(|run| matches!(run.get(&[0, 0, 5, MOJIKUMI]), Some(V::Int(_)))),
+            _ => false,
+        };
+        self.para_sheets.0.written(MOJIKUMI).any(|v| matches!(v, V::Int(_))) || stories.iter().any(runs)
+    }
+
+    fn resources(&self, stories: &[V]) -> V {
         let mut fonts: Vec<V> = self
             .font_set()
             .iter()
@@ -2417,11 +2523,14 @@ impl TextDoc {
             .collect();
         fonts.push(dict(vec![(99, V::Name("CoolTypeFont")), (0, dict(vec![(0, V::Str(HIDDEN_GLYPH_FONT.into())), (2, V::Int(0))]))]));
         let empty = || set(vec![], false);
+        let named = |name: &str| dict(vec![(0, V::Str(name.into()))]);
+        // The Mojikumi sets, all of them once one is named: an index doesn't depend on which others are.
+        let mojikumi = if self.names_mojikumi_set(stories) { MOJIKUMI_SETS.iter().map(|(_, name)| named(name)).collect() } else { vec![] };
         dict(vec![
             (1, set(fonts, true)),
             (2, empty()),
-            (3, empty()),
-            (4, set(KINSOKU_SETS.iter().map(|name| dict(vec![(0, V::Str((*name).into()))])).collect(), false)),
+            (3, set(mojikumi, false)),
+            (4, set(KINSOKU_SETS.iter().map(|name| named(name)).collect(), false)),
             (5, set(self.char_sheets.resources(), true)),
             (6, set(self.para_sheets.resources(), true)),
             (8, set(self.frames.iter().map(clone_v).collect(), false)),
@@ -2455,7 +2564,7 @@ impl TextDoc {
         Self::para_features(&ParaStyle::default(), &[], 1.0)
     }
 
-    fn objects(&self, doc: &Document) -> V {
+    fn objects(&self, doc: &Document, stories: Vec<V>) -> V {
         let s = &doc.setup;
         let hidden = self.font_set().len() as i64;
         let mapping = V::List(HIDDEN_GLYPHS.iter().map(|(c, g)| dict(vec![(0, V::Str((*c).into())), (1, V::Str((*g).into()))])).collect());
@@ -2483,7 +2592,6 @@ impl TextDoc {
             (16, V::Bool(true)),
             (17, V::Int(0)),
         ]);
-        let stories = self.stories.iter().enumerate().map(|(i, story)| self.written_story(i, story)).collect();
         dict(vec![(0, settings), (1, V::List(stories)), (2, Self::normal_char()), (3, Self::normal_para())])
     }
 }
@@ -2761,14 +2869,16 @@ mod tests {
     }
 
     /// A story the text document has no room for with its kerning, language, tab stops, hyphenation
-    /// and justification options is written without them and reported, in one object and in a
-    /// thread; one that just fits keeps them, and one that doesn't fit without them isn't written.
+    /// options, justification options and Mojikumi set is written without them and reported, in one
+    /// object and in a thread. One that just fits keeps them, and one that doesn't fit without them
+    /// isn't written.
     #[test]
     fn a_story_without_room_for_its_options_is_written_without_them() {
         let para = ParaStyle {
             tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
             hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
             justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            mojikumi: Mojikumi::BetaGumi,
             ..ParaStyle::default()
         };
         let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
@@ -2794,7 +2904,8 @@ mod tests {
             };
             let ((full, whole_story), (least, bare_story)) = (alone(&frames), alone(&bare));
             assert!(least < full, "{label}: {least} {full}");
-            for (key, held) in [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /30 ", true), (" /11 0", false)] {
+            let keys = [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /28 ", true), (" /30 ", true), (" /11 0", false)];
+            for (key, held) in keys {
                 assert!(whole_story.contains(key), "{label}: {key} {whole_story}");
                 assert_eq!(bare_story.contains(key), !held, "{label}: {key} {bare_story}");
             }
@@ -2808,6 +2919,27 @@ mod tests {
             assert!(!write(&mut w, &frames), "{label}: no room");
             assert_eq!((w.take_lost(), w.stories.len(), w.frames.len(), w.tab_stops, w.text_bytes), (false, 0, 0, 0, 0), "{label}: no room");
         }
+    }
+
+    /// The document lists the Mojikumi sets when a story it holds names one, not when the only story
+    /// with a set has lost it to make room for another.
+    #[test]
+    fn mojikumi_sets_are_listed_only_where_a_written_story_names_one() {
+        let set = ParaStyle { mojikumi: Mojikumi::BetaGumi, ..ParaStyle::default() };
+        let mut w = TextDoc::default();
+        assert_eq!(w.add(&area(0.0, vec![TextRun::new("a", CharStyle::default())], set), Affine::IDENTITY), Some(0));
+        let listed = |w: &TextDoc| {
+            let stories: Vec<V> = w.stories.iter().enumerate().map(|(i, story)| w.written_story(i, story)).collect();
+            match w.resources(&stories).get(&[3, 0]) {
+                Some(V::List(sets)) => sets.len(),
+                _ => panic!("the resources have a list of Mojikumi sets"),
+            }
+        };
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 6 ")), (7, true));
+        w.options_dropped = true;
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 ")), (0, false));
+        w.kept.insert(0);
+        assert_eq!((listed(&w), story_text(&w, 0).contains(" /28 6 ")), (7, true));
     }
 
     /// The frames of a thread with Dynamic Text (Block) on are written with their word gaps as the
@@ -2841,6 +2973,7 @@ mod tests {
             tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
             hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
             justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            mojikumi: Mojikumi::BetaGumi,
             ..ParaStyle::default()
         };
         let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
@@ -3100,9 +3233,12 @@ mod tests {
         assert_eq!(w.add(&first, Affine::IDENTITY), Some(0));
         let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
         assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
-        let (doc, blank) = frames([" ", "\n"]);
-        assert!(!add_thread(&mut w, &doc, &blank));
-        assert_eq!(w.threaded(blank[0]), None);
+        // White space with a line under it isn't written as a story.
+        let (mut doc, lined) = frames([" ", "\n"]);
+        let NodeKind::Text(t) = &mut doc.node_mut(lined[0]).unwrap().kind else { panic!("the first frame") };
+        t.runs[0].style.underline = true;
+        assert!(!add_thread(&mut w, &doc, &lined));
+        assert_eq!(w.threaded(lined[0]), None);
         w.take_back(mark);
         assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
         assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);
@@ -3113,6 +3249,47 @@ mod tests {
         write_thread(&mut w, &doc, &ids);
         w.take_back(mark);
         assert_eq!((w.stories.len(), w.frames.len()), (1, 2));
+    }
+
+    /// A thread without characters has the size, paint and paragraph settings of its first frame, and
+    /// a frame that differs in them, or the first frame's manual kerning, is reported.
+    #[test]
+    fn a_thread_without_characters_has_the_settings_of_its_first_frame() {
+        let frame = |x: f64, size: f64, kerning: Option<f64>, space_after: f64| {
+            let style = CharStyle { size, kerning, ..CharStyle::default() };
+            area(x, vec![TextRun::new("", style)], ParaStyle { space_after, ..ParaStyle::default() })
+        };
+        for (what, second, reported) in [
+            ("alike", frame(100.0, 41.25, None, 61.5), false),
+            ("another size", frame(100.0, 52.75, None, 61.5), true),
+            ("another space after", frame(100.0, 41.25, None, 88.25), true),
+        ] {
+            let (doc, ids) = threaded(vec![frame(0.0, 41.25, None, 61.5), second]);
+            let mut w = TextDoc::default();
+            assert_eq!(write_thread(&mut w, &doc, &ids), reported, "{what}");
+            let text = story_text(&w, 0);
+            let written = ["41.25", "61.5", "52.75", "88.25"].map(|v| text.contains(v));
+            assert_eq!(written, [true, true, false, false], "{what}: {text}");
+        }
+        let (doc, ids) = threaded(vec![frame(0.0, 41.25, Some(-40.0), 61.5), frame(100.0, 41.25, Some(-40.0), 61.5)]);
+        assert!(write_thread(&mut TextDoc::default(), &doc, &ids), "manual kerning is on characters");
+    }
+
+    /// Type without characters is written with its first run's pattern, placed in the document.
+    #[test]
+    fn an_empty_frame_counts_the_pattern_of_its_first_run() {
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let filled = |text: &str, fill: &Paint| TextRun::new(text, CharStyle { fill: fill.clone(), ..CharStyle::default() });
+        let plain = Paint::solid(Color::BLACK);
+        for (what, runs, counted) in [
+            ("empty", vec![filled("", &pattern)], true),
+            ("empty before characters", vec![filled("", &pattern), filled(" ", &plain)], false),
+            ("the second of two empty runs", vec![filled("", &plain), filled("", &pattern)], false),
+        ] {
+            let t = area(0.0, runs, ParaStyle::default());
+            assert_eq!(patterned(&t), counted, "{what}");
+            assert_eq!(TextDoc::default().patterns_held(&[&t]), !counted, "{what}: no style holds the pattern yet");
+        }
     }
 
     /// Area type with Dynamic Text (Block) on that the text document has no room for with its

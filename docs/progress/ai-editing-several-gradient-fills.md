@@ -1,0 +1,3 @@
+# Several gradient fills on one object in .ai and EPS
+
+The editing data for other apps now stores a path or compound path with several shown fills of different gradients as one editable outline, with solid fills and strokes among them. Each gradient is read back at its own position, with the opacity and blending mode of its row, and the object keeps its live effects. A stack with two fills of the same gradient, a hidden gradient fill or a gradient stroke is written as its drawn appearance. So is a stack with a gradient shorter than 0.001 pt, and one without room in the file's 4,000,000 objects for its drawn look, its outline and its opacity mask.

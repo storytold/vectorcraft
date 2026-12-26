@@ -1088,6 +1088,65 @@ fn fill_area_tool_hovers_beside_a_clipped_path_its_mask_cannot_cut_on_another_th
     assert_eq!(s.overlays(v).len(), 1, "the square is outlined");
 }
 
+/// With Gap Detection on, the last search answers for the rest of an area also with a clipped path
+/// its mask cannot be cut against: while the pointer moves in a square beside the path the outline
+/// stays, and in a square it crosses nothing is outlined, without another search on another thread.
+/// The answer for one square is not taken for the next.
+#[test]
+fn fill_area_tool_hover_stays_near_a_clipped_path_its_mask_cannot_cut() {
+    // The path's y and whether the first square, which it runs beside or crosses, is outlined.
+    for (y, outlined) in [(150.0, true), (50.0, false)] {
+        let mut s = session();
+        rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        rect(&mut s, 300.0, 0.0, 100.0, 100.0);
+        let n = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS + 1;
+        let pts: Vec<Point> = (0..=n).map(|k| Point::new(-20.0 + 140.0 * k as f64 / n as f64, y)).collect();
+        let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let huge = insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look);
+        clip_by(&mut s, &[huge], -50.0, -50.0, 200.0, 250.0);
+        deselect(&mut s);
+        let v = ViewInfo::default();
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 3}})).unwrap();
+        s.select_tool("fillArea", v).unwrap();
+        for (x, shown) in [(50.0, outlined), (350.0, true), (50.0, outlined)] {
+            s.pointer(&PointerEvent::new(PointerKind::Move, x, 25.0), v).unwrap();
+            s.tool_poll(v, true).unwrap();
+            assert_eq!(s.overlays(v).len(), usize::from(shown), "path at {y}, pointer at {x}");
+            s.pointer(&PointerEvent::new(PointerKind::Move, x + 10.0, 30.0), v).unwrap();
+            assert!(!s.tool_waiting(), "path at {y}, pointer at {x}: the last search answers");
+            assert_eq!(s.overlays(v).len(), usize::from(shown), "path at {y}, pointer moved from {x}");
+        }
+    }
+}
+
+/// The line that closes an open clipping mask is an edge of the mask, here through a square. A line
+/// across the square shows up to that edge, below the square, and divides it. With a path its mask
+/// cannot be cut against, both sides of the edge in the square give the same answer.
+#[test]
+fn fill_area_closes_an_open_clipping_mask_with_a_line() {
+    let n = craft_pathops::addons::pathtools::MAX_CROSSING_SEGMENTS + 1;
+    let line = [(60.0, -10.0), (60.0, 130.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+    let huge: Vec<Point> = (0..=n).map(|k| Point::new(-20.0 + 140.0 * k as f64 / n as f64, 25.0)).collect();
+    for (pts, points, want) in [(line, [[30, 30], [80, 30]], [Some(6000.0), Some(4000.0)]), (huge, [[50, 40], [10, 95]], [None, None])] {
+        for (point, want) in points.into_iter().zip(want) {
+            let mut s = session();
+            rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+            let look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let clipped = insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&pts, false)), look.clone());
+            let corners = [(-50.0, 50.0), (-50.0, -50.0), (150.0, -50.0), (150.0, 150.0)].map(|(x, y)| Point::new(x, y));
+            let mask = insert_path(&mut s, PathData::single(craft_geom::SubPath::polyline(&corners, false)), look);
+            s.execute("select.set", &json!({"ids": [clipped.0, mask.0]})).unwrap();
+            s.execute("object.clippingMask.make", &json!({})).unwrap();
+            deselect(&mut s);
+            match (s.execute("shapeBuilder.copyRegion", &json!({"point": point})), want) {
+                (Ok(r), Some(want)) => assert!((area(&s, id_of(&r)) - want).abs() < 1.0, "{point:?}: {}", area(&s, id_of(&r))),
+                (Err(e), None) => assert!(e.to_string().contains("no enclosed area"), "{point:?}: {e}"),
+                (r, want) => panic!("{point:?}: {r:?}, not {want:?}"),
+            }
+        }
+    }
+}
+
 /// A press that is dropped before the release (a long or canceled touch) takes the new path back
 /// and records no undo step.
 #[test]
