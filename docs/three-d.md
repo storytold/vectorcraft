@@ -459,6 +459,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
 - An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
   boundary of a clipped Repeater. Expanding either leaves the effect on a group of that art, a clipping group for a
   clipped Repeater, which draws the same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
+- The solids of a blend, an envelope or a repeat never knock each other out, whatever its Knockout Group setting.
+  The group that Expand or Release puts the 3D effect on has Knockout Group off, so Expand does not change the
+  drawing. Without a visible 3D effect that group keeps the setting. This is VectorCraft's own rule.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
@@ -946,7 +949,9 @@ Rotate (Classic) and the other 3D effects take no map. The command is `threeD.ma
 - **Surface**: the first, previous, next and last buttons and a number field pick the surface, with the count beside
   them. A light gray mark shows that the surface faces the viewer and a dark gray mark that it is hidden. With Preview
   on, the surface is outlined in red on the artboard.
-- **Symbol**: None or one of the document's symbols. Each surface keeps one symbol.
+- **Symbol**: None or one of the document's symbols. Each surface keeps one symbol. While the document has no symbols,
+  a line under the list says to add artwork to the Symbols panel. A surface that can take no map because the object
+  has reached its limit shows None without the line.
 - The surface is shown laid out flat with the box of the mapped art on it. A drag inside the box moves the art, a
   drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. The box
   follows the pointer until the button is released. Escape while the button is held ends the drag and puts the map
