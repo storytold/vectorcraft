@@ -723,15 +723,8 @@ struct Reader<'a> {
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
-    /// The complex fields open: true while their instructions are being read.
-    fields: Vec<bool>,
-    /// Fields begun past [`MAX_DEPTH`] and not yet ended.
-    field_overflow: usize,
-    /// The characters that begin the fields the story doesn't end and that are not read yet, the last
-    /// one first.
-    unended: Vec<&'a El>,
-    /// A field that begins in a cell that is left out, and doesn't end there, is forgotten after it.
-    forget_left_out: bool,
+    /// The complex fields of the story.
+    fields: fields::Fields<'a>,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
@@ -1235,7 +1228,7 @@ impl<'a> Reader<'a> {
                 Some("sym") => self.symbol(c, chars),
                 Some("br") if matches!(attr(c, "type"), None | Some("textWrapping")) => self.line_break(chars),
                 Some("cr") => self.line_break(chars),
-                Some("fldChar") => self.field_char(c, false),
+                Some("fldChar") => self.fields.read(c, false),
                 Some("footnoteReference" | "endnoteReference" | "footnoteRef" | "endnoteRef") if !self.skipped(&chars) => {
                     for ch in self.notes.number(c).unwrap_or_default().chars() {
                         self.put(ch, chars);
@@ -1285,9 +1278,7 @@ impl<'a> Reader<'a> {
         if self.full {
             return false;
         }
-        self.fields.clear();
-        self.unended.clear();
-        self.field_overflow = 0;
+        self.fields = fields::Fields::default();
         // The paragraph a hidden mark ends doesn't go on in the next story.
         let joined = self.joined.take().map(|(_, mark)| (self.para, mark));
         let last = self.pending.take().or(joined);
@@ -1362,7 +1353,7 @@ impl<'a> Reader<'a> {
 
     /// Text is not read: hidden, or a field's instructions.
     fn skipped(&self, chars: &Chars) -> bool {
-        chars.hidden || self.field_overflow > 0 || self.fields.contains(&true)
+        chars.hidden || self.fields.hide_text()
     }
 
     /// Character `c` of the document's text in formatting `chars`.

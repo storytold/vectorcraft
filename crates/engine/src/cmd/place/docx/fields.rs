@@ -9,8 +9,8 @@
 //! - The field characters of a table cell that is left out ([`super::merged`]) count for the fields around
 //!   it: a field can go from its codes to its result there, or end there. The codes of a field that begins in
 //!   a cell merged into another go on after the cell. One that begins in a deleted cell or row hides no text
-//!   after it. Either has its other characters after the cell too, unless a field that begins in no cell
-//!   that is left out would then have no end in the story. These are VectorCraft's own rules.
+//!   after it. Either has its other characters after the cell too, unless its end is then missing for a
+//!   field around the cell. These are VectorCraft's own rules.
 //! - Field characters in deleted text (`w:del`, `w:moveFrom`) and in what is nested too deep to be read do
 //!   not count.
 //!
@@ -102,38 +102,159 @@ fn inline<'a>(n: &'a El, depth: usize, deleted: bool, steps: &mut Vec<Step<'a>>)
     }
 }
 
-/// The `begin` characters of the fields that `steps` don't end, each with whether it is left out. `forget`:
-/// a field that begins in what is left out and doesn't end there is forgotten after it.
-fn open_fields<'a>(steps: &[Step<'a>], forget: bool) -> Vec<(&'a El, bool)> {
-    let mut open: Vec<(&'a El, bool)> = vec![];
-    // How many rows and cells left out are around the step, and how many of the fields open before them
-    // still are.
-    let (mut out, mut before) = (0_usize, 0);
-    for &step in steps {
-        match step {
+/// A field that has begun and not ended.
+struct Begun {
+    /// The place of its `begin` in the story's steps.
+    step: usize,
+    /// It begins in a row or cell that is left out: which of them, counted from 1.
+    left_out: Option<usize>,
+    /// How many fields [`pair`] had listed as ended when it began.
+    ended: usize,
+}
+
+/// Pairs the field characters in `steps`. Gives the fields without an end, and the `begin`s of those that
+/// begin in a row or cell that is left out and end after it, in the order of their ends. A field of
+/// `forgotten`, in ascending order, is one no more after the row or cell it begins in.
+fn pair(steps: &[Step<'_>], forgotten: &[usize]) -> (Vec<Begun>, Vec<usize>) {
+    let (mut open, mut ended): (Vec<Begun>, Vec<usize>) = (vec![], vec![]);
+    // How many rows and cells left out are around the step, which one of those that are in no other it is
+    // in, and how many of the fields open before that one still are.
+    let (mut out, mut place, mut before) = (0_usize, 0_usize, 0);
+    for (step, what) in steps.iter().enumerate() {
+        match what {
             Step::Out => {
                 if out == 0 {
+                    place += 1;
                     before = open.len();
                 }
                 out += 1;
             }
             Step::In => {
                 out = out.saturating_sub(1);
-                if out == 0 && forget {
-                    open.truncate(before);
+                if out == 0 && !forgotten.is_empty() {
+                    let begun = open.split_off(before);
+                    open.extend(begun.into_iter().filter(|field| forgotten.binary_search(&field.step).is_err()));
                 }
             }
             Step::Char(c, _) => match attr(c, "fldCharType") {
-                Some("begin") => open.push((c, out > 0)),
+                Some("begin") => open.push(Begun { step, left_out: (out > 0).then_some(place), ended: ended.len() }),
                 Some("end") => {
-                    open.pop();
+                    if let Some(field) = open.pop()
+                        && field.left_out.is_some_and(|its| out == 0 || its != place)
+                    {
+                        ended.push(field.step);
+                    }
                     before = before.min(open.len());
                 }
                 _ => {}
             },
         }
     }
-    open
+    (open, ended)
+}
+
+/// The fields to forget after the row or cell that is left out in which they begin: each one that has the
+/// end of a field that begins in no such place, and would have none.
+fn to_forget(steps: &[Step<'_>]) -> Vec<usize> {
+    let (open, mut ended) = pair(steps, &[]);
+    let (mut forgotten, mut without_end) = (vec![], vec![]);
+    for field in open.iter().rev() {
+        if field.left_out.is_some() {
+            without_end.push(field.step);
+        } else if ended.len() > field.ended
+            && let Some(step) = ended.pop()
+        {
+            // The end is that of the fields between the two, too.
+            forgotten.push(step);
+            forgotten.append(&mut without_end);
+        }
+    }
+    forgotten.sort_unstable();
+    forgotten
+}
+
+/// The fields of the story being read.
+#[derive(Default)]
+pub(super) struct Fields<'a> {
+    /// The ones open, the inner ones last.
+    open: Vec<Open>,
+    /// How many of them hide the text.
+    hiding: usize,
+    /// The characters that begin the fields without an end and that are not read yet, the last one first.
+    unended: Vec<&'a El>,
+    /// Those that begin the fields to forget ([`to_forget`]), in the same order.
+    forgotten: Vec<&'a El>,
+}
+
+/// An open field.
+struct Open {
+    /// The text is in its codes.
+    hides: bool,
+    /// It is nested deeper than [`MAX_DEPTH`], so its result is not read either.
+    deep: bool,
+    /// It is no field after the row or cell that it begins in.
+    forgotten: bool,
+}
+
+impl<'a> Fields<'a> {
+    /// The fields of a story with `steps`.
+    fn new(steps: &[Step<'a>]) -> Self {
+        let forgotten = to_forget(steps);
+        let (open, _) = pair(steps, &forgotten);
+        let begins = |at: &mut dyn Iterator<Item = usize>| -> Vec<&'a El> {
+            at.filter_map(|step| if let Some(Step::Char(c, _)) = steps.get(step) { Some(*c) } else { None }).collect()
+        };
+        Self {
+            unended: begins(&mut open.iter().rev().map(|field| field.step)),
+            forgotten: begins(&mut forgotten.iter().rev().copied()),
+            ..Self::default()
+        }
+    }
+
+    /// Is the text in the codes of a field?
+    pub(super) fn hide_text(&self) -> bool {
+        self.hiding > 0
+    }
+
+    /// The field character `c`, which is in a deleted row or cell or not.
+    pub(super) fn read(&mut self, c: &El, deleted: bool) {
+        match attr(c, "fldCharType") {
+            Some("begin") => {
+                // They are met in the order of the text.
+                if self.unended.pop_if(|begin| std::ptr::eq(*begin, c)).is_some() {
+                    return;
+                }
+                let forgotten = self.forgotten.pop_if(|begin| std::ptr::eq(*begin, c)).is_some();
+                // The text after a deleted row or cell isn't in the codes of a field that begins in it.
+                let field = Open { hides: !deleted, deep: self.open.len() >= MAX_DEPTH, forgotten };
+                self.hiding += usize::from(field.hides);
+                self.open.push(field);
+            }
+            Some("separate") => {
+                if let Some(field) = self.open.last_mut().filter(|field| field.hides && !field.deep) {
+                    field.hides = false;
+                    self.hiding -= 1;
+                }
+            }
+            Some("end") => {
+                if let Some(field) = self.open.pop() {
+                    self.hiding -= usize::from(field.hides);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Forgets the fields that are to be, of those open after the first `before`.
+    fn forget(&mut self, before: usize) {
+        for field in self.open.split_off(before) {
+            if field.forgotten {
+                self.hiding -= usize::from(field.hides);
+            } else {
+                self.open.push(field);
+            }
+        }
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -141,42 +262,8 @@ impl<'a> Reader<'a> {
     pub(super) fn read_story(&mut self, n: &'a El) {
         let mut steps = vec![];
         blocks(n, 0, false, &mut steps);
-        let mut open = open_fields(&steps, false);
-        // A field that is not left out is short of an end, which one that is left out may have taken.
-        self.forget_left_out = open.iter().any(|(_, left_out)| !left_out);
-        if self.forget_left_out {
-            open = open_fields(&steps, true);
-        }
-        self.unended = open.into_iter().rev().map(|(begin, _)| begin).collect();
+        self.fields = Fields::new(&steps);
         self.block(n, 0);
-    }
-
-    /// The field character `c`, which is in a deleted row or cell or not.
-    pub(super) fn field_char(&mut self, c: &El, deleted: bool) {
-        match attr(c, "fldCharType") {
-            Some("begin") => {
-                // The fields without an end are met in the order of the text.
-                if self.unended.pop_if(|begin| std::ptr::eq(*begin, c)).is_some() {
-                    return;
-                }
-                if self.fields.len() < MAX_DEPTH {
-                    // The text after a deleted row or cell isn't in the codes of a field that begins in it.
-                    self.fields.push(!deleted);
-                } else {
-                    self.field_overflow += 1;
-                }
-            }
-            Some("separate") if self.field_overflow == 0 => {
-                if let Some(instructions) = self.fields.last_mut() {
-                    *instructions = false;
-                }
-            }
-            Some("end") if self.field_overflow > 0 => self.field_overflow -= 1,
-            Some("end") => {
-                self.fields.pop();
-            }
-            _ => {}
-        }
     }
 
     /// The field characters of the `content` of a table at `depth` that is left out. A cell that is placed is
@@ -185,19 +272,13 @@ impl<'a> Reader<'a> {
         let mut steps = vec![];
         left_out(content, depth, false, &mut steps);
         // How many of the fields open before it still are.
-        let (mut before, mut overflow) = (self.fields.len(), self.field_overflow);
+        let mut before = self.fields.open.len();
         for step in steps {
             if let Step::Char(c, deleted) = step {
-                self.field_char(c, deleted);
-                before = before.min(self.fields.len());
-                overflow = overflow.min(self.field_overflow);
+                self.fields.read(c, deleted);
+                before = before.min(self.fields.open.len());
             }
         }
-        if self.forget_left_out {
-            self.fields.truncate(before);
-        }
-        if self.forget_left_out || matches!(content, Content::Deleted(_)) {
-            self.field_overflow = overflow;
-        }
+        self.fields.forget(before);
     }
 }

@@ -144,6 +144,26 @@ fn a_field_begins_in_a_cell_that_is_left_out() {
     assert_left_out(&read, &around, &after, ("a", "result after"));
 }
 
+/// A field without an end has no part in how another field, which begins in a merged cell, is read.
+#[test]
+fn a_field_without_an_end_changes_no_field_of_a_cell_that_is_left_out() {
+    let left = paragraph(&begin());
+    let after = [words("co"), result("de"), words(" after"), begin(), words(" more")].concat();
+    assert_merged(&words("a"), &left, &after, ("a", "de after more"));
+}
+
+/// The characters of a field that is in two deleted rows are its own where as many fields are open as are
+/// kept.
+#[test]
+fn a_field_of_two_deleted_rows_takes_no_end_of_the_fields_around_it() {
+    let deleted = |xml: &str| row(r#"<w:del w:id="2" w:author="A"/>"#, &[("", &paragraph(xml))]);
+    let gone = table(&[deleted(&begin()), deleted(&field("end"))]);
+    let outer = [field("begin"), field("separate")].concat().repeat(63);
+    let read = [words("a"), outer, begin()].concat();
+    let after = [words("code"), result("result"), field("end").repeat(63), words(" after")].concat();
+    assert_left_out(&read, &gone, &after, ("a", "result after"));
+}
+
 /// A field without an end is none: its text is placed, without its instructions. A field with an end in it
 /// is still one.
 #[test]
