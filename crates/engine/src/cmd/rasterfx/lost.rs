@@ -206,12 +206,7 @@ mod tests {
                     doc.node_mut(id).unwrap().appearance.effects.push(radial());
                 }
                 for which in [TINY, Which::Pixel { cmyk: false, filters: true }, Which::All] {
-                    let lost = LostImages {
-                        any: true,
-                        which: Some(which),
-                        by_object: vec![(id, DecodeFailures::default())],
-                        staged_images: vec![],
-                    };
+                    let lost = LostImages { any: true, which: Some(which), by_object: vec![(id, DecodeFailures::default())], staged_images: vec![] };
                     for board in 0..2 {
                         let mut warnings = vec![];
                         lost.note_over(&doc, Some(&[doc.artboards[board].rect]), HiddenArtwork::Omitted, false, &mut warnings);
