@@ -1270,13 +1270,33 @@ fn a_search_that_failed_before_the_question_showed_is_made_again() {
     let question = |rig: &Rig| rig.app.artcraft_generate.open.as_ref().unwrap().question.as_ref().map(|asking| (asking.looking, asking.searched));
     rig.until("the end of the search", |rig| question(rig) == Some((false, true)));
 
-    // As after a restart without a connection.
     let asking = rig.app.artcraft_generate.open.as_mut().unwrap().question.as_mut().unwrap();
-    (asking.searched, asking.was) = (false, None);
+    asking.searched = false;
+    let id = asking.id.clone();
     let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.ui.status.clear();
+    take_found(&mut rig.app, &ctx, &id, Err(Error::new(ErrorKind::Storage, "disk full")));
+    assert_eq!(rig.app.ui.status, "");
+
+    // As after a restart without a connection.
+    rig.app.artcraft_generate.open.as_mut().unwrap().question.as_mut().unwrap().was = None;
+    assert_eq!(question(&rig), Some((false, false)));
+    take_found(&mut rig.app, &ctx, &id, Err(Error::new(ErrorKind::Storage, "disk full")));
+    assert_eq!(rig.app.ui.status, "The app could not look for your picture. Choose Answer the Question... in Recent Pictures to try again.");
+    assert!(!rig.says("ArtCraft is not responding right now."));
+
+    let search = rig.service.hold(RECENT);
     settle_front(&mut rig.app, &ctx);
     assert_eq!(question(&rig), Some((true, false)));
+    search.send(Some((503, b"{}".to_vec()))).unwrap();
+    rig.until("the failed search", |rig| question(rig) == Some((false, false)));
+    // Also when ArtCraft has answered about something else since.
+    note_answer(&mut rig.app);
+    assert!(rig.says("ArtCraft is not responding right now."));
+
+    rig.click("Try Again");
     rig.see("Did ArtCraft start this picture?");
+    assert!(!rig.says("ArtCraft is not responding right now."));
 }
 
 #[test]

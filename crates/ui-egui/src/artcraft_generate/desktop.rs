@@ -189,6 +189,8 @@ struct Asking {
     looking: bool,
     /// The last search came to an end.
     searched: bool,
+    /// The last search failed because ArtCraft did not answer it.
+    service_failed: bool,
     /// The credits before the request, once they are known.
     was: Option<u64>,
     now: Option<u64>,
@@ -1090,13 +1092,22 @@ fn look_for(app: &mut VectorcraftApp, ctx: &Context, id: JobId, was: Option<u64>
     }
     let Some(open) = &mut app.artcraft_generate.open else { return };
     let question = open.question.take().filter(|question| question.id == id);
-    let mut question = question.unwrap_or_else(|| Asking { id: id.clone(), looking: false, searched: false, was, now: None, found: Vec::new() });
+    let mut question = question.unwrap_or_else(|| Asking {
+        id: id.clone(),
+        looking: false,
+        searched: false,
+        service_failed: false,
+        was,
+        now: None,
+        found: Vec::new(),
+    });
     if question.looking {
         open.question = Some(question);
         return;
     }
     question.looking = true;
     question.searched = false;
+    question.service_failed = false;
     open.question = Some(question);
     let reads = open.reads.clone();
     start(app, ctx, News::Found(id.clone(), Err(lost())), move |_, with, _| {
@@ -1118,7 +1129,14 @@ fn take_found(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, found: Result
             question.found = found.found;
             note_answer(app);
         }
-        Err(error) => note_error(app, ctx, &error),
+        Err(error) => {
+            question.service_failed = matches!(error.kind, ErrorKind::Network | ErrorKind::Provider | ErrorKind::RateLimited);
+            if question.service_failed || convert::signed_out(&error) {
+                note_error(app, ctx, &error);
+            } else if error.kind != ErrorKind::Cancelled && question.is_lost() {
+                app.status(tl!("The app could not look for your picture. Choose Answer the Question... in Recent Pictures to try again."));
+            }
+        }
     }
 }
 
