@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drop Artwork",
             [],
             None,
-            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving the grab point and clipboard, as one undo step; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
+            "{sourceDocument: uid, ids: [id…], grab: [x,y], at: [x,y], profileMismatch?: as edit.paste} copy 1–10000 editable source objects from an open document to the active document, preserving their stacking order (whatever order ids has), the grab point and clipboard, as one undo step; colors from a document with another RGB or CMYK profile keep their numbers or convert as profileMismatch says, else as edit.colorSettings' policy of their model says (as edit.paste; clipboard.profileMismatch {sourceDocument, ids} lists them, and with askMismatchPaste on the desktop app asks first) → {ids, added, merged, renamed, profileMismatch?}",
             has_doc,
             drop_selection
         ),
@@ -1815,7 +1815,8 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The objects `ids` of the open document `sourceDocument` that `edit.dropSelection` drops, copied
-/// as a clipboard is (errors name command `cmd`).
+/// as a clipboard is, each once and stacked as in that document, whatever order `ids` has (errors
+/// name command `cmd`).
 pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> {
     let uid = u64_req(p, "sourceDocument", cmd)?;
     let source = s.documents().iter().find(|d| d.uid == uid).ok_or_else(|| bad(cmd, "that document is no longer open"))?;
@@ -1833,7 +1834,7 @@ pub(crate) fn drop_clip(s: &Session, p: &Value, cmd: &str) -> Result<Clipboard> 
     if let Some(id) = ids.iter().find(|id| !paths.contains_key(id)) {
         return Err(EngineError::NoNode(*id));
     }
-    Ok(Clipboard::copy(source, &roots_of(&source.doc, ids), false))
+    Ok(Clipboard::copy(source, &roots_in_paint_order(&source.doc, &ids), false))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
