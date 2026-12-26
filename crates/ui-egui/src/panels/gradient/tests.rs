@@ -4425,6 +4425,19 @@ fn the_aspect_field_is_dimmed_for_the_default_gradient() {
     assert!(!rig.disabled("Aspect Ratio"), "a radial gradient on the selected rectangle");
 }
 
+/// A gradient swatch chosen as the fill for new art shows the aspect that new art takes, which the
+/// field does not edit there.
+#[test]
+fn the_aspect_field_shows_the_aspect_of_the_current_swatch() {
+    let mut app = app(json!({"color": "#20965f"}));
+    app.run("swatch.new", json!({"name": "Glow", "gradient": {"kind": "radial", "aspect": 50}})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Glow"})).unwrap();
+    let rig = Rig::new(app);
+    assert_eq!(rig.number("Aspect Ratio"), Some(50.0));
+    assert!(rig.disabled("Aspect Ratio"));
+}
+
 /// Cmd/Ctrl-click on the Gradient Fill box gives an unpainted stroke (no paint, no weight) the
 /// White, Black gradient with the 1 pt weight, so the gradient shows.
 #[test]

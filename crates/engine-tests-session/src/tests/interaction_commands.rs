@@ -677,6 +677,125 @@ fn a_rebased_dialog_preview_replays_with_the_recent_colors_and_layer_its_cancel_
     assert_eq!(replayed.doc().unwrap().active_layer, s.doc().unwrap().active_layer, "the first layer is current");
 }
 
+/// A batch of `standalonePaints` steps remembers every paint and a kept preview with a command run inside it only the
+/// last one. A replay of either leaves the same recent colors, last color and last gradient, so Apply Last Color and
+/// Apply Last Gradient after it paint the same.
+#[test]
+fn paints_of_a_batch_and_of_a_kept_preview_replay_as_the_last_ones_used() {
+    let gradient = json!({"gradient": {"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]}});
+    for (fill, stroke) in [(gradient.clone(), json!({"color": "#ff0000"})), (json!({"color": "#00ff00"}), gradient)] {
+        for preview in [false, true] {
+            let at = format!("{fill}, preview {preview}");
+            let (mut s, target, other) = two_squares(true);
+            s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+            let before = (s.last_solid, s.last_gradient.clone());
+            if preview {
+                s.begin_interaction("Fill").unwrap();
+                s.preview("paint.setFill", &fill).unwrap();
+                s.execute("paint.setStroke", &stroke).unwrap();
+                s.commit_interaction().unwrap();
+            } else {
+                let steps = json!([
+                    {"command": "paint.setFill", "params": fill, "standalonePaints": true},
+                    {"command": "paint.setStroke", "params": stroke, "standalonePaints": true}
+                ]);
+                s.execute("command.batch", &json!({"commands": steps})).unwrap();
+                assert!(s.last_solid != before.0 && s.last_gradient != before.1, "{at}: both are remembered");
+            }
+            let entry = s.journal.last().unwrap();
+            assert_eq!(entry.0, "command.batch", "{at}");
+            assert_eq!(entry.1.get("remembersEachPaint").is_some(), !preview, "{at}");
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            s.execute("paint.lastColor", &json!({"stroke": true})).unwrap();
+            s.execute("paint.lastGradient", &json!({"stroke": false})).unwrap();
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            assert_eq!(replayed.recent_colors, s.recent_colors, "{at}");
+            assert_eq!(replayed.last_solid, s.last_solid, "{at}");
+            assert_eq!(replayed.last_gradient, s.last_gradient, "{at}");
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{at}");
+        }
+    }
+}
+
+/// The paint of a `standalonePaints` step is remembered as the step ends, so the steps after it can apply it and a later
+/// paint is the newer one, also with an Undo step between. A batch that fails after that remembers none of them.
+#[test]
+fn a_step_in_a_batch_uses_the_paint_a_standalone_step_applied_before_it() {
+    let (mut s, target, other) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let remembered = |s: &Session| (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
+    let before = remembered(&s);
+    let mut steps = vec![
+        json!({"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}),
+        json!({"command": "paint.setStroke", "params": {"color": "#0000ff"}}),
+        json!({"command": "edit.undo", "params": {}}),
+    ];
+    let mut failing = steps.clone();
+    failing.push(json!({"command": "paint.setFill", "params": {"swatch": "No Such Swatch"}}));
+    s.execute("command.batch", &json!({"commands": failing})).unwrap_err();
+    assert_eq!(remembered(&s), before, "a failed batch remembers no paint");
+    steps.push(json!({"command": "select.none", "params": {}}));
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    let hex: Vec<String> = s.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
+    assert_eq!((s.last_solid.to_hex(), hex), ("#0000ff".into(), vec!["#0000ff".into(), "#ff0000".into()]));
+    for (color, between) in [("#00ff00", "edit.undo"), ("#00ffff", "select.set")] {
+        let select = json!({"ids": [target.0]});
+        let steps = json!([
+            {"command": "select.set", "params": select},
+            {"command": "paint.setFill", "params": {"color": color}, "standalonePaints": true},
+            {"command": between, "params": if between == "select.set" { json!({"ids": [other.0]}) } else { json!({}) }},
+            {"command": "paint.lastColor", "params": {"stroke": false}}
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let painted = if between == "select.set" { other } else { target };
+        let fill = s.doc().unwrap().doc.node(painted).unwrap().appearance.fill_paint();
+        assert_eq!(fill.color().map(|c| c.to_hex()).as_deref(), Some(color), "{between}: Apply Last Color uses the step's paint");
+    }
+}
+
+/// A journal of an older version has no `remembersEachPaint`: its batches remembered only their last paint, and a
+/// replay does too, so a later Apply Last Gradient paints as it did.
+#[test]
+fn a_batch_an_older_version_journaled_remembers_only_its_last_paint() {
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let before = s.last_gradient.clone();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]});
+    let mut batch = json!({"commands": [
+        {"command": "paint.setFill", "params": {"gradient": gradient}, "standalonePaints": true},
+        {"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}
+    ]});
+    s.replay("command.batch", &batch).unwrap();
+    assert_eq!((s.last_solid.to_hex(), &s.last_gradient), ("#ff0000".into(), &before));
+    assert!(s.journal.last().unwrap().1.get("remembersEachPaint").is_none(), "it replays the same way again");
+    batch["remembersEachPaint"] = json!(true);
+    s.replay("command.batch", &batch).unwrap();
+    assert_ne!(s.last_gradient, before, "a marked batch remembers each paint");
+}
+
+/// A `standalonePaints` shape of a trail in a batch remembers the paint applied before it, and a replay does too.
+#[test]
+fn a_standalone_shape_of_a_trail_in_a_batch_remembers_the_paint_before_it() {
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let before = s.last_gradient.clone();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]});
+    let shape = json!({"command": "shape.rectangle", "params": {"x": 200, "y": 200, "width": 30, "height": 30}, "standalonePaints": true});
+    let steps = json!([
+        {"command": "paint.setFill", "params": {"ids": [target.0], "gradient": gradient}},
+        {"command": "shape.drawTrail", "params": {"commands": [shape]}},
+        {"command": "paint.setFill", "params": {"ids": [target.0], "color": "#ff0000"}}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    assert_ne!(s.last_gradient, before, "the shape remembers the gradient");
+    assert_eq!(s.journal.last().unwrap().1["remembersEachPaint"], true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.last_gradient, s.last_gradient);
+    assert_eq!((replayed.last_solid, &replayed.recent_colors), (s.last_solid, &s.recent_colors));
+}
+
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
 /// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
 /// journal still replays.

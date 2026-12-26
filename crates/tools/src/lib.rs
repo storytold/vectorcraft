@@ -77,6 +77,7 @@ mod cursor;
 mod input;
 mod kept_patterns;
 mod readout;
+mod swatch_place;
 
 pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
@@ -87,6 +88,7 @@ pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
+pub use swatch_place::{SwatchPlace, SwatchPlaces};
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
 #[derive(Clone, Debug, PartialEq)]

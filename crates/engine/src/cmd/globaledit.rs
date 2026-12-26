@@ -810,6 +810,17 @@ fn editable(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|a| a.iter().all(|i| d.node(*i).is_some_and(|n| n.visible && !n.locked && !n.is_template())))
 }
 
+/// Whether Global Edit gives the paints that an edit of object `id` changes to the matching objects,
+/// as [`propagate`] does: `id` is one of them or is in one, which holds a selected object now or
+/// holds `id` selected after the edit (`selects`).
+pub(crate) fn shares_paints(st: &crate::DocState, id: NodeId, selects: bool) -> bool {
+    st.global_edit.as_ref().is_some_and(|ge| {
+        let holders = st.doc.ancestry(id).unwrap_or_default();
+        let selected = |m: NodeId| selects || st.doc.node(m).is_some_and(|n| holds(n, &st.selection.objects));
+        ge.members.iter().any(|(m, _)| holders.contains(m) && selected(*m))
+    })
+}
+
 /// After the document of `st` was put back to an earlier one (Undo, Redo, a cancelled interaction
 /// or undo group, a failed or panicked command, a preview starting again, Discard Empty Type): the
 /// members it lacks (or no longer supports) leave the Global Edit, so that an object made later

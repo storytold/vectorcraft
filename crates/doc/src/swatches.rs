@@ -90,8 +90,13 @@ impl Document {
         let tint = tint.clamp(0.0, 1.0);
         Some(Paint::Solid { color: self.global_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
     }
-    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing).
+    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing). Several
+    /// swatches can have one name in an opened file; the name stands for the first, as in
+    /// [`Document::swatch`], so it is ungrouped when one outside the groups has it.
     pub fn swatch_group_of(&self, name: &str) -> Option<usize> {
+        if self.swatches.iter().any(|s| s.name == name) {
+            return None;
+        }
         self.swatch_groups.iter().position(|g| g.swatches.iter().any(|s| s.name == name))
     }
     /// Is `name` used by a swatch or a colour group (they share one namespace)?
@@ -700,6 +705,21 @@ mod tests {
 
     fn linked(color: Color, name: &str) -> Paint {
         Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
+    }
+
+    /// A name stands for its first swatch, which is an ungrouped one before one in a color group.
+    #[test]
+    fn a_name_is_in_the_group_of_its_first_swatch() {
+        let named = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot: false };
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(named("Twin"));
+        for (group, swatches) in [("First", vec![named("Twin"), named("Pair")]), ("Second", vec![named("Pair")])] {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches });
+        }
+        let group = |d: &Document, name: &str| d.swatch_group_of(name).map(|g| d.swatch_groups[g].name.clone());
+        assert_eq!((group(&d, "Twin"), group(&d, "Pair"), group(&d, "None")), (None, Some("First".into()), None));
+        d.remove_swatch("Twin").unwrap();
+        assert_eq!(group(&d, "Twin"), Some("First".into()), "the grouped one is left");
     }
 
     /// The first swatches linked keep their links, Registration's always, and a swatch linked again

@@ -549,7 +549,7 @@ impl Tool for PenTool {
                     {
                         self.stop();
                         let end = if at_first { "first" } else { "last" };
-                        let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end]});
+                        let mut params = json!({"ids": [id.0, other.0], "ends": ["last", end], "drawing": true});
                         params["subpaths"] = json!([si, other_si]);
                         let reselect =
                             self.before.take().and_then(|before| crate::reselect_after_drawing(cx, before, id, appended_anchor(cx, id, Some(si))));

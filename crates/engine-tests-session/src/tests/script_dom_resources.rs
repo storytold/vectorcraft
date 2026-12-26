@@ -183,6 +183,166 @@ fn gradients_add_list_rename_and_remove_gradient_swatches() {
     assert_eq!(left, vec![json!(0), json!(true)], "the other swatches stay");
 }
 
+/// The names of the document's patterns.
+fn pattern_names(s: &Session) -> Vec<String> {
+    s.active().unwrap().doc.patterns.iter().map(|p| p.name.clone()).collect()
+}
+
+/// Whether the swatch `name` holds the pattern `pattern`.
+fn holds_pattern(s: &Session, name: &str, pattern: &str) -> bool {
+    let d = &s.active().unwrap().doc;
+    d.swatch(name).is_some_and(|w| matches!(&w.paint, vectorcraft_color::Paint::Pattern { pattern: p, .. } if p == pattern))
+}
+
+/// `patterns.add()` makes a pattern with no art and a swatch, which follows the pattern's rename and
+/// is removed with it.
+#[test]
+fn patterns_add_list_rename_and_remove_with_their_swatches() {
+    let (mut s, a) = doc();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, all = d.patterns; vc.log([all.typename, all.parent.typename, all.length]);\
+         var p = all.add(), q = all.add(); vc.log([p.typename, p.parent.typename, p.name, q.name, all.length]);\
+         var w = d.swatches.getByName(p.name); p.name = 'Dots'; vc.log([p.name, w.name, w.color.pattern.name]);\
+         vc.log([all.getByName('Dots').name, all.index(1).name, all[5] === undefined]);\
+         w.name = 'Dot Swatch'; vc.log([p.name, w.color.pattern.name]);",
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!(["Patterns", "Document", 0]),
+            json!(["Pattern", "Document", "New Pattern 1", "New Pattern 2", 2]),
+            json!(["Dots", "Dots", "Dots"]),
+            json!(["Dots", "New Pattern 2", true]),
+            json!(["Dots", "Dots"]),
+        ]
+    );
+    assert_eq!(undo_steps(&s), steps + 1, "a run is one undo step");
+    assert_eq!(pattern_names(&s), ["Dots", "New Pattern 2"]);
+    assert!(holds_pattern(&s, "Dot Swatch", "Dots"), "renaming a swatch keeps its pattern");
+    assert!(s.active().unwrap().doc.pattern("Dots").unwrap().art.is_empty());
+
+    s.execute("paint.setFill", &json!({"ids": [a.0], "pattern": "Dots"})).unwrap();
+    let e = failure(&mut s, "var d = app.activeDocument, w = d.swatches.getByName('Dot Swatch'); d.patterns.getByName('Dots').remove(); w.name;");
+    assert!(e.contains("Stale Swatch"), "{e}");
+    let e = failure(&mut s, "var p = app.activeDocument.patterns.getByName('Dots'); p.remove(); p.name;");
+    assert!(e.contains("Stale Pattern"), "{e}");
+    assert_eq!(pattern_names(&s), ["Dots", "New Pattern 2"], "a failed run keeps the patterns");
+    log(&mut s, "app.activeDocument.patterns.getByName('Dots').remove();");
+    assert_eq!(pattern_names(&s), ["New Pattern 2"]);
+    assert!(!swatch_names(&mut s).contains(&"Dot Swatch".to_string()));
+    assert!(s.active().unwrap().doc.node(a).unwrap().appearance.fill_paint().is_none(), "the path it painted has no fill");
+}
+
+/// Several swatches can have one name in an opened file, and the name finds the first: renaming or
+/// removing a pattern leaves the object of an earlier swatch with the name of the pattern's swatch.
+#[test]
+fn a_pattern_leaves_the_object_of_an_earlier_swatch_of_its_name() {
+    for change in ["p.name = 'Stripes';", "p.remove();", "d.patterns.removeAll();"] {
+        let (mut s, _) = doc();
+        log(&mut s, "app.activeDocument.patterns.add().name = 'Dots';");
+        s.edit("Same Name", |d, _| {
+            let at = d.swatches.iter().position(|w| w.name == "Dots").unwrap();
+            let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            d.swatches.insert(at, vectorcraft_color::Swatch { name: "Dots".into(), paint, global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+        let source = format!(
+            "var d = app.activeDocument, p = d.patterns.getByName('Dots'), w = d.swatches.getByName('Dots'); {change}\
+             vc.log([w.name, w.color.red]);"
+        );
+        assert_eq!(log(&mut s, &source), vec![json!(["Dots", 255])], "{change}");
+    }
+}
+
+/// `patterns.removeAll()` deletes every pattern and the swatches that hold them in one undo step,
+/// and keeps the other swatches.
+#[test]
+fn patterns_remove_all_is_one_step() {
+    let (mut s, _) = doc();
+    let kept = swatch_names(&mut s);
+    log(&mut s, "var p = app.activeDocument.patterns; p.add(); p.add(); p.add();");
+    assert_eq!(pattern_names(&s).len(), 3);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, w = d.swatches.getByName('New Pattern 2'); d.patterns.removeAll(); vc.log(d.patterns.length);\
+         try { w.name; } catch (e) { vc.log(e.message); }",
+    );
+    assert_eq!(out, vec![json!(0), json!("Stale Swatch")]);
+    assert_eq!((undo_steps(&s), swatch_names(&mut s)), (steps + 1, kept));
+    log(&mut s, "app.activeDocument.patterns.removeAll();");
+    assert_eq!(undo_steps(&s), steps + 1, "nothing to remove records no step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(pattern_names(&s).len(), 3, "one undo brings every pattern back");
+}
+
+/// A pattern's name must be free among the patterns and, when its swatch takes it too, among the
+/// swatches and color groups. A pattern that is being edited is not removed.
+#[test]
+fn patterns_refuse_taken_names_and_removing_the_edited_pattern() {
+    let (mut s, _) = doc();
+    log(&mut s, "var p = app.activeDocument.patterns; p.add().name = 'A'; p.add().name = 'B';");
+    let (before, names, steps) = (resources(&s), pattern_names(&s), undo_steps(&s));
+    for (script, part) in [
+        ("app.activeDocument.patterns[0].name = 'B';", "a Pattern named B already exists"),
+        ("app.activeDocument.patterns[0].name = 'Black';", "a swatch or color group named Black already exists"),
+        ("app.activeDocument.patterns[0].name = '';", "name cannot be empty"),
+        ("app.activeDocument.patterns[0].name = 5;", "name must be a string"),
+        ("app.activeDocument.patterns.getByName('C');", "Not found"),
+        ("var p = app.activeDocument.patterns[0]; vc.run('pattern.options', {name: 'A', newName: 'C'}); p.name;", "Stale Pattern"),
+    ] {
+        let e = failure(&mut s, script);
+        assert!(e.contains(part), "{script}: {e}");
+    }
+    log(&mut s, "app.activeDocument.patterns[0].name = 'A';");
+    assert_eq!((resources(&s), pattern_names(&s), undo_steps(&s)), (before, names, steps));
+    s.execute("object.pattern.edit", &json!({"name": "A"})).unwrap();
+    for script in ["app.activeDocument.patterns[0].remove();", "app.activeDocument.patterns.removeAll();"] {
+        let e = failure(&mut s, script);
+        assert!(e.contains("finish editing the pattern first"), "{script}: {e}");
+    }
+    assert_eq!(pattern_names(&s), ["A", "B"]);
+}
+
+/// A swatch takes the pattern of a `PatternColor`, and reads back a `PatternColor` of that Pattern.
+#[test]
+fn a_swatch_takes_a_pattern_color() {
+    let (mut s, _) = doc();
+    log(&mut s, "var p = app.activeDocument.patterns; p.add().name = 'A'; p.add().name = 'B';");
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, w = d.swatches.add(), c = new PatternColor(); w.name = 'Tile';\
+         c.pattern = d.patterns.getByName('A'); w.color = c; vc.log([w.color.typename, w.color.pattern.name]);\
+         c.pattern = d.patterns.getByName('B'); w.color = c; vc.log(w.color.pattern.name);",
+    );
+    assert_eq!(out, vec![json!(["PatternColor", "A"]), json!("B")]);
+    assert!(holds_pattern(&s, "Tile", "B"));
+    assert_eq!(undo_steps(&s), steps + 1);
+    log(&mut s, "var w = app.activeDocument.swatches.getByName('Tile'); w.color = w.color;");
+    assert_eq!(undo_steps(&s), steps + 1, "the pattern a swatch holds is no change");
+    let before = resources(&s);
+    for (script, part) in [
+        ("var d = app.activeDocument; d.swatches.getByName('Tile').color = new PatternColor();", "PatternColor.pattern must be a Pattern"),
+        ("var d = app.activeDocument; d.swatches[0].color = d.swatches.getByName('Tile').color;", "is built in"),
+        ("var d = app.activeDocument; d.spots.add().color = d.swatches.getByName('Tile').color;", "assigning a PatternColor is not available yet"),
+        (
+            "var d = app.activeDocument, w = d.swatches.getByName('Black'); d.swatchGroups.add().addSwatch(w); w.color = d.swatches.getByName('Tile').color;",
+            "which holds solid colors only",
+        ),
+    ] {
+        let e = failure(&mut s, script);
+        assert!(e.contains(part), "{script}: {e}");
+    }
+    assert_eq!(resources(&s), before);
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let e = failure(&mut s, "var a = app.documents[1], b = app.documents[0], w = b.swatches.add(); w.color = a.swatches.getByName('Tile').color;");
+    assert!(e.contains("Cross-document"), "{e}");
+}
+
 #[test]
 fn gradient_stops_read_and_take_new_values() {
     let (mut s, _) = doc();
@@ -477,6 +637,40 @@ fn a_linked_gradient_stop_follows_what_happens_to_its_spot() {
     }
 }
 
+/// `swatch.delete` with `unlink: false` leaves a stop linked to no swatch, so a new color of that stop
+/// is not the color of its spot.
+#[test]
+fn a_stop_linked_to_a_missing_swatch_goes_stale_when_its_color_changes() {
+    for (color, want) in [("#ffffff", json!("Stale GradientStop")), ("#204080", json!(0))] {
+        let (mut s, edit) = duo();
+        s.execute("swatch.delete", &json!({"name": "Ink", "unlink": false})).unwrap();
+        let before = ramp(&s, "Duo").stops[0].clone();
+        assert_eq!(before.swatch.as_deref(), Some("Ink"), "the link stays");
+        let change = edit(json!({"offset": 0, "color": color, "swatch": "Ink"}));
+        assert_eq!(held_stop_after(&mut s, &format!("vc.run('swatch.edit', {change});")), vec![want], "{color}");
+        assert_eq!(ramp(&s, "Duo").stops[0].swatch.as_deref(), Some("Ink"), "{color}: the edit keeps the link");
+    }
+}
+
+/// Several swatches can have one name in an opened file, and the name finds the first: a gradient
+/// after a spot of its name is not listed, and `removeAll` does not delete the spot in its place.
+#[test]
+fn a_gradient_with_the_name_of_an_earlier_spot_is_not_listed() {
+    let (mut s, _) = duo();
+    dawn(&mut s);
+    s.edit("Same Name", |d, _| {
+        d.swatch_mut("Dawn").unwrap().name = "Ink".into();
+        Ok(())
+    })
+    .unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.gradients; for (var i = 0; i < g.length; i++) { if (g[i].name === 'Ink') vc.log('listed'); }\
+         try { g.getByName('Ink'); } catch (e) { vc.log(e.message); } g.removeAll(); vc.log(g.length); vc.log(d.spots.getByName('Ink').name);",
+    );
+    assert_eq!(out, vec![json!("Not found"), json!(0), json!("Ink")]);
+}
+
 /// The stops that scripts read from a freeform gradient's points are the ones a path is painted
 /// with, also when the swatch was given no stops or others.
 #[test]
@@ -496,6 +690,25 @@ fn a_freeform_gradient_paints_a_path_with_the_colors_of_its_points() {
         };
         let colors: Vec<[f32; 3]> = g.gradient.stops.iter().map(|s| s.color.to_rgb()).collect();
         assert_eq!(colors, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "{gradient}");
+        // Its own color read back runs no command, also once the path holds points of its own.
+        let again = "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;";
+        let steps = undo_steps(&s);
+        log(&mut s, again);
+        assert_eq!(undo_steps(&s), steps, "{gradient}");
+        s.edit("Points", |d, _| {
+            let fill = d.node_mut(a).unwrap().appearance.items.iter_mut().find_map(|it| match it {
+                vectorcraft_doc::AppearanceItem::Fill(f) => Some(&mut f.paint),
+                vectorcraft_doc::AppearanceItem::Stroke(_) => None,
+            });
+            let Some(vectorcraft_color::Paint::Gradient(g)) = fill else { panic!("the path has a gradient fill") };
+            g.seed_freeform(craft_geom::Rect::new(10.0, 20.0, 40.0, 60.0), &|_| true);
+            g.freeform.as_mut().unwrap().points[0].at.x += 3.0;
+            Ok(())
+        })
+        .unwrap();
+        let (held, steps) = (resources(&s), undo_steps(&s));
+        log(&mut s, again);
+        assert_eq!((resources(&s), undo_steps(&s)), (held, steps), "{gradient}: the points stay");
     }
 }
 

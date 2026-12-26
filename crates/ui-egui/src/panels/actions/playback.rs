@@ -386,7 +386,17 @@ impl ActionRunner for Runner<'_> {
 /// error, which names the step's place in the action ([`step_error`]). The batch rolls back
 /// document changes. Files written by earlier steps stay on disk.
 fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[Value]) -> Result<Vec<Value>, String> {
-    let r = match app.replay("command.batch", json!({"label": label, "commands": commands, "requireSavePath": true})) {
+    // Each step remembers its paint, as it does when the action plays step by step.
+    let mut batch = json!({"label": label, "commands": commands, "requireSavePath": true, "remembersEachPaint": true});
+    // So does each step of a recorded Batch run, which an action keeps without the mark.
+    for step in batch["commands"].as_array_mut().into_iter().flatten() {
+        if step["command"] == "action.batch"
+            && let Some(params) = step["params"].as_object_mut()
+        {
+            params.insert("remembersEachPaint".into(), json!(true));
+        }
+    }
+    let r = match app.replay("command.batch", batch) {
         Ok(r) => r,
         Err(e) => {
             // The batch numbers its steps from 0 within this run of them, not within the action.

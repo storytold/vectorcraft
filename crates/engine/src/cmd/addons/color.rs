@@ -282,7 +282,8 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
         if to_stroke && s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
             s.paint.stroke_width = 1.0;
         }
-        s.paint.choose(!to_stroke, from);
+        let place = s.paint.swatch_place(to_stroke);
+        s.paint.choose_placed(!to_stroke, from, place);
     }
     Ok(json!({"objects": objects}))
 }

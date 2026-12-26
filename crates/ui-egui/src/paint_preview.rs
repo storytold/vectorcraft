@@ -322,14 +322,22 @@ fn rgba((c, a): (Color, f32)) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// The smallest aspect a chip shows.
+const CHIP_ASPECT_MIN: f64 = 0.25;
+
 /// The geometry `gp` has on a chip of `bounds`.
 fn chip_geom(gp: &GradientPaint, bounds: Bounds) -> GradientGeom {
     // A placed gradient keeps its direction; a fresh one is fitted to the chip at its angle.
     let angle = gp.geom.map_or(gp.angle, |g| g.angle_deg());
     let mut geom = GradientGeom::fit(gp.gradient.kind, bounds, if angle.is_finite() { angle } else { 0.0 });
-    // A mirrored conic's chip turns the way the gradient does on its object.
-    if gp.gradient.kind == GradientKind::Conic && gp.geom.is_some_and(|g| g.is_mirrored()) {
-        geom.aspect = -1.0;
+    // The chip shows the shape the gradient has on its object: its aspect, with a mirrored conic turning the same way,
+    // and its focal point at the same place in the ellipse.
+    if gp.gradient.kind.is_centered()
+        && let Some(placed) = gp.geom.filter(|g| g.aspect.is_finite())
+    {
+        // A thinner ellipse would fall between the points a chip is sampled at.
+        geom.aspect = placed.aspect.abs().clamp(CHIP_ASPECT_MIN, 1.0 / CHIP_ASPECT_MIN).copysign(placed.aspect);
+        geom.keep_focal_from(&placed);
     }
     geom
 }
@@ -374,6 +382,34 @@ mod tests {
         gp.geom = Some(vectorcraft_color::GradientGeom { start: c, end: c + craft_geom::kurbo::Vec2::new(10.0, 0.0), aspect: -1.0, focal: None });
         let mirrored = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
         assert!(at(&mirrored, 2, 4).abs_diff(64) <= 2 && at(&mirrored, 2, 0).abs_diff(191) <= 2, "{mirrored:?}");
+    }
+
+    /// A chip of a radial gradient half as tall as it is wide is an ellipse too, and shows the focal point at the same
+    /// place in it, whatever the size of the object the gradient lies on.
+    #[test]
+    fn radial_chip_keeps_the_aspect_and_the_focal_point() {
+        let at = |colors: &[Color32], i: usize, j: usize| colors[j * 5 + i].r();
+        let mut gp = paint(GradientKind::Radial, 0.0);
+        let c = craft_geom::kurbo::Point::new(50.0, 50.0);
+        let round = vectorcraft_color::GradientGeom { start: c, end: c + craft_geom::kurbo::Vec2::new(10.0, 0.0), aspect: 1.0, focal: None };
+        gp.geom = Some(round);
+        let circle = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+        let same = |a: u8, b: u8| a.abs_diff(b) <= 2;
+        assert!(same(at(&circle, 2, 1), at(&circle, 1, 2)), "{circle:?}");
+        gp.geom = Some(vectorcraft_color::GradientGeom { aspect: 0.5, ..round });
+        let ellipse = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+        assert!(same(at(&ellipse, 1, 2), at(&circle, 1, 2)), "as wide: {ellipse:?}");
+        // The edge of the ellipse is halfway up the chip, where the circle is halfway along.
+        assert!(same(at(&ellipse, 2, 1), at(&circle, 0, 2)), "half as tall: {ellipse:?}");
+        // On the grid of a 20 pt chip, whose rows miss the center, a very thin ellipse still shows its first color.
+        gp.geom = Some(vectorcraft_color::GradientGeom { aspect: 0.01, ..round });
+        let (cols, rows) = chip_grid(&gp.gradient, 20.0, 20.0);
+        let thin = gradient_chip_colors(&gp, 20.0, 20.0, cols, rows);
+        assert!(thin.iter().any(|c| c.r() > 60), "{thin:?}");
+        let focal = Some(c + craft_geom::kurbo::Vec2::new(5.0, 0.0));
+        gp.geom = Some(vectorcraft_color::GradientGeom { focal, ..round });
+        let off_center = gradient_chip_colors(&gp, 20.0, 20.0, 4, 4);
+        assert!(at(&off_center, 3, 2) > at(&off_center, 1, 2), "lighter near the focal point: {off_center:?}");
     }
 
     /// A diamond chip runs from the center out to a square whose edges pass through the chip's

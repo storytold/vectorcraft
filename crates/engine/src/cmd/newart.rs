@@ -22,10 +22,13 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint, cms};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeKind, StrokeLayer};
+use vectorcraft_color::{BlendMode, GradientGeom, Paint, cms};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeId, NodeKind, StrokeLayer,
+};
 pub(crate) use vectorcraft_engine_art::default_black;
-use vectorcraft_tools::PaintDefaults;
+use vectorcraft_tools::builder::same_lp_paint;
+use vectorcraft_tools::{PaintDefaults, SwatchPlace, SwatchPlaces};
 
 /// The object new art takes its appearance from, with that appearance
 /// ([`Session::new_art_source`]).
@@ -39,7 +42,15 @@ pub(crate) struct NewArtSource {
     style: Option<String>,
 }
 
-use super::gradient::unplaced;
+/// A paint of the selection as the fill or stroke for new art ([`Session::selected_choice`]).
+enum SelectedChoice {
+    /// A current swatch, which lies on the selected object as it lies on new art.
+    Swatch(Paint, SwatchPlace),
+    /// Any other paint, with the place of the current one when the active tool paints with it.
+    Shown(Paint, Option<SwatchPlace>),
+}
+
+use super::gradient::{item_paint_bounds, new_art_paint_on, unplaced};
 use super::paint::SelectionPaints;
 use super::{CommandSpec, Result, Session, always, bad, cmd, switch_or};
 use crate::doc_state::{SelectionRecord, objects_only};
@@ -69,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set New Art Appearance",
             [],
             None,
-            "{fill?: {color?, none?, swatch?, tint?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
+            "{fill?: {color?, none?, swatch?, tint?, pattern?, patternMatrix?, gradient?, keepModel?} (a paint as paint.setFill takes it), stroke?: (a paint, as fill), weight?: 0..1000 pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?: 1..500, dash?: [lengths, each 0..1000000 pt, at most 64, not all 0]|null (null: a solid line), dashOffset?: -1000000..1000000 pt (with a dash pattern), fillOverprint?: bool, strokeOverprint?: bool} set the fill, stroke and stroke options the next object drawn gets, whatever is selected: the selection and its art, the active proxy and the recent colors stay as they are. Without `weight` the stored stroke weight stays; a stroke painted on new art without one gets 1 pt only when that stored weight is 0. A bad value is an error with nothing changed, and so is any change while New Art Has Basic Appearance is off and an object is selected (new art takes that object's appearance then) → {changed: whether the next object drawn looks different}",
             always,
             set_new_art
         ),
@@ -79,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The most dash and gap lengths `appearance.setNewArt` takes.
 const MAX_DASHES: usize = 64;
 /// The settings a `fill` or `stroke` paint of `appearance.setNewArt` takes.
-const PAINT_KEYS: [&str; 6] = ["color", "none", "swatch", "tint", "gradient", "keepModel"];
+const PAINT_KEYS: [&str; 8] = ["color", "none", "swatch", "tint", "pattern", "patternMatrix", "gradient", "keepModel"];
 /// The largest dash, gap or dash offset `appearance.setNewArt` takes, in points.
 const MAX_DASH_LENGTH: f64 = 1_000_000.0;
 
@@ -125,10 +136,11 @@ pub(crate) fn stored_color_in(d: &vectorcraft_doc::Document, c: vectorcraft_colo
 /// anything changes.
 fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "appearance.setNewArt";
-    let paint = |key: &str, fill: bool| -> Result<Option<Paint>> {
+    // The paint given, and whether it is a swatch.
+    let paint = |key: &str, fill: bool| -> Result<Option<(Paint, bool)>> {
         let Some(v) = p.get(key) else { return Ok(None) };
         if !v.is_object() {
-            return Err(bad(C, format!("{key} must be a paint object (color, none, swatch or gradient), got {v}")));
+            return Err(bad(C, format!("{key} must be a paint object (color, none, swatch, pattern or gradient), got {v}")));
         }
         if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !PAINT_KEYS.contains(&k.as_str()))) {
             return Err(bad(C, format!("{key}: unknown setting `{k}` (a paint takes {})", PAINT_KEYS.join(", "))));
@@ -140,11 +152,11 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         if v.get("tint").is_some() && v.get("swatch").and_then(Value::as_str).is_none_or(pattern_only) {
             return Err(bad(C, format!("{key}: `tint` goes with a global or spot `swatch`")));
         }
-        let given = super::paint::paint_from(s, v)?.ok_or_else(|| bad(C, format!("{key}: give color, none, swatch or gradient")))?;
+        let given = super::paint::paint_from(s, v)?.ok_or_else(|| bad(C, format!("{key}: give color, none, swatch, pattern or gradient")))?;
         if !fill && matches!(&given, Paint::Gradient(g) if g.gradient.dither) && v.get("swatch").and_then(Value::as_str).is_none() {
             return Err(bad(C, "`dither` applies to gradient fills"));
         }
-        Ok(Some(unplaced(&given)))
+        Ok(Some((given, super::paint::names_swatch(v))))
     };
     let (fill, stroke) = (paint("fill", true)?, paint("stroke", false)?);
     let number = |key: &str, min: f64, max: f64| -> Result<()> {
@@ -207,14 +219,14 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         (s.new_art(), opacity, blend, style.map(str::to_string))
     };
     let (before, was) = (s.paint.clone(), look(s));
-    if let Some(f) = fill {
-        s.paint.choose(true, f);
+    if let Some((f, swatch)) = fill {
+        super::paint::choose_new_art(s, &f, swatch, true);
     }
-    if let Some(st) = stroke {
+    if let Some((st, swatch)) = stroke {
         if !st.is_none() && s.paint.stroke.is_none() && s.paint.stroke_width == 0.0 {
             s.paint.stroke_width = 1.0;
         }
-        s.paint.choose(false, st);
+        super::paint::choose_new_art(s, &st, swatch, false);
     }
     if let Some(w) = change.weight {
         s.choose_new_art_weight(w);
@@ -235,7 +247,7 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(on) = stroke_overprint {
         s.edit_new_art_stroke(|st| st.overprint = on);
     }
-    let changed = look(s) != was;
+    let changed = look(s) != was || s.paint.places != before.places;
     if changed {
         s.note_defaults_only();
     } else {
@@ -315,12 +327,119 @@ pub(crate) struct NewArt {
     styled: bool,
     /// From the template: placed gradients are relative to the unit box.
     unit_box: bool,
+    /// Where the current fill and the current stroke lie on the unit box with the shape their
+    /// swatches give them ([`swatch_shape`]), while they are this look's top fill and stroke.
+    fill_shape: Option<GradientGeom>,
+    stroke_shape: Option<GradientGeom>,
+}
+
+/// Whether gradient `paint` is `placed` and lies where it does, up to rounding.
+pub(super) fn lies_as(paint: &Paint, placed: &Paint) -> bool {
+    let (Paint::Gradient(a), Paint::Gradient(b)) = (paint, placed) else { return paint == placed };
+    let there = match (a.geom, b.geom) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            // The fixed part covers rounding at the edge of an infinite canvas, which art moved back
+            // from there keeps.
+            let near = 1e-6 * (1.0 + b.length());
+            a.start.distance(b.start) <= near && a.end.distance(b.end) <= near
+        }
+        _ => false,
+    };
+    there && same_lp_paint(paint, placed)
+}
+
+/// The current fill and stroke that a path being drawn has as their swatches lie on it
+/// ([`Session::swatch_fit`]).
+pub(crate) struct SwatchFit {
+    id: NodeId,
+    fill: Option<Paint>,
+    stroke: Option<Paint>,
+}
+
+impl SwatchFit {
+    /// Lay them on the bounds the path has in `d` now, on the pixel grid when it is pixel-aligned.
+    pub(crate) fn refit(&self, d: &mut Document) {
+        if self.fill.is_none() && self.stroke.is_none() {
+            return;
+        }
+        let Some(n) = d.node_mut(self.id) else { return };
+        super::object::snap_if_aligned(n);
+        for (fill, paint) in [(true, &self.fill), (false, &self.stroke)] {
+            if let Some(paint) = paint {
+                let bounds = item_paint_bounds(n, None, fill);
+                n.appearance.set_paint_at(None, fill, new_art_paint_on(paint, bounds));
+            }
+        }
+    }
+}
+
+/// `paint` as a new-art look's fill (`fill`) or stroke, and where it lies on the unit box when it is
+/// the one of `defaults` and has the shape of a swatch ([`PaintDefaults::shown`]).
+pub(crate) fn swatch_shape(defaults: &PaintDefaults, fill: bool, paint: Paint) -> (Paint, Option<GradientGeom>) {
+    let current = if fill { &defaults.fill } else { &defaults.stroke };
+    if !matches!(defaults.swatch_place(fill), Some(SwatchPlace::Gradient { .. })) || paint != *current {
+        return (paint, None);
+    }
+    let shown = defaults.shown(fill);
+    let shape = if let Paint::Gradient(g) = &shown { g.geom } else { None };
+    (shown, shape)
 }
 
 impl NewArt {
     /// A plain look: `appearance`, full opacity, no link.
     pub(crate) fn plain(appearance: Appearance) -> Self {
-        Self { appearance, opacity: 1.0, blend: BlendMode::Normal, style: None, styled: false, unit_box: false }
+        Self { appearance, opacity: 1.0, blend: BlendMode::Normal, style: None, styled: false, unit_box: false, fill_shape: None, stroke_shape: None }
+    }
+
+    /// A plain look with only a fill: `paint`, which is the fill (`fill`) or stroke of `defaults`
+    /// with the shape its swatch gives it, or another paint.
+    pub(crate) fn plain_fill(defaults: &PaintDefaults, fill: bool, paint: Paint, width: f64) -> Self {
+        let (paint, fill_shape) = swatch_shape(defaults, fill, paint);
+        Self { fill_shape, ..Self::plain(Appearance::basic(paint, Paint::None, width)) }
+    }
+
+    /// A plain look with only a stroke of weight `width`: `paint`, which is the stroke of `defaults`
+    /// with the shape its swatch gives it, or another paint.
+    pub(crate) fn plain_stroke(defaults: &PaintDefaults, paint: Paint, width: f64) -> Self {
+        let (paint, stroke_shape) = swatch_shape(defaults, false, paint);
+        Self { stroke_shape, ..Self::plain(Appearance::basic(Paint::None, paint, width)) }
+    }
+
+    /// Give an explicit paint its own placement when it matches the current swatch paint.
+    pub(crate) fn keep_explicit_paint(&mut self, fill: bool, paint: Paint) {
+        let shape = if fill { &mut self.fill_shape } else { &mut self.stroke_shape };
+        if shape.take().is_some() {
+            self.appearance.set_paint_at(None, fill, paint);
+        }
+    }
+
+    /// Whether `n` has the top fill this look gives an object with its bounds.
+    pub(crate) fn fills(&self, n: &Node) -> bool {
+        let (own, given) = (n.appearance.fill_paint(), self.appearance.fill_paint());
+        match self.fill_shape {
+            None => own == given,
+            Some(_) => lies_as(&own, &new_art_paint_on(&given, n.geometric_bounds())),
+        }
+    }
+
+    /// Lay the current paint that is this look's fill on the bounds `n` has now; any other fill of
+    /// `n` stays.
+    pub(crate) fn fit_fill(&self, n: &mut Node) {
+        if self.fill_shape.is_some() {
+            super::object::snap_if_aligned(n);
+            let paint = new_art_paint_on(&self.appearance.fill_paint(), n.geometric_bounds());
+            n.appearance.set_paint_at(None, true, paint);
+        }
+    }
+
+    /// Lay the current stroke that is this look's only paint ([`NewArt::plain_stroke`]) on the box of
+    /// the top stroke `n` has now.
+    pub(crate) fn fit_stroke(&self, n: &mut Node) {
+        if self.stroke_shape.is_some() {
+            super::object::snap_if_aligned(n);
+            self.place_swatches(n);
+        }
     }
 
     /// Give new object `n` (in `d`) this look: its placed gradients land relative to its bounds, and
@@ -353,13 +472,38 @@ impl NewArt {
         ((g.opacity, g.blend) == (self.opacity, self.blend) && style_look(g).approx_eq(&self.appearance)).then_some(i)
     }
 
-    /// Give `n` this look's appearance, its placed gradients relative to `n`'s bounds now.
+    /// Give `n` this look's appearance, its placed gradients relative to `n`'s bounds now. A current
+    /// fill or stroke chosen as a swatch lies on them as `paint.setFill` and `paint.setStroke` place
+    /// that swatch.
     pub(crate) fn place(&self, n: &mut Node) {
         n.appearance = self.appearance.clone().into();
         if self.places_gradients()
             && let Some(b) = n.geometric_bounds()
         {
             n.appearance.rebase_gradients(GraphicStyle::UNIT_BOX, b);
+        }
+        self.place_swatches(n);
+    }
+
+    /// Turn on the pixel-aligned property of new object `n` as `align_new_object` does. The current
+    /// gradients with a swatch's shape lie on the bounds `n` has once it is on the pixel grid.
+    pub(crate) fn align(&self, d: &Document, n: &mut Node) {
+        super::object::align_new_object(d, n);
+        if (self.fill_shape.is_some() || self.stroke_shape.is_some()) && n.extras().pixel_aligned {
+            super::object::snap_if_aligned(n);
+            self.place_swatches(n);
+        }
+    }
+
+    /// Lay the current fill and stroke of this look that have a swatch's shape on the bounds of `n`.
+    fn place_swatches(&self, n: &mut Node) {
+        for (fill, shape) in [(true, self.fill_shape), (false, self.stroke_shape)] {
+            // A caller can have given the look another paint since.
+            let shaped = |p: &&Paint| matches!(p, Paint::Gradient(g) if g.geom.is_some() && g.geom == shape);
+            if let Some(paint) = self.appearance.paint_at(None, fill).filter(shaped) {
+                let bounds = item_paint_bounds(n, None, fill);
+                n.appearance.set_paint_at(None, fill, new_art_paint_on(paint, bounds));
+            }
         }
     }
 
@@ -405,9 +549,14 @@ impl Session {
     }
 
     /// The look of new art painted with `fill` and `stroke` (weight `width`) on its top fill and
-    /// stroke: the template's, else one plain fill and stroke.
+    /// stroke: the template's, else one plain fill and stroke. The current fill and stroke have the
+    /// shape their swatches give them.
     pub(crate) fn new_art_look(&self, fill: Paint, stroke: Paint, width: f64) -> NewArt {
-        let Some(t) = self.template() else { return NewArt::plain(Appearance::basic(fill, stroke, width)) };
+        let (fill, fill_shape) = swatch_shape(&self.paint, true, fill);
+        let (stroke, stroke_shape) = swatch_shape(&self.paint, false, stroke);
+        let Some(t) = self.template() else {
+            return NewArt { fill_shape, stroke_shape, ..NewArt::plain(Appearance::basic(fill, stroke, width)) };
+        };
         let mut appearance = t.clone();
         repaint(&mut appearance, true, fill);
         repaint(&mut appearance, false, stroke);
@@ -415,7 +564,73 @@ impl Session {
             st.width = width;
         }
         let (opacity, blend, style) = self.new_art_transparency();
-        NewArt { appearance, opacity, blend, style: style.map(str::to_string), styled: self.new_art_styled(), unit_box: true }
+        NewArt {
+            appearance,
+            opacity,
+            blend,
+            style: style.map(str::to_string),
+            styled: self.new_art_styled(),
+            unit_box: true,
+            fill_shape,
+            stroke_shape,
+        }
+    }
+
+    /// What keeps the current gradients fitted to path `id` (to its compound path when it is a member
+    /// of one) while a tool draws on from it: the ones it has as an object with its bounds takes
+    /// them.
+    pub(crate) fn swatch_fit(&self, id: NodeId) -> SwatchFit {
+        let mut fit = SwatchFit { id, fill: None, stroke: None };
+        let Some(st) = self.active() else { return fit };
+        fit.id = super::path::compound_or_self(&st.doc, id);
+        // The matching objects of a Global Edit keep their own paints.
+        if super::globaledit::shares_paints(st, fit.id, true) {
+            return fit;
+        }
+        let Some(n) = st.doc.node(fit.id) else { return fit };
+        let shown = |fill: bool| {
+            let gradient = matches!(self.paint.swatch_place(fill), Some(SwatchPlace::Gradient { .. }));
+            (gradient && self.has_swatch_of(n, None, fill, fill, false)).then(|| self.paint.shown(fill))
+        };
+        (fit.fill, fit.stroke) = (shown(true), shown(false));
+        fit
+    }
+
+    /// Whether `n` shows the current fill (`fill`) or stroke swatch on `item`.
+    pub(crate) fn has_current_swatch(&self, n: &Node, item: Option<usize>, fill: bool) -> bool {
+        self.has_swatch_of(n, item, fill, fill, true)
+    }
+
+    /// [`Session::has_current_swatch`] for the current fill (`from`) or stroke, which can be on the
+    /// other row: the Blob Brush fills its art with the current stroke.
+    fn has_swatch_of(&self, n: &Node, item: Option<usize>, fill: bool, from: bool, allow_other_bounds: bool) -> bool {
+        let paint = super::paint::proxy_paint(n, !fill, item);
+        match self.paint.swatch_place(from) {
+            None => false,
+            Some(SwatchPlace::Pattern) => {
+                let shown = self.paint.shown(from);
+                from == fill && matches!((paint, shown), (Paint::Pattern { pattern: a, .. }, Paint::Pattern { pattern: b, .. }) if a == b)
+            }
+            Some(SwatchPlace::Gradient { .. }) => {
+                let swatch = self.paint.shown(from);
+                let fits = |bounds| lies_as(&paint, &new_art_paint_on(&swatch, bounds));
+                if matches!(n.kind, NodeKind::Text(_)) && n.appearance.item_of_kind(item, fill).is_none() && (!fill || n.extras().colorize.is_none())
+                {
+                    // The characters' paints lie in text space.
+                    let fits_box = |stroke: bool, item| n.proxy_paint(stroke, item).is_some_and(|(_, _, bounds)| fits(Some(bounds)));
+                    return fits_box(!fill, item) || (allow_other_bounds && fits_box(fill, None));
+                }
+                fits(item_paint_bounds(n, item, fill)) || (allow_other_bounds && item_paint_bounds(n, None, !fill).is_some_and(|b| fits(Some(b))))
+            }
+        }
+    }
+
+    /// The current fill or stroke that `n` has on item `item` as its fill (`fill`) or stroke, as
+    /// that swatch lies there, and how it lies.
+    fn swatch_shown_by(&self, n: &Node, item: Option<usize>, fill: bool) -> Option<(&Paint, SwatchPlace)> {
+        let from = [fill, !fill].into_iter().find(|from| self.has_swatch_of(n, item, fill, *from, true))?;
+        let paint = if from { &self.paint.fill } else { &self.paint.stroke };
+        self.paint.swatch_place(from).map(|place| (paint, place))
     }
 
     /// The look of new type (`text.create`): the template's fills, strokes and effects when it is
@@ -434,7 +649,7 @@ impl Session {
             return plain();
         }
         let (opacity, blend, style) = self.new_art_transparency();
-        NewArt { appearance: t.clone(), opacity, blend, style: style.map(str::to_string), styled, unit_box: true }
+        NewArt { opacity, blend, style: style.map(str::to_string), styled, unit_box: true, ..NewArt::plain(t.clone()) }
     }
 
     /// Does the next object drawn take its look from a graphic style, in this document or the one
@@ -517,9 +732,14 @@ impl Session {
             let mut stacked = self.new_art();
             stacked.items.extend(ap.items);
             stacked.effects.extend(ap.effects);
+            let kept_place = |fill| {
+                self.paint.swatch_place(fill).filter(|_| stacked.paint_at(None, fill).is_some_and(|paint| lies_as(paint, &self.paint.shown(fill))))
+            };
+            let places = SwatchPlaces { fill: kept_place(true), stroke: kept_place(false) };
             let (opacity, blend, _) = self.new_art_transparency();
             self.paint.patterns.look_taken(true, true);
             self.take_new_art(stacked, opacity, blend, None, false);
+            self.paint.places = places;
             return;
         }
         self.paint.patterns.all_chosen();
@@ -533,6 +753,7 @@ impl Session {
         let style_doc = style.as_ref().and_then(|_| self.active().map(|st| st.uid));
         let p = &mut self.paint;
         (p.fill, p.stroke) = (unplaced(&ap.fill_paint()), unplaced(&ap.stroke_paint()));
+        p.places = SwatchPlaces::default();
         if let Some(st) = ap.stroke() {
             p.stroke_width = st.width;
         }
@@ -561,6 +782,7 @@ impl Session {
             return;
         }
         let before = self.paint.clone();
+        let places = self.places_kept_by(source.id, [fill, stroke]);
         let given_back =
             self.weight_given_back.as_ref().filter(|(weight, from)| *weight == before.stroke_width && *from == source).map(|(weight, _)| *weight);
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
@@ -579,6 +801,7 @@ impl Session {
         if let Some((s, w)) = kept_stroke {
             (p.stroke, p.stroke_width) = (s, w);
         }
+        p.places = places;
         // Nor is new art with a weight of its own.
         if let Some(w) = given_back.filter(|w| *w != p.stroke_width) {
             p.stroke_width = w;
@@ -600,6 +823,17 @@ impl Session {
             it.inherited_preview_paint = Some(before);
         }
         self.settle_new_art_patterns(false);
+    }
+
+    /// How the fill and stroke that new art takes from object `id` lie on art: as the swatches they
+    /// were chosen as while the object has them so, or while the active tool keeps the fill or
+    /// stroke it paints with (`painted`).
+    fn places_kept_by(&self, id: NodeId, painted: [bool; 2]) -> SwatchPlaces {
+        let object = self.active().and_then(|st| st.doc.node(id)).map(super::style::capture_source);
+        let kept = |fill: bool, painted: bool| {
+            if painted { self.paint.swatch_place(fill) } else { self.swatch_shown_by(object?, None, fill).map(|(_, place)| place) }
+        };
+        SwatchPlaces { fill: kept(true, painted[0]), stroke: kept(false, painted[1]) }
     }
 
     /// Undo of a weight step gives new art its earlier weight back: `after` becomes `before`, unless another weight was
@@ -676,16 +910,43 @@ impl Session {
         let weight_mixed = read.as_ref().map_or_else(|| self.active().is_some_and(crate::DocState::proxy_weight_mixed), |p| p.weight_mixed());
         let weight = self.proxy_stroke().filter(|st| st.paint != Paint::None && !weight_mixed).map(|st| st.width);
         // A proxy that shows the color the active tool paints with (the Shape Builder's fill) keeps it.
-        if !fill_mixed && !self.tool_paints(false) {
-            self.paint.choose_shown(true, unplaced(&fill));
-        }
-        if !stroke_mixed && !self.tool_paints(true) {
-            self.paint.choose_shown(false, unplaced(&stroke));
+        // Both are matched with the current paints before either replaces one: the selection can have the two swapped.
+        let fill = (!fill_mixed && !self.tool_paints(false)).then(|| self.selected_choice(true, &fill));
+        let stroke = (!stroke_mixed && !self.tool_paints(true)).then(|| self.selected_choice(false, &stroke));
+        for (fill, choice) in [(true, fill), (false, stroke)] {
+            if let Some(choice) = choice {
+                self.choose_selected(fill, choice);
+            }
         }
         if let Some(width) = weight.filter(|_| !self.tool_paints(true)) {
             self.choose_new_art_weight(width);
         }
         self.settle_new_art_patterns(false);
+    }
+
+    /// What `paint`, which the selection shows as its fill (`fill`) or stroke, is for new art. A
+    /// current paint stays a swatch while the selected object has it as that swatch lies there, as
+    /// an object just drawn does.
+    fn selected_choice(&self, fill: bool, paint: &Paint) -> SelectedChoice {
+        let Some((n, item)) = self.proxy_source(!fill) else {
+            return SelectedChoice::Shown(unplaced(paint), self.paint.swatch_place(fill));
+        };
+        match self.swatch_shown_by(&n, item, fill) {
+            Some((_, SwatchPlace::Pattern)) => SelectedChoice::Swatch(paint.clone(), SwatchPlace::Pattern),
+            Some((current, place)) => SelectedChoice::Swatch(current.clone(), place),
+            None => SelectedChoice::Shown(unplaced(paint), None),
+        }
+    }
+
+    /// Choose `choice` ([`Session::selected_choice`]) as the fill (`fill`) or stroke for new art.
+    fn choose_selected(&mut self, fill: bool, choice: SelectedChoice) {
+        match choice {
+            SelectedChoice::Swatch(paint, place) => self.paint.choose_placed(fill, paint, Some(place)),
+            SelectedChoice::Shown(paint, place) => {
+                self.paint.choose_shown(fill, paint);
+                *self.paint.places.slot_mut(fill) = place;
+            }
+        }
     }
 
     /// The [`SelectionPaints`] of a whole-object selection ([`objects_only`]), read now and kept

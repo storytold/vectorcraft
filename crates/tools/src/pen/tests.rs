@@ -99,7 +99,7 @@ fn raw_other_endpoint_wins_before_snapped_active_last_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -179,7 +179,7 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -763,7 +763,7 @@ fn a_press_smart_guides_land_on_another_paths_end_continues_or_joins_it() {
 
     let press = |cx: &ToolContext| PenTool { drawing: true, ..PenTool::default() }.pointer(cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
     let c = cx(&d, &drawn, &p);
-    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]});
+    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true});
     assert_eq!(press(&c), vec![Action::Exec("path.join".into(), join)]);
     let next = json!({"id": id.0, "x": raw.x, "y": raw.y, "subpath": 0});
     assert_eq!(press(&off(c)), vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), next)]);

@@ -362,7 +362,7 @@ fn insert_look_turned(
         let mut n = Node::new(id, kind);
         look.apply(d, &mut n);
         if align {
-            super::object::align_new_object(d, &mut n);
+            look.align(d, &mut n);
         }
         // A shape snaps to the pixel grid as the live shape it is drawn as: a reversed path and a
         // compound path's member are plain paths, whose curves do not snap.
@@ -1117,7 +1117,7 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
                     Node::path(d.alloc_id(), pd, Appearance::default())
                 };
                 look.apply(d, &mut n);
-                super::object::align_new_object(d, &mut n);
+                look.align(d, &mut n);
                 n.bbox_angle = bbox_angle;
                 std::sync::Arc::new(n)
             })
