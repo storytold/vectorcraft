@@ -400,7 +400,7 @@ fn a_stroked_shape_becomes_no_type_but_its_fonts_are_found() {
     let (d, ids) = document(1);
     let mut stroked = outline(ids[0], touching("do", 36.0));
     // The document's rectangle has a stroke.
-    stroked.appearance = d.node(ids[0]).unwrap().appearance.clone();
+    stroked.appearance = (*d.node(ids[0]).unwrap().appearance).clone();
     assert!(!matches!(stroked.appearance.stroke_paint(), vectorcraft_color::Paint::None));
     let pieces = [stroked];
     let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[vec![]], script: None, tolerance: TOLERANCE };
