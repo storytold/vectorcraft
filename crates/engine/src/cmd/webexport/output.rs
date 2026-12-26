@@ -1000,3 +1000,43 @@ impl Page<'_> {
         Placed { name, css, tag: "div", attributes: vec![], content }
     }
 }
+
+/// The other tests are in `crates/engine-tests-files/src/tests/webexport/output.rs`; this one needs the engine's own
+/// script gate.
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::Session;
+    use crate::file_access::{ScriptGate, ScriptScope, with_script_gate};
+
+    /// A script's command sees no background file the script may not read, also without read roots.
+    #[test]
+    fn a_script_sees_no_background_file_it_may_not_read() {
+        fn run(s: &mut Session, id: &str, p: Value) -> Value {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
+        }
+
+        let dir = vectorcraft_testkit::TempDir::new("web-output-script");
+        let gate = ScriptGate {
+            read: ScriptScope::default(),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: Default::default(),
+            also: None,
+        };
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 40, "height": 30}));
+        for image in ["../../clients/tile.gif".to_string(), dir.join("tile.gif").to_string_lossy().into_owned()] {
+            run(&mut s, "webExport.settings", json!({"outputSettings": {"backgroundImage": image, "copyBackground": false}}));
+            let mut shown = || {
+                let settings = run(&mut s, "webExport.settings", json!({}))["settings"]["outputSettings"]["backgroundImage"].clone();
+                let prefs = run(&mut s, "prefs.get", json!({}))["prefs"]["webExportSettings"]["outputSettings"]["backgroundImage"].clone();
+                (settings, prefs)
+            };
+            assert_eq!(shown(), (json!(image), json!(image)));
+            assert_eq!(with_script_gate(gate.clone(), &mut shown), (json!(""), json!("")), "{image}");
+        }
+    }
+}

@@ -38,11 +38,12 @@ impl std::fmt::Debug for NewArtIds {
 }
 
 /// When a document's type was last measured as a whole ([`Document::type_measured`]): the value
-/// a count of font changes had then (the app moves it each time the fonts every document may draw
-/// in change), or 0 when not yet. A document whose value is not the count's now has type laid out
-/// in other fonts. Measuring that finds nothing to change sets it in place ([`TypeMeasured::set`]),
-/// so the document, and every copy that shares it (an undo step), stays the same document. A cache
-/// key, not document content: two documents are equal whatever it holds.
+/// a count of font and Language pack changes had then (the app moves it each time the fonts every
+/// document may draw in or the installed packs change), or 0 when not yet. A document whose value
+/// is not the count's now has type laid out in other fonts or with other packs. Measuring that
+/// finds nothing to change sets it in place ([`TypeMeasured::set`]), so the document, and every
+/// copy that shares it (an undo step), stays the same document. A cache key, not document content:
+/// two documents are equal whatever it holds.
 /// [`Document::plugins_evaluated`] holds a count of plug-in changes the same way.
 ///
 /// [`Document::type_measured`]: crate::Document::type_measured

@@ -1,24 +1,16 @@
-//! Effect › Artistic (Colored Pencil, Cutout, Dry Brush, Film Grain, Fresco, Neon Glow, Paint Daubs, Palette Knife, Plastic Wrap, Poster
-//! Edges, Rough Pastels, Smudge Stick, Sponge, Underpainting and Watercolor). Original filters built from
-//! public behaviour documentation:
+//! Effect › Artistic (Cutout, Dry Brush, Film Grain, Fresco, Paint Daubs and Palette Knife; the others
+//! are in `drawn` and `paint`). Original filters built from public behavior documentation:
 //! <https://helpx.adobe.com/illustrator/using/summary-effects.html> and
 //! <https://helpx.adobe.com/photoshop-elements/using/artistic-filters.html>.
 //! These are visual approximations, not reproductions of a proprietary algorithm.
 
-use std::f64::consts::TAU;
-
-use super::brushstrokes::{LEFT, RIGHT, Smear, TONE_SOFTNESS, mix, streak, unit, unpremultiply};
-use super::edges::sobel;
 use super::patches::{Canvas, JUDGE};
-use super::pixelate::{Place, cell, rand, value_noise};
-use super::texture::{self, Light, Texture, Tones, luma, premultiply, smooth_noise, straight, texturizer};
+use super::pixelate::{Place, cell, rand};
+use super::texture::{luma, premultiply, smooth_noise, straight};
 use super::{PixelSpace, blur_plane, pick};
 use craft_geom::Point;
 
 const MARGIN: f64 = 1.0;
-const SALT_PLASTIC: u64 = 512;
-
-const SALT_PASTEL: u64 = 200;
 
 const SALT_FILM: u64 = 256;
 const SALT_DAUB: u64 = 272;
@@ -66,8 +58,6 @@ impl PaintDaubBrush {
         pick(&PAINT_DAUB_BRUSH_TYPES, &Self::ALL, value, PaintDaubBrush::Simple)
     }
 }
-
-const SALT_PENCIL: u64 = 304;
 
 /// Keep the last cell's four corner values: magnified adjacent pixels often share a cell.
 /// The cache changes only cost, never the field, and needs constant storage per raster.
@@ -223,55 +213,6 @@ fn planes(px: &[[u8; 4]]) -> ([Vec<f32>; 3], Vec<f32>) {
     (colours, alpha)
 }
 
-/// How far (document units) Colored Pencil reaches at pencil width `width`: soften at
-/// `0.12 * width` and the Sobel neighbourhood around it.
-pub(super) fn colored_pencil_reach(width: f64) -> f64 {
-    3.0 * 0.12 * width.clamp(1.0, 24.0) + 1.0
-}
-
-/// Colored Pencil: the object redrawn with coloured pencil strokes along local edges, keeping its
-/// hues. `width` (1..24) sets the stroke spacing in document units; `pressure` (0..15) darkens
-/// along the strokes; `paper` (0..50) lifts lighter areas toward the paper. Coverage is kept.
-pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, width: f64, pressure: f64, paper: f64) {
-    if !([width, pressure, paper].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let width = width.clamp(1.0, 24.0);
-    let pressure = (pressure / 15.0).clamp(0.0, 1.0) as f32;
-    let paper_lift = (paper / 50.0).clamp(0.0, 1.0) as f32;
-    if pressure == 0.0 && paper_lift == 0.0 {
-        return;
-    }
-    let Some(place) = Place::new(space, w, h) else { return };
-    let (mut colour, alpha) = planes(px);
-    soften(&mut colour, &alpha, w, h, (0.12 * width) / space.px);
-    let tones: Vec<f32> = (0..px.len()).map(|k| luma([colour[0][k], colour[1][k], colour[2][k]])).collect();
-    let mut edges = vec![0.0f32; px.len()];
-    for (e, s) in edges.iter_mut().zip(sobel(&tones, w, h)) {
-        *e = (s / 4.0).min(1.0);
-    }
-    let spacing = (0.35 * width).max(1.0);
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
-        }
-        let k = y * w + x;
-        let c = [colour[0][k], colour[1][k], colour[2][k]];
-        let gx = tone_at(&tones, w, h, x as isize + 1, y as isize) - tone_at(&tones, w, h, x as isize - 1, y as isize);
-        let gy = tone_at(&tones, w, h, x as isize, y as isize + 1) - tone_at(&tones, w, h, x as isize, y as isize - 1);
-        let angle = gy.atan2(gx) + std::f32::consts::FRAC_PI_2;
-        let (dx, dy) = (angle.cos() as f64, angle.sin() as f64);
-        let q = place.at(x, y);
-        let along = q.x * dx + q.y * dy;
-        let grain = value_noise(SALT_PENCIL, along / spacing, (q.x * 0.37 + q.y * 0.11) / spacing);
-        let stroke = (0.5 + 0.5 * (along / spacing * TAU + grain * 3.0).sin()) as f32;
-        let ink = pressure * (0.3 + 0.55 * stroke) * (0.55 + 0.45 * edges[k]);
-        let lift = paper_lift * (1.0 - luma(c)) * 0.35;
-        let c = c.map(|v| (v * (1.0 - ink * 0.45) + lift * (1.0 - v)).clamp(0.0, 1.0));
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
-    });
-}
-
 /// Cutout: the object as flat pieces of coloured paper. Its colours, softened as `simplicity`
 /// (0..10) asks and less as `fidelity` (1..3) keeps detail, fall into `levels` (2..8) steps per
 /// colour channel; each step's piece is painted in the average colour of what falls into it, so
@@ -318,37 +259,6 @@ pub(super) fn cutout(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
         if let Some(Some(c)) = paint.get(piece(at(k))) {
             *p = premultiply(*c, f32::from(p[3]) / 255.0);
         }
-    }
-}
-
-/// Poster Edges: the object's colours posterized to `posterization` + 2 (2..8) levels per
-/// channel, with black lines drawn on the edges of any of its colour channels and of its outline. `thickness` (0..10) widens the lines and
-/// `intensity` (0..10) darkens them and lets fainter edges take a line. Coverage is kept.
-pub(super) fn poster_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, thickness: f64, intensity: f64, posterization: f64) {
-    if !([thickness, intensity, posterization].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let steps = (posterization.round().clamp(0.0, 6.0) + 1.0) as f32;
-    // The edges of each premultiplied channel (so the object's outline too), a step of 1 reading 1.
-    let mut edges = vec![0.0f32; px.len()];
-    for k in 0..4 {
-        let plane: Vec<f32> = px.iter().map(|p| f32::from(p[k]) / 255.0).collect();
-        for (e, s) in edges.iter_mut().zip(sobel(&plane, w, h)) {
-            *e = e.max(s / 4.0);
-        }
-    }
-    // Wider lines spread the edges; scale them back up so a spread line stays as dark.
-    let sigma = (0.3 + 0.25 * thickness.clamp(0.0, 10.0)) / space.px;
-    blur_plane(&mut edges, w, h, sigma);
-    let gain = ((0.3 + 0.25 * intensity.clamp(0.0, 10.0)) * (1.0 + 1.5 * sigma.max(0.0))) as f32;
-    for (p, e) in px.iter_mut().zip(edges) {
-        if p[3] == 0 {
-            continue;
-        }
-        let t = ((e * gain - 0.25) / 0.5).clamp(0.0, 1.0);
-        let ink = t * t * (3.0 - 2.0 * t);
-        let c = straight(*p).map(|v| (v * steps).round() / steps * (1.0 - ink));
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
     }
 }
 
@@ -442,79 +352,6 @@ pub(super) fn fresco(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
     art.paint(px);
 }
 
-/// How far (document units) Plastic Wrap's softened relief is sampled at `smoothness` (1..15).
-pub(super) fn plastic_reach(smoothness: f64) -> f64 {
-    3.0 * (0.15 + 0.35 * smoothness.clamp(1.0, 15.0))
-}
-
-/// Plastic Wrap: the object under shiny plastic. Its tones form a relief; `detail` (0..15) adds
-/// finer wrinkles in document space; `smoothness` (1..15) softens the relief; specular highlights
-/// as strong as `highlight` (0..20) are screened over it. Coverage is kept.
-pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, highlight: f64, detail: f64, smoothness: f64) {
-    if ![highlight, detail, smoothness].iter().all(|v| v.is_finite()) || !space.px.is_finite() || space.px <= 0.0 {
-        return;
-    }
-    let strength = (highlight / 20.0).clamp(0.0, 1.0) as f32;
-    if strength == 0.0 {
-        return;
-    }
-    let detail_amt = (detail / 15.0).clamp(0.0, 1.0) as f32;
-    let sigma = (0.15 + 0.35 * smoothness.clamp(1.0, 15.0)) / space.px;
-    let Some(place) = Place::new(space, w, h) else { return };
-    let len = px.len();
-    let mut height = vec![0.0f32; len];
-    let alpha: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-    let cell_scale = 8.0 + 24.0 * (1.0 - detail_amt as f64);
-    let mut noise = CellNoise::default();
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
-        }
-        let i = y * w + x;
-        let l = luma(straight(*p));
-        let q = place.at(x, y);
-        let nq = Point::new(q.x / cell_scale, q.y / cell_scale);
-        height[i] = l + detail_amt * 0.35 * noise.at(SALT_PLASTIC, nq) as f32;
-    });
-    for (h, a) in height.iter_mut().zip(&alpha) {
-        *h *= *a;
-    }
-    blur_plane(&mut height, w, h, sigma);
-    let mut cov = alpha.clone();
-    blur_plane(&mut cov, w, h, sigma);
-    for (h, c) in height.iter_mut().zip(&cov) {
-        *h = if *c > 1e-4 { *h / *c } else { 0.0 };
-    }
-    const LIGHT: [f32; 3] = [0.35, -0.25, 0.9];
-    let inv = (LIGHT[0] * LIGHT[0] + LIGHT[1] * LIGHT[1] + LIGHT[2] * LIGHT[2]).sqrt().max(1e-6);
-    let light = LIGHT.map(|v| v / inv);
-    let scale = (8.0 * space.px).max(1e-6) as f32;
-    let sample = |x: isize, y: isize| -> f32 {
-        if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
-            return 0.0;
-        }
-        height[y as usize * w + x as usize]
-    };
-    place.each(px, |x, y, p| {
-        if p[3] == 0 {
-            return;
-        }
-        let gx = sample(x as isize + 1, y as isize) - sample(x as isize - 1, y as isize);
-        let gy = sample(x as isize, y as isize + 1) - sample(x as isize, y as isize - 1);
-        let nx = -gx / scale;
-        let ny = -gy / scale;
-        let nz = 1.0;
-        let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-        let ndotl = (nx / nlen * light[0] + ny / nlen * light[1] + nz / nlen * light[2]).max(0.0);
-        let spec = ndotl.powi(12) * strength;
-        if spec <= 1e-5 {
-            return;
-        }
-        let c = straight(*p).map(|v| 1.0 - (1.0 - v) * (1.0 - spec));
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
-    });
-}
-
 /// How wide (points) Dry Brush's dabs are at Brush Size `size` (1..10) and Brush Detail `detail`
 /// (0..10; 10 keeps the most detail).
 fn dry_brush_side(size: f64, detail: f64) -> f64 {
@@ -524,166 +361,6 @@ fn dry_brush_side(size: f64, detail: f64) -> f64 {
 /// How far (document units) Dry Brush reads from a pixel: its dabs, and what softens or judges them.
 pub(super) fn dry_brush_reach(size: f64, detail: f64) -> f64 {
     0.5 * dry_brush_side(size, detail) + JUDGE + 2.0 * MARGIN
-}
-
-/// How far (document units) Neon Glow's glow spreads at `size` (-24..24).
-pub(super) fn glow_spread(size: f64) -> f64 {
-    0.25 * size.abs().min(24.0)
-}
-
-/// Underpainting: broad brush strokes (`brush_size`, 0..40) over a relief `texture` surface
-/// (`scaling`, `relief`, `light`, `invert`, as Texturizer uses), blended in as strongly as
-/// `texture_coverage` (0..40) says. Coverage is kept.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn underpainting(
-    px: &mut [[u8; 4]],
-    w: usize,
-    h: usize,
-    space: &PixelSpace,
-    brush_size: f64,
-    texture_coverage: f64,
-    texture: &Texture,
-    scaling: f64,
-    relief: f64,
-    light: Light,
-    invert: bool,
-) {
-    if !(brush_size.is_finite() && texture_coverage.is_finite() && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let brush_size = brush_size.clamp(0.0, 40.0);
-    let coverage = (texture_coverage / 40.0).clamp(0.0, 1.0) as f32;
-    let (mut colour, alpha) = planes(px);
-    let sigma = (0.1 * brush_size.max(0.25)) / space.px;
-    if sigma > 0.0 {
-        soften(&mut colour, &alpha, w, h, sigma);
-    }
-    for (k, p) in px.iter_mut().enumerate() {
-        if p[3] == 0 {
-            continue;
-        }
-        let c = [colour[0][k], colour[1][k], colour[2][k]];
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
-    }
-    if coverage <= 0.0 {
-        return;
-    }
-    let softened = px.to_vec();
-    texture::texturizer(px, w, h, space, texture, scaling, relief, light, invert);
-    if coverage >= 1.0 {
-        return;
-    }
-    let mix = 1.0 - coverage;
-    for (k, p) in px.iter_mut().enumerate() {
-        if p[3] == 0 {
-            continue;
-        }
-        let a = f32::from(p[3]) / 255.0;
-        let tex = straight(*p);
-        let soft = straight(softened[k]);
-        let c = [
-            (soft[0] * mix + tex[0] * coverage).clamp(0.0, 1.0),
-            (soft[1] * mix + tex[1] * coverage).clamp(0.0, 1.0),
-            (soft[2] * mix + tex[2] * coverage).clamp(0.0, 1.0),
-        ];
-        *p = premultiply(c, a);
-    }
-}
-
-/// How far (document units) Rough Pastels reaches with strokes `len` long.
-pub(super) fn rough_pastels_reach(len: f64) -> f64 {
-    super::brushstrokes::stroke_reach(len).max(super::brushstrokes::TONE_REACH)
-}
-
-/// Rough Pastels: soft diagonal pastel strokes `length` (0..40) long with bristle `detail` (1..20),
-/// then the shared Texturizer surface (`texture`, `scaling`, `relief`, `light`, `invert`).
-/// Coverage is kept.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn rough_pastels(
-    px: &mut [[u8; 4]],
-    w: usize,
-    h: usize,
-    space: &PixelSpace,
-    length: f64,
-    detail: f64,
-    texture: &Texture,
-    scaling: f64,
-    relief: f64,
-    light: Light,
-    invert: bool,
-) {
-    if !([length, detail, scaling, relief].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let length = length.clamp(0.0, 40.0);
-    let detail = detail.clamp(1.0, 20.0);
-    if length > 0.0 {
-        let Some(place) = Place::new(space, w, h) else { return };
-        let smear = Smear::new(px, w, h, &place, length.max(1.0));
-        let tones = Tones::new(px, w, h, TONE_SOFTNESS / place.px);
-        let row = (0.18 * smear.len).max(1.0);
-        let stroke_mix = (0.35 + 0.0225 * detail).clamp(0.35, 0.8) as f32;
-        let bristle = (0.015 + 0.0035 * detail) as f32;
-        let src = px.to_vec();
-        place.each(px, |x, y, p| {
-            if p[3] == 0 {
-                return;
-            }
-            let q = place.at(x, y);
-            let pm = mix(smear.stroke(SALT_PASTEL, q, RIGHT, row), smear.stroke(SALT_PASTEL + 1, q, LEFT, row), 0.5);
-            let orig = unit(src.get(y * w + x).copied().unwrap_or([0; 4]));
-            let pm = mix(orig, pm, stroke_mix);
-            let (mut c, a) = unpremultiply(pm);
-            if a <= 0.0 {
-                *p = [0; 4];
-                return;
-            }
-            let dir = if tones.get(x, y) > 0.52 { RIGHT } else { LEFT };
-            let n = bristle * streak(SALT_PASTEL + 2, q, dir, smear.len.max(1.0), row) as f32;
-            c = c.map(|v| (v + n).clamp(0.0, 1.0));
-            *p = premultiply(c, orig[3]);
-        });
-    }
-    if relief > 0.0 {
-        texturizer(px, w, h, space, texture, scaling, relief, light, invert);
-    }
-}
-
-/// Neon Glow: the object in dimmed greys, lit by `colour` glowing from its light areas (`size`
-/// above 0) or from its dark areas (below 0), spread as far as |`size`| (0..24) says and as
-/// strong as `brightness` (0..50). Coverage is kept.
-pub(super) fn neon_glow(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, brightness: f64, colour: [f32; 3]) {
-    if !([size, brightness].iter().all(|v| v.is_finite()) && space.px.is_finite() && space.px > 0.0) {
-        return;
-    }
-    let strength = (brightness / 50.0).clamp(0.0, 1.0) as f32;
-    let tones: Vec<f32> = px.iter().map(|p| luma(straight(*p))).collect();
-    let alpha: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-    let mut glow = [tones.iter().map(|l| if size < 0.0 { 1.0 - l } else { *l }).collect::<Vec<_>>()];
-    soften(&mut glow, &alpha, w, h, glow_spread(size) / space.px);
-    let [glow] = glow;
-    for ((p, tone), g) in px.iter_mut().zip(tones).zip(glow) {
-        if p[3] == 0 {
-            continue;
-        }
-        // The greys dim as the glow brightens, and the glow is screened over them.
-        let base = tone * (1.0 - 0.6 * strength);
-        let lit = (3.0 * g * strength).clamp(0.0, 1.0);
-        let c = colour.map(|v| 1.0 - (1.0 - base) * (1.0 - v.clamp(0.0, 1.0) * lit));
-        *p = premultiply(c, f32::from(p[3]) / 255.0);
-    }
-}
-
-/// The tone at `(x, y)` in `tone`, `w` × `h`, or 0 outside.
-fn tone_at(tone: &[f32], w: usize, h: usize, x: isize, y: isize) -> f32 {
-    if x < 0 || y < 0 {
-        return 0.0;
-    }
-    let (x, y) = (x as usize, y as usize);
-    if x >= w || y >= h {
-        return 0.0;
-    }
-    tone[y * w + x]
 }
 
 /// Dry Brush: the object in small, flat dabs that meet at crisp borders. A

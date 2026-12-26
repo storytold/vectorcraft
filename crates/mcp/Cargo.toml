@@ -38,6 +38,6 @@ proptest = { workspace = true }
 socket2 = { workspace = true }
 wat = { workspace = true }
 
-# The files of other crates that this crate's tests compile, for CI's test selection.
+# The files outside this crate that its tests compile or read, for CI's test selection.
 [package.metadata.craft]
-reads = ["crates/apischema/src/conformance.rs"]
+reads = ["crates/apischema/src/conformance.rs", "docs/mcp.md"]

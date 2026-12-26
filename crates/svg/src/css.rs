@@ -382,8 +382,8 @@ pub struct CssRule {
     /// Why CSS can't describe the object exactly (other shapes, images, patterns, live effects…).
     pub unsupported: Option<&'static str>,
     /// With [`CssOptions::rasterize`], the file name of the PNG `background-image` refers to for
-    /// unsupported art: the writer of the CSS file writes the object's picture under it (its
-    /// visual bounds at 1 px per point, which `left`/`top`/`width`/`height` then describe).
+    /// unsupported art: the writer of the CSS file writes the object's picture under it at
+    /// 1 px per point. `left`/`top`/`width`/`height` describe the picture's bounds.
     pub image: Option<String>,
 }
 
@@ -426,7 +426,15 @@ impl CssSheet {
 /// paragraph's alignment; shadows and glows give `box-shadow` (`text-shadow`), a Gaussian blur
 /// `filter: blur()`. Other art is described as its box (see [`CssOptions::rasterize`]).
 pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet {
-    let mut w = Rules { doc, opts, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
+    css_rules_with(doc, ids, opts, &|_| None)
+}
+
+/// As [`css_rules`], using `picture` for the pictures the caller writes for rasterized art: the
+/// bounds of the object's picture, and those of its art without brush art, whose center picks the
+/// artboard the rule is positioned from. An object it gives none for has its visual bounds, a symbol
+/// instance those of its symbol's art.
+pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
+    let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {
         w.object(n);
     }
@@ -436,6 +444,7 @@ pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet 
 struct Rules<'a> {
     doc: &'a Document,
     opts: &'a CssOptions,
+    picture: &'a dyn Fn(&Node) -> Option<(Rect, Rect)>,
     sheet: CssSheet,
     /// Objects written (an object and a group holding it may both be asked for).
     seen: HashSet<NodeId>,
@@ -516,9 +525,15 @@ impl Rules<'_> {
         let class = self.class_name(&name);
         let art = self.art(n);
         let image = art.unsupported.filter(|_| self.opts.rasterize).map(|_| format!("{class}.png"));
-        // A picture covers what the object paints.
-        let bounds = if image.is_some() { n.visual_bounds_with(&self.doc.symbol_boxes()) } else { n.geometric_bounds() };
-        let mut props = self.box_props(bounds);
+        // The rule's box matches the bounds of the picture the caller writes. Brush art can take that
+        // box's center to another artboard than the object's.
+        let own = |b: Rect| (b, b);
+        let boxes = if image.is_some() {
+            (self.picture)(n).or_else(|| n.visual_bounds_with(&self.doc.symbol_boxes()).map(own))
+        } else {
+            n.geometric_bounds().map(own)
+        };
+        let mut props = boxes.map(|(b, art)| self.box_props(b, art.center())).unwrap_or_default();
         match &image {
             Some(file) => {
                 props.push(("background-image", format!("url({file})")));
@@ -536,13 +551,12 @@ impl Rules<'_> {
         self.sheet.rules.push(CssRule { id: n.id, selector: format!(".{class}"), props, unsupported: art.unsupported, image });
     }
 
-    /// Position and dimensions of a box (as the options ask), from its artboard's top-left.
-    fn box_props(&self, b: Option<Rect>) -> Props {
+    /// Position and dimensions of a box (as the options ask), from the top-left of the artboard that
+    /// holds `center`, the center of the object's art.
+    fn box_props(&self, b: Rect, center: Point) -> Props {
         let mut p = Props::new();
-        let Some(b) = b else { return p };
         if self.opts.position {
-            let c = b.center();
-            let ab = self.doc.artboard_holding(c, false).and_then(|i| self.doc.artboards.get(i)).or_else(|| self.doc.artboards.first());
+            let ab = self.doc.artboard_holding(center, false).and_then(|i| self.doc.artboards.get(i)).or_else(|| self.doc.artboards.first());
             let origin = ab.map_or(Point::ZERO, |a| Point::new(a.rect.x0, a.rect.y0));
             p.push(("position", "absolute".into()));
             p.push(("left", self.len(b.x0 - origin.x)));
@@ -974,8 +988,15 @@ mod tests {
     fn class_names_sharing_a_base_take_the_next_free_suffix() {
         let doc = Document::new(10.0, 10.0);
         let opts = CssOptions::default();
-        let mut w =
-            Rules { doc: &doc, opts: &opts, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
+        let mut w = Rules {
+            doc: &doc,
+            opts: &opts,
+            picture: &|_| None,
+            sheet: CssSheet::default(),
+            seen: HashSet::new(),
+            names: HashSet::new(),
+            next_suffix: HashMap::new(),
+        };
         assert_eq!(w.class_name("a-3"), "a-3");
         let names: Vec<String> = (0..4).map(|_| w.class_name("A")).collect();
         assert_eq!(names, ["A", "A-2", "A-4", "A-5"]);

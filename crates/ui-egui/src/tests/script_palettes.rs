@@ -5,8 +5,8 @@
 use serde_json::json;
 use vectorcraft_engine::script::{UiEvent, UiKind, UiValue};
 
-use super::script_dialogs::{app, is_open};
-use crate::dialogs::script_run::ScriptNotice;
+use super::script_dialogs::{app, confirm, is_open};
+use crate::dialogs::script_run::{NOTICE_KIND, ScriptNotice};
 use crate::script_palettes::{self, PaletteWindow, with_palette};
 use crate::{VectorcraftApp, menus, script_runs};
 
@@ -74,6 +74,38 @@ fn a_shown_palette_opens_on_the_dialog_host_and_closes_when_hidden() {
     assert!(with_palette(&app, id, |_| ()).is_some(), "showing it again opens it");
 }
 
+/// Closes the palette `id` as a panic of its dialog does.
+fn fail(app: &mut VectorcraftApp, id: u64) {
+    let dialog = script_palettes::palette_id(id);
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.close_failed_dialog(&ctx, dialog), "the palette was open");
+}
+
+/// A palette closed because it panicked stays closed while the session shows it, and opens when its script shows it
+/// anew: in a run after the one that hid it, or in the same run.
+#[test]
+fn a_palette_that_panicked_opens_only_when_its_script_shows_it_anew() {
+    let mut app = app();
+    let id = shown(&mut app, TOOLS);
+    for runs in [&[("p.hide();", false), ("p.show();", true)][..], &[("p.hide(); p.show();", true)]] {
+        fail(&mut app, id);
+        follow(&mut app);
+        assert!(with_palette(&app, id, |_| ()).is_none(), "the palette stays closed");
+        for (source, open) in runs {
+            start(&mut app, &format!("#targetengine tools\n{source}"));
+            run_to_end(&mut app);
+            follow(&mut app);
+            assert_eq!(with_palette(&app, id, |_| ()).is_some(), *open, "{source}");
+        }
+    }
+    // Shown anew while the dialog still draws the palette of the show before, which panics.
+    start(&mut app, "#targetengine tools\np.hide(); p.show();");
+    run_to_end(&mut app);
+    fail(&mut app, id);
+    follow(&mut app);
+    assert!(with_palette(&app, id, |_| ()).is_some(), "the later show opens it");
+}
+
 #[test]
 fn a_script_dialog_opens_while_a_palette_is_open() {
     let mut app = app();
@@ -106,6 +138,32 @@ fn a_message_told_while_a_palette_is_open_opens_beside_it() {
     assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
 }
 
+/// An export that ends while a palette shows asks about replacing files in the next frame, and a close that waits for
+/// that export stays put off until the answer.
+#[test]
+fn a_waiting_close_follows_the_replace_question_asked_beside_a_palette() {
+    use crate::background::{Kind, Waits, queue};
+    use crate::dialogs::confirm::{ask_replace_files, open_replace_files};
+    let mut app = app();
+    shown(&mut app, TOOLS);
+    let uid = app.session.active().unwrap().uid;
+    let file = "/docs/Box.usda".to_string();
+    let export = move |app: &mut VectorcraftApp| {
+        ask_replace_files(app, uid, std::slice::from_ref(&file), &[], "edit.undo", json!({}));
+        Ok(json!({}))
+    };
+    queue(&mut app, Waits::All, Kind::Export, "Exporting docs".into(), export).unwrap();
+    assert_eq!(app.run("file.close", json!({})).unwrap(), json!({"pending": "saving"}));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let frames = |app: &mut VectorcraftApp| (0..2).for_each(|_| drop(crate::testing::app_frame(app, &ctx, egui::RawInput::default())));
+    frames(&mut app);
+    assert!(is_open::<PaletteWindow>(&app) && open_replace_files(&app).is_some(), "the question opens beside the palette");
+    assert_eq!(app.session.documents().len(), 1, "the document stays until the question is answered");
+    super::picks::answer_replace(&mut app, false);
+    frames(&mut app);
+    assert!(app.session.documents().is_empty(), "{}", app.ui.status);
+}
+
 #[test]
 fn a_palette_shown_before_a_modal_dialog_does_not_open_above_it() {
     let mut app = app();
@@ -125,6 +183,38 @@ fn a_palette_shown_before_a_modal_dialog_does_not_open_above_it() {
     follow(&mut app);
     assert!(crate::dialogs::script_window::is_top(&app), "the modal dialog stays on top and takes its answers");
     assert!(!is_open::<PaletteWindow>(&app), "the palette waits for the modal dialog to close");
+}
+
+#[test]
+fn a_palette_a_dialog_s_handler_shows_does_not_open_above_the_dialog() {
+    let mut app = app();
+    start(
+        &mut app,
+        "#targetengine tools\nvar p = new Window('palette', 'Tools'); var d = new Window('dialog', 'Ask'); \
+         d.add('button', undefined, 'Go').onClick = function () { p.show(); p.update(); }; d.add('button', undefined, 'OK'); vc.log(d.show());",
+    );
+    let until_waiting = |app: &mut VectorcraftApp| {
+        let mut paused = false;
+        for _ in 0..10_000 {
+            script_runs::poll(app);
+            follow(app);
+            if app.session.script_window().is_some() {
+                return paused;
+            }
+            paused |= !app.session.script_palettes().is_empty();
+        }
+        panic!("the dialog does not wait");
+    };
+    until_waiting(&mut app);
+    app.session.script_window_answer(UiEvent::Click(1)).unwrap();
+    assert!(until_waiting(&mut app), "the handler paused with its palette shown");
+    assert!(crate::dialogs::script_window::is_top(&app), "the modal dialog stays on top and takes its answers");
+    assert!(!is_open::<PaletteWindow>(&app));
+    app.session.script_window_answer(UiEvent::Click(2)).unwrap();
+    run_to_end(&mut app);
+    follow(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!([1]));
+    assert!(is_open::<PaletteWindow>(&app), "the palette opens once the dialog has closed");
 }
 
 #[test]
@@ -349,6 +439,118 @@ fn focus_loss_commits_a_restored_text_while_another_change_of_the_field_waits() 
     }
     assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked a"]));
     assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+/// The click on Normalize waits and sets the field to another text. The person then takes the field
+/// back to the text it shows and leaves it, in the frame after the click or a later one, or clicks Go
+/// with the text still in it.
+#[test]
+fn a_text_typed_back_while_a_click_waits_is_the_one_a_later_click_reads() {
+    for (leaves, frames) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+             var n = p.add('button', undefined, 'Normalize'); n.onClick = function () { t.text = 'Bob'; }; \
+             var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
+        );
+        give(&app, id, UiEvent::Click(2));
+        for _ in 0..frames {
+            follow(&mut app);
+        }
+        assert_eq!(app.session.script_palette_events_waiting(), 1);
+        if leaves {
+            with_palette(&app, id, |w| w.commit_text(1, "a")).unwrap();
+        } else {
+            with_palette(&app, id, |w| w.type_text(1, "a")).unwrap();
+        }
+        give(&app, id, UiEvent::Click(3));
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), 3, "the text waits between the clicks, {frames} frames after the first");
+        for _ in 0..3 {
+            assert!(script_palettes::start_next(&mut app));
+            run_to_end(&mut app);
+        }
+        assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked a"]));
+    }
+}
+
+/// A click in one palette may change a field of another palette of its engine, so a text typed back
+/// in that field in the next frame is given to the script.
+#[test]
+fn a_text_typed_back_after_a_click_in_another_palette_of_the_engine_is_given() {
+    let mut app = app();
+    let fields = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); p.show(); \
+         var q = new Window('palette'); var n = q.add('button', undefined, 'Normalize'); n.onClick = function () { t.text = 'Bob'; }; q.show();",
+    );
+    let buttons = app.session.script_palettes()[1].id;
+    give(&app, buttons, UiEvent::Click(1));
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+    with_palette(&app, fields, |w| w.commit_text(1, "a")).unwrap();
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 2, "the text waits after the click");
+}
+
+#[test]
+fn escape_in_a_palette_s_field_drops_the_typed_text_also_while_an_event_waits() {
+    for waits in [false, true] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+             var go = p.add('button', undefined, 'Go'); go.onClick = function () { vc.log(t.text); }; p.show();",
+        );
+        if waits {
+            give(&app, id, UiEvent::Click(2));
+            follow(&mut app);
+        }
+        follow(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let paint = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { events, ..Default::default() };
+            crate::testing::part_frame(app, &ctx, raw, |app, ui| {
+                with_palette(app, id, |w| w.paint(ui));
+            });
+        };
+        let press =
+            |key| [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        paint(&mut app, Vec::new());
+        // Tab gives the edit field, the palette's first control, the keyboard focus.
+        paint(&mut app, press(egui::Key::Tab).to_vec());
+        paint(&mut app, Vec::new());
+        paint(&mut app, vec![egui::Event::Text("Ann".into())]);
+        let typed = |app: &VectorcraftApp| with_palette(app, id, |w| w.typed(1).map(str::to_string)).flatten();
+        assert_ne!(typed(&app), None, "the field keeps the typed text, with an event waiting: {waits}");
+        paint(&mut app, press(egui::Key::Escape).to_vec());
+        paint(&mut app, Vec::new());
+        assert_eq!(typed(&app), None, "Escape takes the typing back, with an event waiting: {waits}");
+        assert_eq!(with_palette(&app, id, |w| w.shown_text(1)).flatten().as_deref(), Some("a"));
+    }
+}
+
+/// Only a run of the palette's engine can set its field, so a text typed back during another run is
+/// no change.
+#[test]
+fn a_text_typed_back_during_a_run_is_given_only_when_the_run_has_the_palette_s_engine() {
+    for (engine, waiting) in [("#targetengine fields\n", 1), ("#targetengine others\n", 0), ("", 0)] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
+             t.onChange = function () { vc.log(t.text); }; p.show();",
+        );
+        start(&mut app, &format!("{engine}while (true) {{}}"));
+        script_runs::poll(&mut app);
+        assert!(app.session.script_running());
+        follow(&mut app);
+        with_palette(&app, id, |w| w.commit_text(1, "old")).unwrap();
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), waiting, "a run with {engine:?}");
+        assert!(app.session.script_abandon());
+    }
 }
 
 #[test]
@@ -719,6 +921,30 @@ fn a_click_waiting_behind_a_run_at_its_dialog_asks_for_no_frames() {
     let delay = settled_delay(&mut app);
     assert_eq!(delay, std::time::Duration::MAX, "the waiting click asks for no frames, now or later, while the run waits for its answer");
     assert_eq!(app.session.script_palette_events_waiting(), 1, "the click still waits");
+}
+
+#[test]
+fn a_confirm_from_a_palette_s_button_opens_and_answers_the_handler() {
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine tools\nvar p = new Window('palette'); var go = p.add('button', undefined, 'Go'); \
+         go.onClick = function () { vc.log(confirm('Go?')); }; p.show();",
+    );
+    give(&app, id, UiEvent::Click(1));
+    follow(&mut app);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if is_open::<ScriptNotice>(&app) {
+            break;
+        }
+    }
+    assert!(is_open::<ScriptNotice>(&app), "the confirm opens beside the palette");
+    assert!(confirm(&mut app, NOTICE_KIND));
+    run_to_end(&mut app);
+    follow(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!([true]));
+    assert!(with_palette(&app, id, |_| ()).is_some(), "the palette stays open");
 }
 
 /// Runs the app's ticks until one asks for no later frame, at most five. → the last one's delay.
