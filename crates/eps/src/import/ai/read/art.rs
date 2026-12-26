@@ -20,10 +20,11 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
-/// Warning when the mesh swatch name limit leaves points unlinked.
+/// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
 pub(super) const MESH_LINKS_LIMIT: &str =
-    "the swatch names of a file's gradient meshes are read up to 16 MiB: a mesh past that keeps the colors of its points, but not their \
-     links to swatches, and the colors between them can change";
+    "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
+     the swatch names of a file's meshes are read up to 16 MiB, and a large mesh whose patches name different swatches at one point is read \
+     without them";
 
 /// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
 /// the PDF importer reads of one PDF, so that a PDF whose art it cuts short isn't kept. An import can

@@ -286,8 +286,10 @@ pub(super) struct MeshReader {
     /// The bytes of swatch names held by points of [`Self::patches`], zero once links are dropped.
     link_bytes: usize,
     /// All patches are kept without swatch links because of [`MAX_LINK_BYTES`]. Their
-    /// [`Self::cells`] keep the links, which the colors between linked corners are mixed by.
+    /// [`Self::cells`] use short names to mix tints between corners of the same swatch in each patch.
     pub links_dropped: bool,
+    /// Shared names for the first corner of each swatch in a patch without links.
+    short_names: Option<[Arc<str>; 4]>,
     /// The number of the first ink painted or linked in the current patch.
     patch_ink: Option<usize>,
     /// Whether the current patch paints with a spot ink.
@@ -424,7 +426,16 @@ impl MeshReader {
                         }
                         // A patch past the caps leaves no cell: its anchors would take memory for a
                         // mesh that isn't read.
-                        if let Some(corners) = self.read_corners(&corners, to_doc) {
+                        if let Some(mut corners) = self.read_corners(&corners, to_doc) {
+                            if self.links_dropped {
+                                let names = self.short_names.get_or_insert_with(|| ["0", "1", "2", "3"].map(Arc::from));
+                                if drop_links {
+                                    for cell in &mut self.cells {
+                                        shorten_names(&mut cell.corners, names);
+                                    }
+                                }
+                                shorten_names(&mut corners, names);
+                            }
                             self.cells.push(Cell { at, corners, anchors });
                         }
                     }
@@ -525,12 +536,14 @@ impl MeshReader {
 
 impl MeshReader {
     /// The mesh as one grid of shared points: each patch placed by its `/P` in a grid of `/Size`,
-    /// the corners neighbours share joined, and where a patch's edge bends through anchors, a mesh
+    /// the corners neighbors share joined, and where a patch's edge bends through anchors, a mesh
     /// line through the whole row or column there (every patch in it cut at the same place), so
     /// each cell's edges stay single cubics. In each patch, rows run from its first corner to its
     /// second and columns from its first to its fourth; which index of `/P` is which is taken from
     /// the one under which the shared corners meet. It has no links when the patches have none, or when
-    /// its points could take more bytes of swatch names than the file's meshes have left.
+    /// its points could take more bytes of swatch names than the file's meshes have left. A mesh
+    /// with more than [`MAX_SEPARATE`] patches also joins without links if the shared points agree
+    /// once the links are removed.
     pub fn one_mesh(&self) -> Result<GradientMesh, NotOne> {
         if self.unread || self.kind.as_deref().is_some_and(|k| k != "Cartesian") {
             return Err(NotOne::Unplaced);
@@ -558,12 +571,18 @@ impl MeshReader {
         }
         let left = if self.links_dropped { None } else { MAX_LINK_BYTES.checked_sub(self.spent) };
         // The first index along the columns (`/P [i j]` at row j, column i), or along the rows.
-        for across in [true, false] {
-            let (rows, cols) = if across { (b, a) } else { (a, b) };
-            let at: Vec<(usize, usize)> = places.iter().map(|&(i, j)| if across { (j, i) } else { (i, j) }).collect();
-            if let Some(mesh) = stitch(&self.cells, &at, rows, cols, left) {
-                return Ok(mesh);
-            }
+        let join = |left| {
+            [true, false].into_iter().find_map(|across| {
+                let (rows, cols) = if across { (b, a) } else { (a, b) };
+                let at: Vec<(usize, usize)> = places.iter().map(|&(i, j)| if across { (j, i) } else { (i, j) }).collect();
+                stitch(&self.cells, &at, rows, cols, left)
+            })
+        };
+        if let Some(mesh) = join(left) {
+            return Ok(mesh);
+        }
+        if left.is_some() && self.cells.len() > MAX_SEPARATE {
+            return join(None).ok_or(NotOne::Unjoined);
         }
         Err(NotOne::Unjoined)
     }
@@ -731,6 +750,19 @@ type Link = Option<(Arc<str>, f32)>;
 /// its color, its opacity and its swatch.
 type Corner = (Point, Vec2, Vec2, Color, f32, Link);
 type Cubic = [Point; 4];
+
+/// Replace each swatch name with the index of its first corner in this patch.
+fn shorten_names(corners: &mut [Corner; 4], names: &[Arc<str>; 4]) {
+    let first = corners.each_ref().map(|corner| {
+        let (name, _) = corner.5.as_ref()?;
+        corners.iter().position(|other| other.5.as_ref().is_some_and(|(other_name, _)| other_name == name))
+    });
+    for (corner, index) in corners.iter_mut().zip(first) {
+        if let (Some((name, _)), Some(index)) = (&mut corner.5, index) {
+            *name = names[index].clone();
+        }
+    }
+}
 
 /// The mesh point at `corner`, with the handles `handles`.
 fn mesh_point((p, _, _, color, opacity, link): &Corner, handles: [Vec2; 4]) -> MeshPoint {
@@ -1478,9 +1510,18 @@ mod tests {
             assert!(reader.links_dropped);
             assert_eq!(reader.mixes_inks(), spot);
 
-            square(&mut reader, [&[0.5]; 4], [vec![(magenta_ink("Plum", "Spot"), "CS")], vec![], vec![], vec![]]);
+            square(
+                &mut reader,
+                [&[0.5]; 4],
+                [vec![(magenta_ink("Plum", "Spot"), "CS")], vec![], vec![(magenta_ink("Fern", "Process"), "CS")], vec![]],
+            );
             assert!(reader.mixes_inks() && reader.named.is_empty());
-            assert!(reader.patches[2].points.iter().all(|p| p.swatch.is_none() && p.tint == 1.0));
+            for p in &reader.patches[2].points {
+                assert_eq!((p.swatch.as_deref(), p.tint), (None, 1.0));
+            }
+            let names: Vec<_> =
+                reader.cells.iter().map(|cell| cell.corners.each_ref().map(|c| c.5.as_ref().map(|(name, _)| name.as_ref()))).collect();
+            assert_eq!(names, [[Some("0"); 4], [Some("0"); 4], [Some("0"), Some("0"), Some("2"), Some("2")]]);
         }
     }
 
@@ -1823,5 +1864,27 @@ mod tests {
         assert!(!r.unread);
         let mesh = r.one_mesh().unwrap();
         assert_eq!((mesh.rows.min(mesh.cols), mesh.rows.max(mesh.cols)), (72, 97));
+    }
+
+    #[test]
+    fn a_grid_with_conflicting_links_joins_only_above_the_separate_patch_limit() {
+        for (cols, rows) in [(2, 1), (129, 128)] {
+            let mut reader = Grid::new(cols, rows).read([cols as f64, rows as f64]);
+            reader.cells[0].corners[3].5 = Some((Arc::from("Berry"), 1.0));
+            let mesh = reader.one_mesh();
+            if cols * rows <= MAX_SEPARATE {
+                assert_eq!(mesh, Err(NotOne::Unjoined));
+                continue;
+            }
+            let mesh = mesh.unwrap();
+            assert_eq!((mesh.rows, mesh.cols), (rows as u32, cols as u32));
+            for (i, patch) in reader.patches.iter().enumerate() {
+                let (row, col) = (i % rows, i / rows);
+                for (j, point) in patch.points.iter().enumerate() {
+                    let joined = &mesh.points[mesh.idx(row + j / 2, col + j % 2)];
+                    assert_eq!((joined.color, joined.swatch.as_deref()), (point.color, None));
+                }
+            }
+        }
     }
 }
