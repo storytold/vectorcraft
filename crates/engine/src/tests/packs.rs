@@ -117,6 +117,44 @@ fn a_three_letter_code_needs_its_pack_to_hyphenate() {
     assert!(!packs::needs_pack_to_hyphenate("es-MX", Some(&mexico)), "VectorCraft's own patterns");
 }
 
+/// The list of offers holds sixteen. A region of Portuguese that comes after them is still offered when
+/// plain Portuguese is among them: Portugal takes its place in the list, and Brazil its tag.
+#[test]
+fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
+    let _turn = packs_lock();
+    let root = folder("portuguese-limit");
+    let _reset = Reset(root.clone());
+    // Private-use codes: no system has a dictionary for them.
+    let others: Vec<String> = ('a'..='q').map(|c| format!("qa{c}")).collect();
+    let index = others.iter().map(String::as_str).chain(["pt-br", "pt-pt"]).map(listed_pack).collect::<Vec<_>>();
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index })));
+    let offered = |tags: &[&str]| packs::missing_of(tags.iter().copied()).into_iter().map(|m| m.tag).collect::<Vec<_>>();
+    // A Hunspell dictionary that the system has serves its language without a pack.
+    let without_system = |tag: &'static str| craft_proof::missing_dictionary(Some(tag)).map(|_| tag);
+    for count in [15, 17] {
+        let others: Vec<&str> = others.iter().take(count).map(String::as_str).collect();
+        let offered_with = |last: Option<&'static str>| {
+            let tags: Vec<&str> = std::iter::once("pt").chain(others.iter().copied()).chain(last).collect();
+            offered(&tags)
+        };
+        let plain: Vec<&str> = without_system("pt").into_iter().chain(others.iter().copied()).take(16).collect();
+        assert_eq!(offered_with(None), plain, "no region after {count} others");
+        let brazil: Vec<&str> = without_system("pt-BR").into_iter().chain(others.iter().copied()).take(16).collect();
+        assert_eq!(offered_with(Some("pt-BR")), brazil, "Brazil after {count} others");
+        let room = 16 - usize::from(without_system("pt").is_some());
+        let before = others.iter().copied().take(room);
+        let portugal = without_system("pt-PT").map_or(plain, |portugal| before.chain([portugal]).take(16).collect());
+        assert_eq!(offered_with(Some("pt-PT")), portugal, "Portugal after {count} others");
+    }
+    // Before the first fetch no pack is known, so each of these tags is an offer of its own.
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
+    let first: Vec<&str> = ["pt", "por"].into_iter().chain(others.iter().take(14).map(String::as_str)).collect();
+    let both_regions = offered(&[first.as_slice(), &["pt-PT", "pt-BR"]].concat());
+    for region in ["pt-PT", "pt-BR"] {
+        assert_eq!(both_regions.iter().any(|tag| tag == region), without_system(region).is_some(), "{region} before the first fetch");
+    }
+}
+
 /// Type in Portuguese with no region is offered Brazil's pack, once for `pt` and `pt-BR`, and after
 /// the pack of a region that other type names. Either installed pack serves it, so nothing more is
 /// offered then. With both installed, it is spelled and hyphenated with Brazil's, and type of Angola
@@ -145,8 +183,17 @@ fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
     assert_eq!(offered(&["pt", "por"]), without_system(&[("pt", Some("pt-br"))]), "no region");
     let both = without_system(&[("pt-PT", Some("pt-pt")), ("pt", Some("pt-br"))]);
     assert_eq!(offered(&["pt", "pt-PT"]), both, "Portugal's pack first");
-    let private = without_system(&[("pt-PT", Some("pt-pt")), ("pt-x-br", Some("pt-br"))]);
-    assert_eq!(offered(&["pt-x-br", "pt-PT"]), private, "a private-use subtag names no region");
+    for plain in ["pt-x-br", "pt-a-br", "pt-u-br", "pt_US_br", "pt@br", "pt.UTF-8@br"] {
+        let portugal_first = without_system(&[("pt-PT", Some("pt-pt")), (plain, Some("pt-br"))]);
+        assert_eq!(offered(&[plain, "pt-PT"]), portugal_first, "{plain} does not name Brazil as its region");
+    }
+    assert_eq!(offered(&["pt", "pt-u-br", "pt-PT"]), both, "an extension does not take the place of pt");
+    let spaced = without_system(&[(" pt-PT ", Some("pt-pt")), ("pt", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", " pt-PT "]), spaced, "spaces around the tag");
+    for brazil in [" pt-BR ", "pt_BR.UTF-8", "pt-Latn-BR", "pt-BR-u-ca-gregory"] {
+        let in_place = without_system(&[(brazil, Some("pt-br")), ("pt-PT", Some("pt-pt"))]);
+        assert_eq!(offered(&["pt", brazil, "pt-PT"]), in_place, "{brazil} names Brazil");
+    }
     let regions = without_system(&[("pt-BR", Some("pt-br")), ("pt-AO", Some("pt-pt"))]);
     assert_eq!(offered(&["pt", "pt-BR", "pt-AO"]), regions, "each pack once");
     let brazil_first = without_system(&[("por-BR", Some("pt-br")), ("pt-PT", Some("pt-pt"))]);
