@@ -708,8 +708,15 @@ fn expanded_bound(d: &Document, inst: &Node) -> u64 {
 
 /// Estimating a colored placement can copy its source. Stop estimating as soon as the request
 /// cannot fit, before paying to resolve the paints of the remaining instances.
-fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
-    costs.try_fold(MAX_EXPAND_NODES as u64, u64::checked_sub).is_some()
+fn expansion_fits(costs: impl Iterator<Item = u64>) -> bool {
+    take_costs(&mut (MAX_EXPAND_NODES as u64), costs).is_ok()
+}
+
+/// Takes `costs` out of `left`, the objects a command may still make; an error as soon as they don't
+/// fit, which leaves `left` as it was.
+fn take_costs(left: &mut u64, mut costs: impl Iterator<Item = u64>) -> Result<()> {
+    *left = costs.try_fold(*left, u64::checked_sub).ok_or_else(|| EngineError::Other("Too many pieces to make at once".into()))?;
+    Ok(())
 }
 
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
@@ -718,9 +725,13 @@ fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
 /// would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine
 /// group can't be intertwined, naming command `cmd`.
 fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
-    if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
-        return Err(EngineError::Other("Too many pieces to make at once".into()));
-    }
+    break_links_within(d, ids, &mut (MAX_EXPAND_NODES as u64), cmd)
+}
+
+/// [`break_links`] for a command that may still make `left` objects, which the art made here is
+/// taken out of.
+fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
+    take_costs(left, ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))?;
     let mut out = vec![];
     for id in ids {
         let Some(inst) = d.node(*id).cloned() else { continue };
@@ -1084,9 +1095,9 @@ fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
 /// Delete Symbol in the stored art of `d` ([`each_stored_art`]): its instances of `names` replaced
 /// by their art as [`break_links`] places it, or taken out when `expand` is false. One level of
 /// nesting: instances that the placed art holds stay. Fails before any edit when the instances
-/// together would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an
-/// Intertwine group can't be intertwined, naming command `cmd`.
-fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, cmd: &str) -> Result<()> {
+/// together would make more objects than the command has `left` ([`break_links_within`]), and when
+/// the art of one in an Intertwine group can't be intertwined, naming command `cmd`.
+fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: &mut u64, cmd: &str) -> Result<()> {
     if expand {
         let mut found = vec![];
         each_stored_art(d, names, &mut |n| {
@@ -1096,9 +1107,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, cmd: &
                 }
             });
         });
-        if !expansion_fits(found.iter().map(|n| expanded_bound(d, n))) {
-            return Err(EngineError::Other("Too many pieces to make at once".into()));
-        }
+        take_costs(left, found.iter().map(|n| expanded_bound(d, n)))?;
     }
     let mut take = Take { names, expand, in_dynamic: false, placed: vec![] };
     let mut masked = vec![];
@@ -1158,7 +1167,10 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, cmd: &
         }
         let base = json!(b);
         for art in b.art_mut() {
+            let before = take.placed.len();
             *art = art_without_instances(d, art, &mut take);
+            // The check of the document's art below doesn't read the art of brushes.
+            crate::cmd::intertwine::check_placed_in(art, &take.placed[before..], cmd)?;
         }
         *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
         changed = true;
@@ -1249,6 +1261,44 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take) -> Option<N
 /// How many levels of nested instances Delete Symbol expands before it gives up.
 const MAX_DELETE_ROUNDS: usize = 256;
 
+/// Delete Symbol's instances of `names`, on the layers and in stored art (the symbols that stay,
+/// patterns, brushes): replaced by their art, or taken out when `expand` is false. Every instance goes
+/// before any definition, whatever the order of `names`: expanding an instance of one symbol can bring
+/// out instances of another being deleted (nested in its art), which expand in turn while their
+/// definitions are still there. Each round expands one level of nesting, so the rounds are capped, and
+/// all of them together may make `left` objects. An error leaves `d` part way.
+fn take_instances(d: &mut Document, names: &[String], expand: bool, mut left: u64, cmd: &str) -> Result<()> {
+    let of_names = |d: &Document| {
+        let mut v = vec![];
+        d.walk(|n| {
+            if instance_of(n, names) {
+                v.push(n.id);
+            }
+        });
+        v
+    };
+    for _ in 0..=MAX_DELETE_ROUNDS {
+        let inst = of_names(d);
+        let nested = placed_in_stored_art(d, names);
+        if inst.is_empty() && !nested {
+            return Ok(());
+        }
+        keep_replacements(d, names);
+        if expand {
+            break_links_within(d, &inst, &mut left, cmd)?;
+        } else {
+            remove_each(d, &inst)?;
+        }
+        if nested {
+            take_from_stored_art(d, names, expand, &mut left, cmd)?;
+        }
+    }
+    if !of_names(d).is_empty() || placed_in_stored_art(d, names) {
+        return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
+    }
+    Ok(())
+}
+
 pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.delete";
     // `names` deletes several symbols in one undo step (the Symbols panel's Select All Unused, #4918).
@@ -1295,41 +1345,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
-        // Every instance goes before any definition, whatever the order of `names`: expanding an
-        // instance of one symbol can bring out instances of another being deleted (nested in its
-        // art), which expand in turn while their definitions are still there. Each round expands
-        // one level of nesting, so the rounds are capped.
-        let of_names = |d: &Document| {
-            let mut v = vec![];
-            d.walk(|n| {
-                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                    && names.contains(symbol)
-                {
-                    v.push(n.id);
-                }
-            });
-            v
-        };
-        // Instances in stored art (the symbols that stay, patterns, brushes) expand or go too.
-        for _ in 0..=MAX_DELETE_ROUNDS {
-            let inst = of_names(d);
-            let nested = placed_in_stored_art(d, &names);
-            if inst.is_empty() && !nested {
-                break;
-            }
-            keep_replacements(d, &names);
-            if expand {
-                break_links(d, &inst, C)?;
-            } else {
-                remove_each(d, &inst)?;
-            }
-            if nested {
-                take_from_stored_art(d, &names, expand, C)?;
-            }
-        }
-        if !of_names(d).is_empty() || placed_in_stored_art(d, &names) {
-            return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
-        }
+        take_instances(d, &names, expand, MAX_EXPAND_NODES as u64, C)?;
         remove_symbols(d, &names.iter().cloned().collect());
         Ok(())
     })?;
@@ -2056,6 +2072,27 @@ mod tests {
         assert!(!expansion_fits([limit - 1, 2, 1].into_iter().inspect(|_| visited.set(visited.get() + 1))));
         assert_eq!(visited.get(), 2);
         assert!(expansion_fits([limit - 1, 1, 0].into_iter()));
+    }
+
+    /// Delete Symbol counts the art it makes on the layers and in stored art together: here one
+    /// instance on a layer and one in a pattern tile.
+    #[test]
+    fn deleting_a_symbol_counts_layer_and_stored_art_together() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let inst = s.execute("symbol.new", &json!({"name": "Dot", "ids": [r["id"]]})).unwrap();
+        s.execute("object.pattern.make", &json!({"ids": [inst["id"]], "edit": false})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let mut costs = vec![];
+        d.walk(|n| costs.extend(Some(expanded_bound(d, n)).filter(|c| *c > 0)));
+        let names = ["Dot".to_string()];
+        each_stored_art(d, &names, &mut |n| n.walk(&mut |c| costs.extend(Some(expanded_bound(d, c)).filter(|c| *c > 0))));
+        assert_eq!(costs.len(), 2, "one instance on the layer, one in the tile");
+        let both: u64 = costs.iter().sum();
+        take_instances(&mut Document::clone(d), &names, true, both, "symbol.delete").unwrap();
+        let err = take_instances(&mut Document::clone(d), &names, true, both - 1, "symbol.delete").unwrap_err();
+        assert!(err.to_string().contains("Too many pieces"), "{err}");
     }
 
     fn instance(id: u64) -> Arc<Node> {

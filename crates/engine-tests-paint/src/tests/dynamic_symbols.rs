@@ -2415,6 +2415,30 @@ fn deleting_a_nested_symbol_keeps_the_changes_made_to_its_instance() {
     }
 }
 
+/// The same when the nested instance is the whole art of the symbol that holds it.
+#[test]
+fn deleting_a_nested_symbol_keeps_the_changes_to_an_instance_that_is_the_whole_art() {
+    for own in [100, 40] {
+        let mut s = session();
+        let a = square(&mut s, 10.0);
+        let dot = id(&s.execute("symbol.new", &json!({"name": "Dot", "ids": [a.0]})).unwrap());
+        let inst = id(&s.execute("symbol.new", &json!({"name": "Outer", "ids": [dot.0], "type": "dynamic"})).unwrap());
+        assert!(matches!(s.doc().unwrap().doc.symbol("Outer").unwrap().art.kind, NodeKind::SymbolInstance { .. }));
+        s.edit("Opacity", |d, _| {
+            if let Some(sym) = d.symbols.iter_mut().find(|sym| sym.name == "Dot") {
+                std::sync::Arc::make_mut(&mut sym.art).opacity = own as f32 / 100.0;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [], "opacity": 50})).unwrap();
+        let before = page(&s);
+        s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap();
+        assert_eq!(overrides(&s, inst), 1, "the change stays (own opacity {own}%)");
+        assert_eq!(page(&s), before, "the page looks the same (own opacity {own}%)");
+    }
+}
+
 /// Delete Symbol of a nested symbol while the symbol that holds it is edited keeps an instance's
 /// appearance change on its object.
 #[test]
