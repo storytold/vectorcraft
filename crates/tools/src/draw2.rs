@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use vectorcraft_brush::Variation;
 use vectorcraft_doc::{NodeId, NodeKind};
 
+use crate::direct::Masks;
 use crate::{Action, PenPose, Tool, ToolContext, drawn};
 
 pub use anchor::AnchorTool;
@@ -534,14 +535,17 @@ pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(
 
 /// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
 /// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]). Each
-/// anchor is picked where the canvas draws it ([`crate::drawn`]).
+/// anchor is picked where the canvas draws it ([`crate::drawn`]); one that a clipping mask hides is
+/// passed over ([`Masks`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
+    let masks = Masks::new(cx);
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
         let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
+        let shows = masks.show(id);
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
-            if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
+            if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) && shows(a.p) {
                 best = Some(((id, si, ai), d));
             }
         }
@@ -564,17 +568,13 @@ pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<
 
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
 /// subpath, segment, t). Type on a path among `ids` offers its path's segments. Each segment is
-/// picked where the canvas draws it.
+/// picked where the canvas draws it, on the parts of it that no clipping mask hides ([`Masks`]).
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
-    for id in ids {
-        let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
-        if let Some((si, seg, t, _, d)) = pd.nearest(p)
-            && d <= tol
-        {
-            return Some((id, si, seg, t));
-        }
-    }
-    None
+    let masks = Masks::new(cx);
+    ids.into_iter().find_map(|id| {
+        let pd = drawn::anchor_path(cx.doc, id)?;
+        masks.nearest_segment(id, &pd, p, tol).map(|(si, seg, t)| (id, si, seg, t))
+    })
 }
 
 /// Add an anchor where [`hit_segment`] or [`segment_in`] found a segment.
