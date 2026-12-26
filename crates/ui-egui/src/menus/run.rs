@@ -464,6 +464,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "saveToFileAutomatically", on)).map(|()| json!(on))
         }
         id if let Some(switch) = super::tool_switches::switch(id) => super::tool_switches::run(app, switch, p),
+        id if let Some(option) = super::point_options::option(id) => super::point_options::run(app, option, p),
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
         "edit.autoSpellCheck" => flag(&mut app.ui.view.auto_spell_check),

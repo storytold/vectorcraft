@@ -680,6 +680,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("livePaint.", "Object › Live Paint"),
     ("penOptions.", "Window › Control"),
     ("plugin.", "Object › Plug-ins"),
+    ("pointOptions.", "Window › Control"),
     ("scissorsOptions.", "Window › Control"),
     ("svgFilter.", "SVG Filters"),
     ("svgInteractivity.", "Window › SVG Interactivity"),

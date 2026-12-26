@@ -1,7 +1,7 @@
 use craft::behavior::IconId;
 use craft::draw::ui::transform::TransformGroups;
 use craft::ui::bars::{Bar, BarKind};
-use craft::ui::buttons::{Button, IconButton, ToggleButton};
+use craft::ui::buttons::{Button, IconButton, PopupMark, ToggleButton};
 use craft::ui::contract::{Bind, Gap, LeastWidth, MemoProps, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
@@ -151,14 +151,36 @@ pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str
 /// that leaves a narrow bar before the switch does.
 fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.prefs.interpolate_control_points;
-    ranked(ui, rank::DETAIL, |ui| {
-        Text::new(tl!("Interpolate:")).show(ui);
-    });
     ranked(ui, rank::GROUP, |ui| {
+        ranked(ui, rank::DETAIL, |ui| {
+            Text::new(tl!("Interpolate:")).show(ui);
+        });
         let name = tl!("Interpolate Control Points When Moving Anchors");
         let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
         preference_switch(app, ui, "interpolateControlPoints", on, switch);
     });
+}
+
+/// The Direct Selection tool's Point Options menu, whose check rows run the commands of [`crate::menus::point_options`].
+fn point_options_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::menus::point_options::{OPTIONS, states};
+    let name = tl!("Point Options");
+    let on = states(&app.session.prefs);
+    let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-direct");
+    let mut ran = None;
+    group(ui, rank::GROUP, |ui| {
+        let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            for (option, on) in OPTIONS.iter().zip(on) {
+                if MenuItem::new(tl!(option.label)).check(on).tooltip(tl!(option.tip)).show(ui).ran {
+                    ran = Some(option.id);
+                }
+            }
+        });
+    });
+    if let Some(id) = ran {
+        crate::menus::invoke(app, id, json!({}));
+    }
 }
 
 /// The Corners link and the radius of the selected paths' picked corners
@@ -762,11 +784,19 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         return;
     }
-    if anchors != AnchorControls::None && group_on(app, "anchors") {
-        group(ui, rank::GROUP, |ui| anchor_buttons(app, ui, anchors));
-        if anchors == AnchorControls::All {
-            interpolate_switch(app, ui);
-        }
+    let anchor_group = anchors != AnchorControls::None && group_on(app, "anchors");
+    if anchor_group {
+        group(ui, rank::GROUP, |ui| {
+            anchor_buttons(app, ui, anchors);
+            if anchors == AnchorControls::All {
+                interpolate_switch(app, ui);
+            }
+        });
+    }
+    if app.session.tool_id() == "directSelection" && group_on(app, "toolOptions") {
+        point_options_menu(app, ui);
+    }
+    if anchor_group {
         corner_radius(app, ui);
     }
     let object_options = group_on(app, "objectOptions");
@@ -925,7 +955,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::editing(app, ctx),
             inputs::alignment(app),
             inputs::transform(app),
-            SnapChecks::of(app),
+            (SnapChecks::of(app), crate::menus::point_options::states(&session.prefs), crate::icons::ToolIcons::of(&session.prefs)),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),

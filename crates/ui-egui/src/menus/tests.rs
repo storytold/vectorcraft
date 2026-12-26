@@ -1771,6 +1771,37 @@ fn preference_commands_update_an_open_preferences_window() {
     }
 }
 
+/// A Point Options command turns its preference the other way, returns the new value and is checked by it. It makes no
+/// undo step and refuses parameters, which change nothing.
+#[test]
+fn point_options_commands_turn_the_preferences() {
+    const ID: &str = "pointOptions.keepHandleAngles";
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for on in [true, false] {
+        assert_eq!(app.run(ID, json!({})).unwrap(), json!(on));
+        assert_eq!(app.session.prefs.reshape_keeps_handle_angles, on);
+        assert_eq!(app.ui.engine_prefs["reshapeKeepsHandleAngles"], json!(on), "saved with the UI state");
+        assert_eq!(checked(&app, ID, &json!({})), Some(on));
+    }
+    for params in [json!({"on": true}), json!([true])] {
+        assert!(app.run(ID, params.clone()).is_err(), "{params}");
+    }
+    assert!(!app.session.prefs.reshape_keeps_handle_angles, "a refused command changes nothing");
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+}
+
+/// Edit › Keyboard Shortcuts lists the Point Options commands under Window › Control, with no key of their own.
+#[test]
+fn point_options_commands_are_listed_for_a_shortcut() {
+    use crate::shortcut_editor as ed;
+    const ID: &str = "pointOptions.doubleClickAddsAnchors";
+    let entry = ed::entry(ID).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Double-Click Adds Anchor Points", "Window › Control"));
+    assert_eq!(ed::default_of(ID), None, "no default key");
+}
+
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.
 #[test]
 fn number_of_recent_fonts_sets_how_many_are_listed() {

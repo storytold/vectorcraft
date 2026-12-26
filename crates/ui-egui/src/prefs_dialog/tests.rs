@@ -178,6 +178,19 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
+/// it back.
+#[test]
+fn an_open_window_shows_a_point_option_turned_on_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    a.take_prefs_changed();
+    a.run("pointOptions.doubleClickAddsAnchors", json!({})).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(field(&a, "doubleClickAddsAnchorPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("doubleClickAddsAnchorPoints"), "OK has nothing to write");
+}
+
 #[test]
 fn an_external_editor_reset_requests_a_settings_save() {
     let mut a = app();
@@ -3745,6 +3758,15 @@ fn a_search_leads_to_the_start_arrow_switch_in_the_control_bar() {
         assert!(!is_open(&a), "the window closes on the way there");
         assert!(names(&settled_tree(&mut a)).iter().any(|name| name == "Start Arrow"), "the bar shows the switch");
     }
+}
+
+/// Translators get the help of a setting that is in the Control bar from the scan of the sources.
+#[test]
+fn the_help_of_a_setting_elsewhere_is_listed_for_translation() {
+    let literals = crate::i18n::tests::tl_literals();
+    let help = model::ELSEWHERE.iter().flat_map(|elsewhere| [elsewhere.place, elsewhere.off, elsewhere.unapplied]);
+    let missing: Vec<&str> = help.filter(|text| !literals.contains(*text)).collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 /// With no document, the Control bar can't show the switch: the search still finds it, and its button is disabled.
