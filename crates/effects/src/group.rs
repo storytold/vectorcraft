@@ -2076,7 +2076,7 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
 /// effect of its own that creates pixels without painted input, such as a Rasterize on white
 /// ([`AppearanceItem::paints_without_input`]) or an SVG filter that can be read?
 pub fn draws(item: &AppearanceItem) -> bool {
-    paints(item) || (item.paints_without_input() && crate::raster::paints_without_input(item.effects()))
+    paints(item) || item.paints_without_input_with(crate::raster::can_be_read)
 }
 
 /// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
