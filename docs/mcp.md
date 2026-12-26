@@ -24146,6 +24146,10 @@ in remote mode `press_key {key: "H", mods: {cmd: true, alt: true, shift: true}}`
 Hyphenate checkbox does: it turns `hyphenate` off when every paragraph of the selected type (or every paragraph the
 Type tool's selection touches) hyphenates, else on, and returns the new value.
 
+In a font without a hyphen, the hyphen at a line break comes from a fallback font, a loaded one before an installed
+one, and a font whose hyphen draws nothing is passed over. When no font has a hyphen, words are not hyphenated, and a
+line that ends at a soft hyphen shows none.
+
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"hyphenate":true,"wordsLongerThan":8,"hyphenLimit":2}}}
 ```

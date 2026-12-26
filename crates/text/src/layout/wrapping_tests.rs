@@ -51,6 +51,8 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             upright: false,
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
+            hyphen: None,
+            hyphen_stroked: false,
         })
         .collect()
 }
@@ -146,6 +148,7 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
                 set_runs: Vec::new(),
                 inlines: vec![None],
                 faces: vec![std::cell::OnceCell::new()],
+                hyphens: HashMap::new(),
                 default: style.clone(),
                 opts: &opts,
                 vertical: false,
@@ -1325,9 +1328,10 @@ fn composition_counts_the_narrower_line_end() {
     assert_eq!(lines(30.0, &|t| if t == 4 { 100.0 } else { 0.0 }, &cands).and_then(|l| l.first().copied()), Some((4, false)));
     assert!(lines(35.0, &|_| f64::NAN, &cands).is_some_and(|l| l.iter().all(|&(end, _)| end != 4)));
     // No credit for a line ending in a hyphen.
-    let hyphenated = [Breakpoint { end: 4, hyphen: 1.0 }];
+    let hyphenated = [Breakpoint { end: 4, hyphen: 1.0, drawn: true }];
     assert_eq!(lines(38.0, &half, &hyphenated), None);
-    assert_eq!(lines(38.0, &half, &[Breakpoint { end: 4, hyphen: 0.0 }]), Some(vec![(4, false), (7, false)]));
+    assert_eq!(lines(40.0, &half, &[Breakpoint { end: 4, hyphen: 0.0, drawn: true }]), Some(vec![(4, true), (7, false)]));
+    assert_eq!(lines(38.0, &half, &[Breakpoint { end: 4, hyphen: 0.0, drawn: false }]), Some(vec![(4, false), (7, false)]));
 }
 
 /// A line measure for `compose_with`: every line is `width` wide, its state is the glyph it starts
@@ -2433,6 +2437,50 @@ fn custom_mojikumi_fixed_pairs_do_not_supply_push_in_squeeze() {
     assert_eq!(end(&[Some(1.0), Some(1.0), None, None]), 3);
 }
 
+/// A hyphen from another face is as large as the type, also when the two faces have different units
+/// per em.
+#[test]
+fn a_hyphen_from_another_face_is_set_at_the_size_of_the_type() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").to_vec());
+    let font = crate::test_fonts::limited_font("Nohyphen Sans", "NohyphenSans-Regular", "A").expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let own = db.face("Nohyphen Sans", "Regular").unwrap();
+    let other = db.face("Inter", "Regular").unwrap();
+    assert_eq!(other.family, "Inter");
+    assert_ne!(own.units_per_em(), other.units_per_em(), "the faces have different units");
+    let mut glyph = synthetic_glyphs(&[(0, 1, 10.0, 'A')]).remove(0);
+    glyph.sx = 20.0 / own.units_per_em();
+    glyph.sy = glyph.sx;
+    glyph.face = own;
+    glyph.hyphen = Some((Arc::clone(&other), other.glyph_for('-')));
+    let hyphen = crate::shape::hyphen_glyph(&glyph);
+    let scale = 20.0 / other.units_per_em();
+    assert_eq!((hyphen.face.id(), hyphen.gid), (other.id(), other.glyph_for('-')));
+    assert!((hyphen.sx - scale).abs() < 1e-12 && (hyphen.sy - scale).abs() < 1e-12, "{} {}", hyphen.sx, hyphen.sy);
+    assert!((hyphen.adv - other.advance(hyphen.gid) * scale).abs() < 1e-9, "{}", hyphen.adv);
+}
+
+/// Vertical type: a hyphen after an upright letter takes a cell of its own, and no cell when no font
+/// has a hyphen to draw.
+#[test]
+fn an_upright_hyphen_no_font_has_takes_no_cell() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = crate::test_fonts::limited_font("Nohyphen Sans", "NohyphenSans-Regular", "A").expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let other = db.face("Source Sans 3", "Regular").unwrap();
+    let mut glyph = synthetic_glyphs(&[(0, 1, 10.0, 'A')]).remove(0);
+    glyph.face = db.face("Nohyphen Sans", "Regular").unwrap();
+    (glyph.vertical_roman, glyph.upright) = (true, true);
+    let none = hyphen_glyph(&glyph);
+    assert_eq!((none.gid, none.adv), (0, 0.0));
+    let gid = other.glyph_for('-');
+    glyph.hyphen = Some((Arc::clone(&other), gid));
+    let drawn = hyphen_glyph(&glyph);
+    assert_eq!(drawn.gid, gid);
+    assert!(drawn.adv > other.advance(gid), "the hyphen's cell is longer than the hyphen is wide: {}", drawn.adv);
+}
+
 #[test]
 fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
     use crate::composer::CustomSpacing;
@@ -2444,4 +2492,76 @@ fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
     let lines = |custom: &[CustomSpacing]| compose(&glyphs, &|_| 24.5, &|_| 0.0, &|_| 0.0, &cands, (&flex, custom), &params);
     assert_eq!(lines(&[]), Some(vec![(3, false)]));
     assert_ne!(lines(&custom), Some(vec![(3, false)]));
+}
+
+#[test]
+fn an_empty_own_hyphen_is_not_drawn_by_the_every_line_composer() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_system_fallback(false);
+    db.add_font(crate::test_fonts::empty_hyphen_font("Empty Own Dash", "EmptyOwnDash-Regular").unwrap());
+    let face = db.face("Empty Own Dash", "Regular").unwrap();
+    assert_ne!(face.glyph_for('-'), 0);
+    assert_eq!(face.advance(face.glyph_for('-')), 0.0);
+    assert!(db.outline(&face, face.glyph_for('-')).elements().is_empty());
+    let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    crate::hyphen::with_hyphenation_exceptions_for_test("ab-cd", || {
+        for text in ["abcd", "abcd z", "ab\u{ad}cd"] {
+            let specs: Vec<_> = text.char_indices().map(|(byte, ch)| (byte, ch.len_utf8(), 1.0, ch)).collect();
+            let mut glyphs = synthetic_glyphs(&specs);
+            for g in &mut glyphs {
+                g.face = Arc::clone(&face);
+            }
+            let breaks = candidates(text, &glyphs, Some(&opts), Kinsoku::None);
+            assert!(!breaks.is_empty(), "{text}");
+            assert!(breaks.iter().all(|b| !b.drawn && b.hyphen == 0.0), "{text}");
+        }
+    });
+}
+
+/// A hyphen without a width whose art has only the stroke of the type counts as drawn where the
+/// type after the break has a stroke, and nowhere else.
+#[test]
+fn a_stroke_only_hyphen_counts_as_drawn_only_in_stroked_type() {
+    let db = crate::tests::svg_glyphs::stroke_only_hyphen_db("Stroke Only Dash");
+    let face = db.face("Stroke Only Dash", "Regular").unwrap();
+    assert_ne!(face.glyph_for('-'), 0);
+    assert_eq!(face.advance(face.glyph_for('-')), 0.0);
+    let layout_opts = LayoutOptions::default();
+    let opts = HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    let plain = CharStyle::default();
+    let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+    let stroked = CharStyle { stroke: black, stroke_width: 2.0, ..plain.clone() };
+    crate::hyphen::with_hyphenation_exceptions_for_test("ab-cd", || {
+        for (text, hyphenate, end) in [("abcd", Some(&opts), 2), ("ab\u{ad}cd", None, 3)] {
+            let specs: Vec<_> = text.char_indices().map(|(byte, ch)| (byte, ch.len_utf8(), 1.0, ch)).collect();
+            let split = text.find('c').unwrap();
+            for (before, after, drawn) in [(&plain, &plain, false), (&stroked, &stroked, true), (&stroked, &plain, false), (&plain, &stroked, true)] {
+                let mut glyphs = synthetic_glyphs(&specs);
+                for g in &mut glyphs {
+                    g.face = Arc::clone(&face);
+                }
+                let mut cx = Ctx {
+                    on_path: false,
+                    db: &db,
+                    text,
+                    runs: vec![(0..split, before), (split..text.len(), after)],
+                    set_runs: Vec::new(),
+                    inlines: vec![None, None],
+                    faces: vec![std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+                    hyphens: HashMap::new(),
+                    default: plain.clone(),
+                    opts: &layout_opts,
+                    vertical: false,
+                    system_layout: false,
+                    fractional_widths: true,
+                    upright_cluster: None,
+                    tcy_block: None,
+                    out: TextLayout::default(),
+                };
+                cx.find_hyphens(hyphenate.is_some(), &mut glyphs);
+                let breaks = candidates(text, &glyphs, hyphenate, Kinsoku::None);
+                assert_eq!(breaks, [Breakpoint { end, hyphen: 0.0, drawn }], "{text}");
+            }
+        }
+    });
 }

@@ -491,6 +491,150 @@ mod race_tests {
     }
 }
 
+#[cfg(test)]
+mod no_hyphen_tests {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    use super::*;
+
+    /// When no font has a hyphen, a line may still end at a soft hyphen, with nothing drawn and no
+    /// room left there, and automatic hyphenation breaks no word.
+    #[test]
+    fn type_has_no_hyphen_and_no_gap_when_no_font_has_one() {
+        const FAMILY: &str = "Lonely Sans";
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font(FAMILY, "LonelySans-Regular", "internatolz ").expect("the test font builds")), 1);
+        db.set_system_fallback(false);
+        db.write_faces().retain(|f| f.family == FAMILY);
+        let point = |text: &str| {
+            let style = CharStyle { font_family: FAMILY.into(), size: 20.0, ..CharStyle::default() };
+            TextObject::point(kurbo::Point::ZERO, text, style)
+        };
+        // Wide enough for "internationa", one letter past the hyphenation point after "internation".
+        let area = |text: &str, hyphenate: bool, tracking: f64| {
+            let mut t = point(text);
+            t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 105.0, 300.0).to_path(0.1)) };
+            t.xf = kurbo::Affine::IDENTITY;
+            t.para.justify = vectorcraft_doc::Justify::Center;
+            t.para.hyphenate = hyphenate;
+            t.runs[0].style.tracking = tracking;
+            crate::layout(&db, &t)
+        };
+        let soft = area("internation\u{AD}alization", true, 0.0);
+        assert_eq!(soft.lines.len(), 2, "{:?}", soft.lines);
+        assert_eq!(soft.lines[0].end, "internation\u{AD}".len(), "the line ends at the soft hyphen");
+        assert!(!soft.glyphs.iter().any(|g| g.len == 0), "no hyphen is drawn at the soft hyphen");
+        let word = &crate::layout(&db, &point("internation")).lines[0];
+        let (width, want) = (soft.lines[0].x1 - soft.lines[0].x0, word.x1 - word.x0);
+        assert!((width - want).abs() < 1e-6, "no gap at the soft hyphen: {width} against {want}");
+        // The tracking after the last letter (25/1000 of a 20 pt em) stays out of an aligned line.
+        let tracked = area("internation\u{AD}alization", true, 25.0);
+        let trailing: Vec<f64> = tracked.lines.iter().map(|l| l.trailing).collect();
+        assert_eq!(trailing.len(), 2);
+        assert!((trailing[0] - 0.5).abs() < 1e-9, "the line that ends at the soft hyphen: {trailing:?}");
+        // Automatic hyphenation: the word breaks where it does with Hyphenate off.
+        let [on, off] = [true, false].map(|hyphenate| area("internationalization", hyphenate, 0.0));
+        let ends = |l: &crate::TextLayout| l.lines.iter().map(|l| l.end).collect::<Vec<_>>();
+        assert_eq!(ends(&off), ["internationa".len(), "internationalization".len()]);
+        assert_eq!(ends(&on), ends(&off));
+        assert!(!on.glyphs.iter().any(|g| g.len == 0), "automatic hyphenation draws no hyphen");
+    }
+
+    #[test]
+    fn a_blank_fallback_hyphen_does_not_hide_a_later_visible_hyphen() {
+        let db = FontDb::with_font_dirs(vec![]);
+        db.set_system_fallback(false);
+        db.write_faces().clear();
+        assert_eq!(db.add_font(crate::test_fonts::limited_font("Source Only", "SourceOnly-Regular", "a").unwrap()), 1);
+        assert_eq!(db.add_font(crate::test_fonts::blank_hyphen_font("Blank Dash", "BlankDash-Regular").unwrap()), 1);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font("Visible Dash", "VisibleDash-Regular", "-").unwrap()), 1);
+        let source = db.face("Source Only", "Regular").unwrap();
+        let (face, gid) = crate::shape::find_hyphen(&db, &source, false).expect("a visible fallback hyphen");
+        assert_eq!(face.family, "Visible Dash");
+        assert!(!db.outline(&face, gid).elements().is_empty());
+    }
+
+    /// A loaded fallback font with a blank hyphen does not hide the visible one of a font that is
+    /// installed and not loaded, nor does an installed font with a blank hyphen that is read first. A
+    /// loaded font with a visible U+2010 comes before the installed one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_blank_loaded_hyphen_does_not_hide_an_installed_visible_hyphen() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let blank = |family: &str, postscript: &str| crate::test_fonts::blank_hyphen_font(family, postscript).expect("the test font builds");
+        let limited = |family: &str, postscript: &str, characters: &str| {
+            crate::test_fonts::limited_font(family, postscript, characters).expect("the test font builds")
+        };
+        for (visible, unicode, expected) in [(true, false, Some("Installed Dash")), (false, false, None), (true, true, Some("Loaded Unicode Dash"))] {
+            let dir = TempDir(std::env::temp_dir().join(format!("vc-installed-hyphen-{}-{visible}-{unicode}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir(&dir.0).unwrap();
+            std::fs::write(dir.0.join("a-blank.ttf"), blank("Installed Blank Dash", "InstalledBlankDash-Regular")).unwrap();
+            if visible {
+                std::fs::write(dir.0.join("b-visible.ttf"), limited("Installed Dash", "InstalledDash-Regular", "-")).unwrap();
+            }
+            let db = FontDb::with_font_dirs(vec![dir.0.clone()]);
+            db.write_faces().clear();
+            // The first search scans the font folders, and a search the scan overtakes records no miss.
+            assert!(!db.system_fallback('\u{E001}'));
+            assert_eq!(db.add_font(limited("Source Only", "SourceOnly-Regular", "a")), 1);
+            assert_eq!(db.add_font(blank("Blank Dash", "BlankDash-Regular")), 1);
+            if unicode {
+                assert_eq!(db.add_font(limited("Loaded Unicode Dash", "LoadedUnicodeDash-Regular", "\u{2010}")), 1);
+            }
+            let source = db.face("Source Only", "Regular").unwrap();
+            let found = crate::shape::find_hyphen(&db, &source, false);
+            assert_eq!(found.map(|(face, _)| face.family.clone()).as_deref(), expected);
+            assert_eq!(db.sys.lock().unwrap().misses.contains(&'-'), expected.is_none(), "a search that finds no visible hyphen is made once");
+        }
+    }
+
+    /// Color art that draws nothing is not a hyphen, though the glyph has an outline: it is drawn in
+    /// place of the outline.
+    #[test]
+    fn a_fallback_hyphen_with_empty_color_art_is_passed_over() {
+        use crate::test_fonts::{ClearArt, clear_color_hyphen_font};
+        for art in [ClearArt::Empty, ClearArt::Transparent, ClearArt::Clipped] {
+            let family = &format!("{art:?} Color Dash");
+            let db = FontDb::with_font_dirs(vec![]);
+            db.set_system_fallback(false);
+            db.write_faces().clear();
+            assert_eq!(db.add_font(crate::test_fonts::limited_font("Source Only", "SourceOnly-Regular", "a").expect("the test font builds")), 1);
+            assert_eq!(db.add_font(clear_color_hyphen_font(family, art).expect("the test font builds")), 1);
+            assert_eq!(db.add_font(crate::test_fonts::limited_font("Visible Dash", "VisibleDash-Regular", "-").expect("the test font builds")), 1);
+            let clear = db.face(family, "Regular").unwrap();
+            let gid = clear.glyph_for('-');
+            assert!(!db.outline(&clear, gid).elements().is_empty(), "{family}: the glyph has an outline");
+            assert!(db.glyph_colour(&clear, gid, Color::BLACK.into(), None).is_some(), "{family}: the glyph has color art");
+            let source = db.face("Source Only", "Regular").unwrap();
+            let (face, _) = crate::shape::find_hyphen(&db, &source, false).expect("a visible fallback hyphen");
+            assert_eq!(face.family, "Visible Dash", "{family}");
+        }
+    }
+
+    /// A fallback font that has U+2010 and no `-` gives the hyphen too.
+    #[test]
+    fn a_fallback_font_with_only_u2010_gives_the_hyphen() {
+        let (own, other) = ("Lonely Sans", "Dash Sans");
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font(own, "LonelySans-Regular", "a").expect("the test font builds")), 1);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font(other, "DashSans-Regular", "\u{2010}").expect("the test font builds")), 1);
+        db.set_system_fallback(false);
+        db.write_faces().retain(|f| f.family == own || f.family == other);
+        let face = db.face(own, "Regular").expect("the font is loaded");
+        let (hyphen, gid) = crate::shape::find_hyphen(&db, &face, false).expect("the other font has a hyphen");
+        assert_eq!(hyphen.family, other);
+        assert_ne!(gid, 0);
+        assert_eq!(gid, hyphen.glyph_for('\u{2010}'));
+    }
+}
+
 #[cfg(all(test, feature = "bundled-fonts"))]
 mod bundled_catalog_tests {
     use super::*;

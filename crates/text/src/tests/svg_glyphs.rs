@@ -8,7 +8,7 @@ use kurbo::{Point, Rect, Shape};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, TextObject};
 
-use crate::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+use crate::test_fonts::{SVG_CHAR, source_sans_gid, svg_font, without_advance};
 
 /// The family of the SVG test fonts here (each database holds one).
 const FAMILY: &str = "Svgtest Glyphs";
@@ -16,15 +16,21 @@ use crate::{FontDb, layout, set_svg_glyph_reader};
 
 /// Stands in for the SVG importer, which this crate can't use (it is a layer up): a square one em
 /// wide in the fill, stroked when there is a stroke, for a document that has the glyph's element.
+/// A document with `fill="none"` gives a square without a fill.
 fn reader(document: &[u8], gid: u32, _upem: f64, fill: Color, stroke: Option<Color>) -> Option<(Node, bool)> {
     let text = std::str::from_utf8(document).ok()?;
     if !text.contains(&format!("id=\"glyph{gid}\"")) {
         return None;
     }
+    // The importer leaves out a glyph that is one path without paint.
+    if stroke.is_none() && text.contains("<path id=") && text.contains("fill=\"none\"") {
+        return None;
+    }
     let coloured = text.contains("context-");
     let path = PathData::from_bezpath(&Rect::new(0.0, -700.0, 1000.0, 0.0).to_path(0.1));
     let stroke = stroke.map_or(Paint::None, Paint::solid);
-    let art = Node::group(NodeId(u64::MAX), vec![Arc::new(Node::path(NodeId(u64::MAX), path, Appearance::basic(Paint::solid(fill), stroke, 10.0)))]);
+    let fill = if text.contains("fill=\"none\"") { Paint::None } else { Paint::solid(fill) };
+    let art = Node::group(NodeId(u64::MAX), vec![Arc::new(Node::path(NodeId(u64::MAX), path, Appearance::basic(fill, stroke, 10.0)))]);
     Some((art, coloured))
 }
 
@@ -38,6 +44,18 @@ fn db(document: &str) -> FontDb {
     let db = FontDb::with_font_dirs(vec![]);
     let g = gid(SVG_CHAR);
     assert_eq!(db.add_font(svg_font(FAMILY, &[(g, g, document)]).unwrap()), 1);
+    db
+}
+
+/// A font database with `family`, whose `-` has no width and art with only the text's stroke.
+pub(crate) fn stroke_only_hyphen_db(family: &str) -> FontDb {
+    set_svg_glyph_reader(reader);
+    let db = FontDb::with_font_dirs(vec![]);
+    let g = gid('-');
+    let line = "<path fill=\"none\" stroke=\"context-stroke\" d=\"M0 0h500\"/>";
+    let art = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"glyph{g}\">{line}</g></svg>");
+    let font = svg_font(family, &[(g, g, &art)]).and_then(|data| without_advance(data, '-'));
+    assert_eq!(db.add_font(font.unwrap()), 1);
     db
 }
 
@@ -155,4 +173,19 @@ fn a_glyph_in_the_texts_stroke_follows_it() {
     assert!(!stroke_of(Paint::None).iter().any(|p| *p != Paint::None), "no stroke at first");
     let red = Paint::solid(Color::rgb8(255, 0, 0));
     assert!(stroke_of(red.clone()).contains(&red), "the stroke added");
+}
+
+/// A glyph that is one path in the text's stroke has no art in type without a stroke, and gets its
+/// art when a stroke is added.
+#[test]
+fn a_glyph_with_no_art_without_a_stroke_gets_it_with_one() {
+    let line = format!("<path id=\"glyph{}\" fill=\"none\" stroke=\"context-stroke\" d=\"M0 0h500\"/>", gid(SVG_CHAR));
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{line}</svg>");
+    let fonts = db(&svg);
+    let has_art = |stroke: Paint| {
+        let st = CharStyle { stroke, stroke_width: 2.0, ..style(Color::BLACK) };
+        layout(&fonts, &TextObject::point(Point::ZERO, &SVG_CHAR.to_string(), st)).glyphs[0].colour.is_some()
+    };
+    assert!(!has_art(Paint::None));
+    assert!(has_art(Paint::solid(Color::BLACK)));
 }

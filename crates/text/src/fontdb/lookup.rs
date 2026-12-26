@@ -794,6 +794,33 @@ impl FontDb {
         self.loaded_fallback(c, exclude, weight, italic)
     }
 
+    /// The glyph of the first of `characters` that a fallback face covers with a glyph that `draws`,
+    /// and that face, nearest `weight` and `italic` in its family. Every character is looked for in
+    /// the loaded faces before (native) an installed one is loaded.
+    pub(crate) fn drawable_fallback(
+        &self,
+        characters: &[char],
+        exclude: u32,
+        weight: f32,
+        italic: bool,
+        draws: &dyn Fn(&FontFace, u32) -> bool,
+    ) -> Option<(Arc<FontFace>, u32)> {
+        let loaded = |c: char| {
+            let face = self.loaded_fallback_matching(c, exclude, weight, italic, &|f| draws(f, f.glyph_for(c)))?;
+            let gid = face.glyph_for(c);
+            Some((face, gid))
+        };
+        let found = characters.iter().find_map(|&c| loaded(c));
+        #[cfg(not(target_arch = "wasm32"))]
+        let found = found.or_else(|| {
+            characters.iter().find_map(|&c| {
+                self.system_fallback_matching(c, &|f| draws(f, f.glyph_for(c)));
+                loaded(c)
+            })
+        });
+        found
+    }
+
     /// A face that covers `c`, for text drawn outside the canvas (the app's own UI): the loaded
     /// fonts first, then (native) an installed one, loaded on demand. Characters no font covers
     /// are remembered, so they are looked for once.
@@ -843,10 +870,43 @@ impl FontDb {
             .cloned()
     }
 
+    fn loaded_fallback_matching(
+        &self,
+        c: char,
+        exclude: u32,
+        weight: f32,
+        italic: bool,
+        accepts: &dyn Fn(&FontFace) -> bool,
+    ) -> Option<Arc<FontFace>> {
+        let faces = self.read_faces().clone();
+        // Each family once, whatever the case of its name.
+        let mut seen = std::collections::HashSet::new();
+        let covering = faces.iter().filter(|f| f.id != exclude && f.covers(c)).map(|f| f.family.as_str());
+        let mut families: Vec<&str> = covering.filter(|fam| seen.insert(fam.to_ascii_lowercase())).collect();
+        // Stable: the fallback family first, the others in load order.
+        families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
+        families.into_iter().find_map(|fam| {
+            faces
+                .iter()
+                .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
+                .filter(|f| accepts(f))
+                .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
+                .cloned()
+        })
+    }
+
     /// Load a system font covering `c` (preferred fallback families first, then any cataloged
     /// file under 40 MB). Returns true if one was loaded. Misses are remembered.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn system_fallback(&self, c: char) -> bool {
+        self.system_fallback_matching(c, &|_| true)
+    }
+
+    /// [`Self::system_fallback`] for a face that covers `c` and that `accepts` takes. A miss is
+    /// remembered for `c` alone: every font file searched that covers `c` is loaded then, so a
+    /// later search for any face covering `c` finds none that isn't.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn system_fallback_matching(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool) -> bool {
         // Without the installed fonts, nothing is found and no miss is remembered.
         if c.is_control() || c.is_whitespace() || self.answers_without_installed() {
             return false;
@@ -858,7 +918,10 @@ impl FontDb {
             }
         }
         let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
-        let covered = |db: &FontDb| db.read_faces().iter().any(|f| f.covers(c));
+        let covered = |db: &FontDb| {
+            let faces = db.read_faces().clone();
+            faces.iter().any(|f| f.covers(c) && accepts(f))
+        };
         for fam in SYSTEM_FALLBACKS {
             if !self.is_loaded(fam) && self.load_cataloged(fam) && covered(self) {
                 return true;

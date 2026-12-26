@@ -715,3 +715,56 @@ fn review13_frame_pattern_preserves_tile_attributes() {
         assert!(svg.contains("tile-art") && svg.contains("data-source=\"tile\""), "{svg}");
     }
 }
+
+#[test]
+fn live_hyphens_write_the_character_in_their_own_face() {
+    let db = FontDb::global();
+    for (family, character) in [("Svg Unicode Dash", '\u{2010}'), ("Svg Ascii Dash", '-')] {
+        db.add_font(vectorcraft_text::test_fonts::limited_font(family, &family.replace(' ', ""), &character.to_string()).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let t = point("a");
+        let mut lay = vectorcraft_text::layout(db, &t);
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for(character);
+        let lines = text_lines(&t, &lay, false);
+        assert_eq!(lines.iter().flat_map(|l| &l.segs).map(|s| s.text.as_str()).collect::<String>(), character.to_string());
+        assert_eq!(drawn_hyphen(&lay.glyphs[0]), Some(character.to_string().as_str()));
+    }
+}
+
+#[test]
+fn a_hyphen_without_a_printable_character_requires_outlines() {
+    let db = FontDb::global();
+    let family = "Svg Soft Dash";
+    db.add_font(vectorcraft_text::test_fonts::limited_font(family, "SvgSoftDash-Regular", "\u{ad}").unwrap());
+    let face = db.face(family, "Regular").unwrap();
+    let mut lay = vectorcraft_text::layout(db, &point("a"));
+    let g = &mut lay.glyphs[0];
+    g.len = 0;
+    g.font_id = face.id();
+    g.gid = face.glyph_for('\u{ad}');
+    assert_ne!(g.gid, 0);
+    assert_eq!(face.glyph_for('-'), 0);
+    assert_eq!(face.glyph_for('\u{2010}'), 0);
+    assert_eq!(drawn_hyphen(g), None);
+    assert!(lacks_printable_hyphen(g));
+}
+
+/// A tatweel the layout adds needs no outlines, but a soft hyphen drawn with the tatweel's glyph does.
+#[test]
+fn a_soft_hyphen_with_the_tatweels_glyph_requires_outlines() {
+    let db = FontDb::global();
+    for (family, characters, lacks) in [("Svg Tatweel", "\u{640}", false), ("Svg Tatweel Dash", "\u{640}\u{ad}", true)] {
+        db.add_font(vectorcraft_text::test_fonts::one_glyph_font(family, &family.replace(' ', ""), characters).unwrap());
+        let face = db.face(family, "Regular").unwrap();
+        let mut lay = vectorcraft_text::layout(db, &point("a"));
+        let g = &mut lay.glyphs[0];
+        g.len = 0;
+        g.font_id = face.id();
+        g.gid = face.glyph_for('\u{640}');
+        assert_ne!(g.gid, 0, "{family}");
+        assert_eq!(lacks_printable_hyphen(g), lacks, "{family}");
+    }
+}
