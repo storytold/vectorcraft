@@ -14868,8 +14868,9 @@ edges. A cut open path with a painted stroke stays open along the longest straig
 unless an explicit segment overlaps that edge. Other closing runs take the stroke. A member of a compound path with a
 painted stroke, a path in a group or layer with a painted stroke, and a stroked path with any subpath enclosing no area
 or with a canceling combined fill are cut where they cross the edges. The tip's size, angle,
-roundness and variations do not apply. A width or height of 0 or less, a value that is not a finite number, or
-`points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
+roundness and variations do not apply. With Don't Fill Open Paths on, a path of open and closed subpaths loses area in
+its closed ones, and its open ones are cut, as are its stroked closed ones that enclose no area. A width or height of 0
+or less, a value that is not a finite number, or `points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
 Alt-drag with the Eraser draws the marquee from the press point to the pointer, Alt+Shift keeps it square on its
 larger side, and Escape cancels it.
 
@@ -16129,9 +16130,10 @@ fills: closing the path or turning the setting off shows them again. These rules
   setting. The other files hold the art as drawn, without them.
 - The Shape Builder and the Eraser take an open path whose fill the setting hides as a line. The pieces the Eraser leaves
   of it stay open and keep the fill in the document, and so do those of the open subpaths of a path that also has closed
-  ones. An open path that keeps its fill, as in a group with a Pathfinder effect, works as with the setting off. The
-  shape that the Shape Builder merges is closed, so it draws the fill of the object it takes its look from, one that the
-  setting hides on that object too.
+  ones. In such a path with a stroke, the Eraser also cuts a closed subpath that encloses no area as a line. An open path
+  that keeps its fill, as in a group with a Pathfinder effect, works as with the setting off. The shape that the Shape
+  Builder merges is closed, so it draws the fill of the object it takes its look from, one that the setting hides on that
+  object too.
 - Live Paint colors its faces from closed paths only, and Pathfinder operations use the area an open path encloses, with
   the setting on or off.
 - Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it

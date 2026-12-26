@@ -2,7 +2,7 @@
 //! prints and exports without its fill, keeps the fill in the document, and stays a path in the files
 //! that can hold one that nothing paints.
 
-use craft_geom::{FillRule, PathData, Point};
+use craft_geom::{FillRule, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, Node, NodeId, NodeKind, hit};
@@ -669,6 +669,70 @@ fn the_eraser_cuts_the_open_subpaths_of_a_mixed_path_as_lines() {
     // 30 pt wide, less a 4 pt band across it.
     let area = craft_pathops::area(&PathData::new(closed), FillRule::NonZero);
     assert!((area - 780.0).abs() < 1.0, "{area}");
+}
+
+/// Beside an open subpath, the Eraser cuts the stroke of a closed subpath that encloses no area as a line, as
+/// it does with the setting off. A closed subpath with an area stays closed.
+#[test]
+fn the_eraser_cuts_a_stroked_closed_subpath_without_area_as_a_line() {
+    for (what, d, closed) in [
+        ("a flat subpath", "M10 10 L90 10 Z M10 80 L90 80", 0),
+        ("a flat subpath and a square", "M10 10 L90 10 Z M20 30 L40 30 L40 50 L20 50 Z M10 80 L90 80", 1),
+    ] {
+        for setting in [false, true] {
+            let mut s = session();
+            let id = filled(&mut s, d);
+            stroked(&mut s, id);
+            set(&mut s, setting);
+            run(&mut s, "select.none", json!({}));
+            run(&mut s, "path.eraseRegion", json!({"rect": [45, 5, 10, 10]}));
+            let found = paths(doc(&s));
+            let [(path, true, true)] = &found[..] else { panic!("{what}, setting {setting}: {found:?}") };
+            let crosses = |sp: &SubPath| {
+                (0..sp.segment_count()).any(|i| {
+                    let c = sp.segment(i);
+                    c.p0.y < 11.0 && c.p3.y < 11.0 && c.p0.x.min(c.p3.x) < 50.0 && c.p0.x.max(c.p3.x) > 50.0
+                })
+            };
+            assert!(!path.subpaths.iter().any(crosses), "{what}, setting {setting}: {path:?}");
+            let top: Vec<f64> = path.subpaths.iter().flat_map(|sp| sp.anchors.iter()).filter(|a| a.p.y < 11.0).map(|a| a.p.x).collect();
+            let kept = [10.0, 45.0, 55.0, 90.0].iter().all(|end| top.iter().any(|x| (x - end).abs() < 0.5));
+            assert!(kept, "both sides stay, {what}, setting {setting}: {path:?}");
+            assert_eq!(path.subpaths.iter().filter(|sp| sp.closed).count(), closed, "{what}, setting {setting}: {path:?}");
+        }
+    }
+}
+
+/// The subpaths that lose nothing to the Eraser keep their places in a path of open and closed ones.
+#[test]
+fn the_eraser_keeps_the_order_of_the_subpaths_of_a_mixed_path() {
+    let mut s = session();
+    let id = filled(&mut s, "M10 10 L90 10 Z M10 80 L90 80 M20 30 L40 30 L40 50 L20 50 Z");
+    stroked(&mut s, id);
+    set(&mut s, true);
+    let before = path_of(&s, id);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "path.eraseRegion", json!({"rect": [80, 75, 20, 10]}));
+    let found = paths(doc(&s));
+    let [(path, true, true)] = &found[..] else { panic!("{found:?}") };
+    let [flat, cut, square] = &path.subpaths[..] else { panic!("{path:?}") };
+    assert_eq!((flat, square), (&before.subpaths[0], &before.subpaths[2]));
+    assert!(!cut.closed && cut.anchors.iter().all(|a| a.p.x < 81.0), "{cut:?}");
+}
+
+/// Beside an open subpath, the Eraser leaves closed subpaths whose fills cancel each other whole, also with a
+/// stroke: opening one of the two rectangles in the outer one would show the fill of the other.
+#[test]
+fn the_eraser_leaves_closed_subpaths_whose_fills_cancel() {
+    let mut s = session();
+    let tiles = "M10 10 L10 40 L50 40 L50 10 Z M50 10 L50 40 L90 40 L90 10 Z";
+    let id = filled(&mut s, &format!("M10 10 L90 10 L90 40 L10 40 Z {tiles} M10 80 L90 80"));
+    stroked(&mut s, id);
+    set(&mut s, true);
+    run(&mut s, "select.none", json!({}));
+    let before = paths(doc(&s));
+    run(&mut s, "path.eraseRegion", json!({"rect": [25, 5, 10, 10]}));
+    assert_eq!(paths(doc(&s)), before);
 }
 
 /// The Eraser cuts the open members of a compound path as lines, not as one area.

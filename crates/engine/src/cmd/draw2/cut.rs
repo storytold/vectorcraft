@@ -683,7 +683,7 @@ fn paints_area(doc: &Document, id: NodeId) -> bool {
 /// unless an explicit segment overlaps that edge by more than the chord tolerance.
 /// Other targets are cut by `outline`. With Don't Fill Open Paths on, a filled path of open and
 /// closed subpaths loses area in the closed ones, and its open ones are cut by `outline`; it stays one
-/// path.
+/// path. With a painted stroke, `outline` also cuts the closed ones that enclose no area.
 fn erase_target(
     doc: &Document,
     id: NodeId,
@@ -693,22 +693,36 @@ fn erase_target(
     outline: &dyn Fn(&PathData) -> Option<Vec<PathData>>,
 ) -> Option<Vec<PathData>> {
     if !erase_as_area(doc, id, pd, rule) {
-        let (closed, open): (Vec<_>, Vec<_>) = pd.subpaths.iter().cloned().partition(|sp| sp.closed);
         // Under a painted stroke of a compound path, group or layer the whole path is cut as an outline.
         let compound = doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
         let stroked = compound.is_some_and(has_painted_stroke) || has_painted_ancestor_stroke(doc, id);
-        if closed.is_empty() || !paints_area(doc, id) || !doc.hides_open_fill_of(id) || stroked {
+        if !paints_area(doc, id) || !doc.hides_open_fill_of(id) || stroked {
             return outline(pd);
         }
-        let (closed, open) = (PathData::new(closed), PathData::new(open));
-        let area = erase_filled_area(&closed, rule, &scoped_cutter(doc, id, region), Vec::new);
-        let lines = outline(&open);
-        if area.is_none() && lines.is_none() {
-            return None;
+        // A stroked closed subpath that encloses no area has only its line to cut. Those whose fills cancel each
+        // other stay closed: opening one would show the fill of the others.
+        let own_stroke = compound.is_none() && doc.node(id).is_some_and(has_painted_stroke);
+        let line = |sp: &SubPath| own_stroke && po::try_area(&PathData::single(sp.clone()), rule).is_ok_and(|area| area <= 1e-6);
+        let areas: Vec<bool> = pd.subpaths.iter().map(|sp| sp.closed && !line(sp)).collect();
+        if !areas.contains(&true) {
+            return outline(pd);
         }
-        let kept = area.unwrap_or_else(|| vec![closed]).into_iter().chain(lines.unwrap_or_else(|| vec![open]));
-        let subpaths: Vec<SubPath> = kept.flat_map(|piece| piece.subpaths).collect();
-        return Some(if subpaths.is_empty() { vec![] } else { vec![PathData::new(subpaths)] });
+        let closed = pd.subpaths.iter().zip(&areas).filter(|(_, area)| **area).map(|(sp, _)| sp.clone()).collect();
+        let mut left = erase_filled_area(&PathData::new(closed), rule, &scoped_cutter(doc, id, region), Vec::new);
+        let took_area = left.is_some();
+        let mut changed = false;
+        let mut subpaths: Vec<SubPath> = vec![];
+        // The subpaths keep their order, by which a blend pairs those of its keys. What is left of the area goes
+        // in the place of the first closed one.
+        for (sp, area) in pd.subpaths.iter().zip(areas) {
+            let pieces = if area { took_area.then(|| left.take().unwrap_or_default()) } else { outline(&PathData::single(sp.clone())) };
+            changed |= pieces.is_some();
+            match pieces {
+                Some(pieces) => subpaths.extend(pieces.into_iter().flat_map(|piece| piece.subpaths)),
+                None => subpaths.push(sp.clone()),
+            }
+        }
+        return changed.then(|| if subpaths.is_empty() { vec![] } else { vec![PathData::new(subpaths)] });
     }
     let region = &scoped_cutter(doc, id, region);
     erase_filled_area(pd, rule, region, || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] })
