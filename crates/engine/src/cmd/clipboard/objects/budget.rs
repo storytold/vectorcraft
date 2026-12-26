@@ -246,9 +246,11 @@ impl SymbolBudget {
             }
             NodeKind::Intertwine { children } => children.iter().fold(0_u64, |all, c| {
                 let once = self.count(doc, c, how);
-                let areas = if c.visible { tier_areas(c).count() as u64 } else { 0 };
                 // A raised part is a group of its area and a copy of the member.
-                all.saturating_add(once).saturating_add(once.saturating_add(2 * group).saturating_mul(areas))
+                tier_areas(c).filter(|_| c.visible).fold(all.saturating_add(once), |all, (_, area)| {
+                    let clip = group * (2 + anchor_objects(area) as u64);
+                    all.saturating_add(once).saturating_add(clip)
+                })
             }),
             _ => self.sum(doc, n.children().map_or(&[], Vec::as_slice), how),
         }

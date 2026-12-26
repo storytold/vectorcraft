@@ -2932,7 +2932,8 @@ fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
 }
 
 /// A shown member of an Intertwine group counts once more for each area where it is raised above the
-/// others. In a PNG each raised part is a group of its area and a copy of the member.
+/// others. In a PNG each raised part is a group of its area, with the anchor points that has, and a copy
+/// of the member.
 #[test]
 fn the_symbol_art_limit_counts_the_raised_parts_of_intertwined_objects() {
     let clip = doubling_symbols(3);
@@ -2948,13 +2949,16 @@ fn the_symbol_art_limit_counts_the_raised_parts_of_intertwined_objects() {
 
     assert_eq!(budget.room_for(&clip.to_document(), &n), Ok(4 * S3_OBJECTS));
 
-    let squares = (0..200).map(|i| {
-        let mut square = small_square(i + 1, 0.0);
-        square.extras_mut().intertwine = Some(Box::new(area(0.0)));
-        Arc::new(square)
-    });
-    let n = Node::new(NodeId(9001), NodeKind::Intertwine { children: squares.collect() });
-    assert_png_objects(&clip.to_document(), &n, true, 1 + 200 * (1 + 3), "raised squares");
+    let detailed = shapes::polygon(Point::new(5.0, 5.0), 5.0, 640, 0.0);
+    for (what, area, objects) in [("raised squares", area(0.0), 1 + 200 * (1 + 3)), ("detailed areas", detailed, 1 + 200 * (1 + 3 + 640 / 32))] {
+        let squares = (0..200).map(|i| {
+            let mut square = small_square(i + 1, 0.0);
+            square.extras_mut().intertwine = Some(Box::new(area.clone()));
+            Arc::new(square)
+        });
+        let n = Node::new(NodeId(9001), NodeKind::Intertwine { children: squares.collect() });
+        assert_png_objects(&clip.to_document(), &n, true, objects, what);
+    }
 }
 
 /// PNG work excludes disabled masks, while retained symbol art includes them.
