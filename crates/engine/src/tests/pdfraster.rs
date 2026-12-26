@@ -410,6 +410,40 @@ fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
     assert_pdf_blends_with_blue_frame(&d, "Multiply shadow on a Normal stroke");
 }
 
+/// A fill with a Multiply shadow and a blur is one image, which holds the frame that the shadow
+/// blends with.
+#[test]
+fn pdf_keeps_a_blurred_type_fills_multiply_shadow_blended_with_its_frame() {
+    for frame_effects in [vec![], vec![blur()]] {
+        let mut d = Document::new(200.0, 200.0);
+        let what = format!("{} effects on the frame", frame_effects.len());
+        let mut t = type_over_blue_frame(&mut d, frame_effects);
+        t.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        t.appearance.set_contents_at(1);
+        let params = json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100});
+        t.appearance.fill_mut().unwrap().effects = vec![Effect { params, ..shadow() }, blur()];
+        add(&mut d, t);
+
+        assert_pdf_blends_with_blue_frame(&d, &what);
+    }
+}
+
+/// A Multiply fill under a Normal Inner Glow of the object blends with the art behind on the canvas,
+/// and the export says that the image does not.
+#[test]
+fn pdf_warns_of_a_blended_fill_under_the_objects_inner_glow() {
+    for blend in [vectorcraft_color::BlendMode::Multiply, vectorcraft_color::BlendMode::Normal] {
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance.fill_mut().unwrap().blend = blend;
+        let params = json!({"mode": "normal", "color": "#888888", "blur": 4, "opacity": 75});
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params, visible: true });
+        add(&mut d, n);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        let lost = usize::from(blend != vectorcraft_color::BlendMode::Normal);
+        assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; lost], "{blend:?}");
+    }
+}
+
 /// A blue square, and over it type "H" without paint on its characters or a path.
 fn over_blue_square(on_type: bool) -> (Document, Node) {
     let mut d = Document::new(200.0, 200.0);

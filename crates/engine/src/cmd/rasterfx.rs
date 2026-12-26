@@ -1036,8 +1036,24 @@ fn loses_inner_glow(n: &Node) -> bool {
             .any(|i| effects::paints(i) && effects::raster_effects(i.effects()).iter().any(blends) && translucent(i))
 }
 
+/// Do the fills and strokes of `n` blend with the art behind it on the canvas? Its own shadows and
+/// glows leave them as they are, and its other raster effects draw them as pixels first.
 fn row_blends_reach_backdrop(n: &Node) -> bool {
-    !n.isolate && own_below(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. })
+    let direct = |fx: &RasterFx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. });
+    !n.isolate && effects::raster_effects(&n.appearance.effects).iter().all(direct) && !matches!(n.kind, NodeKind::SymbolInstance { .. })
+}
+
+/// Do the fills and strokes of type `n` become one image with its painted frame or path? The image of
+/// one with a shadow or glow in a blend mode and a blur too can't blend with a frame under it.
+pub(crate) fn image_needs_frame(n: &Node) -> bool {
+    let held = |i: &AppearanceItem| {
+        let fx = effects::raster_effects(i.effects());
+        let blends = |fx: &RasterFx| fx.is_below() && fx.mode().is_some_and(|mode| mode != BlendMode::Normal);
+        effects::paints(i) && !fx.iter().all(RasterFx::is_below) && fx.iter().any(blends)
+    };
+    effects::has_type_row_raster(n)
+        && effects::has_painted_type_frame(n)
+        && (n.appearance.items.iter().any(held) || mixes_blends(n) || loses_inner_glow(n))
 }
 
 /// Do the raster effects on `n` itself all paint below its art?
@@ -1064,7 +1080,7 @@ pub(crate) fn splits_for_blends(n: &Node) -> bool {
         && !unpainted()
         && !mixes_blends(n)
         && match n.kind {
-            NodeKind::Text(_) => true,
+            NodeKind::Text(_) => !image_needs_frame(n),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => apart(),
             _ => false,
         }
@@ -1364,6 +1380,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     }
     let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
     if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
+        && !(framed_rows && image_needs_frame(n))
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);

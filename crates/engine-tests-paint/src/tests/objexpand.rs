@@ -789,6 +789,44 @@ fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
     }
 }
 
+/// A type fill with a Multiply shadow and a blur expands into one image with the frame that the
+/// shadow blends with.
+#[test]
+fn a_blurred_type_fills_multiply_shadow_expands_blended_with_its_frame() {
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 100}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 1})).unwrap();
+    let shadow = json!({"x": 25, "y": 8, "blur": 0, "opacity": 100, "mode": "multiply", "color": "#00ffff"});
+    let shadow = vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+    fill.effects = vec![shadow, blur.clone()];
+    let mut frame_paint = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    frame_paint.effects.push(blur);
+    s.edit("Type appearance", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        let frame = craft_geom::shapes::rectangle(Rect::new(-10.0, -110.0, 170.0, 70.0));
+        t.kind = vectorcraft_doc::TextKind::Area { frame };
+        t.type_path_paint = Some(Box::new(frame_paint));
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert!(matches!(selected(&s).kind, NodeKind::Image(_)), "the fill and frame expand into one image");
+    let diff = differing(&before, &render(&s), 40);
+    assert!(diff < 150, "{diff} pixels differ");
+}
+
 /// A fill or stroke with a raster effect of type or of a path blends with the art behind the object
 /// after Expand Appearance as on the canvas: with its own blend mode when the effect changes it, and
 /// with that of its shadow.
