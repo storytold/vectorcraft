@@ -11,7 +11,7 @@ use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in
 use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
-    NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
+    NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, SymbolBoxes, WrittenShape, krilla, stroke,
 };
 
 /// The warnings for a pattern fill of too many tiles that is written as one color, and that is left out
@@ -752,7 +752,7 @@ impl Exporter<'_> {
             (0, false)
         } else {
             let grouped = (draws_members(n) && (n.isolate || n.blend != BlendMode::Normal || knockout)) || self.isolates_paints(n);
-            transparency(s, n, page, grouped, knockout)
+            transparency(s, &self.symbols, n, page, grouped, knockout)
         };
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
@@ -1915,14 +1915,14 @@ fn ink_mixed_mesh(m: &vectorcraft_doc::live::GradientMesh) -> Option<vectorcraft
     fine
 }
 
-/// Opens the blend mode and the transparency group `n` is drawn with (`grouped` when it can need a
-/// group at full opacity too, `knockout` when its children knock each other out). Returns how many
-/// were opened, and whether the children are to be drawn in an isolated group of their own: the
-/// knockout group of an unclipped group's elements is its isolated group too. An opaque knockout
-/// group in Normal mode that does not isolate opens no group: its elements are drawn on the art
-/// below it, in a knockout group without `/I` when there are several.
+/// Opens the blend mode and the transparency group `n`, in the document of `symbols`, is drawn with
+/// (`grouped` when it can need a group at full opacity too, `knockout` when its children knock each
+/// other out). Returns how many were opened, and whether the children are to be drawn in an isolated
+/// group of their own: the knockout group of an unclipped group's elements is its isolated group too.
+/// An opaque knockout group in Normal mode that does not isolate opens no group: its elements are
+/// drawn on the art below it, in a knockout group without `/I` when there are several.
 #[inline(never)]
-fn transparency(s: &mut Surface, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, bool) {
+fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, bool) {
     let mut pushes = 0;
     if n.blend != BlendMode::Normal {
         s.push_blend_mode(blend(n.blend));
@@ -1930,7 +1930,7 @@ fn transparency(s: &mut Surface, n: &Node, page: Rect, grouped: bool, knockout: 
     }
     let mut isolated_children = false;
     if n.opacity < 1.0 || grouped {
-        if !n.isolate && n.blends_through() {
+        if !n.isolate && n.blends_through_in(symbols) {
             // Not isolated: blending inside reaches the art below the group.
             let alpha = constant_mask(s, page, n.opacity);
             s.push_mask(alpha);
@@ -2261,7 +2261,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             return true;
         }
         // What the objects that [`transparency`] draws in an isolated group hold does not mix.
-        let isolates = isolates(n);
+        let isolates = isolates(self.symbols, n);
         let grouped = n.opacity < 1.0 || draws_members(n) || self.blends || !self.overprints || !self.ungrouped;
         if isolates && !mixes && grouped {
             self.mixes = false;

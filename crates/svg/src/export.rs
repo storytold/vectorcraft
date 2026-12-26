@@ -34,7 +34,7 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendsInside, MaskLog, SharedMasks, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
@@ -253,6 +253,8 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        symbol_blends: Default::default(),
+        blend_search: Default::default(),
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -601,6 +603,11 @@ struct Writer<'a> {
     /// What [`Writer::blends_of`] found in each container it looked at, by address. The container is
     /// kept with it, so no other one takes the address.
     blends_inside: std::cell::RefCell<HashMap<usize, (Arc<Node>, BlendsInside)>>,
+    /// What [`Writer::symbol_blends`] found in the art of each symbol it looked at, with the overrides
+    /// on it.
+    symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
+    /// The search of symbol art under way ([`Writer::search_symbol_art`]).
+    blend_search: std::cell::RefCell<Option<BlendSearch>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
