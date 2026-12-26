@@ -703,7 +703,8 @@ pub(crate) fn with_contour_scale_warning(mut result: Value, skipped: &[(u64, &'s
 /// outline that its stroke follows ([`type_outline`](vectorcraft_render::effects::type_outline)).
 fn type_piece(d: &mut Document, n: &Node, t: &TextObject, bounds: kurbo::Rect, run: usize, outline: &kurbo::BezPath) -> Vec<Node> {
     let st = t.runs.get(run).map(|r| r.style.clone()).unwrap_or_else(|| t.first_style());
-    let path = PathData::from_bezpath(&vectorcraft_render::effects::type_outline(outline, st.has_stroke()));
+    let stroked = st.has_stroke() || (n.extras().hidden_text_strokes && st.stroke_width > 0.0);
+    let path = PathData::from_bezpath(&vectorcraft_render::effects::type_outline(outline, stroked));
     if path.is_empty() {
         return vec![];
     }
