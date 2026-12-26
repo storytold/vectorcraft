@@ -1052,7 +1052,7 @@ impl Node {
         if !self.uses_port_frame() || (self.extras().port_frame.is_none() && (xx, yx, xy, yy) == (1.0, 0.0, 0.0, 1.0)) {
             return;
         }
-        let frame = self.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc());
+        let frame = self.extras().port_frame.unwrap_or_else(|| self.box_port_frame());
         let [xx, yx, xy, yy, _, _] = (a * frame).as_coeffs();
         let next = Affine::new([xx, yx, xy, yy, 0.0, 0.0]);
         let mut delta = self.extras().port_segment_delta;
@@ -1064,19 +1064,29 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
-    /// Drop a port frame that is back on the page's axes, within rounding, while the bounding box is square to the
-    /// page: the node has the same ports without it, so a transform and its inverse leave the node as it was. A frame
-    /// under a turned box stays. Call it once the box angle is final, since a node without a frame takes its ports from
-    /// its box.
-    pub fn drop_plain_port_frame(&mut self) {
+    /// Whether the node has a port frame that is, within rounding, the frame of its bounding box. The node has the same
+    /// ports without it until its box turns: ports without a frame turn with the box, and a frame holds them.
+    pub(crate) fn has_plain_port_frame(&self) -> bool {
         const ROUNDING: f64 = 1e-12;
-        if self.bbox_angle != 0.0 || self.extras().port_segment_delta.is_some() {
-            return;
+        self.extras().port_segment_delta.is_none()
+            && self.extras().port_frame.is_some_and(|frame| {
+                let along_box = self.box_port_frame().as_coeffs();
+                frame.as_coeffs().into_iter().zip(along_box).all(|(is, plain)| (is - plain).abs() <= ROUNDING)
+            })
+    }
+
+    /// Set a plain port frame ([`Self::has_plain_port_frame`]) to the frame of the bounding box without its rounding, so
+    /// that a path put back has the ports it had. A transform calls it; code that then sets the box angle calls it again.
+    pub fn settle_port_frame(&mut self) {
+        let along_box = self.box_port_frame();
+        if self.has_plain_port_frame() && self.extras().port_frame != Some(along_box) {
+            self.extras_mut().port_frame = Some(along_box);
         }
-        let Some(frame) = self.extras().port_frame else { return };
-        if frame.as_coeffs().into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(is, plain)| (is - plain).abs() <= ROUNDING) {
-            self.extras_mut().port_frame = None;
-        }
+    }
+
+    /// The frame that a node without a port frame takes its ports from: the axes of its bounding box.
+    pub(crate) fn box_port_frame(&self) -> Affine {
+        crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc()
     }
 
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
@@ -1142,6 +1152,7 @@ impl Node {
         if !self.is_layer() && !sc.keep_box_angle {
             self.bbox_angle = crate::orient::transformed_angle(self.bbox_angle, a);
         }
+        self.settle_port_frame();
         // Type and symbols in perspective keep looking the same, moved by `a`.
         self.transform_projection(a);
         // Refitting an unplaced gradient only reproduces moves and uniform scales.

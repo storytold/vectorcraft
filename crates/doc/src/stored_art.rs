@@ -189,6 +189,40 @@ fn follow_connectors_in(old: &Node, new: &mut Arc<Node>, ids: &std::collections:
     }
 }
 
+/// Gives `new` and the nodes below it whose port frame is plain ([`Node::has_plain_port_frame`]) the frame of their
+/// counterparts in `old`, the same tree before an edit, where that is plain too or absent. Nodes are paired by
+/// position and id. Only the nodes on the way to a change are copied. Returns whether a frame changed.
+fn put_back_plain_port_frames(old: &Arc<Node>, new: &mut Arc<Node>) -> bool {
+    if Arc::ptr_eq(old, new) || old.id != new.id {
+        return false;
+    }
+    let was = old.extras().port_frame;
+    let mut changed = was != new.extras().port_frame && new.has_plain_port_frame() && (was.is_none() || old.has_plain_port_frame());
+    if changed {
+        Arc::make_mut(new).extras_mut().port_frame = was;
+    }
+    if let (Some(was), Some(is)) = (&old.extras().mask, &new.extras().mask) {
+        let mut art = Arc::clone(&is.art);
+        if put_back_plain_port_frames(&was.art, &mut art)
+            && let Some(m) = Arc::make_mut(new).extras_if_any().and_then(|e| e.mask.as_mut())
+        {
+            m.art = art;
+            changed = true;
+        }
+    }
+    for (i, was) in old.children().into_iter().flatten().enumerate() {
+        let Some(is) = new.children().and_then(|c| c.get(i)) else { break };
+        let mut child = Arc::clone(is);
+        if put_back_plain_port_frames(was, &mut child)
+            && let Some(slot) = Arc::make_mut(new).children_mut().and_then(|c| c.get_mut(i))
+        {
+            *slot = child;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// `art` to compare with other art whatever ids the objects of each have: its objects, those of
 /// opacity-mask art included, are numbered by their place, and what names them by id follows
 /// ([`renumber`]), so art still differs when, say, another child is the path of an Objects on Path
@@ -398,6 +432,39 @@ fn take_id(next: &mut u64) -> u64 {
 }
 
 impl Document {
+    /// Whether edits that began with `start` have come back to it in this document. A path or compound path that a
+    /// transform and its inverse put back can have gained a port frame along its bounding box
+    /// ([`crate::NodeExtras::port_frame`]), which leaves its connector ports where they were. Such a frame is not a
+    /// difference on an object that had none in `start`, nor is its rounding on one that had it. Any other frame is
+    /// compared as it is.
+    pub fn is_back_at(&self, start: &Document) -> bool {
+        if self == start {
+            return true;
+        }
+        // The document is copied only when the frames put its art back: a copy takes the lock of every image.
+        let mut put_back = vec![];
+        for (i, (is, was)) in self.art_roots().zip(start.art_roots()).enumerate() {
+            let mut art = Arc::clone(is);
+            if put_back_plain_port_frames(was, &mut art) {
+                if art != *was {
+                    return false;
+                }
+                put_back.push((i, art));
+            }
+        }
+        if put_back.is_empty() {
+            return false;
+        }
+        let mut now = self.clone();
+        let mut put_back = put_back.into_iter().peekable();
+        for (i, root) in now.art_roots_mut().enumerate() {
+            if let Some((_, art)) = put_back.next_if(|(at, _)| *at == i) {
+                *root = art;
+            }
+        }
+        now == *start
+    }
+
     /// The roots of the art kept outside the layers, each with its [`StoredRoot`].
     fn definition_roots(&self) -> impl Iterator<Item = (&Arc<Node>, StoredRoot)> {
         let symbols = self.symbols.iter().enumerate().map(|(i, s)| (&s.art, StoredRoot::Symbol(i)));
@@ -623,6 +690,44 @@ mod tests {
         let mut seen = vec![];
         d.visit_stored(|n, _| seen.push(n.id.0));
         assert_eq!(seen, [d.layers[0].id.0, 10, 11, 12, 13, 14]);
+    }
+
+    /// A port frame along its object's box is no difference on an object that had none at the start, wherever the
+    /// object is stored. The loss of a frame it began with, another frame and any other change are differences.
+    #[test]
+    fn a_document_is_back_at_its_start_but_for_added_plain_port_frames() {
+        use craft_geom::Affine;
+        let frame = |d: &mut Document, id: u64, frame: Option<Affine>| {
+            d.stored_node_mut(NodeId(id)).unwrap().extras_mut().port_frame = frame;
+        };
+        let mut start = doc([12, 13, 14]);
+        start.stored_node_mut(NodeId(12)).unwrap().bbox_angle = 30.0;
+        let along_box = start.stored_node(NodeId(12)).unwrap().0.box_port_frame();
+        assert_ne!(along_box, Affine::IDENTITY);
+        let plain = [(10, Affine::IDENTITY), (11, Affine::IDENTITY), (12, along_box), (13, Affine::IDENTITY), (14, Affine::IDENTITY)];
+        let mut all = start.clone();
+        for (id, plain) in plain {
+            let mut d = start.clone();
+            frame(&mut d, id, Some(plain));
+            assert!(d != start && d.is_back_at(&start), "{id}: a frame along the box");
+            assert!(!start.is_back_at(&d), "{id}: the frame it began with is gone");
+            let framed = d.clone();
+            frame(&mut d, id, Some(plain * Affine::scale(1.0 + 1e-15)));
+            assert!(d.is_back_at(&start), "{id}: within rounding");
+            assert!(d != framed && d.is_back_at(&framed), "{id}: the rounding of a frame it began with");
+            frame(&mut d, id, Some(plain * Affine::scale(2.0)));
+            assert!(!d.is_back_at(&start) && !d.is_back_at(&framed), "{id}: a scaled frame");
+            assert!(!framed.is_back_at(&d), "{id}: a frame along the box in place of the scaled one it began with");
+            frame(&mut d, id, Some(plain * Affine::scale(f64::NAN)));
+            assert!(!d.is_back_at(&start), "{id}: a frame that gives no ports");
+            frame(&mut d, id, Some(plain));
+            d.stored_node_mut(NodeId(id)).unwrap().opacity = 0.5;
+            assert!(!d.is_back_at(&start), "{id}: another change");
+            frame(&mut all, id, Some(plain));
+        }
+        assert!(all.is_back_at(&start), "every object at once");
+        frame(&mut all, 12, Some(Affine::IDENTITY));
+        assert!(!all.is_back_at(&start), "the page's axes are not the axes of a turned box");
     }
 
     #[test]
