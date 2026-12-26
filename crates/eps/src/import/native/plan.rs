@@ -8,8 +8,8 @@ use std::collections::btree_map::Entry;
 
 use super::layers::closed_where_ends_meet;
 use super::slots::{
-    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
-    path_glyph_box, private_use, region_boxes, same_type, word_pieces, words,
+    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, box_with_line, covered, extent, join_pieces,
+    letters, matched_box, path_glyph_box, private_use, region_boxes, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
@@ -22,12 +22,63 @@ pub(super) struct StoryReads<'a> {
     texts: Option<&'a Texts>,
     sizes: BTreeMap<u32, Option<(usize, usize)>>,
     read: BTreeMap<u32, Option<Arc<Story>>>,
+    /// What the notes say about the type made from these stories, in the layers, the opacity masks
+    /// and the symbols together.
+    pub(super) notes: TypeNotes,
+}
+
+/// What [`make_slots`] and [`blank_frame`] changed or left out of the type they made, added up over
+/// every call for a file.
+#[derive(Default)]
+pub(super) struct TypeNotes {
+    /// How many text objects got a taller frame for their first line, and for their last lines.
+    taller: usize,
+    deeper: usize,
+    tabs_left_out: bool,
+    kinsoku_left_out: bool,
+    mojikumi_left_out: bool,
+}
+
+impl TypeNotes {
+    /// Counts the paragraph settings left out of `story`, which a text object has just been made from
+    /// (making it can leave out more tab stops, see [`Story::tabs_left_out`]).
+    fn left_out_of(&mut self, story: &Story) {
+        self.tabs_left_out |= story.tabs_left_out();
+        self.kinsoku_left_out |= story.kinsoku_sets_left_out();
+        self.mojikumi_left_out |= story.mojikumi_sets_left_out();
+    }
+
+    /// Adds the notes to `warn`, each once for the file, with the whole count.
+    pub(super) fn add_to(&self, warn: &mut Vec<String>) {
+        if self.taller > 0 {
+            warn.push(format!(
+                "area type in frames too short for a line of the font it shows in got taller frames ({}): their type wouldn't show otherwise",
+                self.taller
+            ));
+        }
+        if self.deeper > 0 {
+            warn.push(format!(
+                "area type whose last lines the file sets in frames too short for them here got taller frames ({}): those lines wouldn't show otherwise",
+                self.deeper
+            ));
+        }
+        for (left_out, note) in [
+            (self.tabs_left_out, crate::import::ate::TABS_LEFT_OUT),
+            (self.kinsoku_left_out, crate::import::ate::KINSOKU_SETS_LEFT_OUT),
+            (self.mojikumi_left_out, crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
+        ] {
+            // Legacy text has the same note on its tab stops.
+            if left_out && !warn.iter().any(|w| w == note) {
+                warn.push(note.into());
+            }
+        }
+    }
 }
 
 impl<'a> StoryReads<'a> {
     /// The stories of `texts`: none without a text document.
     pub(super) fn of(texts: Option<&'a Texts>) -> Self {
-        Self { texts, sizes: BTreeMap::new(), read: BTreeMap::new() }
+        Self { texts, sizes: BTreeMap::new(), read: BTreeMap::new(), notes: TypeNotes::default() }
     }
 
     /// Stories of these `sizes`, by their numbers, none of which can be read.
@@ -43,8 +94,8 @@ impl<'a> StoryReads<'a> {
     }
 
     /// The sizes of the stories `infos` name, added up for each slot.
-    pub(super) fn size_of_all(&mut self, infos: &[SlotInfo]) -> usize {
-        infos.iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
+    pub(super) fn size_of_all<'i>(&mut self, infos: impl IntoIterator<Item = &'i SlotInfo>) -> usize {
+        infos.into_iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
     }
 
     /// The story each of `infos` names, where the text document makes it.
@@ -180,16 +231,16 @@ fn redrawn_from_elsewhere(frame: &craft_geom::PathData, own: &craft_geom::PathDa
 
 /// Each of `infos`' slots' type made from the file's text document, once: `None` where the text
 /// document can't make it (no story, a frame of a kind it doesn't read, type with no size, no text).
+/// What the notes say about that type is added to `notes`.
 pub(super) fn make_slots(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
     template: Option<(f64, f64)>,
     to_doc: Affine,
-    warn: &mut Vec<String>,
+    notes: &mut TypeNotes,
     mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
-    let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out, mut mojikumi_left_out) = (0, 0, false, false, false);
-    let made = infos
+    infos
         .iter()
         .enumerate()
         .map(|(k, info)| {
@@ -200,47 +251,27 @@ pub(super) fn make_slots(
                 NodeKind::Text(text) => bind_fonts(text),
                 _ => false,
             };
-            tabs_left_out |= story.tabs_left_out();
-            kinsoku_left_out |= story.kinsoku_sets_left_out();
-            mojikumi_left_out |= story.mojikumi_sets_left_out();
+            notes.left_out_of(story);
             let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind {
-                taller += usize::from(story.fit_first_line(text));
-                deeper += usize::from(story.fit_last_lines(text));
+                notes.taller += usize::from(story.fit_first_line(text));
+                notes.deeper += usize::from(story.fit_last_lines(text));
                 if bound {
                     crate::import::file_fonts::remeasure(text);
                 }
             }
             Some((Box::new(node), region))
         })
-        .collect();
-    if taller > 0 {
-        warn.push(format!(
-            "area type in frames too short for a line of the font it shows in got taller frames ({taller}): their type wouldn't show otherwise"
-        ));
-    }
-    if deeper > 0 {
-        warn.push(format!(
-            "area type whose last lines the file sets in frames too short for them here got taller frames ({deeper}): those lines wouldn't show otherwise"
-        ));
-    }
-    if tabs_left_out {
-        warn.push(crate::import::ate::TABS_LEFT_OUT.into());
-    }
-    if kinsoku_left_out {
-        warn.push(crate::import::ate::KINSOKU_SETS_LEFT_OUT.into());
-    }
-    if mojikumi_left_out {
-        warn.push(crate::import::ate::MOJIKUMI_SETS_LEFT_OUT.into());
-    }
-    made
+        .collect()
 }
 
 /// The empty text object a slot of a blank story in an area frame or on a path comes in as, placed
 /// as [`make_slots`] places made type: its frame or path, the object's own where it has one
-/// ([`Story::blank_frame_node`]). `None` for any other slot.
-pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine) -> Option<Made> {
+/// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
+/// are added to `notes`, as made type's are.
+pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
     let node = story.blank_frame_node(NodeId(0), info.frame, template, to_doc)?;
+    notes.left_out_of(story);
     let (node, region) = placed(info, story, node, template, to_doc);
     Some((Box::new(node), region))
 }
@@ -826,7 +857,7 @@ pub(super) fn made_only(
 /// Keep the outlines of the retained pieces of a page text object, in painting order. The page
 /// can draw a stroke before or after its text. Between two pieces, use the neighboring piece
 /// whose bounds hold the stroke, as in `text_objects`. If neither or both hold it, keep the stroke
-/// if any piece of the object is kept.
+/// if any piece of the object is kept. A fill and its outlined line go together ([`box_with_line`]).
 fn with_type_outlines(object: &[Arc<Node>], kept: &[bool]) -> Vec<Arc<Node>> {
     let mut text = object
         .iter()
@@ -841,7 +872,7 @@ fn with_type_outlines(object: &[Arc<Node>], kept: &[bool]) -> Vec<Arc<Node>> {
             before = text.next();
             kept[k]
         } else {
-            let bounds = n.visual_bounds();
+            let bounds = box_with_line(object, k, |n| n.visual_bounds());
             let holds = |(_, around): &(usize, Option<Rect>)| {
                 around.zip(bounds).is_some_and(|(a, b)| b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1)
             };
@@ -3913,6 +3944,28 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 mod tests {
     use super::*;
 
+    /// The notes on made type come in one order, each with its whole count, and a note the file
+    /// already has from its legacy text isn't added again. Without anything to say there are none.
+    #[test]
+    fn the_notes_on_made_type_are_added_once() {
+        use crate::import::ate::{KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT, TABS_LEFT_OUT};
+        let mut warn = vec![TABS_LEFT_OUT.to_string()];
+        TypeNotes::default().add_to(&mut warn);
+        assert_eq!(warn, [TABS_LEFT_OUT]);
+        let notes = TypeNotes { taller: 3, deeper: 1, tabs_left_out: true, kinsoku_left_out: true, mojikumi_left_out: true };
+        notes.add_to(&mut warn);
+        assert_eq!(
+            warn,
+            [
+                TABS_LEFT_OUT,
+                "area type in frames too short for a line of the font it shows in got taller frames (3): their type wouldn't show otherwise",
+                "area type whose last lines the file sets in frames too short for them here got taller frames (1): those lines wouldn't show otherwise",
+                KINSOKU_SETS_LEFT_OUT,
+                MOJIKUMI_SETS_LEFT_OUT,
+            ]
+        );
+    }
+
     /// An own path that starts at the frame's start anchor is not one redrawn from elsewhere, even
     /// when the frame's first segments are too short to be compared: the start is the paths' own
     /// first anchor, not the first one left after those segments. The same path reversed from
@@ -4549,6 +4602,36 @@ mod tests {
             boxes.push(Some(parts));
         }
         compare_page_type(&mut content, &mut boxes, shown, Some(&infos)).unwrap()
+    }
+
+    /// A fill and its outlined line between two pieces of type are kept together: here the line
+    /// reaches out of both pieces, and the fill alone is by the first one.
+    #[test]
+    fn a_fill_is_kept_with_its_outlined_line_between_pieces_of_type() {
+        use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
+        let piece = |id: u64, r: Rect| {
+            let mut piece = text(id, "TOP");
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            (t.xf, t.kind) = (Affine::IDENTITY, TextKind::Area { frame: craft_geom::shapes::rectangle(r) });
+            Arc::new(piece)
+        };
+        let art = |id: u64, name: &str, r: Rect| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default());
+            n.name = Some(name.into());
+            Arc::new(n)
+        };
+        let object = [
+            piece(1, Rect::new(0.0, 0.0, 20.0, 10.0)),
+            art(2, STROKED_FILL, Rect::new(5.0, 2.0, 15.0, 8.0)),
+            art(3, LINE_OUTLINE, Rect::new(-8.0, -11.0, 28.0, 21.0)),
+            piece(4, Rect::new(40.0, 0.0, 60.0, 10.0)),
+        ];
+        let kept = |first: bool, second: bool| {
+            let parts = with_type_outlines(&object, &[first, false, false, second]);
+            parts.iter().map(|n| n.id.0).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(false, true), [2, 3, 4]);
+        assert_eq!(kept(true, false), [1, 2, 3]);
     }
 
     #[test]

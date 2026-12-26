@@ -14,7 +14,6 @@ use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::text::NumberField;
 use egui::Ui;
-use serde_json::json;
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeKind};
 
 use crate::VectorcraftApp;
@@ -149,19 +148,20 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(kind), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner;
     if let Some(Some(kind)) = chosen {
-        panels::set_picked_corners(app, &picked, json!({"kind": kind}));
+        panels::set_picked_kind(app, &picked, kind);
     }
     let lengths = crate::canvas::general_lengths(app);
     let target = panels::corner_target(app, &picked.corners);
-    let mut edit = None;
+    let mut radius = None;
     Field::new(tl!("Corner Radius")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui).edit);
+            radius = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui));
             panels::corners_link(app, ui);
         });
     });
-    if let Some(edit) = edit {
-        panels::apply_picked_radius(app, &picked, &edit);
+    if let Some(radius) = radius {
+        panels::apply_picked_radius(app, &picked, &radius.edit);
+        panels::note_radius_draft(app, radius.edit.response.id, radius.invalid);
     }
 }
 

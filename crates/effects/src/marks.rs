@@ -25,9 +25,13 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
     let marks = TrimMarks::of(style).group(bounds, &mut || n.id);
     let mut object = n.clone();
     object.appearance.effects.retain(|e| e.id != CROP_MARKS);
-    // The group takes over the object's identity, transparency, mask and link.
+    // The group takes over the object's identity, hidden state, lock, transparency, mask and link:
+    // shown or unlocked again, so are the object and its marks. A layer in it keeps its lock, which
+    // the exporters read on layers alone.
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
+    object.visible = true;
+    object.locked &= object.is_layer();
     g.name = object.name.take();
     g.opacity = std::mem::replace(&mut object.opacity, 1.0);
     g.blend = std::mem::take(&mut object.blend);
@@ -71,6 +75,26 @@ mod tests {
         n.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
         let b2 = crop_marks_art(&n).unwrap().visual_bounds().unwrap();
         assert!((b2.x0 - b.x0 - 40.0).abs() < 1e-6);
+        // Hidden and locked, the group alone is.
+        (n.visible, n.locked) = (false, true);
+        let art = crop_marks_art(&n).unwrap();
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
+        assert_eq!([art.visible, object.visible, marks.visible], [false, true, true]);
+        assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
+    }
+
+    /// A locked layer stays locked in the group with its marks.
+    #[test]
+    fn a_locked_layer_keeps_its_lock_among_its_marks() {
+        let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default_art());
+        let mut layer = Node::layer(NodeId(7), "Locked", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = vec![Arc::new(square)];
+        layer.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+        layer.locked = true;
+        let art = crop_marks_art(&layer).unwrap();
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
+        assert!(object.is_layer());
+        assert_eq!([art.locked, object.locked, marks.locked], [true, true, false]);
     }
 
     /// The unlinked mask of a graph's copy of a design moves with the graph when the copy has become

@@ -60,8 +60,11 @@ fn source(text: &str) -> Value {
 #[ignore = "cargo xtask scripts --pass-rate runs it once for each script"]
 fn row() {
     let (Some(script), Some(folder), Some(work)) = (
+        // test-lint: allow env-gate-unset cargo xtask scripts --pass-rate sets it for each script it starts
         std::env::var_os("VECTORCRAFT_SCRIPT_CORPUS_ROW"),
+        // test-lint: allow env-gate-unset cargo xtask scripts --pass-rate sets it for each script it starts
         std::env::var_os("VECTORCRAFT_SCRIPT_CORPUS_SOURCE"),
+        // test-lint: allow env-gate-unset cargo xtask scripts --pass-rate sets it for each script it starts
         std::env::var_os("VECTORCRAFT_SCRIPT_CORPUS_WORK"),
     ) else {
         println!("skipped: run by cargo xtask scripts --pass-rate");

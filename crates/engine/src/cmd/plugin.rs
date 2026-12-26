@@ -50,6 +50,9 @@
 //! among them it may change: type's runs and paragraph styles, an image's transform and opacity,
 //! an instance's symbol and transform, and each one's name ([`objects::decode_output_writing`]).
 //!
+//! The paths and compound paths a filter or a panel is given come with the anchors and segments
+//! picked on them with Direct Selection ([`objects::encode_input_picked`]).
+//!
 //! A filter, or a live effect's command, whose manifest lists `context` (plug-in API level 3) is
 //! also given the parts of the active document it names in `_context.document`, whether or not
 //! anything is selected: the settings, artboards, layers and swatches, as plain values
@@ -64,6 +67,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
@@ -73,7 +77,10 @@ use vectorcraft_plugins::permissions::{self, Grant, GrantToken, Permission};
 use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
+mod mapped_art;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
+use mapped_art::GivenSymbols;
+pub(crate) use mapped_art::MappedArt;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
@@ -235,13 +242,20 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// The symbols that the 3D effects of those objects name as the plug-in is given them: a command
+    /// it calls may rename one before its output is applied.
+    given_symbols: GivenSymbols,
+    /// The settings of the gradients of those objects as the plug-in is given them: a command it
+    /// calls may replace a gradient before its output, which may return it, is applied.
+    given_gradients: GivenGradients,
     /// Objects whose editability depends on retaining newly drawn art on locked artboards.
     locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
     /// must return each one as `input` gives it. These are their places in `input`.
     read_only: objects::ReadOnlySpans,
     parent: Option<NodeId>,
-    /// The document it was made from, and that document's revision then.
+    /// The document it was made from, and that document's revision then, which a change of its
+    /// selection moves on too.
     document: (u64, u64),
     scope: InputScope,
     active_layer: Option<NodeId>,
@@ -453,14 +467,15 @@ impl FilterRun {
             charged = (given.items as u64).saturating_mul(context::CONTEXT_FUEL_PER_ITEM);
         }
         let params = serde_json::to_vec(&params).map_err(|e| bad(c, e.to_string()))?;
-        // The input and the parameters may use half the plug-in's memory together.
-        let capacity = (plugin.limits().max_memory_bytes / 2).min(i32::MAX as usize).saturating_sub(params.len());
-        let (input, read_only) = objects::encode_input_with(&st.doc, &inputs, &kinds, capacity).map_err(|error| match error {
-            vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
-                err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
-            }
-            other => err(other),
-        })?;
+        // The input and the parameters share what a run takes.
+        let capacity = plugin.max_input_bytes().saturating_sub(params.len());
+        let (input, read_only) =
+            objects::encode_input_picked(&st.doc, &inputs, &kinds, Some(&st.selection), capacity).map_err(|error| match error {
+                vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
+                    err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
+                }
+                other => err(other),
+            })?;
         if !scope.is_selection() && !plugin.takes(input.len().saturating_add(params.len())) {
             return Err(err(vectorcraft_plugins::Error::Limit(scope.too_large().into())));
         }
@@ -470,12 +485,16 @@ impl FilterRun {
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
+        let given_symbols = GivenSymbols::of(&st.doc, inputs.iter().filter_map(|id| st.doc.node(*id)));
+        let given_gradients = GivenGradients::of_objects(inputs.iter().filter_map(|id| st.doc.node(*id)));
         Ok(FilterRun {
             plugin,
             command,
             input,
             params,
             inputs,
+            given_symbols,
+            given_gradients,
             locked_new_art,
             read_only,
             parent,
@@ -508,8 +527,10 @@ impl FilterRun {
         self.document.0
     }
 
-    /// Does it still apply: is the active document the one it was made from, unchanged since, and
-    /// the plug-in still installed as it was?
+    /// Does it still apply: is the active document the one it was made from, it and its selection
+    /// (the picked anchors and segments included) unchanged since, and the plug-in still installed
+    /// as it was? An edit the active tool computes on another thread is not in the document yet:
+    /// apply it first ([`Session::finish_tool_edit`]).
     pub fn current(&self, s: &Session) -> bool {
         let installed = registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial());
         installed
@@ -567,7 +588,7 @@ impl FilterRun {
         let may = r.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
         let job = r.job();
-        s.plugin_calling = Some(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx });
+        s.plugin_calling = Some(Box::new(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx }));
         Ok(job)
     }
 
@@ -594,17 +615,18 @@ impl FilterRun {
     }
 
     /// Runs the plug-in in `s`, making the command calls it asks for on the active document
-    /// ([`super::plugin_call::call`]) → its output.
-    fn run_calling(&self, s: &mut Session) -> Result<Vec<u8>> {
+    /// ([`GivenSymbols::call`]) → its output.
+    fn run_calling(&mut self, s: &mut Session) -> Result<Vec<u8>> {
         let may = self.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
-        let mut bridge = |id: &str, args: &Value| super::plugin_call::call(s, &calls, id, args);
+        let given = &mut self.given_symbols;
+        let mut bridge = |id: &str, args: &Value| given.call(s, &calls, id, args);
         self.plugin.run_picked(&self.input, &self.params, &self.limits, self.files.as_ref(), Some(&mut bridge)).0.map_err(err)
     }
 
     /// Runs a plug-in that calls commands and applies its output: the calls and the output are one
     /// undo step, and a run that fails changes nothing ([`super::plugin_call::transaction`]).
-    fn run_with_calls(self, s: &mut Session) -> Result<Value> {
+    fn run_with_calls(mut self, s: &mut Session) -> Result<Value> {
         let label = self.label();
         super::plugin_call::transaction(s, &label, |s| {
             let output = self.run_calling(s)?;
@@ -635,7 +657,9 @@ impl FilterRun {
     /// it keeps with the document from now on. An output its permissions don't allow, and one that
     /// changes or leaves out a read-only object it was given, is refused, and the document stays as
     /// it was. An output that changes neither the objects nor the kept data records no undo step and
-    /// leaves the document unmodified; its objects are still selected.
+    /// leaves the document unmodified; its objects are still selected. Either way the anchors and
+    /// segments picked on them stay picked where the output kept their numbers
+    /// ([`vectorcraft_doc::Selection::set_keeping_picks`]), so the next run is given them again.
     fn finish(self, s: &mut Session, output: &[u8]) -> Result<Value> {
         let m = self.plugin.manifest();
         let may = m.permissions();
@@ -665,10 +689,13 @@ impl FilterRun {
         }
         let data = out.document_data;
         // The output applied to `now`, with the checks that refuse it.
-        let build = |now: &Document, objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+        let build = |now: &Document, mut objects: Vec<objects::OutObject>| -> Result<(Document, Vec<NodeId>)> {
+            self.given_symbols.follow_renames(now, &mut objects);
             let mut d = now.clone();
             let before = (!may_write).then(|| d.layers.clone());
-            let ids = objects::apply_output(&mut d, &inputs, objects, parent, &admit_effects).map_err(err)?;
+            let art = self.given_symbols.mapped_art();
+            let admit = |d: &Document, fx: &[Effect], n: &Node| admit_effects("plugin.run", &art, d, fx, n);
+            let ids = objects::apply_output_given(&mut d, &inputs, &self.given_gradients, objects, parent, &admit).map_err(err)?;
             if before.is_some_and(|b| b != d.layers) {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
@@ -706,7 +733,7 @@ impl FilterRun {
         if same_art(&d.layers, &now.layers) && d.plugin_data(&m.id) == now.plugin_data(&m.id) {
             let st = s.doc()?;
             let mut sel = st.selection.clone();
-            sel.set(selectable(&st.doc));
+            sel.set_keeping_picks(selectable(&st.doc), &st.doc, &st.doc);
             if sel != st.selection {
                 s.select(|_, selection| *selection = sel)?;
             }
@@ -714,8 +741,8 @@ impl FilterRun {
             // The document is shared with `now` no longer, so `s.edit` does not copy it again.
             drop(now);
             s.edit(&label, |doc, sel| {
+                sel.set_keeping_picks(selectable(&d), doc, &d);
                 *doc = d;
-                sel.set(selectable(doc));
                 Ok(())
             })?;
         }
@@ -895,7 +922,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Value::Null),
     };
     let objects = s.active().zip(targets.as_deref()).map(|(st, ids)| (&*st.doc, ids));
-    let answer = panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, document_data }).map_err(err)?;
+    let selection = s.active().map(|st| &st.selection);
+    let answer =
+        panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, selection, document_data }).map_err(err)?;
     // Commands that select would send the panel another selection event, and so on.
     if event == panel::Event::Selection && !answer.commands.is_empty() {
         return Err(bad(C, format!("{} may not run commands in answer to a selection event: they could change the selection again", m.name)));
@@ -967,7 +996,7 @@ fn end_held(s: &mut Session, c: &str, p: &Value, handed: &mut Option<HandedIn>) 
         s.plugin_calling = Some(held);
         return Some(Err(EngineError::PluginBusy));
     };
-    let Calling { cmd, run, calls, tx, .. } = held;
+    let Calling { cmd, run, calls, tx, .. } = *held;
     // A panic applying the output still ends the run, so what its calls did is undone.
     let r = if calls.kept(s) {
         crate::guard::catch_panic(|| run.finish(s, &h.output)).unwrap_or_else(|msg| Err(EngineError::Internal { cmd, msg }))
@@ -1449,13 +1478,12 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// counted), which must fit it, and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
 /// can't have the host read one.
-fn admit_effects(fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
-    admit_effects_for("plugin.run", fx, n)
-}
-
-/// [`admit_effects`] for command `cmd`, which bad parameters name: `plugin.run`, or `document.open`
-/// for the objects an importer plug-in returns.
-pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
+///
+/// The symbols a 3D effect's graphics and Map Art name are those of `doc`, the document the object
+/// goes into: each has to be there, unless the art `art` was made from already names it
+/// ([`MappedArt::missing`]), and the art of a visible effect's symbols has to fit the limits, those
+/// of `art` over the whole output included. Bad parameters name command `cmd`.
+pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Effect], n: &Node) -> std::result::Result<Vec<Effect>, String> {
     use vectorcraft_render::effects;
     let mut out = Vec::with_capacity(fx.len());
     for (j, e) in fx.iter().enumerate() {
@@ -1479,7 +1507,15 @@ pub(crate) fn admit_effects_for(cmd: &str, fx: &[Effect], n: &Node) -> std::resu
         }
         let mut admitted = effects::new_effect(&e.id, &params).ok_or_else(|| refuse("no such effect".into()))?;
         if effects::is_three_d(&e.id) {
-            effects::validate_three_d(n, &e.id, &admitted.params).map_err(refuse)?;
+            // A hidden effect draws nothing: its symbols' art is not read, only looked up.
+            let named = mapped_art::names(&admitted.params);
+            let reads = e.visible && !named.is_empty();
+            let before = effects::graphics_work();
+            effects::validate_three_d_in(reads.then_some(doc), n, &e.id, &admitted.params).map_err(refuse)?;
+            art.charge(effects::graphics_work().saturating_sub(before)).map_err(refuse)?;
+            if let Some(name) = art.missing(doc, &named) {
+                return Err(refuse(format!("no symbol named `{name}`")));
+            }
         }
         admitted.visible = e.visible;
         out.push(admitted);
@@ -1658,7 +1694,7 @@ impl Session {
     /// for, as a call of that run on the page makes it → its result, or why it didn't run. With no
     /// such run, nothing runs.
     pub fn plugin_call(&mut self, id: &str, args: &Value) -> std::result::Result<Value, vectorcraft_plugins::host::CallFailure> {
-        let Some(c) = self.plugin_calling.take() else {
+        let Some(mut c) = self.plugin_calling.take() else {
             return Err(vectorcraft_plugins::host::CallFailure {
                 code: vectorcraft_plugins::host::CALL_NO_CONTEXT,
                 why: EngineError::Cancelled.to_string(),
@@ -1667,7 +1703,7 @@ impl Session {
         // As a step of `plugin.run`: not journaled on its own, and a panic fails the call.
         let depth = self.depth;
         self.depth += 1;
-        let r = crate::guard::catch_panic(|| super::plugin_call::call(self, &c.calls, id, args));
+        let r = crate::guard::catch_panic(|| c.run.given_symbols.call(self, &c.calls, id, args));
         self.depth = depth;
         self.plugin_calling = Some(c);
         r.unwrap_or_else(|msg| {
