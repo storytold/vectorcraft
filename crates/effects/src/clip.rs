@@ -84,7 +84,9 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
     }
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
     let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);
-    let hooks = ClipHooks { text: Some(&outline_text), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
+    // The type in a live object keeps its strokes' widths for an Outline Stroke effect.
+    let text = crate::reshape::clipping_glyph_region;
+    let hooks = ClipHooks { text: Some(&text), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     Some(applied.as_ref().unwrap_or(clip).clip_outline_with(hooks, &unite, &intersect))
 }
 
@@ -574,9 +576,11 @@ fn charge_expansion(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
 
 /// Charge to `reserve` the art that the Pathfinder operation or compound shape of `n` generates from
 /// its members ([`members_cut`]). The operation leaves out hidden ones, except those of a group with
-/// effects, fills or strokes of its own, whose bounds take them in. `false` after a refusal.
+/// effects, fills or strokes of its own, whose bounds take them in, and the shapes that a Shaper group
+/// keeps as its first member. `false` after a refusal.
 fn charge_operands(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
-    n.children().into_iter().flatten().filter(|c| c.visible).all(|c| {
+    let kept = usize::from(!n.clips() && n.extras().shaper.is_some());
+    n.children().into_iter().flatten().skip(kept).filter(|c| c.visible).all(|c| {
         let container = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         let plain = container && c.appearance.effects.is_empty() && c.appearance.items.is_empty();
         if plain { charge_operands(c, reserve) } else { charge_expansion(c, reserve) }
@@ -784,7 +788,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
     }
     // As with painted type, reshape its flat glyphs before projecting the result.
     let outline = |m: &Node| {
-        if matches!(cur.kind, NodeKind::Text(_)) { flat_clip_glyphs(m, None) } else { outline_text(m) }
+        if matches!(cur.kind, NodeKind::Text(_)) { flat_clip_glyphs(m, None) } else { crate::reshape::clipping_glyph_region(m) }
     };
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
     let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);

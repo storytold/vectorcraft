@@ -653,6 +653,52 @@ fn a_placed_document_clips_by_its_frame_in_the_reserved_region() {
     }
 }
 
+/// An Outline Stroke effect without a width takes the 2 pt width of the characters' strokes where the
+/// type is in a clipping envelope too.
+#[test]
+fn outline_stroke_on_type_in_a_clipping_envelope_takes_its_stroke_width() {
+    let region = |params: Value| {
+        let mut text = painted_type(3, true, true);
+        text.appearance.effects.push(fx("path.outlineStroke", params));
+        let mut envelope = arched_square(4, Appearance::default());
+        *envelope.children_mut().unwrap() = vec![Arc::new(text)];
+        extent(&envelope)
+    };
+    let own = region(json!({}));
+    assert_extent(own, region(json!({"width": 2})), "the width of the strokes");
+    assert!(own.1 > region(json!({"width": 1})).1 + 10.0, "wider than strokes of 1 pt: {own:?}");
+}
+
+/// The shapes that a Shaper group keeps take no part in its Pathfinder effect, so the art they
+/// generate is not charged.
+#[test]
+fn a_pathfinder_effect_does_not_charge_the_shapes_a_shaper_group_keeps() {
+    let square = || Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default_art()));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![square()], 120.0, 120.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (20, 20);
+    let kept = Node::group(NodeId(4), vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(spec)))]);
+    let charge = |shaper: bool, nested: bool| {
+        let mut group = Node::group(NodeId(5), vec![Arc::new(kept.clone()), square()]);
+        group.extras_mut().shaper = shaper.then(Box::default);
+        if nested {
+            group = Node::group(NodeId(6), vec![Arc::new(group)]);
+        }
+        group.appearance.effects.push(fx("pathfinder.add", json!({})));
+        let charged = std::cell::Cell::new(0_usize);
+        let reserve = |nodes: usize| {
+            charged.set(charged.get() + nodes);
+            true
+        };
+        assert!(crate::clip::clip_outline_reserving(&group, Some(&reserve)).is_some());
+        charged.get()
+    };
+    for nested in [false, true] {
+        assert!(charge(false, nested) >= 400, "nested {nested}: the copies in another group");
+        assert!(charge(true, nested) < 400, "nested {nested}: the copies in the shapes that are kept");
+    }
+}
+
 /// The patches of a gradient mesh whose effect applies before an envelope bends it are charged too.
 #[test]
 fn a_mesh_baked_before_its_clipping_envelope_is_charged() {
