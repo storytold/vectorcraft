@@ -171,7 +171,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
     let fx = &n.appearance.effects[at];
     let opts = VectorBevel::from_params(&fx.params);
-    let before_geom: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect();
+    let before_refs: Vec<&Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
     let after_refs: Vec<&Effect> = n.appearance.effects[at + 1..].iter().filter(|e| e.visible && crate::is_geometry(&e.id)).collect();
     let after_non_geom: Vec<Effect> =
         n.appearance.effects[at + 1..].iter().filter(|e| e.visible && e.id != VECTOR_BEVEL && !crate::is_geometry(&e.id)).cloned().collect();
@@ -181,81 +181,84 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
 
     let mut is_clip = false;
     let mut children = Vec::new();
-    match &base_node.kind {
-        NodeKind::Path { path, rule, .. } => {
-            let color = base_fill_color(d, &base_node);
-            let geom = if before_geom.is_empty() {
-                path.clone()
-            } else {
-                let bounds = path.bounds().unwrap_or_default();
-                let ctx = source_geom_ctx(&base_node, *rule);
-                crate::apply_geometry_with(&before_geom, path, bounds, &ctx)
-            };
-            let mut cap_source = base_node.clone();
-            if let NodeKind::Path { path: cp, .. } = &mut cap_source.kind {
-                *cp = geom.clone();
-            }
-            children = build_bevel_nodes(&cap_source, &geom, *rule, color, &opts);
+    if matches!(base_node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        if !before_refs.is_empty() {
+            crate::reshape::reshape_leaves(&mut base_node, &before_refs, &n.appearance.effects, Some(d));
         }
-        NodeKind::Compound { children: kids, rule, .. } => {
-            let mut merged = PathData::new(vec![]);
-            for kid in kids {
-                if let NodeKind::Path { path, .. } = &kid.kind {
-                    merged.subpaths.extend(path.subpaths.clone());
-                }
-            }
-            let color = base_fill_color(d, &base_node);
-            let geom = if before_geom.is_empty() {
-                merged
-            } else {
-                let bounds = merged.bounds().unwrap_or_default();
-                let ctx = source_geom_ctx(&base_node, *rule);
-                crate::apply_geometry_with(&before_geom, &merged, bounds, &ctx)
-            };
-            let mut cap_source = solid_node(NodeId(0), geom.clone(), *rule, color);
-            cap_source.appearance = base_node.appearance.clone();
-            children = build_bevel_nodes(&cap_source, &geom, *rule, color, &opts);
-        }
-        NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } => {
+        if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {
             is_clip = *clip;
             for (idx, kid) in kids.iter().enumerate() {
-                if is_clip && idx == 0 {
+                if (is_clip && idx == 0) || !kid.visible {
                     children.push(Arc::clone(kid));
                     continue;
                 }
-                if !kid.visible {
-                    continue;
-                }
                 let mut sub = (**kid).clone();
-                sub.appearance.effects.extend(before_geom.iter().cloned());
                 sub.appearance.effects.push(fx.clone());
                 if let Some(art) = vector_bevel_art(d, &sub) {
                     children.push(Arc::new(art));
                 }
             }
         }
-        _ => {
-            if let Some(outlined) = crate::outline_art(Some(d), &base_node, None) {
-                let mut sub = outlined;
-                sub.appearance.effects.extend(before_geom);
-                sub.appearance.effects.push(fx.clone());
-                sub.appearance.effects.extend(after_refs.iter().map(|e| (*e).clone()));
-                if let Some(mut art) = vector_bevel_art(d, &sub) {
-                    art.id = n.id;
-                    art.opacity = n.opacity;
-                    art.blend = n.blend;
-                    art.visible = n.visible;
-                    art.locked = n.locked;
-                    art.isolate = n.isolate;
-                    art.knockout = n.knockout;
-                    art.knockout_shape = n.knockout_shape;
-                    art.name = n.name.clone();
-                    art.extras_mut().mask = n.extras().mask.clone();
-                    art.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
-                    return Some(art);
+    } else {
+        let before_geom: Vec<Effect> = before_refs.iter().map(|e| (*e).clone()).collect();
+        match &base_node.kind {
+            NodeKind::Path { path, rule, .. } => {
+                let color = base_fill_color(d, &base_node);
+                let geom = if before_geom.is_empty() {
+                    path.clone()
+                } else {
+                    let bounds = path.bounds().unwrap_or_default();
+                    let ctx = source_geom_ctx(&base_node, *rule);
+                    crate::apply_geometry_with(&before_geom, path, bounds, &ctx)
+                };
+                let mut cap_source = base_node.clone();
+                if let NodeKind::Path { path: cp, .. } = &mut cap_source.kind {
+                    *cp = geom.clone();
                 }
+                children = build_bevel_nodes(&cap_source, &geom, *rule, color, &opts);
             }
-            return None;
+            NodeKind::Compound { children: kids, rule, .. } => {
+                let mut merged = PathData::new(vec![]);
+                for kid in kids {
+                    if let NodeKind::Path { path, .. } = &kid.kind {
+                        merged.subpaths.extend(path.subpaths.clone());
+                    }
+                }
+                let color = base_fill_color(d, &base_node);
+                let geom = if before_geom.is_empty() {
+                    merged
+                } else {
+                    let bounds = merged.bounds().unwrap_or_default();
+                    let ctx = source_geom_ctx(&base_node, *rule);
+                    crate::apply_geometry_with(&before_geom, &merged, bounds, &ctx)
+                };
+                let mut cap_source = solid_node(NodeId(0), geom.clone(), *rule, color);
+                cap_source.appearance = base_node.appearance.clone();
+                children = build_bevel_nodes(&cap_source, &geom, *rule, color, &opts);
+            }
+            _ => {
+                if let Some(outlined) = crate::outline_art(Some(d), &base_node, None) {
+                    let mut sub = outlined;
+                    sub.appearance.effects.extend(before_geom);
+                    sub.appearance.effects.push(fx.clone());
+                    sub.appearance.effects.extend(after_refs.iter().map(|e| (*e).clone()));
+                    if let Some(mut art) = vector_bevel_art(d, &sub) {
+                        art.id = n.id;
+                        art.opacity = n.opacity;
+                        art.blend = n.blend;
+                        art.visible = n.visible;
+                        art.locked = n.locked;
+                        art.isolate = n.isolate;
+                        art.knockout = n.knockout;
+                        art.knockout_shape = n.knockout_shape;
+                        art.name = n.name.clone();
+                        art.extras_mut().mask = n.extras().mask.clone();
+                        art.appearance.effects = before_raster.into_iter().chain(after_non_geom).collect();
+                        return Some(art);
+                    }
+                }
+                return None;
+            }
         }
     }
     if children.is_empty() {
@@ -473,13 +476,7 @@ fn push_corner_wedge(
         return;
     }
     let a0 = n0.y.atan2(n0.x);
-    let mut da = n1.y.atan2(n1.x) - a0;
-    while da > PI {
-        da -= TAU;
-    }
-    while da < -PI {
-        da += TAU;
-    }
+    let da = (n1.y.atan2(n1.x) - a0 + PI).rem_euclid(TAU) - PI;
     let v = poly.verts[idx];
     let segs = match opts.join {
         Join::Round => ((da.abs() / (PI / 12.0)).ceil() as usize).clamp(2, 12),
@@ -958,5 +955,41 @@ mod tests {
         let art = vector_bevel_art(&doc, &group).expect("offset+bevel group");
         let b = art.visual_bounds().expect("bounds");
         assert!(b.x0 <= 29.0 && b.y0 <= 29.0 && b.x1 >= 111.0 && b.y1 >= 111.0, "expected offset path expansion, got {b:?}");
+    }
+
+    #[test]
+    fn clipped_group_before_geom_transforms_clip_and_keeps_hidden_child() {
+        let doc = Document::new(400.0, 400.0);
+        let clip_child = Arc::new(Node::new(
+            NodeId(40),
+            NodeKind::Path {
+                path: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)),
+                rule: FillRule::NonZero,
+                live: None,
+                clipping: true,
+                guide: false,
+            },
+        ));
+        let vis_child = Arc::new(Node::path(
+            NodeId(41),
+            shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(80, 160, 240)), Paint::None, 0.0),
+        ));
+        let mut hidden_child = Node::path(
+            NodeId(42),
+            shapes::rectangle(Rect::new(15.0, 15.0, 45.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::rgb8(240, 80, 80)), Paint::None, 0.0),
+        );
+        hidden_child.visible = false;
+        let mut group = Node::new(NodeId(43), NodeKind::Group { children: vec![clip_child, vis_child, Arc::new(hidden_child)], clip: true });
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 100.0}), visible: true });
+        group.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: json!({"profile": "flat", "size": 6.0}), visible: true });
+        let art = vector_bevel_art(&doc, &group).expect("clipped transform+bevel group");
+        let kids = art.children().unwrap();
+        assert_eq!(kids.len(), 3, "hidden child must be preserved");
+        assert!(!kids[2].visible, "hidden child remains hidden");
+        assert_eq!(kids[0].id, NodeId(40));
+        let clip_b = kids[0].visual_bounds().expect("clip bounds");
+        assert!(clip_b.x0 >= 99.0 && clip_b.x1 >= 159.0, "clipping child must move with group, got {clip_b:?}");
     }
 }

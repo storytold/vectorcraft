@@ -15,7 +15,8 @@
 //!   (U+000D) ends a paragraph, and so does a page or section break (U+000C) at the end of a
 //!   paragraph's properties (PapxFkp); a line break
 //!   (U+000B) starts a new paragraph in the same formatting. A table's cells (cell marks, U+0007)
-//!   are separated by tabs and each row (a table terminating mark) is a paragraph. Tabs are tabs,
+//!   are separated by tabs and each row (a table terminating mark) is a paragraph; of merged cells,
+//!   only the first gives its text ([`merged`]). Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
 //!   U+0015), its result is read.
 //! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
@@ -64,19 +65,20 @@
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
 //!
 //! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
-//!   an inline graphic where it is in the text, and so is the picture an embedded object shows.
+//!   an inline graphic where it is in the text, and so is the picture an embedded object shows. A
+//!   floating picture ([`floating`]) is one where its anchor (U+0008) is.
 //!
-//! Hidden text, deleted revisions, field instructions, floating pictures and shapes (whose anchor
-//! is U+0008), shapes drawn in the text, symbols, comment references and the comments are left out.
-//! The reply's warnings name the kinds of content that were left out or changed: floating pictures
-//! and shapes, symbols, fields, fields left out (no result, or nested too deep), text boxes, notes,
-//! headers and footers, comments, tracked changes and tables, and the inline pictures left out for
+//! Hidden text, deleted revisions, field instructions, drawn shapes, pictures in a group of shapes
+//! or filling a shape, symbols, comment references and the comments are left out. The reply's
+//! warnings name the kinds of content that were left out or changed: drawn shapes, floating shapes
+//! that can't be read, symbols, fields, fields left out (no result, or nested too deep), text boxes,
+//! notes, headers and footers, comments, tracked changes and tables, and the pictures left out for
 //! each reason. Each warning comes once; content of one kind that was partly placed and partly left
 //! out has a warning for each. The headers and footers of more than 100,000 sections are left out as
 //! ones that can't be read are. A stream larger than [`MAX_STREAM`] bytes (the `Data` stream, which
-//! holds the pictures, has their limits instead), a main text, text boxes, notes, headers and
-//! footers that together are longer than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`]
-//! pieces or
+//! holds the inline pictures, has the limits of the pictures instead), a main text, text boxes,
+//! notes, headers and footers that together are longer than [`text::MAX_TEXT`] characters, more than
+//! [`MAX_PIECES`] pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
 //! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the sections, the
 //! property runs and the pieces' lists (some of which count each time they are applied),
@@ -100,7 +102,9 @@ use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 
 mod boxes;
+mod floating;
 mod headers;
+mod merged;
 mod notes;
 mod pictures;
 
@@ -165,8 +169,8 @@ pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
 
 /// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
 /// boxes, footnotes and endnotes, then its headers and footers and the text of their text boxes, with
-/// their character and paragraph formatting and inline pictures, and a warning for each kind of
-/// content left out or changed.
+/// their character and paragraph formatting and pictures, and a warning for each kind of content left
+/// out or changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
@@ -178,7 +182,7 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
-    let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
+    let anchors = boxes::anchor_places(&text);
     // The characters the document stores in the texts counted so far, also of ones that can't be read
     // or are not placed.
     let mut stored = fib.ccp_text as usize;
@@ -190,6 +194,8 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?,
         None => Some(vec![]),
     };
+    let header_anchors = headers.as_ref().map(|h| h.anchors.as_slice()).unwrap_or_default();
+    let floating = floating::Floating::read([&anchors, header_anchors], &wd, &table, &fib, cmd);
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
@@ -217,6 +223,7 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     r.seen.unused_headers = headers.unused;
     r.headers = headers.starts;
     r.pictures = pictures::Inline::new(&file, Limits::default());
+    r.floating = floating;
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
     // Pictures aren't read after Cancel.
     vectorcraft_doc::cancel::check()?;
@@ -385,9 +392,10 @@ fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Ve
 
 /// The sprms the reader knows that a Prm0 can name, by their `isprm` (§2.9.215); each has a
 /// one-byte operand.
-const PRM0: [(u16, u16); 18] = [
+const PRM0: [(u16, u16); 19] = [
     (0x04, 0x2602),
     (0x05, 0x2461),
+    (0x18, 0x2416),
     (0x19, 0x2417),
     (0x41, 0x0800),
     (0x42, 0x0801),
@@ -1320,8 +1328,6 @@ impl Para {
 /// The kinds of content a warning names.
 #[derive(Clone, Copy, Default)]
 struct Seen {
-    /// The anchors of floating pictures and shapes.
-    pictures: bool,
     symbols: bool,
     /// Fields with a result.
     fields: bool,
@@ -1390,6 +1396,7 @@ struct Reader<'a> {
     /// The lists of properties the pieces' Prm1s name.
     modifiers: &'a [Modifier],
     pictures: pictures::Inline<'a>,
+    floating: floating::Floating<'a>,
     /// The paragraph being read.
     para: Para,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
@@ -1399,6 +1406,8 @@ struct Reader<'a> {
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
+    /// The cells of the story being read that merged cells cover.
+    cells: merged::Cells,
     /// The fields open: true while their instructions are being read.
     fields: Vec<bool>,
     /// The fields of `fields` whose instructions are being read.
@@ -1440,10 +1449,12 @@ impl<'a> Reader<'a> {
             fonts,
             modifiers,
             pictures: pictures::Inline::default(),
+            floating: floating::Floating::default(),
             para: Para::default(),
             pending: None,
             cell_end: None,
             cell_tab: false,
+            cells: merged::Cells::default(),
             fields: vec![],
             in_instructions: 0,
             field_start: None,
@@ -1485,7 +1496,7 @@ impl<'a> Reader<'a> {
                 // text, is left out with it.
                 left_out = !shown;
                 match part {
-                    _ if shown => {}
+                    _ if shown || self.in_covered_cell(part) => {}
                     Part::Note { kind, .. } => set(&mut self.seen.hidden_notes, kind),
                     _ => self.seen.hidden_boxes = true,
                 }
@@ -1497,6 +1508,9 @@ impl<'a> Reader<'a> {
                 matches!(c, '\r' | '\u{7}')
                     || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
             };
+            if !left_out {
+                self.find_covered_cells(text, start..story_end, chpx, papx, ends);
+            }
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
             // The mark that guards a header or footer, after the mark of its last paragraph.
@@ -1549,7 +1563,9 @@ impl<'a> Reader<'a> {
                     }
                 };
                 cached = Some((key, chars));
-                self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                if !self.covered(ch.0, &chars) {
+                    self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                }
                 self.at += 1;
             }
             start = end;
@@ -1819,11 +1835,13 @@ impl<'a> Reader<'a> {
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
             '\u{1}' => {
-                if let Some(picture) = self.pictures.read(location) {
-                    self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
-                }
+                let picture = self.pictures.read(location);
+                self.put_picture(picture, chars);
             }
-            '\u{8}' => self.seen.pictures = true,
+            '\u{8}' => {
+                let picture = self.floating.show(self.at, &mut self.pictures);
+                self.put_picture(picture, chars);
+            }
             '\u{1E}' => self.put('\u{2011}', chars),
             '\u{1F}' => self.put('\u{AD}', chars),
             '\t' => self.put('\t', chars),
@@ -1831,6 +1849,14 @@ impl<'a> Reader<'a> {
             '(' if chars.special => self.seen.symbols = true,
             c if c.is_control() => {}
             c => self.put(c, chars),
+        }
+    }
+
+    /// Adds the picture with the number `picture` to the text, in formatting `chars`. None: it is left
+    /// out.
+    fn put_picture(&mut self, picture: Option<usize>, chars: Chars) {
+        if picture.is_some() {
+            self.put(INLINE_CHAR, Chars { picture, ..chars });
         }
     }
 
@@ -1908,8 +1934,11 @@ impl<'a> Reader<'a> {
     /// the other stories `fib` gives a length.
     fn warnings(&self, fib: &Fib) -> Vec<String> {
         let mut out = vec![];
-        if self.seen.pictures || self.pictures.shapes {
-            out.push("the Word document's floating pictures and drawn shapes were left out".to_string());
+        if self.pictures.shapes {
+            out.push("the Word document's drawn shapes, and floating pictures in a group or filling a shape, were left out".to_string());
+        }
+        if self.floating.unread {
+            out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
         }
         if self.seen.symbols {
             out.push("the Word document's symbols that name their own font were left out".to_string());

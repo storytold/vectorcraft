@@ -349,16 +349,17 @@ impl Renderer {
             // an object whose 3D effect builds nothing (Revolve on a group, a solid too complex) is
             // drawn otherwise, measured as below.
             _ if measures_three_d(a)
-                && let Some(b) = {
+                && let Some((b, art)) = {
                     let art = self.measured_fx_art(symbols, a);
-                    self.three_d_art_bounds(symbols, &art)
+                    self.three_d_art_bounds(symbols, &art).map(|b| (b, art))
                 } =>
             {
                 // Culling leaves room for brush art as for any object ([`brush_fx::cull_bounds`]);
                 // the measure is made again when the brush library changes ([`Self::check_symbols`]).
                 self.note_brush_library(symbols);
                 let pad = brush_fx::pad(symbols, a);
-                b.map(|b| fx::with_own_raster_reach(symbols, a, b).inflate(pad, pad))
+                let around = self.effects_around(&art).unwrap_or_else(|| effects::outer_effects(a));
+                b.map(|b| fx::with_reach_around(symbols, around, a.id, b).inflate(pad, pad))
             }
             // The fallback measures the whole subtree without going through the cached
             // child traversal above. Reject cold measurement before entering it.
@@ -777,7 +778,7 @@ impl Renderer {
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let normal = vectorcraft_color::BlendMode::Normal;
         let own = self.object_composite(f, a).1;
-        let inside = !a.isolate && self.blends_through(a);
+        let inside = !a.isolate && self.blends_through(f.symbols, a);
         // With its backdrop out of reach the group is isolated ([`Self::group`]): the object's blend
         // mode then applies to the group, scaled by the mask. In an element of a knockout group, so
         // is an object that only blends as a whole, which saves the copy of its backdrop. An editor
@@ -1072,7 +1073,7 @@ impl Renderer {
         let knockout = !outline && n.knocks_out(self.knockout);
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
-            let blends = self.blends_through(n);
+            let blends = self.blends_through(f.symbols, n);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
             let bounds = if blends || editor_marks { self.offscreen_node_bounds(f, n) } else { None };
             let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
@@ -1172,7 +1173,7 @@ impl Renderer {
                         self.stats.drawn += 1;
                         return;
                     }
-                    let blends = self.blends_through(n);
+                    let blends = self.blends_through(f.symbols, n);
                     let bounds = if blends { Some(region.0.bounding_box()) } else { None };
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
                     self.group(ctx, f, comp, &mut |r, c, fr| {

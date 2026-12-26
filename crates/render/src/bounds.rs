@@ -255,7 +255,8 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
     {
         return art.clone();
     }
-    let art = painted_result_arc(doc, n);
+    let (art, solids) = crate::effects::counting_three_d_members(|| painted_result_arc(doc, n));
+    r.stats.three_d_built += solids;
     if !Arc::ptr_eq(n, &art) {
         r.pass_result_art.insert(key, (n.clone(), art.clone()));
     }
@@ -270,7 +271,7 @@ fn painted_result_arc(doc: &Document, n: &Arc<Node>) -> Arc<Node> {
     {
         return n.clone();
     }
-    let evaluated = crate::effects::evaluate_container(Some(doc), n);
+    let evaluated = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), n));
     let source = evaluated.as_ref().unwrap_or(n);
     let skip = usize::from(source.extras().shaper.is_some());
     let Some(children) = source.children() else { return n.clone() };
@@ -323,7 +324,7 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
         // Bake those effects while their reference geometry is intact, before pruning descendants.
         if (in_result || operations.contains(&art.id))
             && crate::effects::has_geometry(&art.appearance.effects)
-            && let Some(evaluated) = crate::effects::evaluate_container(Some(doc), art)
+            && let Some(evaluated) = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), art))
         {
             *art = evaluated;
             if needs_result_source(art) {
@@ -357,8 +358,10 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects. The brush art of a clipping path, of a blend, envelope or repeat
-/// and of a placed document can reach past it ([`drawn_bounds_with_brush_art`]).
+/// measures art without effects, and type that can draw past that box (miter spikes, underline and
+/// strikethrough bars, letters outside its area or off its path) by its outlines. The brush art of a
+/// clipping path, of a blend, envelope or repeat and of a placed document can reach past it
+/// ([`drawn_bounds_with_brush_art`]).
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
 }
