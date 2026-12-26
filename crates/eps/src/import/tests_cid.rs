@@ -125,7 +125,7 @@ const CMAP: &str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincm
     /TestFont /Test-H [/TestCID] composefont pop\n";
 
 /// `body` after the CIDFont and the CMap, as an EPS file.
-fn program(hex_data: bool, body: &str) -> Vec<u8> {
+pub(super) fn program(hex_data: bool, body: &str) -> Vec<u8> {
     let head = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
     [head, cid_font(hex_data), CMAP.as_bytes().to_vec(), format!("{body}\nshowpage\n%%EOF\n").into_bytes()].concat()
 }

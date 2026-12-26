@@ -48,7 +48,7 @@ const MEASURED_PER_OP: usize = 16;
 #[cfg(test)]
 thread_local! {
     /// How many decoded bytes the measuring of images' data left out on this thread decoded.
-    static MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`MEASURED`] of this thread.
@@ -60,7 +60,7 @@ pub(crate) fn measured() -> u64 {
 #[cfg(test)]
 thread_local! {
     /// The last split of interleaved image data on this thread (see [`last_split`]).
-    static SPLIT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static SPLIT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The last split of an ImageType 3's interleaved data on this thread since the last call: how

@@ -54,6 +54,8 @@ mod type1;
 mod type42;
 
 #[cfg(test)]
+mod testing;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_cid;
@@ -74,6 +76,8 @@ mod tests_memory;
 #[cfg(test)]
 mod tests_native;
 #[cfg(test)]
+mod tests_nesting;
+#[cfg(test)]
 mod tests_page_fonts;
 #[cfg(test)]
 mod tests_reads;
@@ -88,8 +92,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::clipnest::Drawn;
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
 use graphics::{GState, Out};
@@ -372,12 +377,11 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
     let ran = run_program(ps, &dsc, page, frame);
-    let drew = !ran.out.drawn.is_empty();
-    let why = match (&ran.result, drew) {
-        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
-        (Ok(()), true) => return Ok(ran.finish()),
-        (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
-        (Err(e), _) => reason(e, ran.fault.as_ref()),
+    let why = match &ran.result {
+        Ok(()) if ran.drew() && editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
+        Ok(()) if ran.drew() => return Ok(ran.finish()),
+        Ok(()) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
+        Err(why) => why.clone(),
     };
     // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
     // prolog defining its operators without including it): its layers, which the program has, or
@@ -393,76 +397,137 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
 
 /// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).
 struct Ran {
-    result: Result<(), PsError>,
-    fault: Option<Fault>,
-    out: Out,
+    /// `Err` with what stopped it ([`reason`]).
+    result: Result<(), String>,
+    art: Box<Art>,
 }
 
 impl Ran {
-    /// The document of what the program drew ([`finish`]).
+    /// Whether it drew anything.
+    fn drew(&self) -> bool {
+        !self.art.drawn.is_empty()
+    }
+
+    /// The document of what it drew ([`finish`]). Only a caller that uses the document asks for it:
+    /// the document of a file with much art takes time and memory to make.
     #[inline(never)]
-    fn finish(self: Box<Self>) -> Box<Imported> {
-        Box::new(finish(self.out))
+    fn finish(self) -> Box<Imported> {
+        Box::new(finish(*self.art))
     }
 }
 
-/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`.
+/// What a program drew: what [`finish`] needs of an [`Out`], which can't leave the thread the
+/// program ran on.
+struct Art {
+    doc: Document,
+    drawn: Drawn,
+    shadings: HashSet<NodeId>,
+    file_glyphs: file_fonts::FileFontGlyphs,
+    line_strokes: HashMap<NodeId, Arc<Node>>,
+    spots: Vec<(String, Color)>,
+    cmyk: usize,
+    rgb: usize,
+    warnings: Vec<String>,
+}
+
+impl From<Out> for Art {
+    fn from(out: Out) -> Self {
+        Self {
+            doc: out.doc,
+            drawn: out.drawn,
+            shadings: out.shadings,
+            file_glyphs: out.file_glyphs,
+            line_strokes: out.line_strokes,
+            spots: out.spots,
+            cmyk: out.cmyk,
+            rgb: out.rgb,
+            warnings: out.warnings,
+        }
+    }
+}
+
+/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`, on a thread with a deep
+/// stack: its procedures can nest [`interp::MAX_DEPTH`] deep. Nothing in it reads another file, so
+/// an EPS file that includes others takes one such thread at a time.
 #[inline(never)]
-fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
+fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Ran {
+    let caller = std::thread::current().id();
+    #[cfg(test)]
+    let limits = testing::Limits::here();
+    let run = || {
+        // It runs on the caller's own stack where there are no threads, or none could be started.
+        let room = if std::thread::current().id() == caller { interp::STACK_ROOM } else { interp::DEEP_STACK_ROOM };
+        run_within(ps, dsc, page, frame, room)
+    };
+    #[cfg(not(test))]
+    return vectorcraft_text::with_deep_stack(run);
+    #[cfg(test)]
+    {
+        let (ran, counts) = vectorcraft_text::with_deep_stack(|| limits.count(run));
+        counts.add();
+        ran
+    }
+}
+
+/// [`run_program`] on this thread, its procedures taking at most `stack_room` bytes of stack.
+fn run_within(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect, stack_room: usize) -> Ran {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
+    it.stack_room = stack_room;
     it.illustrator = dsc.illustrator;
     it.own_writer = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
-    let fault = it.fault.take();
+    let result = result.map_err(|e| reason(&e, it.fault.as_ref()));
     let mut out = it.out;
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    Box::new(Ran { result, fault, out })
+    Ran { result, art: Box::new(out.into()) }
 }
 
 /// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
 /// preview, else what the program drew (`ran`).
 #[inline(never)]
-fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
+fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Ran, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Box::new(Imported { document: p.document, warnings, preview: true, line_strokes: HashMap::new() }));
     }
-    if !ran.out.drawn.is_empty() {
-        ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
+    if ran.drew() {
+        ran.art.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
         return Ok(ran.finish());
     }
     match ran.result {
         Ok(()) => {
-            ran.out.warn("the file draws nothing");
+            ran.art.warnings.push("the file draws nothing".into());
             Ok(ran.finish())
         }
         Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it")),
     }
 }
 
-/// The document of what `out` drew: one layer, clipped art in clipping groups (grouped art in
-/// groups), the spot inks as spot swatches, in CMYK when most process colours were.
-fn finish(mut out: Out) -> Imported {
-    let mut drawn = std::mem::take(&mut out.drawn);
-    graphics::merge_strips(&mut drawn, &mut out.shadings);
-    let mut children = vectorcraft_doc::clipnest::nest(&mut out.doc, drawn);
-    if !out.shadings.is_empty() {
-        graphics::collapse(&mut children, &out.shadings);
+/// The document of `art`: one layer, clipped art in clipping groups (grouped art in groups), the
+/// spot inks as spot swatches, in CMYK when most process colours were.
+fn finish(mut art: Art) -> Imported {
+    #[cfg(test)]
+    testing::FINISHED.set(testing::FINISHED.get() + 1);
+    let mut drawn = std::mem::take(&mut art.drawn);
+    graphics::merge_strips(&mut drawn, &mut art.shadings);
+    let mut children = vectorcraft_doc::clipnest::nest(&mut art.doc, drawn);
+    if !art.shadings.is_empty() {
+        graphics::collapse(&mut children, &art.shadings);
     }
     // The fonts made of the glyphs of fonts the file carries, for their type.
-    let kept = std::mem::take(&mut out.file_glyphs).keep(&mut out.doc.images);
-    file_fonts::keep_file_fonts(&mut children, &kept, &out.doc.images);
-    let mut layer = Node::layer(out.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
+    let kept = std::mem::take(&mut art.file_glyphs).keep(&mut art.doc.images);
+    file_fonts::keep_file_fonts(&mut children, &kept, &art.doc.images);
+    let mut layer = Node::layer(art.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
     layer.extras_mut().auto_layer_name = Some(1);
     if let Some(c) = layer.children_mut() {
         *c = children;
     }
-    finish_with(out, vec![Arc::new(layer)])
+    finish_with(art, vec![Arc::new(layer)])
 }
 
 pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
@@ -473,13 +538,13 @@ pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
     warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
-/// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when
-/// most process colours were. An ink with the name of a default swatch takes that swatch's place, as
+/// The document of `art`, as `layers`: the spot inks as spot swatches, in CMYK when most process
+/// colours were. An ink with the name of a default swatch takes that swatch's place, as
 /// a named color of an Illustrator file does, so it keeps its name and its plate. None and
 /// Registration, which are reserved, keep theirs.
-fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
-    let mut doc = out.doc;
-    if out.cmyk > out.rgb {
+fn finish_with(art: Art, layers: Vec<Arc<Node>>) -> Imported {
+    let mut doc = art.doc;
+    if art.cmyk > art.rgb {
         doc.color_mode = ColorMode::Cmyk;
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
@@ -488,7 +553,7 @@ fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
     let mut taken: HashSet<String> = doc.swatches_iter().map(|s| s.name.clone()).chain([REGISTRATION.to_string()]).collect();
     // The default swatches no ink has taken the place of yet.
     let mut defaults: HashSet<String> = doc.swatches_iter().filter(|s| !s.is_reserved()).map(|s| s.name.clone()).collect();
-    for (name, color) in out.spots {
+    for (name, color) in art.spots {
         let default = defaults.remove(&name);
         let swatch = Swatch { name, paint: Paint::solid(color), global: true, spot: true };
         if taken.insert(swatch.name.clone()) {
@@ -507,7 +572,7 @@ fn finish_with(out: Out, layers: Vec<Arc<Node>>) -> Imported {
         }
     }
     doc.layers = layers;
-    let mut warnings = out.warnings;
+    let mut warnings = art.warnings;
     doc.limit_depth_noting(&mut warnings);
-    Imported { document: doc, warnings, preview: false, line_strokes: out.line_strokes }
+    Imported { document: doc, warnings, preview: false, line_strokes: art.line_strokes }
 }

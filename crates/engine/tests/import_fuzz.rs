@@ -9210,6 +9210,25 @@ deep_files! {
     eps_dictionaries_never_ended: "dicts.eps", deep_eps(&format!("{} 0 0 5 5 rectfill", "1 dict begin ".repeat(100_000)));
 }
 
+/// Procedures that run one another through operators that take much stack for each: the file gives
+/// an error that says why, opened or placed.
+#[test]
+fn eps_procedures_nested_through_operators_are_refused() {
+    on_a_small_stack(|| {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        for body in ["/f { 1 1 8 [1 0 0 1 0 0] { f (a) } image } def f", "/f { 0 0 moveto { pop pop f } { } { } { } pathforall } def f"] {
+            let bytes = deep_eps(body);
+            let opened = vectorcraft_engine::cmd::fileio::load("nested.eps", &bytes).err().expect("refused").to_string();
+            let p = json!({"name": "nested.eps", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+            let placed = no_panic(s.execute("file.place", &p)).expect_err("refused").to_string();
+            for e in [opened, placed] {
+                assert!(e.contains("nest too deeply"), "{body}: {e}");
+            }
+        }
+    });
+}
+
 #[test]
 fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
     on_a_small_stack(|| {
