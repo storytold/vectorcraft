@@ -239,7 +239,8 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         let field = NumberField::new(name, Bind::given(v)).keeps_name(true).unit_kind(UnitKind::Degrees).fixed_decimals(1);
         field.id_salt(salt).enabled(enabled).show(ui).edit.events
     };
-    let _ = Grid::new(&COLUMNS).show(ui, |ui, _| {
+    // The grid takes the panel's width: sized by its content, it can widen the rows after it past the panel's edge.
+    let _ = Grid::new(&COLUMNS).fill_width().show(ui, |ui, _| {
         for (label, key, v, o) in [("X", "x", anchor.map(|a| a.x), origin.x), ("Y", "y", anchor.map(|a| a.y), origin.y)] {
             Text::new(tl!(label)).show(ui);
             edits.push(length(ui, key, NumberField::length(tl!(label), Bind::given(v), lengths), &|v| json!({ key: v + o })));

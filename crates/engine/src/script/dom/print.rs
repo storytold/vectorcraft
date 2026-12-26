@@ -302,7 +302,7 @@ const SEPARATION: Class = Class {
     fields: &[
         f(
             "colorSeparationMode",
-            choice("PrintColorSeparationMode", PRINT_COLOR_SEPARATION_MODE, &["COMPOSITE", "HOSTBASEDSEPARATION"]),
+            choice("PrintColorSeparationMode", PRINT_COLOR_SEPARATION_MODE, PRINT_COLOR_SEPARATION_MODE),
             Start::Member("COMPOSITE"),
         ),
         f("convertSpotColors", Kind::Bool, Start::Bool(false)),
@@ -746,7 +746,12 @@ fn map_separation(h: &Host, slot: usize, job: &mut Job) {
     for (k, v) in assigned(h, slot) {
         match k {
             "colorSeparationMode" => {
-                g.insert("mode".into(), json!(if member_of(&v) == "HOSTBASEDSEPARATION" { "separations" } else { "composite" }));
+                let mode = match member_of(&v) {
+                    "HOSTBASEDSEPARATION" => "separations",
+                    "INRIPSEPARATION" => "inRipSeparations",
+                    _ => "composite",
+                };
+                g.insert("mode".into(), json!(mode));
             }
             "convertSpotColors" => {
                 g.insert("spotsToProcess".into(), json!(flag(&v)));
@@ -1157,7 +1162,7 @@ const PRINT: &str = "file.print";
 
 /// Runs `run`, which runs `id`, a command scripts may not run through `vc.run`, for a member that
 /// checked its params: only `id` passes the fence, and only while `run` runs.
-fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
+pub(super) fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     h.session.borrow_mut().script_unfenced = Some(id);
     #[cfg(test)]
     if crate::script::PANIC_WHILE_UNFENCED.with(std::cell::Cell::get) {

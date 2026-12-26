@@ -1,8 +1,8 @@
 use super::paint::{EXTENT_ARRAYS, is_mesh, polygon, shading_extent};
 use super::state::{GState, Space};
 use super::{
-    Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_DASHES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
-    Res, Shape, Vec2, matrix_obj, ps_err,
+    Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc, Res, Shape,
+    Vec2, matrix_obj, ps_err,
 };
 
 impl Interp<'_> {
@@ -10,20 +10,7 @@ impl Interp<'_> {
 
     fn replace_path_with_stroke_outline(&mut self) -> Res {
         let bp = self.take_path();
-        let mut st = self.stroke_layer()?;
-        // A dash pattern far finer than the path would make countless pieces.
-        let period: f64 = st.dash.as_ref().map_or(0.0, |d| d.pattern.iter().sum());
-        let periods = if st.dash.is_some() && period > 0.0 { bp.perimeter(1e-3) / period } else { 0.0 };
-        if st.dash.is_some() && !(period > 0.0 && periods < MAX_DASHES) {
-            st.dash = None;
-        }
-        let tol = (0.01 / self.scale().max(1e-9)).clamp(1e-4, 1.0);
-        // The file's own stroke geometry: Trim Inner Stroke Lobes on Tight Curves does not apply.
-        let width = st.width.min(vectorcraft_effects::stroke::MAX_IMPORT_OUTLINE_WIDTH);
-        let outline = vectorcraft_effects::stroke::line_outline_untrimmed(&bp, &st, width, tol);
-        // The path, each entry of the dash pattern in each period, and the outline count as elements.
-        let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
-        self.spend_elements(bp.elements().len().saturating_add(dashes).saturating_add(outline.elements().len()))?;
+        let outline = self.stroke_outline(&bp)?;
         if outline.elements().len() >= MAX_PATH {
             return Err(PsError::Limit("a path has too many points"));
         }
@@ -523,12 +510,14 @@ impl Interp<'_> {
                     Some(Obj::Array { items, .. }) if items.len() == 6 => Some(self.pop_matrix()?),
                     _ => None,
                 };
-                let mut bp = self.rects()?;
-                if let Some(m) = m {
-                    let xf = self.xf();
-                    bp.apply_affine(xf * m * xf.inverse());
-                }
-                self.stroke_path(bp)?;
+                let bp = self.rects()?;
+                // The matrix applies to the line, not to the rectangles (PLRM 3rd ed., `rectstroke`
+                // in chapter 8).
+                let ctm = self.g.ctm;
+                self.g.ctm *= m.unwrap_or(Affine::IDENTITY);
+                let stroked = self.stroke_path(bp);
+                self.g.ctm = ctm;
+                stroked?;
             }
             ShFill => self.shfill()?,
             _ => self.data_op(op)?,

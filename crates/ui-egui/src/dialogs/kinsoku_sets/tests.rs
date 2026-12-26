@@ -56,6 +56,17 @@ fn cancel(app: &VectorcraftApp) {
     app.dialogs().unwrap().with(|h| h.cancel::<KinsokuDialog>(&ctx));
 }
 
+/// A refused batch keeps the note under the characters, which setting a field takes away.
+#[test]
+fn a_refused_batch_keeps_the_note() {
+    let mut app = app();
+    open(&mut app).unwrap();
+    dialog(&app, |d| d.problem = Some("A note".into()));
+    let before = dialog(&app, |d| d.json_fields());
+    crate::dialogs::batch::refused_in::<KinsokuDialog>(&app, &[("code", json!("3042")), ("into", json!("nowhere"))]);
+    assert_eq!(dialog(&app, |d| (d.problem.clone(), d.json_fields())), (Some("A note".into()), before));
+}
+
 #[test]
 fn canceled_keyboard_choices_do_not_change_unicode_add_or_the_next_new_set() {
     use crate::tests::panel_harness::Panel;

@@ -442,6 +442,38 @@ fn the_blob_brush_size_offers_the_stylus_wheel() {
     assert!(text.contains("Stylus Wheel"), "it shows again on the next open: {text}");
 }
 
+/// The Blob Brush's Angle and Roundness have the Eraser's variation menus and Variation fields: they
+/// start Fixed, the dialog shows the mode chosen, and OK sets them. The Blob Brush keeps its Roundness
+/// from 0%.
+#[test]
+fn the_blob_brush_angle_and_roundness_have_variation_menus() {
+    let mut app = app();
+    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
+    let o = crate::dialogs::tests::fields(&app);
+    assert_eq!((&o["angleMode"], &o["roundnessMode"]), (&json!("fixed"), &json!("fixed")), "Fixed by default");
+    let chosen = [
+        ("angleMode", json!("bearing")),
+        ("angleVariation", json!(120.0)),
+        ("roundness", json!(0.0)),
+        ("roundnessMode", json!("random")),
+        ("roundnessVariation", json!(35.0)),
+        ("sizeMode", json!("tilt")),
+        ("sizeVariation", json!(4.0)),
+    ];
+    for (key, value) in &chosen {
+        crate::dialogs::tests::set(&mut app, key, value.clone());
+    }
+    let text = shown_text(&mut app);
+    for mode in ["Bearing", "Random", "Tilt"] {
+        assert!(text.contains(mode), "{mode}: {text}");
+    }
+    assert!(crate::dialogs::tests::confirm(&mut app), "OK closes the dialog");
+    let o = app.session.tool_options_of("blobBrush");
+    for (key, value) in &chosen {
+        assert_eq!(&o[*key], value, "{key}");
+    }
+}
+
 /// The Fidelity the open Tool Options dialog holds, `None` once it is closed.
 fn draft_fidelity(panel: &crate::tests::panel_harness::Panel) -> Option<f64> {
     panel.app().dialogs().and_then(|d| d.with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().number("fidelity"))))

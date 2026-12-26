@@ -1135,12 +1135,18 @@ fn fitted_size(
         }
     };
     // The rounding error, along each sizing axis, of the coordinates `xf` gives the art. It grows with
-    // the terms that add up to a coordinate, which can be longer than the coordinate itself.
+    // the terms that add up to a coordinate, which can be longer than the coordinate itself. In a turned
+    // frame the coefficients of `xf` are such sums too, so a small one can carry the error of the largest.
     let rounding = |xf: Affine| {
         let drawn_at = frame.to_doc().transform_rect_bbox(g);
         let (x, y) = (drawn_at.x0.abs().max(drawn_at.x1.abs()), drawn_at.y0.abs().max(drawn_at.y1.abs()));
         let [a, b, c, d, e, f] = xf.as_coeffs().map(f64::abs);
-        let (across, down) = (f64::EPSILON * (a * x + c * y + e), f64::EPSILON * (b * x + d * y + f));
+        let (across, down) = if frame.angle == 0.0 {
+            (f64::EPSILON * (a * x + c * y + e), f64::EPSILON * (b * x + d * y + f))
+        } else {
+            let either = f64::EPSILON * (a.max(b).max(c).max(d) * (x + y) + e.max(f));
+            (either, either)
+        };
         let [a, b, c, d, ..] = to_local.as_coeffs().map(f64::abs);
         [a * across + c * down, b * across + d * down]
     };

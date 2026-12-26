@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::dialogs::ui::UnavailableWords;
 use craft::host::{FileFilter, Files, Host, PickId, PickKind, PickRequest, Picked};
-use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
+use craft::ui::dialog::{DialogId, DialogResult, PromptAnswer, PromptChoice, StandardPrompt};
 // PLAN: assumed re-export paths for `HostedParamDialog`, `PathRequest` and `Env`.
 use craft::ui::patterns::form_dialogs::HostedParamDialog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +32,9 @@ pub(crate) enum Owner {
     /// The active document when asked, made active before the continuation runs. Closing or
     /// reverting it retires the request.
     Document,
+    /// As [`Owner::Document`] while the file dialog is open, for a file whose bytes were made before it opened:
+    /// what a replace question allows after that goes on whatever is open.
+    MadeFile,
     /// Acts on no document (an app preference, a library, a shortcut set): it goes on whatever is open.
     Free,
 }
@@ -225,7 +228,7 @@ fn start(
     let Some(host) = app.ui_ctx.as_ref().and_then(Host::try_of_ctx) else { return Value::Null };
     let ticket = ask(host.files());
     let doc = match owner {
-        Owner::Document => app.session.active().map(|d| (d.uid, d.reverts)),
+        Owner::Document | Owner::MadeFile => app.session.active().map(|d| (d.uid, d.reverts)),
         Owner::Free => None,
     };
     let (scope, automated) = (ScopeHandle::capture(), app.automation_asked());
@@ -346,6 +349,27 @@ fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str>
     }
 }
 
+/// Makes drawing `uid` active again for a request made at its revert count `reverts`. The error says in English
+/// why the drawing can no longer receive the answer ([`retired`]), or is that of `document.activate`.
+pub(crate) fn return_to(app: &mut VectorcraftApp, (uid, reverts): (u64, u64)) -> Result<(), String> {
+    match retired(app, uid, reverts) {
+        Some(why) => Err(why.into()),
+        None => activate(app, uid),
+    }
+}
+
+/// Makes drawing `uid` active when it is open and another one is. The error is that of `document.activate`, such as
+/// the refusal of commands while a plug-in runs.
+fn activate(app: &mut VectorcraftApp, uid: u64) -> Result<(), String> {
+    let index = app.session.documents().iter().position(|d| d.uid == uid);
+    if let Some(i) = index
+        && app.session.active_index() != index
+    {
+        app.run("document.activate", json!({ "index": i }))?;
+    }
+    Ok(())
+}
+
 /// Make the original drawing active before running a continuation. The status bar explains why
 /// a closed drawing or a different loaded generation cannot receive the result.
 fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> bool {
@@ -356,7 +380,7 @@ fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> b
 /// drawing is closed, or was reverted since, the status bar shows `closed` or `reverted` and the
 /// answer is false.
 pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>, closed: &str, reverted: &str) -> bool {
-    let Some((i, state)) = app.session.documents().iter().enumerate().find(|(_, d)| d.uid == uid) else {
+    let Some(state) = app.session.documents().iter().find(|d| d.uid == uid) else {
         app.status(closed);
         return false;
     };
@@ -364,9 +388,7 @@ pub(crate) fn back_to(app: &mut VectorcraftApp, uid: u64, generation: Option<u64
         app.status(reverted);
         return false;
     }
-    if app.session.active_index() != Some(i)
-        && let Err(e) = app.run("document.activate", json!({ "index": i }))
-    {
+    if let Err(e) = activate(app, uid) {
         app.status(e);
         return false;
     }
@@ -451,7 +473,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let mut proceed = Vec::new();
     let mut open = Vec::new();
     let previous = std::mem::take(&mut app.file_asks.replacing);
-    let files = dialogs.with(|host| {
+    let shows_modal = dialogs.with(|host| {
         for r in previous {
             match host.take_by_id::<StandardPrompt>(r.dialog) {
                 Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed => proceed.push(r),
@@ -461,13 +483,40 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 None => {}
             }
         }
-        host.take::<ReplaceFilesPrompt>()
+        host.shows_modal()
     });
+    let files = take_replace_answer(app);
+    let new = std::mem::take(&mut app.saves.replace_asked);
+    // The frame has opened a question asked before it, unless a modal dialog is open: with none, a question left
+    // without an answer went with a window's replaced graphics context.
+    if files.is_none() && !shows_modal && !new {
+        app.saves.replace_unanswered.clear();
+    }
     app.file_asks.replacing.extend(open);
     for Replacing { scope, automated, then, .. } in proceed {
         let result = as_answered(app, scope, automated, then);
         report(app, result);
     }
+    run_replace_answer(app, files);
+}
+
+/// The answer of the replace-files question, once; that question then no longer counts as unanswered.
+fn take_replace_answer(app: &mut VectorcraftApp) -> Option<DialogResult<PromptAnswer>> {
+    let files = app.dialogs()?.with(|host| host.take::<ReplaceFilesPrompt>())?;
+    let unanswered = &mut app.saves.replace_unanswered;
+    unanswered.drain(..1.min(unanswered.len()));
+    Some(files)
+}
+
+/// Settles the replace-files question that was answered since the last frame, for a command that reads
+/// whether one is open before the next frame does.
+pub(crate) fn settle_replace_answer(app: &mut VectorcraftApp) {
+    let files = take_replace_answer(app);
+    run_replace_answer(app, files);
+}
+
+/// Runs the replace-files question's command when `files` allows it.
+fn run_replace_answer(app: &mut VectorcraftApp, files: Option<DialogResult<PromptAnswer>>) {
     if let Some(DialogResult::Ok(mut answer)) = files
         && answer.choice == PromptChoice::Proceed
         && let Some(r) = answer.take_tag::<ReplaceFiles>()

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
+use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
 
 use super::fx;
 use crate::draw_mask_art;
@@ -35,6 +35,38 @@ fn draw_masks(d: &Document, n: &mut Node, left: &mut u64) -> bool {
 
 fn mask_count(n: &Node) -> u64 {
     n.extras().mask.as_ref().unwrap().art.count_with_masks() as u64
+}
+
+/// A repeat of an instance in a mask keeps the pieces of its art apart under a Pathfinder effect of
+/// its own, which does nothing on a repeat.
+#[test]
+fn a_repeat_in_a_mask_is_not_combined_by_its_pathfinder_effect() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = |id, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look))
+    };
+    let art = Arc::new(Node::group(NodeId(2), vec![square(3, 0.0), square(4, 5.0)]));
+    d.symbols.push(Symbol { name: "Pair".into(), art, dynamic: false });
+    let shown = |combine: bool| {
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+        let mut repeat = Node::new(NodeId(6), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 2.0, 2.0)));
+        if combine {
+            repeat.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        let mut n = masked(1, repeat);
+        assert!(draw_masks(&d, &mut n, &mut 1000));
+        let (mut paths, mut combining) = (0, 0);
+        n.extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "the repeat becomes its copies");
+            paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+            combining += usize::from(crate::has_pathfinder(n));
+        });
+        (paths, combining)
+    };
+    let plain = shown(false);
+    assert!(plain.0 > 1 && plain.1 == 0, "{plain:?}");
+    assert_eq!(shown(true), plain);
 }
 
 /// The objects that geometry effects make in mask art come out of the budget, in the mask itself and
@@ -228,6 +260,24 @@ fn copies_past_the_reach_of_a_document_are_not_charged() {
     assert!(n != source && left > 0, "{left} of 50 objects left");
 }
 
+/// The same holds for a symbol instance, whose copies each hold the art of its symbol.
+#[test]
+fn copies_of_an_instance_past_the_reach_of_a_document_are_not_charged() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = |id: u64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+    };
+    d.symbols.push(Symbol { name: "Two".into(), art: Arc::new(Node::group(NodeId(3), vec![square(4), square(5)])), dynamic: false });
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Two".into(), xf: Affine::IDENTITY });
+    instance.appearance.effects.push(fx("distort.transform", json!({"scaleH": 1000, "scaleV": 1000, "copies": 1000})));
+    let source = masked(1, instance);
+    let mut n = source.clone();
+    let mut left = 1000;
+    assert!(draw_masks(&d, &mut n, &mut left), "the copies made fit");
+    assert!(n != source && left > 500, "{left} of 1000 objects left");
+}
+
 /// An object at 0% opacity in a mask keeps its geometry effects and takes nothing from the budget,
 /// except where it still gives shape: in a knockout group, in a compound shape and in a group with a
 /// fill of its own. So do an object at 0% opacity in the mask of a member, and a disabled mask.
@@ -267,6 +317,57 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
             assert_eq!(left, expected, "{name}: only the object that draws takes from the budget");
             let art = &n.extras().mask.as_ref().unwrap().art;
             assert_eq!(art.children().unwrap()[1], member, "{name}: it stays as it is");
+        } else {
+            assert_eq!((left, &n), (0, &source), "{name}: the mask does not fit");
+        }
+    }
+}
+
+/// The same goes for the art of a mask on an object in the mask: an object at 0% opacity there, all
+/// the art of a disabled mask, and all the art of the mask of an object at 0% opacity in a knockout
+/// group, take nothing from the budget.
+#[test]
+fn art_that_draws_nothing_in_the_mask_of_an_object_in_a_mask_takes_nothing() {
+    let d = Document::new(100.0, 100.0);
+    let mut shown = copied(3);
+    shown.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "copies": 1000})));
+    let clear = Node { opacity: 0.0, ..shown.clone() };
+    let mut disabled = masked(5, shown.clone());
+    disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
+    let clear_object = Node { opacity: 0.0, ..masked(5, shown.clone()) };
+    // The effects apply and count in art whose root is hidden, which an enabled mask draws.
+    let hidden = masked(5, Node { visible: false, ..shown.clone() });
+    // A blend of 1000 steps with an effect, for which its objects are made.
+    let key = |id: u64, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 5.0, 5.0)), look))
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+    let mut blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![key(8, 0.0), key(9, 60.0)], spec });
+    blend.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+    let clear_live = Node { opacity: 0.0, ..masked(5, blend.clone()) };
+    let mut disabled_live = masked(5, blend.clone());
+    disabled_live.extras_mut().mask.as_mut().unwrap().disabled = true;
+    let cases = [
+        ("a blend in a disabled mask", disabled_live, Knockout::Neutral, true),
+        ("a blend in the mask of a clear object in a knockout group", clear_live, Knockout::On, true),
+        ("a blend that draws", masked(5, blend), Knockout::Neutral, false),
+        ("art with a hidden root", hidden, Knockout::Neutral, false),
+        ("clear art", masked(5, clear.clone()), Knockout::Neutral, true),
+        ("a clear member of the art", masked(5, Node::group(NodeId(6), vec![Arc::new(clear)])), Knockout::Neutral, true),
+        ("a disabled mask", disabled, Knockout::Neutral, true),
+        ("a clear object in a knockout group", clear_object, Knockout::On, true),
+        ("art that draws", masked(5, shown.clone()), Knockout::Neutral, false),
+        ("art that draws in a knockout group", masked(5, shown), Knockout::On, false),
+    ];
+    for (name, member, knockout, fits) in cases {
+        let source = masked(1, Node { knockout, ..Node::group(NodeId(4), vec![Arc::new(copied(2)), Arc::new(member.clone())]) });
+        let mut n = source.clone();
+        let mut left = 50;
+        assert_eq!(draw_masks(&d, &mut n, &mut left), fits, "{name}");
+        if fits {
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            assert_eq!(mask_count(&art.children().unwrap()[1]), mask_count(&member), "{name}: it stays as it is");
         } else {
             assert_eq!((left, &n), (0, &source), "{name}: the mask does not fit");
         }

@@ -244,8 +244,9 @@ fn a_mesh_carries_the_sides_graphics_on_the_side_unrolled() {
     // graphics, and one triangle less than it holds refuses it.
     let (plain, no_faces) = meshes(&d, &object(json!({"rotationX": -20.0, "rotationY": 35.0})));
     assert_eq!((triangles(&parts), no_faces), (triangles(&plain), vec![None]));
-    assert!(super::super::meshes_of_within(Some(&d), [&n], triangles(&parts)).is_ok());
-    assert!(super::super::meshes_of_within(Some(&d), [&n], triangles(&parts) - 1).is_err());
+    let symbols = map_art::MapSource::new(&d);
+    assert!(super::super::meshes_of_within(Some(&symbols), [&n], triangles(&parts)).is_ok());
+    assert!(super::super::meshes_of_within(Some(&symbols), [&n], triangles(&parts) - 1).is_err());
 }
 
 /// The graphics go once, on the walls of the longest outline: with a fill and a stroke, the
