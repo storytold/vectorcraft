@@ -1,17 +1,19 @@
-//! What the Tool Options dialogs share: their title, setting a tool's options, the reference point row and reading a
-//! length a dialog holds.
+//! What the Tool Options dialogs share: their title, setting a tool's options, the reference point row, and reading and
+//! setting a length a dialog holds.
 
 // PLAN: ui-egui reaches the framework through `craft::..`; the crate's Cargo.toml needs the `craft` dependency
 // (hub-w1 owns the manifest).
 use craft::behavior::Anchor9;
 use craft::i18n::Word;
 use craft::ui::contract::{Bind, Show as _};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::patterns::form_dialogs::{DialogFields, Param};
 use craft::ui::pickers::{ReferencePoint, ReferencePointLook};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Unit;
 
+use super::form;
 use crate::VectorcraftApp;
 
 /// The title of `tool`'s options dialog: "{tool} Options".
@@ -46,9 +48,18 @@ fn localized_reference_corners() -> WordRows {
     })
 }
 
-/// A row of the nine-point reference picker over the index `key` holds ([`reference_index`]).
+/// The set-time rule of a nine-point reference row: keeps a whole number from 0 to 8 as the index under `key` and
+/// refuses any other value, so [`reference_index`] never reads one as another point.
+pub(crate) fn set_reference(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let index = form::whole_number(&value).filter(|index| (0..=8).contains(index)).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
+    fields.set(key, index);
+    Ok(())
+}
+
+/// A row of the nine-point reference picker over the index `key` holds ([`reference_index`]). Automation sets it by
+/// [`set_reference`].
 pub(crate) fn reference_param(key: &str, label: impl Into<Label>) -> Param {
-    reference_row(key, label, false)
+    reference_row(key, label, false).on_set(set_reference)
 }
 
 /// A row of the nine-point reference picker for a dialog whose OK refuses a value that is not an index from 0 to 8:
@@ -87,4 +98,15 @@ fn reference_row(key: &str, label: impl Into<Label>, exact: bool) -> Param {
 /// ("25.4 mm"), so automation that types a unit still reads. `default` when the key is missing or does not read.
 pub(crate) fn length_of(fields: &DialogFields, key: &str, default: f64) -> f64 {
     fields.number(key).or_else(|| fields.text(key).and_then(|text| Unit::Points.parse(text))).unwrap_or(default)
+}
+
+/// The points `value` gives: a number as it is, a text as the length it reads as ([`length_of`]).
+pub(crate) fn length_value(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| Unit::Points.parse(value.as_str()?))
+}
+
+/// The set-time rule of a length a custom row keeps under `key` ([`length_value`]). Refuses any other value.
+pub(crate) fn set_length(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    fields.set(key, length_value(&value).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
 }

@@ -4,7 +4,9 @@
 //! status bar shows it, and opens in a new tab once it is ready, as it would at once: the same notes,
 //! recent files and errors. When Color Settings changed meanwhile so that the color policies do
 //! otherwise with the images of a raster image file, or with the profiles a document is tagged with,
-//! they are applied again on such a thread first. A file that takes longer than
+//! they are applied again on such a thread first. An image or a drawing whose CMYK inks became RGB as
+//! it was decoded is decoded again there when the working CMYK space changed, and linked files whose
+//! inks did are read again. A file that takes longer than
 //! [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF
 //! of several pages, the pages read and "Page n of N"; else a bar that moves while it is read),
 //! Cancel (also Esc, `file.cancelOpen`: the file doesn't open, and a PDF's import stops before its
@@ -330,7 +332,8 @@ pub(crate) fn start_then(
 }
 
 /// Do what is left of the read of `file` ([`ReadFile::read_left`]) on a worker under `scope`: after an
-/// open question, or once more for color policies that changed since they were applied. The file then
+/// open question, or once more for color policies that changed since they were applied, or for a
+/// working CMYK space that changed since the inks of an image became RGB through it. The file then
 /// returns to the normal open flow, which can ask its next question before installing it, and sends it
 /// back here when Color Settings changed again meanwhile.
 pub(crate) fn continue_read(
@@ -419,7 +422,7 @@ pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
         || app.pending_plugin_install.is_some()
         || app.pending_profile_open.is_some()
         || !app.queued_profile_opens.is_empty()
-        || !app.ui.text_opens.is_empty()
+        || !app.import_opens.is_empty()
         || crate::dialogs::missing_fonts::waiting(app)
     {
         return false;
@@ -467,7 +470,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if !drain_activations(app) {
         return;
     }
-    // A DWG drawing that has been converted asks for its import options.
+    // A DWG drawing that has been converted asks for its import options. `drain_activations` returned
+    // above while another file asks for its own or waits to, so no open dialog is replaced.
     let mut i = 0;
     while let Some(c) = app.opening.converting.get(i) {
         let r = match c.done.try_recv() {
@@ -531,31 +535,50 @@ pub fn poll(app: &mut VectorcraftApp) {
     open_queued(app);
 }
 
-/// The progress window's Cancel: the files being read, and the files picked with them that wait
-/// their turn ([`queue`]), don't open, and the DWG drawings being converted don't open or place.
+/// The progress window's Cancel: the files being read, the files picked with them that wait their
+/// turn ([`queue`]) and the files that wait to ask for their import options don't open, and the DWG
+/// drawings being converted don't open or place.
 /// A PDF page import stops before its next page, reading linked files stops, and converting the
 /// colors of an image file stops. An importer plug-in stops between two slices of its budget. Other
 /// built-in readers and conversions run to completion, and their results are dropped. Returns
 /// `{cancelled: n}`.
 pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
+    let unanswered = cancel_unanswered(app);
     let cancelled = std::mem::take(&mut app.opening.pending);
-    let converting = std::mem::take(&mut app.opening.converting);
-    let queued = std::mem::take(&mut app.opening.queued).len();
+    let placing = std::mem::take(&mut app.opening.converting);
     for p in &cancelled {
         p.token.cancel();
     }
-    // The status bar no longer says it is opening or converting.
-    for label in cancelled.iter().map(|p| &p.label).chain(converting.iter().map(|c| &c.label)) {
-        if app.ui.status == format!("{label}…") {
-            app.ui.status.clear();
-        }
-    }
-    json!({ "cancelled": cancelled.len() + converting.len() + queued })
+    clear_status(app, cancelled.iter().map(|p| &p.label).chain(placing.iter().map(|c| &c.label)));
+    json!({ "cancelled": cancelled.len() + placing.len() + unanswered })
 }
 
-/// Can a pending read, conversion, or file waiting in a picker batch be canceled?
+/// Drops the files that wait ([`files_wait`]) and returns how many there were. The files being read
+/// still open, and the drawings being placed are still placed.
+pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
+    let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
+    app.opening.converting = placing;
+    clear_status(app, opening.iter().map(|c| &c.label));
+    opening.len() + std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting()
+}
+
+/// The status bar no longer says that a file with one of the `labels` is opening or converting.
+fn clear_status<'a>(app: &mut VectorcraftApp, mut labels: impl Iterator<Item = &'a String>) {
+    if labels.any(|label| app.ui.status == format!("{label}…")) {
+        app.ui.status.clear();
+    }
+}
+
+/// Can a pending read, conversion, or waiting file ([`files_wait`]) be canceled?
 pub fn can_cancel(app: &VectorcraftApp) -> bool {
-    !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || !app.opening.queued.is_empty()
+    !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || files_wait(app)
+}
+
+/// Do files wait their turn: files picked together ([`queue`]), files that ask for their import
+/// options once another one's dialog closes, or DWG drawings being converted to open, which ask after
+/// that?
+pub(crate) fn files_wait(app: &VectorcraftApp) -> bool {
+    !app.opening.queued.is_empty() || !app.import_opens.is_empty() || app.opening.converting.iter().any(Converting::opens)
 }
 
 /// The progress window's Continue in Background: the files go on being read, and the drawings
@@ -588,7 +611,7 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     // These questions hold pending reads in `may_switch`. Give them the dialog slot even
     // while another read is pending, or progress and the question wait for each other.
-    if !app.queued_profile_opens.is_empty() || !app.ui.text_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
+    if !app.queued_profile_opens.is_empty() || !app.import_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
         return None;
     }
     let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));

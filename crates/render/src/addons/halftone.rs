@@ -196,7 +196,11 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Opt
     };
     let original = ht.clip.then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
-    let outline = if ht.clip { art_outline(separated.shape.as_ref().unwrap_or(&separated.art)) } else { None };
+    let brush_pieces = |path: &PathData, s: &StrokeLayer, left: &mut usize| {
+        s.brush.as_ref()?;
+        vectorcraft_brush::node_pieces_within(&brushes, doc, &stroked(path.clone(), s), left)
+    };
+    let outline = if ht.clip { art_outline(doc, separated.shape.as_ref().unwrap_or(&separated.art), &brush_pieces) } else { None };
     if let Some(nodes) = original
         && outline.is_none()
         && !separated.art.is_empty()
@@ -243,8 +247,13 @@ fn tints_art(art: &Node) -> bool {
 }
 
 fn brush_reach(stroke: &StrokeLayer) -> f64 {
+    vectorcraft_brush::reach(&stroked(PathData::default(), stroke))
+}
+
+/// `path` with nothing but `stroke`.
+fn stroked(path: PathData, stroke: &StrokeLayer) -> Node {
     let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() };
-    vectorcraft_brush::reach(&Node::path(NodeId(0), PathData::default(), appearance))
+    Node::path(NodeId(0), path, appearance)
 }
 
 /// How much of each pixel over `region` the area in `outline` covers, as a byte.
