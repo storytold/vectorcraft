@@ -7974,12 +7974,17 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         // Its copies are objects of their own.
         let moved_whole =
             whole.as_ref().map(|(whole, _)| measure_whole(&fx[at], &params, std::slice::from_ref(whole), (tb, room), &ctx.item(item), true));
+        // Where the whole path has no room for all the copies, the piece has no more of them.
+        let fewer = moved_whole.iter().flatten().map(|paths| paths.len().saturating_sub(1)).fold(copies, usize::min);
         let (made, moved) = if matches!(moved_whole, Some(None)) {
             crate::note_incomplete_effect();
             (Budget::of(&g), false)
+        } else if fewer == 0 && copies > 0 {
+            // Without a copy, the original stays where it is.
+            (Budget::of(&g), false)
         } else {
             let nodes = copy_room(&p);
-            transform_leaf(&mut p, &g, map, copies, options, (room, &nodes), copied, Some((&rest, &keep)))
+            transform_leaf(&mut p, &g, map, fewer, options, (room, &nodes), copied, Some((&rest, &keep)))
         };
         *used = used.plus(made);
         if moved && copied {
