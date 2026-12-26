@@ -13,7 +13,7 @@ use vectorcraft_color::BlendMode;
 
 use super::{Reads, SymbolBoxes};
 use crate::overprint::{DiscardWhite, darken_overprints};
-use crate::placed_document::{MAX_DEPTH, reads_revision};
+use crate::placed_document::{MAX_DEPTH, reads_revision, uses_resources};
 use crate::{AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer, find_stored_brush};
 
 #[cfg(test)]
@@ -42,9 +42,20 @@ pub(super) enum Shown {
     Mounted(String),
 }
 
-/// Identifies a placed file answer by document address, nesting depth, optional brush name,
-/// overprint settings, and the addresses of the brush check and of the tile filter, if any.
-type FileAnswerKey = (usize, usize, Option<String>, (bool, bool), [Option<usize>; 2]);
+/// What a placed file is asked.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Asked {
+    /// Whether its art blends.
+    Art,
+    /// Whether the art of its brush of this name blends.
+    Brush(String),
+    /// Whether the art of its brush of this name uses resources ([`SymbolBoxes::brush_uses_resources`]).
+    BrushResources(String),
+}
+
+/// Identifies a placed file answer by document address, nesting depth, what is asked, overprint
+/// settings, and the addresses of the brush check and of the tile filter, if any.
+type FileAnswerKey = (usize, usize, Asked, (bool, bool), [Option<usize>; 2]);
 
 /// What [`SymbolBoxes::in_file`] found. Each answer comes with the document, held weakly so that
 /// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
@@ -239,7 +250,7 @@ impl SymbolBoxes<'_> {
         let not_read = read.as_ref().is_none_or(|read| read.preview) && self.doc.images.contains_key(&p.key);
         not_read
             || read.is_some_and(|read| {
-                self.in_file(&read.doc, None, |file| {
+                self.in_file(&read.doc, Asked::Art, |file| {
                     let mut shows = HashSet::new();
                     file.root_blends(&file.darkened(&read.art), &mut shows) || shows.iter().any(|shown| file.art_blends(shown))
                 })
@@ -259,15 +270,15 @@ impl SymbolBoxes<'_> {
     }
 
     /// `answer` in the boxes of `doc`, the document of a file placed in this one, or false for a file
-    /// placed too deep to be drawn ([`MAX_DEPTH`]). The answer about `doc`'s art, or about its brush
-    /// `brush`, is kept on this thread for as long as it holds ([`FileAnswers`]).
-    fn in_file(&self, doc: &Arc<Document>, brush: Option<&str>, answer: impl FnOnce(&SymbolBoxes) -> bool) -> bool {
+    /// placed too deep to be drawn ([`MAX_DEPTH`]). The answer to what is `asked` about `doc` is kept
+    /// on this thread for as long as it holds ([`FileAnswers`]).
+    fn in_file(&self, doc: &Arc<Document>, asked: Asked, answer: impl FnOnce(&SymbolBoxes) -> bool) -> bool {
         self.reads_files.set(true);
         if self.file_depth >= MAX_DEPTH {
             return false;
         }
         let rules = [self.is_brush.map(|check| check as usize), self.drawn_tile.map(|drawn| drawn as usize)];
-        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned), self.darkened_overprints(), rules);
+        let key = (Arc::as_ptr(doc) as usize, self.file_depth, asked, self.darkened_overprints(), rules);
         let revision = reads_revision();
         let holds = |at: Option<u64>| at.is_none_or(|at| at == revision);
         let known = FILE_ANSWERS.with_borrow(|kept| kept.get(&key).filter(|(_, at, _)| holds(*at)).map(|(_, _, blends)| *blends));
@@ -352,14 +363,27 @@ impl SymbolBoxes<'_> {
             Shown::Brush(name) => brush_art(self.doc, name, self.is_brush).iter().any(|art| self.tile_blends(art, shows)),
             Shown::FileBrush(key, name) => {
                 let Some(file) = self.doc.placed_brush_owner(key) else { return false };
-                // The document's own brush of that name can take its place.
-                if !self.doc.holds_placed_resources(key) {
-                    shows.insert(Shown::Brush(name.clone()));
-                }
+                let own = name;
                 let name = self.doc.mounted_brush_art(key, name).map_or(name.as_str(), |(stored, _)| stored);
-                self.in_file(&file, Some(name), |file| file.art_blends(&Shown::Brush(name.to_owned())))
+                // The document's own brush of that name can take the place of one that needs resources.
+                if !self.doc.holds_placed_resources(key)
+                    && self.in_file(&file, Asked::BrushResources(name.to_owned()), |file| file.brush_uses_resources(name))
+                {
+                    shows.insert(Shown::Brush(own.clone()));
+                }
+                self.in_file(&file, Asked::Brush(name.to_owned()), |file| file.art_blends(&Shown::Brush(name.to_owned())))
             }
         }
+    }
+
+    /// Whether the art of the document's brush named `name` uses images, patterns, symbols or placed
+    /// files, without the fills of open paths that the document hides.
+    fn brush_uses_resources(&self, name: &str) -> bool {
+        let doc = self.doc;
+        brush_art(doc, name, self.is_brush).iter().any(|art| {
+            let drawn = if doc.hides_open_fills() { doc.piece_with_open_fills_hidden(art) } else { Cow::Borrowed(art) };
+            uses_resources(&drawn)
+        })
     }
 
     /// [`Self::own_art_blends`] of `art`, the root of art shown by name, with its own blend mode and
@@ -795,12 +819,25 @@ mod tests {
     /// of that name when the document does not hold what the file's brush needs.
     #[test]
     fn strokes_that_name_a_files_brush_blend_through_as_that_brush_does() {
-        for (n, (in_file, own, blends)) in [(false, false, false), (true, false, true), (false, true, true)].into_iter().enumerate() {
+        // Whether the file's brush multiplies and has a pattern, whether the document's own multiplies, and the answer.
+        for (n, (in_file, pattern, own, blends)) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, false, true, false),
+            (false, true, true, true),
+            (false, true, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let art = |d: &mut Document, multiplies| square(d, if multiplies { BlendMode::Multiply } else { BlendMode::Normal });
             let mut d = Document::new(100.0, 100.0);
             let mut file = Document::new(10.0, 10.0);
             let page = art(&mut file, false);
-            let stamp = art(&mut file, in_file);
+            let mut stamp = art(&mut file, in_file);
+            if pattern {
+                stamp.appearance.set_fill(crate::pattern::pattern_paint("Tile"));
+            }
             brush(&mut file, "Brush", "art", &stamp);
             let stamp = art(&mut d, own);
             brush(&mut d, "Brush", "art", &stamp);
@@ -808,7 +845,7 @@ mod tests {
             read_as(&p, file, page);
             let mut line = brushed(&mut d, "Brush");
             line.appearance.stroke_mut().unwrap().brush_placement = Some(p.key.as_str().into());
-            assert_eq!(line.blends_through_in(&d.symbol_boxes()), blends, "in the file {in_file}, in the document {own}");
+            assert_eq!(line.blends_through_in(&d.symbol_boxes()), blends, "in the file {in_file}, with a pattern {pattern}, in the document {own}");
         }
     }
 
