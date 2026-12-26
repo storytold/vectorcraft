@@ -1373,6 +1373,17 @@ fn tile_xf(space: Affine, matrix: Option<Affine>, tile: Rect) -> Affine {
     space * matrix.unwrap_or(Affine::IDENTITY) * FLIP * Affine::translate((0.0, -tile.height()))
 }
 
+/// Where a swatch places its pattern, whose tile is `tile`, from the `matrix` its cell in the palette
+/// has in data VectorCraft wrote: the matrix moves, turns and scales the pattern in its own space (y
+/// up, the tile's lower left its origin), so the identity leaves it unplaced, as a matrix that can't
+/// be inverted does.
+pub(super) fn swatch_xf(matrix: Affine, tile: Rect) -> Affine {
+    if matrix == Affine::IDENTITY {
+        return matrix;
+    }
+    pattern_xf(tile_xf(Affine::IDENTITY, None, tile), Some(matrix), tile).unwrap_or(Affine::IDENTITY)
+}
+
 /// A style's pattern (`StyleItem::Pattern`): the file's pattern `name` placed by `matrix` (its
 /// space → art space; `controls` apply first for a pattern defined in the version 7 form, `v7`
 /// those patterns' names) and carried into the document by `space`, with the name `names` give
@@ -3365,7 +3376,8 @@ mod tests {
 
     /// An image takes a style of one or several Transforms, with copies and with a Feather too, and
     /// one of a Warp with a Feather, and keeps their order. With an opacity mask it takes the
-    /// Transforms and not the Warp. A path takes none of these but one Transform without copies.
+    /// Transforms and not the Warp. A path takes none of these but one Transform; `style_marker`
+    /// compares one with copies with the drawn look.
     #[test]
     fn an_image_takes_transforms_and_effects_beside_them() {
         let warp = ("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
@@ -3397,7 +3409,7 @@ mod tests {
         type Filters<'a> = &'a [(&'a str, &'a str)];
         let cases: [(Filters, &[&str], bool, bool); 7] = [
             (&[moved], &[t], true, true),
-            (&[copied], &[t], true, false),
+            (&[copied], &[t], true, true),
             (&[moved, copied], &[t, t], true, false),
             (&[feather, copied], &[f, t], true, false),
             (&[moved, feather], &[t, f], true, false),

@@ -6,8 +6,8 @@ use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, GState, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
-    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, HashSet, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
-    Reader, Rect, Structure, Swatch, Tok, Unit, Unread, V, obj,
+    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
+    Structure, Swatch, Tok, Unit, Unread, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
@@ -712,6 +712,11 @@ struct PaletteNameNotes {
     keys: Vec<String>,
     /// Whether a gradient that names a swatch has a shortened name.
     shortened_gradient: bool,
+}
+
+/// The tiles of `patterns` by name, the first one's where two have a name.
+fn pattern_tiles(patterns: &[PatternDef]) -> HashMap<&str, Rect> {
+    patterns.iter().rev().map(|d| (d.name.as_str(), d.tile)).collect()
 }
 
 /// The swatches and color groups of the palette of the editing data `data`, for a file whose
@@ -1687,7 +1692,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
     /// swatch only when its gradient was read, and a pattern swatch only for a pattern of the file's
-    /// that was read (in `own`), or, where the file doesn't define it, one of the page's, `page`.
+    /// that was read (in `own`), or, where the file doesn't define it, one of the page's, `page`,
+    /// placed as the palette has it in data VectorCraft wrote ([`swatch_xf`](super::ops::swatch_xf)).
     /// `name_notes`, when given, collects the name-note keys of retained labels and inherited gradient
     /// names. Returns `None` when the palette is empty.
     fn palette_swatches(
@@ -1702,9 +1708,9 @@ impl<'a> Reader<'a> {
         let palette = std::mem::take(&mut self.palette);
         // File keys and display names for shortened references resolved against page patterns.
         let mut shown = Vec::new();
-        let own: HashSet<&str> = own.iter().map(|d| d.name.as_str()).collect();
+        let own = pattern_tiles(own);
         // The page's patterns, without those whose name the file gives a pattern of its own.
-        let mut page: HashSet<&str> = page.iter().map(|d| d.name.as_str()).collect();
+        let mut page = pattern_tiles(page);
         self.global_names.pattern_names().for_each(|name| {
             page.remove(name);
         });
@@ -1727,21 +1733,26 @@ impl<'a> Reader<'a> {
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
-                Cell::Pattern(p) => {
+                Cell::Pattern(p, matrix) => {
                     let defined = self.global_names.defined(Global::Pattern, &p);
                     let pattern = defined.map_or_else(|| obj::paint_text(&p), str::to_string);
-                    // A page pattern stands in only for one the editing data doesn't define.
-                    let known = if defined.is_some() { &own } else { &page };
-                    if (defined.is_none() && self.global_names.pattern_is_unread(&p)) || !known.contains(pattern.as_str()) {
+                    if defined.is_none() && self.global_names.pattern_is_unread(&p) {
                         return None;
                     }
+                    // A page pattern stands in only for one the editing data doesn't define.
+                    let known = if defined.is_some() { &own } else { &page };
+                    let found = *known.get(pattern.as_str())?;
+                    // The matrix goes by the tile of the file's own definition: `own` can have another
+                    // pattern of that name before it.
+                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(found);
+                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
                     if defined.is_none() && pattern != p {
                         shown.push((p, pattern.clone()));
                     }
                     if e.from_paint {
                         e.name.clone_from(&pattern);
                     }
-                    (Paint::Pattern { pattern, xf: Affine::IDENTITY }, false, false)
+                    (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
             if label_of_paint && let Some(notes) = name_notes.as_deref_mut() {
@@ -1764,7 +1775,7 @@ impl<'a> Reader<'a> {
     /// file names it.
     fn paints_with(&self, name: &str) -> bool {
         use crate::import::ai::palette::Cell;
-        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p) if p == name);
+        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p, _) if p == name);
         self.painted_patterns.contains(name)
             || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
             || self.style_patterns().any(|p| p == name)
