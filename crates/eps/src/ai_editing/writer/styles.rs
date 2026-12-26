@@ -160,6 +160,15 @@ pub(super) fn styled_contents(nodes: &[Arc<Node>]) -> StyledMap {
     out
 }
 
+/// Is type in the contents of an envelope in `n`, or in its opacity mask's art, that may be written
+/// with an art style ([`styled_contents`]) linked to a graphic style?
+fn links_in_envelopes(n: &Node) -> bool {
+    let linked = |content: &[Arc<Node>]| styled_contents(content).values().any(|t| t.extras().graphic_style.is_some());
+    matches!(&n.kind, NodeKind::Envelope { content, .. } if linked(content))
+        || n.extras().mask.as_ref().is_some_and(|m| links_in_envelopes(&m.art))
+        || n.children().is_some_and(|c| c.iter().any(|m| links_in_envelopes(m)))
+}
+
 /// The groups of `doc`'s art with a visible Pathfinder effect, by id, whatever their members are: baking
 /// leaves the pieces its operation makes, which [`Writer::applied_style`] may give a style of the
 /// group's other effects. Compound shapes, whose area their own fills and strokes paint, and the
@@ -1207,7 +1216,9 @@ impl Writer<'_> {
         // still written when an object is linked to one of them, so that it keeps its link.
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
         let linked = self.styled.values().chain(definitions).any(|n| n.extras().graphic_style.is_some());
-        if !linked && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles {
+        // Type in envelopes' contents is only among the styled objects while these are written.
+        let in_envelopes = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).any(|n| links_in_envelopes(n));
+        if !linked && doc.graphic_styles == Document::new(1.0, 1.0).graphic_styles && !in_envelopes() {
             return;
         }
         for g in doc.graphic_styles.iter() {

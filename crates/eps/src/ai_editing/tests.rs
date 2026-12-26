@@ -24875,6 +24875,31 @@ fn stroked_type_in_an_envelope_keeps_its_graphic_style_link() {
     }
 }
 
+/// Type in a live envelope that is the only object linked to a style of a new document's panel keeps
+/// its link: the panel's styles are written for it.
+#[test]
+fn type_in_an_envelope_keeps_its_link_to_a_new_documents_style() {
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let outline = doc.graphic_styles.iter().find(|g| g.name == "Black Outline").expect("a new document's style").clone();
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = Arc::make_mut(content.last_mut().unwrap());
+        text.extras_mut().graphic_style = Some(outline.id);
+        text.appearance = outline.appearance.clone().into();
+        put(&mut doc, envelope);
+        let (top, warnings, notes) = read_with_page(&doc);
+        for warning in [writer::STYLE_LINKS, writer::ENVELOPES, writer::TYPE] {
+            assert!(!warnings.iter().any(|w| w == warning), "editing {editing}: {warnings:?}");
+        }
+        assert_eq!(program(&doc).matches("1 (Black Outline) XW\n").count(), 1, "editing {editing}");
+        let [back] = top.as_slice() else { panic!("editing {editing}: {top:#?} {notes:?}") };
+        let NodeKind::Envelope { content, .. } = &back.kind else { panic!("editing {editing}: {back:#?} {notes:?}") };
+        let links: Vec<_> = content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.extras().graphic_style.is_some()).collect();
+        assert_eq!(links, [true], "editing {editing}: {notes:?}");
+    }
+}
+
 /// Type with an effect of its own in an envelope's contents is written as its outlines, and the
 /// envelope as its art with the warning, without a style or a story left behind.
 #[test]
