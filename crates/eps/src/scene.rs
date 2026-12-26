@@ -2745,13 +2745,13 @@ impl<'a> Scene<'a> {
                 {
                     self.encodes += 1;
                 }
-                if self.in_rip && blob.is_some_and(|b| !b.spot_plates().is_empty()) {
-                    self.warn(DCS_SPOTS);
-                }
                 let Ok(plates) = blob.filter(|_| self.in_rip).map_or(Ok(None), ImageBlob::separated_cancellable) else {
                     self.canceled = true;
                     return;
                 };
+                if self.in_rip && plates.is_none() && blob.is_some_and(|b| self.has_spot_ink(b)) {
+                    self.warn(DCS_SPOTS);
+                }
                 let inks = if plates.is_none() { blob.and_then(|b| self.cmyk_samples(b)) } else { None };
                 let code = match (plates, inks) {
                     (Some(plates), _) => self.encode_plates(&plates),
@@ -2794,8 +2794,19 @@ impl<'a> Scene<'a> {
         Some((samples, inks.width, inks.height))
     }
 
-    /// The plates of a placed DCS file as one CMYK image: its process plates as they are, over them
-    /// its spot plates in process colors, the document's swatch of the ink's name when it has one.
+    /// Whether placed DCS file `blob` lists a plate for a spot swatch of the document. When its
+    /// plates can't be read, its composite prints that ink in process colors.
+    fn has_spot_ink(&self, blob: &ImageBlob) -> bool {
+        blob.spot_plates().iter().any(|(name, _)| vectorcraft_doc::inks::spot_color(self.doc, name).is_some())
+    }
+
+    /// The plates of a placed DCS file as one image: its process plates as they are, and each spot
+    /// plate whose ink is a spot swatch of the document on that ink, in a DeviceN space of the four
+    /// process inks and those spot inks. The other spot plates (the job converts the ink, or the
+    /// document has no spot swatch of it) are laid over the process plates in process colors, the
+    /// document's swatch of the ink's name when it has one. So are all of them, with a warning, when
+    /// there is no such space ([`Self::plates_space`]) or the page has no room for that many samples;
+    /// the image is then in CMYK.
     fn encode_plates(&mut self, plates: &Separated) -> Option<ImageCode> {
         if u64::from(plates.width) * u64::from(plates.height) > MAX_IMAGE_PIXELS {
             self.warn(LARGE_IMAGE);
@@ -2815,9 +2826,43 @@ impl<'a> Scene<'a> {
             }
             None => p.cmyk,
         };
-        let [c, m, y, k] = vectorcraft_color::cms::PROCESS_PLATES.map(|plate| plates.coverage_as(plate, &|_| false, &equivalent));
+        let spots: Vec<&InkPlate> = plates.spots().filter(|p| vectorcraft_doc::inks::spot_color(doc, &p.name).is_some()).collect();
+        if let Some(GradientSpace::Inks(space, n)) = self.plates_space(plates, &spots) {
+            let own = |name: &str| spots.iter().any(|p| p.name == name);
+            let process = PROCESS_PLATES.map(|plate| plates.coverage_as(plate, &own, &equivalent));
+            // The inks of a pixel together, in the order the space names them.
+            let mut samples = vec![0; process[0].len() * n];
+            for (i, ink) in process.iter().chain(spots.iter().map(|p| &p.data)).enumerate() {
+                samples.iter_mut().skip(i).step_by(n).zip(ink).for_each(|(sample, v)| *sample = *v);
+            }
+            let code = self.samples_code(&space, n, (plates.width, plates.height), &samples, None);
+            // With room for what a placement writes around it ([`Self::image`]).
+            if self.size().saturating_add(code.inline_len).saturating_add(128) <= self.max_body {
+                return Some(code);
+            }
+        }
+        if !spots.is_empty() {
+            self.warn(DCS_SPOTS);
+        }
+        let [c, m, y, k] = PROCESS_PLATES.map(|plate| plates.coverage_as(plate, &|_| false, &equivalent));
         let samples: Vec<u8> = c.iter().zip(&m).zip(y.iter().zip(&k)).flat_map(|((c, m), (y, k))| [*c, *m, *y, *k, 255]).collect();
         self.encode_inks(&samples, plates.width, plates.height)
+    }
+
+    /// The DeviceN space of the process inks and the inks of `spots`, spot plates of `plates`, each
+    /// the ink of a spot swatch. `None` without any, at Level 2, which has no DeviceN spaces, when
+    /// the inks can't share one ([`Self::device_n_space`]), when a swatch has Registration's name,
+    /// whose colorant `All` no such space may name, and when they hold more samples than an image of
+    /// plates may ([`Separated::fits`]).
+    fn plates_space(&mut self, plates: &Separated, spots: &[&InkPlate]) -> Option<GradientSpace> {
+        if spots.is_empty() || self.o.level == Level::Two || !Separated::fits(plates.width, plates.height, PROCESS_PLATES.len() + spots.len()) {
+            return None;
+        }
+        if spots.iter().any(|p| p.name == vectorcraft_color::swatch::REGISTRATION) {
+            return None;
+        }
+        let names: Vec<String> = spots.iter().map(|p| p.name.clone()).collect();
+        self.device_n_space(&[0, 1, 2, 3], &names)
     }
 
     /// Keep `code` for the placements that draw it: its index in `codes`.
@@ -3245,28 +3290,36 @@ impl<'a> Scene<'a> {
             }
             data.extend(v.iter().take(n));
         }
+        let mask = if keyed { key.get(..n) } else { None };
+        Some(self.samples_code(space.name(), n, (w, h), &data, mask))
+    }
+
+    /// Samples `data`, `n` components a pixel of color space `space` (`w` × `h`, rows from the
+    /// top), as the operators and data that draw them on the unit square, leaving out the pixels of
+    /// color `key` when it is given.
+    fn samples_code(&self, space: &str, n: usize, (w, h): (u32, u32), data: &[u8], key: Option<&[u8]>) -> ImageCode {
         let (filter, encoded) = match self.o.level {
-            Level::Three => ("/FlateDecode", ps::deflate(&data)),
+            Level::Three => ("/FlateDecode", ps::deflate(data)),
             Level::Two => {
                 let mut rl = Vec::with_capacity(data.len() / 2);
-                ps::packbits(&data, &mut rl);
+                ps::packbits(data, &mut rl);
                 // End of data.
                 rl.push(128);
                 ("/RunLengthDecode", rl)
             }
         };
-        let prelude = format!("{} setcolorspace\n", space.name());
+        let prelude = format!("{space} setcolorspace\n");
         let decode = "0 1 ".repeat(n);
         let mut dict = format!(
             "<< /ImageType {} /Width {w} /Height {h} /BitsPerComponent 8 /Decode [{}] /ImageMatrix [{w} 0 0 {h} 0 0]",
-            if keyed { 4 } else { 1 },
+            if key.is_some() { 4 } else { 1 },
             decode.trim_end()
         );
-        if keyed {
-            let mask: Vec<String> = key.iter().take(n).map(|v| format!("{v} {v}")).collect();
+        if let Some(key) = key {
+            let mask: Vec<String> = key.iter().map(|v| format!("{v} {v}")).collect();
             let _ = write!(dict, " /MaskColor [{}]", mask.join(" "));
         }
-        Some(image_code(prelude, dict, filter, "image", encoded))
+        image_code(prelude, dict, filter, "image", encoded)
     }
 }
 

@@ -1376,26 +1376,30 @@ fn eps_unread_group_uses_printed_page_art() {
 }
 
 /// An unread object whose page art is an image mask in a spot ink takes that art colorized by the
-/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own.
+/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own, or only
+/// the default one of its name, whose place it takes.
 #[test]
 fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
-    let page = format!(
-        "{}\n[/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
-         gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
-        page_square(10, 10)
-    );
-    let result = import(&eps(&page, &art)).unwrap();
-    assert_eq!(names(&result.document), ["Live", "Mixed"], "{:?}", result.warnings);
-    let mut found = vec![];
-    result.document.walk(|n| {
-        if matches!(n.kind, NodeKind::Image(_)) {
-            found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
-        }
-    });
-    let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == "Spot Red");
-    assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{found:?}");
-    assert!(result.document.swatch("Spot Red").is_some_and(|s| s.spot), "the ink's swatch comes with the page art");
+    for name in ["Spot Red", "Red"] {
+        let page = format!(
+            "{}\n[/Separation ({name}) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
+             gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
+            page_square(10, 10)
+        );
+        let result = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&result.document), ["Live", "Mixed"], "{name}: {:?}", result.warnings);
+        let mut found = vec![];
+        result.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
+            }
+        });
+        let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == name);
+        assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{name}: {found:?}");
+        let swatches: Vec<bool> = result.document.swatches_iter().filter(|s| s.name == name).map(|s| s.spot).collect();
+        assert_eq!(swatches, [true], "{name}: the ink's swatch comes with the page art");
+    }
 }
 
 /// The page art an unread object takes when it is an image mask in a spot ink at a tint prints as
@@ -1679,14 +1683,17 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_keeps_the_swatches_of_its_palette() 
     let art = native(&format!("{PALETTE}{}", layer("Texture", true, &format!("{}\n{image}", square(10, 10)))));
     let mut part = pdf_part(10.0, 86.0);
     let gold = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.2, 0.9, 0.1));
-    part.swatches.push(vectorcraft_color::swatch::Swatch { name: "Gold ink".into(), paint: gold, global: true, spot: true });
+    let ink = |name: &str| vectorcraft_color::swatch::Swatch { name: name.into(), paint: gold.clone(), global: true, spot: true };
+    part.swatches.push(ink("Gold ink"));
+    // An ink in the place of a default swatch of a color group.
+    *part.swatch_mut("Bright Red").unwrap() = ink("Bright Red");
     // An image past 2^25 pixels isn't read here, and the page has no art of its own in its box.
     let (d, warnings, read) = crate::import::ai::with_image_limits(1 << 26, 1 << 25, 512 << 20, || {
         crate::layered_ai(&private(&art), part, vec![], false, true, 1.0).unwrap()
     });
     assert!(!read, "the PDF part is used: {warnings:?}");
     let swatches: Vec<&str> = d.swatches.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(swatches, ["[None]", "White", "Gold ink"], "{warnings:?}");
+    assert_eq!(swatches, ["[None]", "White", "Gold ink", "Bright Red"], "{warnings:?}");
     let groups: Vec<&str> = d.swatch_groups.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(groups, ["Inks"]);
     assert!(d.swatch("Red ink").is_some_and(|s| s.spot));
@@ -7896,6 +7903,56 @@ fn blank_stories_without_a_page() {
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     assert_eq!(text_kinds(&d), [("".to_string(), "area")], "{notes:?}");
     assert!(!notes.iter().any(|w| w.contains("left out")), "{notes:?}");
+}
+
+/// The paragraph settings left out of area type are noted once for the file, whether its text object
+/// is on a layer, in an opacity mask or in a symbol (however many instances it has), and whether it is
+/// a blank frame or has characters. Blank point type is left out whole, with no note on its settings.
+#[test]
+fn a_blank_frame_names_the_paragraph_settings_left_out_wherever_it_is() {
+    use crate::import::ate::{KINSOKU_SETS_LEFT_OUT, MAX_TABS, MOJIKUMI_SETS_LEFT_OUT, TABS_LEFT_OUT};
+    // One tab stop more than a paragraph is read with.
+    let stops: String = (0..=MAX_TABS).map(|i| format!("<< /0 {i} >> ")).collect();
+    let tabs = format!("/30 << /0 [ {stops}] >>");
+    // The file's first Kinsoku and Mojikumi sets are its own.
+    let settings = [
+        (String::new(), vec![]),
+        (tabs.clone(), vec![TABS_LEFT_OUT]),
+        ("/27 0".to_string(), vec![KINSOKU_SETS_LEFT_OUT]),
+        ("/28 0".to_string(), vec![MOJIKUMI_SETS_LEFT_OUT]),
+        (format!("/27 0 /28 0 {tabs}"), vec![TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT]),
+    ];
+    let area = area_frame(10.0, 50.0, 90.0, 90.0);
+    let point = point_frame(30.0, 30.0);
+    let instance = "/SymbolInstance :\n(S0) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let own_sets = "/0 << /3 << /0 [ << /0 << /0 (House) >> >> ] >> /4 << /0 [ << /0 << /0 (House) >> >> ] >> ";
+    for (setting, noted) in &settings {
+        for (frame, text, kept) in [(&area, "\\r", 1), (&area, "Type\\r", 1), (&point, "\\r", 0)] {
+            let doc = document_of(std::slice::from_ref(frame), &[story(text, &[0], &format!("/0 0 {setting}"), "/1 6.0")]);
+            let doc = doc.replacen("/0 << ", own_sets, 1);
+            assert_eq!(doc.matches("(House)").count(), 2);
+            // How many text objects are on the layer and in masks, and how many symbols hold one.
+            for (on_layer, in_masks, in_symbols, instances) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 1, 2), (1, 2, 2, 2)] {
+                let what = format!("{noted:?}, {text:?}: {on_layer} on the layer, {in_masks} masks, {in_symbols} symbols, {instances} instances");
+                let object = text_object(0);
+                let defs: String = (0..in_symbols).map(|i| symbol_def(&format!("S{i}"), &object, 5)).collect();
+                let body = [square(10, 10) + "\n", masked_by(&object).repeat(in_masks), instance.repeat(instances), object.repeat(on_layer)].concat();
+                let layers = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body));
+                let (d, notes) = crate::ai_alone(&private(&native_with_text(&layers, &doc))).unwrap();
+
+                let mut made_in_symbols = vec![];
+                d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut made_in_symbols));
+                let mut made_on_layer = vec![];
+                symbol_texts(&d.layers[0], &mut made_on_layer);
+                let made = (made_on_layer.len(), mask_texts(&d).len(), made_in_symbols.len());
+                assert_eq!(made, (on_layer * kept, in_masks * kept, in_symbols * kept), "{what}: {notes:?}");
+                let left_out: Vec<&str> =
+                    notes.iter().map(String::as_str).filter(|n| [TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT].contains(n)).collect();
+                let want: &[&str] = if kept == 0 { &[] } else { noted };
+                assert_eq!(left_out, want, "{what}");
+            }
+        }
+    }
 }
 
 /// The page's spare type goes to a shown text object the text document can't make, not to a blank

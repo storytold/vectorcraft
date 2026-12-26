@@ -868,6 +868,20 @@ fn exhausted_ids_in_a_file_dont_run_out() {
     assert_eq!(d.next_artboard_id(), 1);
 }
 
+/// The ids of art that is dropped are given out again, and no id is skipped to take them back.
+#[test]
+fn ids_taken_back_are_given_out_again() {
+    let (mut d, _, _) = doc_with_rects();
+    let start = d.peek_next_id();
+    let first = d.alloc_id();
+    d.alloc_id();
+    d.take_back_ids(start);
+    assert_eq!(d.alloc_id(), first);
+    let next = d.peek_next_id();
+    d.take_back_ids(next + 10);
+    assert_eq!(d.peek_next_id(), next);
+}
+
 #[test]
 fn serde_roundtrip() {
     let (d, _, _) = doc_with_rects();
