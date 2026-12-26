@@ -3755,6 +3755,8 @@ every export that draws type whose family or style isn't available — PDF, EPS,
 outlined or embedded fonts — says in its `warnings` that it wrote the fallback font or the closest style; those
 warnings don't name an available font that lacks a glyph). A line whose see-through glyphs overlap and show through each
 other in the file (text knockout off, or glyphs of two text objects) comes in as outlines instead, with a warning.
+For type that is both filled and stroked with text knockout off, see-through strokes that reach other letters are no reason
+for this when the fills do not overlap: a warning says that the letters do not show through each other there as in the file.
 See-through strokes that overlap are no reason for this on a line with replacement text (`ActualText`) and opaque fills,
 at up to eight stroke opacities: it stays type, with a warning that the strokes are over the fills of all its letters.
 `textAs: "outlines"` keeps the glyph outlines the file draws instead
