@@ -149,7 +149,7 @@ fn a_waiting_close_follows_the_replace_question_asked_beside_a_palette() {
     let uid = app.session.active().unwrap().uid;
     let file = "/docs/Box.usda".to_string();
     let export = move |app: &mut VectorcraftApp| {
-        ask_replace_files(app, uid, std::slice::from_ref(&file), &[], "edit.undo", json!({}));
+        ask_replace_files(app, uid, std::slice::from_ref(&file), &[], "", "edit.undo", json!({}));
         Ok(json!({}))
     };
     queue(&mut app, Waits::All, Kind::Export, "Exporting docs".into(), export).unwrap();
@@ -162,6 +162,29 @@ fn a_waiting_close_follows_the_replace_question_asked_beside_a_palette() {
     super::picks::answer_replace(&mut app, false);
     frames(&mut app);
     assert!(app.session.documents().is_empty(), "{}", app.ui.status);
+}
+
+/// A name picked in a save panel stays noted as free while the replace question is open, and is an ordinary name again
+/// once that is answered, although a palette still shows.
+#[test]
+fn a_palette_does_not_keep_a_picked_name_noted() {
+    use crate::dialogs::confirm::{ask_replace_files, open_replace_files};
+    use vectorcraft_engine::cmd::fileio::{expect_new, expects_new};
+    let mut app = app();
+    shown(&mut app, TOOLS);
+    let uid = app.session.active().unwrap().uid;
+    let path = "/docs/picked-beside-a-palette.png".to_string();
+    expect_new(&path);
+    app.file_asks.picked_free.push(path.clone());
+    ask_replace_files(&mut app, uid, &["/docs/Box.usda".to_string()], &[], "", "edit.undo", json!({}));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let frames = |app: &mut VectorcraftApp| (0..2).for_each(|_| drop(crate::testing::app_frame(app, &ctx, egui::RawInput::default())));
+    frames(&mut app);
+    assert!(open_replace_files(&app).is_some() && expects_new(&path), "the question is open");
+    super::picks::answer_replace(&mut app, false);
+    frames(&mut app);
+    assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
+    assert!(!expects_new(&path));
 }
 
 #[test]

@@ -18,6 +18,7 @@ use super::{
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::pattern::with_nesting;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use vello_cpu::Pixmap;
 
 /// The options that draw the art of Separations Preview's frame `f` in its own colors.
@@ -1175,6 +1176,12 @@ impl Renderer {
             || (library.is_some() && self.brushes.has_placed_documents())
         {
             effects::plugin_revision().hash(&mut h);
+            // A pattern tile that showed a placed file's saved preview is drawn again once the file is
+            // read. Each draw of a tile makes its own rasters, so that it finds the files they show.
+            crate::placed_document::tile_draw().hash(&mut h);
+            if hashed.patterns && !f.doc.patterns.is_empty() {
+                vectorcraft_doc::placed_document::reads_revision().hash(&mut h);
+            }
         }
         if hashed.text {
             let o = f.opts;
@@ -1252,6 +1259,7 @@ impl Renderer {
                     raster_ppi,
                     plugins,
                     placed_documents,
+                    unmeasured_symbols: OnceLock::new(),
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }
