@@ -1642,8 +1642,8 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     while len < segments && (sp.closed || start + len < segments) && meets(sp.segment((start + len - 1) % segments).p3) {
         len += 1;
     }
-    let at_start = start == 0 && meets(sp.segment(0).p0);
-    let at_end = !sp.closed && (at_start || start + len == segments && meets(sp.segment(segments - 1).p3));
+    // Which of the part's two ends are open ends of the subpath, with a cap of their own.
+    let open_ends = [!sp.closed && start == 0, !sp.closed && start + len == segments];
     let Some(n) = drawn_object(cx.doc, hit.leaf) else { return false };
     // The stroke runs along every path of a compound path, one after another.
     let (paths, rule): (Vec<(NodeId, &PathData)>, _) = match &n.kind {
@@ -1677,6 +1677,17 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     if painting.peek().is_none() {
         return true;
     }
+    // Does `s`, which is the stroke `of` the path as the part has it, paint `p` along the part?
+    let along_part = |s: &StrokeLayer, of: &StrokeLayer| {
+        // Two anchors in one place at an end give it no direction: the next segment does.
+        let drawn = |k: &usize| craft_geom::bez::has_length(&PathSeg::Cubic(sp.segment(*k % segments)));
+        let ends = [(start..start + len).find(drawn), (start..start + len).rfind(drawn)];
+        let capped = |((end, open), at_start): ((Option<usize>, bool), bool)| {
+            let line = end.filter(|_| open).and_then(|k| end_cap_line(s, of.cap, sp.segment(k % segments), at_start, p));
+            line.is_some_and(|(s, line)| paints(&s, &line))
+        };
+        paints(s, &own) || s.cap != of.cap && ends.into_iter().zip(open_ends).zip([true, false]).any(capped)
+    };
     painting.any(|s| {
         let mut alone = s.clone();
         if !round {
@@ -1686,7 +1697,8 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
         // Only the projecting caps of the dashes make a difference, so without them the stroke is solid.
         if s.cap == LineCap::Butt || !s.dash.as_ref().is_some_and(Dash::is_dashed) {
             alone.dash = None;
-            if !at_end {
+            // Where the part is cut from the rest of the path it has no cap, so a cap is tested by itself.
+            if open_ends != [true; 2] {
                 alone.cap = LineCap::Butt;
             }
         }
@@ -1697,15 +1709,36 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
             alone.end_arrow = None;
         }
         alone.end_arrow_subpath = None;
-        let mut on_own = paints(&alone, &own);
+        let mut on_own = along_part(&alone, s);
         if !on_own && s.brush.is_none() && s.body(closed || sp.closed).1.is_some() {
             // The body is drawn twice as wide and cut to one side by the fill of the whole path.
             (alone.start_arrow, alone.end_arrow) = (None, None);
             (alone.align, alone.width) = (StrokeAlign::Center, 2.0 * s.width);
-            on_own = paints(&alone, &own);
+            on_own = along_part(&alone, s);
         }
         on_own
     })
+}
+
+/// Stroke `s` with the cap `cap` and the line to draw it along so that past the line's end it paints only
+/// the cap of an open path at one end: the start (`at_start`) or the end of its first or last segment
+/// `seg`. The cap is as wide as `s` is at that end. `None` where `p` is not past that end.
+fn end_cap_line(s: &StrokeLayer, cap: LineCap, seg: CubicBez, at_start: bool, p: Point) -> Option<(StrokeLayer, BezPath)> {
+    /// How long the line is (document units).
+    const LINE: f64 = 1e-3;
+    let (at, t) = if at_start { (seg.p0, 0.0) } else { (seg.p3, 1.0) };
+    let along = craft_geom::bez::tangent(&PathSeg::Cubic(seg), t);
+    let out = if at_start { -along } else { along };
+    if (p - at).dot(out) < 0.0 {
+        return None;
+    }
+    let inner = at - out * LINE;
+    let line = craft_geom::SubPath::polyline(&if at_start { [at, inner] } else { [inner, at] }, false);
+    let profile = s.profile.as_ref().map(|profile| {
+        let (l, r) = if at_start { profile.drawn_around(0.0).1 } else { profile.drawn_around(1.0).0 };
+        WidthProfile { points: vec![(0.0, l, r), (1.0, l, r)] }
+    });
+    Some((StrokeLayer { cap, profile, start_arrow: None, end_arrow: None, ..s.clone() }, PathData::single(line).to_bezpath()))
 }
 
 /// The width profile that draws an open path, which is the part of a subpath between the fractions
