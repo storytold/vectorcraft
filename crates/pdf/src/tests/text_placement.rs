@@ -564,8 +564,11 @@ fn a_type3_letter_drawn_again_in_an_actual_text_span_comes_in_as_art() {
         });
         assert_eq!(art, want, "{content}");
         // The box that `a` draws and the line of `c` crosses, 0.4 em by 0.7 em, where the glyph is drawn.
-        let far = boxes.iter().map(|b| (b.x0 - 20.0).abs().max((b.width() - 8.0).abs()).max((b.height() - 14.0).abs())).fold(0.0, f64::max);
-        assert!(far < 0.01, "{content}: {boxes:?}");
+        assert_eq!(boxes.is_empty(), want.is_empty(), "{content}: {boxes:?}");
+        for b in &boxes {
+            let far = (b.x0 - 20.0).abs().max((b.width() - 8.0).abs()).max((b.height() - 14.0).abs());
+            assert!(far < 0.01, "{content}: {boxes:?}");
+        }
     }
 }
 
