@@ -383,9 +383,12 @@ fn add_ellipse(s: &mut Session) {
     s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
 }
 
-/// Does `command` with `params` refuse to write because the file holds what the open left out?
+/// Does `command` with `params` refuse to write because the file holds what the open left out? It
+/// must not fail for another reason.
 fn refuses(s: &mut Session, command: &str, params: &serde_json::Value) -> bool {
-    s.execute(command, params).is_err_and(|e| e.to_string().contains("acknowledgeLoss"))
+    let Err(e) = s.execute(command, params) else { return false };
+    assert!(e.to_string().contains("acknowledgeLoss"), "{command}: {e}");
+    true
 }
 
 /// An SVG is not written over with what reading it left out gone for good until the write says
@@ -498,6 +501,59 @@ fn reverting_to_an_svg_asks_about_what_the_file_holds_now() {
     s.execute("file.saveAs", &json!({"path": second})).unwrap();
     add_ellipse(&mut s);
     s.execute("file.revert", &json!({})).unwrap();
+    assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
+}
+
+/// Writes the files of `job`, as a background save does before it finishes.
+fn write_job(job: &SaveJob) {
+    job.write(|path, bytes| {
+        std::fs::write(path, bytes).unwrap();
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A save that finishes after a revert doesn't take back what the revert left out of the document.
+#[test]
+fn a_revert_while_a_save_runs_keeps_what_it_left_out() {
+    let dir = Folder::new("revert-while-saving");
+    let (path, lossy) = (dir.file("art.svg"), svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#));
+    for reverts in [false, true] {
+        write_as(&path, &lossy);
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        add_ellipse(&mut s);
+        let plan = save_plan(&s, SaveMode::Save, &json!({"acknowledgeLoss": true})).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        write_job(&job);
+        if reverts {
+            write_as(&path, &lossy);
+            s.execute("file.revert", &json!({})).unwrap();
+        }
+        job.finish(s.doc_mut().unwrap());
+        add_ellipse(&mut s);
+        assert_eq!(refuses(&mut s, "document.save", &json!({})), reverts);
+    }
+}
+
+/// A file that takes the place of the one a save wrote, before the save finishes, isn't the one it
+/// wrote: what reading that file left out is still asked about.
+#[test]
+fn a_file_put_over_a_saved_one_keeps_what_reading_it_left_out() {
+    let dir = Folder::new("replaced-after-saving");
+    let (first, second) = (dir.file("first.svg"), dir.file("second.svg"));
+    let lossy = svg_of(r#"<rect width="9" height="9" fill="lab(1 2 3)"/>"#);
+    write_as(&first, &lossy);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": first})).unwrap();
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": second})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    write_job(&job);
+    std::fs::remove_file(&second).unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    job.finish(s.doc_mut().unwrap());
+    add_ellipse(&mut s);
     assert!(refuses(&mut s, "file.saveAs", &json!({"path": first})));
     assert_eq!(std::fs::read_to_string(&first).unwrap(), lossy);
 }

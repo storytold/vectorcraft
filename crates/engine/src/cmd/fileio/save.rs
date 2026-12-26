@@ -21,6 +21,7 @@ use vectorcraft_render::effects::stroke::{
 };
 
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, bristle_strokes, clock_date, cmd, date_param, has_doc, str_param};
+use super::load::WrittenFile;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Format, LoadOptions, Loaded, file_stem, format, format_for_name, is_loss_of, load_with,
     read_document_file, same_file, with_compression_pref, write_encoded,
@@ -699,8 +700,10 @@ pub struct SaveJob {
     /// before anything is written is named as [`super::access::naming_in_error`] names it
     /// ([`SaveJob::naming_refusals`]).
     redact_paths: bool,
-    /// Destinations written by the job, shared with the copy that finishes it.
-    written_paths: Arc<Mutex<Vec<String>>>,
+    /// Files written by the job, shared with the copy that finishes it.
+    written: Arc<Mutex<Vec<WrittenFile>>>,
+    /// [`DocState::reverts`] when the job was made.
+    reverts: u64,
 }
 
 /// Writes the file at a path with what the filler it is given writes into it
@@ -1235,7 +1238,8 @@ fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: Sav
         stamped,
         boards,
         redact_paths,
-        written_paths: Arc::default(),
+        written: Arc::default(),
+        reverts: st.reverts,
     })
 }
 
@@ -1393,7 +1397,7 @@ impl SaveJob {
         stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
         mut write: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<Value> {
-        self.written_paths.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
         let (plan, doc) = (&self.plan, &*self.doc);
         crate::cancel::check()?;
         let enc = self.encode()?;
@@ -1468,7 +1472,7 @@ impl SaveJob {
                 write_one()?;
             }
         }
-        *self.written_paths.lock().unwrap_or_else(PoisonError::into_inner) = writes.into_iter().map(|(_, (path, _))| path.clone()).collect();
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = writes.into_iter().map(|(_, (path, _))| WrittenFile::new(path)).collect();
         let bytes = files.first().map_or(0, |f| f.1.len());
         let mut out = super::merge(json!({ "path": path, "bytes": bytes }), extra);
         let (main, linked) = files.split_at(enc.files.len().min(files.len()));
@@ -1498,7 +1502,7 @@ impl SaveJob {
         let (Some(path), true) = (&self.plan.path, self.streams()) else {
             return self.write(|p, b| stream(p, &mut |w| w.write_all(b)));
         };
-        self.written_paths.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
         crate::cancel::check()?;
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
         let doc = self.doc.without_edit_modes();
@@ -1543,7 +1547,7 @@ impl SaveJob {
         };
         let r = stream(path, &mut fill);
         r.map_err(|e| failed.take().unwrap_or(e))?;
-        self.written_paths.lock().unwrap_or_else(PoisonError::into_inner).push(path.clone());
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).push(WrittenFile::new(path));
         // What the file loses first: the status bar shows only the first warning.
         let lost = fallback.then_some(STROKE_OUTLINE_LOBES).into_iter().chain(limited).map(str::to_owned);
         let warnings: Vec<_> = lost.chain(self.known_warnings()).collect();
@@ -1557,10 +1561,13 @@ impl SaveJob {
     /// the stamped baseline. A dialog preview started after a newer edit also keeps the dates
     /// on its baseline when canceled. Saved outside a command a script runs, from the document's
     /// content as it is now, the document is as the person left it ([`DocState::by_script`]).
-    /// A file written over the one the document was read from no longer has what reading left out.
+    /// A file written over the one the document was read from no longer has what reading left out,
+    /// unless another file has replaced the written one, or a File › Revert has read the document
+    /// again, since.
     pub fn finish(self, st: &mut DocState) {
         if let Some(source) = st.imported_from.as_deref()
-            && self.written_paths.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|path| same_file(source, path))
+            && st.reverts == self.reverts
+            && self.written.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(WrittenFile::unreplaced).any(|p| same_file(source, p))
         {
             st.imported_from = None;
             st.import_losses.clear();

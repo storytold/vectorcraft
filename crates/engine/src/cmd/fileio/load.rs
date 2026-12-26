@@ -3535,6 +3535,31 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
     }
 }
 
+/// A file as a save left it, so that a later comparison doesn't take another file that has come to
+/// its path since for it.
+#[derive(Clone, Debug)]
+pub(super) struct WrittenFile {
+    /// Its real path, or the path it was written to when that can't be found.
+    path: String,
+    id: Option<(u64, u64)>,
+}
+
+impl WrittenFile {
+    /// The file just written to `path`.
+    pub(super) fn new(path: &str) -> Self {
+        let real = real_file(path.as_ref());
+        let id = real.as_deref().and_then(file_id);
+        let path = real.as_deref().and_then(std::path::Path::to_str).unwrap_or(path).to_string();
+        Self { path, id }
+    }
+
+    /// Its path, unless another file is there now.
+    pub(super) fn unreplaced(&self) -> Option<&str> {
+        let now = self.id.and_then(|_| file_id(self.path.as_ref()));
+        (now.is_none() || now == self.id).then_some(self.path.as_str())
+    }
+}
+
 /// Some files that are there, resolved once so that many others can be compared with them as
 /// [`same_file`] does.
 pub(crate) struct KnownFiles {
