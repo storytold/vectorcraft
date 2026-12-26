@@ -27264,8 +27264,16 @@ opacity mask. A nonclipping group blended to a path, compound path or live shape
 member with that shape, so each step is a group, and the shape's fills and strokes
 stay on the members. The original shapes of a Shaper group and the hidden source image of an Image Trace object take no part,
 and a group with no other members gives scaled copies of the nearer key against a shape. Steps draw what they make from hidden
-members, as they do from hidden keys. Paired paths and compound
+members, as they do from hidden keys (the steps of compound shapes, below, are the exception). Paired paths and compound
 paths morph; a pair whose kinds cannot interpolate, such as type and a path, gives scaled copies of the nearer member.
+The steps between a compound shape and another compound shape, a path, a compound path or a live
+shape are compound shapes. Each member of a step has the shape mode of the member it comes from on the nearer key, the
+front one from halfway on. A member hidden in the nearer key is hidden in the step and adds nothing to its area.
+The members only one key has grow out of the other key's center in their own shape mode, except that an Intersect member is
+hidden in the steps nearer the other key. A path, compound path or live shape counts as a compound shape of one member
+that has its fills, strokes, effects and opacity. Smooth Color compares the fills and strokes of the compound shapes, and not
+those of their members. A compound shape blended to any other group gives scaled copies of the nearer key with that key's
+own fills and strokes. These rules are VectorCraft's own.
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the

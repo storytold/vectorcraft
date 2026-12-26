@@ -42,12 +42,18 @@
 //!   path, is a scaled copy of the nearer child. Clipping groups pair only with clipping groups of
 //!   as many children. Compound paths stay compound paths unless one key is a single point; a step
 //!   of one subpath is a plain path.
+//! - **Compound shapes** pair their members as groups do, and their steps are compound shapes, each
+//!   member in the shape mode of the nearer key's member ([`pair_modes`]). Members are not shared:
+//!   the ones a key has more of grow out of the other key's center. A path, compound path or live
+//!   shape is a compound shape of one member that has its appearance. A step between a compound shape
+//!   and any other group is a scaled copy of the nearer key in that key's appearance.
 //! - **Text, symbols and images** interpolate their transforms (rotation, scale, shear and
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
 //!   or replaced; then a path whose anchors the keys sit on (`key_anchors`). Steps follow it by
 //!   arc length; Align to Path turns them to its direction.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
@@ -58,6 +64,7 @@ use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 
+use crate::ShapeMode;
 use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
     stroke_paint_bounds,
@@ -4176,9 +4183,80 @@ fn paired_members(n: &Node) -> Vec<usize> {
     (usize::from(source)..members_of(n)).collect()
 }
 
-/// `n` as the only member of a group with no appearance of its own ([`stands_in_for_group`]).
-fn member_group(n: &Node) -> Node {
-    Node::group(NodeId(0), vec![Arc::new(n.clone())])
+/// `n` as the only member of a group with no appearance of its own ([`stands_in_for_group`]). When
+/// `other`, the key it blends to, is a compound shape, the group is a compound shape too. Such a shape
+/// paints its area and not its members, so it has the appearance ([`group_appearance`]) and the
+/// transparency of `n`.
+fn member_group(n: &Node, other: &Node) -> Node {
+    if !other.is_compound_shape() {
+        return Node::group(NodeId(0), vec![Arc::new(n.clone())]);
+    }
+    let mut member = n.clone();
+    member.appearance = Default::default();
+    (member.opacity, member.blend, member.visible) = (1.0, vectorcraft_color::BlendMode::Normal, true);
+    let mut shape = Node::group(NodeId(0), vec![Arc::new(member)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = group_appearance(n, other).into_owned().into();
+    (shape.opacity, shape.blend) = (n.opacity, n.blend);
+    (shape.isolate, shape.knockout, shape.knockout_shape) = (n.isolate, n.knockout, n.knockout_shape);
+    shape
+}
+
+/// Whether the steps between keys `a` and `b` are compound shapes when the keys blend member by
+/// member ([`member_pairing`]): both are compound shapes, or one is and the other stands in for a
+/// compound shape of one member ([`member_group`]).
+fn blends_as_compound_shape(a: &Node, b: &Node) -> bool {
+    a.is_compound_shape() || b.is_compound_shape()
+}
+
+/// How a member takes part in the area of a compound shape: its shape mode, or `None` for one that is
+/// left out of it, as a hidden member and a guide are.
+type MemberMode = Option<ShapeMode>;
+
+/// The modes of the members of compound shape `n`. The first one that is not left out starts the
+/// area, whatever its own mode is, so it is added.
+fn member_modes(n: &Node) -> Vec<MemberMode> {
+    let mut started = false;
+    let mode = |m: &Arc<Node>| {
+        let shown = m.visible && !m.is_guide();
+        let mode = if started { m.extras().shape_mode } else { ShapeMode::Add };
+        started |= shown;
+        shown.then_some(mode)
+    };
+    n.children().into_iter().flatten().map(mode).collect()
+}
+
+/// The modes on the two sides of each of the `pairs` of members of compound shapes `a` and `b`
+/// ([`member_modes`]), or none when the steps between the keys are not compound shapes. A step's
+/// member has the mode on the side of the nearer key. A missing counterpart has the mode of the
+/// member it pairs with, or is left out when that member intersects, since intersecting with a small
+/// part of the member would leave little of the steps near the key without it.
+fn pair_modes(a: &Node, b: &Node, pairs: &[(Option<usize>, Option<usize>)]) -> Vec<(MemberMode, MemberMode)> {
+    if !blends_as_compound_shape(a, b) {
+        return vec![];
+    }
+    let (ma, mb) = (member_modes(a), member_modes(b));
+    let missing = |mode: MemberMode| mode.filter(|m| *m != ShapeMode::Intersect);
+    let of = |modes: &[MemberMode], i: Option<usize>| i.and_then(|i| modes.get(i).copied());
+    pairs
+        .iter()
+        .map(|&(i, j)| match (of(&ma, i), of(&mb, j)) {
+            (Some(x), Some(y)) => (x, y),
+            (Some(x), None) => (x, missing(x)),
+            (None, Some(y)) => (missing(y), y),
+            (None, None) => (None, None),
+        })
+        .collect()
+}
+
+/// Make `n` take part in a compound shape as `mode` says: a member that is left out is hidden. Extras
+/// that hold the shape mode already stay as they are.
+fn set_member_mode(n: &mut Node, mode: MemberMode) {
+    n.visible = mode.is_some();
+    let mode = mode.unwrap_or_default();
+    if n.extras().shape_mode != mode {
+        n.extras_mut().shape_mode = mode;
+    }
 }
 
 /// The members of key `n` in a [`member_pairing`]: its children when it is a group, else `n`.
@@ -4205,23 +4283,34 @@ fn member_node(n: &Node, i: usize) -> Option<&Node> {
     }
 }
 
-/// The appearance a step's group takes from key `n` in a [`member_pairing`]: a group's own, or none
-/// for a key that stands in for a group of one, whose fills and strokes stay on its member.
-fn group_appearance(n: &Node) -> &Appearance {
-    static NONE: std::sync::LazyLock<Appearance> = std::sync::LazyLock::new(Appearance::default);
-    match &n.kind {
-        NodeKind::Group { .. } => &n.appearance,
-        _ => &NONE,
-    }
+/// Whether key `n`, blended to key `other` member by member, gives a step's group its own
+/// appearance and opacity: a group does, and so does a path that stands in for a group of one when
+/// `other` is a compound shape ([`member_group`]).
+fn paints_as_group(n: &Node, other: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) || other.is_compound_shape()
 }
 
-/// The opacity of the group that holds a key's members: a group's own, and 1 for a path that
-/// stands in for a group of one ([`member_group`] wraps it in an opaque group).
-fn group_opacity(n: &Node) -> f32 {
-    match &n.kind {
-        NodeKind::Group { .. } => n.opacity,
-        _ => 1.0,
+/// The appearance a step's group takes from key `n` in a [`member_pairing`] with `other`: its own
+/// ([`paints_as_group`]), or none for a key whose fills and strokes stay on its member. A single
+/// point against a compound shape takes that shape's fills and strokes ([`paint_like`]).
+fn group_appearance<'a>(n: &'a Node, other: &Node) -> Cow<'a, Appearance> {
+    static NONE: std::sync::LazyLock<Appearance> = std::sync::LazyLock::new(Appearance::default);
+    if !paints_as_group(n, other) {
+        return Cow::Borrowed(&NONE);
     }
+    if !other.is_compound_shape() || !is_point_key(n) {
+        return Cow::Borrowed(&n.appearance);
+    }
+    let boxes = appearance_needs_boxes(&other.appearance).then(|| other.flat_geometric_bounds().zip(n.flat_geometric_bounds())).flatten();
+    let mut painted = (*n.appearance).clone();
+    paint_like(&mut painted, &other.appearance, boxes);
+    Cow::Owned(painted)
+}
+
+/// The opacity of the group that holds the members of key `n` in a [`member_pairing`] with `other`:
+/// its own ([`paints_as_group`]), or 1 for a path that [`member_group`] wraps in an opaque group.
+fn group_opacity(n: &Node, other: &Node) -> f32 {
+    if paints_as_group(n, other) { n.opacity } else { 1.0 }
 }
 
 /// Pairs of member indexes of two keys, `None` standing for a member that has no counterpart.
@@ -4244,17 +4333,20 @@ fn is_shareable(n: &Node) -> bool {
 /// How keys `a` and `b` blend member by member ([`Shape::Group`]), or `None` when they don't.
 /// Two groups that both clip or both don't pair, and clipping groups only with as many children,
 /// since each clips its content with its first. A group that does not clip also pairs with a
-/// path, compound path or live shape ([`stands_in_for_group`]). Returns whether the steps clip and
-/// the pairs of member indexes ([`member_pairs`]).
+/// path, compound path or live shape ([`stands_in_for_group`]). A compound shape does not pair with
+/// any other group. Returns whether the steps clip and the pairs of member indexes
+/// ([`member_pairs`]).
 ///
 /// A member that is a group or a live object such as a blend, an envelope or a repeat is not
 /// shared. Only members allowed by [`is_shareable`] can pair with several others, repeating their
 /// geometry in every step. When that would make a step too large or too slow to prepare
 /// ([`sharing_fits`]), a path standing in for a group does not pair (the steps are copies
 /// of the nearer key), and the members one group has more of grow out of the other group's center
-/// instead.
+/// instead. They always do when a key is a compound shape, whose area a repeated member would
+/// change: a repeated base would fill a hole that a member below it cut.
 fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
     let (clip, lone) = match (&a.kind, &b.kind) {
+        (NodeKind::Group { .. }, NodeKind::Group { .. }) if a.is_compound_shape() != b.is_compound_shape() => return None,
         (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 }) if k1 == k2 && !(*k1 && ca.len() != cb.len()) => {
             (*k1, false)
         }
@@ -4272,6 +4364,9 @@ fn member_pairing(a: &Node, b: &Node) -> Option<(bool, MemberPairs)> {
             .map(|(i, j)| (i.and_then(|i| ma.get(i).copied()), j.and_then(|j| mb.get(j).copied())))
             .collect()
     };
+    if blends_as_compound_shape(a, b) {
+        return Some((clip, paired(false)));
+    }
     let pairs = paired(true);
     if (ma.len() == mb.len() && !lone) || sharing_fits(a, b, &pairs) {
         Some((clip, pairs))
@@ -4682,7 +4777,7 @@ fn step_weight(a: &Node, b: &Node, pairs: &MemberPairs) -> usize {
             .collect()
     };
     let (ma, mb) = (measure(a), measure(b));
-    let rows = |n: &Node| appearance_weight(group_appearance(n));
+    let rows = |n: &Node, other: &Node| appearance_weight(&group_appearance(n, other));
     pairs
         .iter()
         .map(|&(i, j)| match (i.and_then(|i| Some((member_node(a, i)?, ma.get(i)?))), j.and_then(|j| Some((member_node(b, j)?, mb.get(j)?)))) {
@@ -4698,7 +4793,7 @@ fn step_weight(a: &Node, b: &Node, pairs: &MemberPairs) -> usize {
             (Some((_, m)), None) | (None, Some((_, m))) => m.weight,
             (None, None) => 0,
         })
-        .fold(1usize.saturating_add(rows(a)).saturating_add(rows(b)), usize::saturating_add)
+        .fold(1usize.saturating_add(rows(a, b)).saturating_add(rows(b, a)), usize::saturating_add)
 }
 
 /// The pairs of member indexes that steps between keys of `counts` members interpolate, in the
@@ -4732,7 +4827,8 @@ fn supplies_point_paint(shape: &Node) -> bool {
 
 /// A conservative box for the reach of steps near single point keys ([`is_point_key`]).
 /// Keys that blend member by member pair as [`member_pairing`] pairs them, a path that stands in
-/// for a group of one adding no strokes of its own at the group level. Each member pair inherits the sum of the reaches of the strokes that
+/// for a group of one adding no strokes of its own at the group level, unless the other key is a
+/// compound shape ([`group_appearance`]). Each member pair inherits the sum of the reaches of the strokes that
 /// the steps of the enclosing paired groups draw ([`step_stroke_reach`]), since a group's strokes
 /// can paint around a member's own painted box. Clipping paths are measured unclipped; content
 /// pairs count only inside the box of the two clipping paths. Every step of a pair lies inside the
@@ -4873,9 +4969,9 @@ fn point_pair_reach_with(
     };
     match member_pairing(a, b) {
         Some((clip, pairs)) => {
-            let (ga, gb) = (group_appearance(a), group_appearance(b));
-            let step = step_stroke_reach(ga, gb);
-            let extra = (extra + step, outgrown || outgrows(step, ga, gb));
+            let (ga, gb) = (group_appearance(a, b), group_appearance(b, a));
+            let step = step_stroke_reach(&ga, &gb);
+            let extra = (extra + step, outgrown || outgrows(step, &ga, &gb));
             let reach = |skip: usize| {
                 pairs.iter().skip(skip).fold((None, 0.0f64), |(acc, pad), pair| {
                     let (Some(x), Some(y)) = (pair.0.and_then(|i| member_of(a, i)), pair.1.and_then(|i| member_of(b, i))) else {
@@ -5102,14 +5198,14 @@ impl Lerp {
     /// [`Self::new`], with the closed contours' starts from `matcher`. Inside a group, record
     /// which path members were paired so a reorder invalidates the layout.
     fn matched(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), in_group: bool, matcher: &mut Matcher<'_>) -> Self {
-        // A path blended to a group is the only member of a group with no paint of its own, so the
-        // steps are groups whose members morph into it.
+        // A path blended to a group is the only member of a group ([`member_group`]), so the steps
+        // are groups whose members morph into it.
         let pairing = member_pairing(a, b);
         if pairing.is_some() && stands_in_for_group(b, a) {
-            return Self::matched(a, &member_group(b), starts, in_group, matcher);
+            return Self::matched(a, &member_group(b, a), starts, in_group, matcher);
         }
         if pairing.is_some() && stands_in_for_group(a, b) {
-            return Self::matched(&member_group(a), b, starts, in_group, matcher);
+            return Self::matched(&member_group(a, b), b, starts, in_group, matcher);
         }
         let mut shape = match (&a.kind, &b.kind, pairing) {
             (NodeKind::Group { children: ca, .. }, NodeKind::Group { children: cb, .. }, Some((clip, pairs))) => {
@@ -5117,7 +5213,8 @@ impl Lerp {
                 // A start goes to the child holding it, counted in that child.
                 let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
                 let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
-                let children = pairs
+                let modes = pair_modes(a, b, &pairs);
+                let mut children: Vec<Lerp> = pairs
                     .into_iter()
                     .filter_map(|pair| match (pair.0.and_then(|i| ca.get(i).map(|x| (i, x))), pair.1.and_then(|j| cb.get(j).map(|y| (j, y)))) {
                         (Some((i, x)), Some((j, y))) => Some(Lerp::matched(x, y, (at(sa, i), at(sb, j)), true, matcher)),
@@ -5127,6 +5224,7 @@ impl Lerp {
                         (None, None) => None,
                     })
                     .collect();
+                children.iter_mut().zip(modes).for_each(|(child, modes)| child.set_modes(modes));
                 Shape::Group { children, clip }
             }
             (NodeKind::Mesh(ma), NodeKind::Mesh(mb), _) if ma.rows == mb.rows && ma.cols == mb.cols && ma.points.len() == mb.points.len() => {
@@ -5570,10 +5668,12 @@ impl Lerp {
                 if !keep_ids {
                     zero_ids(&mut n);
                 }
+                made = self.copied_paint(&n);
                 n
             }
         };
         n.id = if keep_ids { base.id } else { NodeId(0) };
+        self.combine_members(&mut n, t);
         let mut appearance = made.unwrap_or_else(|| {
             self.appearance_on(t, tc, || n.flat_geometric_bounds(), |hull| n.path_data().map_or(0.0, |path| ring_width(path, hull)), None)
         });
@@ -5590,6 +5690,34 @@ impl Lerp {
         n.locked = false;
         n.name = None;
         n
+    }
+
+    /// Give the two sides of this pair of members of compound shapes their modes ([`pair_modes`]).
+    fn set_modes(&mut self, (a, b): (MemberMode, MemberMode)) {
+        set_member_mode(&mut self.a, a);
+        set_member_mode(&mut self.b, b);
+    }
+
+    /// The appearance of `copy`, a step that is a copy of the nearer key, when it keeps that key's own:
+    /// between a compound shape, whose fill paints its area, and another group, whose fill paints over
+    /// its members.
+    fn copied_paint(&self, copy: &Node) -> Option<Appearance> {
+        let groups = [&self.a, &self.b].iter().all(|k| matches!(k.kind, NodeKind::Group { .. }));
+        (groups && self.a.is_compound_shape() != self.b.is_compound_shape()).then(|| (*copy.appearance).clone())
+    }
+
+    /// Make the group step `n` at `t` a compound shape when a key is one ([`blends_as_compound_shape`]),
+    /// its members in the modes of the nearer key's ([`pair_modes`]).
+    fn combine_members(&self, n: &mut Node, t: f64) {
+        let Shape::Group { children, .. } = &self.shape else { return };
+        if !blends_as_compound_shape(&self.a, &self.b) {
+            return;
+        }
+        for (member, pair) in n.children_mut().into_iter().flatten().zip(children) {
+            let near = if t < 0.5 { &pair.a } else { &pair.b };
+            set_member_mode(Arc::make_mut(member), near.visible.then(|| near.extras().shape_mode));
+        }
+        n.extras_mut().compound_shape = true;
     }
 }
 
@@ -6005,7 +6133,7 @@ fn layers_opacity_difference(a: &Appearance, b: &Appearance) -> Option<f64> {
 /// keys, or the largest difference between their opacities when that is larger: their top fill
 /// and stroke, the runs of two text objects paired as [`lerp_text`] pairs them, and the members of
 /// keys that blend member by member as [`member_pairing`] pairs them (a path that stands in for a
-/// group of one has no group paint of its own). With `rings`, a pair that steps as rings
+/// group of one has no group paint of its own, except against a compound shape). With `rings`, a pair that steps as rings
 /// ([`ring_key_fill_side`]) compares its drawn fill with its drawn stroke
 /// ([`ring_color_distance`]). When a point is paired with a shape, compare the
 /// rows the point's own fills and strokes replace in the composite via [`paint_like`], those a
@@ -6018,12 +6146,14 @@ fn layers_opacity_difference(a: &Appearance, b: &Appearance) -> Option<f64> {
 fn color_distance(a: &Node, b: &Node, rings: bool) -> Option<f64> {
     if let Some((_, pairs)) = member_pairing(a, b) {
         // The steps' groups take the groups' own paint and opacity (a path that stands in for a
-        // group of one is wrapped in an opaque group and keeps its opacity as the member), and
-        // their members pair one by one.
-        let (ga, gb) = (group_appearance(a), group_appearance(b));
+        // group of one is wrapped in an opaque group and keeps its opacity as the member, unless the
+        // other key is a compound shape), and their members pair one by one.
+        let (ga, gb) = (group_appearance(a, b), group_appearance(b, a));
         let mut d = paints_difference(&[(&ga.fill_paint(), &gb.fill_paint()), (&ga.stroke_paint(), &gb.stroke_paint())])?;
-        d = d.max(opacity_difference(group_opacity(a), group_opacity(b))).max(layers_opacity_difference(ga, gb)?);
-        for (i, j) in pairs {
+        d = d.max(opacity_difference(group_opacity(a, b), group_opacity(b, a))).max(layers_opacity_difference(&ga, &gb)?);
+        // The members of a compound shape are not painted.
+        let painted = !blends_as_compound_shape(a, b);
+        for (i, j) in pairs.into_iter().filter(|_| painted) {
             if let (Some(x), Some(y)) = (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
                 d = d.max(color_distance(x, y, rings)?);
             }
@@ -7533,9 +7663,9 @@ impl StepCount {
         let closure = (StrokeClosure::of(a), StrokeClosure::of(b));
         let inner = match member_pairing(a, b) {
             Some((_, pairs)) => {
-                let (ga, gb) = (group_appearance(a), group_appearance(b));
+                let (ga, gb) = (group_appearance(a, b), group_appearance(b, a));
                 // The steps near a key keep its rows, a hidden stroke's profile included.
-                let prof = appearance_profile_weight(ga, gb, closure).max(copied_profile_weight(ga)).max(copied_profile_weight(gb));
+                let prof = appearance_profile_weight(&ga, &gb, closure).max(copied_profile_weight(&ga)).max(copied_profile_weight(&gb));
                 let member = |k: usize| match strokes {
                     StepStrokes::Turned(Lerp { shape: Shape::Group { children, .. }, .. }) => {
                         children.get(k).map_or(StepStrokes::Own, StepStrokes::Turned)
@@ -17456,6 +17586,141 @@ mod tests {
         let shared = member_pairs((3, 1), |_| true, |_| true);
         assert!(step_weight(&flat, &nested, &shared) < SMALL_STEP_WEIGHT);
         assert_eq!(member_pairing(&flat, &nested), Some((false, vec![(Some(0), Some(0)), (Some(1), None), (Some(2), None)])));
+    }
+
+    /// A compound shape of `members` in their shape modes, filled with `fill`.
+    fn compound_shape_of(members: Vec<(Node, ShapeMode)>, fill: Color) -> Node {
+        let member = |(mut n, mode): (Node, ShapeMode)| {
+            set_member_mode(&mut n, Some(mode));
+            n
+        };
+        let mut n = group_of(members.into_iter().map(member).collect());
+        n.extras_mut().compound_shape = true;
+        n.appearance = Appearance::basic(Paint::solid(fill), Paint::None, 0.0).into();
+        n
+    }
+
+    /// The modes of the members of step `n`, a compound shape: `None` for a hidden one, which is left
+    /// out of its area.
+    fn step_modes(n: &Node) -> Vec<MemberMode> {
+        assert!(n.is_compound_shape(), "the step is a compound shape");
+        step_members(n).iter().map(|m| m.visible.then(|| m.extras().shape_mode)).collect()
+    }
+
+    /// The steps between two compound shapes are compound shapes. Each member has the shape mode of
+    /// the nearer key's member, the second key's from halfway on, in either order of the keys.
+    #[test]
+    fn steps_between_compound_shapes_keep_the_shape_modes_of_the_nearer_key() {
+        use ShapeMode::{Add, Exclude, Subtract};
+        let ring = |x: f64, mode| {
+            let members = vec![(filled_square(x, 0.0, 40.0), Add), (filled_square(x + 10.0, 10.0, 20.0), mode)];
+            compound_shape_of(members, Color::BLACK)
+        };
+        let (cut, crossed) = (ring(0.0, Subtract), ring(200.0, Exclude));
+        for (a, b, first, last) in [(&cut, &crossed, Subtract, Exclude), (&crossed, &cut, Exclude, Subtract)] {
+            let lerp = Lerp::new(a, b, (None, None));
+            for (t, mode) in [(0.25, first), (0.5, last), (0.75, last)] {
+                let step = lerp.at(t);
+                assert_eq!(step_modes(&step), [Some(Add), Some(mode)], "at {t}");
+                assert!(step.appearance.has_drawn_fill(), "the step has the shapes' fill");
+            }
+            let hole = step_members(&lerp.at(0.5))[1].geometric_bounds().unwrap();
+            assert!((hole.x0 - 110.0).abs() < 1e-6 && (hole.width() - 20.0).abs() < 1e-6, "{hole:?}");
+        }
+    }
+
+    /// The members only one compound shape has are not paired with a shared one, whose area would come
+    /// back over the holes: they grow out of the other shape's center in their own mode, and one that
+    /// intersects is left out of the steps nearer the shape without it.
+    #[test]
+    fn extra_members_of_a_compound_shape_grow_out_of_the_other_shapes_center() {
+        use ShapeMode::{Add, Intersect, Subtract};
+        let three = compound_shape_of(
+            vec![(filled_square(0.0, 0.0, 60.0), Add), (filled_square(10.0, 10.0, 20.0), Subtract), (filled_square(5.0, 5.0, 50.0), Intersect)],
+            Color::BLACK,
+        );
+        let one = compound_shape_of(vec![(filled_square(200.0, 0.0, 60.0), Add)], Color::BLACK);
+        for (a, b, near_three) in [(&three, &one, 0.25), (&one, &three, 0.75)] {
+            let lerp = Lerp::new(a, b, (None, None));
+            assert_eq!(step_modes(&lerp.at(near_three)), [Some(Add), Some(Subtract), Some(Intersect)]);
+            assert_eq!(step_modes(&lerp.at(1.0 - near_three)), [Some(Add), Some(Subtract), None]);
+            // Halfway between the center of the 20 pt square, (20, 20), and that of the other shape, (230, 30).
+            let hole = step_members(&lerp.at(0.5))[1].geometric_bounds().unwrap();
+            assert!(hole.center().distance(Point::new(125.0, 25.0)) < 1e-3 && (hole.width() - 10.0).abs() < 1e-3, "{hole:?}");
+        }
+    }
+
+    /// A hidden member, which a compound shape's area leaves out, is left out of the steps nearer that
+    /// shape too.
+    #[test]
+    fn hidden_members_stay_out_of_the_steps_of_compound_shapes() {
+        use ShapeMode::{Add, Subtract};
+        let ring = |x: f64, shown: bool| {
+            let mut n = compound_shape_of(vec![(filled_square(x, 0.0, 40.0), Add), (filled_square(x + 10.0, 10.0, 20.0), Subtract)], Color::BLACK);
+            Arc::make_mut(&mut n.children_mut().unwrap()[1]).visible = shown;
+            n
+        };
+        let lerp = Lerp::new(&ring(0.0, false), &ring(200.0, true), (None, None));
+        assert_eq!((step_modes(&lerp.at(0.25)), step_modes(&lerp.at(0.75))), (vec![Some(Add), None], vec![Some(Add), Some(Subtract)]));
+    }
+
+    /// The backmost shown member of a compound shape starts its area whatever its mode is, so the
+    /// steps add it: with the member below it hidden, a subtracting member cuts no hole in them.
+    #[test]
+    fn the_first_shown_member_of_a_compound_shape_is_added_in_the_steps() {
+        use ShapeMode::Subtract;
+        let mut shape = compound_shape_of(vec![(filled_square(0.0, 0.0, 40.0), Subtract), (filled_square(10.0, 10.0, 20.0), Subtract)], Color::BLACK);
+        Arc::make_mut(&mut shape.children_mut().unwrap()[0]).visible = false;
+        let one = compound_shape_of(vec![(filled_square(200.0, 0.0, 40.0), Subtract)], Color::BLACK);
+        let lerp = Lerp::new(&shape, &one, (None, None));
+        assert_eq!(step_modes(&lerp.at(0.25)), [None, Some(ShapeMode::Add)]);
+        assert_eq!(step_modes(&lerp.at(0.75)), [Some(ShapeMode::Add); 2]);
+    }
+
+    /// Smooth Color compares the paint of the compound shapes, which the steps show, and not that of
+    /// their members.
+    #[test]
+    fn smooth_color_compares_the_paint_of_compound_shapes_and_not_of_their_members() {
+        use ShapeMode::Add;
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let shape = compound_shape_of(vec![(filled_square(0.0, 0.0, 40.0), Add), (filled_square(20.0, 0.0, 40.0), Add)], red);
+        let square = |fill: Color| polygon(&[(200.0, 0.0), (240.0, 0.0), (240.0, 40.0), (200.0, 40.0)], fill);
+        assert_eq!(color_distance(&shape, &square(red), false), Some(0.0));
+        assert_eq!(color_distance(&square(Color::rgb(0.0, 0.0, 1.0)), &shape, false), Some(255.0 / 256.0));
+    }
+
+    /// Against a plain group, the steps of a compound shape are copies of the nearer key in its own
+    /// paint. Against a path they are compound shapes, which take the path's fill and opacity, and a
+    /// point takes the shape's stroke without keeping its fill. No step paints the member that cuts the
+    /// hole.
+    #[test]
+    fn a_compound_shape_blends_to_a_group_and_to_a_path_without_painting_its_hole() {
+        use ShapeMode::{Add, Subtract};
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let ring = compound_shape_of(vec![(filled_square(0.0, 0.0, 40.0), Add), (filled_square(10.0, 10.0, 20.0), Subtract)], blue);
+        let group = group_of(vec![filled_square(200.0, 0.0, 40.0), filled_square(260.0, 0.0, 40.0)]);
+        for (a, b, near_ring) in [(&ring, &group, 0.25), (&group, &ring, 0.75)] {
+            let lerp = Lerp::new(a, b, (None, None));
+            let (near, far) = (lerp.at(near_ring), lerp.at(1.0 - near_ring));
+            assert_eq!((step_modes(&near), near.appearance.fill_paint()), (vec![Some(Add), Some(Subtract)], Paint::solid(blue)));
+            assert_eq!((far.is_compound_shape(), step_members(&far).len(), far.appearance.fill_paint()), (false, 2, Paint::None));
+        }
+
+        let mut path = polygon(&[(200.0, 0.0), (240.0, 0.0), (240.0, 40.0), (200.0, 40.0)], Color::rgb(1.0, 0.0, 0.0));
+        path.opacity = 0.5;
+        for (a, b, t) in [(&ring, &path, 0.75), (&path, &ring, 0.25)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            assert_eq!(step_modes(&step), [Some(Add), Some(Subtract)]);
+            assert!((step.opacity - 0.625).abs() < 1e-6, "{}", step.opacity);
+            let [r, g, b] = step.appearance.fill_paint().color().unwrap().to_rgb();
+            assert!((r - 0.75).abs() < 1e-3 && g < 1e-3 && (b - 0.25).abs() < 1e-3, "{r} {g} {b}");
+        }
+
+        let mut outlined = ring.clone();
+        outlined.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+        let step = Lerp::new(&outlined, &clicks(&[(200.0, 20.0)]), (None, None)).at(0.5);
+        assert_eq!(step_modes(&step), [Some(Add), Some(Subtract)]);
+        assert_eq!((step.appearance.has_drawn_fill(), step.appearance.has_drawn_stroke()), (false, true));
     }
 
     #[test]

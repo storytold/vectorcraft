@@ -2016,6 +2016,39 @@ mod tests {
         assert_eq!(budget, 10, "a spacing that lays out nine steps where three are drawn takes nothing");
     }
 
+    /// A file can hold the steps between two compound shapes as plain groups of the same members. The
+    /// blend still comes in live, and its steps are compound shapes.
+    #[test]
+    fn plain_groups_drawn_between_compound_shapes_come_in_as_a_live_blend() {
+        let black = || vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        // A 20 pt square with a 10 pt square in its middle, which cuts a hole in a compound shape.
+        let squares = |id: u64, x: f64, compound: bool| {
+            let square = |id: u64, inset: f64| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x + inset, 40.0 + inset, x + 20.0 - inset, 60.0 - inset));
+                Node::path(NodeId(id), path, black())
+            };
+            let mut inner = square(id * 100 + 1, 5.0);
+            if compound {
+                inner.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Exclude;
+            }
+            let mut n = Node::group(NodeId(id), vec![Arc::new(square(id * 100, 0.0)), Arc::new(inner)]);
+            n.extras_mut().compound_shape = compound;
+            n.appearance = black().into();
+            Arc::new(n)
+        };
+        let (mut edit, mut drawn, roles) = two_keys();
+        let NodeKind::Group { children, .. } = &mut edit.kind else { panic!("a group") };
+        (children[0], children[1]) = (squares(1, 0.0, true), squares(2, 100.0, true));
+        let steps = (0..5u32).map(|i| squares(20 + u64::from(i), f64::from(i) * 25.0, i == 0 || i == 4)).collect();
+        drawn.kind = NodeKind::Group { children: steps, clip: false };
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let mut budget = MAX_BLEND_OBJECTS;
+        let Some(NodeKind::Blend { children: keys, spec }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
+        assert_eq!(spec.spacing, BlendSpacing::Steps(3));
+        let laid = blend_expand(&keys, &spec);
+        assert_eq!(laid.iter().map(Node::is_compound_shape).collect::<Vec<_>>(), [true; 5]);
+    }
+
     /// [`two_keys`] with its keys and steps as point type "Word", and one step reading `odd`.
     fn two_type_keys(odd: &str) -> (Node, Node, Roles) {
         let typed = |n: &mut Node, text: &str| {
