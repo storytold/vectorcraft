@@ -88,7 +88,7 @@ fn block(key: &[u8; 4], data: &[u8], psb: bool) -> Vec<u8> {
     data.resize(data.len().next_multiple_of(2), 0);
     let mut b = b"8BIM".to_vec();
     b.extend(key);
-    if psb && matches!(key, b"Lr16" | b"Lr32") {
+    if psb && matches!(key, b"Lr16" | b"Lr32" | b"cinf") {
         b.extend((data.len() as u64).to_be_bytes());
     } else {
         b.extend((data.len() as u32).to_be_bytes());
@@ -458,6 +458,19 @@ fn names_without_a_unicode_name_read_as_mac_roman() {
     let l = L { legacy: Some(b"Caf\x8E\xCA\xD2Old\xD3\xDB"), ..layer("", [0, 0, 1, 1], [0, 0, 0, 255]) };
     let (s, r) = open(&file(1, 1, &[l], 8, false, false), json!({}));
     assert_eq!(name(&s.doc().unwrap().doc.layers[0]), "Café\u{a0}“Old”€", "{r}");
+}
+
+/// In a PSB the length of a layer's `cinf` block takes 8 bytes. The blocks after it are read: here
+/// the Unicode name, in place of the Pascal one.
+#[test]
+fn a_psb_layers_blocks_after_a_long_one_are_read() {
+    let luni = [&5u32.to_be_bytes()[..], b"\0N\0a\0m\0e\0d"].concat();
+    let blocks = vec![(*b"cinf", vec![7; 8]), (*b"luni", luni)];
+    let l = L { legacy: Some(b"Old"), blocks, ..layer("", [0, 0, 1, 1], [0, 0, 0, 255]) };
+    for psb in [false, true] {
+        let (s, r) = open(&file(1, 1, std::slice::from_ref(&l), 8, false, psb), json!({}));
+        assert_eq!(name(&s.doc().unwrap().doc.layers[0]), "Named", "PSB {psb}: {r}");
+    }
 }
 
 #[test]

@@ -11,7 +11,7 @@
 //! white with its alpha in the first extra channel: it comes back with straight colours. A
 //! Multichannel document (8 or 16 bits), whose channels are spot inks, comes back as those inks
 //! printed over white in channel order ([`inks`]). The file is untrusted: every read is checked and
-//! the image's size is capped before anything is allocated.
+//! the image's size is capped before its pixels are allocated.
 
 use std::io::Read;
 
@@ -177,10 +177,11 @@ pub(super) fn header<'a>(r: &mut Reader<'a>) -> Result<Header<'a>, String> {
     let layers = r.section(psb)?;
     // Multichannel mode has no layers and no transparency: the merged image is all of the document.
     let layers = if mode == Mode::Multichannel { &[] } else { layers };
-    if channels > MAX_CHANNELS && !merged_alpha(layers, psb) {
+    let h = Header { psb, channels, width, height, depth, mode, palette, resources, layers };
+    if channels > MAX_CHANNELS && !merged_alpha(&h) {
         return Err(DAMAGED.into());
     }
-    Ok(Header { psb, channels, width, height, depth, mode, palette, resources, layers })
+    Ok(h)
 }
 
 /// The size of a Photoshop document, from its header.
@@ -245,8 +246,8 @@ pub(super) fn resource(resources: &[u8], id: u16) -> Result<Option<&[u8]>, Strin
 /// Pascal string) and its data.
 type Block<'a> = (bool, u16, &'a [u8], &'a [u8]);
 
-/// The image resource block that `r` starts with. When it is cut short, the error gives whether
-/// its signature is `8BIM` and its id, when those were read.
+/// The image resource block that `r` starts with. The final data pad may be absent. When the
+/// block is cut short, the error gives whether its signature is `8BIM` and its id, if read.
 fn block<'a>(r: &mut Reader<'a>) -> Result<Block<'a>, Option<(bool, u16)>> {
     let ours = r.take(4).map_err(|_| None)? == b"8BIM";
     let id = r.u16().map_err(|_| None)?;
@@ -257,7 +258,9 @@ fn block<'a>(r: &mut Reader<'a>) -> Result<Block<'a>, Option<(bool, u16)>> {
         r.take((len + 1) % 2)?;
         let size = usize::try_from(r.u32()?).map_err(|_| TRUNCATED.to_string())?;
         let data = r.take(size)?;
-        r.take(size % 2)?;
+        if !r.rest().is_empty() {
+            r.take(size % 2)?;
+        }
         Ok((name, data))
     };
     let (name, data) = rest().map_err(|_| Some((ours, id)))?;
@@ -430,40 +433,106 @@ fn saved_path(data: &[u8], width: f64, height: f64) -> PathData {
     PathData::new(subpaths)
 }
 
-/// Does the merged image keep its transparency in the first extra channel? Yes when the layer
-/// count is negative: in the layer info, or for 16- and 32-bit documents (whose layer info is
-/// empty) in their `Lr16` / `Lr32` block.
-fn merged_alpha(layers: &[u8], psb: bool) -> bool {
-    layer_info(layers, psb).is_some_and(|info| info.get(..2).is_some_and(|c| i16::from_be_bytes([c[0], c[1]]) < 0))
+/// Does the merged image keep its transparency in the first extra channel? Yes when there is one
+/// and the file has one of these marks (the ones `craft_psd` takes in a file with layers):
+///
+/// - a negative layer count, in the layer info or in a tagged block that holds the layers,
+/// - a merged transparency tag after the layer info (`Mtrn`, `MTrn`, `Mt16` or `Mt32`),
+/// - layers in a tagged block, and alpha channel names that name every extra channel, the first
+///   "Transparency".
+///
+/// The block that holds the layers, in place of the layer info, is the first `Lr16` of a 16-bit
+/// document or `Lr32` of a 32-bit one. Without that block, and in other documents, it is the first
+/// [`is_layer_block`] one, when the layer info has no layers. A block whose count is 0 holds none.
+fn merged_alpha(h: &Header<'_>) -> bool {
+    let extra = h.channels.saturating_sub(h.mode.colors());
+    if extra == 0 {
+        return false;
+    }
+    let count = |info: &[u8]| info.first_chunk().map_or(0, |&count| i16::from_be_bytes(count));
+    let section = Reader::new(h.layers).section(h.psb).map_or(0, count);
+    let blocks = || global_blocks(h.layers, h.psb);
+    let of_depth = blocks().find(|(key, _)| match h.depth {
+        16 => key == b"Lr16",
+        32 => key == b"Lr32",
+        _ => false,
+    });
+    let block = of_depth.or_else(|| blocks().find(|(key, _)| section == 0 && is_layer_block(key)));
+    let block = block.map(|(_, data)| count(data)).filter(|&count| count != 0);
+    if block.unwrap_or(section) < 0 || blocks().any(|(key, _)| craft_psd::TaggedBlock::new(key, vec![]).is_merged_transparency_marker()) {
+        return true;
+    }
+    block.is_some() && {
+        let names = alpha_channel_names(h);
+        names.len() == extra && names.first().is_some_and(|name| name == "Transparency")
+    }
+}
+
+/// Does a tagged block with this key hold a document's layers?
+fn is_layer_block(key: &[u8; 4]) -> bool {
+    matches!(key, b"Lr16" | b"Lr32" | b"Layr")
+}
+
+/// The names the image resources give the channels after the color ones, as `craft_psd` reads them.
+fn alpha_channel_names(h: &Header<'_>) -> Vec<String> {
+    use craft_psd::{ColorMode, Compression, ImageData, ImageResource, LayerInfoPlacement, PsdFile, Version};
+    // Far more than the names of every channel take: a longer resource gives no names.
+    const MAX_NAMES: usize = 1 << 16;
+    // The Unicode names, or the Pascal strings of a file without them.
+    let names = [1045, 1006].into_iter().find_map(|id| Some((id, resource(h.resources, id).ok()??)));
+    let names = names.filter(|(_, data)| data.len() <= MAX_NAMES).map(|(id, data)| ImageResource::new(id, data.to_vec()));
+    // Only the resources matter to the names.
+    PsdFile {
+        header: craft_psd::Header::new(Version::Psd, 1, 1, 1, 8, ColorMode::Grayscale),
+        color_mode_data: vec![],
+        resources: names.into_iter().collect(),
+        layer_info: None,
+        layer_info_placement: LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: vec![],
+        layer_mask_trailing: vec![],
+        image_data: ImageData::new(Compression::Raw, vec![]),
+        write_as_psb: false,
+    }
+    .alpha_channel_names()
 }
 
 /// Do tagged blocks with this key give an 8-byte length in a PSB?
 pub(super) fn long_key(key: &[u8; 4]) -> bool {
-    matches!(key, b"Lr16" | b"Lr32" | b"Layr" | b"LMsk" | b"Mt16" | b"Mt32" | b"Mtrn" | b"Alph" | b"FMsk" | b"lnk2" | b"FEid" | b"FXid" | b"PxSD")
+    craft_psd::tagged::uses_long_length(craft_psd::Version::Psb, key)
 }
 
-/// The layer info: the layer count, the layer records and their channels. It is the first part of
-/// the layer and mask information, or for 16- and 32-bit documents (whose first part is empty) the
-/// `Lr16` / `Lr32` block after it. `None` when the file has neither.
-pub(super) fn layer_info(layers: &[u8], psb: bool) -> Option<&[u8]> {
+/// The tagged blocks at the end of the layer and mask information, after the layer info and the
+/// global layer mask info: each one's key and data, up to the first that can't be read.
+fn global_blocks(layers: &[u8], psb: bool) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut r = Reader::new(layers);
-    let info = r.section(psb).ok()?;
-    if !info.is_empty() {
-        return Some(info);
-    }
-    // The global layer mask info, then tagged blocks: signature, key, length (8 bytes for the
-    // layer blocks of a PSB), data padded to 4 bytes.
-    r.section(false).ok()?;
-    while r.rest().len() >= 12 {
+    let found = r.section(psb).and_then(|_| r.section(false)).is_ok();
+    let signed = |at: &[u8]| matches!(at.first_chunk(), Some(b"8BIM" | b"8B64"));
+    std::iter::from_fn(move || {
+        // Signature, key, length (8 bytes for some blocks of a PSB), data.
+        if !found || !signed(r.rest()) {
+            return None;
+        }
         r.take(4).ok()?;
         let key = r.array::<4>().ok()?;
         let data = r.section(psb && long_key(&key)).ok()?;
-        if matches!(&key, b"Lr16" | b"Lr32" | b"Layr") {
-            return Some(data);
-        }
-        r.take((4 - data.len() % 4) % 4).ok()?;
+        // The data is padded to 4 bytes, but some writers pad it to 2 or not at all (as `craft_psd`
+        // reads it): the next block starts at the first signature within 3 bytes.
+        let pad = (0..=3usize).find(|&pad| r.rest().get(pad..).is_some_and(signed));
+        r.at += pad.unwrap_or((4 - data.len() % 4) % 4);
+        Some((key, data))
+    })
+}
+
+/// The layer info: the layer count, the layer records and their channels. It is the first part of
+/// the layer and mask information, or when that is empty, as in 16- and 32-bit documents, the first
+/// `Lr16`, `Lr32` or `Layr` block after it. `None` when the file has neither.
+pub(super) fn layer_info(layers: &[u8], psb: bool) -> Option<&[u8]> {
+    let info = Reader::new(layers).section(psb).ok()?;
+    if !info.is_empty() {
+        return Some(info);
     }
-    None
+    global_blocks(layers, psb).find_map(|(key, data)| is_layer_block(&key).then_some(data))
 }
 
 /// The most bytes one channel row may take (a PSB at 32 bits).
@@ -808,7 +877,7 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     use craft_image_codecs::{ChannelLayout, Image, SampleType};
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
-    if h.mode != Mode::Cmyk || (h.channels > 4 && merged_alpha(h.layers, h.psb)) {
+    if h.mode != Mode::Cmyk || merged_alpha(&h) {
         return Ok(None);
     }
     let pixels = u64::from(h.width) * u64::from(h.height);
@@ -841,14 +910,14 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     Ok(Some(image))
 }
 
-/// A Photoshop document's merged image as straight RGBA; a Multichannel document's as its [`inks`]
-/// printed over white, opaque. CMYK converts through `cmyk` (ink amounts 0..1 → sRGB). Fails,
-/// without allocating, when the image would need more than `max_alloc` bytes.
+/// A Photoshop document's merged image as straight RGBA. For Multichannel, its [`inks`] print
+/// over white to produce an opaque image. CMYK converts through `cmyk` (ink amounts 0..1 → sRGB).
+/// Fails before allocating the image if it would need more than `max_alloc` bytes.
 pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<image::RgbaImage, String> {
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
     let colors = h.mode.colors();
-    let alpha = h.channels > colors && merged_alpha(h.layers, h.psb);
+    let alpha = merged_alpha(&h);
     let inks = (h.mode == Mode::Multichannel).then(|| inks(&h, &cmyk));
     // Of a Multichannel document, the channels up to its last ink.
     let channels = inks.as_ref().and_then(|inks| inks.last()).map_or(colors + usize::from(alpha), |ink| ink.channel + 1);
