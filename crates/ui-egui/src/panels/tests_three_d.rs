@@ -131,6 +131,13 @@ fn switching_object_types_remembers_each_types_settings() {
     assert_eq!(undo_len(&app), history + 1, "the switch is one undo step");
     // The shared rotation moves on Plane: switching back must keep Plane's value, not Extrude's.
     app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"rotationX": 40.0}})).unwrap();
+    // Undoing and redoing back across the type switch keeps Extrude's remembered settings.
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.extrude");
+    app.run("edit.redo", json!({})).unwrap();
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
     let history = undo_len(&app);
     set_type(&mut app, "extrude").unwrap();
     let (id, params) = effect(&app);
@@ -209,8 +216,8 @@ fn switching_types_after_a_mapped_symbol_is_deleted() {
     assert_eq!(graphics(&app).as_array().map(Vec::len), Some(0), "the deleted graphic is not seeded back");
 }
 
-/// #14013: removing a converted 3D effect and adding a new one at the same position does not seed
-/// the replacement with the removed effect's remembered settings.
+/// #14013: removing a converted 3D effect (whether replaced by a new one at the same position or
+/// undone back) does not seed the effect with the removed effect's remembered settings.
 #[test]
 fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
     let mut app = app();
@@ -224,6 +231,17 @@ fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
     assert_eq!(id, "threeD.extrude");
     let merged = vectorcraft_effects::merged_params(&id, &params);
     assert_eq!(merged["depth"], json!(50.0), "replacement effect takes default depth, not removed effect's 70");
+
+    // Removing without replacing and undoing the removal keeps the entry cleared.
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(50.0), "undone removal keeps the cache cleared and uses default depth");
 }
 
 /// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.

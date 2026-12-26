@@ -69,11 +69,11 @@ const LIGHT_COLOR: &str = "lightColor";
 /// One converted 3D effect: (document uid, object id, appearance item, effect index).
 type RememberedSlot = (u64, u64, Option<usize>, usize);
 
-/// Remembered per-type settings for one 3D effect slot, tagged with the active type and revert
-/// generation so removing, replacing, reverting, or rearranging the effect invalidates it.
+/// Remembered per-type settings for one 3D effect slot, tagged with the document's revert
+/// generation so closing, reverting, removing, or moving the effect invalidates it while Undo and
+/// Redo of type switches keep it.
 struct RememberedEntry {
     reverts: u64,
-    active_type: String,
     by_type: HashMap<String, Map<String, Value>>,
 }
 
@@ -108,12 +108,9 @@ pub(crate) struct Model {
     /// Each 3D type's last settings for each converted object, keyed by [`RememberedSlot`]
     /// and then by type (`plane`, `extrude`, …): switching types drops the settings the new
     /// type doesn't take, so switching back seeds them again (#14013). Entries are invalidated
-    /// whenever the document closes or reverts, or the effect at the slot is removed, replaced,
-    /// or moved ([`prune_remembered`]).
+    /// whenever the document closes or reverts, or the 3D effect at the slot is removed or
+    /// moved ([`prune_remembered`]).
     remembered: HashMap<RememberedSlot, RememberedEntry>,
-    /// True while [`set_type`] is running its `effect.setParams` commands so [`prune_remembered`]
-    /// does not drop the slot mid-switch.
-    switching: bool,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -237,31 +234,25 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             None => ("effect.apply", json!({"ids": [id], "effect": effect, "item": null})),
         })
         .collect();
-    app.three_d.switching = true;
-    let result = (|| -> Result<(), String> {
-        match steps.as_slice() {
-            // Without a selection, `effect.apply` says why nothing changed.
-            [] => app.run("effect.apply", json!({"effect": effect, "item": null})).map(|_| ()),
-            [(id, p)] => app.run(id, p.clone()).map(|_| ()),
-            _ => {
-                app.run("edit.undoGroup.begin", json!({"label": LABEL}))?;
-                for (id, p) in &steps {
-                    if let Err(e) = app.run(id, p.clone()) {
-                        app.run("edit.undoGroup.end", json!({"cancel": true})).ok();
-                        return Err(e);
-                    }
+    let result = match steps.as_slice() {
+        // Without a selection, `effect.apply` says why nothing changed.
+        [] => app.run("effect.apply", json!({"effect": effect, "item": null})).map(|_| ()),
+        [(id, p)] => app.run(id, p.clone()).map(|_| ()),
+        _ => {
+            app.run("edit.undoGroup.begin", json!({"label": LABEL}))?;
+            for (id, p) in &steps {
+                if let Err(e) = app.run(id, p.clone()) {
+                    app.run("edit.undoGroup.end", json!({"cancel": true})).ok();
+                    return Err(e);
                 }
-                app.run("edit.undoGroup.end", json!({})).map(|_| ())
             }
+            app.run("edit.undoGroup.end", json!({})).map(|_| ())
         }
-    })();
-    app.three_d.switching = false;
+    };
     if result.is_ok() {
         for (slot, from, merged) in outgoing {
-            let entry =
-                app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, active_type: kind.into(), by_type: HashMap::new() });
+            let entry = app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, by_type: HashMap::new() });
             entry.reverts = reverts;
-            entry.active_type = kind.into();
             entry.by_type.insert(from, merged);
         }
     }
@@ -280,17 +271,16 @@ fn slot_effect_type(doc: &vectorcraft_doc::Document, id: u64, item: Option<usize
     type_of(&fx.id)
 }
 
-/// Drops remembered 3D settings whose document closed or reverted, or whose effect was removed,
-/// replaced with another type, or shifted to another slot.
+/// Drops remembered 3D settings whose document closed or reverted, or whose slot no longer holds
+/// a 3D effect (removed or shifted to another slot). Undo/Redo of type switches keeps the entry
+/// because a 3D effect remains at the slot.
 fn prune_remembered(app: &mut VectorcraftApp) {
-    if app.three_d.switching || app.three_d.remembered.is_empty() {
+    if app.three_d.remembered.is_empty() {
         return;
     }
     let docs = app.session.documents();
     app.three_d.remembered.retain(|&(uid, id, item, index), entry| {
-        docs.iter()
-            .find(|d| d.uid == uid)
-            .is_some_and(|st| st.reverts == entry.reverts && slot_effect_type(&st.doc, id, item, index) == Some(entry.active_type.as_str()))
+        docs.iter().find(|d| d.uid == uid).is_some_and(|st| st.reverts == entry.reverts && slot_effect_type(&st.doc, id, item, index).is_some())
     });
 }
 
