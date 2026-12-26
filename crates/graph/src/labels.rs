@@ -318,7 +318,7 @@ impl Gen<'_> {
         if let Some(rows) = kept_line_rows(&self.g.label_styles, line) {
             apply_label_rows(&mut n, rows);
         }
-        if let Some(angle) = kept_line_angle(self.styles, line) {
+        if let Some(angle) = kept_line_angle(&self.g.label_styles, line) {
             crate::fold_angle::draw(&mut n, angle);
         }
         Arc::new(n)
