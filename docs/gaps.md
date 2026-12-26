@@ -693,7 +693,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   are. Estimate unchanged.
 - **Done:** Hyphenation › Default Language is the language of new type, unless Document Setup chose one, and each
   run hyphenates in its own language (Character panel). English, eleven Indian languages, French, Spanish,
-  Dutch, Danish, Finnish, Bulgarian, Turkish and Russian have break points, and German, Polish, Portuguese and
+  Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek, Ukrainian, Bulgarian, Turkish and
+  Russian have break points, and German, Polish, Portuguese and
   Italian have them in builds that embed their patterns; other languages break at the patterns of their
   installed Language pack, and stay whole without one apart from the Exceptions list. Sanskrit, Nepali, Konkani,
   Maithili, Bhojpuri and Kashmiri, written in Devanagari, take no break points from a pack and break only at the
