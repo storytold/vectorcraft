@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
+use super::super::textwrap_results::carry_wrap;
 use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
@@ -572,7 +573,8 @@ impl Scratch {
     /// Return the fresh ids of paths and compounds that could not be baked before bending,
     /// so the caller can keep their strokes and report the failure. In a clipping path only the
     /// shapes count: strokes and symbol instances do not clip, and an envelope drops the opacity
-    /// masks of its contents. The work counts toward the budget that symbol instances share. `None`
+    /// masks of its contents and with Distort Appearance bends its paths with their geometry effects
+    /// applied. The work counts toward the budget that symbol instances share. `None`
     /// past it.
     fn live_art(&mut self, placed: &Node, output: Option<OutlineOutput<'_>>) -> Option<(Node, BTreeSet<NodeId>)> {
         use vectorcraft_doc::live::{Hooks, expanded_group_charged, generation_refusals};
@@ -625,6 +627,8 @@ impl Scratch {
                 outline: effects::text_outliner(),
                 symbols: Some(doc),
                 clipping: true,
+                appearance: Some(&effects::bake_clip_appearance),
+                clip_appearance: Some(&effects::bake_clip_appearance),
                 visible_appearance_only: true,
                 without_masks: true,
                 ..Default::default()
@@ -1049,6 +1053,15 @@ impl Scratch {
         Some(art)
     }
 
+    /// `art`, which object `n` is drawn as, with the text wrap options of `n` ([`carry_wrap`]). Art
+    /// prepared as editable objects keeps those it was made with.
+    fn with_wrap_of(&self, n: &Node, mut art: Node) -> Node {
+        if !self.preparing {
+            carry_wrap(n, &mut art);
+        }
+        art
+    }
+
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
         // group in a clipping path gives only its region.
@@ -1122,6 +1135,7 @@ impl Scratch {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {
+                            let art = self.with_wrap_of(n, art);
                             let knockout = if art.is_container() { Knockout::Off } else { art.knockout };
                             return self.plain_in(&Node { knockout, ..art }, output);
                         }
@@ -1135,6 +1149,7 @@ impl Scratch {
             }
             _ => None,
         };
+        let made = made.map(|m| self.with_wrap_of(n, m));
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {
             // The pieces of any object but a blend never knock each other out. Coverage retains a
@@ -1741,6 +1756,7 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: b
                 return Some(Node { knockout: Knockout::Off, ..carry(doc, n, art, false) });
             }
             art.set_clipping_path(n.is_clipping_path());
+            art.take_text_wrap(n);
             return Some(art);
         }
     }
@@ -1911,6 +1927,19 @@ fn live_clip_region(n: &Node, left: &mut u64) -> Result<Option<Node>, TooManyLiv
     }))
 }
 
+/// How the layers of a document show while type in them becomes outlines.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum LayersShow {
+    /// They are the layers of the page, which can be hidden.
+    #[default]
+    AsLayers,
+    /// They are the art of an opacity mask or a definition, whose root draws also when it is hidden
+    /// ([`vectorcraft_doc::OpacityMask::drawn_art`]).
+    Drawn,
+    /// They are the art of an opacity mask that does not show, such as that of a hidden object.
+    Hidden,
+}
+
 /// What evaluating the live clipping objects of one edit, and the inline graphics of the type it
 /// outlines, may still make. Each live object that is refused is evaluated once, however much type it
 /// holds.
@@ -1925,6 +1954,8 @@ pub(crate) struct LiveClipWork {
     /// Objects left for the outlines of the other type with inline graphics.
     hidden_graphics: Cell<u64>,
     refused: HashSet<NodeId>,
+    /// How the layers of the document show.
+    layers: LayersShow,
     /// Where the output shows art: everywhere without them.
     regions: Option<Vec<Rect>>,
     /// Whether each object measured so far lies outside `regions`.
@@ -1947,9 +1978,36 @@ impl LiveClipWork {
             graphics: Cell::new(limit),
             hidden_graphics: Cell::new(limit),
             refused: HashSet::new(),
+            layers: LayersShow::default(),
             regions,
             off: HashMap::new(),
         }
+    }
+
+    /// Tell how the layers of the document show from now on, when other art takes their place.
+    pub(crate) fn set_layers_show(&mut self, layers: LayersShow) {
+        self.layers = layers;
+    }
+
+    /// Whether object `id` of `d` and the objects around it are visible, as the layers show.
+    fn visible(&self, d: &Document, id: NodeId) -> bool {
+        match self.layers {
+            LayersShow::AsLayers => d.is_visible(id),
+            LayersShow::Drawn => d.ancestry(id).is_some_and(|around| around.iter().skip(1).all(|i| d.node(*i).is_some_and(|n| n.visible))),
+            LayersShow::Hidden => false,
+        }
+    }
+
+    /// The objects left for the inline graphics of type that does not show ([`Self::shows`]), and of
+    /// type that does.
+    pub(crate) fn graphics_budget(&self) -> [u64; 2] {
+        [self.hidden_graphics.get(), self.graphics.get()]
+    }
+
+    /// Put back what [`Self::graphics_budget`] gave, when the outlines made since are not kept.
+    pub(crate) fn set_graphics_budget(&self, [hidden, shown]: [u64; 2]) {
+        self.hidden_graphics.set(hidden);
+        self.graphics.set(shown);
     }
 
     /// The objects left for the inline graphics of type `id` of `d`. Type that does not show
@@ -1966,7 +2024,7 @@ impl LiveClipWork {
             Some(regions) => OutlineOutput::new(regions, d, id).reaches(|| vectorcraft_render::painted_bounds(d, n)),
             None => !clipped_away(d, n),
         };
-        d.is_visible(id) && !type_unpainted(d, id) && reaches()
+        self.visible(d, id) && !type_unpainted(d, id) && reaches()
     }
 
     /// Whether type `id` of `d`, which showed ([`Self::shows`]) before [`outline_text_in_place`] made
@@ -2008,7 +2066,7 @@ impl LiveClipWork {
             return Err(TooManyLiveObjects);
         }
         let Some(n) = d.node(live) else { return Ok(None) };
-        let shows = d.is_visible(live) && !region_unpainted(d, holder) && !clips_nothing_shown(d, live) && !self.off_output(d, holder);
+        let shows = self.visible(d, live) && !region_unpainted(d, holder) && !clips_nothing_shown(d, live) && !self.off_output(d, holder);
         let left = if shows { &mut self.shown } else { &mut self.hidden };
         let region = live_clip_region(n, left);
         if region.is_err() {
@@ -3921,6 +3979,41 @@ mod tests {
             assert!(matches!(sc.plain(&over_instance).kind, NodeKind::Envelope { .. }), "art past the budget stays live");
             assert!(sc.live_refused);
             assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_LIVE_OBJECTS));
+        }
+    }
+
+    /// The plain art of an envelope that clips gives the region the envelope clips to, with the
+    /// geometry effects of its contents, whether they bend with the art or apply after it.
+    #[test]
+    fn plain_clipping_envelopes_keep_the_geometry_effects_of_their_contents() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::live::EnvelopeOptions;
+
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            let mut d = Document::new(40.0, 40.0);
+            let mut art = black_square(&mut d, Rect::new(30.0, 30.0, 40.0, 40.0));
+            let mut clips = vec![arched(&mut d, vec![art.clone()], options)];
+            let params = serde_json::json!({"offset": 4});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            clips.push(arched(&mut d, vec![art], options));
+            let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+            let groups = [0, 1].map(|i| {
+                let children = vec![Arc::new(clips[i].clone()), Arc::new(shown.clone())];
+                Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+            });
+            let mut sc = Scratch::new(d, Default::default());
+            let region = |n: &Node| effects::clip_outline(n).unwrap().0;
+            assert_ne!(region(&clips[0]), region(&clips[1]), "the effect reshapes the region");
+            for (clip, group) in clips.iter().zip(&groups) {
+                let plain = sc.plain(group);
+                assert!(sc.outline_error.is_none());
+                let plain = &plain.children().unwrap()[0];
+                assert!(!vectorcraft_doc::live::subtree_has_live(plain));
+                let (want, got) = (region(clip).bounding_box(), region(plain).bounding_box());
+                let edges = [want.x0 - got.x0, want.y0 - got.y0, want.x1 - got.x1, want.y1 - got.y1];
+                assert!(edges.iter().all(|d| d.abs() < 1e-3), "distort appearance {distort_appearance}: {want:?} and {got:?}");
+            }
         }
     }
 

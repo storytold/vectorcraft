@@ -16,23 +16,23 @@ use super::flow::{Span, receiver};
 use super::{File, Hit, MacroCall, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, macro_calls, matching, norm, skip_ws, split_args};
 
 /// The macros that match on their operands.
-const COMPARING: &[&str] = &["assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne"];
+pub(super) const COMPARING: &[&str] = &["assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne"];
 
 /// The methods that take a guard, with whether it is exclusive.
-const GUARDS: &[(&str, bool)] =
+pub(super) const GUARDS: &[(&str, bool)] =
     &[("app", true), ("borrow_mut", true), ("lock", true), ("write", true), ("borrow", false), ("read", false), ("app_mut", true)];
 
 /// The fixture whose `app()` gives a shared borrow, which the message can take again.
 const SHARED_APP: &[u8] = b"tests_color_wheel";
 
 /// A guard that an expression takes.
-struct Guard {
-    at: usize,
+pub(super) struct Guard {
+    pub(super) at: usize,
     /// What it is taken from.
-    of: String,
-    exclusive: bool,
-    name: String,
-    span: Span,
+    pub(super) of: String,
+    pub(super) exclusive: bool,
+    pub(super) name: String,
+    pub(super) span: Span,
 }
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
@@ -40,7 +40,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     if !GUARDS.iter().any(|(name, _)| contains(m, format!(".{name}()").as_bytes())) {
         return vec![];
     }
-    let shared_app = contains(file.path.as_bytes(), SHARED_APP) || contains(m, SHARED_APP) || contains(norm(m).as_bytes(), b"fnapp(&self)->Ref<");
+    let shared_app = shared_app(file);
     let mut hits = vec![];
     let asserted = |a: &MacroCall| COMPARING.contains(&a.name.as_str()) && a.args.len() > 2 && in_regions(&file.regions, a.at);
     for a in macro_calls(m, 0, m.len()).into_iter().filter(asserted) {
@@ -60,8 +60,14 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     hits
 }
 
+/// Whether the `app()` of the file's fixture gives a shared borrow.
+pub(super) fn shared_app(file: &File) -> bool {
+    let m = &file.m;
+    contains(file.path.as_bytes(), SHARED_APP) || contains(m, SHARED_APP) || contains(norm(m).as_bytes(), b"fnapp(&self)->Ref<")
+}
+
 /// The guards that the expression takes.
-fn guards(m: &[u8], (from, to): Span, shared_app: bool) -> Vec<Guard> {
+pub(super) fn guards(m: &[u8], (from, to): Span, shared_app: bool) -> Vec<Guard> {
     let calls = calls_at(m, from, to).into_iter().filter(|(_, _, method)| *method);
     calls
         .filter_map(|(at, name, _)| {
@@ -75,18 +81,32 @@ fn guards(m: &[u8], (from, to): Span, shared_app: bool) -> Vec<Guard> {
         .collect()
 }
 
+/// Where the expression that gives the guard ends: `lock().unwrap()` and `lock()?` are the guard too.
+pub(super) fn guard_end(m: &[u8], guard: &Guard) -> usize {
+    let mut end = guard.span.1;
+    loop {
+        let dot = skip_ws(m, end);
+        if m.get(dot) == Some(&b'?') {
+            end = dot + 1;
+            continue;
+        }
+        if m.get(dot) != Some(&b'.') {
+            return end;
+        }
+        let at = skip_ws(m, dot + 1);
+        let after = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        if !matches!(&m[at..after], b"unwrap" | b"expect" | b"unwrap_or_else") {
+            return end;
+        }
+        let Some(close) = matching(m, skip_ws(m, after)) else { return end };
+        end = close + 1;
+    }
+}
+
 /// Whether the guard in the operand is still held when the assertion writes its message.
 fn lives_on(m: &[u8], operand: Span, guard: &Guard) -> bool {
-    let mut end = skip_ws(m, guard.span.1);
-    // `lock().unwrap()` is the guard too.
-    while let Some((at, name, _)) = calls_at(m, end, operand.1).into_iter().next().filter(|(at, name, method)| {
-        *method && m[end] == b'.' && skip_ws(m, end + 1) == *at && matches!(name.as_str(), "unwrap" | "expect" | "unwrap_or_else")
-    }) {
-        let Some(close) = matching(m, skip_ws(m, at + name.len())) else { break };
-        end = skip_ws(m, close + 1);
-    }
     let mut at = guard.span.0;
-    let mut whole = matches!(m.get(end), Some(b')' | b','));
+    let mut whole = matches!(m.get(skip_ws(m, guard_end(m, guard))), Some(b')' | b','));
     while let Some(open) = enclosing_open(m, at).filter(|&open| open >= operand.0) {
         let head = m[..open].trim_ascii_end();
         let call = m[open] == b'(' && head.last().is_some_and(|&c| is_ident(c) || c == b'>');

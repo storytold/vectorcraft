@@ -181,6 +181,7 @@ impl TextObject {
         self.cached_bounds = None;
         self.cached_baselines.clear();
         self.cached_ink = None;
+        self.cached_fit = None;
         Ok(true)
     }
 
@@ -212,6 +213,7 @@ impl TextObject {
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
+            cached_fit: None,
         }
     }
     /// The list counts the story's earlier frames carry into this frame at each level
@@ -483,6 +485,16 @@ impl TextObject {
     pub fn ink(&self) -> Option<Option<Rect>> {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
+    }
+    /// Keeps `fit`, the factor the layout that gave the current `cached_bounds` scaled the
+    /// characters' sizes by ([`Self::cached_fit`]).
+    pub fn cache_fit(&mut self, fit: f64) {
+        self.cached_fit = self.cached_bounds.filter(|_| fit != 1.0).map(|bounds| (bounds, fit));
+    }
+    /// The factor the layout draws the characters' stored sizes at ([`Self::cached_fit`]): 1 for type
+    /// no setting fits, and for type whose fit was not kept with the current `cached_bounds`.
+    pub fn fit_scale(&self) -> f64 {
+        self.cached_fit.filter(|(bounds, _)| self.cached_bounds == Some(*bounds)).map_or(1.0, |(_, fit)| fit)
     }
     /// The box in text space of the letters of area type or type on a path, which can stand out of
     /// the frame or away from the path that [`Self::bounds`] measures: their ink ([`Self::ink`]),

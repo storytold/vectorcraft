@@ -35,6 +35,15 @@ pub use define::{GridDefinition, Rgb, Station};
 /// Key under `Document.unknown`.
 pub const DOC_KEY: &str = "perspectiveGrid";
 
+/// What [`PerspectiveGrid::attach_ends_homography`] puts on a plane by its two ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrawnRun {
+    /// A straight line, which lies along the plane's own axis when it is level or upright.
+    Line,
+    /// An arc drawn along the page's axes turned by `rotation` (degrees, clockwise on the page).
+    Arc { rotation: f64 },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Plane {
@@ -533,7 +542,8 @@ impl PerspectiveGrid {
         Some(move |p: Point| h.apply(p))
     }
 
-    /// [`Self::attach_map`]; with `snap` the corners land on the nearest gridlines (Snap to Grid).
+    /// [`Self::attach_map`]; with `snap` the corners land on the nearest gridlines (Snap to Grid,
+    /// [`Self::snap_corners`]).
     pub fn attach_map_with(&self, plane: Plane, b: Rect, snap: bool) -> Option<impl Fn(Point) -> Option<Point> + use<>> {
         let h = self.attach_homography(plane, b, snap)?;
         Some(move |p: Point| h.apply(p))
@@ -543,13 +553,80 @@ impl PerspectiveGrid {
     pub fn attach_homography(&self, plane: Plane, b: Rect, snap: bool) -> Option<Homography> {
         let h = self.homography(plane)?;
         let hi = h.inverse()?;
-        let snapped = |q: Point| if snap { self.snap_plane(q) } else { q };
-        let a = snapped(hi.apply(Point::new(b.x0, b.y0))?);
-        let c = snapped(hi.apply(Point::new(b.x1, b.y1))?);
+        let (a, c) = (hi.apply(Point::new(b.x0, b.y0))?, hi.apply(Point::new(b.x1, b.y1))?);
+        let [a, c] = if snap { self.snap_corners(a, c) } else { [a, c] };
         let sx = if b.width().abs() > 1e-9 { (c.x - a.x) / b.width() } else { 1.0 };
         let sy = if b.height().abs() > 1e-9 { (c.y - a.y) / b.height() } else { sx.abs() * if c.y < a.y { -1.0 } else { 1.0 } };
         let sx = if b.width().abs() > 1e-9 { sx } else { sy.abs() };
         let m = Affine::new([sx, 0.0, 0.0, sy, a.x - b.x0 * sx, a.y - b.y0 * sy]);
+        h.checked_then_after(&Homography::from_affine(m))
+    }
+
+    /// The map that puts a flat line or arc running from the page point `p` to `q` onto `plane`
+    /// with both ends kept where they are, whichever way it runs. A line that is level or upright on
+    /// the page lies along the plane's own axis instead: `p` stays, and the other end is as far
+    /// along that axis as `q`. Both ends are kept if aligning the line would collapse it or put
+    /// its second end beyond the horizon. An arc is scaled along the plane's axes turned as the
+    /// page's axes it was drawn along are, as [`Self::attach_homography`] scales a box with these two
+    /// corners; one that runs along one of those axes is straight, and is placed as a slanted line
+    /// is. One whose ends are level on the plane is its chord, as a level one on a flat page is.
+    /// With `snap`, the ends land on the nearest gridlines and stay apart ([`Self::snap_run`], or
+    /// [`Self::snap_corners`] for a curved arc, which moves whole when that would leave it less than
+    /// half its size along one of its axes). `None` when `p` and `q` are the same point (within
+    /// two millionths of a point), or a drawn end is beyond the plane's horizon.
+    pub fn attach_ends_homography(&self, plane: Plane, [p, q]: [Point; 2], run: DrawnRun, snap: bool) -> Option<Homography> {
+        let h = self.homography(plane)?;
+        let hi = h.inverse()?;
+        let (a, c) = (hi.apply(p)?, hi.apply(q)?);
+        let page = q - p;
+        if page.hypot() <= 2e-6 {
+            return None;
+        }
+        // On a plane whose axes turn the other way than the page's, the same turn is backward.
+        let mirrored = h.det() < 0.0;
+        // How far a curved arc's axes are turned, and its box along them.
+        let curved = match run {
+            DrawnRun::Line => None,
+            DrawnRun::Arc { rotation } => {
+                let size = craft_geom::rotate_deg(-rotation) * page.to_point();
+                (size.x.abs() > 1e-6 && size.y.abs() > 1e-6).then_some((rotation, size))
+            }
+        };
+        let (a, m) = if let Some((rotation, size)) = curved {
+            let on_plane = if mirrored { -rotation } else { rotation };
+            let turned = |[a, c]: [Point; 2]| craft_geom::rotate_deg(-on_plane) * (c - a).to_point();
+            let drawn = [a, c];
+            let mut placed = drawn;
+            if snap {
+                placed = self.snap_corners(a, c);
+                // Turned axes are not the gridlines', so ends that snap one by one can still flatten
+                // the arc or bend it the other way: such an arc moves whole, its nearer edge on each
+                // axis onto a gridline.
+                let (was, now) = (turned(drawn), turned(placed));
+                let shrinks = |was: f64, now: f64| now * was < 0.5 * was * was;
+                if shrinks(was.x, now.x) || shrinks(was.y, now.y) {
+                    let by = self.snap_offset(Rect::from_points(a, c), Vec2::ZERO);
+                    placed = drawn.map(|e| e + by);
+                }
+            }
+            let (a, to) = (placed[0], turned(placed));
+            let scale = Affine::scale_non_uniform(to.x / size.x, to.y / size.y);
+            (a, craft_geom::rotate_deg(on_plane) * scale * craft_geom::rotate_deg(-rotation))
+        } else {
+            let along = match run {
+                DrawnRun::Line if page.y.abs() <= 1e-6 => Point::new(c.x, a.y),
+                DrawnRun::Line if page.x.abs() <= 1e-6 => Point::new(a.x, c.y),
+                _ => c,
+            };
+            // Keep the drawn end if alignment would collapse the line or cross the horizon.
+            let c = if h.apply(along).is_none_or(|e| (e - p).hypot() <= 1e-6 * page.hypot()) { c } else { along };
+            let [a, c] = if snap { self.snap_run(a, c) } else { [a, c] };
+            let flat = c - a;
+            let k = flat.hypot() / page.hypot();
+            let scale = Affine::scale_non_uniform(k, if mirrored { -k } else { k });
+            (a, Affine::rotate(flat.atan2()) * scale * Affine::rotate(-page.atan2()))
+        };
+        let m = Affine::translate(a.to_vec2()) * m * Affine::translate(-p.to_vec2());
         h.checked_then_after(&Homography::from_affine(m))
     }
 
@@ -794,10 +871,13 @@ pub fn release(n: &mut Node) {
     }
 }
 
-/// The bounds of what `n` draws, mapped by `hi`: paths by their mapped curves, clip groups by their
-/// clipping path, other objects by the corners that [`super::plane_corners`] gives them. When its
-/// shown objects and clipping paths have no box, its clip groups and layers are measured by all of
-/// their members instead, so that it can still be moved. `None` when part of it maps beyond the
+/// The bounds of `n` mapped by `hi`: paths by their mapped curves, clip groups by their clipping path,
+/// other objects by the corners that [`super::plane_corners`] gives them, which for an envelope are
+/// those of its own shape. Where the projection of a symbol instance puts part of its art behind the
+/// viewer, or `hi` maps part of it beyond the horizon, [`Node::geometric_bounds`] stands in for it,
+/// also in a repeat.
+/// When its shown objects and clipping paths have no box, its clip groups and layers are measured by
+/// all of their members instead, so that it can still be moved. `None` when part of it maps beyond the
 /// horizon. An Intertwine group is measured by its members, and is beyond the horizon when a corner of
 /// its box is.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
@@ -841,7 +921,7 @@ impl MappedBounds<'_, '_> {
         // corners when the handle of a member reaches out of the box and behind the viewer.
         if matches!(n.kind, NodeKind::Intertwine { .. }) {
             let mut whole = MappedBounds { bounds: None, ..*self };
-            whole.add_corners(super::bounds_in_perspective(n, self.symbols).map(super::rect_corners))?;
+            whole.add_whole(n)?;
             let mut members = MappedBounds { bounds: None, ..*self };
             let measured = super::drawn_members(n).into_iter().flatten().try_for_each(|c| members.add(c));
             self.bounds = craft_geom::union_opt(self.bounds, measured.and(members.bounds).or(whole.bounds));
@@ -853,8 +933,32 @@ impl MappedBounds<'_, '_> {
         match &n.kind {
             NodeKind::Path { path, .. } => self.add_path(path),
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.first().map_or(Some(()), |clip| self.add_clip(clip)),
-            _ => self.add_corners(super::plane_corners(n, self.symbols)),
+            _ => self.add_whole(n),
         }
+    }
+
+    /// Adds the box of `n` as an object that is moved as a whole: the one of [`super::plane_corners`],
+    /// or when that reaches beyond the horizon, the box in which the symbol instances whose art does are
+    /// measured as [`Node::geometric_bounds`] measures them, and last [`Node::geometric_bounds`].
+    fn add_whole(&mut self, n: &Node) -> Option<()> {
+        let (hi, symbols) = (self.hi, self.symbols);
+        let drawn = || super::plane_corners(n, symbols);
+        let before_horizon = || super::bounds_before_horizon(n, symbols, hi).map(super::rect_corners);
+        let by_squares = || n.geometric_bounds().map(super::rect_corners);
+        self.add_first(&[&drawn, &before_horizon, &by_squares])
+    }
+
+    /// Adds the first of `boxes`, which give the corners of the same object measured in different ways,
+    /// that lies in front of the horizon. Adds nothing when none of them has corners.
+    fn add_first(&mut self, boxes: &[&dyn Fn() -> Option<[Point; 4]>]) -> Option<()> {
+        let mut any = false;
+        for corners in boxes.iter().filter_map(|measure| measure()) {
+            any = true;
+            if self.add_corners(Some(corners)).is_some() {
+                return Some(());
+            }
+        }
+        (!any).then_some(())
     }
 
     /// The region clipping path `clip` clips to. A group that clips by its members' overlap adds the
@@ -910,11 +1014,11 @@ impl MappedBounds<'_, '_> {
         Some(())
     }
 
+    /// Adds the box of `corners` as mapped, or nothing when one of them maps beyond the horizon.
     fn add_corners(&mut self, corners: Option<[Point; 4]>) -> Option<()> {
-        for q in corners.into_iter().flatten() {
-            let v = self.hi.apply(q)?;
-            self.bounds = craft_geom::union_opt(self.bounds, Some(Rect::from_points(v, v)));
-        }
+        let Some([p, q, r, s]) = corners.map(|corners| corners.map(|corner| self.hi.apply(corner))) else { return Some(()) };
+        let mapped = Rect::from_points(p?, q?).union(Rect::from_points(r?, s?));
+        self.bounds = craft_geom::union_opt(self.bounds, Some(mapped));
         Some(())
     }
 }
@@ -1215,6 +1319,106 @@ mod tests {
         let vp = Point::new(g.vp_right, g.horizon);
         assert!((tr - Point::new(b.x0, b.y0)).cross(vp - Point::new(b.x0, b.y0)).abs() < 1e-6);
         assert!(tr.y != b.y0);
+    }
+
+    /// The map for a line or an arc keeps both ends of a slanted run on a wall whose axis runs left
+    /// and on one whose axis runs right, and turns the axes it was drawn along as far from the
+    /// plane's horizontal, the same way as seen on the page.
+    #[test]
+    fn attach_ends_homography_keeps_both_ends_and_turns_the_axes_alike() {
+        let g = grid(2);
+        for (pl, p) in [(Plane::Left, Point::new(300.0, 420.0)), (Plane::Right, Point::new(500.0, 420.0))] {
+            for rotation in [0.0_f64, 1.0, -30.0] {
+                let q = p + Vec2::new(40.0, -40.0);
+                let h = g.attach_ends_homography(pl, [p, q], DrawnRun::Arc { rotation }, false).unwrap();
+                let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+                assert!((hp - p).hypot() < 1e-6 && (hq - q).hypot() < 1e-6, "{pl:?} {rotation}: {hp:?} {hq:?}");
+                // A point along the turned horizontal the art was drawn along.
+                let (sin, cos) = rotation.to_radians().sin_cos();
+                let along = h.apply(p + Vec2::new(cos, sin) * 10.0).unwrap();
+                let flat = |z: Point| g.to_plane(pl, z).unwrap();
+                let d = flat(along) - flat(p);
+                assert!((d.y.abs().atan2(d.x.abs()).to_degrees() - rotation.abs()).abs() < 1e-6, "{pl:?} {rotation}: {d:?}");
+                if rotation != 0.0 {
+                    let level = g.to_page(pl, flat(p) + Vec2::new(d.x, 0.0)).unwrap();
+                    assert!((level - p).cross(along - p) * rotation > 0.0, "{pl:?} {rotation}: turned the other way");
+                }
+            }
+        }
+        // An arc along one of its axes keeps its ends as well, a level one too, and is not mirrored.
+        let p = Point::new(300.0, 420.0);
+        let arc = |rotation| DrawnRun::Arc { rotation };
+        for (d, rotation) in
+            [(Vec2::new(40.0, 40.0), 45.0), (Vec2::new(40.0, 40.0), -45.0), (Vec2::new(40.0, -40.0), 45.0), (Vec2::new(40.0, 0.0), 0.0)]
+        {
+            let q = p + d;
+            let h = g.attach_ends_homography(Plane::Left, [p, q], arc(rotation), false).unwrap();
+            let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+            assert!((hp - p).hypot() < 1e-6 && (hq - q).hypot() < 1e-6, "{d:?} {rotation}: {hp:?} {hq:?}");
+            assert!(h.affine_at(p).unwrap().determinant() > 0.0, "{d:?} {rotation}: mirrored");
+        }
+        let one_point = g.attach_ends_homography(Plane::Left, [p, p], arc(0.0), false);
+        assert!(one_point.is_none(), "one point has no direction");
+    }
+
+    /// Snapping the ends of an arc one by one can put them along one of its turned axes, which would
+    /// flatten it. Such an arc moves whole onto the gridlines and keeps its size along both axes;
+    /// one that keeps its curve when its ends snap lands with both on gridlines.
+    #[test]
+    fn a_turned_arc_is_not_flattened_by_snapping() {
+        let g = grid(2);
+        let ends = |a: (f64, f64), c: (f64, f64)| {
+            let [p, q] = [a, c].map(|(u, v)| g.to_page(Plane::Left, Point::new(u * g.cell, v * g.cell)).unwrap());
+            let h = g.attach_ends_homography(Plane::Left, [p, q], DrawnRun::Arc { rotation: 45.0 }, true).unwrap();
+            [p, q].map(|z| g.to_plane(Plane::Left, h.apply(z).unwrap()).unwrap().to_vec2() / g.cell)
+        };
+        let near = |a: Vec2, u: f64, v: f64| (a - Vec2::new(u, v)).hypot() < 1e-6;
+        // One by one these would snap to (7, 5) and (6.6, 5.4), along a 45° axis.
+        let [a, c] = ends((7.18, 5.1), (6.78, 5.4));
+        assert!(near(a, 7.0, 5.0) && near(c, 6.6, 5.3), "{a:?} {c:?}");
+        let [a, c] = ends((7.18, 5.1), (6.78, 5.36));
+        assert!(near(a, 7.0, 5.0) && near(c, 6.6, 5.26), "{a:?} {c:?}");
+        let [a, c] = ends((7.1, 5.1), (4.9, 9.1));
+        assert!(near(a, 7.0, 5.0) && near(c, 5.0, 9.0), "{a:?} {c:?}");
+    }
+
+    /// The map for a line keeps both ends of a slanted one, and puts a level or upright one along
+    /// the plane's axis from its first end, without mirroring it on any plane.
+    #[test]
+    fn attach_ends_homography_puts_a_level_line_along_the_plane() {
+        let g = grid(2);
+        for (pl, p) in [(Plane::Left, Point::new(300.0, 420.0)), (Plane::Right, Point::new(500.0, 420.0)), (Plane::Ground, Point::new(400.0, 500.0))]
+        {
+            for d in [Vec2::new(40.0, -30.0), Vec2::new(40.0, 0.0), Vec2::new(0.0, -30.0)] {
+                let q = p + d;
+                let h = g.attach_ends_homography(pl, [p, q], DrawnRun::Line, false).unwrap();
+                let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+                assert!((hp - p).hypot() < 1e-6, "{pl:?} {d:?}: starts at {hp:?}");
+                let run = g.to_plane(pl, hq).unwrap() - g.to_plane(pl, p).unwrap();
+                if d.y == 0.0 {
+                    assert!(run.y.abs() < 1e-6 && run.x.abs() > 1.0, "{pl:?} {d:?}: {run:?}");
+                } else if d.x == 0.0 {
+                    assert!(run.x.abs() < 1e-6 && run.y.abs() > 1.0, "{pl:?} {d:?}: {run:?}");
+                } else {
+                    assert!((hq - q).hypot() < 1e-6, "{pl:?} {d:?}: ends at {hq:?}");
+                }
+                assert!(h.affine_at(p).unwrap().determinant() > 0.0, "{pl:?} {d:?}: mirrored");
+            }
+        }
+        // Below the right vanishing point, alignment would collapse the line. Below the left one,
+        // the line already follows its axis.
+        for x in [g.vp_left, g.vp_right] {
+            let (p, q) = (Point::new(x, 500.0), Point::new(x, 450.0));
+            let h = g.attach_ends_homography(Plane::Ground, [p, q], DrawnRun::Line, false).unwrap();
+            let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+            assert!((hp - p).hypot() < 1e-6 && (hq - q).hypot() < 1e-6, "at {x}: {hp:?} to {hq:?}");
+        }
+        let (p, q) = (Point::new(790.0, 480.0), Point::new(790.0, 253.0));
+        let h = g.attach_ends_homography(Plane::Ground, [p, q], DrawnRun::Line, false).unwrap();
+        let (hp, hq) = (h.apply(p).unwrap(), h.apply(q).unwrap());
+        assert!((hp - p).hypot() < 1e-6 && (hq - q).hypot() < 1e-6, "{hp:?} to {hq:?}");
+        let beyond = [Point::new(400.0, 500.0), Point::new(300.0, 100.0)];
+        assert!(g.attach_ends_homography(Plane::Ground, beyond, DrawnRun::Line, false).is_none(), "beyond the horizon");
     }
 
     #[test]
@@ -2154,6 +2358,44 @@ mod tests {
                 assert!(a.p.distance(on_plane) < 1e-9, "{what}: {:?}, not {on_plane:?}", a.p);
                 assert!(h.apply(p).unwrap().distance(p) > 1.0, "{what}: {p:?} moves");
             }
+        }
+    }
+
+    /// A symbol instance whose art reaches past the horizon of its plane keeps a perspective box: the box
+    /// of the 20 pt square that an instance without art has. So does a repeat of one, and an instance beside
+    /// it in the repeat still counts by its art.
+    #[test]
+    fn plane_bounds_keep_an_instance_whose_art_reaches_past_the_horizon() {
+        let (mut d, _) = doc_with_rect();
+        let layer = d.layers[0].id;
+        for (name, art) in [("Long", Rect::new(-1e5, -10.0, 1e5, 10.0)), ("Beside", Rect::new(20.0, 10.0, 40.0, 30.0))] {
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(art), vectorcraft_doc::Appearance::default_art());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
+        }
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let hi = g.homography_at(Plane::Left, 0.0).unwrap().inverse().unwrap();
+        assert!([-1e5, 1e5].iter().any(|x| hi.apply(Point::new(150.0 + x, 150.0)).is_none()), "the art reaches past the horizon");
+        for (repeated, beside) in [(false, false), (true, false), (true, true)] {
+            let [long, none] = ["Long", "None"].map(|symbol| {
+                let instance =
+                    |id, symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((150.0, 150.0)) });
+                let mut n = instance(d.alloc_id(), symbol);
+                if repeated {
+                    let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(150.0, 150.0) };
+                    let mut source = vec![std::sync::Arc::new(n)];
+                    if beside {
+                        source.push(std::sync::Arc::new(instance(d.alloc_id(), "Beside")));
+                    }
+                    n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source }));
+                }
+                set_attachment(&mut n, Plane::Left, 0.0);
+                let id = n.id;
+                d.insert(Some(layer), 0, n).unwrap();
+                id
+            });
+            let want = g.plane_bounds(&d, &[none]).expect("the square is before the horizon");
+            assert_eq!(g.plane_bounds(&d, &[long]), Some(want), "repeated: {repeated}, beside another: {beside}");
         }
     }
 

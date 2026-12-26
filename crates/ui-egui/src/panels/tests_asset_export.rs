@@ -776,6 +776,55 @@ fn format_settings_opens_the_first_rows_format_settings() {
     assert_eq!(d["assets"].as_array().map(Vec::len), Some(2));
 }
 
+/// The gear, the screen button and the menu's Format Settings… open Export for Screens with the panel's 3D assets
+/// checked beside the others, and its OK downloads both. For 3D assets alone the format rows and both ways to Format
+/// Settings are off, and the screen button still exports them.
+#[test]
+fn export_for_screens_takes_the_panels_3d_assets() {
+    let (mut app, log, [a, b]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    const FORMAT_SETTINGS: &str = "ui.assetExport.formatSettings";
+    let menu_on = |p: &Panel| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(FORMAT_SETTINGS)).expect("a state").is_enabled()
+    };
+    let downloads = || log.borrow_mut().drain(..).map(|(name, _)| name).collect::<Vec<_>>();
+    // The document's only asset is 3D.
+    assert!(["Format Settings", "iOS", "Android", "+ Add Scale"].iter().all(|name| !p.enabled(name)));
+    assert!(!menu_on(&p));
+    assert!(p.app().run(FORMAT_SETTINGS, json!({})).unwrap_err().contains("3D Format"));
+    assert!(screens(&p.app()).is_none());
+    p.click("Export for Screens…");
+    let mesh = asset_ids(&mut p.app());
+    assert_eq!(screens(&p.app()).expect("Export for Screens")["assets"], json!(mesh));
+    assert!(close_screens(&p, true));
+    assert_eq!(downloads(), ["Box.usda"]);
+
+    run(&p, "assets.add", json!({"ids": [b], "name": "Flat"}));
+    p.frame();
+    assert!(p.enabled("Format Settings") && menu_on(&p));
+    let ids = asset_ids(&mut p.app());
+    for way in ["Format Settings", "Export for Screens…", FORMAT_SETTINGS] {
+        if way == FORMAT_SETTINGS {
+            run(&p, way, json!({}));
+        } else {
+            p.click(way);
+        }
+        assert_eq!(screens(&p.app()).expect("Export for Screens")["assets"], json!(ids), "{way}");
+        assert!(close_screens(&p, true), "{way}");
+        assert_eq!(downloads(), ["Box.usda", "Flat.png"], "{way}");
+    }
+    // Without the picture asset the rows are off again.
+    run(&p, "assets.remove", json!({"assets": [ids[1]]}));
+    p.frame();
+    assert!(!p.enabled("Format Settings"));
+}
+
 #[test]
 fn tiff_dropdown_exports_only_the_selected_asset_and_shares_settings() {
     let (mut app, log, [a, b]) = app(true);
@@ -1254,7 +1303,7 @@ fn a_3d_assets_warnings_stay_when_pictures_are_exported_with_it() {
             let staged = crate::io::export::stage_joint_assets(
                 &mut app,
                 json!({"folder": folder, "assets": [mesh]}),
-                json!({"folder": folder, "assets": [picture], "formats": [{"format": "png", "quality": 50}]}),
+                ("assets.export", json!({"folder": folder, "assets": [picture], "formats": [{"format": "png", "quality": 50}]})),
             )
             .unwrap();
             let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
@@ -2036,7 +2085,7 @@ fn joint_exports_encode_pictures_on_the_background_lane() {
         let staged = crate::io::export::stage_joint_assets(
             &mut app,
             json!({"folder": folder, "assets": [mesh_id]}),
-            json!({"folder": folder, "assets": [picture_id], "subfolders": true}),
+            ("assets.export", json!({"folder": folder, "assets": [picture_id], "subfolders": true})),
         )
         .unwrap();
         let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
@@ -2084,6 +2133,8 @@ fn joint_exports_encode_pictures_on_the_background_lane() {
             "failure" => {
                 assert!(!mesh.exists() && !picture.exists());
                 assert!(app.ui.status.contains("disk full"), "{}", app.ui.status);
+                let (message, detail) = crate::dialogs::confirm::open_message(&app).expect("a dialog says the export failed");
+                assert!(message.starts_with("Can't export") && detail.contains("disk full"), "{message} {detail}");
             }
             _ => {
                 assert!(std::fs::read(mesh).unwrap().starts_with(b"#usda"));
@@ -2124,7 +2175,7 @@ fn joint_exports_follow_a_save_being_written() {
     app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
     let meshes = json!({"folder": folder, "assets": [mesh]});
     let pictures = json!({"folder": folder, "assets": [picture]});
-    super::asset_export::write_assets(&mut app, Some(meshes), Some(pictures)).unwrap();
+    super::asset_export::write_assets(&mut app, Some(meshes), Some(("assets.export", pictures))).unwrap();
     assert!(!waited.get(), "the interface waited for the save");
     let written = || ["Box.usda", "Flat.png"].map(|name| dir.join(name).is_file());
     assert_eq!((written(), app.background.queued_labels().count()), ([false; 2], 1));
@@ -2344,7 +2395,7 @@ fn a_canceled_3d_export_writes_none_of_its_files_or_all() {
             let staged = crate::io::export::stage_joint_assets(
                 &mut app,
                 json!({"folder": folder, "assets": ids}),
-                json!({"folder": folder, "assets": [flat], "subfolders": true}),
+                ("assets.export", json!({"folder": folder, "assets": [flat], "subfolders": true})),
             )
             .unwrap();
             let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
@@ -2399,7 +2450,7 @@ fn a_cancel_between_mesh_files_does_not_leave_some_of_them() {
             let staged = crate::io::export::stage_joint_assets(
                 &mut app,
                 json!({"folder": folder, "assets": ids}),
-                json!({"folder": folder, "assets": [flat], "subfolders": false}),
+                ("assets.export", json!({"folder": folder, "assets": [flat], "subfolders": false})),
             )
             .unwrap();
             let asking = crate::io::save::ReplaceAsk::new(&mut app, "");
@@ -2612,7 +2663,7 @@ fn a_failed_background_joint_export_is_told_over_another_status() {
     let staged = crate::io::export::stage_joint_assets(
         &mut app,
         json!({"folder": dir.to_str().unwrap(), "assets": ids}),
-        json!({"folder": dir.to_str().unwrap(), "assets": [flat]}),
+        ("assets.export", json!({"folder": dir.to_str().unwrap(), "assets": [flat]})),
     )
     .unwrap();
     let asking = crate::io::save::ReplaceAsk::new(&mut app, "");

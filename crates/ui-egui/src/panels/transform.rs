@@ -1082,6 +1082,7 @@ fn pixel_aligned_ids(app: &VectorcraftApp) -> Vec<u64> {
 pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
     let out = crate::panels::option_link(tl!("Transform")).tooltip(tl!("Transform options")).show(ui);
     popover(app, ui, &out.response);
+    crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::Transform);
 }
 
 /// The Transform panel in a popover under `opener`, which a click on it toggles: the Control bar's Transform [`link`],
