@@ -1771,7 +1771,8 @@ coordinates, the identity when it is left out. For an object selected in a symbo
 goes to the symbol's own coordinates, as in `symbol.instance.setAppearance`, and a graph that draws its labels again places the pattern from each label's own origin; both
 are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `swatch`, a
 `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot be undone are errors,
-and nothing changes. `swatch.new` and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a
+and nothing changes. So is a `pattern` for the characters of type that has no place for it, such as type flattened to a
+line, whose characters take a pattern `swatch` all the same. `swatch.new` and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a
 placement. A pattern `swatch` keeps the placement of a pattern paint it replaces, also on type (a graph's labels keep it
 until the graph draws them again, as with `patternMatrix`). A swatch that an opened file gave a placement of its own
 uses that one. An object selected in a symbol instance is the exception, as VectorCraft's own rule: a swatch without a

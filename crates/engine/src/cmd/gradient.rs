@@ -1840,6 +1840,15 @@ pub(crate) fn places_on_run(paint: &Paint, p: &Value, xf: Affine) -> bool {
     }
 }
 
+/// An error when the pattern `p` names with `pattern` cannot be placed on a type run whose text space
+/// `xf` maps to the document ([`places_on_run`]): type drawn flat, or a matrix out of range there.
+pub(crate) fn check_run_pattern(paint: &Paint, p: &Value, xf: Affine) -> Result<()> {
+    if matches!(paint, Paint::Pattern { .. }) && !places_on_run(paint, p, xf) {
+        return Err(bad("paint", "`patternMatrix` is out of range in the type's own space"));
+    }
+    Ok(())
+}
+
 /// The inverse of `a`, unless it flattens what it maps ([`flattens`]): also of a very small scale,
 /// such as that of type scaled down to a ten-millionth.
 fn invert(a: Affine) -> Option<Affine> {

@@ -1497,26 +1497,47 @@ fn paint_on_type_of_a_tiny_scale_is_placed_in_the_document() {
 }
 
 /// Type flattened to a line at an angle has no space of its own that can be undone, though rounding can
-/// leave its determinant a little off 0: the pattern keeps the matrix it was given.
+/// leave its determinant a little off 0: a pattern given with its place in the document is refused, on
+/// the whole type, on selected characters and on type in a symbol instance. A swatch goes on it.
 #[test]
-fn a_pattern_on_flattened_type_keeps_its_matrix() {
-    let mut s = session();
-    make_dots(&mut s);
-    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
-    let flat = Affine::new([0.6, 0.8, 0.3, 0.4 + 1e-16, 20.0, 300.0]);
-    assert!(flat.determinant() != 0.0, "rounding leaves a little");
-    s.edit("Flatten", |d, _| {
-        let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) else { panic!("type") };
-        text.xf = flat;
-        Ok(())
-    })
-    .unwrap();
+fn a_placed_pattern_on_flattened_type_is_refused() {
     let m = [2.0, 0.0, 0.0, 2.0, 5.0, 7.0];
-    s.execute("paint.setFill", &json!({"ids": [t.0], "pattern": "Dots", "patternMatrix": m})).unwrap();
-    let n = node(&s, t);
-    let NodeKind::Text(text) = &n.kind else { panic!("type") };
-    let Paint::Pattern { xf, .. } = &text.runs[0].style.fill else { panic!("a pattern") };
-    assert_eq!(*xf, Affine::new(m));
+    let placed = json!({"pattern": "Dots", "patternMatrix": m});
+    let why = "`patternMatrix` is out of range in the type's own space".to_string();
+    let angled = Affine::new([0.6, 0.8, 0.3, 0.4 + 1e-16, 20.0, 300.0]);
+    assert!(angled.determinant() != 0.0, "rounding leaves a little");
+    for flat in [angled, Affine::new([1.0, 0.0, 0.0, 1e-13, 20.0, 300.0])] {
+        let mut s = session();
+        make_dots(&mut s);
+        let r = rect(&mut s, 20.0, 200.0, 50.0, 50.0);
+        let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
+        edit_node(&mut s, t, |n| {
+            let NodeKind::Text(text) = &mut n.kind else { panic!("type") };
+            text.xf = flat;
+        });
+        let whole = json!({"ids": [r.0, t.0], "pattern": "Dots", "patternMatrix": m});
+        refused(&mut s, vec![("paint.setFill", whole.clone(), why.clone()), ("paint.setStroke", whole, why.clone())]);
+
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": 0, "caret": 1}));
+        refused(&mut s, vec![("paint.setFill", placed.clone(), why.clone()), ("paint.setStroke", placed.clone(), why.clone())]);
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+
+        s.execute("paint.setFill", &json!({"ids": [t.0], "swatch": "Dots"})).unwrap();
+        let n = node(&s, t);
+        let NodeKind::Text(text) = &n.kind else { panic!("type") };
+        assert_eq!(text.runs[0].style.fill, pattern_paint("Dots"));
+
+        let inst = id_of(&s.execute("symbol.new", &json!({"name": "Label", "ids": [r.0, t.0], "type": "dynamic"})).unwrap());
+        let part = |key: &str| {
+            let mut p = json!({"id": inst.0, "path": [1]});
+            p[key] = placed.clone();
+            ("symbol.instance.setAppearance", p, why.clone())
+        };
+        refused(&mut s, vec![part("fill"), part("stroke")]);
+        s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+        refused(&mut s, vec![("paint.setFill", placed.clone(), why.clone()), ("paint.setStroke", placed.clone(), why.clone())]);
+    }
 }
 
 /// A placement given for type in a symbol instance is in the symbol's coordinates, with

@@ -10,7 +10,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::symbol_overrides::{self, SymbolOverride};
 
 use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Value, bad, check_numbers, ids_json, json, roots, selected_instances};
-use crate::cmd::gradient::place_run_paint;
+use crate::cmd::gradient::{check_run_pattern, place_run_paint};
 
 /// The `type` param, Symbol Options › Symbol Type: `Some(true)` for dynamic.
 pub(super) fn type_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
@@ -233,16 +233,18 @@ const FIT: &str = "symbol.update";
 
 /// `paint`, given by the params `p` in the coordinates of a symbol, as the change of `part`, an object
 /// of the symbol's art, holds it for its fill or stroke: characters keep a placement in their type's own
-/// space ([`place_run_paint`]), and every other object keeps it as given.
-pub(crate) fn placed_on_part(part: Option<&Node>, paint: vectorcraft_color::Paint, p: &Value, fill: bool) -> vectorcraft_color::Paint {
-    let Some(NodeKind::Text(t)) = part.map(|n| &n.kind) else { return paint };
+/// space ([`place_run_paint`], which [`check_run_pattern`] refuses a pattern for), and every other
+/// object keeps it as given.
+pub(crate) fn placed_on_part(part: Option<&Node>, paint: vectorcraft_color::Paint, p: &Value, fill: bool) -> Result<vectorcraft_color::Paint> {
+    let Some(NodeKind::Text(t)) = part.map(|n| &n.kind) else { return Ok(paint) };
+    check_run_pattern(&paint, p, t.xf)?;
     let mut bounds = t.local_bounds();
     if !fill {
         // A painted stroke on characters without a weight gets 1 pt.
         let width = t.runs.first().map(|r| r.style.stroke_width).filter(|w| *w != 0.0).unwrap_or(1.0);
         bounds = vectorcraft_doc::appearance::stroke_paint_bounds(bounds, width);
     }
-    place_run_paint(&paint, p, t.xf, bounds)
+    Ok(place_run_paint(&paint, p, t.xf, bounds))
 }
 
 /// `fill` or `stroke` of `p` for the change of the object `part`: absent leaves it, null clears it, a
@@ -254,7 +256,7 @@ fn paint_change(s: &Session, p: &Value, part: Option<&Node>, key: &str, cmd: &st
     }
     let v = if v.is_string() { json!({ "color": v }) } else { v.clone() };
     let paint = crate::cmd::paint::paint_from(s, &v)?.ok_or_else(|| bad(cmd, "give color, none, swatch or gradient"))?;
-    Ok(Some(Some(placed_on_part(part, paint, &v, key == "fill"))))
+    Ok(Some(Some(placed_on_part(part, paint, &v, key == "fill")?)))
 }
 
 /// The change `p` asks of the override `old`, for the object it names in the symbol's art `art`.
