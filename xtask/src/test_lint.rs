@@ -209,6 +209,8 @@
 //! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
 //! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `double-borrow`: a guard of a cell or a lock taken while the test still holds another one of it, so
+//!   the test panics or hangs ([`double_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
@@ -281,6 +283,7 @@ mod deep_stack;
 mod default_brush;
 mod default_swatch;
 mod document_date;
+mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
 mod effect_params;
@@ -428,6 +431,7 @@ pub enum Rule {
     FixedBytes,
     DroppedParse,
     MessageBorrow,
+    DoubleBorrow,
     DroppedFrame,
     HeldWait,
     UnheldAnswer,
@@ -501,6 +505,7 @@ impl Rule {
         Rule::FixedBytes,
         Rule::DroppedParse,
         Rule::MessageBorrow,
+        Rule::DoubleBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
         Rule::UnheldAnswer,
@@ -574,6 +579,7 @@ impl Rule {
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
+            Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
             Rule::UnheldAnswer => "unheld-answer",
@@ -709,6 +715,9 @@ impl Rule {
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DoubleBorrow => {
+                "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
@@ -3277,6 +3286,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
+    hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(unheld_answer::hits(&file));
