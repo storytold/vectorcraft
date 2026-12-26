@@ -285,6 +285,7 @@ pub(crate) fn import_finding(
     let once = circles::Usage::ONCE;
     let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
+    files.note_outside(read.input_text(), None, reuse.outside);
     files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     let tree = {
@@ -586,8 +587,9 @@ struct Importer {
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes
     /// held so that the address isn't given to other bytes during the import.
     image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
-    /// The raster images with `visibility="hidden"`, by image key, with their pixel sizes. They are not
-    /// imported, but their pixels are checked ([`Importer::check_hidden_images`]).
+    /// The raster images with `visibility="hidden"` and those that filters kept as effects hold, by image
+    /// key, with their pixel sizes. They are not imported as images, but their pixels are checked
+    /// ([`Importer::check_hidden_images`]).
     hidden_images: BTreeMap<String, (ImageBlob, (u32, u32))>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,

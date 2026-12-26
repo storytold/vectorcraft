@@ -166,6 +166,28 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
         .collect()
 }
 
+/// The images the `<feImage>`s of `filters` show.
+pub(super) fn images(filters: &[Arc<Filter>]) -> Vec<&usvg::Image> {
+    let primitives = filters.iter().flat_map(|f| f.primitives());
+    let mut groups: Vec<&usvg::Group> = primitives
+        .filter_map(|p| match p.kind() {
+            Kind::Image(image) => Some(image.root()),
+            _ => None,
+        })
+        .collect();
+    let mut images: Vec<&usvg::Image> = vec![];
+    while let Some(group) = groups.pop() {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(g) => groups.push(g),
+                usvg::Node::Image(i) => images.push(i),
+                _ => {}
+            }
+        }
+    }
+    images
+}
+
 /// The object's alpha, blurred (σ), moved and maybe inverted.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Shape {

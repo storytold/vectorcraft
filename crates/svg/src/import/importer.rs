@@ -40,6 +40,26 @@ fn linked_key(bytes: &[u8], path: &str) -> String {
     format!("img-{:016x}-{}", fnv1a(bytes), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
+/// The bytes and MIME type of the raster image usvg got as `kind`; `None` for an SVG.
+fn raster(kind: &usvg::ImageKind) -> Option<(&Arc<Vec<u8>>, &'static str)> {
+    match kind {
+        usvg::ImageKind::JPEG(d) => Some((d, "image/jpeg")),
+        usvg::ImageKind::PNG(d) => Some((d, "image/png")),
+        usvg::ImageKind::GIF(d) => Some((d, "image/gif")),
+        usvg::ImageKind::WEBP(d) => Some((d, "image/webp")),
+        usvg::ImageKind::SVG(_) => None,
+    }
+}
+
+/// The raster dimensions in the header, or the rounded dimensions from usvg.
+fn image_pixel_size(bytes: &[u8], image: &usvg::Image) -> (u32, u32) {
+    if let Some(size) = vectorcraft_doc::header_size(bytes) {
+        return size;
+    }
+    let size = image.size();
+    (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32)
+}
+
 /// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
 /// Images, patterns, symbols, type (it may have color glyphs) and effects keep their colors, and
 /// some blend modes make white art dark.
@@ -667,28 +687,7 @@ impl Importer {
             [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
             _ => (false, None),
         };
-        // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
-        // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
-        let effects = match g.filters() {
-            [] => vec![],
-            _ if white => vec![],
-            filters => fx::imported(filters, ts, &self.blends, &self.filter_sources).map(|(fx, _)| fx).unwrap_or_else(|| {
-                // usvg wraps a filtered element in a group of its own: name the element then.
-                let on = match g.children() {
-                    [usvg::Node::Group(_)] | [] => label.clone(),
-                    [one] if made_up(g.id()) || g.id().is_empty() => {
-                        if one.id().is_empty() || made_up(one.id()) {
-                            "an object".to_string()
-                        } else {
-                            format!("'{}'", one.id())
-                        }
-                    }
-                    _ => label.clone(),
-                };
-                self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
-                vec![]
-            }),
-        };
+        let effects = if white { vec![] } else { self.filter_effects(g, ts, &label) };
         let mut children = match text.or(ready) {
             Some(c) => c,
             None => self.children(g, ts),
@@ -746,6 +745,49 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
+    /// document. Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs
+    /// that differ by direction in the document, become Effect › SVG Filters effects that keep their
+    /// XML.
+    fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Vec<vectorcraft_doc::Effect> {
+        let filters = g.filters();
+        if filters.is_empty() {
+            return vec![];
+        }
+        let Some((effects, live)) = fx::imported(filters, ts, &self.blends, &self.filter_sources) else {
+            // usvg wraps a filtered element in a group of its own: name the element then.
+            let on = match g.children() {
+                [usvg::Node::Group(_)] | [] => label.to_string(),
+                [one] if made_up(g.id()) || g.id().is_empty() => {
+                    if one.id().is_empty() || made_up(one.id()) {
+                        "an object".to_string()
+                    } else {
+                        format!("'{}'", one.id())
+                    }
+                }
+                _ => label.to_string(),
+            };
+            self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
+            return vec![];
+        };
+        if !live {
+            self.keep_filter_images(filters);
+        }
+        effects
+    }
+
+    /// Keeps each raster image that `filters` hold, to have its pixels checked once the art is imported
+    /// ([`Self::check_hidden_images`]).
+    fn keep_filter_images(&mut self, filters: &[Arc<usvg::filter::Filter>]) {
+        for image in fx::images(filters) {
+            let kind = image.kind();
+            let Some((bytes, mime)) = raster(kind).filter(|_| !self.files.converted(kind)) else { continue };
+            let key = self.image_key(bytes, bytes, None);
+            let blob = || ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+            self.hidden_images.entry(key).or_insert_with(|| (blob(), image_pixel_size(bytes, image)));
+        }
     }
 
     /// The children of group `g`, whose filter `f` only makes art white. True with them white and cut
@@ -1212,16 +1254,11 @@ impl Importer {
         let visible = i.is_visible();
         let (bytes, mime) = match i.kind() {
             usvg::ImageKind::SVG(_) if !visible => return None,
-            usvg::ImageKind::JPEG(d) => (d, "image/jpeg"),
-            usvg::ImageKind::PNG(d) => (d, "image/png"),
-            usvg::ImageKind::GIF(d) => (d, "image/gif"),
-            usvg::ImageKind::WEBP(d) => (d, "image/webp"),
             usvg::ImageKind::SVG(tree) => return self.svg_image(tree, acc),
+            kind => raster(kind)?,
         };
         let source = bytes;
-        let size = i.size();
-        let pixel_size =
-            || vectorcraft_doc::header_size(source).unwrap_or((size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32));
+        let pixel_size = || image_pixel_size(source, i);
         // A turned CMYK image is stored as the CMYK TIFF of its inks, the size of the PNG usvg got.
         let cmyk = self.files.stored(i.kind());
         let (bytes, mime) = match &cmyk {
@@ -1251,6 +1288,7 @@ impl Importer {
             };
             self.doc.images.insert(key.clone(), blob);
         }
+        let size = i.size();
         let xf = acc * Affine::scale_non_uniform(size.width() as f64 / pw as f64, size.height() as f64 / ph as f64);
         let mut node = self.named(
             i.id(),
@@ -1267,8 +1305,9 @@ impl Importer {
         Some(node)
     }
 
-    /// Checks the pixels of the hidden images that no visible image shows, within what the visible
-    /// images left of the budget, and warns if they can't be read. Called once the art is imported.
+    /// Checks the pixels of the hidden images and of those filters hold that no visible image shows,
+    /// within what the visible images left of the budget, and warns if they can't be read. Called once
+    /// the art is imported.
     pub(super) fn check_hidden_images(&mut self) {
         // The one warning is all a check can give.
         if self.error.is_some() || self.warnings.iter().any(|w| w == UNREADABLE_PIXELS) {
@@ -1645,6 +1684,44 @@ mod tests {
         assert_eq!(checks, 1);
         let damaged = "images can't be shown: their pixels can't be read, and the files may be damaged";
         assert_eq!(warnings.iter().filter(|w| w.as_str() == damaged).count(), 1, "{warnings:?}");
+    }
+
+    /// A damaged image that a filter used many times holds has its pixels checked once, also when an
+    /// `<image>` before or after the filtered art shows it.
+    #[test]
+    fn images_in_filters_are_checked_once() {
+        let href = data_url("image/png", &png(3, 2, 1)[..33]);
+        let filter = format!(r#"<filter id="f"><feImage href="{href}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+        let filtered = r#"<rect width="20" height="20" filter="url(#f)"/>"#.repeat(3);
+        let image = format!(r#"<image href="{href}" width="20" height="20"/>"#);
+        for body in [filtered.clone(), format!("{image}{filtered}"), format!("{filtered}{image}")] {
+            let (_, warnings, checks) = import_counting_pixel_checks(&svg_of(&format!("{filter}{body}")), &Default::default());
+            assert_eq!(checks, 1, "{body}");
+            assert_eq!(warnings, ["images can't be shown: their pixels can't be read, and the files may be damaged"], "{body}");
+        }
+    }
+
+    /// The images filters hold are checked after those shown in the art, within what those leave of
+    /// the bytes that checked images may take.
+    #[test]
+    fn a_later_image_gets_checked_before_a_filter_image() {
+        let held = data_url("image/png", &png(3, 2, 1)[..33]);
+        let filter = format!(r#"<filter id="f"><feImage href="{held}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+        let svg = svg_of(&format!(r#"{filter}<rect width="20" height="20" filter="url(#f)"/>"#));
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let [usvg::Node::Group(g)] = tree.root().children() else { panic!("one filtered group") };
+        // Each image takes 24 bytes.
+        for (left, checks, warnings) in [(24, 1, vec![]), (48, 2, vec![UNREADABLE_PIXELS])] {
+            let mut im = importer();
+            im.checked = vectorcraft_doc::MAX_RASTER_ALLOC - left;
+            PIXEL_CHECKS.set(0);
+            im.keep_filter_images(g.filters());
+            assert_eq!((im.hidden_images.len(), PIXEL_CHECKS.get()), (1, 0));
+            im.with_pixels_checked(ImageBlob::new("image/png", png(2, 3, 1)), false, (2, 3));
+            im.check_hidden_images();
+            assert_eq!(PIXEL_CHECKS.get(), checks, "{left} bytes left");
+            assert_eq!(im.warnings, warnings, "{left} bytes left");
+        }
     }
 
     /// A little-endian, uncompressed 1 × 1 CMYK TIFF of the inks `cmyk`.
