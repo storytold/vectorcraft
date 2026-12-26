@@ -1103,6 +1103,27 @@ fn carried_art_dropped_in_another_document_is_copied_and_the_source_stays() {
     assert_eq!(app.session.documents()[0].doc, source);
 }
 
+/// Carried artwork lands in another document stacked as in its own, also with the object in front selected first.
+#[test]
+fn carried_art_dropped_in_another_document_keeps_its_stacking_order() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300, "name": "Source"})).unwrap();
+    let mut add = |x, w| {
+        let made = app.run("shape.rectangle", json!({"x": x, "y": 50, "width": w, "height": 100})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let (back, front) = (add(50, 100), add(100, 60));
+    let st = app.session.active().unwrap();
+    let art = CarriedArt { document: st.uid, ids: vec![front, back], grab: Point::new(120.0, 100.0), revision: st.revision, before: st.doc.clone() };
+    app.run("file.new", json!({"width": 400, "height": 300, "name": "Target"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    drop_at(&mut app, Payload::Art(art), Point::new(170.0, 120.0), DropOperation::Move).unwrap();
+    let placed = app.session.active().unwrap().doc.layers[0].children().unwrap();
+    let widths: Vec<f64> = placed.iter().map(|n| n.geometric_bounds().unwrap().width().round()).collect();
+    assert_eq!(widths, [100.0, 60.0], "the narrow rectangle stays in front");
+}
+
 fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
 }

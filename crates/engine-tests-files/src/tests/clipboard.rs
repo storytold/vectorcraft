@@ -2687,6 +2687,28 @@ fn artwork_drop_uses_source_ids_hotspot_and_one_target_undo_step() {
     assert_eq!(s.doc().unwrap().selection.objects, ids);
 }
 
+/// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.
+#[test]
+fn artwork_drop_keeps_the_stacking_order_of_the_source() {
+    let mut s = session();
+    let back = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let middle = rect(&mut s, 20.0, 20.0, 50.0, 40.0);
+    s.execute("layer.new", &json!({"name": "Front"})).unwrap();
+    let front = rect(&mut s, 30.0, 30.0, 60.0, 40.0);
+    assert_eq!(doc(&s).paint_order([front, back, middle]), [back, middle, front]);
+    let uid = s.doc().unwrap().uid;
+    // A drag carries the selected objects in the order they were clicked.
+    sel(&mut s, &[front, middle, back]);
+    let clicked = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(clicked, [front, middle, back]);
+    for ids in [clicked, vec![back, middle, front], vec![middle, front, back, middle]] {
+        new_doc(&mut s);
+        s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": ids, "grab": [0, 0], "at": [5, 5]})).unwrap();
+        let widths: Vec<f64> = doc(&s).layers[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().width()).collect();
+        assert_eq!(widths, [40.0, 50.0, 60.0], "ids {ids:?}");
+    }
+}
+
 /// Verify malformed, oversized, stale and overflowing drop requests leave document and clipboard state intact.
 #[test]
 fn invalid_artwork_drop_is_atomic() {
