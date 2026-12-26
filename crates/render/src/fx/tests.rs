@@ -2878,6 +2878,11 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
         ("shown", true, 1.0, false, Knockout::Off, true),
         ("hidden", false, 1.0, false, Knockout::Off, false),
         ("transparent", true, 0.0, false, Knockout::Off, false),
+        ("nested shown", true, 1.0, false, Knockout::Off, true),
+        ("nested hidden", false, 1.0, false, Knockout::Off, false),
+        ("nested transparent", true, 0.0, false, Knockout::Off, false),
+        ("nested knockout", true, 0.0, false, Knockout::Off, true),
+        ("nested group paint", true, 0.0, false, Knockout::Off, true),
         ("painted clip", false, 1.0, true, Knockout::Off, true),
         ("hidden painted clip", false, 1.0, true, Knockout::Off, false),
         ("stroked clip at 0% opacity", false, 1.0, true, Knockout::Off, false),
@@ -2888,6 +2893,14 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
         let member = d.layers[0].children().unwrap()[0].id;
         let mut art = Arc::unwrap_or_clone(d.remove(member).unwrap());
         (art.visible, art.opacity) = (visible, opacity);
+        if case.starts_with("nested") {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            if case == "nested knockout" {
+                art.knockout = Knockout::On;
+            } else if case == "nested group paint" {
+                art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+        }
         let paint = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
         let looks = if case.starts_with("stroked") { Appearance::basic(Paint::None, paint, 2.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
         let mut clip = Node::path(d.alloc_id(), shapes::rectangle(bounds), looks);
@@ -2902,6 +2915,30 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
 
         let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, region, 1.0, false));
         assert_eq!(drawn.is_err(), fails, "{case}");
+    }
+}
+
+/// A geometry effect that can't be applied on a member at 0% opacity counts in a knockout group, where
+/// its shape removes the art below it, and in no other group, for the bounds of the group as well.
+#[test]
+fn a_transparent_member_only_requires_whole_effects_in_a_knockout_group() {
+    use vectorcraft_doc::Knockout;
+
+    let region = Rect::new(0.0, 0.0, 50.0, 50.0);
+    for (knockout, fails) in [(Knockout::Off, false), (Knockout::On, true)] {
+        let mut d = doc_with(Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK, vec![]);
+        let member = d.layers[0].children().unwrap()[0].id;
+        let shown = d.remove(member).unwrap();
+        let mut clear = Node { id: d.alloc_id(), opacity: 0.0, ..(*shown).clone() };
+        clear.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+        let mut group = Node::group(d.alloc_id(), vec![shown, Arc::new(clear)]);
+        group.knockout = knockout;
+        let measured = crate::effects::try_whole_effects(|| Renderer::new().bounds_of(&d.symbol_boxes(), &Arc::new(group.clone())));
+        assert_eq!(measured.is_err(), fails, "bounds with {knockout:?}");
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, region, 1.0, false));
+        assert_eq!(drawn.is_err(), fails, "{knockout:?}");
     }
 }
 

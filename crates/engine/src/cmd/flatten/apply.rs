@@ -8,9 +8,9 @@ use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
     Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by, clips_nothing_shown,
-    clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups, has_effects,
-    holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, paint_around,
-    painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
+    clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
+    fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn,
+    overlapping, paint_around, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -4549,8 +4549,12 @@ fn outline_kept(
                     && d.ancestry(id).unwrap_or_default().windows(2).all(clips_or_shows)
             };
             let counts = match clips {
-                Clips::Holder(holder) | Clips::Part { holder, .. } => used && clips_shown(holder),
-                Clips::Nothing => shows,
+                Clips::Holder(holder) => {
+                    let paints = d.is_visible(id) && !fully_transparent(d, id) && d.node(id).is_some_and(effects::clip_paints);
+                    (used || paints) && clips_shown(holder)
+                }
+                Clips::Part { holder, .. } => used && clips_shown(holder),
+                Clips::Nothing => shows && !region_unpainted(d, id),
             };
             let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
             let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, &finish));
@@ -4609,6 +4613,7 @@ fn outline_kept(
                 let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
                 let outlined = match outlined {
                     // The outlines take the place of the shape and its geometry effects.
+                    Ok((Some(_), _)) if incomplete && region_unpainted(d, l.id) => continue,
                     Ok((Some(_), _)) if incomplete => Err(EngineError::Other(EFFECT_INCOMPLETE.into())),
                     outlined => outlined,
                 };

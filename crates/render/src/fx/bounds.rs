@@ -2256,14 +2256,14 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
-    let clears = |c: &Node| !c.visible || c.opacity <= 0.0;
-    let unused = || {
-        let Some((clip, rest)) = n.children().filter(|_| n.clips()).and_then(|children| children.split_first()) else { return false };
-        !n.knocks_out(false) && !has_object_fx(n) && (clears(clip) || !effects::clip_paints(clip)) && rest.iter().all(|c| clears(c))
-    };
     // An effect that can't be applied on a clipping path does not count when neither the path nor what
     // it clips draws anything.
-    if effects::requires_whole_effects() && unused() {
+    if effects::requires_whole_effects()
+        && n.clips()
+        && !n.knocks_out(false)
+        && !has_object_fx(n)
+        && !crate::node_checks::members_may_draw(n, false, &|_| false)
+    {
         return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
     }
     clip_region_bounds(symbols, n, b, drawn)

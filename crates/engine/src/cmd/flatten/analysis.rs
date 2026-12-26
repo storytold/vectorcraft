@@ -2341,8 +2341,8 @@ pub(super) fn clips_unpainted_art(d: &Document, id: NodeId) -> bool {
     matches!(clips_by(d, id), Clips::Part { holder, .. } if region_unpainted(d, holder))
 }
 
-/// Whether nothing paints the region of the clip group or clipping layer `holder` of `d` for its
-/// opacity: it is [`fully_transparent`], and so is each group or layer around it with a fill or
+/// Whether nothing paints object `holder` of `d`, or the region of that clip group or clipping layer,
+/// for its opacity: it is [`fully_transparent`], and so is each group or layer around it with a fill or
 /// stroke of its own. Those paint the shapes of their members whatever the members' opacity.
 pub(super) fn region_unpainted(d: &Document, holder: NodeId) -> bool {
     let around = d.ancestry(holder).unwrap_or_default();

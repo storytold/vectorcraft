@@ -683,23 +683,40 @@ fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_wher
 }
 
 /// Convert All Strokes to Outlines puts outlines in the place of an opaque path and its effects. A
-/// hidden path keeps its strokes instead.
+/// hidden path and one in a group at 0% opacity keep their strokes instead.
 #[test]
 fn flatten_transparency_outlines_strokes_only_without_dropping_an_effect() {
-    let mut s = session();
-    let id = rect(&mut s, 20);
-    add_effect(&mut s, id, missing_plugin());
-    let params = json!({"ids": [id.0], "strokesToOutlines": true});
-    refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "strokes");
+    for hidden in [true, false] {
+        let mut s = session();
+        let id = rect(&mut s, 20);
+        add_effect(&mut s, id, missing_plugin());
+        refuses(&mut s, FLATTEN, json!({"ids": [id.0], "strokesToOutlines": true}), FLATTEN_ERROR, "strokes");
 
-    let other = rect(&mut s, 120);
-    select(&mut s, &[id, other]);
-    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
-    edit(&mut s, id, |n| n.visible = false);
-    let before = node(&s, id);
-    s.execute(FLATTEN, &json!({"ids": [group.0], "strokesToOutlines": true})).unwrap();
-    assert_eq!(node(&s, id), before, "hidden");
-    assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
+        let other = rect(&mut s, 120);
+        select(&mut s, &[id, other]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        let ids = if hidden { vec![group.0] } else { vec![id.0, other.0] };
+        if hidden {
+            edit(&mut s, id, |n| n.visible = false);
+        } else {
+            edit(&mut s, group, |n| n.opacity = 0.0);
+            // A group around them that paints their shapes shows the effect.
+            select(&mut s, &[group]);
+            let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+            let fill = vectorcraft_doc::Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                vectorcraft_color::Paint::None,
+                0.0,
+            );
+            edit(&mut s, outer, |n| n.appearance = fill.into());
+            refuses(&mut s, FLATTEN, json!({"ids": ids, "strokesToOutlines": true}), FLATTEN_ERROR, "in a painted group");
+            edit(&mut s, outer, |n| n.opacity = 0.0);
+        }
+        let before = node(&s, id);
+        s.execute(FLATTEN, &json!({"ids": ids, "strokesToOutlines": true})).unwrap();
+        assert_eq!(node(&s, id), before, "hidden: {hidden}");
+        assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
+    }
 }
 
 /// An opaque object that nothing see-through reaches is not flattened: it keeps its effect, and the
@@ -720,10 +737,11 @@ fn flatten_transparency_leaves_an_opaque_object_with_an_incomplete_effect() {
 }
 
 /// Convert All Text to Outlines keeps the effects of flat type on its outlines, and refuses type in
-/// perspective, whose outlines are drawn with its effects. Hidden type in perspective stays type.
+/// perspective, whose outlines are drawn with its effects. Hidden type in perspective stays type, and
+/// so does type in perspective in a group at 0% opacity.
 #[test]
 fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
-    for projected in [false, true] {
+    for (projected, hidden) in [(false, false), (true, true), (true, false)] {
         let (mut s, _) = crate::tests_persp_select::persp_session();
         let id = id_of(&s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap());
         if projected {
@@ -737,10 +755,15 @@ fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
             let other = id_of(&s.execute("text.create", &json!({"x": 430, "y": 500, "text": "B", "size": 48})).unwrap());
             select(&mut s, &[id, other]);
             let group = id_of(&s.execute("object.group", &json!({})).unwrap());
-            edit(&mut s, id, |n| n.visible = false);
+            let ids = if hidden { vec![group.0] } else { vec![id.0, other.0] };
+            if hidden {
+                edit(&mut s, id, |n| n.visible = false);
+            } else {
+                edit(&mut s, group, |n| n.opacity = 0.0);
+            }
             let before = node(&s, id);
-            s.execute(FLATTEN, &json!({"ids": [group.0], "textToOutlines": true})).unwrap();
-            assert_eq!(node(&s, id), before, "hidden");
+            s.execute(FLATTEN, &json!({"ids": ids, "textToOutlines": true})).unwrap();
+            assert_eq!(node(&s, id), before, "hidden: {hidden}");
             assert!(s.doc().unwrap().doc.node(other).is_none(), "the other type is outlined");
         } else {
             s.execute(FLATTEN, &params).unwrap();
@@ -751,6 +774,34 @@ fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
             });
             assert!(keeps, "the outlines keep the effect");
         }
+    }
+}
+
+/// Convert All Text to Outlines refuses clipping type with a paint of its own when an effect on it
+/// can't be applied in full, also when all the art it clips is hidden.
+#[test]
+fn flatten_transparency_counts_paint_on_clipping_type_when_outlining_it() {
+    use vectorcraft_color::{Color, Paint};
+
+    for fill in [true, false] {
+        let mut s = session();
+        let art = rect(&mut s, 20);
+        let text = id_of(&s.execute("text.create", &json!({"x": 20, "y": 40, "text": "O", "size": 24})).unwrap());
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, text.0]})).unwrap());
+        edit(&mut s, art, |n| n.visible = false);
+        edit(&mut s, text, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("a text clipping path") };
+            for run in &mut t.runs {
+                if fill {
+                    run.style.fill = Paint::solid(Color::BLACK);
+                } else {
+                    run.style.stroke = Paint::solid(Color::BLACK);
+                    run.style.stroke_width = 2.0;
+                }
+            }
+            n.appearance.effects.push(missing_plugin());
+        });
+        refuses(&mut s, FLATTEN, json!({"ids": [group.0], "textToOutlines": true}), FLATTEN_ERROR, if fill { "fill" } else { "stroke" });
     }
 }
 
