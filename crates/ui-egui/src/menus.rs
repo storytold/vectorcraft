@@ -63,6 +63,7 @@ pub(crate) fn heading(label: &'static str) -> Node {
 
 mod context;
 mod entries;
+pub(crate) mod grid_options;
 mod invoke;
 mod labels;
 pub(crate) mod model;
