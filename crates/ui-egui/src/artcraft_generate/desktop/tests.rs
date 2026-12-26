@@ -772,6 +772,29 @@ fn a_list_read_before_the_picture_was_ready_does_not_undo_that() {
 }
 
 #[test]
+fn a_list_read_drops_previews_past_the_first_rows() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    let mut ready = open.list.jobs[0].clone();
+    ready.state = JobState::Ready { file: PathBuf::from("picture.png") };
+    let jobs: Vec<_> = (0..=PREVIEWS).map(|n| Job { id: JobId::parse(&format!("{n:032x}")).unwrap(), ..ready.clone() }).collect();
+    let kept = jobs[PREVIEWS - 1].id.clone();
+    let dropped = jobs[PREVIEWS].id.clone();
+    for id in [&kept, &dropped] {
+        let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let texture = ctx.load_texture("generated picture", image, egui::TextureOptions::LINEAR);
+        open.previews.insert(id.clone(), Some(Thumbnail::new(texture)));
+    }
+    let list = Listing { jobs, unreadable: 0, permission: None, low_told: None };
+    take_list(&mut rig.app, &ctx, list);
+
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.previews.get(&kept).is_some_and(Option::is_some));
+    assert!(!open.previews.contains_key(&dropped));
+}
+
+#[test]
 fn of_two_readings_at_once_neither_brings_back_the_permission() {
     let mut rig = Rig::ready();
     let ctx = rig.app.ui_ctx.clone().unwrap();
@@ -799,10 +822,15 @@ fn a_second_try_for_a_picture_does_not_replace_the_one_that_runs() {
     assert!(rig.app.artcraft_generate.open.as_ref().unwrap().again.get(&job.id) == Some(&Again::Download));
     assert!(rig.app.ui.status.contains("still working on this picture"));
 
-    // Its answer shows that ArtCraft can be reached.
+    // Its answer shows that ArtCraft can be reached, and the previews are read from the new file.
     rig.app.artcraft_generate.reach = Reach::NotResponding;
-    take_retried(&mut rig.app, &ctx, &job.id.clone(), Again::Download, Ok(job));
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    open.previews.insert(job.id.clone(), None);
+    open.large = Some((job.id.clone(), None));
+    take_retried(&mut rig.app, &ctx, &job.id.clone(), Again::Download, Ok(job.clone()));
     assert!(rig.app.artcraft_generate.reach == Reach::Online);
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.large.is_none() && !open.previews.contains_key(&job.id));
 }
 
 #[test]
@@ -1248,6 +1276,10 @@ fn a_picture_that_could_not_be_made_private_is_told_of_at_sign_out() {
     assert_eq!(unfinished(&rig.app), (false, 0));
     rig.app.artcraft_generate.open.as_mut().unwrap().list.jobs[0].private = Privacy::Private;
     assert!(!leaves_visible(&rig.app));
+
+    // Quitting asks while the app still works on a picture whose row is off the list.
+    rig.app.artcraft_generate.open.as_mut().unwrap().list.jobs.clear();
+    assert_eq!(unfinished(&rig.app), (true, 0));
 }
 
 #[test]
@@ -1298,6 +1330,20 @@ fn what_came_of_a_picture_is_told_also_with_artcraft_turned_off() {
     let opening = rig.app.artcraft_generate.opening;
     take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
     assert!(rig.app.ui.status.contains("could not finish a picture"), "{}", rig.app.ui.status);
+}
+
+#[test]
+fn a_lost_follow_thread_is_reported_with_artcraft_on() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let runtime = &rig.app.artcraft_generate;
+    let id = runtime.open.as_ref().unwrap().list.jobs[0].id.clone();
+    let opening = runtime.opening;
+    let news = News::Followed(id, Some(lost()));
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+
+    assert_eq!(rig.app.ui.status, "The app stopped working on a picture. Quit and open the app again to finish it.");
+    assert_eq!(finishing(&rig.app), 0);
 }
 
 #[test]

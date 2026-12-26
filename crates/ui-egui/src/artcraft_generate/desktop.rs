@@ -403,7 +403,7 @@ impl Runtime {
         }
         self.following.insert(id.clone(), false);
         let with = with.clone();
-        self.start(ctx, account, News::Followed(id.clone(), None), move |report| {
+        self.start(ctx, account, News::Followed(id.clone(), Some(lost())), move |report| {
             let mut told = false;
             loop {
                 let result = with.generator.follow(&id, &with.work, &mut |job| report.send(News::Job(Box::new(job.clone()))));
@@ -772,7 +772,11 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                     read_list(app, ctx);
                 } else {
                     note_error(app, ctx, &error);
-                    tell_not_finished(app, ctx);
+                    if error.kind == ErrorKind::Internal && host(app).is_some() {
+                        tell(app, ctx, tl!("The app stopped working on a picture. Quit and open the app again to finish it.").to_owned());
+                    } else {
+                        tell_not_finished(app, ctx);
+                    }
                     // The row can have changed on the disk. Nobody works on the picture until the next look at the list.
                     read_rows(app, ctx);
                     // Another Craft app can have signed in to the account again.
@@ -987,7 +991,7 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, mut list: Listing) {
             *percent = percent.or(*known);
         }
     }
-    open.previews.retain(|id, _| list.jobs.iter().any(|job| job.id == *id));
+    open.previews.retain(|id, _| list.jobs.iter().take(PREVIEWS).any(|job| job.id == *id && matches!(job.state, JobState::Ready { .. })));
     // Another window can have finished a picture.
     let known: Vec<_> = list.jobs.iter().filter_map(|job| Some((Known::of(open.job(&job.id)?), job.clone()))).collect();
     open.list = list;
@@ -1481,6 +1485,7 @@ fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Agai
     match result {
         Ok(job) => {
             open.previews.remove(id);
+            open.large.take_if(|(large, _)| *large == *id);
             note_answer(app);
             take_job(app, ctx, job);
         }
@@ -1552,7 +1557,9 @@ pub(crate) fn leaves_visible(app: &VectorcraftApp) -> bool {
 pub(crate) fn unfinished(app: &VectorcraftApp) -> (bool, u32) {
     let runtime = &app.artcraft_generate;
     let Some(open) = &runtime.open else { return (finishing(app) > 0, 0) };
-    let making = open.list.jobs.iter().any(|job| matches!(job.state, JobState::Sending | JobState::Making { .. }));
+    // A picture whose row the person took off the list is still finished.
+    let unlisted = runtime.following.keys().any(|id| open.job(id).is_none());
+    let making = unlisted || open.list.jobs.iter().any(|job| matches!(job.state, JobState::Sending | JobState::Making { .. }));
     let not_private = open.list.jobs.iter().filter(|job| is_not_private(job)).count();
     (making || runtime.sending > 0, u32::try_from(not_private).unwrap_or(u32::MAX))
 }
