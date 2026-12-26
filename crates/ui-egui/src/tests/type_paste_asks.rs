@@ -445,4 +445,20 @@ fn the_profile_question_comes_before_the_swatch_question() {
     paste_asks(&mut app);
     answer(&mut app, "merge");
     assert_eq!(text_at(&app, into), "aHi!b");
+
+    // Another profile assigned while Swatch Conflict is open: the profile question comes again.
+    run(&mut app, "edit.colorSettings", json!({"askMismatchPaste": true}));
+    let into = new_type(&mut app, "ab");
+    edit_type(&mut app, into, 1, 1);
+    let id = asks(&mut app);
+    host::set(&app, id, "rgb", json!("preserveNumbers"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    app.session.execute("edit.assignProfile", &json!({"rgb": cms::PROPHOTO_RGB})).unwrap();
+    answer(&mut app, "merge");
+    assert_eq!(text_at(&app, into), "ab", "nothing is pasted before the new answer");
+    let id = profile_mismatch::paste_id(&app).expect("Paste Profile Mismatch is open again");
+    host::cancel(&app, id);
+    host::frame(&mut app);
+    assert_eq!(text_at(&app, into), "ab");
 }

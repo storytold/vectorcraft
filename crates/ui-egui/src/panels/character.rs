@@ -1517,7 +1517,14 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     if Value::Object(picked_keys(&options, &TYPE_SELECTION)) != *selection {
         app.session.set_tool_option("textSelection", selection);
     }
-    let answers = picked_keys(params, &PASTE_ANSWERS);
+    let mut answers = picked_keys(params, &PASTE_ANSWERS);
+    // Profiles that changed since Paste Profile Mismatch was answered are asked about again, and then the swatches,
+    // which that answer converts.
+    if let Some(asked) = params["asked"]["mismatches"].as_array()
+        && crate::dialogs::profile_mismatch::paste_changed(app, TYPE_PASTE, params, asked)
+    {
+        answers.clear();
+    }
     // A frame threaded into the story or out of it since would lose or keep its text unasked.
     if type_paste_params(app, &answers).is_none_or(|now| type_paste_into(&now) != type_paste_into(params)) {
         return Err(changed());
@@ -1525,7 +1532,14 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     // A queued paste keeps the characters it asked about, whatever was copied since.
     let text =
         if app.placing.takes_internal_clipboard() { Ok(Some(app.session.clipboard.text().unwrap_or_default())) } else { newest_import_text(app) };
-    let result = text.and_then(|text| text_paste_answered(app, text, false, &answers));
+    let text = text.and_then(|text| pasted_text(app, text));
+    let result = text.and_then(|text| {
+        // The clipboard can lose its text while a question about it is open.
+        if text.is_empty() {
+            return Err("Couldn't paste: the clipboard no longer holds text".into());
+        }
+        text_paste_answered(app, Some(text), false, &answers)
+    });
     app.sync_views();
     result
 }
@@ -1553,33 +1567,37 @@ fn ask_type_paste(app: &mut VectorcraftApp, answers: &Map<String, Value>) -> Opt
     if let Err(e) = try_end_typing(app) {
         return Some(Err(e));
     }
-    let params = type_paste_params(app, answers)?;
+    let mut params = type_paste_params(app, answers)?;
+    // The profiles an answer is about go with the Swatch Conflict question that follows it.
+    if answers.contains_key("profileMismatch")
+        && let Some(asked) = crate::dialogs::profile_mismatch::paste_mismatches(app, TYPE_PASTE, &params)
+    {
+        params["asked"]["mismatches"] = json!(asked);
+    }
     crate::dialogs::profile_mismatch::ask_paste(app, TYPE_PASTE, &params)
         .or_else(|| crate::dialogs::swatch_conflict::ask(app, TYPE_PASTE, &params))
         .map(|asked| asked.inspect_err(|e| app.status(e.clone())))
 }
 
-/// [`text_paste`] with `answers` to the questions it asks (`swatchConflict`, `profileMismatch`).
-fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool, answers: &Map<String, Value>) -> Result<Value, String> {
-    check_panel_preview_text_range(app)?;
-    let s = match s {
-        Some(text) => text,
+/// The text a paste of `s` into type takes: with `None` the clipboard's. An error while another app holds it open.
+fn pasted_text(app: &mut VectorcraftApp, s: Option<String>) -> Result<String, String> {
+    match s {
+        Some(text) => Ok(text),
         None if app.clipboard.readable_any_time() => {
             let text = app.field_paste_text();
             let busy = text.is_err();
             let text = app.text_or_paste_error(text);
-            if busy {
-                return Err(app.ui.status.clone());
-            }
-            text.unwrap_or_default()
+            if busy { Err(app.ui.status.clone()) } else { Ok(text.unwrap_or_default()) }
         }
         // The native menu can't read the system clipboard.
-        None => app.session.clipboard.text().unwrap_or_default(),
-    };
-    // The clipboard can lose its text while a question about it is open.
-    if s.is_empty() && !answers.is_empty() {
-        return Err("Couldn't paste: the clipboard no longer holds text".into());
+        None => Ok(app.session.clipboard.text().unwrap_or_default()),
     }
+}
+
+/// [`text_paste`] with `answers` to the questions it asks (`swatchConflict`, `profileMismatch`).
+fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool, answers: &Map<String, Value>) -> Result<Value, String> {
+    check_panel_preview_text_range(app)?;
+    let s = pasted_text(app, s)?;
     // A paste owns the fragment for this input only, including an empty clipboard.
     app.session.set_tool_option("copy", &json!([]));
     if !s.is_empty() {
