@@ -1125,8 +1125,7 @@ impl<'a> Reader<'a> {
                         show_members(&mut look);
                     }
                     let weighed = live.weighed();
-                    look_alike(&live.group, &plain, &look, weighed.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent)
-                        .then_some(ap)
+                    look_alike(&live.group, &plain, &look, weighed.as_ref(), ids, states, hidden, layer, &shared, &[], &mut spent).then_some(ap)
                 })
             }
             other => other,
