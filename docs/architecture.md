@@ -20,11 +20,11 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 | L0 | `color`; `affinity`, `freehand`, `scriptcheck`, `js`, `apischema` (standalone) | Color models and conversion; standalone file readers, script analysis, JavaScript runtime and command schema |
 | L1 | `doc` | the document model: artboards, layers, objects, appearance, text, symbols; pure data + serde, structural sharing |
 | L2 | `brush`, `trace`, `text`, `effects`, `plugins`, `three-d` | Brushes; Image Trace; fonts, shaping (HarfRust, skrifa), bidi and layout; live effects and raster filters; WebAssembly plug-ins (wasmi); 3D geometry, projection and shading |
-| L3 | `render`, `svg`, `pdf`, `format`, `eps`, `cad`, `metafile`, `cut` | document to pixels (`vello_cpu`, multithreaded); SVG, PDF, native JSON, EPS/PostScript (with its own interpreter), DXF, EMF/WMF readers and writers |
+| L3 | `render`, `svg`, `pdf`, `format`, `eps-read`, `eps`, `cad`, `metafile`, `cut` | document to pixels (`vello_cpu`, multithreaded); SVG, PDF, native JSON, EPS/PostScript (`eps-read` holds the reader with its own interpreter, `eps` the writers), DXF, EMF/WMF readers and writers |
 | L4 | `quicklook` | bounded extraction of a native file's embedded preview, scaled to a thumbnail |
 | L4 | `tools` | tool state machines: pointer events in, commands and overlays out (Pen, Direct Selection, smart guides…) |
 | L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry, file I/O, the panic guard |
-| L6 | `ui-egui`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
+| L6 | `ui-egui`, `ui-dialogs`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); dialogs that reach the front end only through the `HostApp` trait; the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
 | Apps and tooling | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `apps/vectorcraft-plugin-worker`, `apps/vectorcraft-ql`, `apps/vectorcraft-thumbnail-handler`, `xtask` | Desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), plug-in worker, system preview and thumbnail helpers, build tooling |
 
 `testkit` holds test helpers (fixtures, generators, render comparison) and is only a dev-dependency.

@@ -1,0 +1,25 @@
+[package]
+name = "vectorcraft-engine-art"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "What VectorCraft's engine shares with the feature crates below it: the layout of edited type, and helpers for making and placing art"
+
+[lints]
+workspace = true
+
+[features]
+# Counters of the layouts that the type refresh runs, for the engine's tests.
+test-counts = []
+
+[dependencies]
+craft-geom = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-effects = { workspace = true }
+vectorcraft-text = { workspace = true }
+
+[dev-dependencies]
+# The feature the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-engine-art = { path = ".", features = ["test-counts"] }

@@ -15,7 +15,7 @@ use krilla::image::Image;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, LinearGradient, RadialGradient, SpreadMethod, Stop, Stroke, StrokeDash, SweepGradient};
-use krilla::text::{Glyph, GlyphId, KrillaGlyph};
+use krilla::text::{GlyphId, KrillaGlyph};
 use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
@@ -95,6 +95,9 @@ pub(crate) struct Exporter<'a> {
     /// and of the linked file being written, which places the art in it: images are resampled,
     /// distorted images are cut and strokes are outlined for their size under it.
     tile_placement: craft_geom::Affine,
+    /// How much the text space of the type being drawn enlarges the art, which
+    /// [`Self::tile_placement`] leaves out: clips outside strokes are as fine as both ask for.
+    around_stretch: f64,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
@@ -228,6 +231,14 @@ pub(crate) struct Exporter<'a> {
     inline_depth: u32,
     /// Pattern tiles being drawn inside pattern tiles ([`Self::tile_instances`]).
     pattern_depth: u32,
+    /// What the pattern tiles written one by one may still hold.
+    pub(crate) tile_work: vectorcraft_effects::TileWork,
+    /// What those in knockout masks may still hold, counted apart from the others; what the others may
+    /// while a knockout mask is being drawn.
+    mask_tile_work: vectorcraft_effects::TileWork,
+    /// What the pattern tiles in the knockout masks of knockout groups inside a knockout mask have
+    /// held so far, together ([`Self::knockout_mask`]).
+    nested_mask_tiles: usize,
     /// Keys of the images left out because the writer couldn't decode them
     /// ([`leaving_out_undecodable`]).
     pub left_out: HashSet<String>,
