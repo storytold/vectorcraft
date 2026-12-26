@@ -271,6 +271,37 @@ fn a_stroked_letter_of_overlapping_contours_is_outlined_as_its_outside() {
     assert_eq!(rows.unwrap().subpaths.len(), 1);
 }
 
+/// The fills of clipping type keep the weights of strokes that are not painted, for an Outline Stroke
+/// effect to take ([`vectorcraft_doc::NodeExtras::hidden_text_strokes`]). That effect outlines the
+/// outside of the letter too.
+#[test]
+fn a_hidden_stroke_follows_the_outside_of_overlapping_contours() {
+    let hidden = CharStyle { size: 100.0, stroke: Paint::None, ..style(4.0) };
+    let t = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "H", hidden).unwrap();
+    let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    for (kept, contours) in [(false, 3), (true, 1)] {
+        n.extras_mut().hidden_text_strokes = kept;
+        let art = outline_text(&n).unwrap();
+        let pieces = art.children().unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].path_data().unwrap().subpaths.len(), contours, "hidden strokes kept: {kept}");
+    }
+}
+
+/// Beside characters written as text, the fill is drawn on the contours of the font, and the
+/// strokes of the characters and of the object on the outside of the letter.
+#[test]
+fn strokes_beside_text_follow_the_outside_of_overlapping_contours() {
+    let t = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "H", CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let n = Node::new(NodeId(7), NodeKind::Text(Box::new(t.clone())));
+    let own = [AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0))];
+    let pieces = type_beside_text(&n, &t, &layout, &own, &mut |_, _, _| false);
+    let contours = |art: &Node| -> Vec<usize> { art.children().unwrap().iter().map(|c| c.path_data().unwrap().subpaths.len()).collect() };
+    assert_eq!(contours(&pieces.placed), [3, 1], "the fill and the object's stroke");
+    assert_eq!(contours(&pieces.in_type.unwrap()), [1], "the characters' stroke");
+}
+
 /// Fonts of both kinds of outlines draw their contours, one clockwise and one counterclockwise. A
 /// letter's outside runs as its contours do, so a letter that overlaps it in the same path adds to
 /// a nonzero fill.
