@@ -3019,6 +3019,8 @@ For VectorCraft documents and templates, `rememberCompression: false` applies `c
 When the write updates the document's saved options, later saves without `compress` use the current preference.
 `precision: 4` (0 to 9) rounds the anchors and handles of paths to that many decimal places (in the layers, symbols,
 graph designs, patterns, opacity masks and brushes); colors, transforms, opacity and type are written exactly.
+A symbol made in the app holds its art in a 20 × 20 square. When the symbol's own size is larger, its art gets the
+extra places that keep an instance of that size within the precision; an instance scaled up further is less exact.
 Each coordinate goes to the nearest step of its stored binary value, and a value exactly halfway rounds away from
 zero (`0.125` at 2 places is `0.13`); `1.005` is stored as slightly less than that and is written as `1.0`. Each anchor is rounded on
 its own, so a closed path stays closed and a shape smaller than one step keeps its anchors on one point. Opening the
@@ -21182,7 +21184,16 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
   brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed
-  documents in a brush's art as groups of the art they show.
+  documents in a brush's art as groups of the art they show. In a graph design that this art takes past 2,000 objects,
+  each placed document is saved as an instance of a new symbol that holds its art with the fills, strokes and effects
+  of the placed document, so the design has as many objects as before the save. The fills and strokes of a group around
+  the placed document then no longer paint its art. A placed document that is a clipping path is saved as the rectangle
+  it clips to. A blend of placed documents in a clipping path is saved with its steps as objects of their own. It keeps
+  its own objects, as rectangles, when it does not fit in the 4,000,000 objects that all such blends in the document
+  share. Each blend counts there with its own objects and the most that its steps can hold. In a graph design it also
+  keeps them when its steps could take the design past 2,000 objects or when one of its objects also shows a placed
+  document's art, in an opacity mask or clipped by another object. The region it clips to then changes when its objects
+  are turned to different angles.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one
