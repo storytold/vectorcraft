@@ -14193,7 +14193,7 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
         put(doc, n);
     }
-    let cases: [(&str, Make); 46] = [
+    let cases: [(&str, Make); _] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -17418,7 +17418,7 @@ fn a_path_keeps_a_warp_on_a_fill_or_a_stroke() {
     let faint = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Multiply);
     let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(LEAF)) });
     let unseen = || vectorcraft_doc::Effect { visible: false, ..arc() };
-    let cases: [(&str, Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>); 11] = [
+    let cases: [(&str, Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>); _] = [
         ("on a fill", vec![with_effect(fill(), arc())], vec![]),
         ("on a stroke", vec![fill(), with_effect(stroke(), arc())], vec![]),
         ("on both", vec![with_effect(fill(), arc()), with_effect(stroke(), flag())], vec![]),
@@ -17738,7 +17738,7 @@ fn a_warped_path_keeps_its_mask_state_and_link() {
 fn a_warped_path_no_style_holds_is_its_drawn_look() {
     // GUARDS: a path lost its Warp without a warning.
     type Case = (&'static str, fn(&mut Document) -> (Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>));
-    let cases: [Case; 14] = [
+    let cases: [Case; _] = [
         ("a Warp without a map version", |_| (vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), old_warp())], vec![])),
         ("a gradient that a Warp on its fill moves", |_| (vec![with_effect(graded_fill(sunset()), arc())], vec![])),
         ("a gradient that a Warp on the object moves", |_| (vec![graded_fill(sunset())], vec![arc()])),
@@ -17805,7 +17805,7 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
     fn rect(doc: &mut Document, ap: Appearance) -> Node {
         Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 45.0)), ap)
     }
-    let cases: [Case; 9] = [
+    let cases: [Case; _] = [
         ("cut to type", |doc, ap| {
             let (cutter, bent) = (label(doc, 20.0, 40.0, "Type"), rect(doc, ap));
             let g = group(doc, vec![cutter, bent], true);
@@ -18032,7 +18032,7 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         n.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, ..OpacityMask::new(inner, true) }));
         enveloped(doc, n, 50.5);
     };
-    let copied: [Copied; 15] = [
+    let copied: [Copied; _] = [
         ("one repeat", bricks, false, Some(writer::PATTERN_FOLDED)),
         ("tiles", bricks, true, Some(writer::PATTERNS)),
         ("a symbol's art", isolated, false, Some(writer::SYMBOL_ART)),
