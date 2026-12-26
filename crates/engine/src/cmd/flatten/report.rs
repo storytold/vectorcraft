@@ -541,6 +541,7 @@ impl Session {
         let mut o = self.flatten_options(p).map_err(|m| bad(C, m))?;
         if let Some(v) = str_param(p, "overprints") {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
+            o.discards_overprints = o.preserve_overprints && ov == Overprints::Discard;
             o.preserve_overprints = ov == Overprints::Preserve;
         }
         let doc = &*self.doc()?.doc;

@@ -48,6 +48,7 @@ mod spots;
 pub(super) use inks::InkPixels;
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
+pub(super) use spots::{FlattenedSpots, blends_inks, coverage, stops_need_color_mix};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -431,9 +432,8 @@ fn effect_image_with_cache(
     }
     let around = if let Holds::Around(bare) = holds { Some(bare) } else { None };
     // The coverage of the art that the image leaves out.
-    let covered = |out: &mut Document| {
-        around.map(|bare| render(out, bare.clone(), region, scale, RenderOptions { anti_alias, ..Default::default() }).pixels)
-    };
+    let covered =
+        |out: &mut Document| around.map(|bare| render(out, bare.clone(), region, scale, RenderOptions { anti_alias, ..Default::default() }).pixels);
     let how = RenderOptions { anti_alias, shadows_only, ..Default::default() };
     if ink_amounts {
         let mut px = render_inks(out, whole.clone(), region, scale, how)?;
@@ -2007,6 +2007,31 @@ mod tests {
             let group = group.unwrap();
             assert!(matches!(group.kind, NodeKind::Group { .. }));
             assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
+        }
+    }
+
+    /// An effect image counts as one of the images Expand Appearance makes in a CMYK document too, where
+    /// its opacity mask is an image of its own.
+    #[test]
+    fn an_effect_image_and_its_mask_count_as_one_image() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        for (mode, made_images) in [("cmyk", 2), ("rgb", 1)] {
+            for (effect, below) in [("stylize.feather", false), ("stylize.dropShadow", true)] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+                s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+                let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+                s.execute("effect.apply", &json!({"effect": effect, "ids": [id]})).unwrap();
+                let mut d = (*s.doc().unwrap().doc).clone();
+                let black = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+                d.node_mut(NodeId(id)).unwrap().appearance.items = black.items;
+                let n = d.node(NodeId(id)).unwrap().clone();
+                let counted = super::raster_images(&d, &n, below, true);
+                let made = super::raster_image(&mut d, &n, below, true).unwrap();
+                assert_eq!((counted, super::images_made(&made)), (1, made_images), "{mode}, {effect}");
+            }
         }
     }
 }
