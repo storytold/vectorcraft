@@ -1648,10 +1648,11 @@ fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
     assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Image { .. })));
 }
 
-/// A placed document with a distorted image pastes as one picture, which its own symbols, here in the
-/// opacity mask of that image, are drawn in.
+/// A placed document's distorted image uses the document's own symbol in its opacity mask.
 #[test]
-fn a_placed_documents_distorted_image_pastes_as_one_picture_of_the_document() {
+fn a_placed_documents_distorted_image_pastes_with_its_own_symbol_in_the_mask() {
+    use crate::tests_persp_select::images_and_paths;
+
     let mut source = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
     let group = source.nodes.pop().unwrap();
     let mut img = (**group.children().unwrap().last().unwrap()).clone();
@@ -1662,15 +1663,36 @@ fn a_placed_documents_distorted_image_pastes_as_one_picture_of_the_document() {
     img.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
     img.id = doc.alloc_id();
     doc.insert(Some(doc.layers[0].id), 0, img).unwrap();
-    let (_dir, clip) = copy_placed_document("clipboard-placed-distorted-image", &doc);
+    let id = doc.alloc_id();
+    let square = path(id.0, shapes::rectangle(Rect::new(0.0, 85.0, 10.0, 95.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    doc.insert(Some(doc.layers[0].id), 1, square).unwrap();
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-distorted-image", &doc);
 
     let payload = to_objects(&clip);
     assert_eq!(payload.nodes.len(), 1);
-    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })));
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))));
     let (back, _) = round_trip(&clip);
     assert_eq!(back.nodes.len(), 1);
-    assert!(matches!(back.nodes[0].kind, NodeKind::Image(_)));
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert_eq!(images, 1);
+    assert!(paths > 0);
     assert_images_show(&back, "a placed image masked by its document's symbol");
+
+    let placed = clip.nodes.pop().unwrap();
+    clip.symbols.push(vectorcraft_doc::Symbol { name: "Placed art".into(), art: Arc::new(placed), dynamic: false });
+    let instance = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Placed art".into(), xf: Affine::IDENTITY });
+    let square = path(9002, shapes::rectangle(Rect::new(130.0, 0.0, 140.0, 10.0)), vec![]);
+    clip.nodes.push(painted_group(9003, fill(Paint::solid(Color::BLACK)), vec![instance, square]));
+
+    let payload = to_objects(&clip);
+    assert_eq!(payload.nodes.len(), 1);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))));
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    let (images, paths) = images_and_paths(&back.nodes[0]);
+    assert_eq!(images, 1);
+    assert!(paths >= 2);
+    assert_images_show(&back, "a placed image in symbol art masked by its document's symbol");
 }
 
 /// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
@@ -2162,7 +2184,7 @@ fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
 
     let mut writer = super::write::Writer::new(&clip, usize::MAX);
     let mut art = [warped];
-    assert_eq!(writer.draw_distorted_images(&mut art, 1.0), Some(()));
+    assert_eq!(writer.draw_distorted_images(&mut art, 1.0, None), Some(()));
     assert!(matches!(art[0].kind, NodeKind::Image(_)));
     // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
     let bounds = art[0].geometric_bounds().unwrap();
@@ -2326,6 +2348,45 @@ fn doubling_symbols(last: usize) -> Clipboard {
 /// The objects that an instance of "S3" of [`doubling_symbols`] shows. Each instance shows a group that
 /// holds its symbol's art: 2 objects for one of "S0", and 4 with those of two instances for the others.
 const S3_OBJECTS: u64 = 4 + 2 * (4 + 2 * (4 + 2 * 2));
+
+/// Each PNG of a distorted image counts the symbol art in its mask against the copy's fallback budget.
+#[test]
+fn distorted_images_charge_the_symbol_art_in_their_masks() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, OpacityMask};
+
+    let small = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let mut resources = group_with_distorted_images(&[small, small, Rect::new(0.0, 0.0, 2100.0, 80.0)]);
+    let mut symbols = doubling_symbols(3);
+    let mut mask = OpacityMask::new(symbols.nodes.pop().unwrap(), true);
+    mask.invert = true;
+    resources.symbols = symbols.symbols;
+    let group = resources.nodes.pop().unwrap();
+    let mut images: Vec<_> = group.children().unwrap()[1..].iter().map(|n| (**n).clone()).collect();
+    for image in &mut images {
+        image.extras_mut().mask = Some(Box::new(mask.clone()));
+    }
+
+    let clip = Clipboard::default();
+    // Each mask's symbol art costs the minimum charge of 512 objects per PNG.
+    for (count, room, want) in [(2, 512, None), (2, 1024, Some(())), (3, 1024, None)] {
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        let used = MAX_SYMBOL_NODES - room;
+        writer.symbols = SymbolBudget::with_room(used);
+        writer.symbols.spend(used).unwrap();
+        writer.symbols.give_back(used);
+
+        let mut art = images[..count].to_vec();
+        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, Some(&resources)), want, "{count} images with room for {room} objects");
+        if count == 3 {
+            // The oversized third image prevents all drawing, leaving room for both smaller images.
+            let doc = resources.to_document();
+            for image in &images[..2] {
+                assert_eq!(writer.symbols.fallback(&doc, image, true, false), Ok(()));
+            }
+        }
+    }
+}
 
 /// Symbols that double the objects at each level copy as paths while the copy has room for all of
 /// them, and as one image with room for one object less.
@@ -2491,6 +2552,31 @@ fn a_warped_image_that_has_no_image_of_its_own_leaves_the_format_out() {
         clip.nodes = vec![Node::group(NodeId(9001), vec![Arc::new(piece)])];
         assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), offered, "{side} points a side");
     }
+}
+
+/// A small clip can supply the fallback for a warped image that is too large to draw on its own.
+#[test]
+fn a_small_clipping_group_supplies_the_fallback_for_a_large_warped_image() {
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 1e6, 1e6)]);
+    let mut piece = (*clip.nodes[0].children().unwrap()[1]).clone();
+    piece.extras_mut().warp_piece = true;
+    let warped = Node::group(NodeId(9001), vec![Arc::new(piece)]);
+    let bounds = Rect::new(40.0, 20.0, 60.0, 40.0);
+    let outline = path(9002, shapes::rectangle(bounds), vec![]);
+    let plain = Node::group(NodeId(9004), vec![Arc::new(warped)]);
+    let children = vec![Arc::new(outline), Arc::new(plain)];
+    clip.nodes = vec![Node::new(NodeId(9003), NodeKind::Group { children, clip: true })];
+
+    let doc = clip.to_document();
+    assert_bounds_near(vectorcraft_render::drawn_bounds(&doc, &clip.nodes[0]).unwrap(), bounds, 1e-6);
+    let payload = super::to_objects_with_limit(&clip, usize::MAX).expect("the clipping group supplies the fallback");
+    assert_eq!(payload.nodes.len(), 1);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })));
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_image_distort"]);
+
+    let NodeKind::Group { clip: clipped, .. } = &mut clip.nodes[0].kind else { panic!("a group") };
+    *clipped = false;
+    assert!(super::to_objects_with_limit(&clip, usize::MAX).is_none());
 }
 
 /// The copies of a Repeat each count, art that does not fit leaves the room as it was for smaller

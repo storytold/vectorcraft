@@ -16,7 +16,7 @@ use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
 use vectorcraft_render::effects;
 
-use super::super::Clipboard;
+use super::super::{Clipboard, SymbolOptions};
 use super::budget::{NoRoom, SymbolBudget, paint_weight, weight};
 use super::text;
 use crate::cmd::expand::NOTHING_TO_EXPAND;
@@ -118,9 +118,10 @@ pub(super) struct Writer<'a> {
     showing: Vec<String>,
     /// The symbol art that the copy may still make. An instance that shows more is written as a PNG.
     pub(super) symbols: SymbolBudget,
-    /// The copy goes without this format: its fallbacks draw too much symbol art, or an object that is
-    /// written without its art has no fallback.
+    /// The copy goes without this format because its fallbacks draw too much symbol art.
     left_out: bool,
+    /// Requirements of objects written without art that a fallback still needs to show.
+    missing: Vec<&'static str>,
 }
 
 impl<'a> Writer<'a> {
@@ -142,6 +143,7 @@ impl<'a> Writer<'a> {
             showing: Vec::new(),
             symbols: SymbolBudget::default(),
             left_out: false,
+            missing: Vec::new(),
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
@@ -177,7 +179,7 @@ impl<'a> Writer<'a> {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
             roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
-            if self.over_offer_limit() {
+            if self.over_offer_limit() || !self.missing.is_empty() {
                 return None;
             }
         }
@@ -258,9 +260,10 @@ impl<'a> Writer<'a> {
         CoId(self.next_id)
     }
 
-    /// `n` as a node; `None` for what draws nothing on the page (ruler and path guides). In
-    /// [`Mode::Full`] a node whose features the core can't carry lists them and gets a fallback;
-    /// in [`Mode::Core`] they go to `lost`.
+    /// `n` as a node. Returns `None` for guides or when the copy has run out of room. In
+    /// [`Mode::Full`] a fallback lists the requirements of the node and any members whose art
+    /// is missing. If art is still missing, its requirements pass to the enclosing node.
+    /// In [`Mode::Core`] features the core can't carry go to `lost`.
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
         if self.over_offer_limit() {
             return None;
@@ -276,7 +279,13 @@ impl<'a> Writer<'a> {
             n
         };
         let mut own = Vec::new();
-        let kind = self.kind(n, knockout, mode, &mut own)?;
+        let outer = std::mem::take(&mut self.missing);
+        let kind = self.kind(n, knockout, mode, &mut own);
+        let inner = std::mem::replace(&mut self.missing, outer);
+        let Some(kind) = kind else {
+            self.missing.extend(inner);
+            return None;
+        };
         let mut node = co::Node::new(self.id(), kind);
         node.name = n.name.clone().unwrap_or_default();
         node.visible = n.visible;
@@ -302,8 +311,6 @@ impl<'a> Writer<'a> {
         if n.has_end_arrow_before_last() {
             own.push(needs::ARROWHEAD_SUBPATH);
         }
-        own.sort_unstable();
-        own.dedup();
         let text = matches!(node.kind, CoKind::Text(_));
         // Written as an empty group: only its fallback has its art.
         let undrawn = match &n.kind {
@@ -314,6 +321,14 @@ impl<'a> Writer<'a> {
         // Live objects and the inline graphics of type are in the fallback only. The members of other
         // groups are written with them.
         let unwritten = own.iter().any(|f| [needs::LIVE_OBJECT, needs::INLINE_ART].contains(f));
+        let missing_inner = mode == Mode::Full && !inner.is_empty() && (n.clips() || !own.is_empty());
+        if missing_inner {
+            own.extend(inner);
+        } else {
+            self.missing.extend(inner);
+        }
+        own.sort_unstable();
+        own.dedup();
         // A reader may fall back an entire story if any frame needs an unsupported feature.
         if matches!(mode, Mode::Full)
             && own.is_empty()
@@ -324,40 +339,28 @@ impl<'a> Writer<'a> {
         }
         let refusals = self.symbols.refusals();
         match mode {
-            Mode::Core => lost.extend(own),
+            Mode::Core => lost.append(&mut own),
             Mode::Full if self.clipping && !own.is_empty() => {
                 node.fallback = self.clip_fallback(n, node.transform);
-                if node.fallback.is_some() {
-                    node.requires = own.into_iter().map(String::from).collect();
-                }
             }
             // Type and symbol instances on a perspective plane show as they are drawn there.
             Mode::Full if n.projection().is_some() && (text || !own.is_empty()) => {
                 node.fallback = self.on_plane_fallback(n, node.transform, &own);
-                if node.fallback.is_some() {
-                    node.requires = own.into_iter().map(String::from).collect();
-                }
             }
             // Every text node carries its look for readers without editable text.
             Mode::Full if text => {
                 node.fallback = own_space(n, node.transform).and_then(|(local, unit)| text::fallback(self, &local, &own, unit));
-                if node.fallback.is_some() {
-                    node.requires = own.into_iter().map(String::from).collect();
-                }
             }
             Mode::Full if !own.is_empty() => {
-                // A node without a fallback can't list requirements: it keeps what the core holds.
-                if let Some(fallback) = own_space(n, node.transform).and_then(|(local, unit)| self.fallback(&local, unit)) {
-                    node.requires = own.into_iter().map(String::from).collect();
-                    node.fallback = Some(fallback);
-                }
+                node.fallback = own_space(n, node.transform).and_then(|(local, unit)| self.fallback(&local, unit));
             }
             Mode::Full => {}
         }
-        // Without a fallback, art that is not written would be missing from a paste.
-        let missing = undrawn || unwritten && self.symbols.refusals() > refusals;
-        if missing && mode == Mode::Full && !self.clipping && node.fallback.is_none() && self.drawn_bounds(&unshown(n)).is_some() {
-            self.left_out = true;
+        let missing = undrawn || unwritten && self.symbols.refusals() > refusals || missing_inner;
+        if node.fallback.is_some() {
+            node.requires = own.into_iter().map(String::from).collect();
+        } else if missing && mode == Mode::Full && !self.clipping && self.drawn_bounds(&unshown(n)).is_some() {
+            self.missing.extend(own);
         }
         Some(node)
     }
@@ -749,8 +752,8 @@ impl<'a> Writer<'a> {
         }
         let plain = unshown(n);
         let room = self.symbols.left();
-        if let Some(mut expanded) = self.expanded(&plain)
-            && self.draw_distorted_images(&mut expanded, unit).is_some()
+        if let Some((mut expanded, clip)) = self.expanded(&plain)
+            && self.draw_distorted_images(&mut expanded, unit, clip.as_ref()).is_some()
         {
             let mut lost = Vec::new();
             let nodes: Vec<co::Node> = expanded.iter().filter_map(|e| self.node(e, false, Mode::Core, &mut lost)).collect();
@@ -801,7 +804,7 @@ impl<'a> Writer<'a> {
         };
         let room = self.symbols.left();
         if let Some(mut drawn) = plain.then(|| self.on_plane(n)).flatten().filter(|d| !unresolved(d))
-            && self.draw_distorted_images(std::slice::from_mut(&mut drawn), 1.0).is_some()
+            && self.draw_distorted_images(std::slice::from_mut(&mut drawn), 1.0, None).is_some()
             && let Some((local, _)) = own_space(&drawn, transform)
         {
             let mut lost = Vec::new();
@@ -835,8 +838,9 @@ impl<'a> Writer<'a> {
     /// The fills and strokes that groups have of their own, which Expand keeps in an object without
     /// effects, are art among their members ([`paint_groups`]). The symbol instances that Expand leaves
     /// are the art they show ([`draw_instances`]). The images of an object that holds a distorted one
-    /// have their pixels, which the document Expand ran in keeps.
-    fn expanded(&mut self, n: &Node) -> Option<Vec<Node>> {
+    /// retain their pixels. When there are distorted images, the returned clipboard supplies the
+    /// resources of the document Expand ran in.
+    fn expanded(&mut self, n: &Node) -> Option<(Vec<Node>, Option<Clipboard>)> {
         self.count_fallback(n, false)?;
         let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
         let placed = holds_placed_document(n);
@@ -873,6 +877,7 @@ impl<'a> Writer<'a> {
             }
             let st = s.doc().ok()?;
             let mut nodes: Vec<Node> = st.doc.layers.first()?.children()?.iter().map(|c| (**c).clone()).collect();
+            // `shows` also covers placed documents in the art of symbol instances.
             if shows || placed || !self.showing.is_empty() {
                 // The instances that Expand leaves count when their art is made.
                 let objects = nodes.iter().fold(0_u64, |sum, n| sum.saturating_add(weight(&st.doc, n)));
@@ -883,20 +888,25 @@ impl<'a> Writer<'a> {
             if st.doc.symbols.len() != self.doc.symbols.len() {
                 self.symbols.forget_symbols();
             }
+            let mut distorted = false;
             for n in &mut nodes {
                 if holds_instance(n) {
                     draw_instances(n, &st.doc, &mut Vec::new(), &mut self.symbols).ok()?;
                 }
                 if distorted_images(n) > 0 {
-                    // An image out of a placed document can use symbols, swatches and patterns of that
-                    // document, which the clipboard it would be drawn with lacks.
-                    if placed {
-                        return None;
-                    }
+                    distorted = true;
                     hold_pixels(n, &st.doc);
                 }
             }
-            Some(nodes)
+            let clip = distorted.then(|| {
+                let mut clip = self.clip.with_document(&st.doc);
+                clip.nodes.clear();
+                clip.images = st.doc.images.clone();
+                clip.symbol_options = clip.symbols.iter().map(|s| (s.name.clone(), SymbolOptions::of(&st.doc, &s.name))).collect();
+                clip.symbol_variants.extend(st.doc.symbol_variants());
+                clip
+            });
+            Some((nodes, clip))
         })();
         if s.doc().is_ok_and(|st| st.doc.symbols.len() != self.doc.symbols.len()) {
             self.symbols.forget_symbols();
@@ -921,7 +931,7 @@ impl<'a> Writer<'a> {
         };
         let (b, scale) = sized(vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n))
             .or_else(|| sized(vectorcraft_render::drawn_bounds(&self.doc, &n)))?;
-        let (png, _, xf) = self.picture(n, b, scale)?;
+        let (png, _, xf) = Self::picture(self.clip, n, b, scale)?;
         let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: xf })
     }
@@ -931,10 +941,10 @@ impl<'a> Writer<'a> {
         vectorcraft_render::drawn_bounds(&self.doc, n).filter(|b| b.width() > 0.0 && b.height() > 0.0)
     }
 
-    /// A PNG of `n` over `b` at `scale` pixels a unit, its size in pixels, and the map from them to
-    /// `n`'s space.
-    fn picture(&self, n: Node, b: Rect, scale: f64) -> Option<(Vec<u8>, (u32, u32), Affine)> {
-        let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
+    /// A PNG of `n` over `b` at `scale` pixels a unit, drawn with the resources in `clip`, its size
+    /// in pixels, and the map from them to `n`'s space.
+    fn picture(clip: &Clipboard, n: Node, b: Rect, scale: f64) -> Option<(Vec<u8>, (u32, u32), Affine)> {
+        let one = Clipboard { nodes: vec![n], ..clip.clone() };
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         Some((png, (w, h), Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0])))
     }
@@ -942,10 +952,11 @@ impl<'a> Writer<'a> {
     /// Replace each distorted image in `art`, which the core has to carry as a whole, with an image of
     /// it as drawn, at [`FALLBACK_SCALE`] pixels a point on the page (`unit`: the points one unit of the
     /// art's space covers): the core places an image by its transform alone. An image in a clipping
-    /// path stays. Returns `None` when the core cannot carry the rest of `art`, `art` holds more than
-    /// [`MAX_DISTORTED_IMAGES`] of them, one cannot be drawn at that scale, or together they have more
-    /// pixels than the largest PNG of one object or more bytes than the payload has room for.
-    pub(super) fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64) -> Option<()> {
+    /// path stays. Measure and draw with the resources in `clip`, or the writer's clipboard when
+    /// it is absent. Returns `None` when the core cannot carry the rest of `art`, `art` holds more than
+    /// [`MAX_DISTORTED_IMAGES`] of them, one cannot be drawn at that scale, or together they exceed
+    /// the pixel or payload limits. When `clip` is supplied, they must also fit the symbol fallback budget.
+    pub(super) fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64, clip: Option<&Clipboard>) -> Option<()> {
         let count = art.iter().map(distorted_images).sum::<usize>();
         if count == 0 || count > MAX_DISTORTED_IMAGES {
             return (count == 0).then_some(());
@@ -958,9 +969,11 @@ impl<'a> Writer<'a> {
         let mut pixels = FALLBACK_SIDE * FALLBACK_SIDE;
         let mut bounds = std::collections::VecDeque::new();
         let mut rest = art.to_vec();
+        let resources = clip.map(Clipboard::to_document);
+        let doc = resources.as_ref().unwrap_or(&self.doc);
         for n in &mut rest {
             each_distorted_image(n, &mut |n| {
-                let b = vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+                let b = vectorcraft_render::drawn_bounds_with_brush_art(doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
                 pixels -= b.area() * scale * scale;
                 if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
                     return None;
@@ -973,8 +986,18 @@ impl<'a> Writer<'a> {
         let stored = self.stored_image_bytes.checked_add(self.core_image_bytes(&rest)?)?;
         let mut bytes = self.offer_limit.checked_sub(stored)?;
         let mut keys = std::collections::HashSet::with_capacity(count);
+        let clip = clip.unwrap_or(self.clip);
+        let inside = !self.showing.is_empty();
+        // The supplied clipboard can define different symbols with the same names.
+        if resources.is_some() {
+            self.symbols.forget_symbols();
+        }
         let mut draw = |n: &mut Node| {
-            let (png, (width, height), xf) = self.picture(unshown(n), bounds.pop_front()?, scale)?;
+            let b = bounds.pop_front()?;
+            if let Some(doc) = &resources {
+                self.symbols.fallback(doc, n, true, inside).ok()?;
+            }
+            let (png, (width, height), xf) = Self::picture(clip, unshown(n), b, scale)?;
             let blob = ImageBlob::png(png);
             let key = blob.content_key();
             if keys.insert(key.clone())
@@ -989,7 +1012,11 @@ impl<'a> Writer<'a> {
             *n = drawn;
             Some(())
         };
-        art.iter_mut().try_for_each(|n| each_distorted_image(n, &mut draw))
+        let drawn = art.iter_mut().try_for_each(|n| each_distorted_image(n, &mut draw));
+        if resources.is_some() {
+            self.symbols.forget_symbols();
+        }
+        drawn
     }
 
     /// The bytes of the images that writing `art` in [`Mode::Core`] would add to the payload; `None` when
