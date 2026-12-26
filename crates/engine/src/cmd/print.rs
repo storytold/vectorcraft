@@ -1140,7 +1140,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
-        super::rasterfx::note_left_out(left_out, &mut warnings);
+        super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
         warnings.extend(r.setting_notes);
@@ -1228,7 +1228,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             warnings.push(w.clone());
         }
     }
-    super::rasterfx::note_left_out(left_out, &mut warnings);
+    super::rasterfx::note_left_out(printed_left_out(warning_art, &areas, left_out, bitmap), &mut warnings);
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {
@@ -1250,6 +1250,15 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
         return None;
     }
     super::fileio::uncut_strokes_warning_over(art, areas, super::fileio::HiddenArtwork::Omitted, before).map(str::to_owned)
+}
+
+/// `before`, the count that a print job compares with, without the steps of blends that baking all of
+/// `art` left out when no such blend reaches the printed `areas`, extended by 1 pt on each side for
+/// vector printing only.
+fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool) -> super::rasterfx::LeftOut {
+    // Vector pages write objects within 1 pt of their area.
+    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
+    before.blend_steps_over(art, &shown, super::fileio::HiddenArtwork::Omitted)
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't

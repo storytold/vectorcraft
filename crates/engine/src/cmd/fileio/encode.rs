@@ -1649,7 +1649,8 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         enc.warnings.push(w.into());
     }
     // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
-    if !matches!(f.id, "vectorcraft" | "template") {
+    // The PDF encoder gives these warnings itself, for the pages it writes.
+    if !matches!(f.id, "vectorcraft" | "template" | "pdf") {
         crate::cmd::rasterfx::note_left_out(left_out, &mut enc.warnings);
     }
     if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)

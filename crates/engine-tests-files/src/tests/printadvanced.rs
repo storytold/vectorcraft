@@ -231,6 +231,51 @@ fn exports_warn_of_a_blend_of_compound_shapes_that_does_not_fit() {
     }
 }
 
+/// A print job or a PDF of some pages warns of a blend between compound shapes that does not fit only
+/// when one of its pages shows the blend, or a symbol that holds it.
+#[test]
+fn pages_without_the_blend_of_compound_shapes_do_not_warn_of_it() {
+    use vectorcraft_render::effects::{BLEND_STEPS_LEFT_OUT, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let shapes = [0, 100].map(|x| {
+        let squares = [(x, 0, 40), (x + 10, 10, 20)].map(|(x, y, side)| {
+            s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+        });
+        s.execute("object.compoundShape.make", &json!({"ids": squares, "mode": "subtract"})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("object.blend.make", &json!({"ids": shapes, "steps": 1})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 20.0, "y": second.y0 + 20.0, "width": 30, "height": 30})).unwrap();
+    let warned = |s: &mut Session, page: usize| {
+        let settings = json!({"artboards": "range", "range": page.to_string()});
+        [
+            ("file.print", json!({"format": "pdf", "settings": settings})),
+            ("file.print", json!({"format": "postscript", "settings": settings})),
+            ("document.exportPdf", json!({"artboards": [page - 1], "preserveEditing": false})),
+            ("document.serialize", json!({"format": "pdf", "artboards": [page - 1], "preserveEditing": false})),
+        ]
+        .map(|(command, params)| {
+            let out = with_repeater_allowance(0, || s.execute(command, &params)).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            warnings.filter(|w| *w == BLEND_STEPS_LEFT_OUT).count()
+        })
+    };
+    assert_eq!(warned(&mut s, 1), [1; 4], "the page with the blend");
+    assert_eq!(warned(&mut s, 2), [0; 4], "the page without it");
+    s.edit("Place Blend", |d, _| {
+        let blend = d.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Blend { .. })).unwrap().clone();
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Steps".into(), art: blend, dynamic: false });
+        let instance = NodeKind::SymbolInstance { symbol: "Steps".into(), xf: Affine::translate((second.x0, second.y0)) };
+        let instance = Node::new(d.alloc_id(), instance);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(warned(&mut s, 2), [1; 4], "the page with a symbol of the blend");
+}
+
 /// The images `file.print` prints with `settings`: their pixel sizes and their places on the page
 /// in the print-ready PDF (read back), their pixel sizes in the PostScript file (its image
 /// dictionaries, each size once), and the warnings of both.

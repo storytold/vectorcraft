@@ -3110,6 +3110,38 @@ fn a_blend_of_compound_shapes_that_does_not_fit_keeps_its_baked_keys() {
     }
 }
 
+/// With a limit on copies, a blend whose key makes copies is baked with and without them. When its
+/// steps do not fit, it is counted once.
+#[test]
+fn a_blend_of_compound_shapes_whose_key_makes_copies_is_counted_once() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let [mut front, back] = [(820, 0.0), (830, 200.0)].map(|(id, x)| ring(id, x, vectorcraft_doc::ShapeMode::Subtract, blue));
+    front.appearance.effects.push(fx("distort.transform", json!({"moveV": 60, "copies": 1})));
+    let d = doc_with(three_steps(&front, &back));
+    for limit in [usize::MAX, 0] {
+        let before = blend_steps_left_out();
+        let (_, copies) = with_copied_anchor_limit(limit, || with_repeater_allowance(0, || bake(&d, None)));
+        assert_eq!(blend_steps_left_out() - before, 1, "room for {limit} anchors of copies");
+        assert_eq!(blends_left_out_since(before), Some(HashSet::from([NodeId(810)])), "room for {limit} anchors of copies");
+        assert_eq!((copies.anchors > 0, copies.left_out), (limit > 0, limit == 0), "room for {limit} anchors of copies");
+    }
+}
+
+/// The ids of the blends baked key by key are held up to a limit, and their count goes on past it.
+#[test]
+fn the_ids_of_lost_blends_are_held_up_to_a_limit() {
+    let mut lost = LostBlends { count: 7, latest: VecDeque::new() };
+    let most = MAX_LOST_BLENDS as u64;
+    (0..=most).for_each(|id| lost.add(NodeId(id)));
+    assert_eq!((lost.count, lost.latest.len()), (8 + most, MAX_LOST_BLENDS));
+    assert_eq!((lost.first_since(7), lost.first_since(8)), (None, Some(0)));
+    assert_eq!(lost.since(6 + most), [NodeId(most - 1), NodeId(most)]);
+    lost.forget_since(7 + most);
+    assert_eq!((lost.count, lost.latest.back()), (7 + most, Some(&NodeId(most - 1))));
+    lost.forget_since(7);
+    assert_eq!((lost.count, lost.latest.len()), (7, 0));
+}
+
 /// The steps of a blend can show a key that is hidden or at 0% opacity, so the distorted Repeater in
 /// an object with an effect of its own that is such a key, or is in a group that is one, leaves no
 /// room for the object after the blend. Where the steps do not show it, it takes nothing.

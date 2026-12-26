@@ -234,6 +234,25 @@ impl LeftOut {
     pub(crate) fn so_far() -> Self {
         Self { group_effects: effects::group_effects_left_out(), blend_steps: effects::blend_steps_left_out() }
     }
+
+    /// Whether baking has left out the steps of a blend since then.
+    pub(crate) fn lost_blend_steps(self) -> bool {
+        effects::blend_steps_left_out() != self.blend_steps
+    }
+
+    /// `self`, with the blends left out so far forgotten when the art of `doc` that reaches any of
+    /// `regions`, the parts of it that a file shows, holds none of them
+    /// ([`super::fileio::shows_blend_left_out`]). A file that shows no part of `doc` holds none.
+    pub(crate) fn blend_steps_over(self, doc: &Document, regions: &[Rect], hidden: super::fileio::HiddenArtwork) -> Self {
+        // Too many to tell apart count as shown.
+        let shown = |doc: &Document| {
+            effects::blends_left_out_since(self.blend_steps).is_none_or(|lost| super::fileio::shows_blend_left_out(doc, regions, hidden, &lost))
+        };
+        if !self.lost_blend_steps() || !regions.is_empty() && shown(doc) {
+            return self;
+        }
+        Self { blend_steps: effects::blend_steps_left_out(), ..self }
+    }
 }
 
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since

@@ -22,7 +22,7 @@ mod copies;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -196,13 +196,49 @@ thread_local! {
     /// How many groups and layers [`bake_around_repeaters`] has baked without effects of their own
     /// on this thread so far ([`group_effects_left_out`]).
     static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// How many blends did not fit in [`bake_compound_shape_blend`] on this thread so far
+    /// The blends that did not fit in [`bake_compound_shape_blend`] on this thread so far
     /// ([`blend_steps_left_out`]).
-    static BLEND_STEPS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BLEND_STEPS_LOST: std::cell::RefCell<LostBlends> = const { std::cell::RefCell::new(LostBlends { count: 0, latest: VecDeque::new() }) };
     /// Whether the art that [`bake_object`] is baking shows.
     static SHOWS: std::cell::Cell<Shows> = const { std::cell::Cell::new(Shows::Visible) };
     /// Where the object that [`bake_object`] bakes next is.
     static PLACE: std::cell::Cell<Place> = const { std::cell::Cell::new(Place::Outside) };
+}
+
+/// The most ids that [`LostBlends`] holds.
+const MAX_LOST_BLENDS: usize = 1 << 16;
+
+/// How many blends were baked key by key, and the ids of the last [`MAX_LOST_BLENDS`] of them.
+struct LostBlends {
+    count: u64,
+    latest: VecDeque<NodeId>,
+}
+
+impl LostBlends {
+    fn add(&mut self, id: NodeId) {
+        self.count += 1;
+        if self.latest.len() == MAX_LOST_BLENDS {
+            self.latest.pop_front();
+        }
+        self.latest.push_back(id);
+    }
+
+    /// The place in [`Self::latest`] of the first blend added since the count was `before`, `None`
+    /// when it is no longer held.
+    fn first_since(&self, before: u64) -> Option<usize> {
+        self.latest.len().checked_sub(usize::try_from(self.count.saturating_sub(before)).ok()?)
+    }
+
+    /// The held blends added since the count was `before`.
+    fn since(&self, before: u64) -> Vec<NodeId> {
+        self.latest.range(self.first_since(before).unwrap_or(0)..).copied().collect()
+    }
+
+    /// Put the count back to `before`.
+    fn forget_since(&mut self, before: u64) {
+        self.latest.truncate(self.first_since(before).unwrap_or(0));
+        self.count = self.count.min(before);
+    }
 }
 
 /// Whether a blend's steps can show an object that is hidden or at 0% opacity, as in
@@ -380,7 +416,13 @@ pub fn group_effects_left_out() -> u64 {
 /// their keys and steps did not fit in what one export may generate. An export compares the count
 /// before and after it bakes ([`BLEND_STEPS_LEFT_OUT`]). Hidden ones are not counted.
 pub fn blend_steps_left_out() -> u64 {
-    BLEND_STEPS_LOST.with(std::cell::Cell::get)
+    BLEND_STEPS_LOST.with_borrow(|lost| lost.count)
+}
+
+/// The ids of the blends that [`blend_steps_left_out`] has counted since it was `before`, each once.
+/// `None` when there are too many to hold.
+pub fn blends_left_out_since(before: u64) -> Option<HashSet<NodeId>> {
+    BLEND_STEPS_LOST.with_borrow(|lost| lost.first_since(before).map(|_| lost.since(before).into_iter().collect()))
 }
 
 /// The parts of evaluated art that a writer writes besides its shown objects
@@ -757,7 +799,7 @@ fn bake_compound_shape_blend(d: &mut Document, n: &Node, place: Place, faces: bo
         Ok(baked) => baked,
         Err(RepeaterRefused) => {
             if SHOWS.with(std::cell::Cell::get) != Shows::Hidden && !vectorcraft_doc::cancel::is_cancelled() {
-                BLEND_STEPS_LOST.with(|c| c.set(c.get() + 1));
+                BLEND_STEPS_LOST.with_borrow_mut(|lost| lost.add(n.id));
             }
             None
         }
