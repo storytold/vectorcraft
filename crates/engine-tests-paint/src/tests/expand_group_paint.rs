@@ -7,7 +7,7 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Symbol};
 
 use crate::*;
 
@@ -106,6 +106,23 @@ fn a_painted_group_around_a_symbol_instance_keeps_its_look() {
     for id in [100, 101, 102] {
         assert!(doc.node(NodeId(id)).is_some(), "object {id} keeps its id");
     }
+}
+
+/// The hidden fill of the group stays in the art, hidden.
+#[test]
+fn a_painted_group_keeps_a_hidden_fill_of_its_own() {
+    let mut group = painted_group(100, vec![square(101, 20.0, 20.0), dot(102, 100.0, 20.0)]);
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let mut hidden = Appearance::basic(green.clone(), Paint::None, 0.0).fill().unwrap().clone();
+    hidden.visible = false;
+    group.appearance.items.insert(0, AppearanceItem::Fill(hidden));
+    let mut s = holding(vec![group], &[100]);
+    expand_keeps_look(&mut s, "hidden fill");
+    let mut kept = 0;
+    s.doc().unwrap().doc.walk(|n| {
+        kept += n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Fill(f) if !f.visible && f.paint == green)).count();
+    });
+    assert_eq!((kept, live_objects(&s)), (1, (0, 0)));
 }
 
 #[test]

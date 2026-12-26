@@ -221,7 +221,24 @@ pub(super) fn paint_to_art<'d>(d: &'d Document, roots: &[NodeId]) -> Vec<&'d App
             collect(c, scope.child(n, i), replaced, out);
         }
     }
-    let instances: HashSet<NodeId> = expandable_instances(d, roots).into_iter().collect();
+    /// Adds the symbol instances whose copies a Repeat makes art of. `samples`: in a Repeat, whether one
+    /// around `n` samples colors.
+    fn add_sampled(n: &Node, samples: Option<bool>, out: &mut HashSet<NodeId>) {
+        let samples = match &n.kind {
+            NodeKind::Repeat(spec) => Some(samples == Some(true) || spec.samples_colors()),
+            _ => samples,
+        };
+        if samples.is_some_and(|samples| sampling_makes_art(n, samples)) {
+            out.insert(n.id);
+        }
+        for c in n.children().into_iter().flatten() {
+            add_sampled(c, samples, out);
+        }
+    }
+    let mut instances: HashSet<NodeId> = expandable_instances(d, roots).into_iter().collect();
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        add_sampled(n, None, &mut instances);
+    }
     let replaced = |n: &Node| instances.contains(&n.id) || is_placed(n) || repeats_sampled(n);
     let mut out = vec![];
     for id in roots {

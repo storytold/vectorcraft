@@ -2549,10 +2549,11 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     evaluate_container_rows(doc, n, paints)
 }
 
-/// Evaluate a container, charging for the nodes its paint rows make before creating them.
+/// Evaluate a container, charging for the nodes its paint rows make before creating them. A hidden
+/// row makes hidden paint, as [`evaluate_container_rows`] says.
 /// Returns `None` if the rows exceed the generation budget or a Transform effect copies the container.
 pub fn evaluate_container_with_paint_budget(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    evaluate_container_carrying(doc, n, paints, true).map(|(art, _)| art)
+    evaluate_container_carrying(doc, n, paints_when_shown, true).map(|(art, _)| art)
 }
 
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
