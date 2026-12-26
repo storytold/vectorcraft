@@ -559,7 +559,17 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| {
-        let header = Reader::header_of(ps, names);
+        let mut header = Reader::header_of(ps, names);
+        if !header.custom_colors.is_empty() {
+            let editing = Reader::header_of(data, names);
+            let inks = editing.custom_colors.iter().map(|n| n.name.as_str());
+            if editing.symbols_own_size && inks.clone().any(|n| n.len() > crate::colorants::MAX_NAME) {
+                // Only when the editing data names VectorCraft as its creator do matching program inks
+                // stand for shortened names. The writer numbers shortened names around existing inks.
+                let shortened: HashSet<_> = crate::colorants::shortened_names(inks).into_values().collect();
+                header.custom_colors.retain(|n| !shortened.contains(&n.name));
+            }
+        }
         let mut read = Reader::read_whole(|| {
             let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
             r.large_canvas = large_canvas.then_some(1.0);

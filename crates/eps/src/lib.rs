@@ -40,6 +40,7 @@
 mod ai_editing;
 mod ai_graph;
 mod ai_ops;
+mod colorants;
 pub mod dcs;
 mod gradient_key;
 mod import;

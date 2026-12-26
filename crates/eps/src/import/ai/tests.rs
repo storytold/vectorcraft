@@ -1101,6 +1101,18 @@ fn pattern_names_are_shown_up_to_their_newline() {
     assert!(matches!(fill(&art(&doc)[0]), Paint::Pattern { pattern, .. } if pattern == "Outer Ink 2"));
 }
 
+#[test]
+fn read_beside_keeps_distinct_inks_with_a_shared_prefix_for_another_creator() {
+    let program_ink = "v".repeat(127);
+    let editing_ink = format!("{program_ink}A");
+    let ps = format!("%!PS-Adobe-3.0\n%%CMYKCustomColor: 0 0 1 0 ({program_ink})\n%%EndComments\n");
+    let art = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let data = stream(&art).replacen("%%EndComments\n", &format!("%%CMYKCustomColor: 1 0 0 0 ({editing_ink})\n%%EndComments\n"), 1);
+    let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+    assert!(doc.swatch(&editing_ink).unwrap().spot);
+    assert!(doc.swatch(&program_ink).unwrap().spot);
+}
+
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
 /// art alike: each path stays linked to its own swatch, also where two names start alike, and one
 /// warning says so. Names of 1,024 bytes are kept as they are.

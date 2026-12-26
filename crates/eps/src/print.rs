@@ -10,7 +10,8 @@ use craft_geom::{Affine, Rect};
 use kurbo::{Shape, Vec2};
 use vectorcraft_doc::{Document, Node};
 
-use crate::scene::{Page, Scene, colorant_name};
+use crate::colorants::Colorants;
+use crate::scene::{Page, Scene};
 use crate::{EpsOptions, EpsOutput, Level, comments, ps};
 
 pub(crate) mod fonts;
@@ -81,26 +82,26 @@ pub struct DeviceInk {
 }
 
 impl DeviceInk {
-    /// The PostScript name of the ink's colorant in the pages of `doc`.
-    fn colorant(&self, doc: &Document) -> String {
-        if self.spot { format!("{} cvn", ps::string(&colorant_name(doc, &self.name, true))) } else { format!("/{}", self.name) }
+    /// The PostScript name of the ink's colorant in the pages of the document of `colorants`.
+    fn colorant(&self, colorants: &Colorants) -> String {
+        if self.spot { format!("{} cvn", ps::string(&colorants.name(&self.name, true))) } else { format!("/{}", self.name) }
     }
 }
 
 /// A round halftone dot.
 const SPOT_FUNCTION: &str = "{dup mul exch dup mul add 1 exch sub}";
 /// The keys of a type 5 halftone dictionary that name no colorant's screen: a spot ink with one of
-/// these names is written under another ([`colorant_name`]).
+/// these names is written under another ([`Colorants::name`]).
 pub(crate) const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
 
-/// The page device entries that ask the output device to separate a page of `doc` into `inks`
-/// (PostScript Language Reference, third edition, 6.2.5): a CMYK device with separations, the spot
-/// inks it also has, and the inks it makes plates of, in the order listed. All but `Separations`
-/// are LanguageLevel 3 entries, which a Level 2 device can lack. A device's usual policy is to
-/// ignore an entry it doesn't know (6.2.7).
-fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
+/// The page device entries that ask the output device to separate a page into `inks`, named as
+/// `colorants` has them (PostScript Language Reference, third edition, 6.2.5): a CMYK device with
+/// separations, the spot inks it also has, and the inks it makes plates of, in the order listed.
+/// All but `Separations` are LanguageLevel 3 entries, which a Level 2 device can lack. A device's
+/// usual policy is to ignore an entry it doesn't know (6.2.7).
+fn separation_request(colorants: &Colorants, inks: &[DeviceInk]) -> String {
     let names = |shown: &dyn Fn(&DeviceInk) -> bool| {
-        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(doc)).collect();
+        let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(colorants)).collect();
         // One name a line: a page can have many inks, and DSC lines are short.
         names.join("\n")
     };
@@ -115,7 +116,7 @@ fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
 /// third edition, 7.4.6); a colorant without one takes Black's. `negative` inverts the tones. The
 /// screens of spot inks and the default one need a transfer function of their own; a positive
 /// process ink keeps the device's.
-fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
+fn halftone(colorants: &Colorants, inks: &[DeviceInk], negative: bool) -> String {
     let screen = |i: &DeviceInk, spot: bool| {
         let transfer = match (negative, spot) {
             (true, _) => " /TransferFunction {1 exch sub}",
@@ -126,7 +127,7 @@ fn halftone(doc: &Document, inks: &[DeviceInk], negative: bool) -> String {
     };
     let mut s = String::from("<< /HalftoneType 5\n");
     for i in inks {
-        let _ = writeln!(s, "{} {}", i.colorant(doc), screen(i, i.spot));
+        let _ = writeln!(s, "{} {}", i.colorant(colorants), screen(i, i.spot));
     }
     if let Some(i) = inks.iter().find(|i| i.name == "Black").or(inks.first()) {
         let _ = writeln!(s, "/Default {}", screen(i, true));
@@ -244,12 +245,13 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         let _ = writeln!(s, "%%PlateColor: {}", name.replace(['\r', '\n'], " "));
     }
     s.push_str("%%BeginPageSetup\n");
-    let request = if in_rip { separation_request(p.doc, inks) } else { String::new() };
+    let colorants = Colorants::new(p.doc);
+    let request = if in_rip { separation_request(&colorants, inks) } else { String::new() };
     let _ = writeln!(s, "/setpagedevice where {{pop << /PageSize [{} {}]{request} >> setpagedevice}} if", ps::num(w), ps::num(h));
     s.push_str(&page_fonts);
     s.push_str("%%EndPageSetup\nVCdict begin\nq\n");
     if in_rip {
-        s.push_str(&halftone(p.doc, inks, p.negative));
+        s.push_str(&halftone(&colorants, inks, p.negative));
         if p.negative {
             // The clear ink of paper, black on every plate once the tones are inverted.
             let _ = writeln!(s, "{{1 exch sub}} settransfer [/Separation /All /DeviceCMYK {{dup dup dup}}] setcolorspace 0 setcolor");
@@ -285,6 +287,8 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
         s.push_str(&art.body);
         s.push_str("Q\n");
     }
+    let mut art = art;
+    art.warnings.extend(colorants.shortened_warnings(inks.iter().filter(|i| i.spot).map(|i| i.name.as_str())));
     let mut found = vec![art];
     if let Some(marks) = marks {
         // The marks' spot colour spaces are defined after the art is drawn: names may be reused.
