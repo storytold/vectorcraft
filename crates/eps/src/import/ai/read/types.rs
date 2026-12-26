@@ -184,6 +184,9 @@ pub(crate) struct GState {
     pub(super) isolate: bool,
     pub(super) knockout: Knockout,
     pub(super) knockout_shape: bool,
+    /// How many texts that were never updated the art was in where the transparency (`Xy`) was set last: in the art of
+    /// more of them, it is carried over from before the innermost one ([`Reader::note_carried_look`]).
+    pub(super) set_in: usize,
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
@@ -232,6 +235,7 @@ impl Default for GState {
             isolate: false,
             knockout: Knockout::Off,
             knockout_shape: false,
+            set_in: 0,
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
@@ -338,6 +342,11 @@ pub(super) struct AddedParts {
     pub(super) last: NodeId,
     /// The transparency that each has without the container's.
     pub(super) own: Vec<PartState>,
+    /// Where they were all painted with one transparency, which what is written after the container takes the place of: how
+    /// many objects are looked at to give them another.
+    pub(super) painted: Option<usize>,
+    /// The entry that each had in [`Reader::type_looks`].
+    pub(super) looks: Vec<Option<PartState>>,
     /// Do they have the container's transparency?
     pub(super) set: bool,
     /// Does any have an opacity mask without the container's?
@@ -384,6 +393,8 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// An opacity mask's art: the warnings about it ([`Reader::warn_once_shown`]).
+    pub(super) notes: Vec<&'static str>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<ObjectState>,
 }

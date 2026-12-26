@@ -99,7 +99,7 @@ impl Reader<'_> {
             let (before, gs) = (&f.gs, &mut self.gs);
             gs.take_paint(before);
             (gs.opacity, gs.blend, gs.isolate) = (before.opacity, before.blend, before.isolate);
-            (gs.knockout, gs.knockout_shape) = (before.knockout, before.knockout_shape);
+            (gs.knockout, gs.knockout_shape, gs.set_in) = (before.knockout, before.knockout_shape, before.set_in);
             // The frame says whether the object shows ([`Self::shown`]).
             gs.hidden = before.hidden;
             (self.pending_unread_fill, self.pending_unread_stroke) = (f.pending_unread_fill, f.pending_unread_stroke);
@@ -107,6 +107,20 @@ impl Reader<'_> {
         self.open(Kind::LegacyText, hidden)?;
         self.gs.hidden = false;
         Ok(())
+    }
+
+    /// How many such texts is the art being read in the art of?
+    pub(super) fn legacy_texts(&self) -> usize {
+        self.frames.iter().filter(|f| matches!(f.kind, Kind::LegacyText)).count()
+    }
+
+    /// The clipping path or clipping text object `id` was painted with a transparency set in `set_in` such texts
+    /// ([`GState::set_in`](super::types::GState::set_in)). One carried over from before the innermost of those that it is
+    /// in is kept: what is written after a text that it was carried into takes its place ([`Self::legacy_text`]).
+    pub(super) fn note_carried_look(&mut self, id: NodeId, set_in: usize) {
+        if set_in < self.legacy_texts() {
+            self.carried_looks.insert(id, set_in);
+        }
     }
 
     /// `X+`: the art ends, and stays with its dictionary until that closes. What follows on the
@@ -186,15 +200,16 @@ impl Reader<'_> {
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
         }
+        let around = self.legacy_texts();
         // What follows is looked for by these ids ([`Self::transparency`], [`Self::art_dictionary`]).
         self.legacy_clip = match art.as_slice() {
-            // One with a transparency of its own keeps it. A path's knockout group setting draws nothing.
-            [n] if !clips.is_empty()
-                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_))
-                && n.opacity == 1.0
-                && n.blend == BlendMode::Normal =>
-            {
-                Some(n.id)
+            // One with a transparency of its own keeps it, unless it is type that is a whole compound path: another compound
+            // path takes the one written after it too. A path's knockout group setting draws nothing.
+            [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Text(_)) => {
+                let look = (n.opacity, n.blend, n.knockout_shape);
+                let inherited = self.carried_looks.get(&n.id).is_some_and(|set_in| *set_in <= around);
+                let takes_it = inherited || look == (1.0, BlendMode::Normal, false) || self.type_compounds.contains(&n.id);
+                takes_it.then_some(n.id)
             }
             _ => None,
         };

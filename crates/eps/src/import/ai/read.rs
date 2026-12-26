@@ -1173,12 +1173,25 @@ struct Reader<'a> {
     /// The frames of type in linked areas used as a mask, each with its thread's first frame: they
     /// are one clipping path ([`Self::group_linked_type`]).
     linked_clips: HashMap<NodeId, NodeId>,
+    /// The transparency that each legacy text object in a compound path was painted with, or was given after the text that
+    /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a
+    /// group, the group's ([`Self::group_masked`]).
+    type_looks: HashMap<NodeId, types::PartState>,
+    /// The groups made for a second opacity mask of such a text object ([`Self::group_masked`]): each stands for the type in
+    /// it, also once it has a transparency from a container.
+    masked_types: HashSet<NodeId>,
+    /// The legacy text objects that are a whole compound clipping path each ([`Self::type_compound`]).
+    type_compounds: HashSet<NodeId>,
+    /// The clipping paths and clipping text objects in text that was never updated that were painted with a transparency
+    /// carried over from before it, and how many such texts it was set in ([`Self::note_carried_look`]).
+    carried_looks: HashMap<NodeId, usize>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
     /// doesn't clip, the type and the path's fill.
     type_paints: HashMap<NodeId, containers::TypePaint>,
-    /// The paths of each compound path that is a group with type that doesn't clip, by the group's id, while no
-    /// transparency was written after it ([`Self::replace_paths_transparency`]).
+    /// The paths of each compound path that is a group with type that doesn't clip, and the type painted
+    /// with their transparency, by the group's id, while no transparency was written after it
+    /// ([`Self::replace_paths_transparency`]).
     paths_beside_type: HashMap<NodeId, containers::PathStates>,
     /// The entry of `paths_beside_type` that the transparency written last took out, with its group.
     paths_undo: Option<(NodeId, containers::PathStates)>,
@@ -1554,6 +1567,10 @@ impl<'a> Reader<'a> {
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
+            type_looks: HashMap::new(),
+            masked_types: HashSet::new(),
+            type_compounds: HashSet::new(),
+            carried_looks: HashMap::new(),
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),
             paths_undo: None,

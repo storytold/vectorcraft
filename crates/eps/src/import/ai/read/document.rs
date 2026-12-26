@@ -1423,6 +1423,9 @@ impl<'a> Reader<'a> {
                         self.unreadable(what, false);
                     }
                 }
+                for &note in mask.notes.iter().filter(|_| enabled) {
+                    self.warn_once_shown(note);
+                }
             } else if enabled {
                 self.unreadable("opacity masks without readable art", false);
             }
