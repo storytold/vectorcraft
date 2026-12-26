@@ -26853,7 +26853,8 @@ strokes, dashes and effects scale and stretch with the pattern. Brushed strokes 
 strokes, at the scaled weight; type's become outlines where the pattern is stretched or slanted. In a pattern that is
 stretched more in one direction, raster effects such as Drop Shadow in the tiles scale by the geometric mean of the two
 scales, and so do brushed strokes and, when the envelope has effects of its own, strokes with a gradient along or across
-them. The strokes and pattern
+them. A geometry effect on a group in a tile, such as Transform, also scales by that mean, and applies to the group after
+it bends. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless

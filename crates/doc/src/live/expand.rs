@@ -2149,11 +2149,12 @@ impl TileWork {
     /// them. Evaluating the art paid for the first. The live art in the others, distorted Repeaters
     /// ([`with_distorted_repeater_work`]) included, is charged as if each were evaluated. The
     /// `objects` of each copy ([`Node::count`]) are charged with the finished art, so they are not
-    /// charged here, and there must be room for them.
-    pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, objects: impl FnOnce() -> usize, copies: usize) -> bool {
+    /// charged here, and there must be room for them. That leaves out opacity masks, so the `masked`
+    /// objects that evaluating added to the masks of each copy are charged.
+    pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, objects: usize, masked: usize, copies: usize) -> bool {
         if let (Some(before), Some(left)) = (self.generated, generation_left()) {
-            let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1));
-            if more.saturating_add(objects().saturating_mul(copies)) > left {
+            let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1)).saturating_add(masked.saturating_mul(copies));
+            if more.saturating_add(objects.saturating_mul(copies)) > left {
                 PlacementBudget::refuse();
                 GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
                 return false;

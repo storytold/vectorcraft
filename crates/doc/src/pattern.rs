@@ -558,8 +558,11 @@ impl PatternDef {
             return None;
         }
         let art = self.art.iter().map(|a| art(a).map(Arc::new)).collect::<Option<Vec<_>>>()?;
-        let added = size(&art, Node::count_with_masks).saturating_sub(stored);
-        let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), || size(&art, Node::count), offsets.len());
+        let evaluated = size(&art, Node::count_with_masks);
+        let added = evaluated.saturating_sub(stored);
+        let objects = size(&art, Node::count);
+        let masked = evaluated.saturating_sub(objects).saturating_sub(stored.saturating_sub(size(&self.art, Node::count)));
+        let work_fits = work.reserve_copies(|| size(&art, crate::live::placement_size), objects, masked, offsets.len());
         let fits = work_fits && reserve(added.saturating_mul(offsets.len()));
         fits.then(|| self.place_tiles(&art, &offsets, paint_xf, scaling.into()))
     }
@@ -6763,6 +6766,18 @@ mod tests {
             with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
         };
         assert_eq!((uncharged(12), uncharged(11)), ((Some(4), Some(12)), (None, Some(11))));
+        // Evaluating the art gives it a mask of 3 objects, which the finished art's charge leaves out:
+        // each tile is one object and those 3.
+        let masked = |budget: usize| {
+            let evaluate = |a: &Node| {
+                let mask = Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]);
+                let mut n = a.clone();
+                n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(mask, true)));
+                Some(n)
+            };
+            with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
+        };
+        assert_eq!((masked(16), masked(15)), ((Some(4), Some(4)), (None, Some(15))));
     }
 
     /// The paint that stands in for a pattern is the first one its art shows; art that paints
