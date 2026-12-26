@@ -6474,6 +6474,16 @@ effect	Points	წერტილები
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	ეს სახელი აქვს შრიფტს, რომელიც შრიფტების საცავის გარეთ არის დაინსტალირებული. ამ შრიფტის დასაინსტალირებლად მოაცილეთ ის სისტემის შრიფტების ხელსაწყოებით.
 	Sample Text	ნიმუშის ტექსტი
 @id	fontsBrowse.script	დამწერლობა
+	Browse	არჩევა
+	Category	კატეგორია
+	Install	ინსტალაცია
+	Installed	დაინსტალირებულია
+@id	fontsBrowse.tabInstalled	დაინსტალირებული
+	Source	წყარო
+	Sample	ნიმუში
+@id	fontsPanel.display	სასათაურო
+@id	fontPicker.scriptFilter	დამწერლობა
+@id	fontPicker.classScript	კალიგრაფიული
 	Search fonts	შრიფტების ძიება
 	Search installed fonts	დაინსტალირებული შრიფტების ძიება
 	Selected text	მონიშნული ტექსტი

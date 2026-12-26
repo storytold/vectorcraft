@@ -16,6 +16,7 @@ use craft_geom::{Affine, Point, Rect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::live::{nodes_bounds_alike, nodes_bounds_with};
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
@@ -321,8 +322,8 @@ struct OverlapOptions {
 /// patterns (`document.patch`): a new one with its swatch, the tile the art's bounds unless given;
 /// an existing one with what's given replaced, its other options kept. A tile given is the
 /// caller's, so Size Tile to Art turns off; without one, a tile sized to the art refits. The ruler
-/// guides in `art` are left out. `sized`: the document whose symbols give the inline graphics in
-/// `art` their sizes, when not `d` ([`super::inline::symbols_sized`]).
+/// guides in `art` are left out. `sized`: the document whose symbols give the inline graphics and
+/// symbol instances in `art` their sizes, when not `d` ([`super::inline::symbols_sized`]).
 pub(crate) fn set_pattern(
     d: &mut Document,
     name: &str,
@@ -343,7 +344,7 @@ pub(crate) fn set_pattern(
         // Art from a client holds type without its layout, which the tile's size below needs.
         super::typecmd::refresh_bounds_in(sized.unwrap_or(d), n);
     }
-    let set = |def: &mut PatternDef| {
+    let set = |def: &mut PatternDef, doc: &Document| {
         def.tile_type = options.tile_type.unwrap_or(def.tile_type);
         if let Some(overlap) = &options.overlap {
             def.overlap.right_in_front = overlap.right_in_front.unwrap_or(def.overlap.right_in_front);
@@ -357,16 +358,22 @@ pub(crate) fn set_pattern(
                 def.tile = tile;
                 def.size_tile_to_art = false;
             }
-            None if def.size_tile_to_art => def.fit_tile_to_art(),
+            None if def.size_tile_to_art => def.fit_tile_to_art(doc),
             None => {}
         }
     };
-    match d.pattern_mut(name) {
-        Some(def) => {
+    match d.pattern(name).cloned() {
+        Some(mut def) => {
             if let Some(art) = art {
                 def.art = art;
+            } else if let Some(sized) = sized {
+                // The type in the stored art shows its inline symbols at the sizes they had before.
+                sized.resolve_trees_inline_art_with(&mut def.art, &mut super::typecmd::refresh_bounds);
             }
-            set(def);
+            set(&mut def, sized.unwrap_or(d));
+            if let Some(old) = d.pattern_mut(name) {
+                *old = def;
+            }
         }
         None => {
             if name.trim().is_empty() {
@@ -375,8 +382,14 @@ pub(crate) fn set_pattern(
             if d.swatch_name_taken(name) {
                 return Err(format!("a swatch is named `{name}` already"));
             }
-            let mut def = PatternDef::new(name, art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?);
-            set(&mut def);
+            let art = art.ok_or_else(|| format!("new pattern `{name}` needs its art"))?;
+            let def = {
+                let measured = sized.unwrap_or(d);
+                // `set` puts in a tile that is given, so the art is not measured for it.
+                let mut def = if tile.is_some() { PatternDef::new(name, art) } else { PatternDef::sized_to_art(name, art, measured) };
+                set(&mut def, measured);
+                def
+            };
             add_pattern(d, def);
         }
     }
@@ -464,7 +477,7 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let src: Vec<Arc<Node>> = roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect();
         let art: Vec<Arc<Node>> = copies(d, &src).into_iter().map(Arc::new).collect();
-        let mut def = PatternDef::new(&name, art);
+        let mut def = PatternDef::sized_to_art(&name, art, d);
         def.tile_type = tt;
         let c = def.tile.center();
         def.tile = Rect::from_center_size(c, (w.unwrap_or(def.tile.width()).max(1e-3), h.unwrap_or(def.tile.height()).max(1e-3)));
@@ -529,10 +542,13 @@ pub(crate) fn pattern_done(s: &mut Session, _: &Value) -> Result<Value> {
 /// (resizing the tile to the art when the pattern does so) → the pattern's name.
 pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<String> {
     let (pe, art) = leave_edit(d, sel)?;
-    if let Some(def) = d.pattern_mut(&pe.pattern) {
+    if let Some(mut def) = d.pattern(&pe.pattern).cloned() {
         def.art = art;
         if def.size_tile_to_art {
-            def.fit_tile_to_art();
+            def.fit_tile_to_art(d);
+        }
+        if let Some(old) = d.pattern_mut(&pe.pattern) {
+            *old = def;
         }
     }
     Ok(pe.pattern)
@@ -559,14 +575,14 @@ fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("art painted with `{name}` can't be its tile")));
     }
     let mut next = def.clone();
-    next.tile = match (marked, vectorcraft_doc::live::nodes_bounds(&def.art), vectorcraft_doc::live::nodes_bounds(&src)) {
-        (Some(tile), ..) => tile,
-        (None, Some(was), Some(now)) => def.tile + (now.origin() - was.origin()),
-        (None, ..) => def.tile,
+    next.tile = match (marked, nodes_bounds_alike([&def.art, &src], d)) {
+        (Some(tile), _) => tile,
+        (None, [Some(was), Some(now)]) => def.tile + (now.origin() - was.origin()),
+        (None, _) => def.tile,
     };
     next.art = src.clone();
     if next.size_tile_to_art {
-        next.fit_tile_to_art();
+        next.fit_tile_to_art(d);
     }
     let tile = next.tile;
     // Copies made from the same next id are equal when the art matches the tile art.
@@ -621,7 +637,7 @@ fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let unpainted = vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0);
     let marker = Node::path(NodeId(0), craft_geom::shapes::rectangle(def.tile), unpainted);
     let mut art = Node::group(NodeId(0), std::iter::once(Arc::new(marker)).chain(def.art.iter().cloned()).collect());
-    if let Some(r) = art.geometric_bounds_with(&d.symbol_boxes()) {
+    if let Some(r) = art.children().and_then(|members| nodes_bounds_with(members, d)) {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
@@ -831,7 +847,7 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
         def.name = name.clone();
         def.art = copies(d, &art).into_iter().map(Arc::new).collect();
         if def.size_tile_to_art {
-            def.fit_tile_to_art();
+            def.fit_tile_to_art(d);
         }
         add_pattern(d, def);
         Ok(name)
@@ -897,7 +913,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     let out_name = new_name.clone().unwrap_or(name.clone());
     // While editing, the tile art is the edit layer's.
     let live_art = |d: &Document| edit_layer.and_then(|l| edited_tile_art(d, l));
-    let apply = |def: &mut PatternDef, live_art: Option<Vec<Arc<Node>>>| {
+    let apply = |def: &mut PatternDef, d: &Document| {
         def.tile_type = tt;
         def.overlap = overlap;
         if let Some(v) = num("hSpacing") {
@@ -926,8 +942,8 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if def.size_tile_to_art {
             let saved = std::mem::take(&mut def.art);
-            def.art = live_art.unwrap_or_else(|| saved.clone());
-            def.fit_tile_to_art();
+            def.art = live_art(d).unwrap_or_else(|| saved.clone());
+            def.fit_tile_to_art(d);
             def.art = saved;
         } else if num("width").is_some() || num("height").is_some() {
             let c = def.tile.center();
@@ -936,14 +952,16 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Options that change nothing leave the document and its undo history as they are.
     let mut next = cur.clone();
-    apply(&mut next, live_art(&s.doc()?.doc));
+    apply(&mut next, &s.doc()?.doc);
     if next == cur && new_name.is_none() {
         return Ok(json!({ "name": out_name }));
     }
     s.edit("Pattern Options", |d, _| {
-        let live = live_art(d);
-        let def = d.pattern_mut(&name).ok_or_else(|| EngineError::Other("pattern missing".into()))?;
-        apply(def, live);
+        let missing = || EngineError::Other("pattern missing".into());
+        let mut next = d.pattern(&name).cloned().ok_or_else(missing)?;
+        apply(&mut next, d);
+        let def = d.pattern_mut(&name).ok_or_else(missing)?;
+        *def = next;
         if let Some(nn) = &new_name {
             def.name = nn.clone();
             rename_pattern_uses(d, &name, nn);
@@ -969,7 +987,7 @@ fn moving_tile_art(d: &Document) -> Option<(String, Vec<Arc<Node>>)> {
 /// Before a move: the bounds of the tile art for [`move_tile_with_art`], `None` unless `d` edits a
 /// pattern with Move Tile with Art on.
 pub(crate) fn tile_art_bounds(d: &Document) -> Option<Rect> {
-    moving_tile_art(d).and_then(|(_, art)| vectorcraft_doc::live::nodes_bounds(&art))
+    moving_tile_art(d).and_then(|(_, art)| nodes_bounds_with(&art, d))
 }
 
 /// Move Tile with Art: after a move of `moved` that takes every object of the tile art (a group
@@ -987,7 +1005,7 @@ pub(crate) fn move_tile_with_art(d: &mut Document, moved: &[NodeId], before: Rec
     if art.is_empty() || !art.iter().all(|c| whole(c, &moved)) {
         return;
     }
-    let Some(after) = vectorcraft_doc::live::nodes_bounds(&art) else { return };
+    let Some(after) = nodes_bounds_with(&art, d) else { return };
     let by = after.origin() - before.origin();
     if (by.x != 0.0 || by.y != 0.0)
         && let Some(def) = d.pattern_mut(&name)
@@ -1423,17 +1441,20 @@ impl<'a> RepeatExpansion<'a> {
     /// the art it draws. The Pathfinder effects of each of these objects stay on its group only for the
     /// faces that its 3D effect builds. `label` starts the error of an expansion past the limit.
     pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
-        self.expand_nested_at(d, art, false, label)?;
+        let solid = holds_repeat(art) && vectorcraft_render::effects::in_faces(d, art.id);
+        self.expand_nested_at(d, art, (false, solid), label)?;
         vectorcraft_render::effects::settle_object_pieces(d, art, false);
         Ok(())
     }
 
-    /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`. The
-    /// copies have new ids, so the document does not tell their place.
-    fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, clipping: bool, label: &str) -> Result<()> {
+    /// [`Self::expand_nested`] of `art`, which is a clipping path or in one with `clipping`, and which
+    /// a 3D effect around it builds faces from with `solid`. The copies have new ids, so the document
+    /// does not tell their place.
+    fn expand_nested_at(&mut self, d: &mut Document, art: &mut Node, (clipping, solid): (bool, bool), label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
+        let builds = !clipping && (solid || vectorcraft_render::effects::builds_faces(d, art));
         // The gradients of a group's own paint fit that larger box too.
         if let Some(pinned) = vectorcraft_render::effects::pinned_container_appearance(d, art) {
             art.appearance = pinned.into();
@@ -1450,7 +1471,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, clipping, |d, n| {
+                *art = super::live::envelope_art(d, art, (clipping, solid), |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -1458,12 +1479,13 @@ impl<'a> RepeatExpansion<'a> {
             _ => {}
         }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            self.expand_nested_at(d, Arc::make_mut(&mut mask.art), false, label)?;
+            self.expand_nested_at(d, Arc::make_mut(&mut mask.art), (false, false), label)?;
         }
         // The art that a clip group clips is in no clipping path, as in `settle_object_pieces`.
         let clips = art.clips();
         for (index, child) in art.children_mut().into_iter().flatten().enumerate() {
-            self.expand_nested_at(d, Arc::make_mut(child), if clips { index == 0 } else { clipping }, label)?;
+            let clipping = if clips { index == 0 } else { clipping };
+            self.expand_nested_at(d, Arc::make_mut(child), (clipping, builds && !clipping), label)?;
         }
         Ok(())
     }
@@ -1647,23 +1669,13 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod expansion_tests {
     use super::*;
-    use craft_geom::{Affine, PathData, SubPath, shapes};
+    use craft_geom::{Affine, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::node::OpacityMask;
     use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
     use vectorcraft_doc::{Appearance, Symbol};
 
-    fn sampled_instance(doc: &mut Document) -> Node {
-        let art = Node::path(
-            doc.alloc_id(),
-            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
-            Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
-        );
-        doc.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
-        let mut inst = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
-        inst.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
-        inst
-    }
+    include!("../tests/support/cmd/patterncmds/expansion_tests.rs");
 
     #[test]
     fn a_tracked_sampled_instance_follows_its_materialized_root() {
@@ -1675,123 +1687,6 @@ mod expansion_tests {
         assert!(matches!(inst.kind, NodeKind::Path { .. }));
         assert_ne!(inst.id, original);
         assert_eq!(tracked[&original], inst.id);
-    }
-
-    /// The sampled copies of a repeat in a clipping path add nothing to the region, so they stay
-    /// linked and the region stays the same.
-    #[test]
-    fn sampled_copies_in_a_clipping_path_stay_linked() {
-        use craft_geom::Shape;
-
-        for command in ["object.repeat.expand", "object.expand"] {
-            let mut s = Session::new();
-            s.execute("file.new", &json!({})).unwrap();
-            let (holder, id) = s
-                .edit("Add clipping repeat", |doc, sel| {
-                    let sampled = sampled_instance(doc);
-                    let path = |doc: &mut Document, x| {
-                        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default())
-                    };
-                    // The instance's art reaches farther from the mirror axis than the path does.
-                    let source = vec![Arc::new(path(doc, 40.0)), Arc::new(sampled)];
-                    let id = doc.alloc_id();
-                    let repeat = Node::new(id, NodeKind::Repeat(RepeatSpec::mirror(source, 90.0, 0.0)));
-                    let art = path(doc, 0.0);
-                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(repeat), Arc::new(art)]);
-                    group.set_clips(true);
-                    let holder = doc.insert(doc.default_layer(), 0, group)?;
-                    sel.set([holder]);
-                    Ok((holder, id))
-                })
-                .unwrap();
-            let region = |s: &Session| {
-                let clipping = &s.doc().unwrap().doc.node(holder).unwrap().children().unwrap()[0];
-                vectorcraft_render::effects::clip_outline(clipping).expect("the path clips").0.bounding_box()
-            };
-            let before = region(&s);
-            let params = if command == "object.expand" { json!({"stroke": false, "fill": false}) } else { json!({"ids": [id.0]}) };
-            let reply = s.execute(command, &params).unwrap();
-            let mut linked = vec![];
-            s.doc().unwrap().doc.node(id).unwrap().walk(&mut |node| {
-                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
-                    linked.push(node.id.0);
-                }
-            });
-            assert_eq!(linked.len(), 2, "{command}: the instance and its mirrored copy");
-            assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
-            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("clipping path")), "{command}: {reply}");
-            let after = region(&s);
-            assert!((before.x0 - after.x0).abs() < 1e-6 && (before.x1 - after.x1).abs() < 1e-6, "{command}: {before:?} became {after:?}");
-        }
-    }
-
-    /// The sampled copies that stay linked because they are in a clipping path do not keep Expand
-    /// from baking the effects there, and the reply lists the copies that a Transform effect makes
-    /// of them too. A copy in perspective keeps the effects around it live.
-    #[test]
-    fn effects_in_a_clipping_path_are_baked_beside_sampled_copies() {
-        use craft_geom::Shape;
-        use vectorcraft_doc::Effect;
-
-        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
-        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
-        let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 150, "copies": 1}), visible: true };
-        for (how, on_path, on_group, projected, copies) in [
-            ("on a path", vec![offset], vec![], false, 2),
-            ("on the group", vec![], vec![shadow.clone()], false, 2),
-            ("copying the group", vec![], vec![shadow.clone(), transform], false, 4),
-            ("beside a copy in perspective", vec![], vec![shadow], true, 2),
-        ] {
-            let mut s = Session::new();
-            s.execute("file.new", &json!({})).unwrap();
-            let holder = s
-                .edit("Add clipping group", |doc, sel| {
-                    let mut sampled = sampled_instance(doc);
-                    if projected {
-                        sampled.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
-                            projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
-                            ..Default::default()
-                        }));
-                    }
-                    let path = |doc: &mut Document, x| {
-                        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default())
-                    };
-                    let source = vec![Arc::new(path(doc, 40.0)), Arc::new(sampled)];
-                    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(source, 90.0, 0.0)));
-                    let mut sibling = path(doc, 100.0);
-                    sibling.appearance.effects = on_path;
-                    let mut clipping = Node::group(doc.alloc_id(), vec![Arc::new(repeat), Arc::new(sibling)]);
-                    clipping.appearance.effects = on_group;
-                    let art = path(doc, 0.0);
-                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clipping), Arc::new(art)]);
-                    group.set_clips(true);
-                    let holder = doc.insert(doc.default_layer(), 0, group)?;
-                    sel.set([holder]);
-                    Ok(holder)
-                })
-                .unwrap();
-            let clipping = |s: &Session| s.doc().unwrap().doc.node(holder).unwrap().children().unwrap()[0].clone();
-            let region = |s: &Session| vectorcraft_render::effects::clip_outline(&clipping(s)).expect("the paths clip").0.bounding_box();
-            let before = region(&s);
-            let reply = s.execute("object.expand", &json!({"stroke": false, "fill": false})).unwrap();
-            let mut linked = HashSet::new();
-            let (mut instances, mut effects) = (0, 0);
-            clipping(&s).walk(&mut |node| {
-                effects += node.appearance.effects.len();
-                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
-                    instances += 1;
-                    linked.insert(node.id.0);
-                }
-            });
-            assert_eq!(effects, usize::from(projected), "{how}");
-            assert_eq!((instances, linked.len()), (copies, copies), "{how}: each copy has an id of its own");
-            let reported: Vec<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
-            assert_eq!(reported.len(), copies, "{how}: {reply}");
-            assert_eq!(reported.into_iter().collect::<HashSet<_>>(), linked, "{how}");
-            let after = region(&s);
-            let same = [(before.x0, after.x0), (before.y0, after.y0), (before.x1, after.x1), (before.y1, after.y1)];
-            assert!(same.iter().all(|(a, b)| (a - b).abs() < 1e-6), "{how}: {before:?} became {after:?}");
-        }
     }
 
     /// The clipping path of a clip group among the copies keeps its sampled instance, and the art it
@@ -1920,6 +1815,58 @@ mod expansion_tests {
         }
     }
 
+    /// Type that an envelope around a nested Repeat bends becomes one object in its own fill where a 3D
+    /// effect on a group or a Repeat around the envelope builds faces from it, though the document
+    /// does not hold the copies. Without a 3D effect the outline of its characters stays too.
+    #[test]
+    fn a_nested_repeat_leaves_type_one_object_in_a_3d_effect() {
+        let color = |r: f32, g: f32, b: f32| Paint::solid(Color::rgb(r, g, b));
+        for (on_group, on_repeat) in [(false, false), (true, false), (false, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let r = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 60})).unwrap();
+            let mut doc = (*s.doc().unwrap().doc).clone();
+            let mut text = doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().clone();
+            let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+            for run in &mut t.runs {
+                run.style.fill = color(0.0, 0.0, 1.0);
+            }
+            text.appearance = Appearance::basic(color(1.0, 0.0, 0.0), Paint::None, 0.0).into();
+            let look = Appearance::basic(color(0.0, 1.0, 0.0), Paint::None, 0.0);
+            let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            let grid =
+                |doc: &mut Document, source: Node| Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(source)], 2.0, 2.0)));
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(grid(&mut doc, square)), Arc::new(text)],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let envelope = Node::new(doc.alloc_id(), envelope);
+            let extrude = vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: json!({"depth": 20}), visible: true };
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(envelope)]);
+            if on_group {
+                group.appearance.effects.push(extrude.clone());
+            }
+            let mut art = grid(&mut doc, group);
+            if on_repeat {
+                art.appearance.effects.push(extrude);
+            }
+            RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+            assert!(!holds_repeat(&art));
+            let (mut own, mut characters) = (0, 0);
+            art.walk(&mut |n| {
+                let paints = |paint: Paint| n.path_data().is_some() && n.appearance.items.iter().any(|item| *item.paint() == paint);
+                own += usize::from(paints(color(1.0, 0.0, 0.0)));
+                characters += usize::from(paints(color(0.0, 0.0, 1.0)));
+            });
+            assert!(own > 1, "group: {on_group}, repeat: {on_repeat}, {own} copies");
+            assert_eq!(characters, if on_group || on_repeat { 0 } else { own }, "group: {on_group}, repeat: {on_repeat}");
+        }
+    }
+
     /// Each copy of an Objects on Path group in a nested Repeat names its own path and objects.
     #[test]
     fn copies_of_a_nested_repeat_name_their_own_objects() {
@@ -1957,50 +1904,6 @@ mod expansion_tests {
             assert_eq!(inst.isolate, isolate);
             assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
         }
-    }
-
-    #[test]
-    fn expanding_a_repeat_keeps_the_stretched_blends_middle_step() {
-        use vectorcraft_doc::blend::{blend_expand, blend_matches};
-        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-
-        let member_step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
-        let mut s = Session::new();
-        s.execute("file.new", &json!({})).unwrap();
-        let (id, before) = s
-            .edit("Add repeated blend", |doc, sel| {
-                let keys: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
-                    .into_iter()
-                    .map(|points| {
-                        let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
-                        let member = Node::path(doc.alloc_id(), path, Appearance::default_art());
-                        Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(member)]))
-                    })
-                    .collect();
-                let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
-                let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
-                let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
-                blend.transform(Affine::scale_non_uniform(1.0, 4.0), false);
-                let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
-                let before = member_step(children, spec);
-                assert_ne!(before, member_step(children, &plain));
-
-                let repeat = RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
-                let id = doc.alloc_id();
-                doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(repeat)))?;
-                sel.set([id]);
-                Ok((id, before))
-            })
-            .unwrap();
-
-        s.execute("object.repeat.expand", &json!({})).unwrap();
-        let expanded = s.doc().unwrap().doc.node(id).unwrap();
-        // The first grid copy sits at the source position.
-        let copy = &expanded.children().unwrap()[0].children().unwrap()[0];
-        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected an expanded blend copy") };
-        assert_eq!(member_step(children, spec), before);
-        assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id]);
-        assert_eq!(spec.matches[0].members, vec![[Some(children[0].children().unwrap()[0].id), Some(children[1].children().unwrap()[0].id)]]);
     }
 
     #[test]
@@ -2116,8 +2019,10 @@ mod expansion_tests {
         let reply = s.execute(command, &params).unwrap();
         let group = s.doc().unwrap().doc.node(root).unwrap();
         if transform_copies {
-            // The 10 pt square of each of the three sampled copies, offset to 14 pt in the first, and the
-            // Transform copy 150 pt to the right of each.
+            // The Repeater measures each instance by the 20 pt square that stands for a symbol, so its
+            // source is 60 pt wide and its copy fills the 120 pt cell at twice the size. The 10 pt squares,
+            // 20 pt apart, are 20 pt wide and 40 pt apart there. The first is offset by 2 pt to 24 pt, and
+            // the Transform copy of each is 150 pt to its right.
             // The Drop Shadow of the first expands too.
             let mut squares = vec![];
             group.walk(&mut |node| {
@@ -2133,7 +2038,7 @@ mod expansion_tests {
             let first = squares.iter().map(|(x, _)| *x).min().expect("the sampled squares");
             let mut squares: Vec<_> = squares.into_iter().map(|(x, width)| (x - first, width)).collect();
             squares.sort_unstable();
-            assert_eq!(squares, [(0, 14), (22, 10), (42, 10), (150, 14), (172, 10), (192, 10)]);
+            assert_eq!(squares, [(0, 24), (42, 20), (82, 20), (150, 24), (192, 20), (232, 20)]);
             assert!(reply.get("linkedSampledSymbols").is_none(), "{reply}");
             return;
         }
@@ -2156,125 +2061,6 @@ mod expansion_tests {
         assert_eq!(editable, linked.len() * 2, "{command} must expand copies with hidden or absent row effects");
         assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
         assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("fill or stroke effects")), "{command}: {reply}");
-    }
-
-    #[test]
-    fn expand_commands_report_projected_sampled_symbols_in_copied_masks() {
-        for (command, transform_copies) in [("object.repeat.expand", false), ("object.expand", false), ("object.expand", true)] {
-            let mut s = Session::new();
-            s.execute("file.new", &json!({})).unwrap();
-            let (id, source_id, outer_mask_id, placed_count) = s
-                .edit("Add masked repeat", |doc, sel| {
-                    let mut projected = sampled_instance(doc);
-                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
-                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
-                        ..Default::default()
-                    }));
-                    assert!(projected.projection().is_some());
-                    let source_id = projected.id;
-                    let mut outer_mask = projected.clone();
-                    outer_mask.id = doc.alloc_id();
-                    let outer_mask_id = outer_mask.id;
-                    let mut path = doc.symbols[0].art.as_ref().clone();
-                    path.id = doc.alloc_id();
-                    path.extras_mut().mask = Some(Box::new(OpacityMask::new(projected, true)));
-                    let spec = RepeatSpec::mirror(vec![Arc::new(path)], 90.0, 0.0);
-                    let copies = spec.expand(Some(doc));
-                    assert!(!copies.is_empty());
-                    for copy in &copies {
-                        let mask = copy.children().unwrap()[0].extras().mask.as_ref().unwrap();
-                        assert!(mask.art.projection().is_some());
-                        assert!(mask.art.extras().repeater_color.is_some());
-                    }
-                    let id = doc.alloc_id();
-                    let mut repeat = Node::new(id, NodeKind::Repeat(spec));
-                    if !transform_copies {
-                        repeat.extras_mut().mask = Some(Box::new(OpacityMask::new(outer_mask, true)));
-                    }
-                    doc.insert(doc.default_layer(), 0, repeat)?;
-                    sel.set([id]);
-                    Ok((id, source_id, outer_mask_id, copies.len()))
-                })
-                .unwrap();
-            let root = if transform_copies {
-                let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-                s.execute("effect.apply", &json!({"ids":[g], "effect":"distort.transform", "params":{"moveH":150,"copies":1}})).unwrap();
-                NodeId(g)
-            } else {
-                id
-            };
-            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
-            let reply = s.execute(command, &params).unwrap();
-            let doc = &s.doc().unwrap().doc;
-            let expanded = doc.node(root).unwrap();
-            if !transform_copies {
-                assert_eq!(expanded.extras().mask.as_ref().unwrap().art.id, outer_mask_id);
-            }
-            let mut linked = vec![];
-            for child in expanded.children().unwrap() {
-                walk_with_masks(child, &mut |node| {
-                    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
-                        assert_ne!(node.id, source_id);
-                        assert!(node.projection().is_some());
-                        linked.push(node.id.0);
-                    }
-                });
-            }
-            assert!(!linked.is_empty(), "{command} must retain the projected mask art");
-            if transform_copies {
-                assert!(linked.len() > placed_count, "the Transform effect must create more sampled mask copies");
-                let ids: HashSet<_> = linked.iter().copied().collect();
-                assert_eq!(ids.len(), linked.len(), "Transform copies must have distinct mask IDs");
-                let reported: HashSet<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
-                assert_eq!(reported, ids, "{command} must report the final mask IDs");
-            } else {
-                assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
-            }
-            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("perspective")), "{command} answered {reply}");
-        }
-    }
-
-    #[test]
-    fn expand_commands_report_projected_sampled_copies() {
-        for command in ["object.repeat.expand", "object.expand"] {
-            let mut s = Session::new();
-            s.execute("file.new", &json!({})).unwrap();
-            let (id, projection) = s
-                .edit("Add projected repeat", |doc, sel| {
-                    let flat = sampled_instance(doc);
-                    let mut projected = flat.clone();
-                    projected.id = doc.alloc_id();
-                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
-                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
-                        ..Default::default()
-                    }));
-                    let projection = projected.projection().unwrap();
-                    let spec = RepeatSpec::mirror(vec![Arc::new(projected), Arc::new(flat)], 90.0, 0.0);
-                    let id = doc.alloc_id();
-                    doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(spec)))?;
-                    sel.set([id]);
-                    Ok((id, projection))
-                })
-                .unwrap();
-            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
-            let reply = s.execute(command, &params).unwrap();
-            assert_eq!(reply["ids"], json!([id.0]));
-            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("perspective")));
-            let doc = &s.doc().unwrap().doc;
-            let group = doc.node(id).unwrap();
-            let mut linked = vec![];
-            let mut editable = false;
-            let mut original_projection = false;
-            group.walk(&mut |node| {
-                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
-                    linked.push(node.id.0);
-                    original_projection |= node.projection() == Some(projection);
-                }
-                editable |= matches!(node.kind, NodeKind::Path { .. });
-            });
-            assert!(!linked.is_empty() && editable && original_projection);
-            assert_eq!(reply["linkedSampledSymbols"], json!(linked));
-        }
     }
 
     #[test]

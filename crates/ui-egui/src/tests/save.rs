@@ -1591,32 +1591,62 @@ fn close_with_save_takes_the_place_of_a_save_under_way() {
         let (d, path, app) = opened_then_put_back("close-over-save", true);
         let mut app = crate::testing::windowed(app);
         let ctx = app.ui_ctx.clone().unwrap();
-        app.saves.hold_answers = false;
-        app.saves.held_from_thread = false;
+        let copies = command == "file.saveCopy";
+        // The copy's comparison stays pending until the close, however soon its thread answers.
+        app.saves.hold_answers = copies;
+        app.saves.held_from_thread = copies;
         let picker = scripted(&mut app);
-        app.services.write = Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
         let before = std::fs::read(&path).unwrap();
         app.run(command, json!({})).unwrap();
         let asked = picker.requests().len();
         let uid = app.session.active().unwrap().uid;
-        let copies = command == "file.saveCopy";
         if copies {
             picker.answer_saved(&path, None);
             poll(&mut app);
         }
         let compares = io::save::checking(&app, uid);
         app.run("file.close", json!({})).unwrap();
-        let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
-        answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+        // Only the prompt about the changes is read: a whole pass would take the copy's answer first and write it.
+        app.dialogs().unwrap().with(|h| {
+            h.get_mut::<craft::ui::dialog::HostedUnsavedChangesDialog>().expect("Save Changes").set_answer(craft::quit::CloseAnswer::Save);
+            assert!(h.confirm::<craft::ui::dialog::HostedUnsavedChangesDialog>(&ctx));
+        });
+        crate::unsaved::pump(&mut app, &ctx);
         io::save::wait_for_checks(&mut app);
         crate::background::wait_all(&mut app);
         crate::unsaved::pump(&mut app, &ctx);
-        let written = std::fs::read(&path).unwrap() != before;
+        let changed = std::fs::read(&path).unwrap() != before;
         let _ = std::fs::remove_dir_all(d);
         assert_eq!((asked, compares), (1, copies), "{command} is under way");
-        assert!(written, "{command}: the document's own file is written: {}", app.ui.status);
+        assert!(changed, "{command}: the document's own file is written: {}", app.ui.status);
+        assert_eq!(picker.written(), [path], "{command}: only the close's save writes");
         assert!(app.session.documents().is_empty(), "{command}: the document closes: {}", app.ui.status);
     }
+}
+
+/// A held comparison stays pending after the pick that names the document's own file, also when its answer comes with the
+/// pick. The copy is written once the test waits for it.
+#[test]
+fn a_held_comparison_of_a_picked_file_stays_pending_when_it_answers_at_once() {
+    let (d, path, mut app) = opened_then_put_back("compare-picked-at-once", true);
+    io::save::use_inline_watch(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.saves.known_now(uid, std::path::Path::new(&path));
+    assert_eq!(io::save::wait_for_contents(&app), Some(()), "the watcher recorded a digest");
+    put_back(&path, &std::fs::read(&path).unwrap());
+    // The inline watcher compares without a thread.
+    app.saves.held_from_thread = false;
+    let picker = scripted(&mut app);
+    app.run("file.saveCopy", json!({})).unwrap();
+    picker.answer_saved(&path, None);
+    poll(&mut app);
+    let (pending, early) = (io::save::checking(&app, uid), picker.written());
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(pending, "the copy waits for its comparison");
+    assert_eq!(early, Vec::<String>::new(), "nothing is written before the test takes the answer");
+    assert_eq!(picker.written(), [path], "the copy is written after it");
 }
 
 /// Close with Save waits while the save compares the document's file, then closes the document

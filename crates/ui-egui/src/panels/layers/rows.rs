@@ -510,6 +510,8 @@ fn apply_toggle(app: &mut VectorcraftApp, toggle: &LayerToggle<RowId>) {
         return;
     }
     let mut sweep = match toggle.edit.id() {
+        // The lock key pressed during a drag down a column: the drag goes on, and its release records its step.
+        None if app.ui.layers_ui.sweep.as_ref().is_some_and(|sweep| sweep.owns_preview(app)) => return,
         None if matches!(toggle.edit, EditEvent::Set { .. }) => None,
         Some(id) if app.ui.layers_ui.sweep.as_ref().is_some_and(|s| (s.document, s.id, s.column) == (document, id, toggle.column)) => {
             app.ui.layers_ui.sweep.take()

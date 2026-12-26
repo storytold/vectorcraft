@@ -20,6 +20,7 @@ use super::copies::anchor_count;
 use super::meshes::patch_objects;
 use super::paints::{SPREAD, curve_as_stops, writable_gradient};
 use super::{MAX_NEST, Writer, Xy};
+use crate::ai_editing::AiVersion;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
 
@@ -58,7 +59,7 @@ impl Writer<'_> {
         }
         let b = painted_box(bounds)?;
         let freeform = g.freeform_on(b).into_owned();
-        if self.v14 && see_through(&freeform) {
+        if !self.version.holds(15) && see_through(&freeform) {
             return None;
         }
         let geom = GradientGeom { start: b.origin(), end: Point::new(b.x1, b.y1), aspect: 1.0, focal: None };
@@ -86,7 +87,8 @@ impl Writer<'_> {
 
     /// A mesh over box `area` whose points take the colors freeform gradient `g` has there: mixed
     /// in the model its points share, in inks when they differ in a CMYK document, as the canvas
-    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's.
+    /// draws it. Lab colors, which the data's meshes don't hold, are converted to the document's, and so
+    /// are RGB colors in a CMYK document.
     fn freeform_mesh(&self, area: Rect, g: &GradientPaint) -> Option<GradientMesh> {
         let on = g.geom.map_or(area, |at| Rect::from_points(at.start, at.end));
         let area = painted_box(area)?;
@@ -109,8 +111,12 @@ impl Writer<'_> {
         let place = |u: f64, v: f64| Point::new(area.x0 + u * area.width(), area.y0 + v * area.height());
         Some(GradientMesh::from_grid(&steps(area.width()), &steps(area.height()), &place, &|_, _, p| {
             let (color, opacity) = field.sample(p);
-            let lab = matches!(color, Color::Lab { .. });
-            (if lab { cms.convert(&color, model, intent) } else { color }, opacity)
+            let other = match color {
+                Color::Lab { .. } => true,
+                Color::Rgb { .. } => self.doc.color_mode == ColorMode::Cmyk,
+                _ => false,
+            };
+            (if other { cms.convert(&color, model, intent) } else { color }, opacity)
         }))
     }
 
@@ -222,15 +228,15 @@ impl Writer<'_> {
 }
 
 /// Is `n` painted with a freeform gradient or a gradient along or across its stroke, which this
-/// module may write as a group of its own? A freeform gradient that overprints, and in version 14
-/// data (`v14`) one with a see-through point, is always its average color ([`Writer::freeform_kept`]).
-/// One without points of its own gets them on the box it paints, so it may be art there whatever its
-/// stops' opacities.
-pub(super) fn holds_gradient_art(n: &Node, v14: bool) -> bool {
+/// module may write as a group of its own? A freeform gradient that overprints, and in the data of a
+/// `version` before 15 one with a see-through point, is always its average color
+/// ([`Writer::freeform_kept`]). One without points of its own gets them on the box it paints, so it
+/// may be art there whatever its stops' opacities.
+pub(super) fn holds_gradient_art(n: &Node, version: AiVersion) -> bool {
     super::visible_items(n).iter().any(|i| {
         let freeform = matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform
             && !i.overprint()
-            && !(v14 && g.freeform.as_ref().is_some_and(see_through)));
+            && !(!version.holds(15) && g.freeform.as_ref().is_some_and(see_through)));
         freeform || matches!(i, AppearanceItem::Stroke(s) if s.path_gradient().is_some())
     })
 }

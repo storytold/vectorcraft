@@ -2152,7 +2152,7 @@ antiAlias	Sharp	シャープ
 	Hide installed fonts	インストール済みのフォントを隠す
 	The font indexes can't be read: {error}	フォントのインデックスを読み込めません: {error}
 	Install {family}	{family} をインストール
-	Fonts you install from Browse go here, for every Craft app.	「参照」からインストールしたフォントがここに表示され、すべての Craft アプリで使えます。
+	Fonts you install from Browse go here, for every Craft app.	「探す」からインストールしたフォントがここに表示され、すべての Craft アプリで使えます。
 	Installed from {source}	{source} からインストール済み
 	The {source} family of this name is installed. Install offers to replace it.	{source} の同名のファミリーがインストールされています。「インストール」を選ぶと、置き換えるかどうかを確認します。
 	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	フォントストアのフォントはすべての Craft アプリで使えます。システムフォントの追加と削除は、システムのフォント管理ツールで行います。
@@ -2185,6 +2185,17 @@ antiAlias	Sharp	シャープ
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	この名前のフォントが、フォントストアの外でインストールされています。このフォントをインストールするには、システムのフォント管理ツールでそのフォントを削除してください。
 	Sample Text	サンプルテキスト
 @id	fontsBrowse.script	文字体系
+	Category	カテゴリー
+	Install	インストール
+	Installed	インストール済み
+	Source	ソース
+	Sample	サンプル
+@id	fontsPanel.display	ディスプレイ
+@id	fontPicker.scriptFilter	文字体系
+@id	fontPicker.classScript	スクリプト
+@id	fontsBrowse.variable	バリアブル
+@id	fontPicker.formatVariable	バリアブル
+@id	fontsBrowse.tabBrowse	探す
 	Search fonts	フォントを検索
 	Search installed fonts	インストール済みのフォントを検索
 	Selected text	選択したテキスト

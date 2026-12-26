@@ -11,7 +11,7 @@
 	Edge Brightness	가장자리 밝기
 	Smoothness	부드러움
 	About VectorCraft	VectorCraft 정보
-	All Scripts	모든 스크립트
+	All Scripts	모든 문자 체계
 	Anchors:	앵커:
 	Any Kind	모든 종류
 	Font Technology	글꼴 기술
@@ -2175,6 +2175,17 @@ antiAlias	Sharp	날카롭게
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	글꼴 저장소 밖에서 설치된 글꼴이 이 이름을 사용하고 있습니다. 이 글꼴을 설치하려면 시스템의 글꼴 도구로 그 글꼴을 제거하세요.
 	Sample Text	견본 텍스트
 @id	fontsBrowse.script	문자 체계
+	Browse	찾아보기
+	Category	범주
+	Install	설치
+	Installed	설치됨
+	Source	소스
+	Sample	견본
+@id	fontsPanel.display	제목용
+@id	fontPicker.scriptFilter	문자 체계
+@id	fontPicker.classScript	필기체
+@id	fontsBrowse.variable	가변
+@id	fontPicker.formatVariable	가변
 	Search fonts	글꼴 검색
 	Search installed fonts	설치된 글꼴 검색
 	Selected text	선택한 텍스트
