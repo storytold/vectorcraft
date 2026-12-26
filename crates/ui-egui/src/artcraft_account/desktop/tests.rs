@@ -305,6 +305,8 @@ impl Rig {
         address.clone_into(&mut service.address.lock().unwrap());
         let mut config = AccountConfig::new(address);
         config.clock = Arc::new(TestClock::default());
+        // An answer that a test holds back never comes too late, also on a slow computer.
+        config.request_timeout = Duration::from_secs(3600);
         let answers = Arc::clone(&service);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -1028,6 +1030,8 @@ fn an_account_that_left_the_list_during_a_reading_is_replaced_after_it() {
     assert!(rig.app.artcraft_account.read.is_some());
     reply.send(broken()).unwrap();
     rig.until(|rig| rig.app.artcraft_account.shown.as_deref() == Some("user_2") && rig.app.artcraft_account.read.is_none());
+    let pays = rig.app.artcraft_account.login.as_ref().map(|login| login.person.id.as_str());
+    assert_eq!(pays, Some("user_2"));
 }
 
 #[test]

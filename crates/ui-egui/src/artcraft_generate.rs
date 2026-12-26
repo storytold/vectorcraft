@@ -30,8 +30,8 @@ pub use desktop::Runtime;
 pub(crate) use desktop::tests::open_sample;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
-    asks_to_quit, context_replaced, finishing, forbid, forget_description, forget_pictures, hides, leaves_visible, permission, pump, tick, turn_off,
-    unfinished,
+    asks_to_quit, context_replaced, finishing, forbid, forget_description, forget_pictures, hides, leaves_visible, permission, pump, read_again,
+    tick, turn_off, unfinished,
 };
 
 /// The panel's id.

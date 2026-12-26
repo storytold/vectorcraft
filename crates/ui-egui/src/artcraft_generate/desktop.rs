@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime};
 
 use craft::artcraft_account::generate::{
-    Actor, Candidate, Candidates, Folders, Generator, Job, JobId, JobState, Model, NotSent, Permission, Privacy, Quote, Records, Settings, Submitted,
+    Actor, Candidate, Candidates, Folders, Generator, Job, JobId, JobState, Model, NotSent, Permission, Privacy, Quote, Records, Submitted,
 };
 use craft::artcraft_account::{Account as Person, CancelToken, Error, ErrorKind, Secret};
 use craft::artcraft_ui::{
@@ -23,6 +23,7 @@ use craft::ui::runtime::windows::WindowHost;
 use egui::accesskit::{Node, NodeId, Role};
 use egui::{ColorImage, Context, Rect};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::cmd::place::PlaceRead;
 
 use super::place::{Placing, Step};
@@ -47,6 +48,8 @@ const RECORD_PAUSE: Duration = Duration::from_secs(10);
 const LOOKS: u32 = 6;
 /// How far up the window's access tree a control is looked for.
 const DEEPEST: usize = 256;
+/// The largest record the account library accepts.
+const MAX_RECORD: u64 = 256 * 1024;
 
 /// The rows of the list and what the account has saved beside them.
 struct Listing {
@@ -108,7 +111,8 @@ enum News {
     Listed(Result<Listing, Error>, Option<&'static str>),
     Unfinished(Vec<JobId>),
     Models(Result<Vec<Model>, Error>),
-    Priced(Settings, Box<Result<Quote, Error>>),
+    /// The number of the price that was asked for ([`Open::price_asks`]), and the answer.
+    Priced(u64, Box<Result<Quote, Error>>),
     /// What came of a press of Generate, with what goes on with the picture.
     Sent(Box<(Result<Submitted, NotSent>, Following)>),
     Job(Box<Job>),
@@ -227,8 +231,10 @@ struct Open {
     models_read: Asked,
     quote: Option<Quote>,
     price: Price,
-    /// The settings whose price is asked for.
-    pricing: Option<Settings>,
+    /// How many prices were asked for.
+    price_asks: u64,
+    /// The number of the price that is asked for now.
+    pricing: Option<u64>,
     /// The price the person pressed, which is not the price any more.
     price_was: Option<u64>,
     list: Listing,
@@ -520,12 +526,14 @@ fn look_at_start(app: &mut VectorcraftApp, ctx: &Context) {
             Ok(None) => return News::AtStart(String::new(), Left::default()),
             Err(_) => return News::AtStart(String::new(), unread),
         };
-        let list = Records::open(&folders, &Person::new(id.clone(), name)).and_then(|records| records.jobs());
-        let left = list.map_or(unread, |list| Left {
-            unfinished: list.jobs.iter().any(is_unfinished),
-            unsure: list.jobs.iter().any(is_unsure),
-            unread: list.unreadable > 0,
-        });
+        let look = || {
+            let records = Records::open(&folders, &Person::new(id.clone(), name))?;
+            let list = records.jobs()?;
+            // Those whose row the person removed are not in the list.
+            let unfinished = !records.unfinished()?.is_empty();
+            Ok::<_, Error>(Left { unfinished, unsure: list.jobs.iter().any(is_unsure), unread: list.unreadable > 0 })
+        };
+        let left = look().unwrap_or(unread);
         News::AtStart(id, left)
     });
 }
@@ -548,6 +556,11 @@ fn take_left(app: &mut VectorcraftApp, ctx: &Context, id: &str, left: Left) {
         look_later(app, ctx);
     }
     let is_known = app.artcraft_account.account.is_some();
+    // The account's records did not open. Without the key, [`follow_login`] opens them again.
+    let runtime = &mut app.artcraft_generate;
+    if left.unfinished && is_known && runtime.open.is_none() && runtime.trouble.is_some() {
+        runtime.key = None;
+    }
     // The account was opened without the rows that could not be read then. Without ArtCraft, [`resume`] reads the list of
     // unfinished pictures.
     if (is_known || !left.unfinished) && open_of(app, id).is_some_and(|open| open.list.unreadable > 0) {
@@ -657,14 +670,6 @@ fn look_later(app: &mut VectorcraftApp, ctx: &Context) {
 fn tell_not_finished(app: &mut VectorcraftApp, ctx: &Context) {
     if host(app).is_none() {
         tell_when_hidden(app, ctx, tl!("The app could not finish a picture. Turn on ArtCraft in Preferences to see more.").to_owned());
-    }
-}
-
-fn is_unfinished(job: &Job) -> bool {
-    match job.state {
-        JobState::Making { .. } | JobState::Finished { .. } => true,
-        JobState::Ready { .. } | JobState::FileMissing { .. } => job.private != Privacy::Private,
-        _ => false,
     }
 }
 
@@ -884,6 +889,10 @@ fn take_opened(app: &mut VectorcraftApp, ctx: &Context, account: String, opened:
         }
         Err(error) => {
             runtime.trouble = Some(convert::trouble(&error));
+            // The panel shows why and can try again. With the panel closed, a later look opens the records again.
+            if !crate::panel_docking::panel_body_shown(app, ID) {
+                look_later(app, ctx);
+            }
             return;
         }
     };
@@ -896,6 +905,7 @@ fn take_opened(app: &mut VectorcraftApp, ctx: &Context, account: String, opened:
         models_read: Asked::No,
         quote: None,
         price: Price::None,
+        price_asks: 0,
         pricing: None,
         price_was: None,
         list: opened.list,
@@ -970,7 +980,7 @@ fn take_open(app: &mut VectorcraftApp, ctx: &Context, account: &str, news: News)
         }
         News::Unfinished(left) => follow_all(app, ctx, left),
         News::Models(models) => take_models(app, ctx, models),
-        News::Priced(settings, quote) => take_price(app, ctx, &settings, *quote),
+        News::Priced(asked, quote) => take_price(app, ctx, asked, *quote),
         News::Job(job) => take_job(app, ctx, *job),
         News::Retried(id, again, result) => take_retried(app, ctx, &id, again, *result),
         News::Found(id, found) => take_found(app, ctx, &id, found),
@@ -1182,22 +1192,23 @@ fn read_price(app: &mut VectorcraftApp, ctx: &Context) {
         return;
     }
     convert::complete(&mut runtime.draft, &open.models);
-    open.pricing = convert::settings(&runtime.draft, &open.models);
-    let Some(settings) = open.pricing.clone() else {
-        open.price = Price::None;
+    let Some(settings) = convert::settings(&runtime.draft, &open.models) else {
+        (open.pricing, open.price) = (None, Price::None);
         return;
     };
-    open.price = Price::Checking;
+    open.price_asks += 1;
+    let asked = open.price_asks;
+    (open.pricing, open.price) = (Some(asked), Price::Checking);
     let reads = open.reads.clone();
-    start(app, ctx, News::Priced(settings.clone(), Box::new(Err(lost()))), move |_, with, _| {
+    start(app, ctx, News::Priced(asked, Box::new(Err(lost()))), move |_, with, _| {
         let quote = with.generator.quote(&settings, &reads);
-        News::Priced(settings, Box::new(quote))
+        News::Priced(asked, Box::new(quote))
     });
 }
 
-fn take_price(app: &mut VectorcraftApp, ctx: &Context, settings: &Settings, quote: Result<Quote, Error>) {
+fn take_price(app: &mut VectorcraftApp, ctx: &Context, asked: u64, quote: Result<Quote, Error>) {
     let Some(open) = &mut app.artcraft_generate.open else { return };
-    if open.pricing.as_ref() != Some(settings) {
+    if open.pricing != Some(asked) {
         return;
     }
     open.pricing = None;
@@ -1541,9 +1552,10 @@ fn try_again(app: &mut VectorcraftApp, ctx: &Context, id: JobId, again: Again, f
 }
 
 fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Again, result: Result<Job, Error>) {
-    let shown = app.artcraft_generate.front == Front::Job(id.clone()) && panel_shown(app);
+    let at_front = app.artcraft_generate.front == Front::Job(id.clone()) && panel_shown(app);
     let Some(open) = &mut app.artcraft_generate.open else { return };
     open.again.remove(id);
+    let shows_download_error = at_front && open.job(id).is_some_and(|job| matches!(job.state, JobState::Finished { why: Some(_) }));
     match result {
         Ok(job) => {
             open.previews.remove(id);
@@ -1559,7 +1571,7 @@ fn take_retried(app: &mut VectorcraftApp, ctx: &Context, id: &JobId, again: Agai
             match (again, error.kind) {
                 (Again::Private, ErrorKind::RateLimited) => app.status(tl!("ArtCraft is busy. The app tries again to make the picture private.")),
                 (Again::Private, _) => app.status(tl!("The picture could not be made private now.")),
-                (Again::Download, _) if !shown => {
+                (Again::Download, _) if !shows_download_error => {
                     let text = if host(app).is_some() {
                         tl!("The picture could not be downloaded.")
                     } else {
@@ -1669,6 +1681,13 @@ pub(crate) fn permission(app: &VectorcraftApp) -> Option<PermissionShown> {
     Some(convert::permission_shown(open.list.permission.filter(|permission| !convert::is_over(*permission, now))))
 }
 
+/// Reads the list and the permission again for the account page, since another window can have changed them.
+pub(crate) fn read_again(app: &mut VectorcraftApp, ctx: &Context) {
+    if shown_open(app).is_some() {
+        read_rows(app, ctx);
+    }
+}
+
 /// Takes back the permission to send descriptions and stops any unsent request.
 pub(crate) fn forbid(app: &mut VectorcraftApp, ctx: &Context) {
     if shown_open(app).is_none() {
@@ -1691,63 +1710,179 @@ pub(crate) fn forget_description(app: &mut VectorcraftApp) {
 }
 
 /// Removes the descriptions and the picture list of `account` from this computer. The pictures stay, and so do the
-/// records of pictures that are not done. Whether nothing is left. Runs on the thread that signed the account out.
+/// records of pictures that are not done or that another window works on. Whether nothing is left. Runs on the thread that
+/// signed the account out.
 pub(crate) fn forget_pictures(folders: &Folders, account: &str) -> bool {
     let Ok(records) = Records::open(folders, &Person::new(account, "")) else { return false };
-    let erase = || erase_records(&records, &folders.records, account).unwrap_or_else(|error| error.kind() == std::io::ErrorKind::NotFound);
-    let mut erased = erase();
+    let mut kept = BTreeSet::new();
+    let erase = |kept: &mut BTreeSet<JobId>| {
+        let gone = erase_records(&records, &folders.records, account, kept);
+        gone.unwrap_or_else(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let mut erased = erase(&mut kept);
+    let Ok(unfinished) = records.unfinished() else { return false };
     // A record whose file was lost or damaged can still be in memory. Taking its row off the list writes the file, which
     // then goes as well.
     for job in records.jobs().map(|list| list.jobs).unwrap_or_default() {
-        let is_done = !matches!(job.state, JobState::Sending | JobState::Unsure | JobState::Making { .. } | JobState::Finished { .. });
-        if is_done && records.remove(&job.id).is_ok() {
+        let is_done = match job.state {
+            JobState::Sending | JobState::Unsure | JobState::Making { .. } | JobState::Finished { .. } => false,
+            JobState::Failed(_) => !unfinished.contains(&job.id),
+            _ => true,
+        };
+        if is_done && !kept.contains(&job.id) && records.remove(&job.id).is_ok() {
             // One that could not be written stays in memory, and a later try can still write it.
             let is_written = records.job(&job.id).is_ok_and(|job| job.is_none_or(|job| !job.unsaved));
-            erased = erase() && is_written && erased;
+            erased = erase(&mut kept) && is_written && erased;
         }
     }
     erased && records.jobs().is_ok_and(|list| list.jobs.is_empty() && list.unreadable == 0)
 }
 
 /// Takes the rows of `account` that are done off the list and deletes their files, which would keep the descriptions for
-/// weeks. The file of a picture that is not saved yet stays, also when the person took its row off the list. Whether none
-/// of the account's files is left. Each account has a folder of its own in `folder`.
-fn erase_records(records: &Records, folder: &Path, account: &str) -> std::io::Result<bool> {
+/// weeks. The file of a picture that is not saved yet stays, also when the person took its row off the list, and so does
+/// that of a picture another window works on; `kept` gets both. Whether none of the account's files is left. Each account
+/// has a folder of its own in `folder`.
+fn erase_records(records: &Records, folder: &Path, account: &str, kept: &mut BTreeSet<JobId>) -> std::io::Result<bool> {
     let mut gone = true;
+    let account_folder: String = Sha256::digest(account.as_bytes()).iter().take(16).map(|byte| format!("{byte:02x}")).collect();
     for folder in std::fs::read_dir(folder)? {
         let folder = folder?.path();
         if !folder.is_dir() {
             continue;
         }
-        for file in std::fs::read_dir(folder)? {
+        let own_folder = folder.file_name().and_then(|name| name.to_str()) == Some(account_folder.as_str());
+        for file in std::fs::read_dir(&folder)? {
             let file = file?.path();
+            if let Some(id) = file.file_name().and_then(|name| name.to_str()).and_then(staged_job) {
+                gone &= erase_staging(&file, &folder, account, own_folder, &id);
+                continue;
+            }
             let is_json = file.extension().is_some_and(|extension| extension == "json");
             let id = file.file_stem().and_then(|name| name.to_str()).and_then(JobId::parse);
             let Some(id) = id.filter(|_| is_json) else { continue };
-            let read = || std::fs::read(&file).map(|text| serde_json::from_slice::<Value>(&text).unwrap_or_default());
-            let record = match read() {
-                Ok(record) => record,
+            match read_record(&file) {
+                Ok(record) if record["account"] != account => continue,
+                Ok(_) => {}
                 // It can be a record of this account.
                 Err(error) => {
-                    gone &= error.kind() == std::io::ErrorKind::NotFound;
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        kept.insert(id);
+                        gone = false;
+                    }
+                    continue;
+                }
+            }
+            let lock = file.with_extension("lock");
+            let Some(_held) = hold(&lock) else {
+                kept.insert(id);
+                gone = false;
+                continue;
+            };
+            // Another window can have changed or deleted it before the lock was free.
+            let record = match read_record(&file) {
+                Ok(record) if record["account"] != account => continue,
+                Ok(record) => record,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        kept.insert(id);
+                        gone = false;
+                    }
                     continue;
                 }
             };
-            if record["account"] != account {
-                continue;
-            }
-            // Without its record a paid picture could not be downloaded after the next sign-in.
-            if matches!(record["stage"].as_str(), Some("sending" | "started" | "finished")) {
+            // A newer answer in memory can say that a missing picture failed.
+            if record_has_work(&record, || records.unfinished().map_or(true, |left| left.contains(&id))) {
+                kept.insert(id);
                 gone = false;
                 continue;
             }
             let is_off = |record: &Value| record["removed"] == true || record["stage"] == "new_try";
-            // A row that could not be written is off the list in this process alone, so the file has the last word.
-            let off = is_off(&record) || (records.remove(&id).is_ok() && read().is_ok_and(|record| is_off(&record)));
-            gone &= off && std::fs::remove_file(&file).is_ok();
+            if !is_off(&record) && records.remove(&id).is_err() {
+                gone = false;
+                continue;
+            }
+            // The removal can be in memory alone. Lock the folder while checking the file and deleting it.
+            let Some(_change) = hold(&folder.join("change.lock")) else {
+                kept.insert(id);
+                gone = false;
+                continue;
+            };
+            let deleted = match read_record(&file) {
+                Ok(record) if record["account"] == account && is_off(&record) && !record_has_work(&record, || true) => std::fs::remove_file(&file),
+                Ok(_) => {
+                    kept.insert(id);
+                    gone = false;
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            match deleted {
+                Ok(()) => {
+                    // The lock file means nothing without the record.
+                    let _ = std::fs::remove_file(&lock);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    kept.insert(id);
+                    gone = false;
+                }
+            }
         }
     }
     Ok(gone)
+}
+
+/// Reads a record or staging file within the account library's size limit.
+fn read_record(file: &Path) -> std::io::Result<Value> {
+    let bytes = craft_image_codecs::read_bounded(std::fs::File::open(file)?, MAX_RECORD)?;
+    Ok(serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// Whether the file holds a picture that still needs its record.
+fn record_has_work(record: &Value, still_missing: impl FnOnce() -> bool) -> bool {
+    match record["stage"].as_str() {
+        // The person was told of one that could not be made private.
+        Some("saved") => record["private"] != "yes" && record["private"] != "failed",
+        Some("failed") => record["missing_since"].is_i64() && still_missing(),
+        Some("refused" | "new_try") => false,
+        _ => true,
+    }
+}
+
+/// The job named by a staging file from craft_atomic.
+fn staged_job(name: &str) -> Option<JobId> {
+    let (target, writer) = name.strip_prefix('.')?.strip_suffix(".craft_tmp")?.rsplit_once('.')?;
+    let (pid, count) = writer.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    (digits(pid) && digits(count)).then_some(())?;
+    JobId::parse(target.strip_suffix(".json")?)
+}
+
+/// Whether the staging file is gone or belongs to another account.
+fn erase_staging(file: &Path, folder: &Path, account: &str, own_folder: bool, id: &JobId) -> bool {
+    use std::io::ErrorKind::NotFound;
+
+    // Updates hold the change lock. The first write can hold only the job lock.
+    let locks = hold(&folder.join("change.lock")).and_then(|change| hold(&folder.join(format!("{}.lock", id.as_str()))).map(|job| (change, job)));
+    let ours = match read_record(file) {
+        Ok(record) => record["account"].as_str().map(|owner| owner == account),
+        Err(error) if error.kind() == NotFound => return true,
+        Err(_) => return false,
+    };
+    if !ours.unwrap_or(own_folder) {
+        return true;
+    }
+    let Some(_locks) = locks else { return false };
+    match std::fs::remove_file(file) {
+        Ok(()) => true,
+        Err(error) => error.kind() == NotFound,
+    }
+}
+
+/// Tries to take a file lock. `None` if the lock is busy or cannot be opened.
+fn hold(lock: &Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock).ok()?;
+    file.try_lock().is_ok().then_some(file)
 }
 
 /// Closes the panel, which goes with the setting.

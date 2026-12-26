@@ -151,6 +151,16 @@ impl Service {
         files_in(&self.folders().pictures)
     }
 
+    /// The file of the one record, and what it holds.
+    #[track_caller]
+    fn record(&self) -> (PathBuf, Value) {
+        let read = |file: PathBuf| {
+            let record: Value = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+            (record["description"] == DESCRIPTION).then_some((file, record))
+        };
+        files_in(&self.folders().records).into_iter().find_map(read).expect("the record")
+    }
+
     fn note_stages(&self) {
         for file in files_in(&self.folders().records) {
             let record = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -281,6 +291,8 @@ impl SharedSignIn for Kept {
 fn artcraft_at(address: &str, kept: Kept, folders: Option<Folders>) -> ArtCraftHost {
     let mut config = AccountConfig::new(address.to_owned());
     config.clock = Arc::new(TestClock::default());
+    // An answer that a test holds back never comes too late, also on a slow computer.
+    config.request_timeout = Duration::from_secs(3600);
     ArtCraftHost {
         account: ArtCraftAccount::new(config).unwrap(),
         store: Arc::new(kept),
@@ -338,7 +350,22 @@ impl Rig {
         rig.click("Generate for 5 credits");
         rig.click("Send for 5 credits");
         rig.see("Making your picture...");
+        // The panel says so from before ArtCraft answers.
+        rig.until("the row", |rig| !rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs.is_empty());
         (rig, state)
+    }
+
+    /// Ends the work on the picture that [`Self::making`] left waiting for `state`, as the end of the app does.
+    #[track_caller]
+    fn work_ends(&mut self, state: Sender<Reply>) {
+        // The thread has the record from before it asks.
+        self.until("the question", |rig| rig.service.count(JOB) > 0);
+        self.app.artcraft_generate.work.cancel();
+        drop(state);
+        self.until("the end of the work", |rig| finishing(&rig.app) == 0);
+        // The library's thread can still hold the record after the app stopped waiting for it.
+        let lock = std::fs::File::create(self.service.record().0.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
     }
 
     /// One frame of the whole app, `later` seconds after the one before.
@@ -402,11 +429,15 @@ impl Rig {
         self.until(part, |rig| rig.says(part));
     }
 
-    /// The buttons named `name`, in the order they are drawn: one in a dialog comes after what it covers.
+    /// The buttons named `name` that are not scrolled out of view, in the order they are drawn: one in a dialog comes after
+    /// what it covers.
     #[track_caller]
     fn buttons(&mut self, name: &str) -> Vec<(NodeId, Pos2)> {
         let tree = self.settle();
-        let found: Vec<_> = named(&tree).into_iter().filter(|(_, role, label, _)| *role == Role::Button && label == name).collect();
+        let has_height = |node: &egui::accesskit::Node| node.bounds().is_some_and(|bounds| bounds.y1 > bounds.y0);
+        let shown: BTreeSet<_> = tree.nodes.iter().filter(|(_, node)| has_height(node)).map(|(id, _)| *id).collect();
+        let found = named(&tree).into_iter().filter(|(id, role, label, _)| *role == Role::Button && label == name && shown.contains(id));
+        let found: Vec<_> = found.collect();
         assert!(!found.is_empty(), "no button is named `{name}`: {:?}", self.words());
         found.into_iter().map(|(id, _, _, at)| (id, at)).collect()
     }
@@ -414,14 +445,28 @@ impl Rig {
     /// The person's own click on the last button named `name`.
     #[track_caller]
     fn click(&mut self, name: &str) {
-        let at = self.buttons(name).last().unwrap().1;
-        self.click_at(at);
+        self.click_where(&format!("the button `{name}`"), |rig| rig.buttons(name).last().unwrap().1);
     }
 
-    fn click_at(&mut self, at: Pos2) {
-        // Past the moment in which a new button takes no press.
-        self.frame(2.0, vec![Event::PointerMoved(at)]);
-        self.settle();
+    /// The person's own click at the place that `find` gives for `what`, once it holds still under the pointer: news of a
+    /// thread can move a control.
+    #[track_caller]
+    fn click_where(&mut self, what: &str, find: impl Fn(&mut Self) -> Pos2) {
+        let mut at = find(self);
+        for _ in 0..20 {
+            // Past the moment in which a new button takes no press.
+            self.frame(2.0, vec![Event::PointerMoved(at)]);
+            self.settle();
+            let now = find(self);
+            if now == at {
+                return self.press(at);
+            }
+            at = now;
+        }
+        panic!("{what} never held still");
+    }
+
+    fn press(&mut self, at: Pos2) {
         for pressed in [true, false] {
             self.frame(0.05, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
         }
@@ -476,14 +521,24 @@ impl Rig {
     }
 }
 
-/// The controls on screen: the role and the name of each, and where it is.
+/// The controls on screen, in the order they are drawn: the role and the name of each, and where it is.
 fn named(tree: &TreeUpdate) -> Vec<(NodeId, Role, String, Pos2)> {
-    let of = |(id, node): &(NodeId, egui::accesskit::Node)| {
+    let of = |id: NodeId, node: &egui::accesskit::Node| {
         let bounds = node.bounds()?;
         let name = node.label().or_else(|| node.value())?.trim().to_owned();
-        Some((*id, node.role(), name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
+        Some((id, node.role(), name, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5)))
     };
-    tree.nodes.iter().filter_map(of).collect()
+    // The list of the nodes has no order of its own.
+    let nodes: BTreeMap<_, _> = tree.nodes.iter().map(|(id, node)| (*id, node)).collect();
+    let mut next = vec![tree.tree.as_ref().expect("the whole tree").root];
+    let mut found = Vec::new();
+    while let Some(id) = next.pop() {
+        if let Some(node) = nodes.get(&id) {
+            found.extend(of(id, node));
+            next.extend(node.children().iter().rev());
+        }
+    }
+    found
 }
 
 #[test]
@@ -506,8 +561,10 @@ fn one_press_sends_one_request_and_the_saved_picture_is_placed_in_one_step() {
     assert_eq!(rig.service.count(PRIVATE), 1);
     assert!(rig.images().is_empty(), "it is placed only when the person asks");
     let before = rig.undo_steps();
-    let place = rig.buttons("Place")[0].1;
-    rig.click_at(place);
+    // The balance that is read again changes the line above the button.
+    rig.until("the balance", |rig| rig.app.artcraft_account.balance_is_current());
+    rig.see("You have 512 left.");
+    rig.click_where("Place", |rig| rig.buttons("Place")[0].1);
     rig.until("the placed picture", |rig| !rig.images().is_empty());
     assert_eq!(rig.images(), [(Some("Picture.png".to_owned()), true)]);
     assert_eq!(rig.undo_steps(), before + 1);
@@ -522,6 +579,52 @@ fn a_price_that_changed_is_shown_and_nothing_is_sent() {
     rig.click("Send for 5 credits");
     rig.see("Generate for 6 credits");
     assert_eq!(rig.service.count(GENERATE), 0);
+}
+
+/// The settings can change and change back while a price is asked for.
+#[test]
+fn only_the_answer_to_the_last_question_about_the_price_counts() {
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let hold = rig.service.hold(COST);
+    read_price(&mut rig.app, &ctx);
+    let first = rig.app.artcraft_generate.open.as_ref().unwrap().pricing.unwrap();
+    take_price(&mut rig.app, &ctx, first - 1, Err(lost()));
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.pricing == Some(first) && matches!(open.price, Price::Checking));
+    hold.send(rig.service.usual(COST)).unwrap();
+    rig.see("Generate for 5 credits");
+}
+
+/// A paid picture is not left until the next start because its record could not be read once.
+#[test]
+fn records_that_do_not_open_behind_a_closed_panel_are_opened_again() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    rig.settle();
+    let runtime = &mut rig.app.artcraft_generate;
+    (runtime.open, runtime.next_look, runtime.looks) = (None, None, 0);
+    let news = News::Opened(Box::new(Err(lost())));
+    let opening = runtime.opening;
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert!(rig.app.artcraft_generate.next_look.is_some());
+    rig.until("the records", |rig| {
+        rig.frame(RECORD_PAUSE.as_secs_f64(), vec![]);
+        rig.app.artcraft_generate.open.as_ref().is_some_and(|open| open.list.jobs.len() == 1)
+    });
+    assert!(rig.app.artcraft_generate.trouble.is_none());
+}
+
+/// Another window can give or take back the permission meanwhile.
+#[test]
+fn the_account_page_reads_the_permission_again() {
+    let mut rig = Rig::ready();
+    let open = rig.app.artcraft_generate.open.as_ref().unwrap();
+    assert!(open.list.permission.is_none());
+    open.records.allow(Permission::Always, SystemTime::now(), Actor::Person).unwrap();
+    crate::prefs_dialog::open(&mut rig.app, Some(artcraft_account::PAGE));
+    rig.until("the permission", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().list.permission.is_some());
 }
 
 #[test]
@@ -975,6 +1078,25 @@ fn a_second_try_for_a_picture_does_not_replace_the_one_that_runs() {
 }
 
 #[test]
+fn a_failed_download_retry_is_reported_if_the_panel_has_no_error() {
+    let (mut rig, _state) = Rig::making();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let open = rig.app.artcraft_generate.open.as_mut().unwrap();
+    let id = open.list.jobs[0].id.clone();
+    open.list.jobs[0].state = JobState::FileMissing { file: PathBuf::from("picture.png") };
+    assert!(rig.app.artcraft_generate.front == Front::Job(id.clone()) && panel_shown(&rig.app));
+
+    let failed = || Err(Error::new(ErrorKind::Storage, "disk full"));
+    take_retried(&mut rig.app, &ctx, &id, Again::Download, failed());
+    assert_eq!(rig.app.ui.status, "The picture could not be downloaded.");
+
+    rig.app.artcraft_generate.open.as_mut().unwrap().list.jobs[0].state = JobState::Finished { why: Some(SaveProblem::Disk) };
+    rig.app.ui.status.clear();
+    take_retried(&mut rig.app, &ctx, &id, Again::Download, failed());
+    assert!(rig.app.ui.status.is_empty());
+}
+
+#[test]
 fn a_failed_download_retry_for_the_front_picture_is_reported_with_artcraft_off() {
     let (mut rig, _state) = Rig::making();
     let ctx = rig.app.ui_ctx.clone().unwrap();
@@ -1101,8 +1223,11 @@ fn a_dialog_over_the_panel_is_found_and_the_panel_under_it_is_not() {
 #[test]
 fn an_open_menu_of_the_panel_is_not_described() {
     let mut rig = Rig::ready();
-    let shape = named(&rig.settle()).into_iter().find(|(_, role, name, _)| *role == Role::ComboBox && name == "Shape").expect("the Shape menu").3;
-    rig.click_at(shape);
+    let shape = |rig: &mut Rig| {
+        let menu = named(&rig.settle()).into_iter().find(|(_, role, name, _)| *role == Role::ComboBox && name == "Shape");
+        menu.expect("the Shape menu").3
+    };
+    rig.click_where("the Shape menu", shape);
     let rows: Vec<_> = named(&rig.settle()).into_iter().filter(|(_, role, ..)| *role == Role::ListBoxOption).map(|(_, _, name, _)| name).collect();
     assert!(!rows.is_empty(), "the menu is open");
     for name in rows {
@@ -1115,9 +1240,14 @@ fn an_open_menu_of_the_panel_is_not_described() {
 #[test]
 fn a_recent_pictures_more_actions_menu_is_not_described() {
     let (mut rig, _state) = Rig::making();
+    // The row is below the end of the panel, where its button has no height until the form is scrolled away.
+    let form = named(&rig.settle()).into_iter().find(|(_, _, name, _)| name == "Model").expect("the form").3;
+    rig.frame(0.1, vec![Event::PointerMoved(form)]);
+    rig.frame(0.1, vec![craft::ui::testing::pointer::wheel(-400.0)]);
     rig.click("More Actions");
-    let is_open = named(&rig.settle()).iter().any(|(_, role, name, _)| *role == Role::MenuItem && name == "Stop Waiting");
-    assert!(is_open, "the menu is open");
+    let shown = named(&rig.settle());
+    let is_open = shown.iter().any(|(_, role, name, _)| *role == Role::MenuItem && name == "Stop Waiting");
+    assert!(is_open, "the menu is open: {shown:?}");
     assert!(!finds_with_panel_at(&mut rig, Rect::NOTHING, json!({"name": "Stop Waiting", "role": "MenuItem"})));
 }
 
@@ -1527,6 +1657,27 @@ fn a_picture_that_could_not_be_made_private_is_told_of_at_sign_out() {
 }
 
 #[test]
+fn using_another_account_warns_about_a_finished_picture_that_is_still_visible() {
+    let (mut rig, state) = Rig::making();
+    let private = rig.service.hold(PRIVATE);
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.until("the privacy request", |rig| rig.service.count(PRIVATE) == 1);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    read_list(&mut rig.app, &ctx);
+    rig.until("the finished picture", |rig| unfinished(&rig.app) == (false, 1));
+
+    crate::prefs_dialog::open(&mut rig.app, Some(artcraft_account::PAGE));
+    rig.see("Use Another Account...");
+    rig.click("Use Another Account...");
+    assert!(rig.says("Other people may be able to see your new picture until you sign in here again"));
+    assert!(!rig.says("A picture is still being made."));
+    rig.click("Cancel");
+    assert!(!rig.says("Use another ArtCraft account?"));
+    private.send(rig.service.usual(PRIVATE)).unwrap();
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+}
+
+#[test]
 fn a_request_that_went_out_before_artcraft_was_turned_off_is_finished_and_told() {
     let mut rig = Rig::ready();
     let answer = rig.service.hold(GENERATE);
@@ -1610,16 +1761,23 @@ fn a_start_with_artcraft_turned_off_finishes_a_picture_that_was_paid_for() {
     assert!(rig.app.artcraft_account.account.is_none(), "the account page has read nothing");
 }
 
+/// The person took the row off the list, so only the records tell that a picture is left to download.
 #[test]
-fn a_saved_picture_with_failed_privacy_is_unfinished_at_start() {
-    let (rig, _state) = Rig::making();
-    let mut job = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].clone();
-    let file = PathBuf::from("picture.png");
-    job.private = Privacy::Failed;
-    for state in [JobState::Ready { file: file.clone() }, JobState::FileMissing { file }] {
-        job.state = state;
-        assert!(is_unfinished(&job));
-    }
+fn a_start_downloads_a_paid_picture_whose_row_was_removed() {
+    let (mut rig, state) = Rig::making();
+    rig.work_ends(state);
+    let service = Arc::clone(&rig.service);
+    drop(rig);
+    let (file, mut record) = service.record();
+    (record["stage"], record["media"]) = (json!("finished"), json!("needle_media"));
+    (record["private"], record["removed"]) = (json!("yes"), json!(true));
+    std::fs::write(&file, record.to_string()).unwrap();
+    assert!(service.pictures().is_empty());
+
+    let mut rig = Rig::started(service);
+    rig.until("the picture", |rig| rig.service.pictures().len() == 1 && finishing(&rig.app) == 0);
+    assert_eq!(rig.service.count(GENERATE), 1, "it is not made again");
+    assert_eq!(rig.service.record().1["stage"], "saved");
 }
 
 #[test]
@@ -2035,6 +2193,85 @@ fn removing_the_descriptions_at_sign_out_leaves_only_the_picture() {
 }
 
 #[test]
+fn removing_a_row_already_off_the_list_leaves_its_file_while_the_change_lock_is_held() {
+    let service = Service::start();
+    let folders = service.folders();
+    let account = "user_1";
+    let records = Records::open(&folders, &Person::new(account, "mira")).unwrap();
+    let folder = folders.records.join("other");
+    std::fs::create_dir_all(&folder).unwrap();
+    let id = JobId::parse(&"a".repeat(32)).unwrap();
+    let file = folder.join(format!("{}.json", id.as_str()));
+    std::fs::write(&file, json!({"account": account, "stage": "failed", "removed": true}).to_string()).unwrap();
+
+    let held = hold(&folder.join("change.lock")).unwrap();
+    let mut kept = BTreeSet::new();
+    assert!(!erase_records(&records, &folders.records, account, &mut kept).unwrap());
+    assert!(kept.contains(&id) && file.exists());
+    drop(held);
+
+    assert!(erase_records(&records, &folders.records, account, &mut kept).unwrap());
+    assert!(!file.exists());
+}
+
+#[test]
+fn removing_the_descriptions_leaves_records_and_staging_files_over_the_size_limit() {
+    let service = Service::start();
+    let folders = service.folders();
+    let account = "user_1";
+    let records = Records::open(&folders, &Person::new(account, "mira")).unwrap();
+    let folder = folders.records.join("other");
+    std::fs::create_dir_all(&folder).unwrap();
+    let job = "a".repeat(32);
+    let mut bytes = json!({"account": account, "stage": "failed", "removed": true}).to_string().into_bytes();
+    let limit = 256 * 1024;
+    for name in [format!("{job}.json"), format!(".{job}.json.123-0.craft_tmp")] {
+        let file = folder.join(name);
+        bytes.resize(limit + 1, b' ');
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(!erase_records(&records, &folders.records, account, &mut BTreeSet::new()).unwrap());
+        assert!(file.exists());
+
+        std::fs::write(&file, &bytes[..limit]).unwrap();
+        assert!(erase_records(&records, &folders.records, account, &mut BTreeSet::new()).unwrap());
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn removing_the_descriptions_reports_staging_files_while_their_locks_are_held() {
+    let service = Service::start();
+    let folders = service.folders();
+    let account = "user_1";
+    let records = Records::open(&folders, &Person::new(account, "mira")).unwrap();
+    records.allow(Permission::Always, SystemTime::now(), Actor::Person).unwrap();
+    let settings = files_in(&folders.records).into_iter().find(|file| file.ends_with("account.json")).unwrap();
+    let other = folders.records.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let job = "a".repeat(32);
+    let name = format!(".{job}.json.123-0.craft_tmp");
+    let own = settings.with_file_name(&name);
+    let elsewhere = other.join(&name);
+    let unknown = other.join(format!(".{job}.json.123-1.craft_tmp"));
+    let description = json!({"account": account, "description": DESCRIPTION});
+    std::fs::write(&own, "an incomplete record").unwrap();
+    std::fs::write(&unknown, "an incomplete record").unwrap();
+
+    let change = hold(&settings.with_file_name("change.lock")).unwrap();
+    assert!(!forget_pictures(&folders, account));
+    assert!(own.exists());
+    drop(change);
+
+    let writer = hold(&other.join(format!("{job}.lock"))).unwrap();
+    std::fs::write(&elsewhere, description.to_string()).unwrap();
+    assert!(!forget_pictures(&folders, account));
+    assert!(!own.exists() && elsewhere.exists());
+    drop(writer);
+    assert!(forget_pictures(&folders, account));
+    assert!(!elsewhere.exists() && unknown.exists());
+}
+
+#[test]
 fn removing_the_descriptions_takes_a_record_whose_file_was_lost() {
     for can_write in [true, false] {
         let mut rig = Rig::ready();
@@ -2048,7 +2285,8 @@ fn removing_the_descriptions_takes_a_record_whose_file_was_lost() {
         };
         let record = files_in(&folders.records).into_iter().find(is_record).unwrap();
         std::fs::remove_file(&record).unwrap();
-        answer.send(Some((400, b"{}".to_vec()))).unwrap();
+        // Without `success`, the answer would not say whether the picture was asked for.
+        answer.send(Some((400, json!({"success": false}).to_string().into_bytes()))).unwrap();
         rig.until("the refusal", |rig| matches!(rig.app.artcraft_generate.front, Front::Failed(..)));
         let rows = || Records::open(&folders, &Person::new("user_1", "")).unwrap().jobs().unwrap().jobs.len();
         assert!(!record.exists() && rows() == 1, "the record is in memory alone");
@@ -2065,25 +2303,53 @@ fn removing_the_descriptions_takes_a_record_whose_file_was_lost() {
 /// A paid picture that is not on this computer yet can be downloaded after the next sign-in only with its record.
 #[test]
 fn removing_the_descriptions_keeps_the_record_of_a_picture_that_was_not_saved() {
-    let (rig, _state) = Rig::making();
+    let (mut rig, state) = Rig::making();
+    rig.work_ends(state);
     let folders = rig.service.folders();
-    let is_record = |file: &PathBuf| std::fs::read_to_string(file).is_ok_and(|text| text.contains(DESCRIPTION));
-    let file = files_in(&folders.records).into_iter().find(is_record).unwrap();
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let (file, mut record) = rig.service.record();
     record["media"] = json!("needle_media");
     record["private"] = json!("yes");
-    for removed in [false, true] {
-        (record["stage"], record["removed"]) = (json!("finished"), json!(removed));
-        let text = record.to_string();
-        std::fs::write(&file, &text).unwrap();
-        assert!(!forget_pictures(&folders, "user_1"), "a description stays, and the person is told");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "removed: {removed}");
+    // ArtCraft is asked again for a picture that it did not find.
+    for (stage, missing_since) in [("finished", Value::Null), ("failed", json!(1_766_700_000))] {
+        for removed in [false, true] {
+            (record["stage"], record["missing_since"], record["removed"]) = (json!(stage), missing_since.clone(), json!(removed));
+            let text = record.to_string();
+            std::fs::write(&file, &text).unwrap();
+            assert!(!forget_pictures(&folders, "user_1"), "a description stays, and the person is told");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{stage}, removed: {removed}");
+        }
     }
 
-    (record["stage"], record["file"]) = (json!("saved"), json!(folders.pictures.join("picture.png")));
-    std::fs::write(&file, record.to_string()).unwrap();
-    forget_pictures(&folders, "user_1");
-    assert!(!file.exists(), "a saved picture does not need its record");
+    record["missing_since"] = Value::Null;
+    for (stage, saved) in [("failed", Value::Null), ("saved", json!(folders.pictures.join("picture.png")))] {
+        (record["stage"], record["file"], record["removed"]) = (json!(stage), saved, json!(false));
+        std::fs::write(&file, record.to_string()).unwrap();
+        assert!(forget_pictures(&folders, "user_1"));
+        assert!(!file.exists(), "nothing is left to do for the record: {stage}");
+    }
+}
+
+#[test]
+fn removing_the_descriptions_keeps_the_record_of_a_picture_that_is_downloaded_again() {
+    let (mut rig, state) = Rig::making();
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.see("Your picture is ready.");
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    std::fs::remove_file(&rig.service.pictures()[0]).unwrap();
+    let (folders, ctx) = (rig.service.folders(), rig.app.ui_ctx.clone().unwrap());
+    let id = rig.app.artcraft_generate.open.as_ref().unwrap().list.jobs[0].id.clone();
+    let (file, downloaded) = (rig.service.hold(FILE), rig.service.count(FILE));
+    try_again(&mut rig.app, &ctx, id, Again::Download, None);
+    rig.until("the second download", |rig| rig.service.count(FILE) == downloaded + 1);
+    let before = rig.service.record();
+    assert!(!forget_pictures(&folders, "user_1"), "a description stays, and the person is told");
+    assert_eq!(rig.service.record(), before, "its row stays too");
+
+    file.send(rig.service.usual(FILE)).unwrap();
+    rig.until("the picture", |rig| rig.app.artcraft_generate.open.as_ref().unwrap().again.is_empty());
+    assert_eq!(rig.service.pictures().len(), 1);
+    assert!(forget_pictures(&folders, "user_1"));
+    assert!(!before.0.exists());
 }
 
 #[test]
