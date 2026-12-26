@@ -1796,12 +1796,7 @@ impl<'a> Writer<'a> {
     /// one there ([`Self::with_style`]). `None` when it is written as its art.
     /// They come with the definitions of its graph designs ([`Self::design_texts`]).
     fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
-        fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::live_effects_image(orig);
-            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
-        }
-        let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
-        if !placed || has_style(n, &self.styled) {
+        if !self.graph_placed(n) {
             return None;
         }
         let mut kept = HashSet::new();
@@ -1837,6 +1832,40 @@ impl<'a> Writer<'a> {
             return None;
         };
         Some(LiveGraph { records, definitions, objects, outlined })
+    }
+
+    /// Is `n` where a graph is written as a graph, without an art style in it that keeps it from that
+    /// ([`Self::graph_records`])?
+    fn graph_placed(&self, n: &Node) -> bool {
+        fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
+            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::live_effects_image(orig);
+            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+        }
+        let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
+        placed && !has_style(n, &self.styled)
+    }
+
+    /// Will graph `n` be written as a graph ([`Self::graph_records`])? For what the file's paths may
+    /// use, before anything is written: this defines nothing and takes the copies of graph designs from
+    /// `designs`. A graph is taken for one also when a symbol instance or a design in it then can't be
+    /// defined.
+    fn writes_graph(&self, n: &Node, designs: &mut crate::ai_graph::Designs<'_>) -> bool {
+        if n.extras().graph.is_none() || !self.graph_placed(n) {
+            return false;
+        }
+        let mut instances = HashSet::new();
+        n.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::SymbolInstance { .. }) && c.extras().symbol_overrides.is_empty() {
+                instances.insert(c.id);
+            }
+        });
+        let cmyk = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
+        let Some(records) = crate::ai_graph::records(n, self.to_art, cmyk, designs, Some(&instances)) else { return false };
+        let graph = (records.designs.is_empty() || self.designs_live) && records.labels_as_text(n, &|label, t| texts::holds(label, t, false));
+        if !graph {
+            designs.give_back(&records);
+        }
+        graph
     }
 
     /// Add to `kept` the symbol instances in the groups of graph `n`, outside series' groups, that are

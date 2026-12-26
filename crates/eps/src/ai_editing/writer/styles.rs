@@ -2009,8 +2009,9 @@ impl Writer<'_> {
     /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
     /// ([`Self::with_style`]): those of a graph written as a graph and those in art cut to a clipping
     /// object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
-    /// id. Art of opacity masks is not looked at.
-    fn drawn_without_style(&self, n: &Node, within: bool, out: &mut HashSet<NodeId>) {
+    /// id. Art of opacity masks is not looked at. `designs`: what the graphs may still draw of the
+    /// file's graph designs ([`Self::writes_graph`]).
+    fn drawn_without_style(&self, n: &Node, within: bool, designs: &mut crate::ai_graph::Designs<'_>, out: &mut HashSet<NodeId>) {
         if within {
             out.insert(n.id);
         }
@@ -2020,8 +2021,8 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let within = within || cut || (n.extras().graph.is_some() && self.graph_records(n).is_some());
-        n.children().into_iter().flatten().for_each(|c| self.drawn_without_style(c, within, out));
+        let within = within || cut || self.writes_graph(n, designs);
+        n.children().into_iter().flatten().for_each(|c| self.drawn_without_style(c, within, designs, out));
     }
 
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
@@ -2074,8 +2075,9 @@ impl Writer<'_> {
         // compares it with no page: its box is on none.
         let mut outside = HashSet::new();
         if self.styled.values().any(|n| compared_path(n)) {
+            let mut designs = crate::ai_graph::Designs::new(doc);
             doc.layers.iter().for_each(|l| {
-                self.drawn_without_style(l, false, &mut drawn_alone);
+                self.drawn_without_style(l, false, &mut designs, &mut drawn_alone);
                 l.walk(&mut |n| {
                     outside.insert(n.id);
                 });

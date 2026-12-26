@@ -16639,7 +16639,7 @@ fn a_save_keeps_the_type_that_the_reader_keeps_beside_an_envelope() {
     for (side, envelope, live) in [(0.5, true, true), (1.0, true, false), (1.0, false, true)] {
         let look = marked_look(&looks[1].look, side);
         let others: &[Option<Rect>] = if envelope { &[None] } else { &[] };
-        let mut save = WarpedTypeSave::new([MARKED_PAGE], others);
+        let mut save = WarpedTypeSave::new([MARKED_PAGE], others, &[]);
         assert_eq!(save.opens_live(&doc, text, &look, true), live, "saved: {side} {envelope}");
         let spent = if envelope { vec![(MARKED_PAGE, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0)] } else { vec![] };
         let looks = vec![WarpedLook { slot: text.id, look, left_out: None }];

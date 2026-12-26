@@ -510,7 +510,7 @@ const MAX_FILTERS: usize = 4096;
 /// The most Warps, on the object and on its fills and strokes, in a style that a path or compound path
 /// is read with ([`ArtStyle::path_warp`]): each is worked out when the object is compared with its
 /// drawn look.
-pub(crate) const MAX_PATH_WARPS: usize = 32;
+pub const MAX_PATH_WARPS: usize = 32;
 
 /// Most entries read from a style list.
 pub const MAX_LISTED: usize = 4096;
