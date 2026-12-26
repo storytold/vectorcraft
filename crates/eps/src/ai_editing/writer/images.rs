@@ -551,6 +551,7 @@ impl Writer<'_> {
         let text = file.saturating_add(color);
         self.image_text_made(text);
         if !self.take_art(1 + clipping, anchors.saturating_add(text)) {
+            self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(bytes);
             return false;
         }
         if *deep {

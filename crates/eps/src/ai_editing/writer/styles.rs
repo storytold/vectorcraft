@@ -1947,6 +1947,12 @@ impl Writer<'_> {
         }
         self.images_fit = images_fit;
         let mut cut = self.art_left_out_since(charges);
+        if shaped && !cut {
+            // The mask's room check includes the parent's editable copy and look group.
+            let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
+            self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
+            self.shaped_effects_written += usize::from(orig.appearance.effects.iter().any(raster_effect));
+        }
         // Only the mask in this object's dictionary contributes to its retry.
         self.mask_taken_out = super::MaskRoom::default();
         if !cut {
@@ -1968,17 +1974,11 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         if !cut && !(copied && past) {
-            if shaped {
-                // Written as its drawn look, one that isn't a group has no group either.
-                let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
-                self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
-                self.shaped_effects_written += usize::from(orig.appearance.effects.iter().any(raster_effect));
-            }
             return Styling::Written;
         }
-        let missing = self.missing_since(charges);
-        let short_data = past || missing.bytes > 0;
-        let missing = missing.plus(taken_out.total);
+        let missing = self.missing_since(charges).plus(taken_out.total);
+        // Images refused for the object limit alone have bytes in `missing` too.
+        let short_data = past || self.payload_bytes.saturating_add(missing.bytes) > super::images::max_image_data();
         let crowded = cut && raster_effects_image(orig) && self.room_without_shapes(missing, taken_out.shapes);
         let lines = self.body.split_off(start);
         // The warnings stay: definitions its mask's art wrote first are kept.
@@ -2638,6 +2638,87 @@ mod tests {
         assert_eq!(w.missing_since(start), ImageRoom { objects: 3, bytes: 0 });
         w.replaced_since(start);
         assert_eq!(w.missing_since(start), ImageRoom::default());
+    }
+
+    #[test]
+    fn an_image_rejected_for_objects_counts_its_payload_as_missing() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+
+        use super::super::images::IMAGE_DATA_LIMIT;
+
+        let mut doc = Document::new(200.0, 100.0);
+        let red = Image::from_raw(8, 8, ChannelLayout::Rgb, SampleType::U8, [255, 0, 0].repeat(64)).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::png(encode(&red, Format::Png, &EncodeOptions::default()).unwrap());
+        let key = blob.content_key();
+        doc.images.insert(key.clone(), blob);
+        let im = ImageObject { key, width: 8, height: 8, xf: kurbo::Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let plain = Node::new(NodeId(7), NodeKind::Image(Box::new(im)));
+        let mut measured = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        measured.node(&plain);
+        let whole = measured.payload_bytes;
+        assert!(whole > 0);
+        let clip = PathData::from_bezpath(&Rect::new(0.0, 0.0, 8.0, 8.0).to_path(0.1));
+        for (clip, objects) in [(None, 1), (Some(clip), 3)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.max_objects = 0;
+            w.clip = clip;
+            let start = w.charges();
+            w.node(&plain);
+            assert_eq!(w.missing_since(start), ImageRoom { objects, bytes: whole });
+            assert_eq!((w.objects, w.payload_bytes), (0, 0));
+            w.image_shapes = ImageRoom { objects, bytes: 1 };
+            IMAGE_DATA_LIMIT.with(|limit| {
+                let previous = limit.replace(whole - 2);
+                let fits = w.room_without_shapes(w.missing_since(start), ImageRoom::default());
+                limit.set(previous);
+                assert!(!fits);
+            });
+        }
+    }
+
+    #[test]
+    fn a_masked_images_shadow_can_use_its_parents_shape_overhead() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+        use vectorcraft_doc::OpacityMask;
+
+        let mut doc = Document::new(200.0, 100.0);
+        let red = Image::from_raw(1, 1, ChannelLayout::Rgb, SampleType::U8, vec![255, 0, 0]).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::png(encode(&red, Format::Png, &EncodeOptions::default()).unwrap());
+        let key = blob.content_key();
+        doc.images.insert(key.clone(), blob);
+        let im = ImageObject { key, width: 1, height: 1, xf: kurbo::Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mask = Node::new(NodeId(8), NodeKind::Image(Box::new(im.clone())));
+        let mut shadowed = mask.clone();
+        shadowed.appearance.effects = vec![vectorcraft_effects::new_effect("stylize.dropShadow", &serde_json::json!({})).unwrap()];
+        let look = Node::new(NodeId(7), NodeKind::Image(Box::new(im)));
+        let mut parent = look.clone();
+        parent.appearance.effects = vec![vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 1.0})).unwrap()];
+        parent.extras_mut().mask = Some(OpacityMask::new(mask, true).into());
+        let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        w.styled.insert(shadowed.id, Arc::new(shadowed.clone()));
+        w.max_objects = 5;
+        let start = w.charges();
+        let copies = w.copies_left;
+        assert!(w.styled_object(&look, &parent, "parent", None, copies) == Styling::Written);
+        assert_eq!(w.image_effects_crowded, 1);
+        assert_eq!(w.image_effects_crowd(), Some(ImageEffects::Raster));
+        assert_eq!(w.image_shapes.objects, 2);
+        assert!(w.image_shapes.bytes > 0);
+        let lines = std::mem::take(&mut w.body);
+        w.give_back(start, &lines);
+        assert_eq!(w.image_shapes, ImageRoom::default());
+        assert_eq!(w.shaped_effects_written, 0);
+        assert_eq!(w.image_effects_crowded, 0);
+        assert_eq!((w.objects, w.payload_bytes), (0, 0));
+
+        let mut discarded = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        discarded.styled.insert(shadowed.id, Arc::new(shadowed));
+        discarded.max_objects = 3;
+        let copies = discarded.copies_left;
+        assert!(discarded.styled_object(&look, &parent, "parent", None, copies) == Styling::Cut);
+        assert_eq!(discarded.image_shapes, ImageRoom::default());
+        assert_eq!(discarded.shaped_effects_written, 0);
+        assert_eq!((discarded.objects, discarded.payload_bytes), (0, 0));
     }
 
     #[test]
