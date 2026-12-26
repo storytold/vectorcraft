@@ -33,12 +33,13 @@ use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::color_mask::ColorMask;
-use vectorcraft_doc::links::{Align, LinkGiven, PROXY_SIZE, Preserve, ShownFile, hash_bytes, path_separators};
+use vectorcraft_doc::links::{Align, DROPPED_PATH, LinkGiven, PROXY_SIZE, Preserve, ShownFile, dropped_path_key, hash_bytes, path_separators};
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::{
     Appearance, ColorMode, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
+pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
@@ -1719,25 +1720,6 @@ pub(super) fn unread_preview_key(link: &LinkInfo, preview: &[u8]) -> Option<Stri
         .then(|| format!("{}-{}", hash_bytes(preview), hash_bytes(link.path.as_bytes())))
 }
 
-/// Stands before the hash of the stored path in the keys of [`dropped_path_key`].
-const DROPPED_PATH: &str = "-from-";
-
-/// The key of an imported link whose stored path names no place on this system, so that the link does
-/// not keep it, or loses it when its art is placed ([`anchor_missing_relative`]). `preview` is the hash
-/// of the preview's bytes. The link then has only the file's name, so the key keeps apart files of one
-/// name from different folders. The case of a classic Mac OS path or one on a Windows drive does not
-/// count. An image gets another key when its file is read.
-pub(super) fn dropped_path_key(preview: &str, stored_path: &str) -> String {
-    let any_case = path_separators(stored_path) == [':'] || on_windows_drive(stored_path);
-    let path = if any_case { stored_path.to_lowercase() } else { stored_path.to_string() };
-    format!("{preview}{DROPPED_PATH}{}", hash_bytes(path.as_bytes()))
-}
-
-/// Whether `path` is a full path on a Windows drive, such as `C:\art\logo.tif`.
-pub(super) fn on_windows_drive(path: &str) -> bool {
-    matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
-}
-
 /// The hash of the stored path in a key of [`dropped_path_key`], before any copy numbers.
 fn dropped_path(key: &str) -> Option<&str> {
     let made = key.split(' ').next()?;
@@ -1785,42 +1767,6 @@ pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: 
     };
     let blob = if linked { fileio::preview_with_metadata(blob, kept_preview) } else { blob };
     d.images.insert(key.to_string(), blob);
-}
-
-/// Whether `bytes` are a PNG, JPEG, GIF or WebP file, the formats [`fileio::raster_image`] keeps
-/// as they are after reading only their header, or a `.pcraft` document, whose full-size composite
-/// or preview it keeps the same way.
-pub(crate) fn kept_unread(bytes: &[u8]) -> bool {
-    use craft_image_codecs::Format as F;
-    matches!(craft_image_codecs::detect(bytes), Some(F::Png | F::Jpeg | F::Gif | F::WebP)) || fileio::is_pcraft(bytes)
-}
-
-/// `blob`, an image [`fileio::raster_image`] read from a file, ready to keep. When `unread` (the
-/// file is one [`kept_unread`] names), its pixels are decoded once to check that they can be read,
-/// and a `linked` image's preview is made from that decode ([`ImageBlob::checked_with_proxy`]);
-/// otherwise a `linked` image gets its preview ([`ImageBlob::with_proxy`]). The preview keeps the
-/// clipping path the image keeps ([`fileio::preview_with_clip`]). An error when the pixels can't
-/// be read.
-pub(crate) fn readable(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return Ok(if linked { fileio::preview_with_clip(blob.with_proxy()) } else { blob });
-    }
-    blob.checked_with_proxy(linked).map(fileio::preview_with_clip).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))
-}
-
-/// [`readable`], and the pixels it decoded are kept in the image store the renderers share
-/// ([`vectorcraft_render::keep_decoded_image`]), so the first frame that draws the image finds
-/// them there and does not decode the file again.
-pub(crate) fn readable_and_kept(blob: ImageBlob, unread: bool, linked: bool) -> Result<ImageBlob> {
-    if !unread {
-        return readable(blob, unread, linked);
-    }
-    let (blob, pixels) = blob.checked_with_pixels(linked).ok_or_else(|| EngineError::Other("the image's pixels can't be read".into()))?;
-    let blob = fileio::preview_with_clip(blob);
-    if let Some(pixels) = pixels {
-        vectorcraft_render::keep_decoded_image(&blob, pixels);
-    }
-    Ok(blob)
 }
 
 /// Keeps the pixels of `blob`, an image Color Settings' policies wrote again, in the renderers'

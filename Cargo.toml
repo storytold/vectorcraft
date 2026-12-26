@@ -106,16 +106,23 @@ vectorcraft-tools = { path = "crates/tools" }
 # Without its default `bundled-fonts`, as vectorcraft-text: each crate that wants the fonts asks for
 # them, so an embedder can build without them (docs/development.md › Leaving out the bundled fonts).
 vectorcraft-engine = { path = "crates/engine", default-features = false }
+vectorcraft-engine-art = { path = "crates/engine-art" }
+vectorcraft-engine-base = { path = "crates/engine-base" }
 vectorcraft-engine-test-support = { path = "crates/engine-test-support" }
+# Without its default `heif` and `avif`: vectorcraft-engine's features of these names turn them on.
+vectorcraft-import = { path = "crates/import", default-features = false }
 vectorcraft-font = { path = "crates/font" }
 vectorcraft-zip = { path = "crates/zip" }
+vectorcraft-graph = { path = "crates/graph" }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
+vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }
 vectorcraft-mcp = { path = "crates/mcp" }
 vectorcraft-testkit = { path = "crates/testkit" }
 vectorcraft-cad = { path = "crates/cad" }
 vectorcraft-cut = { path = "crates/cut" }
 vectorcraft-eps = { path = "crates/eps" }
+vectorcraft-eps-read = { path = "crates/eps-read" }
 vectorcraft-metafile = { path = "crates/metafile" }
 vectorcraft-plugins = { path = "crates/plugins" }
 vectorcraft-affinity = { path = "crates/affinity" }
