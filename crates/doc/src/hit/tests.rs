@@ -684,6 +684,19 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
 }
 
+/// The region of a clipping path with live effects, which is kept, has all the copies of a Repeat
+/// where the room for copies is limited, and takes none of that room.
+#[test]
+fn a_clipping_paths_region_is_whole_without_room_for_copies() {
+    set_clip_region(moved_clip_region);
+    let source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut clip = Node::new(NodeId(2), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0)));
+    clip.appearance.effects.push(test_move());
+    let (region, made) = crate::live::with_copy_room(0, || clip_region(&clip));
+    assert!(region.is_some_and(|r| r.is_some()));
+    assert_eq!(made, crate::live::CopiesMade::default());
+}
+
 /// The pointer moving over empty canvas past more clip groups with live effects than the regions
 /// kept measures each group's box once: the boxes are kept for every clip group.
 #[test]
@@ -1781,6 +1794,51 @@ fn a_marquee_meets_blends_and_envelopes_by_their_box() {
         assert_eq!(marquee(&d, r, None, false), vec![id]);
         assert_eq!(marquee(&d, r, None, true), vec![id]);
     }
+}
+
+/// A blend and a repeat of objects that a geometry effect moves are clicked where their keys, steps
+/// and copies are drawn, past their own box. The pointer moving over them evaluates their art and
+/// measures its box once.
+#[test]
+fn blends_and_repeats_are_hit_where_effects_draw_their_objects() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    // Each draws 100 pt to the right of its own place.
+    let shifted = |id, y: f64| {
+        let mut n = Node::path(id, shapes::rectangle(Rect::new(0.0, y, 20.0, y + 20.0)), Appearance::default_art());
+        n.appearance.effects.push(effect("test.shift"));
+        Arc::new(n)
+    };
+    let (blend, first, last) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    let keys = vec![shifted(first, 0.0), shifted(last, 80.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    let (repeat, source) = (d.alloc_id(), d.alloc_id());
+    // Copies at 0..20 and 40..60.
+    let kind = crate::pattern::RepeatKind::Grid {
+        h_spacing: 20.0,
+        v_spacing: 20.0,
+        rows: 1,
+        cols: 2,
+        grid_type: crate::pattern::TileType::Grid,
+        flip_rows: false,
+        flip_cols: false,
+    };
+    d.insert(Some(l), 1, Node::new(repeat, NodeKind::Repeat(crate::pattern::RepeatSpec { kind, source: vec![shifted(source, 200.0)] }))).unwrap();
+    let hit = |x, y| hit_at(&d, x, y, HitOptions::default());
+    for (what, y, id) in [("the first key", 10.0, first), ("the step", 50.0, blend), ("the last key", 90.0, last)] {
+        assert_eq!(hit(110.0, y), Some((id, HitKind::Fill)), "{what}");
+    }
+    assert_eq!(hit(110.0, 30.0), None, "between the first key and the step");
+    assert_eq!(hit(150.0, 210.0), Some((repeat, HitKind::Fill)), "the second copy");
+    assert_eq!(hit(170.0, 210.0), None, "past the copies");
+    let evaluated = || LIVE_EVALUATED.with(std::cell::Cell::get);
+    let before = evaluated();
+    for y in 0..10 {
+        assert_eq!(hit(250.0, 30.0 * f64::from(y)), None, "beside them");
+    }
+    assert_eq!(evaluated(), before, "their boxes are kept");
 }
 
 /// Path Only and Outline select evaluated blend/envelope art, not their broad bounds.

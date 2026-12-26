@@ -56,7 +56,10 @@ fn png(w: u32, h: u32, pixel: [u8; 4]) -> Vec<u8> {
 struct Bundle<'a> {
     size: (u32, u32),
     dpi: f32,
+    mode: &'a str,
     depth: &'a str,
+    /// The document's `icc_profile` member (JSON).
+    icc: &'a str,
     version: u32,
     layers: Vec<String>,
     /// The full-size composite's entry, when the manifest names it (`None` bytes: not in the archive).
@@ -67,7 +70,8 @@ struct Bundle<'a> {
 
 impl Bundle<'_> {
     fn new(layers: Vec<String>) -> Self {
-        Bundle { size: (300, 200), dpi: 150.0, depth: "U8", version: 1, layers, full: None, preview: Some(Some(png(30, 20, [9, 9, 9, 255]))) }
+        let preview = Some(Some(png(30, 20, [9, 9, 9, 255])));
+        Bundle { size: (300, 200), dpi: 150.0, mode: "Rgb", depth: "U8", icc: "null", version: 1, layers, full: None, preview }
     }
 
     fn bytes(&self) -> Vec<u8> {
@@ -75,12 +79,14 @@ impl Bundle<'_> {
         let named = |m: &Option<Option<Vec<u8>>>, path: &str| if m.is_some() { format!(r#""{path}""#) } else { "null".into() };
         let mut manifest = format!(
             r#"{{"format_version":{},"generator":"test 0.1.0",
-                "document":{{"id":1,"name":"Untitled","size":{{"width":{w},"height":{h}}},"resolution_dpi":{},"mode":"Rgb","depth":"{}",
-                  "icc_profile":null,"layers":[{}],"channels":[],"guides":{{}},"selection":null,"metadata":{{}},"global_light":{{}}}},
+                "document":{{"id":1,"name":"Untitled","size":{{"width":{w},"height":{h}}},"resolution_dpi":{},"mode":"{}","depth":"{}",
+                  "icc_profile":{},"layers":[{}],"channels":[],"guides":{{}},"selection":null,"metadata":{{}},"global_light":{{}}}},
                 "thumbnail":null,"composite":{}"#,
             self.version,
             self.dpi,
+            self.mode,
             self.depth,
+            self.icc,
             self.layers.join(","),
             named(&self.preview, "composite/preview.png"),
         );
@@ -429,6 +435,22 @@ fn a_linked_preview_keeps_its_size_when_it_is_updated() {
         // The 30 px preview places at the canvas's width, or at 1 ppi when that would take less.
         let ppi = (f64::from(dpi) * 30.0 / f64::from(size.0)).max(1.0);
         assert!((placed - 30.0 * 72.0 / ppi).abs() < 0.5, "{size:?} at {dpi} ppi: {placed}");
+    }
+}
+
+/// For the question File › Open asks, the full-size image of a document that is RGB and names no
+/// profile is missing one. There is nothing to ask about the untagged image of a document in another
+/// mode or with a profile.
+#[test]
+fn only_an_rgb_document_without_a_profile_is_missing_one() {
+    use super::imagepolicy::ImageProfile;
+    for (mode, icc, missing) in [("Rgb", "null", true), ("Rgb", r#""profile.icc""#, false), ("Cmyk", "null", false)] {
+        let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+        (b.mode, b.icc) = (mode, icc);
+        b.full = Some(Some(png(300, 200, [0, 200, 0, 255])));
+        let loaded = super::load::load_with("art.pcraft", &b.bytes(), &super::pdfimport::LoadOptions::default()).unwrap();
+        let says = loaded.image_profile.unwrap();
+        assert_eq!(matches!(says, ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb)), missing, "{mode}, {icc}");
     }
 }
 
