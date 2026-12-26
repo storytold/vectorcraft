@@ -10,11 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
+use vectorcraft_brush::Brush;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::depth::{MAX_DRAWN_DEPTH, MAX_SYMBOL_NODES};
 use vectorcraft_doc::marks::outset;
-use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
+use vectorcraft_doc::overprint::{DiscardWhite, any_overprints, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
     CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
@@ -194,7 +195,14 @@ fn images_flattened(doc: &Document, o: &FlattenOptions, notes: &OutputNotes) -> 
 /// plates are made, whatever `preset` says. `None` when that leaves `doc` as it is. `output.losses`
 /// takes what the printed copy lost.
 pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &FlattenOptions, output: &mut PreparedNotes) -> Option<Document> {
-    let drops = !preset.preserve_overprints && doc.has_overprint();
+    // What brushes draw counts too, also the symbols and patterns that only their art uses.
+    let brushes_overprint = || {
+        let resources = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        vectorcraft_brush::library(doc).iter().any(brush_art_overprints)
+            || vectorcraft_brush::mounted_libraries(doc).any(|(_, library)| library.values().any(brush_art_overprints))
+            || resources.map(Arc::as_ref).any(any_overprints)
+    };
+    let drops = !preset.preserve_overprints && (doc.has_overprint() || brushes_overprint());
     if !drops && !doc.has_placed() {
         return None;
     }
@@ -206,8 +214,41 @@ pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &Fl
         let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
         let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
         out.layers.iter_mut().chain(symbols).chain(tiles).for_each(clear_overprints);
+        clear_brush_overprints(&mut out);
     }
     Some(out)
+}
+
+/// Whether the art of `brush` holds anything set to overprint.
+fn brush_art_overprints(brush: &Brush) -> bool {
+    brush.art().into_iter().any(any_overprints)
+}
+
+/// Stop the art of the brushes of `doc` and of its placed documents overprinting.
+fn clear_brush_overprints(doc: &mut Document) {
+    let clear = |brush: &mut Brush| {
+        for art in brush.art_mut() {
+            let mut cleared = Arc::new(art.clone());
+            clear_overprints(&mut cleared);
+            *art = Arc::unwrap_or_clone(cleared);
+        }
+    };
+    let mut brushes = vectorcraft_brush::library(doc);
+    if brushes.iter().any(brush_art_overprints) {
+        brushes.iter_mut().for_each(clear);
+        vectorcraft_brush::store(doc, &brushes);
+    }
+    let mut mounted = vec![];
+    for (key, library) in vectorcraft_brush::mounted_libraries(doc) {
+        for (name, mut brush) in library.into_iter().filter(|(_, b)| brush_art_overprints(b)) {
+            clear(&mut brush);
+            let source = doc.mounted_brush_art(key, &name).map_or(name.as_str(), |(source, _)| source).to_owned();
+            mounted.push((key.to_owned(), name, source, brush.art().into_iter().cloned().collect()));
+        }
+    }
+    for (key, name, source, art) in mounted {
+        doc.set_mounted_brush_art(&key, name, source, art);
+    }
 }
 
 /// `plate`, the grays of one ink, with its transparency flattened with `preset` for PostScript of

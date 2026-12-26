@@ -1797,8 +1797,9 @@ fn stroke_pieces_at(
         for piece in &mut out {
             plate.convert(piece);
         }
-        if overprints && plate.is_drawn() {
-            for piece in &mut out {
+        // Brush art can overprint by itself, also where its stroke doesn't.
+        if plate.is_drawn() {
+            for piece in out.iter_mut().filter(|piece| vectorcraft_doc::overprint::any_overprints(piece)) {
                 let mut art = Arc::new(piece.clone());
                 vectorcraft_doc::overprint::darken_uneven_overprints(&mut art, &doc.images, &|_| false);
                 *piece = Arc::unwrap_or_clone(art);
