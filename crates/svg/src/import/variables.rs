@@ -582,6 +582,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 "initial" if name == "font-size" => "medium".into(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
+                v if name == "white-space" && !css::is_white_space(v) => unset.to_string(),
                 _ if font.is_some() => {
                     css::font_longhands(v.trim()).into_iter().find(|(k, _)| *k == name).map_or_else(|| unset.to_string(), |(_, v)| v)
                 }
@@ -630,7 +631,10 @@ impl<'a, 'i> Walk<'a, 'i> {
             if let Some(value) = own.filter(|v| has_var(v)) {
                 let value = self.value(name, value, unset, true);
                 let value = self.written(name, value);
-                style.push(format!("{name}:{value}"));
+                // Text import runs the cascade again, where this value has to win over any it won over here. usvg reads the
+                // others, and gives the importance of a value to what inherits it.
+                let important = if name == "white-space" { "!important" } else { "" };
+                style.push(format!("{name}:{value}{important}"));
                 set = Some(value);
             }
             // Browsers don't read a `var()` in a `transform` attribute.

@@ -39,7 +39,7 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
             let k = if k.starts_with("--") { k.to_string() } else { k.to_ascii_lowercase() };
             Some((k, v.to_string(), important))
         })
-        .filter(|(_, v, _)| variables::is_valid(v))
+        .filter(|(k, v, _)| variables::is_valid(v) && (k != "white-space" || variables::has_var(v) || is_white_space(v)))
         .flat_map(|(k, v, important)| match k.as_str() {
             // Its longhands are known once the variable is: each keeps the place of the shorthand.
             "font" if variables::has_var(&v) => FONT.map(|k| (k.to_string(), format!("{UNSPLIT_FONT}{v}"), important)).to_vec(),
@@ -48,6 +48,25 @@ pub(super) fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
             _ => vec![(k, v, important)],
         })
         .collect()
+}
+
+/// Is `value` one that `white-space` has? A declaration with another one counts as not written, so it doesn't
+/// override the ones before it (<https://www.w3.org/TR/css-syntax-3/#error-handling>).
+pub(super) fn is_white_space(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    let alone = ["normal", "pre", "pre-wrap", "pre-line", "initial", "inherit", "unset", "revert", "revert-layer"];
+    if alone.contains(&value.as_str()) {
+        return true;
+    }
+    // Or a value of `white-space-collapse`, one of `text-wrap-mode`, or both in any order
+    // (<https://www.w3.org/TR/css-text-4/#white-space-property>).
+    let collapse = ["collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"];
+    let wrap = ["wrap", "nowrap"];
+    match value.split_ascii_whitespace().collect::<Vec<_>>()[..] {
+        [one] => collapse.contains(&one) || wrap.contains(&one),
+        [a, b] => (collapse.contains(&a) && wrap.contains(&b)) || (wrap.contains(&a) && collapse.contains(&b)),
+        _ => false,
+    }
 }
 
 /// The `style` attribute of `n`, not one in another namespace.

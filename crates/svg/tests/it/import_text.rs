@@ -1799,6 +1799,54 @@ fn css_white_space_decides_which_spaces_are_kept() {
     assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i", "j k", "l  mn o", "pq r", "st u", "vw x"]);
 }
 
+/// A `white-space` that isn't one leaves the one it follows, in the same declarations and in those of a rule, and the
+/// presentation attribute.
+#[test]
+fn an_invalid_white_space_overrides_none() {
+    let d = open(concat!(
+        "<style>.kept { white-space: pre; } .late { white-space: bogus !important; }</style>",
+        "<text y=\"10\" style=\"white-space:pre;white-space:bogus\">a  b</text>",
+        "<text y=\"30\" class=\"kept\" style=\"white-space:bogus\">c  d</text>",
+        "<text y=\"50\" class=\"late\" style=\"white-space:PRE-wrap\">e  f</text>",
+        "<text y=\"70\" white-space=\"pre\" style=\"white-space:bogus\">g  h</text>",
+        // One that a variable gives is known too late for that: the element inherits.
+        "<text y=\"90\" class=\"kept\" style=\"--ws:bogus;white-space:var(--ws)\">i  j</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["a  b", "c  d", "e  f", "g  h", "i j"]);
+}
+
+/// The values of the longhands are values too, one of each at most.
+#[test]
+fn white_space_takes_the_values_of_its_longhands() {
+    let read = |value: &str| {
+        let d = open(&format!("<text y=\"10\" style=\"white-space:pre;white-space:{value}\">a  b</text>"));
+        texts(&d)[0].plain_text()
+    };
+    assert_eq!(["collapse", "wrap", "nowrap collapse", "preserve-breaks"].map(read), ["a b"; 4]);
+    let read = |value: &str| {
+        let d = open(&format!("<text y=\"10\" style=\"white-space:normal;white-space:{value}\">a  b</text>"));
+        texts(&d)[0].plain_text()
+    };
+    assert_eq!(["preserve", "Preserve nowrap", "wrap break-spaces"].map(read), ["a  b"; 3]);
+    assert_eq!(["preserve preserve", "pre nowrap", "wrap preserve wrap"].map(read), ["a b"; 3], "these aren't values");
+}
+
+/// A value from a variable overrides an `!important` one where its declaration did, and no other.
+#[test]
+fn a_white_space_from_a_variable_stays_important() {
+    let d = open(concat!(
+        "<style>text { --ws: pre; } .one { white-space: normal !important; } .two.b { white-space: var(--ws) !important; }",
+        ".two { white-space: normal !important; }</style>",
+        "<text y=\"10\" class=\"one\" style=\"white-space:var(--ws)!important\">a  b</text>",
+        "<text y=\"30\" class=\"one\" style=\"white-space:var(--ws)\">c  d</text>",
+        "<text y=\"50\" class=\"two b\">e  f</text>",
+        "<text y=\"70\" style=\"white-space:normal!important;white-space:var(--ws)!important\">g  h</text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["a  b", "c d", "e  f", "g  h"]);
+}
+
 #[test]
 fn placeholder_ids_never_clash_with_the_files() {
     let d = open(r#"<rect id="vectorcraft-text-0" width="5" height="5"/><text y="20">Safe</text>"#);
