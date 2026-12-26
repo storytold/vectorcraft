@@ -477,7 +477,8 @@ fn separations_of_a_picture_without_a_cmyk_images_inks_are_refused() {
                 d.insert(layer, usize::MAX, n)?;
                 Ok(layer)
             })
-            .unwrap();
+            .unwrap()
+            .expect("a new document has a layer");
         if what == "flattener" {
             let over = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap();
             s.execute("object.setProps", &json!({"ids": [over["id"]], "opacity": 50})).unwrap();
