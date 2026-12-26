@@ -496,31 +496,50 @@ impl PerspectiveGrid {
         out
     }
 
-    /// The objects among `ids` that a resize of the selection in perspective scales: the ones on the
-    /// plane of its perspective box ([`Self::plane_bounds`]), at any depth. A path of a compound path
-    /// on that plane stands for its compound path. Each is listed once. `None` when there is no such box.
+    /// The objects that an edit of `ids` in perspective acts on, in the order first listed,
+    /// each once. Follow compound path parents while the parent is in perspective or the current
+    /// object is unattached. An object inside another target goes with that target on any plane.
+    pub fn edit_targets(&self, doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+        let paths = doc.index_paths(ids.iter().copied());
+        let in_perspective = |id: NodeId| self.attachment_of(doc, id).is_some();
+        let mut listed = HashSet::new();
+        // Each target with the objects above it, from its layer down.
+        let mut lines: Vec<(NodeId, Vec<NodeId>)> = vec![];
+        for id in ids {
+            let Some(path) = paths.get(id) else { continue };
+            let Some(mut above) = doc.ancestry_at(path) else { continue };
+            above.pop();
+            let mut target = *id;
+            while let Some(parent) = doc.node_at(&path[..above.len()]) {
+                if !matches!(parent.kind, NodeKind::Compound { .. }) || (in_perspective(target) && !in_perspective(parent.id)) {
+                    break;
+                }
+                target = parent.id;
+                above.pop();
+            }
+            if listed.insert(target) {
+                lines.push((target, above));
+            }
+        }
+        let outermost = lines.into_iter().filter(|(_, above)| !above.iter().any(|a| listed.contains(a)));
+        outermost.map(|(id, _)| id).collect()
+    }
+
+    /// The selection's edit targets, omitting layers and any selected objects that went with them.
+    pub fn selection_targets(&self, doc: &Document, selected: &[NodeId]) -> Vec<NodeId> {
+        let mut targets = self.edit_targets(doc, selected);
+        targets.retain(|id| doc.node(*id).is_some_and(|n| !n.is_layer()));
+        targets
+    }
+
+    /// The objects that a resize of the selection `ids` in perspective scales: the ones of
+    /// [`Self::edit_targets`] at any depth on the plane returned by applying [`Self::plane_bounds`]
+    /// to those targets. Returns `None` when there is no such box.
     pub fn resized_together(&self, doc: &Document, ids: &[NodeId]) -> Option<Vec<NodeId>> {
-        let (plane, ..) = self.plane_bounds(doc, ids)?;
-        Some(self.resized_on(doc, ids, plane))
-    }
-
-    /// The box whose handles resize `ids` in perspective: [`Self::plane_bounds`] of the objects that the
-    /// resize scales ([`Self::resized_together`]).
-    pub fn resize_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
-        let listed = self.plane_bounds(doc, ids)?;
-        let on_plane = |id: &NodeId| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == listed.0);
-        let resized = self.resized_on(doc, ids, listed.0);
-        // Measured again only when a compound path stands for one of its paths.
-        if ids.iter().copied().filter(on_plane).eq(resized.iter().copied()) { Some(listed) } else { self.plane_bounds(doc, &resized) }
-    }
-
-    /// The objects on `plane` that a resize of `ids` scales, each once ([`Self::resized_together`]).
-    fn resized_on(&self, doc: &Document, ids: &[NodeId], plane: Plane) -> Vec<NodeId> {
-        let on_plane = |id: &NodeId| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == plane);
-        let compound = |id: NodeId| doc.parent_of(id).filter(|up| doc.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
-        let mut seen = HashSet::new();
-        let kept = ids.iter().filter_map(|id| compound(*id).filter(on_plane).or_else(|| Some(*id).filter(on_plane)));
-        kept.filter(|id| seen.insert(*id)).collect()
+        let mut targets = self.edit_targets(doc, ids);
+        let (plane, ..) = self.plane_bounds(doc, &targets)?;
+        targets.retain(|id| self.attachment_of(doc, *id).is_some_and(|(pl, _)| pl == plane));
+        Some(targets)
     }
 
     /// Plane-coordinate extent of a plane: the left plane is `extent` wide, the right one
@@ -1571,6 +1590,39 @@ mod tests {
             let want = g.plane_bounds(&d, &[none]).expect("the square is before the horizon");
             assert_eq!(g.plane_bounds(&d, &[long]), Some(want), "repeated: {repeated}, beside another: {beside}");
         }
+    }
+
+    /// Compound paths are edited whole according to their attachments, including when nested.
+    /// A listed object goes with its listed ancestor, including a layer.
+    #[test]
+    fn edit_targets_are_the_outermost_objects_with_compound_paths_whole() {
+        let (mut d, rect) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let [compound, path, group] = [(); 3].map(|_| d.alloc_id());
+        let member =
+            Node::path(path, craft_geom::shapes::rectangle(Rect::new(500.0, 300.0, 540.0, 340.0)), vectorcraft_doc::Appearance::default_art());
+        let kind = NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() };
+        d.insert(Some(layer), 0, Node::group(group, vec![std::sync::Arc::new(Node::new(compound, kind))])).unwrap();
+        grid(2).store(&mut d);
+        let g = PerspectiveGrid::current(&d);
+        let targets = |d: &Document, ids: &[NodeId]| g.edit_targets(d, ids);
+        assert_eq!(targets(&d, &[path, rect, compound, path]), [compound, rect], "each once, in the order listed");
+        assert_eq!(targets(&d, &[path, rect, group]), [rect, group]);
+        assert_eq!(targets(&d, &[layer, rect]), [layer]);
+        set_attachment(d.node_mut(path).unwrap(), Plane::Right, 0.0);
+        assert_eq!(targets(&d, &[path]), [path], "only the path is in perspective");
+        set_attachment(d.node_mut(compound).unwrap(), Plane::Left, 0.0);
+        assert_eq!(targets(&d, &[path]), [compound]);
+
+        let outer = d.alloc_id();
+        let inner = d.remove(compound).unwrap();
+        let kind = NodeKind::Compound { children: vec![inner], rule: Default::default() };
+        let mut outer_node = Node::new(outer, kind);
+        set_attachment(&mut outer_node, Plane::Right, 0.0);
+        d.insert(Some(group), 0, outer_node).unwrap();
+        let nested_targets = targets(&d, &[path]);
+        assert_eq!(nested_targets, [outer]);
+        assert_eq!(targets(&d, &nested_targets), nested_targets);
     }
 
     #[test]

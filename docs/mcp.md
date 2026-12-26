@@ -26844,15 +26844,22 @@ the `up` is a click, wherever it is.
 grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
 Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
 In a selection on several planes, a resize with the handles, and Transform Again after it, change only the objects on
-the plane of the bounding box, which is the plane of the first selected object in perspective. Selected objects on
-other planes, and objects not in perspective, keep their size and place. When a path of a compound path is selected
-along with another object on that plane, the box takes in the whole compound path, and the resize scales all of it.
-A move or a nudge takes the whole selection.
-`perspective.transform` and `object.transformAgain` take this choice as `onePlane`. Without it, `perspective.transform`
+the plane of the bounding box. The box uses the plane of the first selected object in perspective whose bounds can
+be measured on its plane, skipping empty groups. Selected objects on other planes, and objects not in perspective,
+keep their size and place. A selected path of a compound path in perspective counts as its compound path, also when
+it is selected alone or first: the box takes in the whole compound path, and the resize scales all of it. An object
+selected or named together with a group that holds it goes with the group. A drag or a nudge moves the whole selection
+by the same two rules, and a path in perspective inside a compound path that is not moves by itself. The arrow keys
+measure their step on the plane of the box.
+`perspective.transform` and `object.transformAgain` take this choice as `onePlane`. If no such object defines a box,
+`onePlane: true` transforms every target. Without the option, `perspective.transform`
 turns it on when neither `ids` nor `id` is given and `matrix` does more than move, and Transform Again uses the value
 of the transform it repeats: after a scale that named its objects and did not set `onePlane: true`, it scales every
-selected object. The journal keeps `onePlane: true`, and a replayed `perspective.transform` without it transforms
-every object.
+selected object. The journal keeps `onePlane: true`. For Transform Again across planes, it records `onePlane: false`
+when the targets differ from the ordinary selection roots. With no object IDs, `perspective.move` and a saved
+`perspective.transform` without `onePlane` use the ordinary selection roots, where a selected member stands for its
+compound path. A saved Transform Again without `onePlane` also uses those roots when it repeats a transform on all
+planes.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"perspectiveSelection","events":[{"kind":"down","x":480,"y":410},{"kind":"drag","x":470,"y":405}]}}

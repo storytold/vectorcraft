@@ -185,7 +185,8 @@ pub struct PerspectiveSelectionTool {
 /// The selection's perspective bounding box: plane, depth, plane-space rect and the homography
 /// that draws it.
 fn selection_persp_box(cx: &ToolContext, g: &PerspectiveGrid) -> Option<(Plane, f64, Rect, Homography)> {
-    let (plane, depth, rect) = g.resize_bounds(cx.doc, &cx.selection.objects)?;
+    let targets = g.selection_targets(cx.doc, &cx.selection.objects);
+    let (plane, depth, rect) = g.plane_bounds(cx.doc, &targets)?;
     Some((plane, depth, rect, g.homography_at(plane, depth)?))
 }
 
@@ -275,7 +276,7 @@ impl Tool for PerspectiveSelectionTool {
                 }
                 if let Some((plane, depth, rect, h)) = selection_persp_box(cx, &g)
                     && let Some(handle) = persp_handle_at(rect, &h, p, cx.tol(5.0))
-                    && let Some(ids) = g.resized_together(cx.doc, &cx.selection.objects)
+                    && let Some(ids) = g.resized_together(cx.doc, &g.selection_targets(cx.doc, &cx.selection.objects))
                 {
                     self.drag = SelDrag::Scale { ids, plane, depth, rect, handle };
                     return vec![Action::Begin("Scale in Perspective".into())];
@@ -285,15 +286,18 @@ impl Tool for PerspectiveSelectionTool {
                 };
                 let top = hit.top_object(cx.isolation);
                 let mut acts = vec![];
-                let ids = if cx.selection.objects.contains(&top) {
-                    cx.selection.objects.clone()
+                // A selected member represents its compound path when pressed.
+                let pressed = g.selection_targets(cx.doc, &[top]);
+                let selected = g.selection_targets(cx.doc, &cx.selection.objects);
+                let ids = if cx.selection.objects.contains(&top) || pressed.first().is_some_and(|id| selected.contains(id)) {
+                    selected
                 } else {
                     acts.push(Action::Exec("select.set".into(), json!({"ids": [top.0]})));
-                    vec![top]
+                    pressed.clone()
                 };
                 // Selecting an object in perspective makes its plane the active one.
                 let mut plane = g.plane;
-                if let Some((pl, _)) = g.attachment_of(cx.doc, top)
+                if let Some((pl, _)) = pressed.first().and_then(|id| g.attachment_of(cx.doc, *id))
                     && pl != g.plane
                 {
                     acts.push(Action::Exec("perspective.plane.set".into(), json!({"plane": pl.id()})));
@@ -402,7 +406,7 @@ impl Tool for PerspectiveSelectionTool {
             && cx.selection.anchors.is_empty()
             && {
                 let g = PerspectiveGrid::current(cx.doc);
-                cx.selection.objects.iter().any(|id| g.attachment_of(cx.doc, *id).is_some())
+                g.selection_targets(cx.doc, &cx.selection.objects).iter().any(|id| g.attachment_of(cx.doc, *id).is_some())
             }
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {

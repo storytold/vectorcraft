@@ -661,6 +661,25 @@ fn transform_again_repeats_a_perspective_scale_and_copies() {
     assert!(s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 0, 0], "depth": f64::MAX})).is_err());
 }
 
+#[test]
+fn perspective_copy_rejects_an_unknown_id_without_editing() {
+    let (mut s, id) = persp_session();
+    let unknown = NodeId(u64::MAX);
+    let ids = [id.0, unknown.0];
+    let matrix = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0];
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    for (cmd, params) in [
+        ("perspective.move", json!({"ids": ids, "copy": true, "from": [450, 380], "to": [460, 380]})),
+        ("perspective.transform", json!({"ids": ids, "copy": true, "matrix": matrix})),
+        ("perspective.transform", json!({"ids": ids, "copy": true, "matrix": matrix, "onePlane": true})),
+    ] {
+        let err = s.execute(cmd, &params).unwrap_err();
+        assert!(matches!(err, EngineError::NoNode(missing) if missing == unknown), "{cmd} {params}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd} {params}");
+        assert_eq!(undo_len(&s), undo, "{cmd} {params}");
+    }
+}
+
 /// A [`persp_session`] with a second rectangle on the left plane and a flat one: the session and the
 /// objects on the right plane, on the left plane and off the grid.
 fn two_plane_session() -> (Session, NodeId, NodeId, NodeId) {
@@ -732,13 +751,18 @@ fn a_transform_command_scales_one_plane_of_the_selection_and_every_named_object(
     let r = s.execute("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
     assert_eq!(r["ids"].as_array().unwrap().len(), 3, "a move takes the objects on both planes: {r}");
     let (r0, l0) = (plane_box(&s, right, Plane::Right), plane_box(&s, left, Plane::Left));
+    let deep_box = |s: &Session| bounds_of(&plane_pts(s, deep, Plane::Right, 20.0));
+    let d0 = deep_box(&s);
     let half = json!([0.5, 0, 0, 0.5, 0, 0]);
     let r = s.execute("perspective.transform", &json!({"matrix": half})).unwrap();
     assert_eq!(r, json!({"ids": [right.0, deep.0]}), "in stacking order, at both depths");
-    assert_same_box(plane_box(&s, right, Plane::Right), halved(r0), "right");
+    let r1 = plane_box(&s, right, Plane::Right);
+    assert_same_box(r1, halved(r0), "right");
+    assert_same_box(deep_box(&s), halved(d0), "right at depth 20");
     assert_same_box(plane_box(&s, left, Plane::Left), l0, "left");
     // Named objects are all scaled, each on its own plane.
     s.execute("perspective.transform", &json!({"ids": [right.0, left.0], "matrix": half})).unwrap();
+    assert_same_box(plane_box(&s, right, Plane::Right), halved(r1), "right, named");
     assert_same_box(plane_box(&s, left, Plane::Left), halved(l0), "left, named");
     // With no object in perspective there is no box: all of them attach and scale.
     s.execute("perspective.release", &json!({"ids": [right.0]})).unwrap();
@@ -787,6 +811,17 @@ fn transform_again_keeps_the_choice_of_planes_unless_it_is_given_one() {
     // Nor does a saved Transform Again, as a step of an action, played after it.
     assert_eq!(s.replay("object.transformAgain", &json!({})).unwrap(), json!({"ids": [right.0]}));
     assert_eq!(attached(&s, flat), None);
+
+    // A named layer can give the transform its plane.
+    let layer = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let art = s.execute("shape.rectangle", &json!({"x": 450, "y": 380, "width": 60, "height": 60})).unwrap();
+    let art = NodeId(art["id"].as_u64().unwrap());
+    s.execute("perspective.attach", &json!({"ids": [layer.0], "plane": "right"})).unwrap();
+    let (before, other) = (plane_box(&s, art, Plane::Right), plane_box(&s, left, Plane::Left));
+    let result = s.execute("perspective.transform", &json!({"ids": [layer.0, left.0], "matrix": half, "onePlane": true})).unwrap();
+    assert_eq!(result, json!({"ids": [layer.0]}));
+    assert_same_box(plane_box(&s, art, Plane::Right), halved(before), "art inside the named layer");
+    assert_same_box(plane_box(&s, left, Plane::Left), other, "object on the other plane");
 }
 
 /// Transform Again after an ordinary move refuses a `onePlane` that is not true or false too, and moves
@@ -826,7 +861,7 @@ fn saved_perspective_scales_without_one_plane_play_on_every_object() {
     let steps = [("perspective.transform".to_string(), scale), ("object.transformAgain".to_string(), json!({}))];
     let (before, right, left, recorded) = play(&steps, false);
     assert_same_box(left, before, "left, live");
-    assert!(recorded.iter().all(|(_, p)| p["onePlane"] == true), "{recorded:?}");
+    assert_eq!(recorded.iter().map(|(_, p)| p["onePlane"] == true).collect::<Vec<_>>(), [true; 2], "{recorded:?}");
     let (_, replayed, left, _) = play(&recorded, true);
     assert_same_box(replayed, right, "right, played");
     assert_same_box(left, before, "left, played");
@@ -834,15 +869,17 @@ fn saved_perspective_scales_without_one_plane_play_on_every_object() {
     assert_same_box(left, halved(halved(before)), "left, saved before");
 }
 
-/// A path of a compound path that is selected itself stands for its compound path, which is the
-/// object on the plane.
+/// A named or selected member of a compound path stands for the whole compound path.
 #[test]
 fn a_scale_takes_the_compound_path_of_a_selected_member_on_the_plane() {
     let (mut s, right, left, flat) = two_plane_session();
     let hole = s.execute("shape.rectangle", &json!({"x": 110, "y": 70, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("select.set", &json!({"ids": [flat.0, hole]})).unwrap();
     let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
-    s.execute("perspective.attach", &json!({"ids": [compound], "plane": "right"})).unwrap();
+    let r = s.execute("perspective.transform", &json!({"ids": [hole], "matrix": [1, 0, 0, 1, 0, 0], "plane": "right", "onePlane": true})).unwrap();
+    assert_eq!(r, json!({"ids": [compound]}));
+    assert_eq!(attached(&s, NodeId(compound)), Some((Plane::Right, 0.0)));
+    assert_eq!(attached(&s, NodeId(hole)), None);
     s.execute("select.set", &json!({"ids": [right.0, left.0, hole]})).unwrap();
     let r = s.execute("perspective.transform", &json!({"matrix": [1.1, 0, 0, 1.1, 0, 0]})).unwrap();
     assert_eq!(r, json!({"ids": [right.0, compound]}));
@@ -866,6 +903,164 @@ fn a_scale_takes_the_compound_path_of_a_selected_member_on_the_plane() {
     };
     for (id, was) in both.into_iter().zip(before) {
         assert_same_box(on_right(&s, &[id]), resized(was), "about the corner of the box around both");
+    }
+}
+
+/// A path of a compound path in perspective counts as its compound path when it is selected alone or
+/// before an object on another plane too: the compound path gives the box its plane, the handles resize
+/// it, and the arrow keys move it.
+#[test]
+fn a_path_selected_first_gives_the_box_the_plane_of_its_compound_path() {
+    let v = ViewInfo::default();
+    let (mut s, _, left, _) = two_plane_session();
+    let [outer, hole] = [(540, 300, 40), (550, 310, 20)].map(|(x, y, side)| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    });
+    s.execute("select.set", &json!({"ids": [outer.0, hole.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("perspective.attach", &json!({"ids": [compound.0], "plane": "right"})).unwrap();
+    s.select_tool("perspectiveSelection", v).unwrap();
+    let on_right = |s: &Session| grid(s).plane_bounds(&s.doc().unwrap().doc, &[compound]).unwrap().2;
+    for ids in [vec![hole.0], vec![hole.0, left.0]] {
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let (b, other) = (on_right(&s), plane_box(&s, left, Plane::Left));
+        let h = grid(&s).homography(Plane::Right).unwrap();
+        let far = |b: Rect| h.apply(Point::new(b.x1, b.y1)).unwrap();
+        let (corner, target) = (far(b), far(scaled(b, 1.1)));
+        drag(&mut s, &[corner, target, target], Mods::default());
+        assert_same_box(on_right(&s), scaled(b, 1.1), &format!("{ids:?}: resized"));
+        assert_same_box(plane_box(&s, left, Plane::Left), other, &format!("{ids:?}: the object on the other plane"));
+        assert_eq!(attached(&s, hole), None, "{ids:?}: the path is not put on a plane by itself");
+        assert!(s.tool_claims_key(ToolKey::Right, v), "{ids:?}");
+        let b = on_right(&s);
+        s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+        assert!(on_right(&s).x0 > b.x0, "{ids:?}: the arrow key moves the compound path");
+    }
+    // A drag of the other object, selected with the path, moves the compound path along its own plane.
+    let b = on_right(&s);
+    let from = s.doc().unwrap().doc.node(left).unwrap().geometric_bounds().unwrap().center();
+    let to = from + Vec2::new(12.0, 0.0);
+    drag(&mut s, &[from, to, to], Mods::default());
+    let dv = grid(&s).plane_delta(Plane::Right, 0.0, from, to).unwrap();
+    assert_same_box(on_right(&s), b + dv, "dragged");
+    assert_eq!(attached(&s, hole), None);
+
+    // Press inside the filled ring, between the corner and midpoint handles.
+    let (b, other) = (on_right(&s), plane_box(&s, left, Plane::Left));
+    let outer_box = plane_box(&s, outer, Plane::Right);
+    let hole_box = plane_box(&s, hole, Plane::Right);
+    let ring = Point::new(outer_box.x0 + (hole_box.x0 - outer_box.x0) * 0.25, outer_box.y0 + outer_box.height() * 0.25);
+    let from = grid(&s).homography(Plane::Right).unwrap().apply(ring).unwrap();
+    let to = from + Vec2::new(12.0, 0.0);
+    drag(&mut s, &[from, to, to], Mods::default());
+    assert_eq!(s.doc().unwrap().selection.objects, [hole, left]);
+    let dv = grid(&s).plane_delta(Plane::Right, 0.0, from, to).unwrap();
+    assert_same_box(on_right(&s), b + dv, "dragged from the compound path");
+    assert_ne!(plane_box(&s, left, Plane::Left), other, "the other selected object moves too");
+}
+
+/// A path in perspective inside a compound path that is not is nudged alone, and Transform Again and its
+/// recording repeat that. A saved transform without `ids` still takes the compound path.
+#[test]
+fn transform_again_repeats_a_nudge_of_an_attached_compound_path_member() {
+    let (mut s, member) = persp_session();
+    let v = ViewInfo::default();
+    let sibling = s.execute("shape.rectangle", &json!({"x": 440, "y": 370, "width": 90, "height": 90})).unwrap();
+    let sibling = NodeId(sibling["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [member.0, sibling.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("perspective.attach", &json!({"ids": [member.0], "plane": "right"})).unwrap();
+    assert_eq!(attached(&s, member), Some((Plane::Right, 0.0)));
+    assert_eq!(attached(&s, compound), None);
+    s.select_tool("perspectiveSelection", v).unwrap();
+    s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+
+    let on_right = |s: &Session| plane_box(s, member, Plane::Right);
+    let sibling_bounds = |s: &Session| s.doc().unwrap().doc.node(sibling).unwrap().geometric_bounds();
+    let (before, other) = (on_right(&s), sibling_bounds(&s));
+    assert!(s.tool_claims_key(ToolKey::Right, v));
+    s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+    let nudged = on_right(&s);
+    let step = nudged.center() - before.center();
+    assert!(step.hypot() > 1e-6);
+    assert_same_box(nudged, before + step, "nudged member");
+    assert_eq!(sibling_bounds(&s), other);
+    assert_eq!(attached(&s, compound), None);
+
+    assert_eq!(s.execute("object.transformAgain", &json!({})).unwrap(), json!({"ids": [member.0]}));
+    let (cmd, params) = s.journal.last().unwrap().clone();
+    assert_eq!(cmd, "object.transformAgain");
+    assert_eq!(params["onePlane"], json!(false));
+    assert_same_box(on_right(&s), nudged + step, "repeated nudge");
+    assert_eq!(sibling_bounds(&s), other);
+    assert_eq!(attached(&s, compound), None);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_same_box(on_right(&s), nudged, "before replay");
+    assert_eq!(s.replay(&cmd, &params).unwrap(), json!({"ids": [member.0]}));
+    assert_same_box(on_right(&s), nudged + step, "replayed nudge");
+    assert_eq!(sibling_bounds(&s), other);
+    assert_eq!(attached(&s, compound), None);
+
+    let saved = json!({"matrix": [1, 0, 0, 1, 1, 0], "plane": "right"});
+    assert_eq!(s.replay("perspective.transform", &saved).unwrap(), json!({"ids": [compound.0]}));
+}
+
+/// The arrow keys measure their step at the centre of the box that the tool draws, which is on the plane
+/// of the first selected object in perspective.
+#[test]
+fn an_arrow_key_measures_its_step_on_the_plane_of_the_box() {
+    let v = ViewInfo::default();
+    for include_flat in [false, true] {
+        let (mut s, right, left, flat) = two_plane_session();
+        let (selection, ids) =
+            if include_flat { ("[flat, left, right]", vec![flat.0, left.0, right.0]) } else { ("[left, right]", vec![left.0, right.0]) };
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.select_tool("perspectiveSelection", v).unwrap();
+        if include_flat {
+            s.execute("perspective.plane.set", &json!({"plane": "right"})).unwrap();
+        }
+        let (before, other) = (plane_box(&s, left, Plane::Left), plane_box(&s, right, Plane::Right));
+        s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+        let after = plane_box(&s, left, Plane::Left);
+        let h = grid(&s).homography(Plane::Left).unwrap();
+        let step = h.apply(after.center()).unwrap() - h.apply(before.center()).unwrap();
+        assert!((step - Vec2::new(s.prefs.keyboard_increment, 0.0)).hypot() < 1e-6, "{selection}: {step:?}");
+        assert_ne!(plane_box(&s, right, Plane::Right), other, "{selection}: the object on the other plane moves too");
+        // Transform Again moves it by the same offset on that plane.
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_same_box(plane_box(&s, left, Plane::Left), after + (after.center() - before.center()), &format!("{selection}: repeated"));
+    }
+}
+
+/// An object listed with a group that holds it goes with the group: a scale on one plane does not
+/// resize it alone when the group is on no plane. The box leaves both out too.
+#[test]
+fn a_scale_on_one_plane_does_not_resize_part_of_a_listed_group() {
+    let (mut s, right, left, flat) = two_plane_session();
+    s.execute("select.set", &json!({"ids": [left.0, flat.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!([left, group].map(|id| attached(&s, id)), [Some((Plane::Left, 0.0)), None]);
+    let ids = json!([group.0, left.0, right.0]);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let node = |s: &Session| s.doc().unwrap().doc.node(group).unwrap().clone();
+    let before = node(&s);
+    s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+    let was = plane_box(&s, right, Plane::Right);
+    let h = grid(&s).homography(Plane::Right).unwrap();
+    let far = |b: Rect| h.apply(Point::new(b.x1, b.y1)).unwrap();
+    let expected = scaled(was, 1.25);
+    let (corner, target) = (far(was), far(expected));
+    drag(&mut s, &[corner, target, target], Mods::default());
+    assert_same_box(plane_box(&s, right, Plane::Right), expected, "resized by the handle");
+    assert_eq!(node(&s), before, "the handle drag leaves the group and its contents unchanged");
+    let half = json!([0.5, 0, 0, 0.5, 0, 0]);
+    for p in [json!({"matrix": half}), json!({"ids": ids, "matrix": half, "onePlane": true})] {
+        let was = plane_box(&s, right, Plane::Right);
+        assert_eq!(s.execute("perspective.transform", &p).unwrap(), json!({"ids": [right.0]}), "{p}");
+        assert_same_box(plane_box(&s, right, Plane::Right), halved(was), "on the plane of the box");
+        assert_eq!(node(&s), before, "{p}: the group and what it holds stay");
     }
 }
 
