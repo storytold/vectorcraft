@@ -10778,7 +10778,9 @@ fn a_recolored_radial_gradient_keeps_its_place_in_a_graph_opened_from_ai() {
             let (c, down) = (on.center(), on.center().y + 0.2 * on.height());
             s.execute("paint.setGradientGeom", &json!({"ids": [marks[0].0], "start": [c.x, c.y], "end": [c.x, down]})).unwrap();
         }
-        s.execute("graph.setData", &json!({"id": id.0, "rows": [[3, 2], [4, 4], [2, 1]]})).unwrap();
+        // An axis from 0 to 3 on a plot 200 pt high: the columns are 66.6…, 200 and 133.3… pt high, so the file rounds
+        // the center and the radius of the gradient on the third one.
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, 2], [3, 3], [2, 1]]})).unwrap();
         for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
             let what = format!("{name}, placed: {placed}");
             let path = dir.join(format!("{placed}-{name}"));
