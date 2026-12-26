@@ -612,7 +612,8 @@ fn exists(app: &VectorcraftApp, desc: &Desc) -> Result<bool, EventError> {
     }
 }
 
-/// The absolute path of a file parameter: a file, or text that is a path starting with `/`.
+/// The absolute path of a file parameter: a file, or text that is a full path on this system. On macOS
+/// a full path starts with `/`; on Windows it also names its drive or share.
 fn path(desc: &Desc) -> Result<String, EventError> {
     let text = match desc {
         Desc::File(path) => path.to_str(),
@@ -626,7 +627,7 @@ fn path(desc: &Desc) -> Result<String, EventError> {
         }
         _ => None,
     };
-    text.filter(|t| t.starts_with('/'))
+    text.filter(|t| Path::new(t).is_absolute())
         .map(str::to_owned)
         .ok_or_else(|| EventError::wrong_type("Give a file by its full path, such as POSIX file \"/Users/me/art.svg\"."))
 }
