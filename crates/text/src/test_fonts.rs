@@ -2391,7 +2391,7 @@ pub fn without_advance(mut data: Vec<u8>, ch: char) -> Option<Vec<u8>> {
     let font = skrifa::FontRef::new(&data).ok()?;
     let gid = font.charmap().map(ch)?.to_u32() as usize;
     let metric = gid.min(usize::from(font.hhea().ok()?.number_of_h_metrics()).checked_sub(1)?);
-    let table = font.table_directory.table_records().iter().find(|r| r.tag() == Tag::new(b"hmtx"))?.offset() as usize;
+    let table = font.table_directory.table_records().iter().find(|r| r.tag() == skrifa::Tag::new(b"hmtx"))?.offset() as usize;
     data.get_mut(table + metric * 4..table + metric * 4 + 2)?.copy_from_slice(&0u16.to_be_bytes());
     Some(data)
 }
