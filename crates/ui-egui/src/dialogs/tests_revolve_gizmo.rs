@@ -1,5 +1,6 @@
 //! Pointer gestures drive the real gizmo through the 3D dialog's host: the canvas frame runs `revolve_gizmo::show`,
 //! the dialog's pump previews the fields, and Escape is the edit stream's cancel.
+
 use super::*;
 use crate::dialogs::three_d::tests_support::ThreeD;
 use craft::ui::dialog::{HeldOk, StackDialog};

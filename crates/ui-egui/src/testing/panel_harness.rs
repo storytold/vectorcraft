@@ -23,7 +23,7 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use crate::VectorcraftApp;
 
 /// How many of the panel's filled rectangles and gradient meshes show `color`, a mesh at one of its vertices at least.
-pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
+pub fn previews_of(panel: &mut Panel, color: Color) -> usize {
     let [r, g, b, _] = color.to_rgba8(1.0);
     let color = egui::Color32::from_rgb(r, g, b);
     let (shapes, _) = panel.paint_at(1.0);
@@ -37,7 +37,7 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
 
 /// The "?" marks among `shapes`, each with the room inside the innermost outline around it: a well's inside, or the
 /// open middle of a ring. In the order fill, stroke for a pair or a row of chips: from the top left to the bottom right.
-pub(crate) fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
+pub fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
     let opening = |mark: Rect| {
         let outlines = shapes.iter().filter_map(|shape| match shape {
             egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 => Some(r),
@@ -61,7 +61,7 @@ pub(crate) fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
 
 /// Asserts that `shapes` show a mixed Fill and a mixed Stroke, each a "?", and that the stroke's is in the open middle
 /// of a ring, which leaves it less room than the fill's filled well.
-pub(crate) fn assert_mixed_fill_and_ring(shapes: &[egui::Shape], case: &str) {
+pub fn assert_mixed_fill_and_ring(shapes: &[egui::Shape], case: &str) {
     let marks = mixed_marks(shapes);
     let [(_, fill), (question, stroke)] = marks[..] else { panic!("{case}: a \"?\" for the fill and one for the stroke: {marks:?}") };
     assert!(stroke.height() < 0.7 * fill.height(), "{case}: the stroke keeps its ring: {stroke:?} beside {fill:?}");
@@ -70,7 +70,7 @@ pub(crate) fn assert_mixed_fill_and_ring(shapes: &[egui::Shape], case: &str) {
 
 /// Asserts that `shapes` show one "?", the Stroke's: it has the room of the stroke's in `both`, the shapes of the same
 /// wells with a mixed Fill and a mixed Stroke ([`assert_mixed_fill_and_ring`]), and not that of the fill's.
-pub(crate) fn assert_only_the_stroke_mixed(shapes: &[egui::Shape], both: &[egui::Shape], case: &str) {
+pub fn assert_only_the_stroke_mixed(shapes: &[egui::Shape], both: &[egui::Shape], case: &str) {
     let (marks, both) = (mixed_marks(shapes), mixed_marks(both));
     let ([(_, room)], [_, (_, stroke)]) = (&marks[..], &both[..]) else { panic!("{case}: one \"?\" beside two: {marks:?}, {both:?}") };
     assert!((room.height() - stroke.height()).abs() < 0.5, "{case}: the \"?\" is the stroke's, in {stroke:?}: {room:?}");
@@ -80,7 +80,7 @@ pub(crate) fn assert_only_the_stroke_mixed(shapes: &[egui::Shape], both: &[egui:
 const WARM: Color = Color::Rgb { r: 1.0, g: 0.2, b: 0.0 };
 
 /// Two spot inks, the orange "Warm" and the black "Ink", and the gradient swatch `name` from the first to the second.
-pub(crate) fn duotone(name: &str) -> [Swatch; 3] {
+pub fn duotone(name: &str) -> [Swatch; 3] {
     let ink = |name: &str, color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
     let stop = |at, name: &str, color| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) };
     let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, "Warm", WARM), stop(1.0, "Ink", Color::BLACK)]);
@@ -90,7 +90,7 @@ pub(crate) fn duotone(name: &str) -> [Swatch; 3] {
 
 /// Whether each [`duotone`] gradient the panel draws shows its two inks printed over each other. Neither end nor an even
 /// mix of them has any blue; where half of each ink covers the page, a quarter of the blue light is left.
-pub(crate) fn duotones_overprint(panel: &mut Panel) -> Vec<bool> {
+pub fn duotones_overprint(panel: &mut Panel) -> Vec<bool> {
     let [r, g, b, _] = WARM.to_rgba8(1.0);
     let warm = egui::Color32::from_rgb(r, g, b);
     let (shapes, _) = panel.paint_at(1.0);
@@ -108,7 +108,7 @@ pub(crate) fn duotones_overprint(panel: &mut Panel) -> Vec<bool> {
 ///
 /// Activating a drawing changes the process's color settings: the caller runs in a process of its own
 /// ([`crate::testing::in_own_process`]).
-pub(crate) fn behind_an_srgb_drawing(app: &mut VectorcraftApp, stored: Color) -> [Color; 2] {
+pub fn behind_an_srgb_drawing(app: &mut VectorcraftApp, stored: Color) -> [Color; 2] {
     use vectorcraft_color::cms;
 
     let own = stored.to_hex();
@@ -121,14 +121,14 @@ pub(crate) fn behind_an_srgb_drawing(app: &mut VectorcraftApp, stored: Color) ->
 }
 
 /// Whether a hex field of the panel shows `color`.
-pub(crate) fn shows_hex(panel: &Panel, color: Color) -> bool {
+pub fn shows_hex(panel: &Panel, color: Color) -> bool {
     let hex = color.to_hex();
     panel.shows_value_with(|value| value.trim_start_matches('#').eq_ignore_ascii_case(hex.trim_start_matches('#')))
 }
 
 /// `previews` previews of the panel show `stored`, an out-of-gamut color of its CMYK document, as its nearest CMYK
 /// reproduction, and none shows it as stored. Returns that reproduction.
-pub(crate) fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize) -> Color {
+pub fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize) -> Color {
     let printable = crate::panels::color::indicator_color(&panel.app(), stored);
     assert_ne!(printable.to_hex(), stored.to_hex(), "{stored:?} is outside the CMYK gamut");
     assert_eq!(previews_of(panel, printable), previews, "previews of {stored:?} as its nearest CMYK color");
@@ -137,11 +137,11 @@ pub(crate) fn assert_shown_printable(panel: &mut Panel, stored: Color, previews:
 }
 
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
-pub(crate) const ROOM: Vec2 = vec2(300.0, 1600.0);
+pub const ROOM: Vec2 = vec2(300.0, 1600.0);
 
 /// The roles of controls, which [`Panel::unannounced`] expects a name on even while they are disabled and declare no
 /// action.
-const CONTROLS: [Role; 18] = [
+const CONTROLS: &[Role] = &[
     Role::BUTTON,
     Role::CHECK_BOX,
     Role::RADIO_BUTTON,
@@ -167,7 +167,7 @@ const VALUED: [Role; 7] =
     [Role::SLIDER, Role::SPIN_BUTTON, Role::TEXT_INPUT, Role::MULTILINE_TEXT_INPUT, Role::COMBO_BOX, Role::COLOR_WELL, Role::SCROLL_BAR];
 
 /// One panel (or a few drawn together) over an app, driven by accessible names.
-pub(crate) struct Panel {
+pub struct Panel {
     fixture: Fixture,
     app: Rc<RefCell<VectorcraftApp>>,
     /// The announcements the frames made since the last [`Panel::take_said`], in order.
@@ -176,19 +176,19 @@ pub(crate) struct Panel {
 
 impl Panel {
     /// Draws `draw` over `app` and settles its first frames.
-    pub(crate) fn new(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+    pub fn new(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
         Self::showing(app, draw)
     }
 
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
-    pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
+    pub fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         Self::with_paint(app, draw, false)
     }
 
     /// [`Panel::new`] with a measuring run of `draw` before every run that shows it, as the dock makes one when a
     /// panel's content changes. A container keeps a measure over frames that change nothing it knows of, so this
     /// measures the panel itself.
-    pub(crate) fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+    pub fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
         Self::showing(app, move |app, ui| {
             let (ctx, room) = (ui.ctx().clone(), ui.available_size());
             measure::run(&ctx, || {
@@ -202,7 +202,7 @@ impl Panel {
     }
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
-    pub(crate) fn recording(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+    pub fn recording(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
         Self::with_paint(app, draw, true)
     }
 
@@ -227,32 +227,32 @@ impl Panel {
     }
 
     /// The app. Drop the borrow before the next driver call: the panel borrows the app to draw.
-    pub(crate) fn app(&self) -> RefMut<'_, VectorcraftApp> {
+    pub fn app(&self) -> RefMut<'_, VectorcraftApp> {
         self.app.borrow_mut()
     }
 
     /// The cursor the latest frame asked the platform for.
-    pub(crate) fn cursor(&self) -> egui::CursorIcon {
+    pub fn cursor(&self) -> egui::CursorIcon {
         self.fixture.cursor_icon()
     }
 
     /// The egui context of the fixture.
-    pub(crate) fn ctx(&self) -> &egui::Context {
+    pub fn ctx(&self) -> &egui::Context {
         self.fixture.ctx()
     }
 
     /// Whether the completed frame or later work asked to draw another frame.
-    pub(crate) fn next_frame_asked(&self) -> bool {
+    pub fn next_frame_asked(&self) -> bool {
         self.fixture.next_frame_asked() || self.fixture.repaint_requested()
     }
 
     /// One frame with no input.
-    pub(crate) fn frame(&mut self) {
+    pub fn frame(&mut self) {
         self.frame_with(Vec::new());
     }
 
     /// One frame with `events`, its input taken from the app first.
-    pub(crate) fn frame_with(&mut self, events: Vec<Event>) {
+    pub fn frame_with(&mut self, events: Vec<Event>) {
         self.take_input();
         crate::panels::properties::note_routed_text_input(self.fixture.ctx(), egui::ViewportId::ROOT, &events);
         self.fixture.frame(events);
@@ -283,7 +283,7 @@ impl Panel {
     }
 
     /// What screen readers read in the latest frame, in reading order: each node's depth, role and name.
-    pub(crate) fn read_out(&self) -> Vec<String> {
+    pub fn read_out(&self) -> Vec<String> {
         fn walk(tree: &craft::ui::testing::access::AccessTree, key: craft::ui::testing::access::NodeKey, depth: usize, out: &mut Vec<String>) {
             for child in tree.seen_children_of(key) {
                 out.push(format!("{depth} {:?} {}", tree.role_of(child), tree.name_of(child).unwrap_or_default()));
@@ -334,13 +334,13 @@ impl Panel {
     }
 
     /// Moves the pointer over `name` without pressing a button.
-    pub(crate) fn hover(&mut self, name: &str) {
+    pub fn hover(&mut self, name: &str) {
         let at = self.find_aimed(name).center();
         self.frame_with(vec![Event::PointerMoved(at)]);
     }
 
     /// Clicks the control named `name`.
-    pub(crate) fn click(&mut self, name: &str) {
+    pub fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
         self.fixture.click(&target);
         self.after();
@@ -359,14 +359,14 @@ impl Panel {
     }
 
     /// Clicks the item named `name` of the open menu ([`Panel::menu_item`]).
-    pub(crate) fn click_menu_item(&mut self, name: &str) {
+    pub fn click_menu_item(&mut self, name: &str) {
         let item = self.aim(name, self.menu_item(name));
         self.fixture.click(&item);
         self.after();
     }
 
     /// Narrows the room until the tab named `name` has no room in its strip, then picks it in the strip's More tabs menu.
-    pub(crate) fn pick_hidden_tab(&mut self, name: &str) {
+    pub fn pick_hidden_tab(&mut self, name: &str) {
         for step in (1_u8..=15).rev() {
             self.room(vec2(f32::from(step) * 20.0, ROOM.y)).frame();
             self.frame();
@@ -384,23 +384,23 @@ impl Panel {
     }
 
     /// The center of the item named `name` of the open menu ([`Panel::menu_item`]).
-    pub(crate) fn menu_item_center(&self, name: &str) -> Pos2 {
+    pub fn menu_item_center(&self, name: &str) -> Pos2 {
         self.aim(name, self.menu_item(name)).center()
     }
 
     /// Whether the item named `name` of the open menu ([`Panel::menu_item`]) takes input.
-    pub(crate) fn menu_item_enabled(&self, name: &str) -> bool {
+    pub fn menu_item_enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.menu_item(name).node)
     }
 
     /// Clicks the control of `role` named `name`, where nodes of other roles share the name (a section's region,
     /// heading and disclosure button).
-    pub(crate) fn click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
+    pub fn click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
         self.click_role_with(name, role, Modifiers::NONE);
     }
 
     /// [`Panel::click_role`] with `mods` held.
-    pub(crate) fn click_role_with(&mut self, name: &str, role: craft::ui::contract::Role, mods: Modifiers) {
+    pub fn click_role_with(&mut self, name: &str, role: craft::ui::contract::Role, mods: Modifiers) {
         self.frame();
         let target = self.aim(name, self.look_role(name, role));
         self.fixture.hold(mods).click(&target).hold(Modifiers::NONE);
@@ -409,7 +409,7 @@ impl Panel {
 
     /// [`Panel::click_role`] on the zero-based `index`th control of `role` named `name`, where controls of one role share
     /// the name (an In and an Out handle's Length).
-    pub(crate) fn click_role_nth(&mut self, name: &str, role: craft::ui::contract::Role, index: usize) {
+    pub fn click_role_nth(&mut self, name: &str, role: craft::ui::contract::Role, index: usize) {
         self.frame();
         let target = {
             let tree = self.fixture.tree();
@@ -429,7 +429,7 @@ impl Panel {
     }
 
     /// Gives the control named `name` the keyboard focus, as a screen reader's Focus action does.
-    pub(crate) fn focus(&mut self, name: &str) {
+    pub fn focus(&mut self, name: &str) {
         let target = self.find(name);
         self.fixture.access(craft::ui::testing::focus::AccessActionKind::Focus, &target);
         self.after();
@@ -437,7 +437,7 @@ impl Panel {
 
     /// [`Panel::focus`] on the control of `role` named `name`, where nodes of other roles share the name (a section's
     /// region and its disclosure button).
-    pub(crate) fn focus_role(&mut self, name: &str, role: Role) {
+    pub fn focus_role(&mut self, name: &str, role: Role) {
         self.frame();
         let target = self.look_role(name, role);
         self.fixture.access(craft::ui::testing::focus::AccessActionKind::Focus, &target);
@@ -445,25 +445,25 @@ impl Panel {
     }
 
     /// Clicks the control named `name` with `mods` held.
-    pub(crate) fn click_with(&mut self, name: &str, mods: Modifiers) {
+    pub fn click_with(&mut self, name: &str, mods: Modifiers) {
         let target = self.find_aimed(name);
         self.fixture.hold(mods).click(&target).hold(Modifiers::NONE);
         self.after();
     }
 
     /// Clicks at `pos`, where no control needs to be.
-    pub(crate) fn click_at(&mut self, pos: Pos2) {
+    pub fn click_at(&mut self, pos: Pos2) {
         self.click_at_with(pos, Modifiers::NONE);
     }
 
     /// Clicks at `pos` with `mods` held, where no control needs to be (a row's room past its link).
-    pub(crate) fn click_at_with(&mut self, pos: Pos2, mods: Modifiers) {
+    pub fn click_at_with(&mut self, pos: Pos2, mods: Modifiers) {
         self.fixture.hold(mods).click_at(pos).hold(Modifiers::NONE);
         self.after();
     }
 
     /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
-    pub(crate) fn press_at_next_frame(&mut self, pos: Pos2) {
+    pub fn press_at_next_frame(&mut self, pos: Pos2) {
         self.frame_with(vec![
             Event::PointerMoved(pos),
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
@@ -471,7 +471,7 @@ impl Panel {
     }
 
     /// Clicks at `pos` with a primary press and release in the next frame, without a preceding hover frame.
-    pub(crate) fn click_at_next_frame(&mut self, pos: Pos2) {
+    pub fn click_at_next_frame(&mut self, pos: Pos2) {
         self.frame_with(vec![
             Event::PointerMoved(pos),
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
@@ -480,7 +480,7 @@ impl Panel {
     }
 
     /// Presses on the control named `name` and keeps the button down until [`Panel::release`].
-    pub(crate) fn press(&mut self, name: &str) {
+    pub fn press(&mut self, name: &str) {
         let target = self.find_aimed(name);
         self.fixture.press(&target);
         self.after();
@@ -488,32 +488,32 @@ impl Panel {
 
     /// [`Panel::drag_hold`] on the control named `name` whose role is `role`, where controls of other roles share
     /// the name (a slider beside its number box).
-    pub(crate) fn drag_hold_role(&mut self, name: &str, role: craft::ui::contract::Role, by: Vec2) {
+    pub fn drag_hold_role(&mut self, name: &str, role: craft::ui::contract::Role, by: Vec2) {
         self.frame();
         let from = self.aim(name, self.look_role(name, role)).center();
         self.drag_hold_between(from, from + by);
     }
 
     /// Drags from `from` to `to`, keeping the button down for another input before release.
-    pub(crate) fn drag_hold_between(&mut self, from: Pos2, to: Pos2) {
+    pub fn drag_hold_between(&mut self, from: Pos2, to: Pos2) {
         self.fixture.drag_hold_at(from, to - from);
         self.after();
     }
 
     /// Releases the button a [`Panel::press`] held, where the pointer is.
-    pub(crate) fn release(&mut self) {
+    pub fn release(&mut self) {
         let at = self.fixture.ctx().input(|i| i.pointer.latest_pos()).unwrap_or_default();
         self.fixture.release_at(at);
         self.after();
     }
 
     /// Clicks the field named `name`, replaces its text with `text` and presses Enter.
-    pub(crate) fn type_into(&mut self, name: &str, text: &str) {
+    pub fn type_into(&mut self, name: &str, text: &str) {
         self.type_into_with(name, text, Modifiers::NONE);
     }
 
     /// [`Panel::type_into`] with `mods` held for the Enter.
-    pub(crate) fn type_into_with(&mut self, name: &str, text: &str, mods: Modifiers) {
+    pub fn type_into_with(&mut self, name: &str, text: &str, mods: Modifiers) {
         let target = self.find_typed(name);
         self.fixture.click(&target).key(Key::A, Modifiers::COMMAND).type_text(text).key(Key::Enter, mods);
         self.after();
@@ -532,19 +532,19 @@ impl Panel {
     }
 
     /// Types `text` into the focused field.
-    pub(crate) fn type_text(&mut self, text: &str) {
+    pub fn type_text(&mut self, text: &str) {
         self.fixture.type_text(text);
         self.after();
     }
 
     /// A key press and release.
-    pub(crate) fn key(&mut self, key: Key, mods: Modifiers) {
+    pub fn key(&mut self, key: Key, mods: Modifiers) {
         self.fixture.key(key, mods);
         self.after();
     }
 
     /// A screen reader's action `kind` on the control of `role` named `name`.
-    pub(crate) fn access_role(&mut self, name: &str, role: Role, kind: craft::ui::testing::focus::AccessActionKind) {
+    pub fn access_role(&mut self, name: &str, role: Role, kind: craft::ui::testing::focus::AccessActionKind) {
         self.frame();
         let target = self.look_role(name, role);
         self.take_input();
@@ -553,7 +553,7 @@ impl Panel {
     }
 
     /// A screen reader's `ScrollIntoView` on the control named `name`: the scroll areas that hold it scroll it into view.
-    pub(crate) fn reveal(&mut self, name: &str) {
+    pub fn reveal(&mut self, name: &str) {
         self.frame();
         let target = self.look(name);
         self.take_input();
@@ -562,7 +562,7 @@ impl Panel {
     }
 
     /// Whether the control named `name` offers a screen reader its context menu (AccessKit `ShowContextMenu`).
-    pub(crate) fn offers_context_menu(&mut self, name: &str) -> bool {
+    pub fn offers_context_menu(&mut self, name: &str) -> bool {
         let target = self.find(name);
         let id = egui::accesskit::NodeId(target.node.raw());
         let tree = self.fixture.tree();
@@ -570,7 +570,7 @@ impl Panel {
     }
 
     /// A screen reader's `ShowContextMenu` on the control named `name`.
-    pub(crate) fn show_context_menu(&mut self, name: &str) {
+    pub fn show_context_menu(&mut self, name: &str) {
         let target = self.find(name);
         let request = egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::ShowContextMenu,
@@ -584,7 +584,7 @@ impl Panel {
 
     /// A screen reader's `SetValue` carrying `text` for the control named `name`, which keeps the keyboard focus where
     /// it is.
-    pub(crate) fn set_text(&mut self, name: &str, text: &str) {
+    pub fn set_text(&mut self, name: &str, text: &str) {
         let target = self.find(name);
         let request = egui::accesskit::ActionRequest {
             action: egui::accesskit::Action::SetValue,
@@ -597,7 +597,7 @@ impl Panel {
     }
 
     /// Turns the wheel by `dy` points over `at`.
-    pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
+    pub fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);
         self.frame_with(vec![craft::ui::testing::pointer::wheel(dy)]);
         self.after();
@@ -605,13 +605,13 @@ impl Panel {
 
     /// Clicks the number field named `name`, then turns the wheel over it by `notches`, one a frame (up positive). The
     /// wheel gesture stays open until [`Panel::end_wheel`].
-    pub(crate) fn wheel_field(&mut self, name: &str, notches: i32) {
+    pub fn wheel_field(&mut self, name: &str, notches: i32) {
         self.click_role(name, Role::SPIN_BUTTON);
         self.wheel_on(name, notches);
     }
 
     /// Goes on turning the wheel over the number field named `name`, as [`Panel::wheel_field`] does, without a click.
-    pub(crate) fn wheel_on(&mut self, name: &str, notches: i32) {
+    pub fn wheel_on(&mut self, name: &str, notches: i32) {
         let at = self.aim(name, self.look_role(name, Role::SPIN_BUTTON)).center();
         for _ in 0..notches.abs() {
             self.frame_with(vec![Event::PointerMoved(at), craft::ui::testing::pointer::wheel_lines(notches.signum() as f32)]);
@@ -620,33 +620,33 @@ impl Panel {
     }
 
     /// Lets the gap that ends a wheel gesture pass.
-    pub(crate) fn end_wheel(&mut self) {
+    pub fn end_wheel(&mut self) {
         self.advance(craft::behavior::GESTURE_GAP * 2.0);
         self.after();
         self.after();
     }
 
     /// Drags from the control named `from` to the one named `to`.
-    pub(crate) fn drag(&mut self, from: &str, to: &str, mods: Modifiers) {
+    pub fn drag(&mut self, from: &str, to: &str, mods: Modifiers) {
         let to = self.find_aimed(to).center();
         self.drag_to(from, to, mods);
     }
 
     /// Drags from the control named `from` and releases at `to`.
-    pub(crate) fn drag_to(&mut self, from: &str, to: Pos2, mods: Modifiers) {
+    pub fn drag_to(&mut self, from: &str, to: Pos2, mods: Modifiers) {
         let from = self.find_aimed(from).center();
         self.drag_between(from, to, mods);
     }
 
     /// Drags from `from` and releases at `to` with `mods` held, where no control needs to be at `from` (a row's room
     /// past its link).
-    pub(crate) fn drag_between(&mut self, from: Pos2, to: Pos2, mods: Modifiers) {
+    pub fn drag_between(&mut self, from: Pos2, to: Pos2, mods: Modifiers) {
         self.fixture.hold(mods).drag_at(from, to - from).hold(Modifiers::NONE);
         self.after();
     }
 
     /// Clicks the pointer-only part `part` (a row's thumbnail, a step arrow) of the control named `name`.
-    pub(crate) fn click_part(&mut self, name: &str, part: impl Into<PartRef>, mods: Modifiers) {
+    pub fn click_part(&mut self, name: &str, part: impl Into<PartRef>, mods: Modifiers) {
         let (target, part) = (self.find(name), part.into());
         let rect = part_rect_of_node(self.ctx(), target.node.into(), part).unwrap_or_else(|| panic!("{name:?} has no part {part:?}"));
         let at = self.aim(&format!("{name}'s part {part:?}"), Target { node: target.node, rect }).center();
@@ -655,45 +655,45 @@ impl Panel {
     }
 
     /// Draws the panel in `room` from the next frame on.
-    pub(crate) fn room(&mut self, room: Vec2) -> &mut Self {
+    pub fn room(&mut self, room: Vec2) -> &mut Self {
         self.fixture.room(room);
         self
     }
 
     /// Draws the panel in a window of exactly `size` from the next frame on, smaller than 800 by 600 points too.
-    pub(crate) fn exact_window(&mut self, size: Vec2) -> &mut Self {
+    pub fn exact_window(&mut self, size: Vec2) -> &mut Self {
         self.fixture.window(size);
         self
     }
 
     /// Two clicks on the control named `name`, close enough in time to be a double click.
-    pub(crate) fn double_click(&mut self, name: &str) {
+    pub fn double_click(&mut self, name: &str) {
         let target = self.find_aimed(name);
         self.fixture.click(&target).click(&target);
         self.after();
     }
 
     /// Two clicks at `pos`, where no control needs to be, close enough in time to be a double click.
-    pub(crate) fn double_click_at(&mut self, pos: Pos2) {
+    pub fn double_click_at(&mut self, pos: Pos2) {
         self.fixture.click_at(pos).click_at(pos);
         self.after();
     }
 
     /// A right click on the control named `name`.
-    pub(crate) fn secondary_click(&mut self, name: &str) {
+    pub fn secondary_click(&mut self, name: &str) {
         let at = self.find_aimed(name).center();
         self.secondary_click_at(at);
     }
 
     /// Right-clicks the zero-based control of `role`, including rows with identical names.
-    pub(crate) fn secondary_click_nth(&mut self, role: craft::ui::contract::Role, index: usize) {
+    pub fn secondary_click_nth(&mut self, role: craft::ui::contract::Role, index: usize) {
         self.frame();
         let at = self.aim(&format!("{role:?} at {index}"), self.look_nth(role, index)).center();
         self.secondary_click_at(at);
     }
 
     /// Right-clicks the control of `role` named `name`, where nodes of other roles share the name.
-    pub(crate) fn secondary_click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
+    pub fn secondary_click_role(&mut self, name: &str, role: craft::ui::contract::Role) {
         self.frame();
         let at = self.aim(name, self.look_role(name, role)).center();
         self.secondary_click_at(at);
@@ -705,7 +705,7 @@ impl Panel {
 
     /// Opens the menu of the row named `row` in the list of the preset picker `field`, and the list first when it is
     /// closed.
-    pub(crate) fn open_preset_menu(&mut self, field: &str, row: &str) {
+    pub fn open_preset_menu(&mut self, field: &str, row: &str) {
         if !self.shows_role(row, Role::TREE_ITEM) {
             self.click_role(field, Role::COMBO_BOX);
         }
@@ -713,7 +713,7 @@ impl Panel {
     }
 
     /// Renames the row named `row` in the list of the preset picker `field` to `name` through the row's menu.
-    pub(crate) fn rename_preset_row(&mut self, field: &str, row: &str, name: &str) {
+    pub fn rename_preset_row(&mut self, field: &str, row: &str, name: &str) {
         self.open_preset_menu(field, row);
         self.click_menu_item("Rename…");
         self.key(Key::A, Modifiers::COMMAND);
@@ -723,14 +723,14 @@ impl Panel {
     }
 
     /// Deletes the row named `row` in the list of the preset picker `field` through the row's menu.
-    pub(crate) fn delete_preset_row(&mut self, field: &str, row: &str) {
+    pub fn delete_preset_row(&mut self, field: &str, row: &str) {
         self.open_preset_menu(field, row);
         self.click_menu_item("Delete");
         self.frame();
     }
 
     /// Closes the open list of the preset picker that shows the row named `row`.
-    pub(crate) fn close_preset_list(&mut self, row: &str) {
+    pub fn close_preset_list(&mut self, row: &str) {
         if self.shows_role(row, Role::TREE_ITEM) {
             self.key(Key::Escape, Modifiers::NONE);
         }
@@ -738,7 +738,7 @@ impl Panel {
     }
 
     /// Opens the name prompt of the preset row `field` for the preset picked, through the menu of its picker.
-    pub(crate) fn prompt_preset_name(&mut self, field: &str) {
+    pub fn prompt_preset_name(&mut self, field: &str) {
         self.secondary_click_role(field, Role::COMBO_BOX);
         self.click_menu_item("Rename…");
         assert!(self.shows("Name"), "the name prompt opens");
@@ -753,47 +753,47 @@ impl Panel {
     }
 
     /// Lets `seconds` pass.
-    pub(crate) fn advance(&mut self, seconds: f64) {
+    pub fn advance(&mut self, seconds: f64) {
         self.fixture.advance(seconds);
     }
 
     /// How many nodes the latest frame shows named `name`.
-    pub(crate) fn count_named(&self, name: &str) -> usize {
+    pub fn count_named(&self, name: &str) -> usize {
         self.names().iter().filter(|n| *n == name).count()
     }
 
     /// Whether the latest frame shows a control named `name`.
-    pub(crate) fn shows(&self, name: &str) -> bool {
+    pub fn shows(&self, name: &str) -> bool {
         self.fixture.by_label(name).is_some()
     }
 
     /// The latest frame's status text. It joins the frame's announcements to those of the last quarter second.
-    pub(crate) fn statuses(&self) -> Vec<String> {
+    pub fn statuses(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         let status = |key| (tree.role_of(key) == Some(Role::STATUS)).then(|| tree.name_of(key).unwrap_or_default().to_string());
         tree.keys().into_iter().filter_map(status).collect()
     }
 
     /// Whether the latest frame has a status announcement with this text.
-    pub(crate) fn announces(&self, text: &str) -> bool {
+    pub fn announces(&self, text: &str) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(Role::STATUS) && tree.name_of(key) == Some(text))
     }
 
     /// The announcements the frames made since the last call, in order. An announcement counts once, in the frame
     /// that made it, however long the status node keeps its text.
-    pub(crate) fn take_said(&mut self) -> Vec<String> {
+    pub fn take_said(&mut self) -> Vec<String> {
         std::mem::take(&mut self.said)
     }
 
     /// Whether the latest frame shows a node of `role` named `name`, where nodes of other roles share the name.
-    pub(crate) fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+    pub fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
         let tree = self.fixture.tree();
         self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
     }
 
     /// Whether a named alert is an assertive live region in the latest accessibility tree.
-    pub(crate) fn shows_assertive_alert(&self, name: &str) -> bool {
+    pub fn shows_assertive_alert(&self, name: &str) -> bool {
         self.fixture.tree().update().nodes.iter().any(|(_, node)| {
             node.role() == egui::accesskit::Role::Alert && node.label() == Some(name) && node.live() == Some(egui::accesskit::Live::Assertive)
         })
@@ -801,20 +801,20 @@ impl Panel {
 
     /// Whether a drawn node named `name` is a live region of any politeness in the latest accessibility tree. The
     /// frame's status node has no bounds, so it does not count; a notice of role status that is drawn does.
-    pub(crate) fn is_live(&self, name: &str) -> bool {
+    pub fn is_live(&self, name: &str) -> bool {
         self.fixture.tree().update().nodes.iter().any(|(_, node)| node.bounds().is_some() && node.label() == Some(name) && node.live().is_some())
     }
 
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
-    pub(crate) fn in_view(&self, name: &str) -> bool {
+    pub fn in_view(&self, name: &str) -> bool {
         let seen = self.fixture.visible(&self.look(name)).map(|t| t.rect.intersect(self.window()));
         seen.is_some_and(|r| r.width() >= 0.0 && r.height() >= 0.0)
     }
 
     /// The named control the latest frame lays out lowest, where its name finds that control: the control a reader
     /// reaches last.
-    pub(crate) fn lowest(&self) -> Option<String> {
+    pub fn lowest(&self) -> Option<String> {
         let mut names = self.names();
         names.sort();
         names.dedup();
@@ -827,24 +827,24 @@ impl Panel {
     }
 
     /// Whether the control named `name` takes input.
-    pub(crate) fn enabled(&self, name: &str) -> bool {
+    pub fn enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
     }
 
     /// Whether the control of `role` named `name` takes input, where nodes of other roles share the name (a field's
     /// caption).
-    pub(crate) fn enabled_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+    pub fn enabled_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
         !self.fixture.tree().is_disabled_key(self.look_role(name, role).node)
     }
 
     /// Where the control named `name` is.
-    pub(crate) fn rect(&self, name: &str) -> Rect {
+    pub fn rect(&self, name: &str) -> Rect {
         self.look(name).rect
     }
 
     /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture
     /// uploads, whole or in part.
-    pub(crate) fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {
+    pub fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {
         self.fixture.pixels_per_point(pixels_per_point).record_paint();
         self.take_input();
         self.fixture.frame(Vec::new());
@@ -853,59 +853,59 @@ impl Panel {
         // The test reads the uploads; no renderer applies them.
         paint.textures_delta.clear();
         // Last painted first.
-        let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
+        let shapes = crate::testing::labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
         (shapes, uploads)
     }
 
     /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
-    pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
+    pub fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
         self.take_input();
         self.fixture.frame_clipped_shapes()
     }
 
     /// The recorded frames' latest shapes and accumulated texture uploads, including partial atlas updates.
-    pub(crate) fn take_paint(&mut self) -> egui::FullOutput {
+    pub fn take_paint(&mut self) -> egui::FullOutput {
         self.fixture.take_paint().expect("the panel was constructed with paint recording")
     }
 
     /// The runs of text the latest frame painted, with their rects.
-    pub(crate) fn texts(&self) -> Vec<(String, Rect)> {
+    pub fn texts(&self) -> Vec<(String, Rect)> {
         self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
     }
 
     /// The runs of text the latest frame painted cut short to fit, by their full text.
-    pub(crate) fn elided_texts(&self) -> Vec<String> {
+    pub fn elided_texts(&self) -> Vec<String> {
         self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
     }
 
     /// Where the latest frame painted `text` as a whole run.
-    pub(crate) fn painted(&self, text: &str) -> Vec<Rect> {
+    pub fn painted(&self, text: &str) -> Vec<Rect> {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
     /// The bounds, clip rectangle and elision state of each run matching the full source `text` in the latest frame.
-    pub(crate) fn painted_runs(&self, text: &str) -> Vec<(Rect, Rect, bool)> {
+    pub fn painted_runs(&self, text: &str) -> Vec<(Rect, Rect, bool)> {
         self.fixture.texts().iter().filter(|t| t.text == text).map(|t| (t.rect, t.clip, t.elided)).collect()
     }
 
     /// The full texts of the runs the latest frame painted cut, with an ellipsis.
-    pub(crate) fn cut_texts(&self) -> Vec<String> {
+    pub fn cut_texts(&self) -> Vec<String> {
         self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
     }
 
     /// The clip rects the latest frame painted `text` under, one for each whole run.
-    pub(crate) fn painted_clips(&self, text: &str) -> Vec<Rect> {
+    pub fn painted_clips(&self, text: &str) -> Vec<Rect> {
         self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
     }
 
     /// Whether the latest frame painted `text` cut short with an ellipsis in any of its runs.
-    pub(crate) fn elided(&self, text: &str) -> bool {
+    pub fn elided(&self, text: &str) -> bool {
         self.fixture.texts().iter().any(|t| t.text == text && t.elided)
     }
 
     /// Asserts that the latest frame painted each of `labels`, every run of it whole (not cut to an ellipsis) and
     /// within `width` from the left edge of the room.
-    pub(crate) fn assert_whole(&self, labels: &[&str], width: f32) {
+    pub fn assert_whole(&self, labels: &[&str], width: f32) {
         for label in labels {
             let runs: Vec<_> = self.fixture.texts().iter().filter(|t| t.text == *label).map(|t| (t.rect, t.elided)).collect();
             assert!(!runs.is_empty(), "{label:?} is painted: {:?}", self.texts());
@@ -915,33 +915,33 @@ impl Panel {
     }
 
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
-    pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
+    pub fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
     }
 
     /// The bounds the platform tree gives the control of `role` named `name` in the latest frame, cut by every clip above
     /// it, or `None` when the tree has no bounds for it.
-    pub(crate) fn seen_rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<Rect> {
+    pub fn seen_rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<Rect> {
         self.fixture.platform_tree().bounds_of(self.look_role(name, role).node)
     }
 
     /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
-    pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
+    pub fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
     }
 
     /// The node of a named control of `role`, for a shared crate's `testing` function that finds a part by it.
-    pub(crate) fn node_role(&self, name: &str, role: Role) -> egui::accesskit::NodeId {
+    pub fn node_role(&self, name: &str, role: Role) -> egui::accesskit::NodeId {
         self.look_role(name, role).node.into()
     }
 
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
-    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+    pub fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
         self.find_role_with_value(role, value).unwrap_or_else(|| panic!("no {role:?} with value {value:?}")).rect
     }
 
     /// Whether the control of `role` reporting `value` has focus in the latest frame.
-    pub(crate) fn focused_role_with_value(&self, role: Role, value: &str) -> bool {
+    pub fn focused_role_with_value(&self, role: Role, value: &str) -> bool {
         self.find_role_with_value(role, value).is_some_and(|target| self.fixture.tree().focused_key() == target.node)
     }
 
@@ -951,23 +951,23 @@ impl Panel {
     }
 
     /// The value text of the control named `name`.
-    pub(crate) fn value(&self, name: &str) -> Option<String> {
+    pub fn value(&self, name: &str) -> Option<String> {
         self.fixture.tree().value_of(self.look(name).node).map(str::to_owned)
     }
 
     /// The value text of the control of `role` named `name`, where nodes of other roles share the name (a slider
     /// beside its number box).
-    pub(crate) fn value_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<String> {
+    pub fn value_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<String> {
         self.fixture.tree().value_of(self.look_role(name, role).node).map(str::to_owned)
     }
 
     /// The numeric value, range and step that the control of `role` named `name` reports to screen readers.
-    pub(crate) fn numeric_role(&self, name: &str, role: Role) -> Option<craft::ui::contract::Numeric> {
+    pub fn numeric_role(&self, name: &str, role: Role) -> Option<craft::ui::contract::Numeric> {
         self.fixture.tree().numeric_of(self.look_role(name, role).node)
     }
 
     /// Whether a label named `name` has exactly `value`, where a field's static label may share its name and role.
-    pub(crate) fn label_has_value(&self, name: &str, value: &str) -> bool {
+    pub fn label_has_value(&self, name: &str, value: &str) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| {
             tree.role_of(key) == Some(craft::ui::contract::Role::LABEL) && tree.name_of(key) == Some(name) && tree.value_of(key) == Some(value)
@@ -975,33 +975,33 @@ impl Panel {
     }
 
     /// The description of the control named `name` (a list row's trailing texts).
-    pub(crate) fn description(&self, name: &str) -> Option<String> {
+    pub fn description(&self, name: &str) -> Option<String> {
         self.fixture.tree().description_of(self.look(name).node).map(str::to_owned)
     }
 
     /// The automation key (AccessKit author id) of the control named `name`.
-    pub(crate) fn automation_key(&self, name: &str) -> Option<String> {
+    pub fn automation_key(&self, name: &str) -> Option<String> {
         self.fixture.tree().key_of(self.look(name).node).map(str::to_owned)
     }
 
     /// How many reported controls of the latest frame carry the automation key `key`.
-    pub(crate) fn count_keyed(&self, key: &str) -> usize {
+    pub fn count_keyed(&self, key: &str) -> usize {
         self.fixture.tree().find_key(key).len()
     }
 
     /// The value texts of the latest frame's controls, in tree order.
-    pub(crate) fn values(&self) -> Vec<String> {
+    pub fn values(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.value_of(key)).map(str::to_owned).collect()
     }
 
     /// Whether a control in the latest frame holds the value text `value`.
-    pub(crate) fn shows_value(&self, value: &str) -> bool {
+    pub fn shows_value(&self, value: &str) -> bool {
         self.shows_value_with(|shown| shown == value)
     }
 
     /// Whether a control in the latest frame holds a value text that `matches`.
-    pub(crate) fn shows_value_with(&self, matches: impl Fn(&str) -> bool) -> bool {
+    pub fn shows_value_with(&self, matches: impl Fn(&str) -> bool) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.value_of(key).is_some_and(&matches))
     }
@@ -1009,7 +1009,7 @@ impl Panel {
     /// Lists the role and rect of each control in the latest frame that a screen reader cannot announce in full.
     /// This includes controls shown to assistive technology without a name, including disabled controls, and fields,
     /// sliders, steppers, combo boxes, color wells, and scroll bars without a text or numeric value.
-    pub(crate) fn unannounced(&self) -> Vec<String> {
+    pub fn unannounced(&self) -> Vec<String> {
         use craft::ui::testing::access::{is_interactive, name};
         let tree = self.fixture.tree();
         let mut found = Vec::new();
@@ -1036,14 +1036,14 @@ impl Panel {
     }
 
     /// How many interactive nodes the latest frame shows to assistive technology.
-    pub(crate) fn controls(&self) -> usize {
+    pub fn controls(&self) -> usize {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
     }
 
     /// The role, name, value text and automation key of each interactive node the latest frame shows to assistive
     /// technology, sorted.
-    pub(crate) fn control_list(&self) -> Vec<String> {
+    pub fn control_list(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         let shown = |key| !tree.is_hidden(key) && craft::ui::testing::access::is_interactive(tree, key);
         let described = |key| format!("{:?} {:?} {:?} {:?}", tree.role_of(key), tree.name_of(key), tree.value_of(key), tree.key_of(key));
@@ -1053,7 +1053,7 @@ impl Panel {
     }
 
     /// The role and name of the node that has the keyboard focus in the latest frame.
-    pub(crate) fn focus_stop(&self) -> String {
+    pub fn focus_stop(&self) -> String {
         let tree = self.fixture.tree();
         let key = tree.focused_key();
         format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
@@ -1061,7 +1061,7 @@ impl Panel {
 
     /// The name of the node that has the keyboard focus in the latest frame: its own, or the text of the node that
     /// labels it.
-    pub(crate) fn focus_name(&self) -> Option<String> {
+    pub fn focus_name(&self) -> Option<String> {
         let tree = self.fixture.tree();
         let key = tree.focused_key();
         let label = || tree.labelled_by_key(key).into_iter().find_map(|label| tree.name_of(label).or_else(|| tree.value_of(label)));
@@ -1070,45 +1070,45 @@ impl Panel {
 
     /// The toggle state of the control named `name`.
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
-    pub(crate) fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {
+    pub fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {
         self.fixture.tree().toggled_of(self.look(name).node)
     }
 
     /// The selected state of the control of `role` named `name`, where nodes of other roles share the name (a list
     /// option beside its tooltip).
-    pub(crate) fn selected_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<bool> {
+    pub fn selected_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<bool> {
         self.fixture.tree().selected_of(self.look_role(name, role).node)
     }
 
     /// The kind of popup the control named `name` reports that it opens.
-    pub(crate) fn popup_kind(&self, name: &str) -> Option<craft::ui::contract::PopupKind> {
+    pub fn popup_kind(&self, name: &str) -> Option<craft::ui::contract::PopupKind> {
         self.fixture.tree().has_popup_of(self.look(name).node)
     }
 
     /// Whether the control named `name` has the focus.
-    pub(crate) fn focused(&self, name: &str) -> bool {
+    pub fn focused(&self, name: &str) -> bool {
         self.fixture.tree().focused_key() == self.look(name).node
     }
 
     /// Whether the control of `role` named `name` has the focus, where nodes of other roles share the name.
-    pub(crate) fn focused_role(&self, name: &str, role: Role) -> bool {
+    pub fn focused_role(&self, name: &str, role: Role) -> bool {
         self.fixture.tree().focused_key() == self.look_role(name, role).node
     }
 
     /// Whether the row or item named `name` reports itself selected.
-    pub(crate) fn selected(&self, name: &str) -> bool {
+    pub fn selected(&self, name: &str) -> bool {
         self.fixture.tree().selected_of(self.look(name).node).unwrap_or(false)
     }
 
     /// Whether the zero-based control of `role` has focus, including rows with identical names.
-    pub(crate) fn focused_nth(&self, role: craft::ui::contract::Role, index: usize) -> bool {
+    pub fn focused_nth(&self, role: craft::ui::contract::Role, index: usize) -> bool {
         self.fixture.tree().focused_key() == self.look_nth(role, index).node
     }
 }
 
 /// Where [`floated`] shows a panel in the app window.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Place {
+pub enum Place {
     /// Docked in its column.
     Docked,
     /// Floating at x 520, this many points wide.
@@ -1116,11 +1116,11 @@ pub(crate) enum Place {
 }
 
 /// A panel as one frame of the whole app window drew it.
-pub(crate) struct Shown {
+pub struct Shown {
     /// The panel's body.
-    pub(crate) body: Rect,
+    pub body: Rect,
     /// The name and rect of every named node in the body.
-    pub(crate) nodes: Vec<(String, Rect)>,
+    pub nodes: Vec<(String, Rect)>,
     /// The name and rect of every named button, check box, radio button, switch and image in the body, in the order
     /// of `nodes`: the kinds of control that [`Shown::cut_off`] expects at the same width in a narrow panel.
     own_width: Vec<(String, Rect)>,
@@ -1135,7 +1135,7 @@ impl Shown {
     }
 
     /// The rects of the nodes named `name` (a catalog string asked for).
-    pub(crate) fn rects(&self, name: &str) -> Vec<Rect> {
+    pub fn rects(&self, name: &str) -> Vec<Rect> {
         let shown = self.shown(name);
         let found: Vec<Rect> = self.nodes.iter().filter(|(label, _)| label == shown).map(|(_, r)| *r).collect();
         assert!(!found.is_empty(), "the panel shows no {shown:?}");
@@ -1145,7 +1145,7 @@ impl Shown {
     /// The nodes of `nodes` that reach past either side of the body or that a full row left less than half a point
     /// wide, each with its rect. A row lays out a control it has no room for at its own right edge, inside the body,
     /// with no width.
-    pub(crate) fn past(&self, nodes: impl IntoIterator<Item = (String, Rect)>) -> Vec<String> {
+    pub fn past(&self, nodes: impl IntoIterator<Item = (String, Rect)>) -> Vec<String> {
         nodes.into_iter().filter(|(_, r)| self.outside(r)).map(|(name, r)| format!("{name} at {r:?}")).collect()
     }
 
@@ -1156,7 +1156,7 @@ impl Shown {
 
     /// The nodes named each of `names` (catalog strings asked for) that reach past either side of the body or that a
     /// full row left less than half a point wide, each with its rect.
-    pub(crate) fn past_named(&self, names: &[&str]) -> Vec<String> {
+    pub fn past_named(&self, names: &[&str]) -> Vec<String> {
         self.past(names.iter().flat_map(|name| self.rects(name).into_iter().map(|r| ((*name).to_owned(), r))))
     }
 
@@ -1166,7 +1166,7 @@ impl Shown {
     /// narrow to fit, so only buttons, check boxes, radio buttons, switches and images are compared. Controls that
     /// share a name are compared narrowest with narrowest, and a name shown on a different number of them than in
     /// `wide` is listed with both counts instead of a rect.
-    pub(crate) fn cut_off(&self, wide: &Shown, names: &[&str]) -> Vec<String> {
+    pub fn cut_off(&self, wide: &Shown, names: &[&str]) -> Vec<String> {
         let mut cut = self.past_named(names);
         for name in names {
             let widths = |shown: &Shown| {
@@ -1190,7 +1190,7 @@ impl Shown {
     }
 
     /// The vertical middles of the nodes named `names`, in order.
-    pub(crate) fn middles(&self, names: &[&str]) -> Vec<f32> {
+    pub fn middles(&self, names: &[&str]) -> Vec<f32> {
         names.iter().flat_map(|name| self.rects(name)).map(|r| r.center().y).collect()
     }
 }
@@ -1198,7 +1198,7 @@ impl Shown {
 /// Panel `panel` of `app` shown at `place` in the whole app window (1440 by 900 pt), drawn in `lang`, with the catalog
 /// strings `names` as `lang` shows them. The test sets `app` up before the call. A floating panel's body is the tab
 /// panel at the left edge the float asked for; a docked panel's body is the tab panel that shows every one of `names`.
-pub(crate) fn floated(mut app: VectorcraftApp, panel: &str, lang: &str, place: Place, names: &[&str]) -> Shown {
+pub fn floated(mut app: VectorcraftApp, panel: &str, lang: &str, place: Place, names: &[&str]) -> Shown {
     use egui::accesskit::{Node, NodeId, Role};
     const AT: f32 = 520.0;
     app.session.prefs.interface_language = lang.into();
