@@ -6,6 +6,9 @@
 //! (`paint.freeform.selectPoint`) instead: its colour, opacity and spread, through
 //! `paint.freeform.setPoint`.
 //!
+//! Dragging its title bar moves it (#862); it stays where it was dropped while it is open, and the
+//! next opening places it from its anchor again.
+//!
 //! The popover is a `StackDialog` on the dialog host. It holds plain data that `pump` pushes each
 //! frame (the target's values, the swatches, what the Color panel shows, where it goes) and files what
 //! the user did for `pump` to apply, since `show` has no app.
@@ -39,6 +42,7 @@ use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::windows::WindowHost;
+use craft::ui::sections::{HeaderAction, HeaderStrength, TitleRow};
 use craft::ui::text::NumberField;
 use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
@@ -448,6 +452,13 @@ impl StackDialog for GradientStopPopover {
         let mut open = true;
         let shown = Popover::new("Gradient stop", Bind::bound(&mut open))
             .overlay(|overlay| overlay.anchor(OverlayAnchor::Rect(*at)))
+            // A title bar the popover is moved by: only the bar moves it, never a press on a control in the body.
+            .header(|ui, cx| {
+                let shown = TitleRow::new(tl!("Gradient")).strength(HeaderStrength::Bar).actions([HeaderAction::Close]).show(ui);
+                if shown.action == Some(HeaderAction::Close) {
+                    cx.request_close();
+                }
+            })
             .close_on_enter(true)
             .show(ui, |ui, _| body(ui, feed, tab, panel, filed, view_size));
         if shown.inner == Some(true) {
@@ -1284,6 +1295,51 @@ mod tests {
                 assert!(popover.left() >= art.right(), "ltr: the popover {popover:?} is right of the art {art:?}");
             }
         }
+    }
+
+    /// #862: dragging the title bar moves the popover, and it stays there while it is open; a drag that starts on a
+    /// control in the body leaves it where it is. Closed and opened again, it hangs from its anchor again.
+    #[test]
+    fn dragging_the_title_bar_moves_the_popover_until_it_closes() {
+        let mut panel = crate::tests::panel_harness::Panel::new(app(), |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        panel.room(vec2(1400.0, 1000.0));
+        let settle = |panel: &mut crate::tests::panel_harness::Panel| {
+            for _ in 0..3 {
+                panel.frame();
+            }
+            panel.rect("Gradient stop")
+        };
+        open_popover(&mut panel.app());
+        let start = settle(&mut panel);
+        // A press on the empty middle of the title bar, beside the Close action.
+        let bar = egui::pos2(start.center().x, panel.rect("Close").center().y);
+        assert!(start.contains(bar), "the title bar {bar:?} is in the popover {start:?}");
+        let by = vec2(120.0, 40.0);
+        panel.drag_between(bar, bar + by, Modifiers::NONE);
+        assert!(is_open(&panel.app()), "a drag is not a press outside");
+        let moved = settle(&mut panel);
+        assert_eq!(moved.min, start.min + by, "the popover follows the title bar");
+        assert_eq!(settle(&mut panel).min, moved.min, "it stays where it was dropped");
+        // A drag from a button in the body does not move it.
+        let button = panel.rect("Color Picker...").center();
+        panel.drag_between(button, button + vec2(-90.0, 60.0), Modifiers::NONE);
+        assert!(is_open(&panel.app()));
+        assert_eq!(settle(&mut panel).min, moved.min, "only the title bar moves it");
+        // Close closes it; opened again, it hangs from its anchor again.
+        panel.click("Close");
+        settle_closed(&mut panel);
+        open_popover(&mut panel.app());
+        assert_eq!(settle(&mut panel).min, start.min, "the next opening forgets the move");
+    }
+
+    fn settle_closed(panel: &mut crate::tests::panel_harness::Panel) {
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert!(!is_open(&panel.app()), "Close closed the popover");
     }
 
     fn stops(app: &VectorcraftApp) -> Vec<GradientStop> {
