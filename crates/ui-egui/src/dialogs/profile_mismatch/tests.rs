@@ -611,14 +611,13 @@ fn paste_asked_before_its_drawing_is_reverted(app: &mut VectorcraftApp) {
     assert!(app.pending_paste.is_none());
 }
 
-/// A drag of the art of the document assigned Display P3 into the active one asks as Paste does:
-/// Cancel drops nothing, and OK drops it as chosen. When the source document's profile changes while
-/// the question is open, OK drops nothing and asks again about the new profile. `count` counts the
-/// active document's objects.
-fn drop_asks_as_paste_does(app: &mut VectorcraftApp, count: impl Fn(&VectorcraftApp) -> usize) {
-    let p3 = Some(cms::DISPLAY_P3);
+/// A drag of the art of the document `source`, which has RGB colors and is assigned Display P3, into
+/// the active one asks as Paste does: Cancel drops nothing, and OK drops it as chosen. When the
+/// source document's profile changes while the question is open, OK drops nothing and asks again
+/// about the new profile. `count` counts the active document's objects.
+fn drop_asks_as_paste_does(app: &mut VectorcraftApp, source: u64, count: impl Fn(&VectorcraftApp) -> usize) {
     let docs = app.session.documents();
-    let at = docs.iter().position(|st| vectorcraft_engine::cmd::colormgmt::doc_profiles(&st.doc).0.as_deref() == p3).unwrap();
+    let at = docs.iter().position(|st| st.uid == source).unwrap();
     let source = &docs[at];
     let ids: Vec<u64> = source.doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
     let n = ids.len();
@@ -855,6 +854,7 @@ fn opening_and_pasting_ask_about_profiles() {
     answer_ok(&mut app, id);
     assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
     assert!(app.session.doc().unwrap().is_dirty(), "assigning changed the document");
+    let assigned = app.session.active().unwrap().uid;
 
     // Profile Mismatches: Ask When Pasting.
     app.run("edit.colorSettings", json!({"askMissingOpen": false, "askMismatchPaste": true})).unwrap();
@@ -876,7 +876,7 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
     a_drop_approval_does_not_copy_source_art_replaced_after_undo();
-    drop_asks_as_paste_does(&mut app, count);
+    drop_asks_as_paste_does(&mut app, assigned, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();
     let r = app.run("edit.paste", json!({})).unwrap();

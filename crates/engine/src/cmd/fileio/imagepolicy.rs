@@ -235,6 +235,11 @@ impl ImagePolicies {
         self.cmyk
     }
 
+    /// The color settings of the document that takes the images in.
+    pub(crate) fn color_settings(&self) -> &Arc<Cms> {
+        &self.cms
+    }
+
     /// Whether the answer, not Color Settings, decides about RGB images, or CMYK ones with `cmyk`.
     pub(super) fn chosen(&self, cmyk: bool) -> bool {
         let model = if cmyk { ColorMode::Cmyk } else { ColorMode::Rgb };

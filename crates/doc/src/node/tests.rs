@@ -130,6 +130,21 @@ fn an_images_embedded_profile_choice_is_saved_and_read_back() {
     assert!(!path.extras().embedded_profile && path.extras_box().is_none(), "kept for images only");
 }
 
+/// The marks that count the images around an object are not saved, and a file that holds them sets none.
+#[test]
+fn image_marks_are_not_saved_or_read() {
+    let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let saved = serde_json::to_value(&plain).unwrap();
+    let mut marked = plain.clone();
+    marked.extras_mut().image_marks = Some(Box::new(crate::ImageMarks { draws: 7, images: 2, moves_art: vec![0], items_stay: true }));
+    assert_ne!(marked, plain);
+    assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
+    let mut file = saved;
+    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "moves_art": [0], "items_stay": true});
+    let back: Node = serde_json::from_value(file).unwrap();
+    assert!(back.extras().image_marks.is_none());
+}
+
 #[test]
 fn rect_live_shape_roundtrip() {
     let l = LiveShape::Rectangle {
@@ -1672,6 +1687,125 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
+/// The ids of `n` and the objects in it that have text wrap options, with those options.
+fn text_wraps(n: &Node) -> Vec<(u64, crate::TextWrap)> {
+    let mut found = vec![];
+    n.walk(&mut |c| found.extend(c.extras().wrap.map(|w| (c.id.0, w))));
+    found
+}
+
+/// What replaces a path takes its text wrap once, and what replaces a group or an object without a
+/// text wrap keeps the ones it holds.
+#[test]
+fn a_replacement_takes_the_text_wrap_of_its_source() {
+    let wrap = crate::TextWrap { offset: 9.0, invert: true };
+    let own = crate::TextWrap { offset: 2.0, invert: false };
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let art = || {
+        let mut part = square(3);
+        part.extras_mut().wrap = Some(own);
+        Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(2), vec![Arc::new(part)]))])
+    };
+
+    let mut path = square(10);
+    let mut group = Node::group(NodeId(11), vec![]);
+    let mut plain = art();
+    plain.take_text_wrap(&path);
+    assert_eq!(text_wraps(&plain), [(3, own)], "the path has no text wrap");
+
+    for n in [&mut path, &mut group] {
+        n.extras_mut().wrap = Some(wrap);
+    }
+    let mut parts = art();
+    parts.take_text_wrap(&path);
+    assert_eq!(text_wraps(&parts), [(1, wrap)]);
+    let mut members = art();
+    members.take_text_wrap(&group);
+    assert_eq!(text_wraps(&members), [(1, wrap), (3, own)]);
+}
+
+/// Art of a symbol instance keeps the wrap objects inside it working, so it goes without the
+/// instance's options when it has some. The instance's options replace those of the art itself, and
+/// the objects inside keep theirs.
+#[test]
+fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
+    let (outer, own) = (crate::TextWrap { offset: 9.0, invert: true }, crate::TextWrap::default());
+    let mut instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().wrap = Some(outer);
+    let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mut wrapped = square();
+    wrapped.extras_mut().wrap = Some(own);
+    let root = Some(crate::TextWrap { offset: 2.0, invert: false });
+    let cases = [
+        (square(), None, vec![(1, outer)]),
+        (wrapped.clone(), None, vec![(2, own)]),
+        (square(), root, vec![(1, outer)]),
+        (wrapped, root, vec![(1, outer), (2, own)]),
+    ];
+    for (part, wrap, expected) in cases {
+        let mut art = Node::group(NodeId(1), vec![Arc::new(part)]);
+        art.extras_mut().wrap = wrap;
+        art.take_text_wrap(&instance);
+        assert_eq!(text_wraps(&art), expected, "the art has {wrap:?}");
+    }
+}
+
+/// Art with an outline past the limit has no text wrap, unless the object it replaces has as large
+/// an outline. Then neither the art nor a part of it copied from that object keeps the options. What
+/// a group holds keeps its own.
+#[test]
+fn art_with_a_large_outline_takes_no_text_wrap() {
+    let square = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art()));
+    // Each square has 4 anchors and 1 subpath.
+    let most = crate::text::MAX_TAKEN_WRAP / 5;
+    let mut source = (*square).clone();
+    source.extras_mut().wrap = Some(crate::TextWrap::default());
+    let art = |count: usize| Node::group(NodeId(1), vec![square.clone(); count]);
+    let mut large = art(most + 1);
+    large.extras_mut().wrap = Some(crate::TextWrap::default());
+    for (count, from, taken) in [(most, &source, 1), (most + 1, &source, 0), (most + 1, &large, 1)] {
+        let mut n = art(count);
+        n.take_text_wrap(from);
+        assert_eq!(text_wraps(&n).len(), taken, "{count} squares");
+    }
+    // Art copied from its source with the options, whose first and last parts are copies too.
+    let mut group = Node::group(NodeId(4), vec![square.clone()]);
+    group.extras_mut().wrap = Some(crate::TextWrap::default());
+    let mut copy = source.clone();
+    copy.id = NodeId(3);
+    let copy = Arc::new(copy);
+    let wrapped = |count: usize, from: &Node| {
+        let mut n = art(count);
+        n.extras_mut().wrap = Some(crate::TextWrap::default());
+        let parts = n.children_mut().unwrap();
+        parts[0] = copy.clone();
+        parts[count - 1] = copy.clone();
+        n.take_text_wrap(from);
+        text_wraps(&n).into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    assert_eq!(wrapped(most, &source), [1]);
+    assert!(wrapped(most + 1, &source).is_empty());
+    assert_eq!(wrapped(most, &group), [1, 3, 3]);
+    assert_eq!(wrapped(most + 1, &group), [3, 3]);
+}
+
+/// The fills and strokes that a clipping path paints have none of its text wrap options, whether
+/// it is a path or the group of its pieces.
+#[test]
+fn the_paint_of_a_clipping_path_has_no_text_wrap() {
+    let mut path = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(path.clone())]);
+    pieces.extras_mut().clip_pieces = true;
+    for clip in [&mut path, &mut pieces] {
+        clip.extras_mut().wrap = Some(crate::TextWrap::default());
+        let paint = clip.clip_paint();
+        for part in [paint.fill.unwrap(), paint.stroke.unwrap()] {
+            assert!(text_wraps(&part).is_empty(), "object {}", clip.id.0);
+        }
+        assert_eq!(text_wraps(clip), [(clip.id.0, crate::TextWrap::default())]);
+    }
+}
+
 /// Changing clipping kind normalizes marks just as saving and reopening would.
 #[test]
 fn clipping_kind_transitions_normalize_marks() {
@@ -2227,6 +2361,32 @@ fn transformed_plates_keep_the_composites_step_counts() {
             assert_eq!(crate::blend::blend_steps(plate_keys, plate_spec), crate::blend::blend_steps(keys, spec));
         }
     }
+}
+
+/// Dropping a plain port frame makes a path transformed and back equal to the path it was. A frame that is not plain,
+/// or that a turned box does not stand for, stays.
+#[test]
+fn a_plain_port_frame_is_dropped_and_any_other_stays() {
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+    let mut scaled = path.clone();
+    scaled.transform(Affine::scale_non_uniform(2.0, 1.0), false);
+    let frame = scaled.extras().port_frame;
+    assert!(frame.is_some(), "the scale gives the path a frame");
+    scaled.drop_plain_port_frame();
+    assert_eq!(scaled.extras().port_frame, frame, "a scaled frame stays");
+    scaled.transform(Affine::scale_non_uniform(0.5, 1.0), false);
+    scaled.drop_plain_port_frame();
+    assert_eq!(scaled, path);
+
+    let mut reset = path.clone();
+    reset.transform(Affine::rotate(0.5), false);
+    reset.bbox_angle = 0.0;
+    reset.transform(Affine::rotate(-0.5), false);
+    assert_ne!(reset.bbox_angle, 0.0, "a box reset while the path was turned turns with it");
+    let frame = reset.extras().port_frame;
+    assert!(frame.is_some(), "the frame says where the path's sides are");
+    reset.drop_plain_port_frame();
+    assert_eq!(reset.extras().port_frame, frame, "a plain frame under a turned box stays");
 }
 
 /// A copy of a node is equal to it until any one field changes, and copies that share their

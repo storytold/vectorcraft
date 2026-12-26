@@ -418,10 +418,12 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
 /// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
-/// and no command runs when there is nothing to deselect or add.
+/// and no command runs when there is nothing to deselect or add. `true` on a layer whose art is
+/// selected already still ends the selection of text, as `selected = true` on one object does.
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
+    let mut had = false;
     let (ids, over) = with_doc(h, doc, |s, st| {
         let inside = |o: &NodeId| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id));
         let selected = &st.selection.objects;
@@ -456,10 +458,11 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
         for o in candidates {
-            if have.contains(&o)
-                || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o)
-                || (s.guides_locked() && crate::is_guide_path(&st.doc, o))
-            {
+            if have.contains(&o) {
+                had = true;
+                continue;
+            }
+            if !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) || (s.guides_locked() && crate::is_guide_path(&st.doc, o)) {
                 continue;
             }
             // Only art that would be added counts toward the limit.
@@ -475,10 +478,14 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("a selection takes at most {MAX_LISTED} objects")));
     }
     if ids.is_empty() {
+        if had {
+            super::text::selection::end_in(h, doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     let command_id = if on { "select.add" } else { "select.toggle" };
     on_doc(h, doc.uid, false, |h| command(h, command_id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    super::text::selection::end_in(h, doc.uid);
     Ok(Data::Undefined)
 }
 
