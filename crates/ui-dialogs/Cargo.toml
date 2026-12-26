@@ -1,0 +1,25 @@
+[package]
+name = "vectorcraft-ui-dialogs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Dialogs of VectorCraft's egui frontend that reach the app through a trait, so they build apart from vectorcraft-ui-egui"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft = { workspace = true, features = ["ui", "automation", "color-ui", "draw"] }
+craft-geom = { workspace = true }
+vectorcraft-brush = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-effects = { workspace = true }
+vectorcraft-engine = { workspace = true }
+vectorcraft-plugins = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-tools = { workspace = true }
+egui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

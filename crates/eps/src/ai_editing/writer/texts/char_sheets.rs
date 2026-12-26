@@ -12,7 +12,7 @@ use super::{TextDoc, V, dict, drawn, held_char, link_key, within_reader};
 use crate::import::NORMAL_CHAR_STYLE;
 
 /// What the text document leaves out of the document's character styles.
-pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
+pub(in crate::ai_editing) const CHARACTER_STYLES: &str = "attributes of character styles other than font, size, leading, horizontal and vertical scale, tracking, baseline shift, rotation, kerning of 0 or Optical, languages the editing data has a number for, All Caps, Small Caps, Superscript and Subscript at the proportions of Document Setup, Standard Vertical Roman Alignment (except in the Normal style), Tate-chu-yoko, Insert Aki, solid fill, solid stroke with its weight, cap, join, miter limit and overprint, swatch links of their colors other than to spot colors, global process colors and Registration, and character styles without a name, with the name of an earlier one, with a name longer than 256 bytes, past the 4,095th or, with their fonts, past the size the editing data has for styles are left out of the editing data for other apps";
 
 /// The key of a character style's attributes in its sheet.
 const ATTRIBUTES: u32 = 6;
@@ -168,6 +168,8 @@ impl TextDoc {
         let mut kept = held_char(&style, paints, None, self.scripts);
         // Key 12 holds one of the two: All Caps is read back without the small capitals.
         kept.small_caps = kept.small_caps.filter(|_| !kept.all_caps);
+        // A language without a number gives way to Normal's.
+        kept.language = kept.language.or_else(|| style.language.as_ref().and(base.language.clone()));
         // One of these the text document has no value for is left out, and type in the style follows
         // Normal's. One the style doesn't set gives way to the one it does that shares its key.
         let differs = [
@@ -176,6 +178,7 @@ impl TextDoc {
             ("small_caps", kept.small_caps != style.small_caps),
             ("position", kept.position != style.position),
             ("standardVerticalRoman", kept.standard_vertical_roman != style.standard_vertical_roman),
+            ("language", kept.language != style.language),
             ("akiLeft", kept.aki_left != style.aki_left),
             ("akiRight", kept.aki_right != style.aki_right),
             ("stroke_miter_limit", !style.stroke.is_none() && kept.stroke_miter_limit != style.stroke_miter_limit),
@@ -189,6 +192,7 @@ impl TextDoc {
             small_caps: kept.small_caps,
             position: kept.position,
             standard_vertical_roman: kept.standard_vertical_roman,
+            language: kept.language.clone(),
             aki_left: kept.aki_left,
             aki_right: kept.aki_right,
             stroke_miter_limit: kept.stroke_miter_limit,
@@ -209,11 +213,11 @@ impl TextDoc {
 
 /// The attributes of a run or style with the attributes `features` that `TextDoc::char_features`
 /// leaves out of them, at the values type without their keys has: upright (10), the font's own
-/// kerning (11), no aki added (49, 50) and Overprint Stroke off (60). Overprint is one of them only
-/// with a stroke, as the reader takes none without.
-fn unset(features: &[(u32, V)]) -> Attributes {
+/// kerning (11), the default language, English: USA (38), no aki added (49, 50) and Overprint Stroke
+/// off (60). Overprint is one of them only with a stroke, as the reader takes none without.
+pub(super) fn unset(features: &[(u32, V)]) -> Attributes {
     let stroked = features.iter().any(|(k, v)| *k == 57 && matches!(v, V::Bool(true)));
-    [(10, V::Small(0.0)), (11, V::Int(1)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
+    [(10, V::Small(0.0)), (11, V::Int(1)), (38, V::Int(0)), (49, V::Small(0.0)), (50, V::Small(0.0)), (60, V::Bool(false))]
         .into_iter()
         .filter(|(k, _)| (*k != 60 || stroked) && !features.iter().any(|(f, _)| f == k))
         .collect()
@@ -301,6 +305,7 @@ fn sets(attrs: &Map<String, Value>, key: u32) -> bool {
         12 => &["all_caps", "small_caps"],
         13 => &["position"],
         35 => &["tateChuYoko", "standardVerticalRoman"],
+        38 => &["language"],
         49 => &["akiLeft"],
         50 => &["akiRight"],
         53 | 56 => &["fill"],
