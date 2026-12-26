@@ -77,6 +77,7 @@ mod halftone_pictures;
 pub(crate) mod host;
 pub mod hpgl_options;
 pub mod hyphenation;
+pub(crate) mod import_opens;
 pub mod import_pdf;
 pub mod indexed_color;
 pub mod javascript_files;
