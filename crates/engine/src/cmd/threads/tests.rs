@@ -2620,10 +2620,9 @@ fn symbol_art_keeps_polytonic_marks_and_an_unthreaded_duplicate_drops_them() {
 /// there as on the page, by the spelling of the paragraph the shown text ends in.
 #[test]
 fn symbol_art_of_a_last_frame_breaks_greek_by_the_paragraph_it_shows() {
-    for (story, marks, shown) in [
-        ("λέγοντες έχοντες\nἔχοντες", (false, true), (false, false)),
-        ("λέγοντες ἔχοντες\nέχοντες", (true, false), (true, true)),
-    ] {
+    for (story, marks, shown) in
+        [("λέγοντες έχοντες\nἔχοντες", (false, true), (false, false)), ("λέγοντες ἔχοντες\nέχοντες", (true, false), (true, true))]
+    {
         let (mut s, [_, b]) = greek_thread(["λέγοντες\n", story]);
         let (page, at) = greek_breaks(&s.doc().unwrap().doc, b);
         assert_eq!(page, marks, "{story}: on the page");

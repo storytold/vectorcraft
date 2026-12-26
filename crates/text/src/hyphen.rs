@@ -766,10 +766,12 @@ mod tests {
     /// not make it so.
     #[test]
     fn one_letter_puts_greek_text_in_polytonic_spelling() {
-        for text in ["λέγοντες ἔχοντες", "καλὸς", "λόγῳ", "ε\u{313}\u{301}χω", "ε\u{301}\u{313}χω", "και τοῦ", "ά\u{304}", "\u{1fbc}"] {
+        for text in ["λέγοντες ἔχοντες", "καλὸς", "λόγῳ", "ε\u{313}\u{301}χω", "ε\u{301}\u{313}χω", "και τοῦ", "ά\u{304}", "\u{1fbc}"]
+        {
             assert!(has_polytonic_letter(text), "{text}");
         }
-        for text in ["", "λέγοντες έχοντες", "λ\u{1f73}γοντες", "λε\u{301}γοντες", "προΐσταμαι", "père", "αλλ\u{1fbd} εγώ", "α \u{300}"] {
+        for text in ["", "λέγοντες έχοντες", "λ\u{1f73}γοντες", "λε\u{301}γοντες", "προΐσταμαι", "père", "αλλ\u{1fbd} εγώ", "α \u{300}"]
+        {
             assert!(!has_polytonic_letter(text), "{text}");
         }
     }
