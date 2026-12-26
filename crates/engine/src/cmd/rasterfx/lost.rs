@@ -81,7 +81,8 @@ impl LostImages {
     fn missing_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork) -> Result<bool> {
         let Some(which) = self.which else { return Ok(false) };
         let mounted = doc.with_placed_art();
-        let written = exported_art(&mounted, regions, hidden, &|n| imaged(n, which));
+        let omit_masks = matches!(which, Which::Pixel { filters: false, .. });
+        let written = exported_art(&mounted, regions, hidden, omit_masks, &|n| imaged(n, which));
         // Effects that the preparation leaves alone (a hidden object's, or those SVG draws live)
         // lose nothing, whatever is lost in art the file leaves out.
         if self.written(doc, &written.objects).next().is_none() {
@@ -105,7 +106,7 @@ pub(in crate::cmd) fn any_undecodable<'a>(images: impl IntoIterator<Item = &'a P
 #[cfg(test)]
 mod tests {
     use craft_geom::Affine;
-    use vectorcraft_doc::{Effect, ImageObject, LinkInfo, Node, NodeKind};
+    use vectorcraft_doc::{Appearance, Effect, ImageObject, LinkInfo, Node, NodeKind, OpacityMask};
 
     use super::*;
 
@@ -133,6 +134,34 @@ mod tests {
             let mut warnings = vec![];
             lost.note_over(&doc, None, HiddenArtwork::Omitted, &mut warnings);
             assert_eq!(warnings.len(), count, "{warnings:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_image_under_a_raster_effect_in_an_omitted_mask_is_not_noted() {
+        let mut doc = Document::new(100.0, 100.0);
+        let image = ImageObject {
+            key: "none".into(),
+            width: 20,
+            height: 10,
+            xf: Affine::translate((10.0, 10.0)),
+            link: Some(LinkInfo::new("/nowhere/art.png")),
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut mask = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        mask.appearance.effects.push(Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 4}), visible: true });
+        let shape = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 20.0));
+        let masked = Node::path(doc.alloc_id(), shape, Appearance::default_art()).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        doc.insert(Some(doc.layers[0].id), 0, masked).unwrap();
+
+        let piece = NodeId(doc.peek_next_id());
+        for (filters, expected) in [(false, vec![]), (true, vec![UNDECODED])] {
+            let which = Which::Pixel { cmyk: false, filters };
+            let lost = LostImages { any: true, which: Some(which), by_object: vec![(piece, DecodeFailures::default())], staged_images: vec![] };
+            let mut warnings = vec![];
+            lost.note_over(&doc, None, HiddenArtwork::Omitted, &mut warnings);
+            assert_eq!(warnings, expected);
         }
     }
 }

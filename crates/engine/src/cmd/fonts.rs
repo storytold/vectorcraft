@@ -556,15 +556,22 @@ pub(super) fn printed_art(
     walk.into_art()
 }
 
-/// The images and objects of `d` that an export of `areas` (document space; `None`: the whole of
-/// the art) writes, found on all layers as [`printed_art`] finds them for Print. `hidden` names the
-/// hidden objects the export writes anyway, and `makes_image` says whether the file holds the raster
-/// effects of an object as images: an SVG can draw them itself.
-pub(super) fn exported_art(d: &Document, areas: Option<&[Rect]>, hidden: HiddenArtwork, makes_image: &dyn Fn(&Node) -> bool) -> PrintedArt {
+/// Collects the images and objects that an export writes across all layers. `areas` gives the
+/// regions in document space, or `None` for the whole document. `hidden` selects which hidden
+/// objects to include. `makes_image` identifies objects drawn into images with their raster
+/// effects. With `omit_masks`, only masks inside an enclosing rasterized object count.
+pub(super) fn exported_art(
+    d: &Document,
+    areas: Option<&[Rect]>,
+    hidden: HiddenArtwork,
+    omit_masks: bool,
+    makes_image: &dyn Fn(&Node) -> bool,
+) -> PrintedArt {
     let mut walk = Printed::new(d);
     walk.fallbacks = Some(PrintedFallbacks::default());
     walk.images = Some(BTreeMap::new());
     walk.hidden = hidden;
+    walk.omit_masks = omit_masks;
     walk.makes_image = Some(makes_image);
     walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.into_art()
@@ -746,6 +753,8 @@ struct Printed<'a> {
     makes_image: Option<&'a dyn Fn(&Node) -> bool>,
     /// Whether the walk is in an object with such effects, while [`Printed::images`] are collected.
     in_effect: bool,
+    /// Whether to skip opacity masks outside enclosing rasterized objects.
+    omit_masks: bool,
     /// [`PrintedArt::objects`], while the images are collected.
     objects: HashSet<NodeId>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
@@ -933,6 +942,7 @@ impl<'a> Printed<'a> {
             missing_in_effect: false,
             makes_image: None,
             in_effect: false,
+            omit_masks: false,
             objects: HashSet::new(),
             pixels: ImagePixels::All,
             painting: true,
@@ -1001,7 +1011,7 @@ impl<'a> Printed<'a> {
         self.knockout = n.knocks_out(knockout);
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
-            self.visible_contents(n, areas);
+            self.visible_contents(n, areas, in_effect);
         }
         self.painting = painting;
         self.knockout = knockout;
@@ -1076,7 +1086,7 @@ impl<'a> Printed<'a> {
         }
     }
 
-    fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+    fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, enclosing_effect: bool) {
         // Separations hide inkless images along with their opacity masks.
         if self.separations
             && self.skip_overprints.is_some()
@@ -1109,7 +1119,7 @@ impl<'a> Printed<'a> {
             self.objects.insert(n.id);
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && (!self.omit_masks || enclosing_effect));
         let (runs, overflows, ruby_omitted) = match &n.kind {
             NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
             _ => (vec![], false, false),
