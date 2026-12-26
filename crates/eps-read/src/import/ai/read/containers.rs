@@ -157,14 +157,19 @@ impl<'a> Reader<'a> {
         n
     }
 
+    /// The container that operator `what` ends.
+    fn close_container(&mut self, what: &str) -> Result<Frame, String> {
+        match what {
+            "U" => self.close(what, |k| matches!(k, Kind::Group)),
+            "*U" => self.close(what, |k| matches!(k, Kind::Compound)),
+            "*W" => self.close(what, |k| matches!(k, Kind::Wrap)),
+            _ => self.close(what, |k| matches!(k, Kind::Clip)),
+        }
+    }
+
     pub(super) fn end_container(&mut self, what: &str, hidden: bool) -> Result<(), String> {
         self.multi_mask_container_ends()?;
-        let f = match what {
-            "U" => self.close(what, |k| matches!(k, Kind::Group))?,
-            "*U" => self.close(what, |k| matches!(k, Kind::Compound))?,
-            "*W" => self.close(what, |k| matches!(k, Kind::Wrap))?,
-            _ => self.close(what, |k| matches!(k, Kind::Clip))?,
-        };
+        let f = self.close_container(what)?;
         let Frame {
             kind,
             children: mut kids,
@@ -184,10 +189,7 @@ impl<'a> Reader<'a> {
         // after it, with no offset (the format gives none) unless its dictionary gives its options.
         // One before the text is below it, so the text flows around it only once it is moved above.
         if matches!(kind, Kind::Wrap) {
-            let graphics = kids.iter_mut().filter(|k| !matches!(k.kind, NodeKind::Text(_)) && slot_of(k.name.as_deref()).is_none());
-            for k in graphics.filter(|k| k.extras().wrap.is_none()) {
-                k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
-            }
+            wrap_text_around(&mut kids);
         }
         if self.is_type_part(&kind, &kids, &clips) {
             if let Some(parent) = self.frames.last_mut() {
@@ -343,7 +345,7 @@ impl<'a> Reader<'a> {
             }
             _ => false,
         };
-        if holds && vectorcraft_effects::has_geometry(&n.appearance.effects) && ungrouped_count(n) > 1 {
+        if holds && n.appearance.effects.iter().any(reshapes_around_bounds) && ungrouped_count(n) > 1 {
             self.warn(GROUP_NOT_CLIPPED);
             return false;
         }
@@ -1333,7 +1335,7 @@ impl<'a> Reader<'a> {
     /// `kids`, the members of a compound path that ends, as the type among those at `clips`, the paths ([`parted`]), and the
     /// order in which they paint. The paths' fill goes in the place of the first member that contributes a shared fill, not
     /// one that paints apart ([`Self::paint_apart`]). An error past the limit of objects.
-    fn painted_parts(&mut self, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<(Vec<Node>, Vec<Node>, Vec<PaintedPart>), String> {
+    fn painted_parts(&mut self, kids: Vec<Node>, clips: &[usize], hidden: bool) -> Result<PaintedParts, String> {
         let clips: HashSet<usize> = clips.iter().copied().collect();
         let drawn_fill = !hidden && self.has_drawn_fill(&kids);
         let (mut types, mut paths, mut order) = (vec![], Vec::with_capacity(kids.len()), vec![]);
@@ -3659,8 +3661,19 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
     }
 }
 
+/// Make text flow around each of `kids`, other than type, that has no text wrap options yet.
+fn wrap_text_around(kids: &mut [Node]) {
+    let graphics = kids.iter_mut().filter(|k| !matches!(k.kind, NodeKind::Text(_)) && slot_of(k.name.as_deref()).is_none());
+    for k in graphics.filter(|k| k.extras().wrap.is_none()) {
+        k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
+    }
+}
+
 /// A node and its index among its siblings.
 type Indexed = (usize, Node);
+
+/// The type among the members of a compound path, its paths, and the order in which they paint.
+type PaintedParts = (Vec<Node>, Vec<Node>, Vec<PaintedPart>);
 
 /// Nodes, and the indexes of the clipping paths among them.
 type NodesAndClips = (Vec<Node>, Vec<usize>);
@@ -4960,7 +4973,8 @@ mod tests {
     }
 
     /// A clipping group of one path in a compound path gives the path the effect that reshapes the group. One with more
-    /// objects stays whole, with a warning, as each would have the effect around its own center.
+    /// objects stays whole, with a warning, as each would have the effect around its own center. An effect that only moves
+    /// them goes to each.
     #[test]
     fn an_effect_on_a_clipping_group_in_a_compound_path_reshapes_its_objects_together() {
         let (inner, plain) = nested_compound_with_effect();
@@ -4981,12 +4995,16 @@ mod tests {
         assert_eq!(taken.appearance.effects, inner.appearance.effects);
 
         reader.clip_fills.insert(fill.id);
-        let (kids, _) = reader.with_grouped_clips(vec![group(vec![path.clone(), fill.clone()])], vec![]);
+        let moved = group(vec![path, fill]);
+        let mut scaled = moved.clone();
+        scaled.appearance.effects[0].params = serde_json::json!({"scaleH": 50});
+        let (kids, _) = reader.with_grouped_clips(vec![moved], vec![]);
+        let effects: Vec<_> = kids.iter().map(|n| n.appearance.effects.as_slice()).collect();
+        assert_eq!(effects, [inner.appearance.effects.as_slice(); 2]);
+        assert_eq!(reader.warnings, Vec::<String>::new());
+        let (kids, _) = reader.with_grouped_clips(vec![scaled], vec![]);
         assert!(matches!(kids.as_slice(), [n] if matches!(n.kind, NodeKind::Group { clip: true, .. })), "{kids:?}");
         assert_eq!(reader.warnings, [GROUP_NOT_CLIPPED]);
-        let mut unreshaped = group(vec![path, fill]);
-        unreshaped.appearance.effects.clear();
-        assert_eq!(reader.with_grouped_clips(vec![unreshaped], vec![]).0.len(), 2);
     }
 
     #[test]
