@@ -221,6 +221,9 @@ fn flat_pixels(doc: &Document, renderer: &mut Renderer, paint: &MeshPaint, (flat
             return None;
         }
         extend_edge_colors(&mut drawn, &mask);
+        if cancel::is_cancelled() {
+            return None;
+        }
     }
     Some(drawn)
 }
@@ -230,7 +233,7 @@ fn flat_pixels(doc: &Document, renderer: &mut Renderer, paint: &MeshPaint, (flat
 /// line between their centers crosses has coverage in `mask`. Otherwise it keeps its color. Fully
 /// covered pixels keep their colors. An uncovered pixel with a covered neighbor takes the resolved
 /// color of its nearest covered pixel. Diagonal neighbors count. Pixels farther outside keep their
-/// colors for outward bevels.
+/// colors for outward bevels. Once work is canceled it stops, and the colors stay as they are.
 fn extend_edge_colors(drawn: &mut TracedPixels, mask: &Rendered) {
     let (width, height) = (mask.width as usize, mask.height as usize);
     let pixels = mask.pixels.as_chunks::<4>().0;
@@ -247,6 +250,9 @@ fn extend_edge_colors(drawn: &mut TracedPixels, mask: &Rendered) {
     offsets.sort_unstable_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
 
     for (k, (pixel, from)) in pixels.iter().zip(&mut source).enumerate() {
+        if k % width == 0 && cancel::is_cancelled() {
+            return;
+        }
         *from = match pixel[3] {
             0 => continue,
             255 => k as u32,
