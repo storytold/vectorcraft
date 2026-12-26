@@ -3700,6 +3700,26 @@ fn include_limits_stop_the_following() {
     assert_eq!(statuses(&two_lookups), [IncludeStatus::Checked, IncludeStatus::Checked, IncludeStatus::Limit]);
 }
 
+/// Names and `#includepath` folders the checker doesn't look up cost nothing at the loader, but
+/// each is still worked through for every `#include`: that work is bounded, and the includes past
+/// it are reported as limit, instead of the script's size times its folders being worked through.
+#[test]
+fn includes_whose_folders_are_refused_have_bounded_work() {
+    let folder = format!("/{}", "d".repeat(4000));
+    let paths = vec![folder; 64].join(";");
+    let name = "n".repeat(4000);
+    let mut script = format!("#includepath '{paths}'\n");
+    for i in 0..1000 {
+        script.push_str(&format!("#include '{name}{i}'\n"));
+    }
+    let mut m = mem(&[]);
+    let r = check("main.jsx", script.as_bytes(), Some(&mut m), &Limits::default());
+    // Every folder is absolute, so none is followed: each include is looked up only as named.
+    assert!(m.asked.len() <= 1024, "{}", m.asked.len());
+    assert!(r.includes.iter().any(|i| i.status == IncludeStatus::Limit), "the work stopped");
+    assert!(r.includes.iter().take(10).all(|i| i.status != IncludeStatus::Limit), "the first includes were followed");
+}
+
 #[test]
 fn included_files_not_checked_count_toward_the_limits() {
     use IncludeStatus::*;
