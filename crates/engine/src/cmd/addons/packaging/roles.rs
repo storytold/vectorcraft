@@ -131,6 +131,11 @@ impl RoleTable {
     }
 }
 
+/// The swatch names the role table stored in `d` holds: none while the roles have never been used.
+pub(crate) fn stored_role_swatches(d: &Document) -> impl Iterator<Item = &str> {
+    d.unknown.get(ROLES_KEY).and_then(Value::as_object).into_iter().flat_map(Map::values).filter_map(Value::as_str)
+}
+
 /// Swatch `from` of `d` is now named `to`, and `global` says whether it is still a global color.
 /// A role it carried keeps it under the new name, as the strokes linked to it do; when it stopped
 /// being global, which unlinks those strokes, the role moves to a new name that `setRole` makes a

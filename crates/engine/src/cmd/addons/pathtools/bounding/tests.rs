@@ -293,6 +293,27 @@ fn a_clip_group_counts_by_the_members_of_its_clipping_path_that_clip() {
     }
 }
 
+/// The circle around a clip group whose clipping path is a Repeat of a square and a hidden path
+/// holds the box of the squares. The hidden path still spaces the copies 195 pt apart across and
+/// 35 pt down.
+#[test]
+fn a_clip_group_counts_by_the_shown_copies_of_a_repeat_that_clips() {
+    use std::sync::Arc;
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), Default::default());
+    let shape = Arc::new(square(1, Rect::new(20.0, 20.0, 30.0, 30.0)));
+    let mut hidden = square(2, Rect::new(200.0, 0.0, 210.0, 10.0));
+    hidden.visible = false;
+    let repeat = vectorcraft_doc::RepeatSpec::grid(vec![shape, Arc::new(hidden)], 5.0, 5.0);
+    let mask = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeat)));
+    let art = Arc::new(square(4, Rect::new(0.0, 0.0, 900.0, 900.0)));
+    let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![mask, art], clip: true });
+    let s = session();
+    let mut g = Gathered::new();
+    super::outline_points(&clip, &s.doc().unwrap().doc.symbol_boxes(), &mut g, 0);
+    let (center, r) = shapes::enclosing_circle(&g.points).unwrap();
+    assert!(center.distance(Point::new(220.0, 60.0)) < 1e-3 && (r - 200f64.hypot(40.0)).abs() < 1e-3, "{center:?} {r}");
+}
+
 /// A sublayer that clips its contents counts by its clipping path, and the hidden objects of a
 /// sublayer are left out; a sublayer inside a selected group (as an opened file can put one there)
 /// counts the same way.

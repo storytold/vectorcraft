@@ -120,7 +120,7 @@ pub struct CharStyle {
     pub stroke_cap: LineCap,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub stroke_join: LineJoin,
-    #[serde(default = "ten", skip_serializing_if = "is_ten")]
+    #[serde(default = "ten", deserialize_with = "crate::appearance::read_miter_limit", skip_serializing_if = "is_ten")]
     pub stroke_miter_limit: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_dash: Option<Dash>,
@@ -888,6 +888,13 @@ impl CharStyle {
         self.stroke_dash = st.dash.clone();
         self.stroke_align = st.align;
     }
+    /// Keeps the weight, miter limit and dashes of the character stroke within the ranges
+    /// [`Self::check_ranges`] takes, as [`StrokeLayer::keep_in_range`] keeps an object's.
+    pub fn keep_stroke_in_range(&mut self) {
+        self.stroke_width = crate::appearance::stroke_width_in_range(self.stroke_width);
+        self.stroke_miter_limit = crate::appearance::miter_limit_in_range(self.stroke_miter_limit);
+        self.stroke_dash = self.stroke_dash.take().and_then(Dash::in_range);
+    }
     /// How far the character stroke paints past the glyph outlines (text space): half the weight
     /// centred, the whole weight outside, nothing inside (miter spikes aside).
     pub fn stroke_outset(&self) -> f64 {
@@ -939,18 +946,19 @@ impl CharStyle {
 }
 
 impl crate::Document {
-    /// The superscript, subscript and small caps proportions of the character styles, kept to the
-    /// ranges `document.setup` takes, as [`CharStyle::keep_scripts_in_range`] keeps the type's.
+    /// The superscript, subscript and small caps proportions of the character styles, and of the
+    /// character attributes of paragraph styles, kept to the ranges `document.setup` takes, as
+    /// [`CharStyle::keep_scripts_in_range`] keeps the type's.
     pub(crate) fn keep_style_scripts_in_range(&mut self) {
-        // Character styles store the attributes they set by their serialized names.
-        for def in self.char_styles.iter_mut() {
-            if let Some(v) = def.attrs.get_mut("position")
+        // Styles store the attributes they set by their serialized names.
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(self.para_styles.iter_mut().map(|s| &mut s.char_attrs)) {
+            if let Some(v) = attrs.get_mut("position")
                 && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
                 && p.in_range() != p
             {
                 *v = serde_json::to_value(p.in_range()).unwrap_or(serde_json::Value::Null);
             }
-            if let Some(v) = def.attrs.get_mut("small_caps")
+            if let Some(v) = attrs.get_mut("small_caps")
                 && let Some(size) = v.as_f64()
                 && small_caps_in_range(size) != size
             {

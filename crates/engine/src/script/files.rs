@@ -293,6 +293,8 @@ pub(crate) struct Disk {
     /// While set, the gate of a command the script runs leaves out the files of the open documents
     /// ([`Disk::gate`]): the command reads and writes only where the script's `File` objects may.
     pub(crate) exact: bool,
+    /// The script has ended, and what still runs for it writes no file ([`Disk::end_all_writes`]).
+    ended: bool,
     /// The write bits setting `readonly` cleared from each file in this run, by its device and
     /// inode, which a rename keeps, at most [`MAX_ENTRIES`] files: clearing `readonly` gives them back.
     #[cfg(unix)]
@@ -347,6 +349,7 @@ impl Disk {
             kept: Vec::new(),
             recorded: 0,
             exact: false,
+            ended: false,
             #[cfg(unix)]
             cleared: HashMap::new(),
         };
@@ -435,11 +438,37 @@ impl Disk {
                 self.writes.remove(&g.path, g.folder);
             }
         }
-        let mut ids: Vec<u32> =
-            self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !self.writes.allows(t))).map(|(id, _)| *id).collect();
+        let ids = self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !self.writes.allows(t))).map(|(id, _)| *id).collect();
+        self.end_writes(ids);
+        // Objects that hold a file the run may no longer read give none of it.
+        for o in self.open.values_mut() {
+            if o.read_from.as_deref().is_some_and(|p| !self.scope.allows(p)) {
+                o.unreadable = true;
+            }
+        }
+    }
+
+    /// Holds the files the script has open to the automation roots in force now, which an answer to its dialog narrowed:
+    /// a file outside the write roots is written with what the script gave it before the answer and takes no more
+    /// writes, and one whose text was read from outside the read roots gives no more of it. Text that only the script
+    /// wrote (`w`) it can still read.
+    pub(crate) fn hold_to_roots(&mut self) {
+        let writable = |real: &Path| crate::file_access::check_write_unrecorded(&shown(real)).is_ok();
+        let ids = self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !writable(t))).map(|(id, _)| *id).collect();
+        self.end_writes(ids);
+        for o in self.open.values_mut().filter(|o| o.loaded) {
+            if o.read_from.as_deref().is_some_and(|p| crate::file_access::check_read(&shown(p)).is_err()) {
+                o.unreadable = true;
+            }
+        }
+    }
+
+    /// Writes the open files `ids` as they are now; their objects take no more writes.
+    fn end_writes(&mut self, mut ids: Vec<u32>) {
         // In the order the files were opened, as `flush_all` writes them.
         ids.sort_unstable();
         for id in ids {
+            let changed = self.open.get(&id).filter(|o| o.dirty).and_then(|o| o.target.clone());
             let written = self.flush(id).is_ok();
             if let Some(o) = self.open.get_mut(&id) {
                 // Changes that could not be written stay, so the run's end tries them again and
@@ -449,11 +478,11 @@ impl Disk {
                     o.target = None;
                 }
             }
-        }
-        // Objects that hold a file the run may no longer read give none of it.
-        for o in self.open.values_mut() {
-            if o.read_from.as_deref().is_some_and(|p| !self.scope.allows(p)) {
-                o.unreadable = true;
+            // An object opened earlier on the same file would write its older contents over these then: it is done.
+            if let Some(real) = changed.filter(|_| written) {
+                for (_, o) in self.open.iter_mut().filter(|(i, o)| **i < id && o.withdrawn && o.target.as_ref() == Some(&real)) {
+                    (o.dirty, o.target) = (false, None);
+                }
             }
         }
     }
@@ -486,10 +515,25 @@ impl Disk {
     /// person gave the open documents, `documents`, and the files it may only read because the documents open when
     /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
-        // A save, export or open of a `File` the script names reads and writes as its `File` would.
-        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
+        // A save, export or open of a `File` the script names reads and writes as its `File` would, and
+        // once the script has ended, a command only reads the documents' own files.
+        let (documents, linked) = match (self.exact, self.ended) {
+            (true, _) => (Vec::new(), Default::default()),
+            (false, true) => (Vec::new(), linked.with(documents)),
+            (false, false) => (documents, linked),
+        };
         let held = self.open.values().filter_map(|o| o.target.clone()).collect();
         crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
+    }
+
+    /// Takes away every place the script may write, once its files are flushed ([`Disk::flush_all`]):
+    /// the getters read to show its palettes after it ended change no file. They may still read.
+    pub(crate) fn end_all_writes(&mut self) {
+        self.ended = true;
+        self.writes = ScriptScope::default();
+        for file in self.open.values_mut() {
+            file.target = None;
+        }
     }
 
     /// The files written since this was last asked, to name in the report.
@@ -534,12 +578,13 @@ impl Disk {
     }
 
     /// The run's temporary folder, made the first time it is asked for; `None` when it cannot be
-    /// made, when the automation write roots do not take it, and on the web.
+    /// made, when the automation write roots do not take it, when the script ended before it was
+    /// asked for ([`Disk::end_all_writes`]), and on the web.
     fn temp_dir(&mut self) -> Option<std::path::PathBuf> {
         if cfg!(target_arch = "wasm32") {
             return None;
         }
-        if self.temp.is_none() {
+        if self.temp.is_none() && !self.ended {
             let base = std::env::temp_dir();
             let made = (0..64).find_map(|_| {
                 let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +601,8 @@ impl Disk {
     /// The script's data folder, made the first time it is asked for: for a script run from a file,
     /// a folder named by the SHA-256 of its path in the data folder, and otherwise a folder in the
     /// run's temporary folder. `None` when that folder is a link, cannot be made, or is outside the
-    /// automation write roots.
+    /// automation write roots. Once the script has ended ([`Disk::end_all_writes`]) the folder is not
+    /// made: `None` when it is not there.
     fn user_data_dir(&mut self) -> Option<std::path::PathBuf> {
         if cfg!(target_arch = "wasm32") {
             return None;
@@ -581,13 +627,21 @@ impl Disk {
                 let real = std::fs::canonicalize(d).ok()?;
                 (real == parent.join(name) && std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())).then_some(real)
             };
-            std::fs::create_dir_all(dir.parent()?).ok()?;
+            // Once the script has ended, a folder that is there is only read.
+            let write = !self.ended;
+            if write {
+                std::fs::create_dir_all(dir.parent()?).ok()?;
+            }
             direct(dir.parent()?)?;
-            std::fs::create_dir_all(&dir).ok()?;
+            if write {
+                std::fs::create_dir_all(&dir).ok()?;
+            }
             let real = direct(&dir)?;
             self.scope.fence_open(real.clone());
-            self.writes.fence_open(real.clone());
-            self.grant(real.clone(), true, true);
+            if write {
+                self.writes.fence_open(real.clone());
+            }
+            self.grant(real.clone(), write, true);
             self.user_data = Some(real);
         }
         self.user_data.clone().map(crate::cmd::findfiles::plain)
@@ -733,14 +787,18 @@ impl Disk {
     /// writing, whose bytes the run's end would write over the saved file.
     pub(crate) fn save_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
         let real = self.target(path, true)?;
-        if self.open.values().any(|o| o.target.as_deref() == Some(real.as_path())) {
-            return Err(OPEN_FOR_WRITING);
-        }
+        self.closed_for_writing(&real)?;
         match std::fs::metadata(&real) {
             Ok(m) if !m.is_file() => Err(NOT_REGULAR),
             Ok(m) if m.permissions().readonly() => Err(READ_ONLY),
             _ => Ok(real),
         }
+    }
+
+    /// Refuses the real path `real` while a `File` object holds it open for writing: what the object
+    /// wrote is not in the file until it closes.
+    pub(crate) fn closed_for_writing(&self, real: &Path) -> Result<(), &'static str> {
+        if self.open.values().any(|o| o.target.as_deref() == Some(real)) { Err(OPEN_FOR_WRITING) } else { Ok(()) }
     }
 
     /// The real path of the folder `path` that an export writes its files into, as a `File`
@@ -840,6 +898,7 @@ impl Disk {
             bytes
         };
         let mut file = Open::new(bytes, encoding).ok_or_else(|| HostError::Error(UNDECODABLE.to_string()))?;
+        file.loaded = mode != "w" && meta.is_some();
         if mode == "a" {
             file.pos = file.bytes.len();
         }
@@ -872,7 +931,7 @@ impl Disk {
         let mut out = std::fs::File::create(&real).map_err(|_| WRITE_FAILED)?;
         let written = std::io::Write::write_all(&mut out, &file.bytes).is_ok();
         #[cfg(test)]
-        let written = written && !FLUSH_WRITE_FAILS.with(std::cell::Cell::get);
+        let written = written && !FLUSH_WRITE_FAILS.with(|f| f.replace(f.get().saturating_sub(1)) > 0);
         if written {
             file.dirty = false;
         }
@@ -956,6 +1015,7 @@ impl Disk {
         self.charge_read(&real, bytes.len())?;
         let mut file = Open::new(bytes, encoding).ok_or_else(|| HostError::Error(UNDECODABLE.to_string()))?;
         file.read_from = Some(real);
+        file.loaded = true;
         Ok(self.insert(file))
     }
 
@@ -1574,9 +1634,12 @@ struct Open {
     target: Option<std::path::PathBuf>,
     /// The real path of the file the object was opened on, whose bytes it holds.
     read_from: Option<std::path::PathBuf>,
+    /// The object holds bytes read from a file: it was opened with them, or a file was copied over the one it holds.
+    /// Otherwise it holds only what the script wrote to it.
+    loaded: bool,
     dirty: bool,
-    /// The grant the file was opened under was withdrawn while its changes could not be written:
-    /// they are written again when the run ends, and the object takes no more writes.
+    /// The run may no longer write the file ([`Disk::end_writes`]): the object takes no more writes. Changes that
+    /// could not be written then are written again when the run ends.
     withdrawn: bool,
     /// The run may no longer read the file the object holds: `read`, `readln`, `readch` and `seek`
     /// give [`ACCESS_DENIED`], and `eof` is true.
@@ -1610,6 +1673,7 @@ impl Open {
             name: encoding.name().to_string(),
             target: None,
             read_from: None,
+            loaded: false,
             dirty: false,
             withdrawn: false,
             unreadable: false,
@@ -1964,6 +2028,7 @@ fn copy(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         for file in disk.open.values_mut().filter(|o| o.holds(&target)) {
             file.bytes.clone_from(&copied);
             file.pos = file.pos.min(copied.len());
+            file.loaded = true;
             file.dirty = false;
         }
     }
@@ -2025,7 +2090,9 @@ fn xmp_open(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let number = |n: usize| Data::Number(n as f64);
     let (packet, offset, length, writeable, char_form) = if sidecar {
         let Some((text, form)) = sidecar_text(&bytes) else { return Ok(error(UNDECODABLE)) };
-        (Data::String(text), 0, bytes.len(), true, form)
+        // A sidecar without a packet wrapper has no mark that makes it read only.
+        let writeable = vectorcraft_js::find_xmp_packet(text.as_bytes()).is_none_or(|span| span.writeable);
+        (Data::String(text), 0, bytes.len(), writeable, form)
     } else {
         match vectorcraft_js::find_xmp_packet(&bytes) {
             Some(span) => match bytes.get(span.start..span.end).map(std::str::from_utf8) {
@@ -2065,7 +2132,8 @@ fn xmp_utf8_packet(text: &str) -> Result<Vec<u8>, &'static str> {
 /// fails and leaves the file as it is. Open objects of the file hold the new bytes.
 /// The writer omits a leading XML declaration.
 /// On Unix, the destination folder is flushed after writing. A folder flush failure returns an
-/// error after the written path is recorded and open readers receive the replacement packet.
+/// error after the written path is recorded and open readers receive the replacement packet. A
+/// folder that does not answer in time is not an error (`vectorcraft_format::sync_parent`).
 fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let path = arg_text(a, 0);
     let packet = match xmp_utf8_packet(&arg_text(a, 1)) {
@@ -2835,8 +2903,8 @@ thread_local! {
     /// Tests: what the next `createAlias` does with the real path of its link, after looking it up
     /// and before making the link.
     pub(crate) static BEFORE_ALIAS_LINK: std::cell::RefCell<Option<AliasHook>> = const { std::cell::RefCell::new(None) };
-    /// Tests: while set, the bytes `flush` writes fail after the file was opened for them.
-    pub(crate) static FLUSH_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: how many of the next writes of `flush` fail, each after the file was opened for its bytes.
+    pub(crate) static FLUSH_WRITE_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Tests: while set, `xmpWrite` fails after its checks and before it writes.
     pub(crate) static XMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(unix)]
