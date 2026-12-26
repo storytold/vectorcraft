@@ -71,6 +71,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
         id if let Some(switch) = super::tool_switches::switch(id) => switch.is_on(&app.session.prefs),
         id if let Some(option) = super::point_options::option(id) => option.is_on(&app.session.prefs),
+        crate::panels::transform::SQUARE_BOX => app.session.prefs.bounding_box_stays_square,
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),

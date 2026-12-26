@@ -571,7 +571,8 @@ fn the_flip_buttons_mirror_about_the_reference_point() {
 
 /// While the bounding box is turned, the flip buttons mirror the selection along the page's axes about
 /// the reference point of the box square to the page, which X and Y show, and the bounding box flips
-/// with it. The Transform panel's flips mirror along the bounding box, which keeps its angle.
+/// with it. The flip commands do the same without a basis, and with `"box"` mirror along the bounding box,
+/// which keeps its angle.
 #[test]
 fn the_flip_buttons_follow_the_page_while_the_box_is_turned() {
     let turned = || reference_setup(&[("object.rotate", json!({"angle": 30}))]);
@@ -587,14 +588,14 @@ fn the_flip_buttons_follow_the_page_while_the_box_is_turned() {
         assert!(near(b.center(), want) && (b.angle + 30.0).abs() < 1e-6, "{button}: {b:?}, want the center at {want:?}");
     }
     for flip in ["ui.transform.flipHorizontal", "ui.transform.flipVertical"] {
-        let mut app = turned();
-        for params in [json!({}), json!({"basis": null})] {
+        for (params, angle) in [(json!({}), -30.0), (json!({"basis": null}), -30.0), (json!({"basis": "box"}), 30.0)] {
+            let mut app = turned();
             let was = app.selection_box().unwrap().center();
-            app.run(flip, params).unwrap();
+            app.run(flip, params.clone()).unwrap();
             let b = app.selection_box().unwrap();
-            assert!(!near(b.center(), was) && (b.angle - 30.0).abs() < 1e-6, "{flip}: {b:?}");
+            assert!(!near(b.center(), was) && (b.angle - angle).abs() < 1e-6, "{flip} {params}: {b:?}");
         }
-        assert!(app.run(flip, json!({"basis": "turned"})).is_err(), "{flip} with an unknown basis");
+        assert!(turned().run(flip, json!({"basis": "turned"})).is_err(), "{flip} with an unknown basis");
     }
 }
 

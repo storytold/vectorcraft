@@ -24,38 +24,41 @@ use crate::panels::stroke as stroke_panel;
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
-    /// The Select Similar button and its menu: the first to leave.
-    pub const SELECT_SIMILAR: u8 = 0;
+    /// Keep Bounding Box Square to the Page, which leaves before every other member: the Transform link's panel and
+    /// the View menu also have it.
+    pub const SQUARE_BOX: u8 = 0;
+    /// The Select Similar button and its menu: the first to leave after [`SQUARE_BOX`].
+    pub const SELECT_SIMILAR: u8 = 1;
     /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
     /// Similar.
-    pub const LOCKED_ART: u8 = 0;
+    pub const LOCKED_ART: u8 = 1;
     /// The Smart Guides menu, which leaves before the Snapping menu.
-    pub const SMART_GUIDES: u8 = 1;
+    pub const SMART_GUIDES: u8 = 2;
     /// The Snapping menu.
-    pub const SNAPPING: u8 = 2;
+    pub const SNAPPING: u8 = 3;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
     /// show: they leave after Select Similar, Smart Guides and Snapping and before the type groups, the reference point
     /// first.
-    pub const TYPE_FIELDS: [u8; 3] = [3, 4, 5];
+    pub const TYPE_FIELDS: [u8; 3] = [4, 5, 6];
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
     /// they leave after Select Similar, Smart Guides, Snapping and, while they show, the X/Y/W/H fields
     /// ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork show while type
     /// is selected.
-    pub const TYPE: u8 = 6;
+    pub const TYPE: u8 = 7;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original, the label of the selected anchor points' Interpolate switch.
-    pub const DETAIL: u8 = 7;
+    pub const DETAIL: u8 = 8;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 8;
+    pub const OPACITY: u8 = 9;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 9;
+    pub const FIELDS: u8 = 10;
     /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 10;
+    pub const GROUP: u8 = 11;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 11;
+    pub const SIZE: u8 = 12;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 12;
+    pub const EDIT_MODE: u8 = 13;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -994,9 +997,15 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
                     crate::panels::transform::object_bar_fields(app, ui, group);
                 });
             }
+            // The tools that show the box as one to scale and turn the selection by.
+            if matches!(app.session.tool_id(), "selection" | "freeTransform") {
+                Row::new().id_salt("transform-square-box").fit_rank(rank::SQUARE_BOX).show(ui, |ui, _| {
+                    crate::panels::transform::square_box_button(app, ui);
+                });
+            }
         }
     }
-    // Select Similar Objects comes last: it is the first member a narrow bar leaves out.
+    // Select Similar Objects comes last: only Keep Bounding Box Square to the Page leaves a narrow bar before it.
     trailing_select_similar(app, ui);
 }
 

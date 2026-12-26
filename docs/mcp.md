@@ -10767,8 +10767,8 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.insertMenuItem {set?, action?, step?, command, params?}` inserts a menu item's command as a step
   without running it. `command` and `params` (default: `{}`) must be those of an item in the menus that can be a step:
   an item that runs a document command, or a View menu item that the app runs itself (Outline, Pixel Preview, Trim
-  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, the show, hide and snap items, and the
-  choices of the Smart Guides and Snapping submenus except Presets › Custom), or a
+  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, Keep Bounding Box Square to the Page, the
+  show, hide and snap items, and the choices of the Smart Guides and Snapping submenus except Presets › Custom), or a
   Window menu item that shows or hides a panel (`window.panel {panel, toggle: true}`), a bar or a toolbar, changes the
   toolbar's layout, switches to or resets a workspace, or opens a built-in library, without
   opening a dialog first (its label does not end with `…`, except in the name of a saved workspace or toolbar),
@@ -15060,7 +15060,8 @@ at the center of its bounding box turned with it. A press there grabs the object
 about that point with the Selection tool's rotate zone, the Rotate tool's default reference point and `object.rotate`
 without `origin`, so the point stays in place through a rotation. With anchors selected with Direct Selection or with
 ruler guides selected, the rotation turns about the center it used before. `object.rotate {pivot: "box"}` turns a live
-shape about its bounding box's center instead. A rotation without `origin` records `pivot: "shape"` whatever is
+shape about its bounding box's center instead, and `pivot: "page"` turns a live shape about its center point and anything else
+about the center of its bounds square to the page. A rotation without `origin` or `pivot` records `pivot: "shape"` whatever is
 selected, and a saved `object.rotate` step without `pivot` turns about the bounding box's center, as it did when it
 was recorded. A malformed `origin` (not `[x, y]` with two numbers) is an error for `object.rotate`, `object.scale`,
 `object.reflect` and `object.shear`.
@@ -16579,11 +16580,13 @@ it was recorded, and its new journal entry has no `pivot` either. With `basis: "
 `copy` or with `objects: false`, the whole objects or their pattern tiles transform, along the box. For a scale or a reflection with a named `axis`,
 the journal entry records the step's explicit or default `basis`. Replay resolves it against the selection at the time.
 A saved step without `basis` plays along the page's axes. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale and
-Reflect dialogs, the Properties panel's flips and the `transform` tool act along the page's axes. The Properties panel's
-flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page, or, with Use
-Registration Point for Symbol on and one symbol instance selected, the symbol's registration point. The
-Transform panel's flips, the Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the
-tool is the line drawn on the page.
+Reflect dialogs, the flips of the Transform and Properties panels and the `transform` tool act along the page's axes. The
+two panels' flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page, or,
+with Use Registration Point for Symbol on and one symbol instance selected, the symbol's registration point.
+`ui.transform.flipHorizontal` and `ui.transform.flipVertical` take `basis: "page"` (the default) or `"box"`, which acts
+along the box at its kept angle, about the panel's reference point on that box.
+The Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the tool is
+the line drawn on the page.
 
 A Shear tool drag also acts along the box: it slides the art along the box's width or its height, whichever is nearer
 the direction of the drag. Selections whose objects stand at different angles, and anchors selected with Direct
@@ -16591,9 +16594,28 @@ Selection, shear along the page's axes. With anchors selected, a drag released w
 one with the backquote key held transforms only their pattern tiles; both act along the box. `object.shear` and the
 Shear dialog do not follow the box: their `axis` is a line on the page.
 
+The preference `boundingBoxStaysSquare` (General › Keep Bounding Box Square to the Page, off by default) keeps the
+bounding box square to the page after a rotation. With it on, the bounding box and its handles, the panels' reference
+point, and the Selection, Free Transform, Scale, Reflect and Shear tools go by the selection's bounds on the page, for one object
+or several. A side handle then changes the width or the height on the page, which slants a turned object. Objects keep the
+angle of their bounding box, so turning the preference off shows the turned boxes again, and changing the preference
+makes no undo step. The Rotate fields still show the kept angle, and a value typed there turns the object to that angle. Object ›
+Transform › Rotate Bounding Box… and Reset Bounding Box change the kept angle, `document.inspect` reports it, and
+`view.rotateToSelection` turns the view to it. During a Free Distort or Perspective Distort drag the canvas shows the
+distorted corners, and the box is square to the page again at the release.
+Transform commands do not read the preference: `basis: "box"` and `pivot: "box"` mean the box at the kept angle, so a saved
+transform does the same with the preference on or off. `select.markSizeReference` marks the size of the box as it is shown.
+`object.rotate` and `object.shear` take `pivot: "page"` to act about the
+center of the bounds square to the page, and the Rotate and Shear dialogs send it while the preference is on. With it,
+`object.rotate` still turns a single live shape about the center it was drawn about.
+`view.boundingBoxStaysSquare` (desktop app, View › Keep Bounding Box Square to the Page) turns the preference on and off and
+returns the new state. It takes no parameters and has no default shortcut. Its button is beside the flips in the
+Properties and Transform panels, and in the Control bar with the Selection and Free Transform tools while there is room.
+A narrow Properties panel has it as a check box in More Options.
+
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
-turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
+turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned, unless `boundingBoxStaysSquare` is on. The size shown beside the pointer
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
 bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
 Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.
@@ -18346,7 +18368,8 @@ Repeats from a held Escape leave the count alone. The canvas preference `boundin
 by default) also needs the desktop app: on, with View › Show Bounding Box, the bounding box and its handles stay visible while a drag moves the
 selection, and the Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools draw the box around the shape being
 drawn; off, the box hides during both, except that a Selection tool move with `realTimeDrawing` off still moves the
-box. The canvas preference `radialRepeatCenterHandle` (General › Repeat › Show a Center Handle on Radial Repeats,
+box. The canvas preference `boundingBoxStaysSquare` (General › Keep Bounding Box Square to the Page, off by default)
+keeps the bounding box square to the page after a rotation: see "Scale and Reflect on a turned bounding box". The canvas preference `radialRepeatCenterHandle` (General › Repeat › Show a Center Handle on Radial Repeats,
 off by default) applies on the app's canvas. When enabled, a radial repeat that is the only selected object
 and has a radius above 0 shows a handle at the center of its circle. Like the repeat's other handles, it shows with the Selection tool while
 selection edges and the bounding box are visible (View › Show Edges, View › Show Bounding Box). A drag that moves the center takes one undo step (`object.repeat.options` with
@@ -29762,7 +29785,8 @@ Commands:
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
   defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
   bounding box, measured using the box's stored angle, which may differ from the shape's rotation) and no `center`,
-  that point of the box keeps its place. With `center`, the shape moves to that center. With both omitted, its center
+  that point of the box keeps its place; `basis: "page"` takes the point on the box square to the page instead
+  (`"box"` is the default). With `center`, the shape moves to that center. With both omitted, its center
   stays in place. Snapping to the pixel grid and an attachment to a path apply afterward and can move the point.
   A `reference` outside 0 to 8 is an error. A new center, size or rotation moves, scales or turns the object as
   a transform does: a linked opacity mask and placed gradients go with it, pattern tiles go with it when `patterns` (or
