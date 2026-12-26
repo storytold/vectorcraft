@@ -4091,7 +4091,7 @@ pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[
 
 /// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
 /// as the source image of an Image Trace object.
-fn is_live_group(n: &Node) -> bool {
+pub(crate) fn is_live_group(n: &Node) -> bool {
     let x = n.extras();
     n.is_compound_shape()
         || x.trace.is_some()
