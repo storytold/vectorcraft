@@ -734,7 +734,7 @@ fn expanded_with_look(d: &Document, n: &Node) -> Node {
     take_live_effects(d, &mut m, n, baking_clipping_path());
     m.extras_mut().attrs = n.extras().attrs.clone();
     m.extras_mut().wrap = n.extras().wrap;
-    if !matches!(n.kind, NodeKind::Blend { .. }) {
+    if crate::builds_solid(n) || vectorcraft_doc::live::draws_as_one_element(n) {
         m.knockout = Knockout::Off;
     }
     m
