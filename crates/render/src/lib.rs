@@ -83,6 +83,10 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// A layer whose evaluated art was measured ([`Renderer::pass_pieces`]), the bounds of the painted
+/// objects in that art, and the brush art the measure made.
+type PassPieces = (Arc<Node>, Arc<[Rect]>, fx::LiveBrushes);
+
 /// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
 /// of its image were measured with, and those bounds.
 type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
@@ -390,7 +394,7 @@ pub struct Renderer {
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
     /// layer held in its document: kept for a pass over artboards, let go when a frame ends. Each is
     /// kept with the brush art its measure made.
-    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>, fx::LiveBrushes)>,
+    pub(crate) pass_pieces: PtrMap<usize, PassPieces>,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
     /// pass, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,

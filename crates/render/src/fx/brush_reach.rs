@@ -170,68 +170,7 @@ impl Measure<'_, '_> {
             return painted_reach(self.symbols, n);
         }
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
-            if self.take_placement() {
-                if has_object_fx(n)
-                    && let Some(art) = self.made(|| effects::reshape(Some(doc), n, None))?
-                {
-                    return self.art(&art);
-                }
-                let mut left = self.left.get();
-                let art = effects::expanded_live_group_charged(Some(doc), n, &mut left);
-                self.left.set(left);
-                if let Some((art, _)) = art {
-                    let b = if has_object_fx(&art) { self.object(&art) } else { self.art(&art) };
-                    return b.map(|b| with_own_raster_reach(self.symbols, n, b));
-                }
-            }
-            if self.has_estimate() {
-                return None;
-            }
-            let previous = self.reach.replace(0.0);
-            let drawn = Cell::new(false);
-            let source = |n: &Node| drawn.set(self.object(n).is_some() || drawn.get());
-            let mut scale = 1.0_f64;
-            // The steps of a blend can draw brush art that its keys do not, or draw it wider: a step
-            // takes the brush of the nearer key, and its opacity, stroke weight and shape lie between
-            // those of both keys. A step copies the blends in its keys: painted keys count in the first
-            // `PLACEMENTS` blends met inside steps, as each level of nested blends multiplies the steps.
-            if let NodeKind::Blend { children, spec } = &n.kind {
-                let in_step = self.in_step.replace(true);
-                let undrawn = |n: &Node| {
-                    let faint =
-                        |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (s.opacity <= 0.0 || s.width <= 0.0));
-                    !n.visible || n.opacity <= 0.0 || n.appearance.items.iter().any(faint)
-                };
-                let left = self.nested_blends.get();
-                if in_step {
-                    self.nested_blends.set(left.saturating_sub(1));
-                }
-                let painted = |n: &Node| {
-                    (!in_step || left > 0)
-                        && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
-                };
-                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| source(&step));
-                self.in_step.set(in_step);
-            }
-            for c in n.children().into_iter().flatten() {
-                source(c);
-                if !self.has_estimate()
-                    && let NodeKind::Repeat(r) = &n.kind
-                    && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
-                    && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
-                    && let Some(frame) = c.bounds_in_frame(self.symbols, grid.source_frame(), false)
-                    && let Some(fit) = vectorcraft_doc::repeater::fit_scale(grid, frame)
-                {
-                    scale = scale.max(fit);
-                }
-            }
-            // The copies draw brush art, also when that of the source stays in the boxes of its paths.
-            if drawn.get() {
-                self.estimate();
-            }
-            // Allow for rotation of the source brush reach as well as scaling.
-            let reach = self.reach.replace(previous);
-            return self.fallback(n, None, reach, scale * std::f64::consts::SQRT_2);
+            return self.live(n);
         }
         if effects::has_container_appearance(n) {
             return self.container(n);
@@ -325,6 +264,73 @@ impl Measure<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// [`Self::object`] of `n`, a blend, envelope or repeat: the brush art of its evaluated art, or an
+    /// estimate from its source members and a blend's steps where that art is not made.
+    fn live(&self, n: &Node) -> Option<Rect> {
+        let doc = self.symbols.document();
+        if self.take_placement() {
+            if has_object_fx(n)
+                && let Some(art) = self.made(|| effects::reshape(Some(doc), n, None))?
+            {
+                return self.art(&art);
+            }
+            let mut left = self.left.get();
+            let art = effects::expanded_live_group_charged(Some(doc), n, &mut left);
+            self.left.set(left);
+            if let Some((art, _)) = art {
+                let b = if has_object_fx(&art) { self.object(&art) } else { self.art(&art) };
+                return b.map(|b| with_own_raster_reach(self.symbols, n, b));
+            }
+        }
+        if self.has_estimate() {
+            return None;
+        }
+        let previous = self.reach.replace(0.0);
+        let drawn = Cell::new(false);
+        let source = |n: &Node| drawn.set(self.object(n).is_some() || drawn.get());
+        let mut scale = 1.0_f64;
+        // The steps of a blend can draw brush art that its keys do not, or draw it wider: a step
+        // takes the brush of the nearer key, and its opacity, stroke weight and shape lie between
+        // those of both keys. A step copies the blends in its keys: painted keys count in the first
+        // `PLACEMENTS` blends met inside steps, as each level of nested blends multiplies the steps.
+        if let NodeKind::Blend { children, spec } = &n.kind {
+            let in_step = self.in_step.replace(true);
+            let undrawn = |n: &Node| {
+                let faint = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (s.opacity <= 0.0 || s.width <= 0.0));
+                !n.visible || n.opacity <= 0.0 || n.appearance.items.iter().any(faint)
+            };
+            let left = self.nested_blends.get();
+            if in_step {
+                self.nested_blends.set(left.saturating_sub(1));
+            }
+            let painted = |n: &Node| {
+                (!in_step || left > 0)
+                    && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
+            };
+            vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| source(&step));
+            self.in_step.set(in_step);
+        }
+        for c in n.children().into_iter().flatten() {
+            source(c);
+            if !self.has_estimate()
+                && let NodeKind::Repeat(r) = &n.kind
+                && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
+                && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
+                && let Some(frame) = c.bounds_in_frame(self.symbols, grid.source_frame(), false)
+                && let Some(fit) = vectorcraft_doc::repeater::fit_scale(grid, frame)
+            {
+                scale = scale.max(fit);
+            }
+        }
+        // The copies draw brush art, also when that of the source stays in the boxes of its paths.
+        if drawn.get() {
+            self.estimate();
+        }
+        // Allow for rotation of the source brush reach as well as scaling.
+        let reach = self.reach.replace(previous);
+        self.fallback(n, None, reach, scale * std::f64::consts::SQRT_2)
     }
 
     /// Measures inline graphics with their layout transforms and the renderer's nesting limit.
