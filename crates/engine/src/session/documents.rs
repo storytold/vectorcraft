@@ -288,6 +288,8 @@ impl Session {
             keyboard_text: false,
             toasts: Default::default(),
             script_key: None,
+            script_user_text: None,
+            script_text_left: None,
             script_engines: crate::script::EnginesKey::new(),
             script_stop: vectorcraft_js::Interrupt::new(),
             script_report: None,
@@ -392,6 +394,7 @@ impl Session {
         if self.active.is_none() {
             return;
         }
+        self.leave_user_text();
         self.restart_tool();
         let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
         if self.draw_mode == crate::DrawMode::Inside {
@@ -418,7 +421,7 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state.
-    fn restart_tool(&mut self) {
+    pub(crate) fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -452,6 +455,7 @@ impl Session {
     /// does, while the current document stays the same (a switch to another view of it). Draw
     /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
+        self.leave_user_text();
         self.restart_tool();
     }
 
@@ -548,10 +552,11 @@ impl Session {
     /// it still has as its file gave them ([`Document::unresolved_fonts`]). The open document and its
     /// interaction stay as they are. A save has waited for the installed fonts by now
     /// ([`Session::finish_fonts`]); a recovery copy made without them (as the app closes, say) keeps
-    /// the names the file gave, and its details list them.
-    pub(crate) fn lay_out_to_write(doc: &mut Arc<Document>) {
+    /// the names the file gave, and its details list them. `threads_wait` is the open document's
+    /// [`DocState::threads_wait_for_packs`].
+    pub(crate) fn lay_out_to_write(doc: &mut Arc<Document>, threads_wait: bool) {
         Self::lay_out_copy(doc, |doc| {
-            measure_type(doc);
+            measure_type(doc, threads_wait);
             sample_repeaters(doc, &mut Default::default(), &mut None, cmd::repeater::RenderInputs::Fonts)
         });
     }
@@ -600,7 +605,7 @@ impl Session {
     fn lend_layout(&mut self) -> Option<LentLayout> {
         let st = self.active_mut()?;
         let mut lent = st.doc.clone();
-        Self::lay_out_to_write(&mut lent);
+        Self::lay_out_to_write(&mut lent, st.threads_wait_for_packs);
         if Arc::ptr_eq(&lent, &st.doc) {
             return None;
         }
@@ -894,15 +899,9 @@ impl Session {
             let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
             let Some(st) = self.docs.get_mut(index) else { continue };
             let kept = st.doc.clone();
-            // A panic (a bug) leaves the document as it was, counted as measured so that it is not
-            // tried again until the fonts next change.
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok(changed) => active_changed |= changed && self.active == Some(index),
-                Err(_) => {
-                    st.doc = kept;
-                    st.doc.type_measured.set(now);
-                    st.revision += 1;
-                }
+                Err(_) => st.measuring_failed(kept, now),
             }
             drop(lent);
         }
@@ -1175,12 +1174,30 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
     !names.is_empty() && t.runs.iter().any(|r| names.contains(&r.style.font_family.to_lowercase()))
 }
 
+impl DocState {
+    /// Go back to `kept`, the document before measuring it at count `now` panicked (a bug). It counts
+    /// as measured, so that it is not tried again until the fonts or the Language packs next change.
+    /// When the packs had changed, its threads flow again then.
+    pub(crate) fn measuring_failed(&mut self, kept: Arc<Document>, now: u64) {
+        self.threads_wait_for_packs |= measured_before_packs(&kept);
+        self.doc = kept;
+        self.doc.type_measured.set(now);
+        self.revision += 1;
+    }
+}
+
+/// Whether `doc` was last measured before the Language packs last changed.
+fn measured_before_packs(doc: &Document) -> bool {
+    doc.type_measured.get() < cmd::fonts::packs_generation()
+}
+
 /// The threads of `doc` that may break between their frames elsewhere since the Language packs
 /// changed, as a frame of each: those with type in a language that reads a pack's patterns, when
-/// `doc` was measured before that change. A word that moves to another frame can leave every frame
+/// the document was measured before that change or measuring it since then failed (`threads_wait`:
+/// [`DocState::threads_wait_for_packs`]). A word that moves to another frame can leave every frame
 /// measuring as before.
-fn threads_pack_changes_reach(doc: &Document) -> Vec<NodeId> {
-    if doc.type_measured.get() >= cmd::fonts::packs_generation() {
+fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId> {
+    if !threads_wait && !measured_before_packs(doc) {
         return vec![];
     }
     let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
@@ -1199,19 +1216,21 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // same measurements.
     st.revision += 1;
     let mut changed = false;
-    st.change_unsaved(|doc| changed = measure_type(doc));
+    let threads_wait = st.threads_wait_for_packs;
+    st.change_unsaved(|doc| changed = measure_type(doc, threads_wait));
     let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
+    st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
     changed || sampled_changed
 }
 
 /// Measure the type of `doc` in the fonts and with the Language packs now, with the font names it
 /// still has as its file gave them looked up first ([`Document::unresolved_fonts`]) → whether it
-/// changed ([`measure_document`]).
-fn measure_type(doc: &mut Arc<Document>) -> bool {
+/// changed ([`measure_document`]). `threads_wait` as in [`threads_pack_changes_reach`].
+fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     let resolves = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
     if resolves {
         resolve_fonts(Arc::make_mut(doc));
@@ -1231,7 +1250,7 @@ fn measure_type(doc: &mut Arc<Document>) -> bool {
             original.push((i, art));
         }
     }
-    let flowing = threads_pack_changes_reach(doc);
+    let flowing = threads_pack_changes_reach(doc, threads_wait);
     if trees.is_empty() && original.is_empty() && flowing.is_empty() {
         return resolves;
     }

@@ -476,7 +476,8 @@ fn is_page_note(w: &str) -> bool {
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
 /// effects. The type of opacity masks and of the definitions of symbols, graph designs, patterns and
 /// brushes becomes outlines too. Type in a live clipping object that makes too many objects stays
-/// type, with a warning, and so does type of a definition that would look different as outlines.
+/// type, with a warning, and so does type that would look different as outlines, such as the type of a
+/// Repeat or a Blend.
 pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
@@ -2521,8 +2522,9 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.
 /// A PNG, JPEG, GIF, WebP or TIFF whose orientation ([`vectorcraft_doc::cmyk::exif_orientation`]) turns or flips it is
 /// stored as it is shown, with its resolution's axes swapped when it turns a quarter; a CMYK JPEG
-/// or TIFF keeps its inks, at the 8 or 16 bits the file has, and its CMYK ICC profile as a CMYK
-/// TIFF ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
+/// or TIFF keeps its inks at the 8 or 16 bits the file has, or at 16 bits when its samples are
+/// deeper, and keeps its CMYK ICC profile as a CMYK TIFF
+/// ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
