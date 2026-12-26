@@ -620,8 +620,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
   installed fonts not yet loaded too, and the text in a selected placed image when its letters stand apart, dark on a
   light background or light on a dark one. Glyphs fused into one contour, touching letters in images, images with both
-  dark and light text, compound outlined words in the panel's list, and near matches and image searches against
-  installed fonts that are not loaded remain.
+  dark and light text, compound outlined words in the panel's list, and near matches of outlines against
+  installed fonts that are not loaded in the panel's list remain.
 - **Requested, not a documented feature:** optional preservation of font sizes during group scaling (#1034 enhancement).
   Itemized in [type-parity.md](type-parity.md).
 - **Impact:** professional typography and Japanese/Chinese publishing.

@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Shape};
 use serde_json::json;
-use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::{Script, shape_key};
+use vectorcraft_text::{FontDb, FontFace};
 
 use super::{Limits, search, search_within};
 use crate::Session;
@@ -620,7 +621,7 @@ fn faces_past_the_limits_are_skipped_and_counted() {
     let refs: Vec<&BezPath> = shapes.iter().collect();
     let len = files.iter().map(|f| std::fs::metadata(f).unwrap().len()).max().unwrap();
     // Files longer than the limit for one file.
-    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, faces: usize::MAX, script: None };
+    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, letters: 0, faces: usize::MAX, script: None };
     let all = |_: &vectorcraft_text::FontFace| true;
     let small = search_within(&db, &refs, true, Limits { file: len / 2, ..open }, &all).unwrap();
     assert_eq!((small.read, small.skipped, small.faces.len()), (0, 2, 0));
@@ -658,7 +659,7 @@ fn a_file_that_grows_past_the_limits_after_the_listing_is_skipped_and_its_bytes_
     });
     // Bytes for both files as listed: the grown file's reading takes one more than the limit for
     // one file, which leaves too little for the second.
-    let limits = Limits { file: second, read: first + second, glyphs: usize::MAX, faces: usize::MAX, script: None };
+    let limits = Limits { file: second, read: first + second, glyphs: usize::MAX, letters: 0, faces: usize::MAX, script: None };
     let token = vectorcraft_doc::cancel::CancelToken::new();
     let all = |_: &vectorcraft_text::FontFace| true;
     let found = vectorcraft_doc::cancel::scope(&token, Some(sink), || search_within(&db, &refs, true, limits, &all)).unwrap();
@@ -675,7 +676,7 @@ fn the_glyph_budget_counts_the_glyphs_drawn() {
     let drawn = vectorcraft_text::retype::encoded_glyphs(&face);
     assert!(drawn < mapped, "{drawn} of {mapped}");
     // A budget below the face's characters and at the glyphs drawn: the face is compared.
-    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, faces: usize::MAX, script: None };
+    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, letters: 0, faces: usize::MAX, script: None };
     let found = search_within(&db, &refs, true, open, &|_| true).unwrap();
     assert_eq!((found.read, found.skipped, found.faces.len()), (1, 0, 1));
 }
@@ -709,7 +710,7 @@ fn faces_a_list_turns_down_are_loaded_and_take_no_place() {
     let shapes = glyphs(&db, "k");
     let refs: Vec<&BezPath> = shapes.iter().collect();
     // Two places, and the first face found is turned down: the next two are listed.
-    let found = super::search_listed(&db, &refs, 2, None, &|f| f.family != "Retype Copy R").unwrap();
+    let found = super::search_listed(&db, &refs, &[], 2, None, &|f| f.family != "Retype Copy R").unwrap();
     let mut families: Vec<&str> = found.faces.iter().map(|f| f.family.as_str()).collect();
     families.sort_unstable();
     assert_eq!(families, ["Retype Copy S", "Retype Copy T"]);
@@ -733,7 +734,7 @@ fn a_script_limits_the_installed_fonts_read_and_the_characters_compared() {
         let db = FontDb::with_font_dirs(vec![dir]);
         let shapes = glyphs(&db, text);
         let refs: Vec<&BezPath> = shapes.iter().collect();
-        let found = super::search_listed(&db, &refs, 96, script, &|_| true).unwrap();
+        let found = super::search_listed(&db, &refs, &[], 96, script, &|_| true).unwrap();
         let mut families: Vec<String> = found.faces.iter().map(|f| f.family.clone()).collect();
         families.sort_unstable();
         (families, found.read, found.skipped, latin)
@@ -768,7 +769,7 @@ fn a_loaded_latin_face_does_not_keep_a_japanese_one_of_its_family_out() {
     // Both scripts have §.
     let shapes = glyphs(&db, "§");
     let refs: Vec<&BezPath> = shapes.iter().collect();
-    let found = super::search_listed(&db, &refs, 96, Some(Script::Japanese), &|_| true).unwrap();
+    let found = super::search_listed(&db, &refs, &[], 96, Some(Script::Japanese), &|_| true).unwrap();
     let faces: Vec<(&str, &str)> = found.faces.iter().map(|f| (f.family.as_str(), f.style.as_str())).collect();
     assert_eq!((faces, found.read, found.skipped), (vec![(FAMILY, "Regular")], 1, 0));
 }
@@ -933,7 +934,7 @@ fn retype_fills_the_shapes_no_loaded_font_matches_from_the_installed_fonts() {
     let groups = vec![vec![]; pieces.len()];
     // The first shape is taken as matched already: the others are looked for.
     let keep = super::super::RetypeIndex::build(&db, db.face("Source Sans 3", "Regular"), &keys(&[pieces[0].path.clone()]));
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0, None);
     assert!(!found[0].is_empty() && found[1].is_empty() && found[2].is_empty());
     let left = super::super::left_shapes(&pieces, &groups, &found);
     assert_eq!(left.len(), 2);
@@ -942,7 +943,7 @@ fn retype_fills_the_shapes_no_loaded_font_matches_from_the_installed_fonts() {
     // The faces found join the index, and every shape is matched again.
     let all_keys = keys(&pieces.iter().map(|pc| pc.path.clone()).collect::<Vec<_>>());
     let extra = super::super::RetypeIndex::build(&db, installed.faces.iter().cloned(), &all_keys);
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep, &extra], 0.0, 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep, &extra], 0.0, 0.0, None);
     let whole = |k: usize| found[k].first().expect("one part").clone();
     assert_eq!(whole(0).first().map(|m| m.face.family.as_str()), Some("Source Sans 3"), "a matched shape keeps its match");
     // and gets the face found too, so its line can be set in the face the others match.
@@ -1163,7 +1164,7 @@ fn retype_reads_no_installed_font_for_plain_shapes_alone() {
     let pieces = pieces("W-");
     let groups = vec![vec![]; pieces.len()];
     let keep = super::super::RetypeIndex::build(&db, db.face("Source Sans 3", "Regular"), &keys(&[pieces[0].path.clone()]));
-    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0);
+    let found = super::super::match_pieces(&pieces, &groups, &[&keep], 0.0, 0.0, None);
     let left = super::super::left_shapes(&pieces, &groups, &found);
     assert_eq!(left.len(), 1, "the hyphen is left");
     let installed = super::search_for(&db, &left, 0.0, false).unwrap();
@@ -1243,7 +1244,7 @@ fn files_past_the_glyph_budget_are_skipped_without_being_read() {
     // The second file holds no font after the listing: had it been read, it would give no face
     // to skip.
     std::fs::write(&files[1], vec![0u8; len(&files[1]) as usize]).unwrap();
-    let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, faces: usize::MAX, script: None };
+    let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: drawn, letters: 0, faces: usize::MAX, script: None };
     let found = search_within(&db, &refs, true, limits, &|_| true).unwrap();
     assert_eq!((found.read, found.skipped, found.faces.len()), (1, 1, 1));
 }
@@ -1366,4 +1367,955 @@ fn image_tracing_limits_the_outlines_searched_in_installed_fonts() {
         let pieces = &found.traced.as_ref().unwrap().pieces.0;
         assert!(pieces.iter().any(|pc| pc.image.is_some()), "the image consumed a slot");
     }
+}
+
+/// How far the letters of the images below lean back: no bundled font has such glyphs.
+const SLANT: f64 = 0.6;
+
+/// A font whose glyphs are those of `text` in the bundled Source Sans 3 Regular, leaning back by
+/// `slant`.
+fn slanted_font(family: &str, text: &str, slant: f64) -> Vec<u8> {
+    let db = FontDb::with_font_dirs(vec![]);
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    // The outlines are drawn y down, and the font takes them y up.
+    let lean = Affine::FLIP_Y * Affine::skew(slant, 0.0);
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = text
+        .chars()
+        .map(|ch| vectorcraft_text::FileGlyph { ch, outline: lean * db.outline_uncached(&face, face.glyph_for(ch)), advance: 700.0 })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: format!("{}-Regular", family.replace(' ', "")),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    vectorcraft_text::build_file_font(&info, &glyphs).unwrap()
+}
+
+/// A folder `tag` of installed fonts ([`slanted_font`]), read in the order of `fonts`, with their
+/// files.
+fn slanted_dir(tag: &str, fonts: &[(&str, &str, f64)]) -> (PathBuf, Vec<PathBuf>) {
+    let dir = vectorcraft_testkit::temp_dir(&format!("retype-installed-{tag}"));
+    let (mut after, mut files) = (0, vec![]);
+    for (family, text, slant) in fonts {
+        let path = dir.join(format!("{}.ttf", family.replace(' ', "")));
+        let (path, len) = padded_font(path, slanted_font(family, text, *slant), after);
+        after = len;
+        files.push(path);
+    }
+    (dir, files)
+}
+
+/// A session whose selection is an image that shows `text` in Source Sans 3 Regular, leaning back
+/// by [`SLANT`], its letters apart.
+fn slanted_image(text: &str) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 900, "height": 600})).unwrap();
+    let p = json!({"x": 40, "y": 200, "text": text, "size": 72, "font": "Source Sans 3", "style": "Regular"});
+    let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": text.len(), "tracking": 200})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let group = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    s.execute("object.transform", &json!({"matrix": [1, 0, SLANT, 1, 0, 0]})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 216, "background": "white", "padding": 4})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s
+}
+
+/// The letters of [`slanted_image`], as Retype traces them.
+fn slanted_letters(text: &str) -> Vec<super::super::Piece> {
+    let s = slanted_image(text);
+    let roots = super::super::selected_roots(&s).unwrap();
+    let pieces = super::super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(128)).unwrap().0;
+    assert_eq!(pieces.len(), text.chars().count());
+    assert_eq!(pieces.iter().filter(|pc| pc.image.is_some()).count(), pieces.len());
+    pieces
+}
+
+fn paths(pieces: &[super::super::Piece]) -> Vec<&BezPath> {
+    pieces.iter().map(|pc| &pc.path).collect()
+}
+
+/// The families [`super::search_left`] finds for the traced `letters`, and the faces it read and
+/// left out.
+fn found_for(db: &FontDb, letters: &[&BezPath]) -> (Vec<String>, usize, usize) {
+    let letters = super::Letters::new(letters, super::super::image::DEFAULT_TOLERANCE, false);
+    let found = super::search_left(db, &[], letters, &[], 0.0).unwrap();
+    (found.faces.iter().map(|f| f.family.clone()).collect(), found.read, found.skipped)
+}
+
+#[test]
+fn an_image_s_letters_find_the_installed_font_that_matches_the_most_of_them() {
+    let pieces = slanted_letters("Type");
+    let letters = paths(&pieces);
+    // The font read first holds two of the letters, the next one holds one, and the last one all.
+    let fonts = [("Retype Slant Ty", "Ty", SLANT), ("Retype Slant T", "T", SLANT), ("Retype Slant Type", "Type", SLANT)];
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-most", &fonts).0]);
+    assert_eq!(found_for(&db, &letters), (vec!["Retype Slant Type".to_string()], 3, 0), "every file is read, and one font is loaded");
+    assert!(unloaded(&db, "Retype Slant Ty") && unloaded(&db, "Retype Slant T"));
+    // Two fonts that share the letters out are both found, and one letter does not find a font.
+    let fonts = [("Retype Slant Ty", "Ty", SLANT), ("Retype Slant T", "T", SLANT), ("Retype Slant pe", "pe", SLANT)];
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-shared", &fonts).0]);
+    let (mut families, read, skipped) = found_for(&db, &letters);
+    families.sort_unstable();
+    assert_eq!((families, read, skipped), (vec!["Retype Slant Ty".to_string(), "Retype Slant pe".to_string()], 3, 0));
+    assert!(unloaded(&db, "Retype Slant T"));
+    // The only letter of an image does.
+    let pieces = slanted_letters("T");
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-only", &[("Retype Slant T", "T", SLANT)]).0]);
+    let left: Vec<_> = pieces.iter().collect();
+    let letters = super::super::letters_to_search(&pieces, &left, super::super::image::DEFAULT_TOLERANCE);
+    let found = super::search_left(&db, &[], letters, &[], 0.0).unwrap();
+    assert_eq!((found.read, found.skipped, found.faces.len()), (1, 0, 1));
+    assert_eq!(found.faces[0].family, "Retype Slant T");
+}
+
+#[test]
+fn one_keyed_letter_of_a_multi_letter_image_does_not_find_a_font_for_conversion() {
+    use vectorcraft_text::retype::{is_plain, near_key};
+
+    let mut pieces = slanted_letters("Ty");
+    let mut cluster = BezPath::new();
+    for x in 0..9 {
+        let left = f64::from(x) * 2.0;
+        cluster.extend(kurbo::Rect::new(left, 0.0, left + 1.0, 3.0).to_path(0.0));
+    }
+    assert!(!is_plain(&cluster) && near_key(&cluster).is_none());
+    pieces[1].path = cluster;
+    let dir = slanted_dir("letters-one-key", &[("Retype Slant T", "T", SLANT)]).0;
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let left = [&pieces[0], &pieces[1]];
+    let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+    assert!(letters.is_empty());
+    let found = super::search_left(&db, &[], letters, &[], 0.0).unwrap();
+    assert_eq!((found.read, found.faces.len()), (0, 0));
+
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let letters = paths(&pieces);
+    let (ranked, _) = super::super::fonts::rank_fonts(&db, vec![], &[], &letters, None, true, None).unwrap();
+    assert_eq!(ranked.len(), 1, "a font list accepts one match");
+    assert_eq!(ranked[0].face().family, "Retype Slant T");
+}
+
+/// The letters of one contour are compared first: a font with none of them that holds the others is
+/// found all the same.
+#[test]
+fn a_font_with_none_of_an_image_s_first_letters_is_found_for_the_others() {
+    let pieces = slanted_letters("Tyfkep");
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-last", &[("Retype Slant ep", "ep", SLANT)]).0]);
+    assert_eq!(found_for(&db, &paths(&pieces)), (vec!["Retype Slant ep".to_string()], 1, 0));
+}
+
+/// The matching faces wait to load with the bytes of their files: past 256 MiB in all, the ones
+/// that match less well are dropped.
+#[test]
+fn the_files_of_the_fonts_kept_for_an_image_s_letters_are_bounded() {
+    let pieces = slanted_letters("Type");
+    let fonts = [("Retype Slant Ty", "Ty", SLANT), ("Retype Slant Type", "Type", SLANT), ("Retype Slant p", "p", SLANT)];
+    let (dir, files) = slanted_dir("letters-bytes", &fonts);
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let found = |bytes: [u64; 3]| {
+        let mut letters = super::Letters::new(&paths(&pieces), super::super::image::DEFAULT_TOLERANCE, true);
+        letters.allow(u64::MAX);
+        for (path, bytes) in files.iter().zip(bytes) {
+            let face = db.read_unloaded_file(path, u64::MAX).faces.into_iter().next().unwrap();
+            assert!(letters.compare(&db, &face, bytes, None));
+        }
+        let mut out = super::Installed::default();
+        letters.load(&db, &mut out, 96, &|_| true).unwrap();
+        out.faces.iter().map(|f| f.family.clone()).collect::<Vec<_>>()
+    };
+    // The best font takes most of the room, which leaves some for the last one alone.
+    assert_eq!(found([100 << 20, 200 << 20, 10 << 20]), ["Retype Slant Type", "Retype Slant p"]);
+    // The best font is kept whatever its file holds.
+    assert_eq!(found([1, 300 << 20, 1]), ["Retype Slant Type"]);
+}
+
+/// A font compared with outlined shapes and with an image's letters has its glyphs drawn for each.
+#[test]
+fn the_glyph_budget_counts_a_font_compared_with_shapes_and_letters_twice() {
+    let pieces = slanted_letters("Type");
+    let source = FontDb::with_font_dirs(vec![]);
+    // An outline the font holds, and no letter of the image: both comparisons are made.
+    let shapes = whole(vec![Affine::skew(SLANT, 0.0) * glyphs(&source, "k").remove(0)]);
+    let sought: Vec<super::Sought> = shapes.iter().map(super::Shape::sought).collect();
+    let run = |tag: &str, text: &str, glyphs: usize| {
+        let db = FontDb::with_font_dirs(vec![slanted_dir(tag, &[("Retype Slant Twice", text, SLANT)]).0]);
+        let letters = super::Letters::new(&paths(&pieces), super::super::image::DEFAULT_TOLERANCE, true);
+        let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs, letters: u64::MAX, faces: usize::MAX, script: None };
+        let how = super::Search { beside: &[], tolerance: 0.0, every: true, limits, listed: &|_| true };
+        let found = super::search_sought(&db, &sought, letters, &how).unwrap();
+        (found.read, found.skipped, found.faces.len())
+    };
+    // Four glyphs, those of the letters: found for the letters when there is room to draw them twice.
+    assert_eq!(run("letters-glyphs-twice", "Type", 8), (1, 0, 1));
+    assert_eq!(run("letters-glyphs-once", "Type", 7), (1, 1, 0), "compared with the outline alone");
+    assert_eq!(run("letters-glyphs-none", "Type", 3), (0, 1, 0));
+    // With the outline's glyph too, drawing them once finds the font.
+    assert_eq!(run("letters-glyphs-outline", "kType", 9), (1, 1, 1));
+}
+
+/// Two copies of the same image: each letter's image counts by itself.
+#[test]
+fn the_only_letter_of_an_image_is_searched_for_beside_another_image() {
+    use vectorcraft_doc::NodeId;
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let of = |text: &str, image: u64| {
+        let mut pieces = slanted_letters(text);
+        pieces.iter_mut().for_each(|pc| pc.image = Some(NodeId(image)));
+        pieces
+    };
+    let mut pieces = of("Type", 1);
+    pieces.extend(of("T", 2));
+    // Everything in the first image matched a loaded font.
+    let left = [&pieces[4]];
+    let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+    assert!(!letters.is_empty());
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-two-images", &[("Retype Slant T", "T", SLANT)]).0]);
+    assert_eq!(super::search_left(&db, &[], letters, &[], 0.0).unwrap().faces.len(), 1);
+    // The y and the p of the first are left as well: the T of the second still finds its font alone.
+    let left = [&pieces[1], &pieces[2], &pieces[4]];
+    let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-two-left", &[("Retype Slant T", "T", SLANT)]).0]);
+    assert_eq!(super::search_left(&db, &[], letters, &[], 0.0).unwrap().faces.len(), 1);
+}
+
+#[test]
+fn installed_letter_hits_qualify_and_cover_letters_in_their_own_image() {
+    use vectorcraft_doc::NodeId;
+
+    let mut pieces = slanted_letters("Ty");
+    let second_image = || {
+        let mut second = slanted_letters("Te");
+        second.iter_mut().for_each(|pc| pc.image = Some(NodeId(2)));
+        second
+    };
+    pieces.iter_mut().for_each(|pc| pc.image = Some(NodeId(1)));
+    pieces.extend(second_image());
+    let left: Vec<_> = pieces.iter().collect();
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let search = |tag: &str, fonts: &[(&str, &str, f64)]| {
+        let db = FontDb::with_font_dirs(vec![slanted_dir(tag, fonts).0]);
+        let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+        super::search_left(&db, &[], letters, &[], 0.0).unwrap()
+    };
+    let stray = search("letters-stray", &[("Retype Slant T", "T", SLANT)]);
+    assert!(stray.faces.is_empty(), "one T in each image cannot qualify the face");
+
+    let mut pieces = slanted_letters("yp");
+    pieces.iter_mut().for_each(|pc| pc.image = Some(NodeId(1)));
+    pieces.extend(second_image());
+    let db = FontDb::with_font_dirs(vec![
+        slanted_dir("letters-cover", &[("Retype Slant yp", "yp", SLANT), ("Retype Slant ypT", "ypT", SLANT)]).0,
+    ]);
+    let left: Vec<_> = pieces.iter().collect();
+    let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+    let found = super::search_left(&db, &[], letters, &[], 0.0).unwrap();
+    assert_eq!(found.faces.len(), 1);
+    assert_eq!(found.faces[0].family, "Retype Slant yp", "a stray hit adds no coverage");
+
+    let mut pieces = slanted_letters("TTTTTTTT");
+    pieces.iter_mut().for_each(|pc| pc.image = Some(NodeId(1)));
+    pieces.extend(second_image());
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-paired", &[("Retype Slant Te", "Te", SLANT)]).0]);
+    let left: Vec<_> = pieces.iter().collect();
+    let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+    let found = super::search_left(&db, &[], letters, &[], 0.0).unwrap();
+    assert_eq!(found.faces.len(), 1);
+    assert_eq!(found.letter_matches[0].glyphs.iter().filter(|(slot, _)| *slot >= 8).count(), 2);
+}
+
+/// A loaded font that holds a letter's shape as a combining mark alone sets no type with it: the
+/// letter is looked for in the installed fonts.
+#[test]
+fn a_letter_a_loaded_font_has_as_a_mark_alone_is_searched_for() {
+    let pieces = slanted_letters("T");
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let source = FontDb::with_font_dirs(vec![]);
+    let face = source.face("Source Sans 3", "Regular").unwrap();
+    let outline = Affine::FLIP_Y * Affine::skew(SLANT, 0.0) * source.outline_uncached(&face, face.glyph_for('T'));
+    for (ch, searched) in [('\u{301}', true), ('T', false)] {
+        let info = vectorcraft_text::FileFontInfo {
+            family: "Retype Slant Mark".into(),
+            style: "Regular".into(),
+            postscript: "RetypeSlantMark-Regular".into(),
+            ascent: 900.0,
+            descent: -200.0,
+            fs_type: None,
+        };
+        let glyphs = [vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 700.0 }];
+        let db = FontDb::with_font_dirs(vec![]);
+        db.add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+        let loaded: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Slant Mark").collect();
+        assert_eq!(loaded.len(), 1);
+        // Compared first, or with the other loaded faces.
+        for first in [loaded, vec![]] {
+            let compared: Vec<u32> = first.iter().map(|f| f.id()).collect();
+            let (faces, letters) = super::super::letters_in_loaded(&db, &pieces, &first, tolerance, &compared).unwrap();
+            assert_eq!((faces.len(), !letters.is_empty()), (1, searched), "{ch:?}");
+        }
+    }
+}
+
+/// A look-alike font read first does not take the place of the one the letters are closest to.
+#[test]
+fn an_image_s_letters_find_the_closest_of_the_installed_fonts_that_match() {
+    let pieces = slanted_letters("Type");
+    let fonts = [("Retype Slant Near", "Type", SLANT + 0.03), ("Retype Slant Exact", "Type", SLANT)];
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-closest", &fonts).0]);
+    assert_eq!(found_for(&db, &paths(&pieces)), (vec!["Retype Slant Exact".to_string()], 2, 0));
+}
+
+#[test]
+fn a_list_of_fonts_ranks_the_installed_fonts_an_image_s_letters_match() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let pieces = slanted_letters("Type");
+    let letters = paths(&pieces);
+    let fonts = [("Retype Slant T", "T", SLANT), ("Retype Slant Type", "Type", SLANT)];
+    let (dir, _) = slanted_dir("letters-listed", &fonts);
+    let upright = named_copy(false, ("Retype Upright", "Regular", "Version 1.000", "RetypeUpright-Regular")).unwrap();
+    std::fs::write(dir.join("upright.ttf"), upright).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    // Left out, no file is read.
+    let (ranked, found) = super::super::fonts::rank_fonts(&db, vec![], &[], &letters, None, false, None).unwrap();
+    assert_eq!((ranked.len(), found.read, found.skipped), (0, 0, 0));
+    let (ranked, found) = super::super::fonts::rank_fonts(&db, vec![], &[], &letters, None, true, None).unwrap();
+    let ranked: Vec<(&str, usize)> = ranked.iter().map(|r| (r.face().family.as_str(), r.hits().len())).collect();
+    assert_eq!(ranked, [("Retype Slant Type", 4), ("Retype Slant T", 1)]);
+    assert_eq!((found.read, found.skipped), (3, 0));
+    assert!(unloaded(&db, "Retype Upright"), "a font without the letters is read and not loaded");
+}
+
+#[test]
+fn installed_letter_alternatives_keep_upright_order_and_the_closest_character() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let letter = BezPath::from_svg("M0 0 H48 V8 H28 V80 H20 V8 H0 Z").unwrap();
+    let upright = Affine::FLIP_Y * Affine::scale_non_uniform(100.25, 100.0) * letter.clone();
+    let turned = Affine::FLIP_Y * Affine::scale(-100.0) * letter.clone();
+    let mut glyphs: Vec<_> = ('A'..='H').map(|ch| FileGlyph { ch, outline: upright.clone(), advance: 700.0 }).collect();
+    glyphs.push(FileGlyph { ch: 'Z', outline: turned, advance: 700.0 });
+    let info = FileFontInfo {
+        family: "Retype Upright Alternatives".into(),
+        style: "Regular".into(),
+        postscript: "RetypeUprightAlternatives-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-upright-alternatives");
+    std::fs::write(dir.join("alternatives.ttf"), build_file_font(&info, &glyphs).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let paths = [&letter; 9];
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let mut found = super::search_listed(&db, &[], &paths, 1, None, &|_| true).unwrap();
+    let (keys, near) = super::super::lookup_keys(paths.iter().map(|&path| (path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(&db, found.faces.iter().cloned(), &keys, &near);
+    let loaded = super::super::traced_candidates(&[&index], &letter, tolerance);
+    assert_eq!(loaded.iter().map(|m| m.ch).collect::<String>(), "ABCDEFGHZ");
+    assert!(loaded.last().unwrap().residual < loaded[0].residual);
+
+    super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], super::super::LETTER_REFIT_WORK).unwrap();
+    let mut candidates: Vec<_> = paths.iter().map(|&path| (path, vec![])).collect();
+    super::super::add_verified_letters(&mut candidates, &found, tolerance);
+    for (_, fits) in candidates {
+        assert_eq!(fits.iter().map(|m| m.ch).collect::<String>(), "ABCDEFGZ");
+    }
+}
+
+#[test]
+fn the_font_list_counts_both_a_character_and_a_mark_for_an_installed_face() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let letter = BezPath::from_svg("M0 0 H44 V8 H11 V20 H29 V29 H11 V53 H0 Z").unwrap();
+    let mark = BezPath::from_svg("M0 0 H40 V50 H0 Z M8 10 V38 H30 V10 Z").unwrap();
+    let glyph = |ch, path: &BezPath| FileGlyph { ch, outline: Affine::FLIP_Y * Affine::scale(10.0) * path.clone(), advance: 700.0 };
+    let info = FileFontInfo {
+        family: "Retype Character and Mark".into(),
+        style: "Regular".into(),
+        postscript: "RetypeCharacterAndMark-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-letter-and-mark");
+    let wider = Affine::scale_non_uniform(1.02, 1.0) * letter.clone();
+    let glyphs = [glyph('F', &wider), glyph('\u{300}', &letter), glyph('\u{301}', &mark)];
+    std::fs::write(dir.join("mark.ttf"), build_file_font(&info, &glyphs).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let paths = [&letter, &mark];
+    let rank = |faces, search, handed| super::super::fonts::rank_fonts(&db, faces, &[], &paths, None, search, handed).unwrap();
+    let (installed, found) = rank(vec![], true, None);
+    let (loaded, _) = rank(found.faces.clone(), false, None);
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::super::lookup_keys(paths.iter().map(|&path| (path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(&db, found.faces.iter().cloned(), &keys, &near);
+    let fits = super::super::traced_candidates(&[&index], &letter, tolerance);
+    assert_eq!(fits.iter().map(|m| m.ch).collect::<String>(), "\u{300}F", "the mark is closer than the letter");
+    let (handed, _) = rank(found.faces.clone(), true, Some(found));
+    for ranked in [installed, loaded, handed] {
+        assert_eq!(ranked.len(), 1);
+        assert!(ranked[0].listed());
+        assert_eq!(ranked[0].hits().iter().map(|hit| hit.character).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(ranked[0].hits()[0].residual, fits[0].residual);
+    }
+}
+
+#[test]
+fn dense_installed_fonts_do_not_crowd_out_a_verified_letter_match() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let mut pieces = slanted_letters("T");
+    let mut letter = BezPath::new();
+    letter.move_to((0.0, 0.0));
+    for point in [(40.0, 0.0), (40.0, 9.0), (24.0, 9.0), (24.0, 48.0), (14.0, 48.0), (14.0, 9.0), (0.0, 9.0)] {
+        letter.line_to(point);
+    }
+    letter.close_path();
+    pieces[0].path = letter;
+    let letters = paths(&pieces);
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-letters-crowded");
+    let write = |family: &str, glyphs: &[FileGlyph]| {
+        let postscript = format!("{}-Regular", family.replace(' ', ""));
+        let info = FileFontInfo { family: family.into(), style: "Regular".into(), postscript, ascent: 900.0, descent: -200.0, fs_type: None };
+        std::fs::write(dir.join(format!("{family}.ttf")), build_file_font(&info, glyphs).unwrap()).unwrap();
+    };
+    // Uniformly scaled outlines are distinct in the font and stay closer in proportion than the slightly wider T.
+    let dense: Vec<_> = (1..=257)
+        .map(|scale| FileGlyph {
+            ch: char::from_u32(0x4000 + scale).unwrap(),
+            outline: Affine::FLIP_Y * Affine::scale(f64::from(scale)) * letters[0].clone(),
+            advance: 700.0,
+        })
+        .collect();
+    let close = FileGlyph { ch: 'T', outline: Affine::FLIP_Y * Affine::scale_non_uniform(10.2, 10.0) * letters[0].clone(), advance: 700.0 };
+    write("Retype Dense", &dense);
+    write("Retype Close", &[close]);
+    let db = FontDb::with_font_dirs(vec![dir]);
+
+    let (ranked, installed) = super::super::fonts::rank_fonts(&db, vec![], &[], &letters, None, true, None).unwrap();
+    let close = |f: &vectorcraft_text::FontFace| f.family == "Retype Close";
+    assert!(installed.faces.iter().any(|f| close(f)));
+    assert!(ranked.iter().any(|r| close(r.face()) && r.hits().len() == 1));
+
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let (keys, near) = super::super::lookup_keys(letters.iter().map(|p| (*p, &[][..])), tolerance);
+    let shared = RetypeIndex::build_near(&db, installed.faces.iter().cloned(), &keys, &near);
+    let mut candidates = super::super::match_pieces(&pieces, &[vec![]], &[&shared], 0.0, tolerance, None);
+    assert!(!candidates.iter().flatten().flatten().any(|m| close(&m.face)));
+    super::super::match_installed_letters(&pieces, &mut candidates, &installed, tolerance);
+    assert!(candidates.iter().flatten().flatten().any(|m| close(&m.face)));
+
+    let faces = installed.faces.clone();
+    let (ranked, _) = super::super::fonts::rank_fonts(&db, faces, &[], &letters, None, true, Some(installed)).unwrap();
+    assert!(ranked.iter().any(|r| close(r.face()) && r.hits().len() == 1));
+}
+
+#[test]
+fn installed_search_supplies_verified_glyphs_before_any_refit() {
+    let pieces = slanted_letters("Type");
+    let left: Vec<_> = pieces.iter().collect();
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-verified", &[("Retype Slant Type", "Type", SLANT)]).0]);
+    let letters = super::super::letters_to_search(&pieces, &left, tolerance);
+    let installed = super::search_left(&db, &[], letters, &[], 0.0).unwrap();
+
+    let mut candidates: Vec<_> = pieces.iter().map(|pc| (&pc.path, vec![])).collect();
+    super::super::add_verified_letters(&mut candidates, &installed, tolerance);
+    let text: String = candidates.iter().filter_map(|(_, glyphs)| glyphs.first().map(|m| m.ch)).collect();
+    assert_eq!(text, "Type", "the command can use the verified fits with no point comparisons left");
+}
+
+#[test]
+fn installed_letter_fits_keep_distinct_glyph_alternatives() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let pieces = slanted_letters("TTTTTTTTT");
+    let paths = paths(&pieces);
+    let source = FontDb::with_font_dirs(vec![]);
+    let face = source.face("Source Sans 3", "Regular").unwrap();
+    let outline = Affine::FLIP_Y * Affine::skew(SLANT, 0.0) * source.outline_uncached(&face, face.glyph_for('T'));
+    let info = FileFontInfo {
+        family: "Retype Letter Alternatives".into(),
+        style: "Regular".into(),
+        postscript: "RetypeLetterAlternatives-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let glyphs: Vec<_> = ('A'..='J').map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 700.0 }).collect();
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-letter-alternatives");
+    std::fs::write(dir.join("alternatives.ttf"), build_file_font(&info, &glyphs).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let mut found = super::search_listed(&db, &[], &paths, 1, None, &|_| true).unwrap();
+
+    let check = |found: &super::Installed, slots: usize| {
+        assert_eq!(found.letter_matches.len(), 1);
+        let mut candidates = vec![vec![]; pieces.len()];
+        super::super::match_installed_letters(&pieces, &mut candidates, found, tolerance);
+        let fitted: Vec<_> = candidates.iter().filter(|parts| !parts.is_empty()).collect();
+        assert_eq!(fitted.len(), slots);
+        for parts in fitted {
+            let gids: std::collections::BTreeSet<_> = parts.iter().flatten().map(|m| m.gid).collect();
+            assert_eq!(gids.len(), 8);
+            assert_eq!(parts.iter().flatten().count(), gids.len());
+        }
+    };
+    check(&found, 8);
+    super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], super::super::LETTER_REFIT_WORK).unwrap();
+    check(&found, pieces.len());
+}
+
+#[test]
+fn a_different_trace_area_searches_installed_fonts_again() {
+    use std::sync::Arc;
+
+    let mut s = slanted_image("Te");
+    let roots = super::super::selected_roots(&s).unwrap();
+    let (pieces, ..) = super::super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(128)).unwrap();
+    let mut bounds: Vec<_> = pieces.iter().map(|pc| pc.path.bounding_box().inflate(2.0, 2.0)).collect();
+    bounds.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let [first, last] = bounds.as_slice() else { panic!("expected two traced letters") };
+    let params = json!({"area": [first.x0, first.y0, first.x1, first.y1]});
+    let mut run = super::RetypeRun::prepare(&s, "type.retypeScan", &params).unwrap().unwrap();
+    Arc::get_mut(&mut run.search).unwrap().faces = super::Faces::Given(vec![]);
+    let original = run.run_in(&FontDb::with_font_dirs(vec![])).unwrap();
+    assert_eq!(original.traced.as_ref().unwrap().pieces.0.len(), 1);
+    original.hand_in(&mut s);
+
+    assert!(super::traced_in(&mut s, &roots, 128, Some(*last)).is_none());
+    let handed = super::handed(&mut s, None);
+    assert!(handed.is_none(), "a different trace area discards the font search too");
+    let (pieces, ..) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), Some(*last)).unwrap();
+    let (shapes, letters) = super::super::fonts::rank_paths(&pieces);
+    assert_eq!(letters.len(), 1);
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-new-area", &[("Retype Slant e", "e", SLANT)]).0]);
+    let (_, found) = super::super::fonts::rank_fonts(&db, vec![], &shapes, &letters, None, true, handed).unwrap();
+    assert_eq!(found.read, 1);
+    assert_eq!(found.faces[0].family, "Retype Slant e");
+}
+
+#[test]
+fn the_letter_refit_allowance_counts_each_incomplete_face_once() {
+    let pieces = slanted_letters("TTTTTTTTTT");
+    let paths = paths(&pieces);
+    let fonts = [("Retype Refit A", "T", SLANT), ("Retype Refit B", "T", SLANT)];
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-refit-allowance", &fonts).0]);
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let mut found = super::search_listed(&db, &[], &paths, fonts.len(), None, &|_| true).unwrap();
+    assert_eq!((found.faces.len(), found.skipped), (2, 0));
+    let fits = |found: &super::Installed| found.letter_matches.iter().map(|m| m.glyphs.len()).collect::<Vec<_>>();
+    assert_eq!(fits(&found), [8, 8]);
+
+    super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], 2).unwrap();
+    assert_eq!((found.faces.len(), found.skipped), (2, 2), "each face has two unchecked letters");
+    assert_eq!(fits(&found), [8, 8], "verified fits remain available");
+}
+
+#[test]
+fn sampled_misses_leave_the_refit_allowance_for_unsampled_letters() {
+    use vectorcraft_text::retype::NEAR_SHAPE_WORK;
+
+    let (dir, files) = slanted_dir("letters-sampled-miss", &[("Retype Sampled F", "F", SLANT)]);
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let face = db.read_unloaded_file(&files[0], u64::MAX).faces.remove(0);
+    let letter = db.outline_uncached(&face, face.glyph_for('F'));
+    let miss = Affine::scale_non_uniform(-1.0, 1.0) * letter.clone();
+    let paths = [&miss, &letter, &letter];
+    let tolerance = 0.01;
+    let letters = super::Letters::new(&paths[..2], tolerance, true);
+    let limits = Limits { faces: 1, ..super::LIMITS };
+    let how = super::Search { beside: &[], tolerance: 0.0, every: true, limits, listed: &|_| true };
+    let mut found = super::search_sought(&db, &[], letters, &how).unwrap();
+    assert_eq!(found.letter_matches[0].glyphs.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [1]);
+
+    super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], NEAR_SHAPE_WORK).unwrap();
+    assert_eq!(found.letter_matches[0].glyphs.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(found.skipped, 0);
+}
+
+#[test]
+fn a_partial_sample_counts_once_until_the_refit_finishes() {
+    let pieces = slanted_letters("TT");
+    let paths = [&pieces[0].path; 2];
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, letters: 1 << 16, faces: 1, script: None };
+    let how = super::Search { beside: &[], tolerance: 0.0, every: true, limits, listed: &|_| true };
+    for (tag, work, skipped) in [("partial", 0, 1), ("complete", super::super::LETTER_REFIT_WORK, 0)] {
+        let db = FontDb::with_font_dirs(vec![slanted_dir(tag, &[("Retype Partial Sample T", "T", SLANT)]).0]);
+        let letters = super::Letters::new(&paths, tolerance, true);
+        let mut found = super::search_sought(&db, &[], letters, &how).unwrap();
+        assert_eq!((found.read, found.skipped, found.faces.len()), (1, 1, 1));
+        assert_eq!(found.letter_matches[0].glyphs.len(), 1);
+
+        super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], work).unwrap();
+        assert_eq!(found.skipped, skipped, "{tag}");
+        assert_eq!(found.letter_matches[0].glyphs.len(), 2 - skipped, "{tag}");
+    }
+}
+
+#[test]
+fn an_image_line_can_continue_in_a_face_with_cached_fits() {
+    use super::super::{lookup_keys, near_in_face};
+    use vectorcraft_text::retype::RetypeIndex;
+
+    if !crate::tests::in_own_process("cmd::retype::installed::tests::an_image_line_can_continue_in_a_face_with_cached_fits") {
+        return;
+    }
+    let mut s = slanted_image("TT");
+    let params = json!({"installed": false});
+    let db = FontDb::global();
+    let families = ["Retype Cached Line T", "Retype Cached Other T"];
+    let faces = families.map(|family| {
+        assert_eq!(db.add_font(slanted_font(family, "T", SLANT)), 1);
+        db.face(family, "Regular").unwrap()
+    });
+    let run = super::RetypeRun::prepare(&s, "type.retype", &params).unwrap().unwrap();
+    let mut found = run.run_in(db).unwrap();
+    let traced = found.traced.as_mut().unwrap();
+    let tolerance = traced.work.tolerance;
+    let pieces = &mut traced.pieces.0;
+    assert_eq!(pieces.len(), 2);
+    let face = &faces[0];
+    let gid = face.glyph_for('T');
+    let scale = 72.0 / face.units_per_em();
+    let advance = face.advance(gid) * scale;
+    let outline = Affine::scale(scale) * db.outline_uncached(face, gid);
+    for (piece, x) in pieces.iter_mut().zip([100.0, 100.0 + advance]) {
+        piece.path = Affine::translate((x, 200.0)) * outline.clone();
+    }
+    let (keys, near) = lookup_keys(pieces.iter().map(|piece| (&piece.path, &[][..])), tolerance);
+    let index = RetypeIndex::build_near(db, faces.iter().cloned(), &keys, &near);
+    let all = db.loaded_faces();
+    let mut entries: Vec<_> =
+        all.iter().map(|face| super::LetterMatches { face: face.id(), checked: vec![], incomplete: false, glyphs: vec![] }).collect();
+    // Each slot has a cached match, in a different face. Only the line retry can supply the second T in the line's face.
+    for (slot, (piece, face)) in pieces.iter().zip(&faces).enumerate() {
+        let glyphs = near_in_face(piece, std::slice::from_ref(&index), tolerance, face.id());
+        assert!(glyphs.iter().any(|glyph| glyph.ch == 'T'));
+        let entry = entries.iter_mut().find(|entry| entry.face == face.id()).unwrap();
+        entry.glyphs.extend(glyphs.into_iter().map(|glyph| (slot, glyph)));
+    }
+    found.installed = super::Installed {
+        faces: all,
+        letter_matches: entries,
+        letter_tolerance: tolerance,
+        letters_complete: true,
+        ..Default::default()
+    };
+    found.hand_in(&mut s);
+
+    let converted = s.execute("type.retype", &params).unwrap();
+    assert_eq!(converted["texts"], json!(["TT"]), "{converted}");
+    assert_eq!(converted["fonts"][0]["family"], families[0]);
+}
+
+#[test]
+fn a_letter_missed_by_an_installed_face_can_still_match_on_retry() {
+    use super::super::{complete_installed_letters, match_installed_letters, matched_in_shared_faces};
+    use vectorcraft_text::retype::RetypeIndex;
+
+    let pieces = slanted_letters("TT");
+    let paths = paths(&pieces);
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-retry", &[("Retype Retry T", "T", SLANT)]).0]);
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let mut installed = super::search_listed(&db, &[], &paths[..1], 1, None, &|_| true).unwrap();
+    complete_installed_letters(&db, &paths, &mut installed, tolerance, None, &[], 0).unwrap();
+    let face = &installed.faces[0];
+    assert!(installed.covers_letters(face.id(), tolerance));
+    let mut found = vec![vec![]; pieces.len()];
+    match_installed_letters(&pieces, &mut found, &installed, tolerance);
+    assert!(!found[0].is_empty());
+    assert!(found[1].is_empty());
+
+    let build = |faces, near: &[_]| RetypeIndex::build_near(&db, faces, &BTreeSet::new(), near);
+    let rescued = matched_in_shared_faces(&pieces, &mut found, build, 0.0, tolerance);
+    assert!(rescued.contains(&1));
+    assert!(found[1].iter().flatten().any(|m| m.face.id() == face.id() && m.ch == 'T'));
+}
+
+#[test]
+fn a_worker_hands_in_fits_for_letters_beyond_the_search_sample() {
+    use std::sync::Arc;
+
+    let s = slanted_image("TTTTTTTTT");
+    let (_, files) = slanted_dir("letters-run-unsampled", &[("Retype Slant T", "T", SLANT)]);
+    for command in ["type.retypeFonts", "type.retypeScan", "type.retype"] {
+        let db = FontDb::with_font_dirs(vec![files[0].parent().unwrap().to_path_buf()]);
+        let mut run = super::RetypeRun::prepare(&s, command, &json!({})).unwrap().unwrap();
+        Arc::get_mut(&mut run.search).unwrap().faces = super::Faces::Given(vec![]);
+        let found = run.run_in(&db).unwrap();
+        let pieces = &found.traced.as_ref().unwrap().pieces.0;
+        let (_, letters) = super::super::fonts::rank_paths(pieces);
+        assert_eq!(letters.len(), 9, "{command}");
+        assert!(found.installed.letters_complete, "{command}");
+        let mut candidates = vec![vec![]; pieces.len()];
+        super::super::match_installed_letters(pieces, &mut candidates, &found.installed, super::super::image::DEFAULT_TOLERANCE);
+        let text: Vec<Vec<char>> = candidates.iter().map(|parts| parts.iter().flatten().map(|m| m.ch).collect()).collect();
+        assert_eq!(text, vec![vec!['T']; 9], "{command}");
+    }
+}
+
+fn image_with_matching_face_past_first_batch() -> (Session, Arc<FontFace>) {
+    use vectorcraft_text::retype::MAX_FACES;
+
+    let s = slanted_image("Te");
+    let db = FontDb::global();
+    for i in db.loaded_faces().len()..=MAX_FACES {
+        let family = format!("Retype Scanned Miss {i}");
+        assert_eq!(db.add_font(slanted_font(&family, "i", 0.0)), 1);
+    }
+    let family = "Retype Scanned T";
+    assert_eq!(db.add_font(slanted_font(family, "T", SLANT)), 1);
+    let face = db.face(family, "Regular").unwrap();
+    let cands = super::super::candidate_faces(db, &s.doc().unwrap().doc, &[], None);
+    assert_eq!(cands.len(), MAX_FACES);
+    assert!(!cands.iter().any(|f| f.id() == face.id()));
+    (s, face)
+}
+
+#[test]
+fn conversion_reuses_the_worker_scan_for_image_letters() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    if !crate::tests::in_own_process("cmd::retype::installed::tests::conversion_reuses_the_worker_scan_for_image_letters") {
+        return;
+    }
+    let (mut s, face) = image_with_matching_face_past_first_batch();
+    let db = FontDb::global();
+    let cands = super::super::candidate_faces(db, &s.doc().unwrap().doc, &[], None);
+    let params = json!({});
+    let run = super::RetypeRun::prepare(&s, "type.retype", &params).unwrap().unwrap();
+    let found = run.run_in(db).unwrap();
+    assert!(found.installed.scanned.contains(&face.id()));
+    assert!(found.installed.faces.iter().any(|f| f.id() == face.id()));
+    assert!(found.installed.scanned.iter().any(|id| {
+        !cands.iter().any(|f| f.id() == *id) && !found.installed.faces.iter().any(|f| f.id() == *id)
+    }));
+    found.hand_in(&mut s);
+
+    // Each additional loaded-font batch checks cancellation before it compares glyphs.
+    let token = CancelToken::new();
+    token.cancel();
+    let converted = scope(&token, None, || super::super::retype(&mut s, &params)).unwrap();
+    assert_eq!(converted["texts"], json!(["T"]), "{converted}");
+    assert_eq!(converted["fonts"][0]["family"], face.family);
+    assert_eq!(converted["imageLettersUnmatched"], 1);
+}
+
+#[test]
+fn conversion_searches_installed_fonts_again_at_a_different_image_tolerance() {
+    if !crate::tests::in_own_process("cmd::retype::installed::tests::conversion_searches_installed_fonts_again_at_a_different_image_tolerance") {
+        return;
+    }
+    let (mut s, face) = image_with_matching_face_past_first_batch();
+    let run = super::RetypeRun::prepare(&s, "type.retype", &json!({"tolerance": 0})).unwrap().unwrap();
+    let mut found = run.run_in(FontDb::global()).unwrap();
+    assert_eq!(found.installed.letter_tolerance, 0.0);
+    assert!(found.installed.scanned.contains(&face.id()));
+    assert!(!found.installed.faces.iter().any(|f| f.id() == face.id()));
+    // A nonzero read count identifies the old result. The new search has only one letter left in the image, so it reads no files.
+    found.installed.read = 7;
+    found.hand_in(&mut s);
+
+    let converted = s.execute("type.retype", &json!({})).unwrap();
+    assert_eq!(converted["texts"], json!(["T"]), "{converted}");
+    assert_eq!(converted["fonts"][0]["family"], face.family);
+    assert_eq!(converted["installed"], json!({"read": 0, "skipped": 0}));
+}
+
+#[test]
+fn an_outline_discovery_uses_the_normal_letter_shortlist() {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let letter = BezPath::from_svg("M0 0 H44 V8 H11 V20 H29 V29 H11 V53 H0 Z").unwrap();
+    let outline = BezPath::from_svg("M0 0 H40 V50 H0 Z M8 10 V38 H30 V10 Z").unwrap();
+    let glyph = |ch: char, path: &BezPath, transform: Affine| FileGlyph { ch, outline: Affine::FLIP_Y * transform * path.clone(), advance: 700.0 };
+    // Reflections keep the letter's proportions, but their arms point the wrong way.
+    let mut glyphs: Vec<_> = (2..=33)
+        .map(|scale| {
+            let ch = char::from_u32(0x4000 + scale).unwrap();
+            glyph(ch, &letter, Affine::scale_non_uniform(-f64::from(scale), f64::from(scale)))
+        })
+        .collect();
+    glyphs.push(glyph('F', &letter, Affine::scale_non_uniform(10.2, 10.0)));
+    glyphs.push(glyph('O', &outline, Affine::scale(10.0)));
+    let info = FileFontInfo {
+        family: "Retype Outline Letter".into(),
+        style: "Regular".into(),
+        postscript: "RetypeOutlineLetter-Regular".into(),
+        ascent: 900.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let dir = vectorcraft_testkit::temp_dir("retype-installed-outline-letter");
+    std::fs::write(dir.join("outline-letter.ttf"), build_file_font(&info, &glyphs).unwrap()).unwrap();
+    let (shapes, letters) = ([&outline], [&letter]);
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let sampled = super::search_listed(&db, &shapes, &letters, 1, None, &|_| true).unwrap();
+    assert_eq!(sampled.faces.len(), 1);
+    assert!(sampled.letter_matches.is_empty(), "the outline alone finds the face");
+
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let (ranked, found) = super::super::fonts::rank_fonts(&db, vec![], &shapes, &letters, None, true, None).unwrap();
+    assert_eq!(ranked[0].hits().len(), 2);
+    let (ranked, _) = super::super::fonts::rank_fonts(&db, found.faces.clone(), &shapes, &letters, None, true, Some(found)).unwrap();
+    assert_eq!(ranked[0].hits().len(), 2);
+}
+
+/// The search the app makes on a thread of its own traces the image and looks for its letters, at
+/// the image tolerance of each command.
+#[test]
+fn a_run_away_from_the_command_finds_the_installed_font_of_an_image_s_letters() {
+    use std::sync::Arc;
+    let s = slanted_image("Type");
+    let cases = [
+        ("type.retype", json!({}), true),
+        ("type.retype", json!({"tolerance": 0}), false),
+        ("type.retype", json!({"installed": false}), false),
+        ("type.retypeFonts", json!({}), true),
+        ("type.retypeScan", json!({}), true),
+    ];
+    for (i, (command, params, finds)) in cases.into_iter().enumerate() {
+        let (dir, _) = slanted_dir(&format!("letters-run-{i}"), &[("Retype Slant Type", "Type", SLANT)]);
+        let db = FontDb::with_font_dirs(vec![dir]);
+        let mut run = super::RetypeRun::prepare(&s, command, &params).unwrap().unwrap();
+        Arc::get_mut(&mut run.search).unwrap().faces = super::Faces::Given(vec![]);
+        let found = run.run_in(&db).unwrap().installed;
+        let families: Vec<&str> = found.faces.iter().map(|f| f.family.as_str()).collect();
+        assert_eq!(families, if finds { vec!["Retype Slant Type"] } else { vec![] }, "{command} {params}");
+        assert_eq!((found.read, found.skipped), (usize::from(finds), 0), "{command} {params}");
+        assert_eq!(unloaded(&db, "Retype Slant Type"), !finds, "{command} {params}");
+    }
+}
+
+/// The loaded faces that match an image's letters are handed in, and the installed fonts are
+/// searched for the letters left.
+#[test]
+fn letters_a_loaded_font_matches_are_not_searched_for() {
+    let pieces = slanted_letters("Type");
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(slanted_font("Retype Slant Ty", "Ty", SLANT));
+    let loaded: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == "Retype Slant Ty").collect();
+    assert_eq!(loaded.len(), 1);
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    // Compared first, or with the other loaded faces.
+    for first in [loaded, vec![]] {
+        let compared: Vec<u32> = first.iter().map(|f| f.id()).collect();
+        let (faces, letters) = super::super::letters_in_loaded(&db, &pieces, &first, tolerance, &compared).unwrap();
+        assert_eq!(faces.iter().map(|f| f.family.as_str()).collect::<Vec<_>>(), ["Retype Slant Ty"]);
+        assert!(!letters.is_empty(), "the p and the e are searched for");
+    }
+    db.add_font(slanted_font("Retype Slant pe", "pe", SLANT));
+    let (faces, letters) = super::super::letters_in_loaded(&db, &pieces, &[], tolerance, &[]).unwrap();
+    assert_eq!((faces.len(), letters.is_empty()), (2, true), "no letter is left");
+}
+
+#[test]
+fn one_letter_left_among_others_and_plain_letters_start_no_search() {
+    let tolerance = super::super::image::DEFAULT_TOLERANCE;
+    let pieces = slanted_letters("Ty");
+    let letters: Vec<&super::super::Piece> = pieces.iter().collect();
+    let searched =
+        |pieces: &[super::super::Piece], left: &[&super::super::Piece]| !super::super::letters_to_search(pieces, left, tolerance).is_empty();
+    assert!(searched(&pieces, &letters));
+    assert!(!searched(&pieces, &letters[..1]), "one of two letters");
+    assert!(!searched(&pieces, &[]));
+    assert!(searched(&pieces[..1], &letters[..1]), "the only letter");
+    // A list compares every letter that is not plain.
+    let db = FontDb::with_font_dirs(vec![]);
+    let bar = glyphs(&db, "-");
+    assert!(super::starts_search(&[], &[&pieces[0].path]));
+    assert!(!super::starts_search(&[], &[&bar[0]]));
+    assert!(!super::starts_search(&[], &[]));
+}
+
+#[test]
+fn a_search_for_an_image_s_letters_keeps_to_the_limits() {
+    let pieces = slanted_letters("Type");
+    let letters = paths(&pieces);
+    let fonts = [("Retype Slant A", "Type", SLANT), ("Retype Slant B", "Type", SLANT)];
+    let open = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, letters: u64::MAX, faces: usize::MAX, script: None };
+    let run = |tag: &str, sought: &[super::Sought], limits: &dyn Fn(u64, u64) -> Limits| {
+        let (dir, files) = slanted_dir(&format!("letters-limits-{tag}"), &fonts);
+        let len = |i: usize| std::fs::metadata(&files[i]).unwrap().len();
+        let limits = limits(len(0), len(1));
+        let db = FontDb::with_font_dirs(vec![dir]);
+        let letters = super::Letters::new(&letters, super::super::image::DEFAULT_TOLERANCE, true);
+        let how = super::Search { beside: &[], tolerance: 0.0, every: true, limits, listed: &|_| true };
+        let found = super::search_sought(&db, sought, letters, &how).unwrap();
+        (found.read, found.skipped, found.faces.len())
+    };
+    assert_eq!(run("open", &[], &|_, _| open), (2, 0, 2));
+    assert_eq!(run("file", &[], &|first, _| Limits { file: first, ..open }), (1, 1, 1), "the longer file is left out");
+    assert_eq!(run("read", &[], &|first, _| Limits { read: first, ..open }), (1, 1, 1), "bytes for the first file");
+    assert_eq!(run("glyphs", &[], &|_, _| Limits { glyphs: 4, ..open }), (1, 1, 1), "glyphs for the first font");
+    assert_eq!(run("faces", &[], &|_, _| Limits { faces: 1, ..open }), (2, 0, 1), "a place for one font");
+    // An empty allowance reads no file. A small allowance leaves letters unchecked in the first
+    // face and skips the second face entirely.
+    assert_eq!(run("none", &[], &|_, _| Limits { letters: 0, ..open }), (0, 2, 0));
+    let (read, skipped, _) = run("few", &[], &|_, _| Limits { letters: 1 << 16, ..open });
+    assert_eq!((read, skipped), (1, 2));
+
+    let source = FontDb::with_font_dirs(vec![]);
+    let shapes = whole(vec![Affine::skew(SLANT, 0.0) * glyphs(&source, "k").remove(0)]);
+    let sought = [shapes[0].sought()];
+    assert_eq!(run("outlines", &sought, &|_, _| Limits { letters: 0, ..open }), (2, 2, 0), "both faces count for both fields");
+}
+
+#[test]
+fn a_damaged_font_file_does_not_stop_the_search_for_an_image_s_letters() {
+    let pieces = slanted_letters("Type");
+    let fonts = [("Retype Slant Damaged", "Type", SLANT), ("Retype Slant Whole", "Type", SLANT)];
+    let (dir, files) = slanted_dir("letters-damaged", &fonts);
+    let db = FontDb::with_font_dirs(vec![dir]);
+    assert_eq!(db.unloaded_installed_faces().len(), 2);
+    // The file read first is cut after its table directory, once it is listed.
+    let data = std::fs::read(&files[0]).unwrap();
+    std::fs::write(&files[0], &data[..200]).unwrap();
+    assert_eq!(found_for(&db, &paths(&pieces)).0, ["Retype Slant Whole"]);
+}
+
+/// The fonts that match an image's letters load once every file is read: one whose file is written
+/// again in between is not found.
+#[test]
+fn a_font_written_again_before_it_loads_is_not_found_for_an_image_s_letters() {
+    let pieces = slanted_letters("Type");
+    let fonts = [("Retype Slant Kept", "Type", SLANT + 0.03), ("Retype Slant Rewritten", "Type", SLANT)];
+    let (dir, files) = slanted_dir("letters-rewritten", &fonts);
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let hook_file = files[1].clone();
+    super::BEFORE_LOAD.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |face| {
+            if face.family == "Retype Slant Rewritten" {
+                let file = std::fs::File::options().write(true).open(&hook_file).unwrap();
+                file.set_len(file.metadata().unwrap().len() + 1).unwrap();
+            }
+        }));
+    });
+    let letters = super::Letters::new(&paths(&pieces), super::super::image::DEFAULT_TOLERANCE, false);
+    let found = super::search_left(&db, &[], letters, &[], 0.0);
+    super::BEFORE_LOAD.with(|hook| *hook.borrow_mut() = None);
+    let families: Vec<String> = found.unwrap().faces.iter().map(|f| f.family.clone()).collect();
+    assert_eq!(families, ["Retype Slant Kept"], "the next best font takes its place");
+    assert!(!db.loaded_faces().iter().any(|f| f.family == "Retype Slant Rewritten"));
+}
+
+#[test]
+fn a_cancel_after_the_files_are_read_loads_no_font_for_an_image_s_letters() {
+    let pieces = slanted_letters("Type");
+    let db = FontDb::with_font_dirs(vec![slanted_dir("letters-cancel", &[("Retype Slant Type", "Type", SLANT)]).0]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    let canceled = token.clone();
+    // The cancel comes as the reading of the only file starts.
+    let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| canceled.cancel());
+    let letters = super::Letters::new(&paths(&pieces), super::super::image::DEFAULT_TOLERANCE, false);
+    let found = vectorcraft_doc::cancel::scope(&token, Some(sink), || super::search_left(&db, &[], letters, &[], 0.0));
+    assert!(matches!(found, Err(crate::EngineError::Cancelled)));
+    assert!(unloaded(&db, "Retype Slant Type"));
 }

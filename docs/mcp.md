@@ -23455,8 +23455,8 @@ finds within the tolerance (within the limits above), even when one glyph fits e
 which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
 letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
 taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
-installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
-with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
+letters no loaded font matches are then looked for in the installed fonts that are not loaded yet (see Retype installed
+fonts). Families named in `fonts` can be loaded on demand and used for image letters.
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
@@ -24975,7 +24975,7 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
 first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
-matched whole at its default image tolerance against loaded fonts. The original artwork stays unchanged.
+matched whole at its default image tolerance. The original artwork stays unchanged.
 When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
@@ -24985,10 +24985,10 @@ font matches, `shapes` the number of shapes compared, `more` is true when more f
 `truncated` is true when shapes past the limits of `type.retype` were left out. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
 listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
-is an error. For outlines, `type.retypeFonts` also compares the installed fonts that are not
+is an error. `type.retypeFonts` also compares the outlines, exactly, and the traced letters with the installed fonts that are not
 loaded yet, as described under Retype installed fonts, and reads every installed file within those limits, so one
 search can read up to 2 GiB; the fonts that match are loaded and ranked with the others while the list holds fewer
-than 96 fonts. As in direct Retype, a raster-only selection does not scan unloaded installed fonts. A matching font that is shadowed by another version of the same family and style is loaded and not
+than 96 fonts. For traced letters it loads the 32 best fonts at most. A matching font that is shadowed by another version of the same family and style is loaded and not
 listed, and does not take a place. `installed` is `{read, skipped}` as for `type.retype`; when the list is full, the
 installed faces not compared count as skipped, and `more` does not count them.
 
@@ -25027,7 +25027,29 @@ already included, as the first 96 fonts are. A plain
 shape (one contour of up to four straight edges, such as a rectangle or a hyphen) does not start the search, and
 matches only a font the other shapes found. With `installed: false` the installed fonts are not read; `installed` true, omitted or null reads them,
 and any other value is an error. The result's `installed` is `{read, skipped}`: the installed faces compared, and the
-faces the limits left out. These limits are VectorCraft's own.
+faces the limits leave out or leave incompletely compared. These limits are VectorCraft's own.
+
+The letters traced from a selected image that no loaded font matches start the search too, at the image tolerance.
+To choose fonts to load, the search samples up to 8 letters that are not plain shapes, with preference for fewer contours.
+For conversion, the sample reserves two places when it first includes an image with several letters and skips that image
+if fewer than two of its letters can be sampled. Its letters can still match the fonts the search finds.
+Every file within the limits is read before the fonts are chosen. The fonts that match the most letters come first, the
+closest of those ahead. For `type.retype`, a font's hits count in an image when the font matches at least two sampled
+letters there or matches the image's only letter. Retype loads fonts among the first 32 that cover a qualifying hit
+that no earlier font covers. `type.retypeFonts` takes a font that
+matches one letter, and loads the first 32 while its list has room. While the search reads, the best fonts found so far
+are kept in up to 256 MiB of files, and the ones after those are left out. The letters take 8,000,000,000 comparisons of
+outline points at most. A face with a sample cut short by the allowance counts in both `installed.read` and
+`installed.skipped`. Faces left out entirely count as skipped. Fitting the remaining letters skips completed sample
+comparisons, including misses. A face the sample finds counts only once in `installed.skipped` if letters remain
+unchecked after fitting. If fitting checks all its remaining letters, the face no longer counts as skipped. The face
+stays available for matching with the fits Retype has, and conversion can try the line's face to continue the line.
+A font compared with outlined shapes and with letters has its glyphs drawn for each, and both count toward the 500,000.
+When there are sampled letters and the remaining glyph or comparison budget prevents comparing a face with them, a face
+compared with shapes alone counts once in both `installed.read` and `installed.skipped`. `type.retype` does not search
+for the one letter left over of an image that holds several, which is more often two touching letters or a mark than a
+letter of another font. A letter that the loaded fonts match as a combining mark alone is searched for. A `tolerance` of
+0 matches no traced letter. These rules are VectorCraft's own.
 
 The fonts a search loads stay loaded for the rest of the session, also when Retype then finds nothing to set, and later
 searches in every open document compare them ahead of the other loaded fonts. A request that is canceled (an MCP
@@ -25037,8 +25059,8 @@ menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
 longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
 Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
-before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
-search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
+before its next file or letter fit, after which Retype changes nothing and the list stays as it was. The search
+fits the installed fonts it finds to the remaining traced letters within the matching limits. Retype and the font list use those fits for the same trace. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
 
@@ -25102,16 +25124,16 @@ opaque ground, the part of one tone that holds the most of the area's edge is th
 a dark ground reads the dark letters on the label, and an area around the label takes the label for ink. When
 the art around the area holds more than is traced and no letter in the area is read with it, the area is traced alone.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
-Installed fonts that are not loaded yet are searched only for the outlined shapes, unless `installed` is false: the
-lettering of an image starts no such search, and is compared with the loaded fonts and those found for the outlined shapes. These
+Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
+`installed` is false, as `type.retypeFonts` searches them. These
 rules and the distances that make a word and an area are VectorCraft's own. The command does not change the document.
 
 `retype.find` and Find Matching Fonts run it, list the fonts of the first group, ranked by all of its words, and open the scan mode on
 the canvas ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)).
 A dashed border shows around each area, the words in the font picked are tinted, and a marquee surrounds the area picked. A click
 on another word picks it and lists its fonts. A drag draws a marquee, whose shapes are searched by themselves. The
-search of a marquee with outlined shapes in it reads the installed fonts for them in the background, as Find Matching
-Fonts does, unless the search that opened the mode had `installed` false. The lettering of an image does not start that search. The right and down arrow keys pick the next border, and the left and up ones the
+search of a marquee with outlined shapes or image lettering in it reads the installed fonts for them in the background, as Find Matching
+Fonts does, unless the search that opened the mode had `installed` false. The right and down arrow keys pick the next border, and the left and up ones the
 one before it (left and right change places in a right-to-left interface). Assistive technology gets the borders, the
 word area picked and its best font, and each pick is announced. The canvas has no handles and no other tool meanwhile;
 the pointer pans and zooms the view as before.
