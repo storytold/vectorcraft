@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::{cx, paint};
+use crate::testutil::{cx, drawn_smart_guides, paint};
 use craft_geom::{PathData, SubPath};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
 
@@ -53,8 +53,11 @@ fn a_hover_on_an_anchor_labels_it_with_snap_to_pixel() {
     let mut t = SmartPenTool::default();
     for kind in [PointerKind::Move, PointerKind::Down] {
         t.pointer(&c, &ev(kind, 201.6, 100.1, NO));
-        let guides = t.snap.guides();
-        assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"), "{kind:?}: {guides:?}");
+        let guides = drawn_smart_guides(&t, &c);
+        assert!(
+            matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == Point::new(200.0, 100.0) && text == "anchor"),
+            "{kind:?}: {guides:?}"
+        );
     }
 }
 
@@ -431,6 +434,23 @@ fn rubber_band_matches_the_last_segment_of_the_extended_path() {
             SubPath::new(tail, false).to_bezpath_into(&mut expected);
             assert_eq!(t.rubber_band(&sp, h), Some(expected));
         }
+    }
+}
+
+/// The next segment's label stays right of and below the pointer in a view turned with Rotate View,
+/// also where the grid moves the segment's end away from the pointer.
+#[test]
+fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {
+    let (d, _, s) = doc(line());
+    let p = paint();
+    let to = Point::new(300.0, 160.0);
+    for snap_to_grid in [false, true] {
+        let c = ToolContext { snap_to_grid, ..plain(&d, &s, &p) };
+        crate::testutil::check_label_beside_point("smartPen", &c, |c| {
+            let mut t = drawing(&plain(&d, &s, &p), Point::new(200.0, 100.0));
+            t.pointer(c, &ev(PointerKind::Move, to.x, to.y, NO));
+            (Box::new(t), to)
+        });
     }
 }
 

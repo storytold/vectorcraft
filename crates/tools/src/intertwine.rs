@@ -56,9 +56,9 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
             }
         }
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            return members_area(symbols, effects::evaluate_container(doc, n).as_ref().unwrap_or(n));
+            return members_area(symbols, effects::evaluate_container_unprojected(doc, n).as_ref().unwrap_or(n));
         }
-        NodeKind::Intertwine { .. } => return members_area(symbols, effects::reshape(doc, n, None).as_ref().unwrap_or(n)),
+        NodeKind::Intertwine { .. } => return members_area(symbols, effects::preview::drawn_own_art(symbols, n).as_ref().unwrap_or(n)),
         // `reshape` gives none for type without geometry effects outside perspective.
         NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),
         _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
@@ -550,6 +550,30 @@ mod tests {
         assert!(close(painted_bounds(&d, &woven), Rect::new(0.0, 0.0, 20.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
         woven.appearance.effects.push(moved_by(30.0));
         assert!(close(painted_bounds(&d, &woven), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+
+        // The 3D effect of a member in a group with an effect is left out of both.
+        let mut solid = bar(1, 0.0, 10.0);
+        let depth = json!({ "depth": 60, "position": "isometricTop" });
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: depth, visible: true });
+        let mut held = Node::group(NodeId(5), vec![Arc::new(solid)]);
+        held.appearance.effects.push(moved_by(10.0));
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(held), Arc::new(bar(2, 45.0, 60.0))] });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(10.0, 0.0, 60.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+        woven.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &woven), Rect::new(40.0, 0.0, 90.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
+
+        // As on the canvas, an Intertwine group's effects run before the 3D effects of its own members, about
+        // the center of the members' flat paths.
+        let mut solid = bar(1, 0.0, 10.0);
+        let depth = json!({ "depth": 60, "position": "isometricTop" });
+        solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params: depth, visible: true });
+        let mut woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(solid), Arc::new(bar(2, 45.0, 60.0))] });
+        woven.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({ "scaleH": 50, "scaleV": 100 }),
+            visible: true,
+        });
+        assert!(close(painted_bounds(&d, &woven), Rect::new(15.0, 0.0, 45.0, 10.0)), "{:?}", painted_bounds(&d, &woven));
 
         // A path without paint of its own, painted by its group's fill.
         let mut bare = bar(1, 0.0, 10.0);

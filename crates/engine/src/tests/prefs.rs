@@ -1172,28 +1172,18 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
         ("join", Cursor::Join),
         ("eraser", Cursor::Eraser),
         ("knife", Cursor::Knife),
+        ("lineSegment", Cursor::LineSegment),
+        ("arc", Cursor::Arc),
+        ("threePointArc", Cursor::ThreePointArc),
+        ("spiral", Cursor::Spiral),
+        ("rectangularGrid", Cursor::RectangularGrid),
+        ("polarGrid", Cursor::PolarGrid),
     ];
     for (tool, c) in own {
         assert_eq!(cursor(&mut s, tool), c, "{tool} off");
     }
     // The tools that show a crosshair whatever the preference says.
-    let always = [
-        "lineSegment",
-        "arc",
-        "spiral",
-        "rectangularGrid",
-        "polarGrid",
-        "rectangle",
-        "roundedRectangle",
-        "ellipse",
-        "polygon",
-        "star",
-        "flare",
-        "mirrorCut",
-        "lineCut",
-        "rectCut",
-        "gradient",
-    ];
+    let always = ["rectangle", "roundedRectangle", "ellipse", "polygon", "star", "flare", "mirrorCut", "lineCut", "rectCut", "gradient"];
     for tool in always {
         assert_eq!(cursor(&mut s, tool), Cursor::Crosshair, "{tool} off");
     }

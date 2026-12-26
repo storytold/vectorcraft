@@ -118,6 +118,18 @@ fn an_object_type_applies_its_effect_then_changes_it_in_place() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
+#[test]
+fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect(&panel.app()).0, "threeD.inflate");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
 /// The ids of the effects of objects `ids`, in order.
 fn effect_ids(app: &VectorcraftApp, ids: &[u64]) -> Vec<Vec<String>> {
     let st = app.session.active().unwrap();
@@ -149,6 +161,46 @@ fn an_object_type_reaches_every_selected_object_in_one_undo_step() {
     let history = undo_len(&app);
     set_type(&mut app, "extrude").unwrap();
     assert_eq!(undo_len(&app), history);
+}
+
+/// The strip shows the first selected object's type. While the types differ, a pick of that type, on the strip or in the
+/// More tabs menu, applies it to every selected object as one undo step; once they agree, it records nothing.
+#[test]
+fn a_pick_of_the_type_shown_applies_it_to_a_mixed_selection() {
+    use craft::ui::contract::Role;
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null})).unwrap();
+    let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    let mixed = effect_ids(&app, &[a, b, c]);
+    let all = |id: &str| vec![vec![id.to_string()]; 3];
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed, "showing the panel applies nothing");
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "a click on the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(undo_len(&panel.app()), history + 1, "every object already has the type");
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    // Narrows the strip until it has a More tabs menu.
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.inflate"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    panel.frame();
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed);
+    panel.click("More tabs");
+    panel.frame();
+    panel.click_menu_item("Extrude");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "the menu's row of the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
 #[test]
@@ -1962,6 +2014,36 @@ fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
     assert_eq!(after[1]["intensity"].as_f64(), Some(default), "the default of a light in a list");
     assert_eq!(after[0], before[0], "the other light stays as it is");
     assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
+/// The reset dots beside a light's Rotation and Height set the default the effect draws with, each click one undo step,
+/// and are clear once they have.
+#[test]
+fn the_rotation_and_height_reset_dots_set_the_defaults_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let params = json!({"lightRotation": 20.0, "lightHeight": 55.0});
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    // As tall as a docked panel, so the rows below the sphere are in it.
+    panel.room(crate::tests::panel_harness::ROOM);
+    panel.frame();
+    let defaults = vectorcraft_effects::default_params("threeD.revolve").unwrap();
+    for (name, key) in [("Rotation", "lightRotation"), ("Height", "lightHeight")] {
+        // A label has the reset part only while its value differs from the default.
+        let dot = |panel: &Panel| panel.part_rect_role(name, Role::LABEL, craft::behavior::PartKey::new("reset"));
+        let at = dot(&panel).unwrap_or_else(|| panic!("the {name} reset dot")).center();
+        let history = undo_len(&panel.app());
+        panel.click_at(at);
+        let (id, params) = effect(&panel.app());
+        assert_eq!(vectorcraft_effects::merged_params(&id, &params)[key].as_f64(), defaults[key].as_f64(), "{name}");
+        assert_eq!(undo_len(&panel.app()), history + 1, "{name}: one undo step");
+        panel.frame();
+        assert!(dot(&panel).is_none(), "{name} is at its default");
+    }
 }
 
 /// The rects of the controls named `name` of role `role` in the shown panel, in the tree's order.
