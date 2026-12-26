@@ -4,7 +4,8 @@
 //!
 //! The page starts with the one setting, Use ArtCraft in This App ([`UiState::artcraft`](crate::state::UiState)), which
 //! is on by default and applies at once. When enabled, opening the page or Generate Image panel reads the balance
-//! for a sign-in saved by this or another Craft app. Startup resumes paid pictures even with ArtCraft off.
+//! for a sign-in saved by this or another Craft app. Startup resumes paid pictures even with ArtCraft off. AI Enlarge in
+//! Image Trace ([`crate::ai_enlarge`]) asks here whether somebody is signed in, and its Sign In button opens this page.
 //!
 //! Only the person at the keyboard acts here. No command, script, action, plug-in or control request signs anyone in or
 //! out, opens ArtCraft's website or changes the setting, and a press that automation injected does nothing.
@@ -22,14 +23,15 @@ use crate::VectorcraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use desktop::turn;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{ArtCraftHost, OpenPage, Runtime, SharedSignIn, SharedStore};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use desktop::{
-    Login, Place, act_from_panel, answers, by_person, host, not_read, read_after_charge, read_anew, read_when_due, saved_login, start_reading, tick,
+    Login, Place, access, act_from_panel, answers, ask_sign_in, by_person, host, in_use, not_read, read_after_charge, read_anew, read_when_due,
+    saved_login, signed_out, start_reading, tick,
 };
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use desktop::{stand_in, turn};
 
 /// The Preferences page's id (its English title), beside the categories of the engine's preference table.
 pub const PAGE: &str = "ArtCraft Account";
@@ -83,6 +85,28 @@ pub(crate) fn setting_names(app: &VectorcraftApp) -> &'static [&'static str] {
 /// Once a frame: nothing on the web.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn tick(_app: &mut VectorcraftApp, _ctx: &egui::Context) {}
+
+/// Whether this app uses ArtCraft for the person: not on the web.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn in_use(_app: &VectorcraftApp) -> bool {
+    false
+}
+
+/// Who is signed in: nobody on the web.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn access(_app: &VectorcraftApp) -> crate::ai_enlarge::Access {
+    crate::ai_enlarge::Access::SignedOut
+}
+
+/// Whether nobody is signed in: always on the web.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn signed_out(_app: &mut VectorcraftApp) -> bool {
+    true
+}
+
+/// Starts a sign-in: nothing on the web.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn ask_sign_in(_app: &mut VectorcraftApp) {}
 
 /// After the Preferences window's dialogs ran: nothing on the web, which opens none.
 #[cfg(target_arch = "wasm32")]
