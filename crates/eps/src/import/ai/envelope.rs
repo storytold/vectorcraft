@@ -891,16 +891,20 @@ pub(crate) fn aligns_dashes(appearance: &Appearance) -> bool {
 /// is written without. `None`, comparing nothing, where the reader would compare nothing either
 /// ([`dashed_stroke`], before `look` is made) and leave the look, and without a look.
 pub(crate) fn dashed_type_opens_live(doc: &Document, text: &Node, look: impl FnOnce() -> Option<Node>) -> Option<bool> {
-    let stroke = dashed_stroke(text, &text.appearance)?;
-    let (mut live, mut drawn) = (text.clone(), look()?);
-    strip_effects(&mut drawn);
-    for n in [&mut live, &mut drawn] {
+    let bare = |n: &mut Node| {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
         // The file writes the opacity mask on the type, not on its look.
         if n.extras().mask.is_some() {
             n.extras_mut().mask = None;
         }
-    }
+    };
+    let mut live = text.clone();
+    bare(&mut live);
+    // Weighed without the mask, as the reader weighs it.
+    let stroke = dashed_stroke(&live, &live.appearance)?;
+    let mut drawn = look()?;
+    strip_effects(&mut drawn);
+    bare(&mut drawn);
     let shared = Shared { patterns: &doc.patterns, images: &doc.images };
     Some(warped_alike(&live, &drawn, Some(&stroke), NodeId(u64::MAX), &shared, &[], &mut Spent::default()))
 }

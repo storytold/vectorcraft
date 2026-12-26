@@ -1589,24 +1589,18 @@ impl Writer<'_> {
     /// [`crate::import::MAX_DASH_CHECKS`], and leaves the drawn look where it fails or none is left. Of the
     /// objects written, only type takes one of those checks: no other object is written with such a
     /// stroke in its style ([`object_reads`]). A brushed stroke beside it fails the comparison: the look
-    /// holds the brush's art, and the type is compared without the document's brushes. Type with a
-    /// stroke that no style holds ([`Self::stroke_filter`]) isn't compared: it is written as its outlines.
+    /// holds the brush's art, and the type is compared without the document's brushes.
     fn dashes_read(&mut self, n: &Node, orig: &Node, t: &TextObject) -> bool {
         // Version 14 data is older than the setting ([`Self::stroke_filter`]).
         if !self.version.holds(15) || self.dash_checks_left == 0 || self.dash_compares_left == 0 {
             return false;
         }
-        let unread = |i: &AppearanceItem| match i {
-            AppearanceItem::Stroke(s) if !s.paint.is_none() => {
-                let unwritten = s.overprint || s.dash.as_ref().is_some_and(|d| d.is_dashed() && ai_ops::written_dashes(d).is_none());
-                unwritten || s.visible && s.brush.is_some()
-            }
-            _ => false,
-        };
-        if orig.appearance.items.iter().any(unread) {
+        let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
+        if orig.appearance.items.iter().any(brushed) {
             return false;
         }
-        let live = Node { kind: NodeKind::Text(Box::new(self.texts.spaced_as_read(t))), ..orig.clone() };
+        let mut live = Node { kind: NodeKind::Text(Box::new(self.texts.spaced_as_read(t))), ..orig.clone() };
+        lines_as_written(&mut live);
         let look = || match n.kind {
             NodeKind::Text(_) => vectorcraft_effects::outline_text(n).map(|n| strokes_as_written(&n)),
             _ => Some(strokes_as_written(n)),
@@ -1729,7 +1723,7 @@ impl Writer<'_> {
             self.define_mask_symbols(orig);
             let (before, definitions) = (self.texts.written(), self.typed_definitions);
             let aligned = crate::import::aligns_dashes(&orig.appearance);
-            let typed = self.styled_type(orig.id, t).filter(|typed| !aligned || self.dashes_read(n, orig, &typed.text));
+            let typed = self.styled_type(orig.id, t);
             // Patterns are defined for the style only with room for the objects it is written on beside
             // them, which [`Self::styled_object`] counts.
             let patterned = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }));
@@ -1743,19 +1737,22 @@ impl Writer<'_> {
             name = typed.as_ref().and_then(|_| self.style_beside(n, orig, own));
             let defined = self.definition_objects;
             let told = self.warnings.get(warned..).unwrap_or_default().to_vec();
+            // Compared once there is a style to write it with: a save makes only so many comparisons.
             let styling = match (&name, &typed) {
-                (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed), self.copies_left)),
+                (Some(name), Some(typed)) if !aligned || self.dashes_read(n, orig, &typed.text) => {
+                    Some(self.styled_object(n, orig, name, Some(typed), self.copies_left))
+                }
                 _ => None,
             };
             if styling != Some(Styling::Written) {
                 self.texts_back(before, definitions);
-                if styling.is_some() {
+                if name.is_some() {
                     self.type_style_taken_back(patterns, defined, mark, &told);
                 }
             } else if aligned {
                 self.dash_checks_left -= 1;
             }
-            if styling == Some(Styling::Cut) {
+            if matches!(styling, None | Some(Styling::Cut)) {
                 name = None;
             }
         }
@@ -2501,6 +2498,20 @@ fn strokes_as_written(n: &Node) -> Node {
     out
 }
 
+/// Give the strokes of `n` the widths and dashes the data holds for them, to four decimals
+/// ([`ai_ops::line_style`]).
+fn lines_as_written(n: &mut Node) {
+    let held = |v: &mut f64| *v = (*v * 1e4).round() / 1e4;
+    for item in &mut n.appearance.items {
+        let AppearanceItem::Stroke(s) = item else { continue };
+        held(&mut s.width);
+        if let Some(d) = &mut s.dash {
+            d.pattern.iter_mut().for_each(held);
+            held(&mut d.offset);
+        }
+    }
+}
+
 /// The fill rule of a path or compound path (a group's is the default).
 fn object_rule(n: &Node) -> FillRule {
     match &n.kind {
@@ -2862,6 +2873,19 @@ mod tests {
     /// `text` parsed on its own, as the reader parses it.
     fn fresh(text: &str) -> String {
         format!("{:?}", crate::import::parse_art_style(known_style("x", text).as_bytes(), "x", 72.0))
+    }
+
+    /// Type is compared with its strokes as the file holds them: their widths and dashes to four decimals.
+    #[test]
+    fn strokes_are_compared_with_the_lengths_written() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::Dash;
+        let dash = |pattern: [f64; 2], offset| Some(Dash { pattern: pattern.to_vec(), offset, align_corners: true });
+        let line = |width, dash| AppearanceItem::Stroke(StrokeLayer { dash, ..StrokeLayer::new(Paint::solid(Color::BLACK), width) });
+        let with = |item| Node::path(NodeId(5), craft_geom::PathData::default(), Appearance { items: vec![item], ..Appearance::default() });
+        let mut n = with(line(1.500_04, dash([3.000_04, 2.333_36], 0.000_06)));
+        lines_as_written(&mut n);
+        assert_eq!(n.appearance, with(line(1.5, dash([3.0, 2.333_4], 0.000_1))).appearance);
     }
 
     /// A look is compared as it is written: a stroke with dashes aligned to corners as a filled outline

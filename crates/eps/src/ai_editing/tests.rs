@@ -13490,8 +13490,10 @@ fn type_keeps_dashes_aligned_to_corners() {
     hidden.visible = false;
     let art = square(&mut doc, Rect::new(0.0, 380.0, 60.0, 440.0), Color::WHITE);
     let masked = with_mask(label(&mut doc, 20.0, 410.0, "Masked"), art);
+    let dark = square(&mut doc, Rect::new(0.0, 420.0, 80.0, 460.0), Color::BLACK);
+    let masked_out = with_mask(label(&mut doc, 20.0, 450.0, "Masked out"), dark);
     put(&mut doc, moved);
-    for mut n in [see_through_type, hidden, masked] {
+    for mut n in [see_through_type, hidden, masked, masked_out] {
         n.appearance = own().into();
         put(&mut doc, n);
     }
@@ -13511,7 +13513,7 @@ fn type_keeps_dashes_aligned_to_corners() {
         put(&mut doc, n);
     }
     let count = doc.layers[0].children().unwrap().len();
-    assert_eq!(count, 15);
+    assert_eq!(count, 16);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
     let text = program(&doc);
@@ -13580,23 +13582,30 @@ fn type_past_the_checks_of_aligned_dashes_is_written_as_its_outlines() {
     assert_eq!(saved(&doc), (most, 1, most as u64, false));
 }
 
-/// Type whose dashes are too fine to compare, or of more lengths than a style holds, isn't drawn to
-/// compare it, so however much of it comes first, type after it with dashes the reader would keep is
-/// written as type.
+/// Type whose dashes are too fine to compare, or with a stroke or a fill that no style holds, isn't
+/// drawn to compare it, so however much of it comes first, type after it with dashes the reader would
+/// keep is written as type.
 #[test]
 fn type_with_dashes_too_fine_to_compare_leaves_room_for_other_type() {
-    let long = [3.0, 2.0].repeat(4);
-    for (what, first) in [("too fine", corner_dashes(0.25, &[3.0, 2.0])), ("eight lengths", corner_dashes(1.5, &long))] {
+    let line = |width, pattern: &[f64]| AppearanceItem::Stroke(corner_dashes(width, pattern));
+    let kept = || line(1.5, &[3.0, 2.0]);
+    let over = AppearanceItem::Fill(FillLayer { overprint: true, ..FillLayer::new(solid(SKY)) });
+    let cases = [
+        ("too fine", vec![line(0.25, &[3.0, 2.0])]),
+        ("eight lengths", vec![line(1.5, &[3.0, 2.0].repeat(4))]),
+        ("an overprinted fill", vec![over, kept()]),
+    ];
+    for (what, first) in cases {
         let mut doc = one_swatch_document(400.0, 100.0);
-        let mut add = |stroke: StrokeLayer, text: &str| {
+        let mut add = |items: Vec<AppearanceItem>, text: &str| {
             let mut n = label(&mut doc, 20.0, 60.0, text);
-            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+            n.appearance = Appearance { items, ..Appearance::default() }.into();
             put(&mut doc, n);
         };
         for _ in 0..=2 * crate::import::MAX_DASH_CHECKS {
             add(first.clone(), "l");
         }
-        add(corner_dashes(1.5, &[3.0, 2.0]), "Kept");
+        add(vec![kept()], "Kept");
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
         let back = read_back(&doc);
