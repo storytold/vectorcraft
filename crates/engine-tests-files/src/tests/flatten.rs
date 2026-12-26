@@ -1929,6 +1929,33 @@ fn a_clipping_layer_with_a_random_transform_keeps_its_clipping_path_and_its_art(
     }
 }
 
+/// A random Transform effect on a fill of a clipping layer that is hidden or has no paint draws nothing,
+/// so the layer flattens with its clipping path and the stroke of that path still shows.
+#[test]
+fn a_random_transform_on_a_fill_that_draws_nothing_does_not_keep_a_clipping_path() {
+    let _settings = settings_lock();
+    for hidden in [false, true] {
+        let case = if hidden { "a hidden fill" } else { "a fill without paint" };
+        let (mut s, holder) = painted_clip_under_a_square("stroke");
+        s.edit("Random transform", |d, _| {
+            let paint = if hidden { Paint::solid(Color::from_hex("#ffe000").unwrap()) } else { Paint::None };
+            let mut fill = vectorcraft_doc::FillLayer::new(paint);
+            fill.visible = !hidden;
+            let params = json!({"moveH": 6, "moveV": 6, "random": true});
+            fill.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            d.node_mut(holder).unwrap().appearance.items.push(AppearanceItem::Fill(fill));
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (_, vector, _) = flatten(&mut s, json!({}));
+        assert!(vector > 0, "{case}: the see-through art was flattened");
+        assert!(!s.doc().unwrap().doc.node(holder).is_some_and(Node::clips), "{case}: the clipping path was flattened");
+        assert_clip_paint_shows(&before, &picture(&s), case);
+    }
+}
+
 /// Flat art over the inner stroke of two concentric clipping layers leaves the outer layer editable.
 #[test]
 fn flattening_the_inner_clipping_layer_keeps_the_outer_clipping_layer() {

@@ -3813,9 +3813,11 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
     sets.iter().map(|set| set.iter().map(|&i| art[i].clone()).collect()).collect()
 }
 
-/// Whether a random effect on `n`, or on one of its fills or strokes, takes its seed from the id of `n`.
+/// Whether a random effect on `n`, or on one of its fills or strokes that draws with its effects, takes
+/// its seed from the id of `n`.
 fn seeds_effects(n: &Node) -> bool {
-    n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded)
+    let drawn = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    n.appearance.effects.iter().chain(drawn.flat_map(|i| i.effects())).any(effects::is_id_seeded)
 }
 
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
