@@ -14,8 +14,8 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
-    needs_own_bake,
+    BLEND_STEPS_LOST, DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT,
+    blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::adjust_noting_images;
 use crate::group::{has_plain_group_paint, paints};
@@ -176,12 +176,15 @@ fn holds_members(n: &Node) -> bool {
         && !(n.clips() && n.children().and_then(|c| c.first()).is_some_and(|clip| copies_art(clip)))
 }
 
-/// What the bakes of one document have spent of their limits so far, and how many groups lost their
-/// effects in them ([`super::group_effects_left_out`]).
+/// What the bakes of one document have spent of their limits so far, how many groups lost their
+/// effects in them ([`super::group_effects_left_out`]), and which blends were baked key by key
+/// ([`super::blend_steps_left_out`]): how many, and the ids of those after an earlier count.
 struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    steps_lost: u64,
+    lost_since: (u64, Vec<NodeId>),
     nested: u64,
     nested_dropped: u64,
     placed: u64,
@@ -194,6 +197,8 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            steps_lost: blend_steps_left_out(),
+            lost_since: (blend_steps_left_out(), vec![]),
             nested: NESTED_NODES.get(),
             nested_dropped: NESTED_DROPPED.get(),
             placed: PLACED_NODES.get(),
@@ -201,10 +206,23 @@ impl Spent {
         }
     }
 
+    /// What they have spent now, with the blends baked key by key since `before`, which
+    /// [`Self::put_back`] of `before` drops.
+    fn since(before: &Self) -> Self {
+        let kept = before.steps_lost;
+        Self { lost_since: (kept, BLEND_STEPS_LOST.with_borrow(|lost| lost.since(kept))), ..Self::now() }
+    }
+
     fn put_back(&self) {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        BLEND_STEPS_LOST.with_borrow_mut(|lost| {
+            lost.forget_since(self.lost_since.0);
+            self.lost_since.1.iter().for_each(|id| lost.add(*id));
+            // Some of them may no longer have been held.
+            lost.count = self.steps_lost;
+        });
         NESTED_NODES.set(self.nested);
         NESTED_DROPPED.set(self.nested_dropped);
         PLACED_NODES.set(self.placed);
@@ -322,7 +340,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     }
     // The form without copies is baked in the document as it was, which is put back rather than copied
     // before: a bake only takes ids of it and adds recolored images to it.
-    let (next_id, whole) = (d.peek_next_id(), Spent::now());
+    let (next_id, whole) = (d.peek_next_id(), Spent::since(&spent));
     let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
     d.take_back_ids(first_id);
     spent.put_back();
