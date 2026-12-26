@@ -14126,6 +14126,34 @@ only the effect on the area is past them, the area takes part as it is. A hidden
 does not change how the group, layer or compound shape takes part: a compound shape with only those takes part as its
 area, whose holes stay open. Crop crops to the whole compound shape in front, and to the front shape alone of a group
 with an effect such as Divide.
+The own fills and strokes of a nested group or layer take part on the shapes they paint on the canvas, below or above
+the members as the group's Contents row says. With `removeUnpainted`, Divide and Outline therefore keep the pieces that
+such a fill paints. They paint each member's own path. When a geometry effect of the member or of its fills and strokes,
+or a Pathfinder effect of a group inside, gives the member another shape, that shape takes part with the member's paint
+and the member's own path takes part with the nested group's fill. A stroke of the nested group takes part only on a
+member's shape or with that fill, so a stroke alone adds no area to the operation, and one with a geometry effect takes
+part only when the nested group has a fill. When that fill has a geometry effect, it takes part where the effect draws
+it, and a stroke without the same effect is not with it. In a nested group with fills or strokes of its own, the shapes
+without a fill are behind those with one, so that a stroke does not replace the fill of a member. A member that takes
+the nested group's fills or strokes has its own opacity and blend mode on each of its own fills and strokes, since one
+path has one opacity over all of them: at 50%, a member's fill then shows through the inner half of its stroke. When a nested
+group has fills or strokes of its own, its opacity and blend mode apply to them and to its members together. Hard Mix
+and Soft Mix take the color of that fill, not the fill's own opacity and blend mode: a face has the opacity and blend
+mode of the object in front, combined with those of the painted groups that hold it. Where that fill is in front on a
+shape of its own, which an effect gives it as above, the face has only those of the painted groups. Trap also traps the
+shapes that such a fill paints.
+Crop still crops to the front one of the members' shapes, whatever paints it: the paths that only such a fill paints do
+not count. The own paint of a nested clipping group is in its clipping path only, while its members take part as whole
+shapes, also outside that path. The art of a symbol instance keeps its own paint and does not take the nested group's
+fills and strokes, with two exceptions: where an envelope holds the nested group with the instance, and where the
+instance is a member of a compound shape in the nested group, whose whole area takes them. An
+unplaced gradient spans the whole nested group. The area of a compound shape takes only the paths of a member group
+without a Pathfinder effect, not where such a fill paints. The region that a clipping path with a Pathfinder effect clips
+to takes only the members' shapes too, not the ones that such a fill adds where an effect gives a member another shape.
+With `removeUnpainted`, a Divide effect of the clipping path or of a group in it keeps the piece of a path, compound
+path, compound shape or type that takes part as the path such a fill paints. A nested group with a geometry effect, or inside
+one with such an effect, a blend, an envelope, a repeat or another live object, does not pass its fill on there: its
+members go by their own fills. A Divide effect of that group itself still keeps the pieces its fill paints.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}

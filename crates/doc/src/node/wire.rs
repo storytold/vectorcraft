@@ -580,6 +580,7 @@ impl From<NodeWire> for Node {
             type_outlines: w.type_outlines,
             type_rows_below: 0..0,
             inline_art: false,
+            operand_instance: false,
             outlined_text_stroke: false,
             shape_source: None,
             hidden_text_strokes: false,
