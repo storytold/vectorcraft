@@ -173,11 +173,12 @@
 //!   and a group holding any of the last four when all of them are) with live effects or linked to a
 //!   graphic style is written as its drawn look (`u`, its vector art as its geometry effects leave it,
 //!   without shadows, glows or feathers, `U`, its transparency, `0 0 Xd`, `6 () XW`), then the
-//!   object itself on `%_` lines (its points painted with nothing, or with its gradient fill; a group
-//!   with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
+//!   object itself on `%_` lines (its points painted with nothing, or with its bottom gradient fill; a
+//!   group with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
-//!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
+//!   its own: the reader places each where the look has the gradient of its name.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
@@ -342,7 +343,9 @@ use crate::ps;
 mod read_symbols;
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
+pub(crate) use vectorcraft_eps_read::ai_editing::{
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+};
 
 use writer::Writer;
 
@@ -393,40 +396,6 @@ const ART_FLAGS: &str = "0 0 0 1 0 0 1 0 0";
 const TARGET_RESOLUTION: u32 = 800;
 /// The gridlines' gray: VectorCraft's default grid color (200 of 255).
 const GRID_GRAY: f64 = 200.0 / 255.0;
-
-/// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
-pub(crate) const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
-
-/// Private Boolean key in the dictionary of a group that is all of a layer's art: the group's opacity
-/// mask is the layer's.
-pub(crate) const LAYER_MASK_KEY: &str = "VectorCraftLayerMask";
-
-/// Private string key in the dictionary of a group that is a sublayer in the group of a masked layer's
-/// art: the settings that only layers have, as JSON (`[color, template, print, preview, dim images]`).
-pub(crate) const SUBLAYER_KEY: &str = "VectorCraftSublayer";
-
-/// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
-/// VectorCraft and the format's app, and holds no version number; the version is written on its
-/// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). In an older version's data the version number
-/// follows it. The reader reads the symbols of data with this creator ([`own_creator`]) at their own
-/// size, as [`export_ai_editing`] writes them on a large canvas.
-pub(crate) const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator"; // brand-ok: the creator line VectorCraft writes
-
-/// Is `creator` the creator line of data VectorCraft wrote: [`CREATOR_TEXT`], or it and a version
-/// number?
-pub(crate) fn own_creator(creator: &[u8]) -> bool {
-    creator.strip_prefix(CREATOR_TEXT.as_bytes()).is_some_and(|rest| matches!(rest, [] | [b' ', ..]))
-}
-
-/// The header comment (after the `%` the reader's lexer takes off) that marks VectorCraft's data
-/// whose pattern tiles' images are written about the canvas point of art space's origin, as
-/// Illustrator writes them. Data VectorCraft wrote without it has them in the tile's own space.
-pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
-
-/// The header comment (after the `%` the reader's lexer takes off) that marks an EPS's data whose
-/// template layers have the template flag. Data VectorCraft wrote without it can have them as dimmed
-/// layers that don't print.
-pub(crate) const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
 
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment

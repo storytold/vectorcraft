@@ -1011,7 +1011,7 @@ pub(crate) fn shift_probe(img: &Raster, params: &TraceParams) -> Vec<[f64; 4]> {
     let labs = super::quantize::palette_labs(&q.palette);
     let source =
         super::quantize::Source { labs: &labs, rgba: &img.rgba, blended: &[], gray: matches!(params.mode, Mode::Grayscale | Mode::BlackAndWhite) };
-    super::quantize::denoise_nearest(&mut q.labels, w, h, params.noise as usize, &[], Some(&source));
+    super::quantize::denoise_scaled(&mut q.labels, w, h, params.noise as usize, &[], Some(&source), 1);
     let n = q.palette.len();
     let rank: Vec<usize> = (0..n).collect();
     let gradients = vec![None; n];
