@@ -1550,19 +1550,56 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
 /// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
 /// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it. One at
 /// 0% opacity does only where a group round it has a fill or stroke that draws, which is drawn along it.
+/// When `n` holds only plain art ([`plain_art`]), a clipping group in it whose clipping path paints
+/// nothing has the box of what that path shows of the other members.
 pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-    fn within(n: &Node, symbols: Option<&SymbolBoxes>, painted: bool) -> Option<Rect> {
+    fn paints(n: &Node) -> bool {
+        n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()
+    }
+    /// `plain`: the object measured is plain art. `painted`: a group round `n` paints along its members.
+    fn within(n: &Node, symbols: Option<&SymbolBoxes>, plain: bool, painted: bool) -> Option<Rect> {
         if let NodeKind::Group { clip: false, .. } = n.kind {
-            let painted = painted || n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke();
+            let painted = painted || paints(n);
             let shown = n.editing_children().iter().filter(|c| c.visible && (painted || c.opacity > 0.0));
-            return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), within(c, symbols, painted))), symbols);
+            return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), within(c, symbols, plain, painted))), symbols);
         }
-        match symbols {
+        let whole = match symbols {
             Some(symbols) => n.visual_bounds_with(symbols),
             None => n.visual_bounds(),
-        }
+        };
+        if plain && !painted && n.clips() { through(n, whole?) } else { whole }
     }
-    within(n, symbols, false)
+    /// The box of what `region` shows of plain art `n`.
+    fn through(n: &Node, region: Rect) -> Option<Rect> {
+        let bare = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !paints(n);
+        let (members, region) = match &n.kind {
+            // A path that paints nothing has a box all the same.
+            _ if bare(n) => return None,
+            NodeKind::Group { children, clip: false } if !paints(n) => (children.as_slice(), region),
+            NodeKind::Group { children, clip: true } if !paints(n) && children.first().is_some_and(|c| bare(c)) => {
+                (&children[1..], region.intersect(n.visual_bounds()?))
+            }
+            _ => return Some(n.visual_bounds()?.intersect(region)).filter(|b| b.area() > 0.0),
+        };
+        let shown = members.iter().filter(|c| c.visible && c.opacity > 0.0);
+        shown.filter_map(|c| through(c, region)).reduce(|a, b| a.union(b))
+    }
+    within(n, symbols, plain_art(n), false)
+}
+
+/// Is `n` art whose box holds all that it draws: paths, compound paths, images and groups of these, with
+/// no live effects, brushes or slots of type?
+fn plain_art(n: &Node) -> bool {
+    let measured = match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => true,
+        NodeKind::Group { .. } => !n.is_compound_shape() && super::slot_of(n.name.as_deref()).is_none(),
+        _ => false,
+    };
+    let reaches = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) || i.effects().iter().any(|e| e.visible);
+    measured
+        && !n.appearance.effects.iter().any(|e| e.visible)
+        && !n.appearance.items.iter().any(reaches)
+        && n.children().is_none_or(|c| c.iter().all(|c| plain_art(c)))
 }
 
 /// Add to `out` the ids of `n` and what is in it, unless hidden.
@@ -2357,6 +2394,45 @@ mod tests {
             let kept: Vec<(NodeId, usize)> = doc.layers[0].children().unwrap().iter().map(|n| (n.id, 0)).collect();
             assert_eq!(settled(&mut doc, &mut warped, threaded), (0, kept, 0), "{checks} {threaded} {opacity}");
             assert_eq!(warped.dash_checks, left, "{checks} {threaded} {opacity}");
+        }
+    }
+
+    /// A clipping group has the box of what its clipping path shows of its members that paint. The path's
+    /// own box counts where it paints, and where a member is type or has an effect or a brush.
+    #[test]
+    fn a_clipping_group_has_the_box_of_what_it_shows() {
+        // GUARDS: a clipping path over most of a page hid a difference of other art from the page check.
+        let square = |x: f64, y: f64, s: f64, painted: bool| {
+            let mut n = square_node(1, painted.then_some(1.0));
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("{n:?}") };
+            *path = PathData::from_bezpath(&kurbo::Shape::to_path(&Rect::new(x, y, x + s, y + s), 0.1));
+            Arc::new(n)
+        };
+        let clipping = |clip: Arc<Node>, members: &[Arc<Node>]| {
+            let children = std::iter::once(clip).chain(members.iter().cloned()).collect();
+            Arc::new(Node::new(NodeId(2), NodeKind::Group { children, clip: true }))
+        };
+        let (all, small) = (Rect::new(0.0, 0.0, 400.0, 400.0), Rect::new(390.0, 20.0, 410.0, 40.0));
+        let (bare, member) = (square(0.0, 0.0, 400.0, false), square(390.0, 20.0, 20.0, true));
+        let hidden = Arc::new(Node { visible: false, ..(*square(100.0, 100.0, 50.0, true)).clone() });
+        let mut slot = Node::group(NodeId(3), vec![]);
+        slot.name = Some("\u{0}text0:0".into());
+        let mut moved = (*square(500.0, 20.0, 20.0, true)).clone();
+        let mut appearance = (*moved.appearance).clone();
+        appearance.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveX": -200.0}), visible: true }];
+        moved.appearance = appearance.into();
+        let beside = [square(-50.0, 20.0, 20.0, true), square(500.0, 20.0, 20.0, true)];
+        let cases = [
+            (clipping(bare.clone(), &[member.clone(), hidden, bare.clone()]), Some(small.intersect(all))),
+            (clipping(square(0.0, 0.0, 400.0, true), std::slice::from_ref(&member)), Some(all)),
+            (clipping(bare.clone(), &[member.clone(), Arc::new(slot)]), Some(all)),
+            (clipping(bare.clone(), &[member, Arc::new(moved)]), Some(all)),
+            (clipping(bare.clone(), &beside), None),
+            (clipping(bare.clone(), &[Arc::new(Node::group(NodeId(5), beside.iter().cloned().chain([bare]).collect()))]), None),
+        ];
+        for (i, (group, shown)) in cases.into_iter().enumerate() {
+            assert_eq!(shown_bounds(&group, None), shown, "{i}");
+            assert_eq!(shown_bounds(&Node::group(NodeId(4), vec![group]), None), shown, "{i} in a group");
         }
     }
 
