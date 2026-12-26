@@ -846,7 +846,7 @@ mod tests {
             }
         }
         // Three-letter codes of languages whose bundled patterns only the two-letter code selects.
-        for tag in ["hin", "hin-IN", "hin-Deva-IN", "guj-IN", "mar-IN"] {
+        for tag in ["hin", "hin-IN", "hin-Deva-IN", "hin-IN-u-nu-latn", "guj-IN", "mar-IN"] {
             assert!(language_has_patterns(Some(tag)), "{tag}");
             assert!(!language_reads_pack_patterns(Some(tag)), "{tag}");
         }

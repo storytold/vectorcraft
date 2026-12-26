@@ -30,7 +30,9 @@ use vectorcraft_doc::setup::default_script;
 pub(super) fn regional(lang: ProofLang, tag: &str) -> ProofLang {
     let code = lang.code();
     let Some(rest) = tag.find(['-', '_']).and_then(|at| tag.get(at..)) else { return lang };
-    let script = rest.split(['-', '_']).find(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()));
+    // A subtag of one letter starts an extension, which holds no script: `-u-nu-latn` names digits.
+    let mut subtags = rest.split(['-', '_']).take_while(|part| part.len() != 1);
+    let script = subtags.find(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()));
     let own_script = match lang {
         ProofLang::Hi => script.is_none_or(|s| s.eq_ignore_ascii_case("deva")),
         ProofLang::Gu => script.is_none_or(|s| s.eq_ignore_ascii_case("gujr")),
