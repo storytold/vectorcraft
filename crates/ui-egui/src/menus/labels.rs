@@ -61,14 +61,14 @@ const FLIPS: &[Flip] = &[
 /// checkmark mode too.
 const SWITCHES: &[Flip] = &[
     ("select.globalEdit", "Stop Global Edit", "Start Global Edit", |app| app.session.active().is_some_and(|d| d.global_edit.is_some())),
-    // Edit Contents reads Edit Envelope while an envelope's contents are being edited.
+    // Edit Contents reads Edit Envelope while the contents of the first selected envelope are being edited, which the
+    // command goes by.
     ("object.envelope.editContents", "Edit Envelope", "Edit Contents", |app| {
-        app.session.active().is_some_and(|st| {
-            st.selection
-                .objects
-                .first()
-                .and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))
-                .is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
+        app.session.active().filter(|st| st.selection.symbol_part.is_none()).is_some_and(|st| {
+            let mut find = st.doc.nearest_finder();
+            let envelope = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Envelope { .. });
+            let first = st.selection.objects.iter().find_map(|id| find.nearest(*id, envelope));
+            first.is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
         })
     }),
 ];
