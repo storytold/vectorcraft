@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. One undo step → {embedded: [ids], missing: [ids], warnings?: [spot swatch conflicts and notes about content left out; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -1823,6 +1823,8 @@ pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, Str
         return Ok(None);
     }
     let mut separated = blob.separated().map(|ink| (*ink).clone()).ok_or("could not read image plates")?;
+    let equivalents =
+        separated.spots().filter_map(|p| Some((names.get(&p.name).unwrap_or(&p.name).clone(), separated.psd_equivalent(&p.name)?))).collect();
     for plate in &mut separated.plates {
         if !vectorcraft_color::cms::PROCESS_PLATES.contains(&plate.name.as_str())
             && let Some(name) = names.get(&plate.name)
@@ -1830,10 +1832,17 @@ pub(super) fn rename_image_plates(blob: &ImageBlob, names: &BTreeMap<String, Str
             plate.name.clone_from(name);
         }
     }
-    let separated = Separated::new(separated.width, separated.height, separated.plates).ok_or("image plate names cannot be stored")?;
-    let mut renamed =
-        ImageBlob::separated_tiff_clipped(&separated, fileio::ppi::resolution(&blob.bytes), &blob.plate_files(), blob.separated_clip().as_ref())
-            .ok_or("could not store image plates")?;
+    let separated = Separated::new(separated.width, separated.height, separated.plates)
+        .ok_or("image plate names cannot be stored")?
+        .with_psd_equivalents(equivalents);
+    let ppi = fileio::ppi::resolution(&blob.bytes);
+    let clip = blob.separated_clip();
+    let mut renamed = if blob.is_psd_separated() {
+        ImageBlob::psd_separated_tiff(&separated, ppi, clip.as_ref(), blob.cmyk_icc_profile().as_deref())
+    } else {
+        ImageBlob::separated_tiff_clipped(&separated, ppi, &blob.plate_files(), clip.as_ref())
+    }
+    .ok_or("could not store image plates")?;
     renamed.proxy = blob.proxy.clone();
     Ok(Some(fileio::preview_with_dcs_key(renamed)))
 }
@@ -1950,10 +1959,13 @@ type FileClip = (PathData, FillRule);
 /// file's ([`fileio::image_clip`]). While `blob` is a saved preview, the path is the one it keeps
 /// ([`fileio::preview_with_clip`]).
 fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
+    if let Some(path) = fileio::image_clip(blob) {
+        return Some((path, FillRule::EvenOdd));
+    }
     if let Some(path) = blob.separated_clip().or_else(|| fileio::preview_dcs_clip(blob)) {
         return Some((path, FillRule::NonZero));
     }
-    fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd))
+    None
 }
 
 /// What happens to the clip of an object a link update remakes.
@@ -3239,9 +3251,18 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 match read_for(d, &mut f, &g, "document.open", &mut image_reads).and_then(Read::with_plate_names).and_then(|read| {
                     let note = if unread { None } else { refreshed_profile_note(d, &g, &read) };
                     let note = note.map(|(path, note)| (path.to_owned(), note));
+                    let mut warnings = spot_swatch_notes(d, std::iter::once(&read));
+                    if let Read::Image((link, img)) = &read {
+                        add_image_note(&mut warnings, link, img);
+                    }
                     install_read(d, &g.ids, read, force, Some(&g))?;
                     if let Some((path, note)) = note {
                         profile_notes.add(&path, note);
+                    }
+                    for warning in warnings {
+                        if !out.warnings.contains(&warning) {
+                            out.warnings.push(warning);
+                        }
                     }
                     Ok(())
                 }) {
@@ -3300,6 +3321,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         out.missing.extend(row);
                         continue;
                     };
+                    add_image_note(&mut out.warnings, &g.link, &img);
                     let blob = img.blob;
                     read_images.insert(read_as, (blob.clone(), hash_bytes(b)));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
@@ -3350,7 +3372,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     }
     // Color masks of images whose files were read again are made for the new pixels.
     super::refresh_color_masks(None, d);
-    out.warnings = profile_notes.warnings();
+    out.warnings.extend(profile_notes.warnings());
     out
 }
 
@@ -3759,14 +3781,18 @@ fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
         let Read::Image((link, img)) = read else { continue };
-        let Some(note) = &img.note else { continue };
-        let name = Path::new(&link.path).file_name().map_or_else(|| link.path.clone(), |n| n.to_string_lossy().into_owned());
-        let note = format!("{name}: {note}");
-        if !out.contains(&note) {
-            out.push(note);
-        }
+        add_image_note(&mut out, link, img);
     }
     out
+}
+
+fn add_image_note(warnings: &mut Vec<String>, link: &LinkInfo, img: &RasterImage) {
+    let Some(note) = &img.note else { return };
+    let name = fileio::file_name(&link.path);
+    let note = format!("{name}: {note}");
+    if !warnings.contains(&note) {
+        warnings.push(note);
+    }
 }
 
 /// The warnings for the spot plates of the DCS files in `reads` whose ink a swatch of `d` already
@@ -4370,7 +4396,7 @@ fn clear_markers(s: &mut Session, repaired: &[u64]) -> Result<()> {
 
 /// The format of the file image `im` of `d` shows: its link's extension, else its pixels' type.
 fn format_label(d: &Document, im: &ImageObject) -> &'static str {
-    if im.link.is_some() && d.images.get(&im.key).is_some_and(ImageBlob::is_separated) {
+    if im.link.is_some() && d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) {
         return "DCS";
     }
     im.link
@@ -4428,7 +4454,7 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
             None => Some(b),
         });
         match &n.kind {
-            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(ImageBlob::is_separated) => {
+            NodeKind::Image(im) if d.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {
                 if let Some(b) = shown {
                     images.push((n.id, b, held || own));
                     // A transparent DCS image is an object with its own transparency for the
@@ -4965,7 +4991,7 @@ fn embed_ids(st: &crate::DocState, doc: &Document, p: &Value) -> Result<Vec<Node
     }
     // A DCS file's plates print from its file.
     let separated = |id: &NodeId| match kind(id) {
-        Some(NodeKind::Image(im)) => st.doc.images.get(&im.key).is_some_and(ImageBlob::is_separated),
+        Some(NodeKind::Image(im)) => st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()),
         _ => false,
     };
     if let Some(id) = ids.iter().find(|id| separated(id)) {
@@ -5080,7 +5106,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         // One showing its preview is a DCS file only its file tells.
-        if img.blob.is_separated() {
+        if img.blob.is_separated() && !img.blob.is_psd_separated() {
             return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
         let (own_key, own) = (img.key.clone(), img.blob.clone());
@@ -5095,14 +5121,25 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         if img.key != own_key {
             hidden.extend(hides(&g.ids, &own));
         }
-        done.extend(&g.ids);
-        reads.push((g.ids, img));
+        match Read::Image((link, img)).with_plate_names() {
+            Ok(read) => {
+                done.extend(&g.ids);
+                reads.push((g.ids, read));
+            }
+            Err(e) => {
+                warnings.push(e.to_string());
+                missing.extend(g.ids);
+            }
+        }
     }
+    warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
+    warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
-                for (ids, img) in reads {
+                for (ids, read) in reads {
+                    let Read::Image((_, img)) = read else { continue };
                     install_with(d, &ids, None, img, Some(Preserve::Bounds), None, false)?;
                 }
                 for id in &done {
