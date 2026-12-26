@@ -728,8 +728,8 @@ fn place_held(v: f64) -> f64 {
 }
 
 /// Move the points of `path` to where the text document holds them, to four decimals on the canvas,
-/// `placed` taking the path there.
-fn points_as_written(path: &mut PathData, placed: Affine) {
+/// `placed` taking the path there; or to where the art has them, `placed` taking the path to art space.
+pub(super) fn points_as_written(path: &mut PathData, placed: Affine) {
     let back = placed.inverse();
     let held = |p: &mut Point| {
         let at = placed * *p;

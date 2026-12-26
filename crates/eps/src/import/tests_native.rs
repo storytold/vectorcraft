@@ -12489,6 +12489,23 @@ fn dashes_aligned_to_corners_under_an_opacity_mask_come_in_live() {
     assert_eq!(masked, 1, "{notes:?}");
 }
 
+/// A drawn look with an opacity mask of its own is compared with it: a path whose mask shows another
+/// part of the same dashes keeps its look.
+#[test]
+fn dashes_aligned_to_corners_under_another_mask_than_the_look_keep_it() {
+    let mask = |x0: f64, x1: f64| {
+        let art = symbol_square(x0, 0.0, x1, 90.0).replace("0 1 1 0 1 0 0 Xa", "1 g");
+        format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let hidden = |s: &str| -> String { s.lines().map(|l| format!("%_{l}\n")).collect() };
+    let own = hidden(&format!("0 0 0 1 0 0 0 XA\n2 w\n20 80 m\n80 80 L\n80 30 L\nS\n{}", mask(0.0, 50.0)));
+    for (look_mask, live) in [(mask(50.0, 100.0), vec![]), (mask(0.0, 50.0), vec![true])] {
+        let one = format!("u\n{}\nU\n{look_mask}9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(true));
+        let (d, notes) = crate::ai_alone(&private(&native(&(aligned_dash_style() + &layer("Art", true, &one))))).unwrap();
+        assert_eq!(dashed_paths(&d), live, "{notes:?}");
+    }
+}
+
 /// Where the look draws the dashes elsewhere (here, not fitted), the path keeps its drawn look.
 #[test]
 fn dashes_aligned_to_corners_that_draw_apart_from_the_look_keep_it() {

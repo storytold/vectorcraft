@@ -14313,6 +14313,22 @@ fn fine_aligned_dashes_on_a_path_warn_only_when_they_are_lost() {
     }
 }
 
+/// A path whose dashes fit its corners in another number once its points are rounded as the file holds
+/// them is written as its outline, with a warning: the reader would keep its drawn look.
+#[test]
+fn a_path_that_rounding_gives_other_aligned_dashes_is_written_as_its_outline() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    // One period of 10.0001 along the line as it is, two along it from 60 to 74.9997.
+    let line = PathData::single(craft_geom::SubPath::polyline(&[(60.00004, 50.0).into(), (74.99968, 50.0).into()], false));
+    let n = Node::path(doc.alloc_id(), line, dashed_alone(2.0, &[6.0, 4.0001]));
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::STROKES), "{:?}", out.warnings);
+    crate::import::DASH_CHECKS_MADE.set(0);
+    let (back, _) = crate::ai_alone(&out.program).unwrap();
+    assert_eq!((corner_dashed(&back), crate::import::DASH_CHECKS_MADE.get()), (0, 0));
+}
+
 /// Type is written with dashes aligned to corners for as many objects as the reader checks
 /// ([`crate::import::MAX_DASH_CHECKS`]); the next one is written as its outlines, with a warning, so
 /// none opens as its drawn look. Paths with such strokes and a shadow, which are written as their

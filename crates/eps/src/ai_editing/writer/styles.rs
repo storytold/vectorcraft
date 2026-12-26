@@ -1651,6 +1651,7 @@ impl Writer<'_> {
         self.dash_compares_left -= 1;
         let mut live = orig.clone();
         lines_as_written(&mut live);
+        outline_as_written(&mut live, self.to_art);
         if crate::import::dashed_path_opens_live(self.doc, &live, strokes_as_written(n)) {
             return Some(name);
         }
@@ -2571,6 +2572,17 @@ fn lines_as_written(n: &mut Node) {
             d.pattern.iter_mut().for_each(held);
             held(&mut d.offset);
         }
+    }
+}
+
+/// Move the points of path or compound path `n` to where the data holds them, `to_art` taking them to
+/// art space ([`texts::points_as_written`]).
+fn outline_as_written(n: &mut Node, to_art: Affine) {
+    if let NodeKind::Path { path, .. } = &mut n.kind {
+        texts::points_as_written(path, to_art);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        outline_as_written(Arc::make_mut(c), to_art);
     }
 }
 

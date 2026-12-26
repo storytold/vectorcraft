@@ -1885,9 +1885,9 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 /// with drawn looks put back in it) draw as `look`, its drawn look, compared over all that it draws,
 /// effects included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
-/// id no other node has? Both are drawn shown, opaque, in the Normal mode and without the object's
-/// opacity mask, which a file holds on the object and not on its look; a hidden look and its
-/// object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
+/// id no other node has? Both are drawn shown, opaque and in the Normal mode, and the object without
+/// its opacity mask when its look has none, as in a file that holds it on the object alone; a hidden
+/// look and its object are drawn with what they hold shown as it is once they are ([`show_look_members`], after
 /// [`hide_copies`] for the look, by `own` and `joined`). With `varied`, the differences are weighed
 /// against the pixels where it shows: the stroke with a centered width array, or the looks put back
 /// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
@@ -1915,9 +1915,9 @@ fn look_alike(
     hide_copies(&mut plain, object, &appearance.effects, own, joined);
     show_look_members(&mut plain, own, joined);
     show_look_members(&mut live, own, joined);
-    // The object's opacity mask is the live object's too, so neither is drawn with it.
-    if live.extras().mask.is_some() {
-        (live.extras_mut().mask, plain.extras_mut().mask) = (None, None);
+    // A file holds the object's opacity mask on the object, so a look without one is compared without it.
+    if live.extras().mask.is_some() && plain.extras().mask.is_none() {
+        live.extras_mut().mask = None;
     }
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
