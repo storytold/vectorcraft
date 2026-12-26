@@ -2292,8 +2292,8 @@ fn for_a_printer_paper_wide_in_portrait_stays_as_it_is() {
 
 #[test]
 fn for_a_printer_a_tall_artboard_turns_onto_wide_paper() {
-    // A 2 × 4 in artboard on a 4 × 2 in label, turned by Auto-Rotate or by Landscape, its top half red.
-    let d = doc(144.0, 288.0, &[(Rect::new(0.0, 0.0, 144.0, 144.0), rgb(1.0, 0.0, 0.0))]);
+    // A 2 × 4 in artboard on a 4 × 2 in label, turned by Auto-Rotate or by Landscape, its top 60 pt red.
+    let d = doc(144.0, 288.0, &[(Rect::new(0.0, 0.0, 144.0, 60.0), rgb(1.0, 0.0, 0.0))]);
     for turn in [json!({"autoRotate": true}), json!({"autoRotate": false, "orientation": "landscape"})] {
         let mut v = json!({"media": "custom", "width": 288, "height": 144, "placement": {"origin": "topLeft"}});
         v.as_object_mut().unwrap().extend(turn.as_object().unwrap().clone());
@@ -2301,7 +2301,7 @@ fn for_a_printer_a_tall_artboard_turns_onto_wide_paper() {
         let p = pages(&print(&d, &opts).unwrap().bytes).remove(0);
         assert_eq!(p.0, (288.0, 144.0), "{turn}");
         // The art's top is at the paper's left edge.
-        assert!(near(p.1[0].0, Rect::new(0.0, 0.0, 144.0, 144.0)), "{turn}: {:?}", p.1);
+        assert!(near(p.1[0].0, Rect::new(0.0, 0.0, 60.0, 144.0)), "{turn}: {:?}", p.1);
         // Saved to a file, the page stays tall.
         assert_eq!(pages(&job(&d, v).bytes)[0].0, (144.0, 288.0), "{turn}");
     }
