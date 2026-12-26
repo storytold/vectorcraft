@@ -23,6 +23,9 @@ pub(crate) const TILES_KNOCK_OUT: &str = concat!(
 /// The most objects a pattern's tiles are compared by, over the tile instances that reach into one
 /// cell. Tiles with more knock out.
 const MAX_PAINTED: usize = 512;
+/// The most fills, strokes and objects of a brush stroke or of tiles that are compared to find a
+/// gradient that covers another.
+const MAX_PIECES: usize = 2048;
 /// The most objects looked at in a pattern's art, those in its symbols included.
 const MAX_VISITED: usize = 1 << 14;
 /// The deepest groups and symbols are looked into.
@@ -120,7 +123,107 @@ fn overlap(painted: &[Painted]) -> TileInks {
     }
 }
 
+/// A fill, a stroke or an object of brush art or pattern tiles that are drawn in one overprinting
+/// form.
+#[derive(Clone, Copy)]
+struct Piece {
+    /// The box of the object.
+    area: Rect,
+    /// Whether it can hold a gradient that does not overprint on its own.
+    gradient: bool,
+}
+
+/// Whether a gradient of `pieces`, in paint order, reaches over an earlier piece.
+fn gradient_covers(pieces: &[Piece]) -> bool {
+    pieces.iter().enumerate().any(|(i, above)| {
+        above.gradient
+            && pieces.iter().take(i).any(|below| {
+                let shared = above.area.intersect(below.area);
+                shared.width() > TOUCHING && shared.height() > TOUCHING
+            })
+    })
+}
+
 impl Exporter<'_> {
+    /// Whether a gradient in the `pieces` of one brush stroke covers art drawn before it in that stroke, by
+    /// the boxes of the objects. Also true when the art can't be compared: it holds type, live art, effects
+    /// or too many objects. In an overprinting form, a gradient written in only its own inks would mix with
+    /// that art.
+    #[inline(never)]
+    pub(super) fn gradient_covers_pieces(&mut self, pieces: &[Node]) -> bool {
+        let (mut found, mut drawn) = (Found::default(), vec![]);
+        pieces.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) || gradient_covers(&drawn)
+    }
+
+    /// [`Self::gradient_covers_pieces`] for the tiles of `def`, over the instances that reach into one
+    /// period.
+    #[inline(never)]
+    pub(super) fn gradient_covers_tiles(&mut self, def: &PatternDef) -> bool {
+        let (mut found, mut drawn) = (Found::default(), vec![]);
+        if def.art.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) {
+            return true;
+        }
+        if !drawn.iter().any(|p| p.gradient) {
+            return false;
+        }
+        let (width, height) = def.period();
+        let cell = Rect::new(0.0, 0.0, width, height);
+        let offsets = def.offsets_covering(cell);
+        if offsets.is_empty() || offsets.len().saturating_mul(drawn.len()) > MAX_PIECES {
+            return true;
+        }
+        let mut placed = vec![];
+        for o in offsets {
+            let shift = def.instance_xf(o).translation();
+            placed.extend(drawn.iter().map(|p| Piece { area: (p.area + shift).intersect(cell), ..*p }));
+        }
+        gradient_covers(&placed)
+    }
+
+    /// Adds what `n` paints to `drawn`, in paint order. `None` when the art can't be compared by the boxes
+    /// of its objects, and past the limits.
+    #[inline(never)]
+    fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize) -> Option<()> {
+        found.visit(1)?;
+        if !n.visible || n.is_template() || n.is_guide() {
+            return Some(());
+        }
+        if level > MAX_LEVELS || !n.appearance.effects.is_empty() {
+            return None;
+        }
+        let painted = n.appearance.items.iter().any(paints);
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                let Some(area) = self.painted_box(n).filter(|_| painted) else { return Some(()) };
+                for i in n.appearance.items.iter().filter(|i| paints(i)) {
+                    if !i.effects().is_empty() {
+                        return None;
+                    }
+                    let brushed = matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
+                    let solid = matches!(i.paint(), Paint::Solid { .. }) && !brushed;
+                    drawn.push(Piece { area, gradient: !solid && !self.overprints(i.overprint(), i.paint()) });
+                }
+            }
+            NodeKind::Mesh(_) | NodeKind::Image(_) if !painted => {
+                let Some(area) = self.painted_box(n) else { return Some(()) };
+                drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)) });
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !painted => {
+                // A clipping path's stroke is painted over the art it clips.
+                if n.clips() && children.first().is_some_and(|c| c.clip_paint().stroke.is_some()) {
+                    return None;
+                }
+                children.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let art = self.instance(n, symbol, *xf, found)?;
+                self.find_pieces(&art, (found, &mut *drawn), level + 1)?;
+            }
+            _ => return None,
+        }
+        (drawn.len() <= MAX_PIECES).then_some(())
+    }
+
     /// How the tiles of pattern `name`, placed by `at`, are written to overprint in a fill at `opacity`
     /// and `mode`. `None` when they knock out: the fill doesn't overprint or blends, or the file can't
     /// hold what the tiles need. Also `None` when they aren't written as a tiling pattern.

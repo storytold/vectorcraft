@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, ColorMode, Dash, Document, Effect, FillLayer, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind,
@@ -524,6 +524,46 @@ fn a_long_fill_that_shows_through_is_painted_once_through_a_mask() {
     assert_eq!(draws(&see_through), 1, "the form that the mask is on");
     let outlines = outlines(&see_through);
     assert_eq!(outlines.fills.len(), outlines.clips.len() + 1, "the parts of the mask and the paint: {outlines:?}");
+}
+
+/// The mask of a long clipping path is on a group, which an object with a blend mode blends as a whole: a
+/// gradient overprints the art below it in the group. In a short path each paint blends by itself.
+#[test]
+fn a_gradient_overprints_in_the_mask_of_a_long_path_of_a_screen_object() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let [cyan, magenta] = [[1.0, 0.0], [0.0, 1.0]].map(|[c, m]| Color::Cmyk { c, m, y: 0.0, k: 0.0 });
+    let ramp = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
+    let art = |side: f64| {
+        let square = |look| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look));
+        let over = fill(Paint::Gradient(Box::new(GradientPaint::new(ramp.clone()))), |f| f.overprint = true);
+        vec![square(fill(Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 }), |_| {})), square(over)]
+    };
+    for (n, long) in [(120, true), (2, false)] {
+        let kind = NodeKind::Path { path: grid(n), rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+        let mut children = vec![Arc::new(Node::new(NodeId(0), kind))];
+        children.extend(art(600.0));
+        let group = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
+        // Long enough for one copy of the art: the first is half its width from the start.
+        let line = shapes::line(Point::new(0.0, 300.0), Point::new(600.0, 300.0));
+        let mut brushed = painted(line, stroke(1.0, |st| st.brush = Some("Art".into())));
+        store(&mut brushed, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art: group, ..Default::default() }) }]);
+
+        // A placement past the PDF number limits, a whole number of tiles away, writes the tiles one by one.
+        let far = Paint::Pattern { pattern: "Two".into(), xf: Affine::translate((2e9, 0.0)) };
+        let mut tiled = painted(grid(n), fill(far, |_| {}));
+        let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        tiled.patterns.push(PatternDef { tile, ..PatternDef::new("Two", art(100.0)) });
+
+        for (case, mut d) in [("brush art", brushed), ("tiles", tiled)] {
+            d.color_mode = ColorMode::Cmyk;
+            let id = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(id).unwrap().blend = BlendMode::Screen;
+            let pdf = pdf(&d);
+            assert_eq!(is_masked(&pdf), long, "{case}, {n}");
+            assert_eq!(pdf.contains("[/DeviceN[/Cyan/Magenta]/DeviceCMYK"), long, "{case}, {n}");
+            assert!(pdf.contains("/ShadingType 2"), "{case}, {n}");
+        }
+    }
 }
 
 /// A soft mask leaves an element of a PDF knockout group its whole shape, so what the mask hides would

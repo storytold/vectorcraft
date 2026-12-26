@@ -1020,6 +1020,11 @@ pub(crate) struct CmykPixels {
 }
 
 impl CmykPixels {
+    /// Do the ink amounts stay ink amounts (of the destination's CMYK), not become RGB values?
+    pub(crate) fn keeps_inks(&self) -> bool {
+        self.cmyk
+    }
+
     /// Ink amounts `inks` (four bytes a pixel) converted → (the samples, their colour space).
     pub(crate) fn convert(&self, inks: &[u8]) -> (Vec<u8>, ImageColorspace) {
         let n = if self.cmyk { 4 } else { 3 };

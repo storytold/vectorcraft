@@ -24,6 +24,7 @@ mod file_fonts;
 mod file_info;
 mod focal;
 mod fx;
+mod gradient_overprint;
 mod import_color;
 pub(super) mod import_fidelity;
 mod import_layers;
