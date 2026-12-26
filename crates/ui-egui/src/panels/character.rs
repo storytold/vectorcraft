@@ -1518,12 +1518,15 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
         app.session.set_tool_option("textSelection", selection);
     }
     let mut answers = picked_keys(params, &PASTE_ANSWERS);
-    // Profiles that changed since Paste Profile Mismatch was answered are asked about again, and then the swatches,
-    // which that answer converts.
+    // Profiles that changed since the question are asked about again (with Ask When Pasting on), and then the swatches,
+    // whose colors they convert.
     if let Some(asked) = params["asked"]["mismatches"].as_array()
         && crate::dialogs::profile_mismatch::paste_changed(app, TYPE_PASTE, params, asked)
     {
-        answers.clear();
+        answers.remove("swatchConflict");
+        if vectorcraft_color::cms::working_settings().ask_mismatch_paste {
+            answers.remove("profileMismatch");
+        }
     }
     // A frame threaded into the story or out of it since would lose or keep its text unasked.
     if type_paste_params(app, &answers).is_none_or(|now| type_paste_into(&now) != type_paste_into(params)) {
@@ -1568,9 +1571,8 @@ fn ask_type_paste(app: &mut VectorcraftApp, answers: &Map<String, Value>) -> Opt
         return Some(Err(e));
     }
     let mut params = type_paste_params(app, answers)?;
-    // The profiles an answer is about go with the Swatch Conflict question that follows it.
-    if answers.contains_key("profileMismatch")
-        && let Some(asked) = crate::dialogs::profile_mismatch::paste_mismatches(app, TYPE_PASTE, &params)
+    // Both questions' answers are about the colors as these profiles convert them.
+    if let Some(asked) = crate::dialogs::profile_mismatch::paste_mismatches(app, TYPE_PASTE, &params)
     {
         params["asked"]["mismatches"] = json!(asked);
     }
