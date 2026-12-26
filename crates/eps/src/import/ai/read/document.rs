@@ -636,14 +636,18 @@ fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections
     (names, paints)
 }
 
-/// Keep notes on the names in use, including the file names behind retained paint links. A pattern of
-/// the page or a renamed one can have the name of a gradient of the editing data, so a link keeps the
-/// notes of its own kind only.
-fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[PaintLink<'_>]) {
+/// Keep notes on the names in use: the objects' names `used`, the links `paints` with the names the file
+/// has for them, and the gradient and pattern names `keys` as [`obj::Names::paint`] gives them. A
+/// pattern of the page or a renamed one can have the name of a gradient of the editing data, so a link
+/// keeps the notes of its own kind only. The link to a color keeps none on a gradient's or pattern's
+/// name.
+fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[PaintLink<'_>], keys: &[&str]) {
     let shown: std::collections::HashSet<PaintLink<'_>> = paints.iter().copied().collect();
     let read = r.global_names.read_as(|kind, n| shown.contains(&(Some(kind), n)));
-    let all: Vec<&str> = used.iter().copied().chain(paints.iter().map(|(_, n)| *n)).chain(read).collect();
-    names.absorb_among(std::mem::take(&mut r.names), &all);
+    let linked = |color: bool| paints.iter().filter(move |(kind, _)| kind.is_none() == color).map(|(_, n)| *n);
+    let used: Vec<&str> = used.iter().copied().chain(linked(true)).collect();
+    let keys: Vec<&str> = keys.iter().copied().chain(linked(false)).chain(read).collect();
+    names.absorb_among(std::mem::take(&mut r.names), &used, &keys);
     if paints.iter().any(|(_, n)| r.global_names.shortened(n)) {
         names.note_shortened_paint();
     }
@@ -703,7 +707,7 @@ fn read_definitions(
 /// What the notes on the names of the swatches [`Reader::palette_swatches`] kept go by.
 #[derive(Default)]
 struct PaletteNameNotes {
-    /// The names as [`obj::Names::paint`] gives them: the shortened ones of the swatches' own, and those
+    /// The names as [`obj::Names::paint`] gives them: the gradient and pattern swatches' own, and those
     /// of the gradients that name a swatch.
     keys: Vec<String>,
     /// Whether a gradient that names a swatch has a shortened name.
@@ -720,11 +724,11 @@ struct PaletteNameNotes {
 pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
     let mut r = read_definitions(data, mode, names.encoding, false, SymbolPdfs::none);
     r.settle_definitions(&mut []);
-    let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
-    let mut known = patterns.to_vec();
-    known.extend(defined.iter().cloned());
+    // The swatches come before the patterns are renamed: a name in the file is never one given here.
+    let defined = std::mem::take(&mut r.doc.patterns);
     let mut palette_names = PaletteNameNotes::default();
-    let (mut swatches, mut groups) = r.palette_swatches(&known, &mut palette_names)?;
+    let (mut swatches, mut groups) = r.palette_swatches(&defined, patterns, Some(&mut palette_names))?;
+    let (defined, renamed) = beside(defined, patterns);
     // A swatch of a pattern the editing data defines paints with that pattern, under the name it got.
     for s in swatches.iter_mut().chain(groups.iter_mut().flat_map(|g| &mut g.swatches)) {
         if let Paint::Pattern { pattern, .. } = &mut s.paint
@@ -747,12 +751,12 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     });
     let (mut used, mut paints) = pattern_names_read(&added, &renamed);
     used.extend(groups.iter().map(|g| g.name.as_str()));
-    used.extend(palette_names.keys.iter().map(String::as_str));
     for swatch in swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)) {
         used.push(&swatch.name);
         paints.extend(paint_links(&swatch.paint));
     }
-    absorb_used(names, &mut r, &used, &paints);
+    let keys: Vec<&str> = palette_names.keys.iter().map(String::as_str).collect();
+    absorb_used(names, &mut r, &used, &paints, &keys);
     if palette_names.shortened_gradient {
         names.note_shortened_paint();
     }
@@ -815,7 +819,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     let (objects, links) = art_names(lib.iter().flat_map(|b| b.art()));
     used.extend(lib.iter().map(|b| b.name.as_str()).chain(objects));
     paints.extend(links);
-    absorb_used(names, &mut r, &used, &paints);
+    absorb_used(names, &mut r, &used, &paints, &[]);
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -933,7 +937,7 @@ pub fn graphic_styles(
     used.extend(styles.iter().map(|s| s.name.as_str()));
     paints.extend(styles.iter().flat_map(|s| s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))));
     paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
-    absorb_used(names, &mut r, &used, &paints);
+    absorb_used(names, &mut r, &used, &paints, &[]);
     GraphicStyles { styles, patterns: shown.patterns, images, swatches, canvas_scale: r.canvas_scale, warning }
 }
 
@@ -1033,7 +1037,7 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     let (mut used, mut paints) = art_names(symbols.iter().map(|(s, _)| &*s.art));
     used.extend(symbols.iter().map(|(s, _)| s.name.as_str()));
     paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
-    absorb_used(names, &mut r, &used, &paints);
+    absorb_used(names, &mut r, &used, &paints, &[]);
     Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
 
@@ -1100,7 +1104,7 @@ fn artboards_read(data: &[u8], crops_are_artboards: bool, names: &mut obj::Names
     }
     let active = r.active_board.filter(|i| *i < r.artboards.len());
     let used: Vec<&str> = r.artboards.iter().map(|b| b.name.as_str()).collect();
-    names.absorb_among(std::mem::take(&mut r.names), &used);
+    names.absorb_among(std::mem::take(&mut r.names), &used, &[]);
     (r.artboards.into_iter().map(|b| (b.name, b.rect)).collect(), active)
 }
 
@@ -1191,7 +1195,7 @@ pub fn variables(data: &[u8], names: &mut obj::Names) -> VariableRead {
 fn absorb_library_names(library: &VariableRead, read: obj::Names, names: &mut obj::Names) {
     let used: Vec<&str> =
         library.variables.variables.iter().map(|v| v.name.as_str()).chain(library.variables.datasets.iter().map(|d| d.name.as_str())).collect();
-    names.absorb_among(read, &used);
+    names.absorb_among(read, &used, &[]);
 }
 
 impl<'a> Reader<'a> {
@@ -1677,13 +1681,15 @@ impl<'a> Reader<'a> {
     }
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
-    /// swatch only when its gradient was read, and a pattern swatch only for a pattern in
-    /// `patterns`. Collect name-note keys for retained labels and inherited gradient names.
-    /// Returns `None` when the palette is empty.
+    /// swatch only when its gradient was read, and a pattern swatch only for a pattern of the file's
+    /// that was read (in `own`), or, where the file doesn't define it, one of the page's, `page`.
+    /// `name_notes`, when given, collects the name-note keys of retained labels and inherited gradient
+    /// names. Returns `None` when the palette is empty.
     fn palette_swatches(
         &mut self,
-        patterns: &[PatternDef],
-        name_notes: &mut PaletteNameNotes,
+        own: &[PatternDef],
+        page: &[PatternDef],
+        mut name_notes: Option<&mut PaletteNameNotes>,
     ) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
         if self.palette.is_empty() {
             return None;
@@ -1691,10 +1697,15 @@ impl<'a> Reader<'a> {
         let palette = std::mem::take(&mut self.palette);
         // File keys and display names for shortened references resolved against page patterns.
         let mut shown = Vec::new();
-        let mut defined_patterns = None;
-        let mut available_patterns = None;
+        let own: HashSet<&str> = own.iter().map(|d| d.name.as_str()).collect();
+        // The page's patterns, without those whose name the file gives a pattern of its own.
+        let mut page: HashSet<&str> = page.iter().map(|d| d.name.as_str()).collect();
+        self.global_names.pattern_names().for_each(|name| {
+            page.remove(name);
+        });
         let mut swatch = |mut e: crate::import::ai::palette::Entry| -> Option<Swatch> {
             use crate::import::ai::palette::Cell;
+            let label_of_paint = !e.from_paint && !matches!(e.cell, Cell::Color { .. });
             let (paint, global, spot) = match e.cell {
                 Cell::Color { color, global, spot } => (Paint::solid(color), global, spot),
                 // A swatch named by its gradient or pattern takes the name that got in the document.
@@ -1704,27 +1715,19 @@ impl<'a> Reader<'a> {
                     let gp = vectorcraft_color::gradient::GradientPaint::new(self.gradients.get(&g)?.clone());
                     if e.from_paint {
                         e.name = self.global_names.get(Global::Gradient, &g).to_string();
-                        name_notes.shortened_gradient |= obj::paint_shown(&g).1;
-                        name_notes.keys.push(g);
+                        if let Some(notes) = name_notes.as_deref_mut() {
+                            notes.shortened_gradient |= obj::paint_shown(&g).1;
+                            notes.keys.push(g);
+                        }
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
                 Cell::Pattern(p) => {
                     let defined = self.global_names.defined(Global::Pattern, &p);
                     let pattern = defined.map_or_else(|| obj::paint_text(&p), str::to_string);
-                    // A page pattern can stand in for a reference the editing data doesn't define
-                    // only if the editing data did not assign that name to another pattern.
-                    if defined.is_none()
-                        && defined_patterns
-                            .get_or_insert_with(|| self.global_names.pattern_names().collect::<HashSet<_>>())
-                            .contains(pattern.as_str())
-                    {
-                        return None;
-                    }
-                    if !available_patterns
-                        .get_or_insert_with(|| patterns.iter().map(|d| d.name.as_str()).collect::<HashSet<_>>())
-                        .contains(pattern.as_str())
-                    {
+                    // A page pattern stands in only for one the editing data doesn't define.
+                    let known = if defined.is_some() { &own } else { &page };
+                    if !known.contains(pattern.as_str()) {
                         return None;
                     }
                     if defined.is_none() && pattern != p {
@@ -1736,7 +1739,9 @@ impl<'a> Reader<'a> {
                     (Paint::Pattern { pattern, xf: Affine::IDENTITY }, false, false)
                 }
             };
-            name_notes.keys.extend(e.read_as);
+            if label_of_paint && let Some(notes) = name_notes.as_deref_mut() {
+                notes.keys.push(e.read_as.unwrap_or_else(|| e.name.clone()));
+            }
             Some(Swatch { name: e.name, paint, global, spot })
         };
         let mut swatches = vec![Swatch { name: "[None]".into(), paint: Paint::None, global: false, spot: false }];
@@ -2188,7 +2193,7 @@ impl<'a> Reader<'a> {
             design.is_none()
         });
         // The file's own swatches in place of the defaults, in its order and colour groups.
-        let own_palette = match self.palette_swatches(&doc.patterns, &mut PaletteNameNotes::default()) {
+        let own_palette = match self.palette_swatches(&doc.patterns, &[], None) {
             Some((swatches, groups)) => {
                 (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
                 true

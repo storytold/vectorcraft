@@ -1280,12 +1280,16 @@ fn a_long_gradient_name_in_a_librarys_art_keeps_its_encoding_note() {
     }
 }
 
-/// Naming a symbol after an unused gradient's display name does not keep the gradient's name notes.
+/// A symbol named as an unused gradient, by its name in the file, the name it is shown by or the text
+/// a long one is read as, does not keep the notes on the gradient's name.
 #[test]
 fn a_symbol_named_like_an_unused_gradient_leaves_no_name_note() {
     let long = "g".repeat(1025);
     let short = short_swatch_name(&long).unwrap();
-    for (gradient, shown) in [("\\351Sky\\n1", "éSky"), (long.as_str(), short.as_str())] {
+    let accented = format!("\\351{}", "g".repeat(1024));
+    let read_as = obj::Names::default().paint_bytes(format!("é{}", "g".repeat(1024)).as_bytes());
+    for (gradient, shown) in [("\\351Sky", "éSky"), ("\\351Sky\\n1", "éSky"), (long.as_str(), short.as_str()), (accented.as_str(), read_as.as_str())]
+    {
         let def = GRADIENT_G.replace("(G)", &format!("({gradient})"));
         let data = stream(&format!("{def}{}", symbols(&symbol(shown, &dot(), 5))));
         let mut names = obj::Names::default();
@@ -1364,6 +1368,43 @@ fn a_pattern_named_like_an_unused_gradient_leaves_no_name_note() {
         let notes = names.notes();
         assert!(notes.is_empty(), "{shown}: {notes:?}");
     }
+}
+
+/// Where the page has a pattern of the same name, the file's pattern is numbered, and a palette swatch
+/// of a pattern the file doesn't define doesn't take it by that number: only a page's pattern.
+#[test]
+fn a_missing_patterns_swatch_takes_no_pattern_numbered_beside_the_pages() {
+    let page = |names: &[&str]| -> Vec<PatternDef> { names.iter().map(|name| PatternDef::new(name, vec![])).collect() };
+    let tile = |name: &str, own: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({own})\nPc\n");
+    let palette = format!("%AI5_BeginPalette\n0 0 Pb\n{}{}PB\n%AI5_EndPalette\n", tile("Dots", "Kept"), tile("Dots 2", "Other"));
+    // The tile's group is left open, so this definition isn't kept.
+    let unread = DOTS.replace("%_U\n", "");
+    for (defs, page, want) in [
+        (DOTS.to_string(), page(&["Dots"]), &[("Kept", "Dots 2")][..]),
+        (DOTS.to_string(), page(&["Dots", "Dots 2"]), &[("Kept", "Dots 3"), ("Other", "Dots 2")][..]),
+        // The file's own pattern was defined again and not read: the page's of its name is another one.
+        (format!("{DOTS}{unread}"), page(&["Dots", "Dots 2"]), &[("Other", "Dots 2")][..]),
+    ] {
+        let data = stream(&format!("{defs}{palette}"));
+        let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut obj::Names::default()).expect("the palette");
+        let swatches: Vec<_> = read
+            .swatches
+            .iter()
+            .filter_map(|s| if let Paint::Pattern { pattern, .. } = &s.paint { Some((s.name.as_str(), pattern.as_str())) } else { None })
+            .collect();
+        assert_eq!(swatches, want);
+    }
+}
+
+/// A palette read without the layers keeps the note on a gradient swatch's own name.
+#[test]
+fn a_gradient_swatchs_own_name_keeps_its_encoding_note() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\nBb\n2 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n(\\351Sky)\nPc\nPB\n%AI5_EndPalette\n";
+    let mut names = obj::Names::default();
+    let read = super::palette(stream(&format!("{GRADIENT_G}{palette}")).as_bytes(), &[], ColorMode::Rgb, &mut names).expect("the palette");
+    assert_eq!(read.swatches[1].name, "éSky");
+    let notes = names.notes();
+    assert!(matches!(&notes[..], [note] if note.contains("`éSky`")), "{notes:?}");
 }
 
 /// A palette read without the layers keeps both notes on a gradient's name for the swatch it names.
