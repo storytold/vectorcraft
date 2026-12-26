@@ -324,6 +324,21 @@ fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
     assert!(font_longhands("inherit 12px").is_empty() && font_longhands("revert-layer").is_empty());
 }
 
+/// An escaped quote or comma doesn't end a family of a `font` shorthand, nor start a string
+/// (<https://www.w3.org/TR/css-syntax-3/#escaping>).
+#[test]
+fn escapes_in_the_families_of_a_font_are_part_of_their_names() {
+    for (font, ignored) in [
+        (r#"12px "A\", inherit, B", serif"#, false),
+        (r#"12px 'A\', inherit, B', serif"#, false),
+        (r"12px A\, inherit", false),
+        (r#"12px A\", inherit"#, true),
+        (r"12px A\\, inherit", true),
+    ] {
+        assert_eq!(font_longhands(font).is_empty(), ignored, "{font}");
+    }
+}
+
 #[test]
 fn unsupported_selectors_are_dropped() {
     for s in ["a + b", "a ~ b", "a:hover", "svg|text", "> a", "a >", "", "a:not(b c)", "a:not(.x", "a:not(b > c)", "a:not(:hover)"] {

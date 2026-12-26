@@ -2973,15 +2973,21 @@ differ in it; no property gives the height of a strikethrough, and some browsers
 characters that Character Alignment takes off the baseline. All but `dy` are CSS, which SVG Tiny 1.2 doesn't have, so
 `profile: "tiny12"` leaves them out, with a warning. Import ignores the thickness and distance of lines. It reads
 `font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
-characters that are all capitals. It ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
+characters that are all capitals. Type has one setting for `liga` and `clig`, so a `clig` setting without a `liga` one is
+read only for type in an installed font that has no `liga`. Import ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
 valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out
 not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
 A type property or a color that a `style` attribute sets to `revert-layer` keeps the value that the style sheets or its
 presentation attribute give it.
 `font: inherit`, `unset` or `revert` gives the type the family, size, weight, slant and settings it inherits, and
 `font: initial` gives it size 12, normal weight and slant, no settings and the inherited family.
-Shapes sized in `em` follow it too. An `opsz` setting beside `font-optical-sizing: none` is left out when the installed
-font has that size by itself, and any other `opsz` setting is kept.
+Shapes sized in `em` follow it too. For type, a `font` that names such a keyword as a family without quotes
+(`font: 12px inherit`) is ignored.
+Type in an installed font with an optical size axis (`opsz`) opens with the font size in the text's user units, kept
+within the axis, as its `opsz` setting, unless `font-optical-sizing` is `none` or the file sets `opsz` itself. The setting
+is a fixed number: a later change of the font size leaves it as it is.
+An `opsz` setting beside `font-optical-sizing: none` is left out when the installed font has that size by itself, and any
+other `opsz` setting is kept.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge

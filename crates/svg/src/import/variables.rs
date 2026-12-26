@@ -20,7 +20,7 @@
 //! What a `<use>` shows inherits from the `<use>`. That isn't followed: it has the values of the
 //! place it is written in, and a warning names the properties a `<use>` would change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
@@ -634,9 +634,11 @@ impl<'a, 'i> Walk<'a, 'i> {
         }
     }
 
-    /// Set the properties of element `n` that `declared`, or its attributes, give with a `var()`.
-    fn write(&mut self, svg: &str, n: XNode, declared: &HashMap<String, String>, edits: &mut Edits) {
-        let mut style = vec![];
+    /// Set the properties of element `n` that `declared`, or its attributes, give with a `var()`. Those of
+    /// `declared` in `important` keep that priority, over those of the style sheets. Others don't need it, and
+    /// usvg would pass it on with `inherit`.
+    fn write(&mut self, svg: &str, n: XNode, declared: &HashMap<String, String>, important: &HashSet<String>, edits: &mut Edits) {
+        let (mut style, mut resolved) = (vec![], HashSet::new());
         let paint_order = self.open.iter().rev().nth(1).map(|o| o.paint_order.clone());
         for (name, unset) in PROPERTIES {
             let unset = paint_order.as_deref().filter(|_| name == "paint-order").unwrap_or(unset);
@@ -645,7 +647,8 @@ impl<'a, 'i> Walk<'a, 'i> {
             if let Some(value) = own.filter(|v| has_var(v)) {
                 let value = self.value(name, value, unset, true);
                 let value = self.written(name, value);
-                style.push(format!("{name}:{value}"));
+                style.push(format!("{name}:{value}{}", priority(important.contains(name))));
+                resolved.insert(name);
                 set = Some(value);
             }
             // Browsers don't read a `var()` in a `transform` attribute.
@@ -671,7 +674,9 @@ impl<'a, 'i> Walk<'a, 'i> {
             // One usvg can't read whole goes last, where it would win over those that override it.
             // An overridden `inherit` is left out: usvg gives it the importance of the value above.
             let inherits = |d: &String| parse_decls(d).iter().any(|(_, value, _)| value.eq_ignore_ascii_case("inherit"));
-            let kept = kept.filter(|d| is_whole(d) && !inherits(d) || wins(d));
+            // So is an important one that a value written here overrides: usvg keeps the first of two.
+            let loses = |d: &String| parse_decls(d).iter().any(|(name, _, important)| *important && resolved.contains(name.as_str()));
+            let kept = kept.filter(|d| !loses(d) && (is_whole(d) && !inherits(d) || wins(d)));
             let (whole, partly): (Vec<String>, Vec<String>) = kept.chain(style).partition(|d| is_whole(d));
             edits.set(svg, n, "style", &crate::xml_escape(&[whole, partly].concat().join(";")));
         }
@@ -725,8 +730,12 @@ fn longhands(decl: &str) -> Vec<String> {
     if !["font", "marker"].iter().any(|k| name.eq_ignore_ascii_case(k)) {
         return vec![decl.to_string()];
     }
-    let important = |is: bool| if is { "!important" } else { "" };
-    parse_decls(decl).into_iter().map(|(name, value, is)| format!("{name}:{value}{}", important(is))).collect()
+    parse_decls(decl).into_iter().map(|(name, value, important)| format!("{name}:{value}{}", priority(important))).collect()
+}
+
+/// What follows the value of a declaration that is `important`, or isn't.
+fn priority(important: bool) -> &'static str {
+    if important { "!important" } else { "" }
 }
 
 /// Does usvg read declaration `decl` whole? It reads nothing after one it doesn't, such as one with a
@@ -811,7 +820,7 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
         let declared = css.declared(n);
         walk.enter(n, &declared);
         if matches!(n.tag_name().namespace(), None | Some(SVG_NS)) {
-            walk.write(into, to, &declared, &mut edits);
+            walk.write(into, to, &declared, &css.over_important(n), &mut edits);
         }
     }
     let (root, written) = (xml.root_element(), target.root_element());

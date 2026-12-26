@@ -186,10 +186,30 @@ pub(super) fn may_be_value(name: &str, value: &str) -> bool {
     value.starts_with(UNSPLIT_FONT) || text::is_value(name, value) || variables::has_reference(value)
 }
 
+/// Whether a family of the list `families` is a keyword that CSS keeps for itself, without quotes: CSS then
+/// ignores the declaration (<https://www.w3.org/TR/css-fonts-4/#family-name-syntax>).
+fn names_css_wide_family(families: &str) -> bool {
+    let (mut quote, mut escaped) = (None, false);
+    let mut names = families.split(|c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
+        match quote {
+            _ if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+        c == ',' && quote.is_none()
+    });
+    names.any(|name| crate::css::is_css_wide(name.trim()))
+}
+
 /// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
 /// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword
 /// ([`is_font_keyword`]) sets each of them, with `initial` the family to the one inherited, as its
-/// initial value depends on the viewer. None when it doesn't parse: it is then ignored, as in CSS.
+/// initial value depends on the viewer. None when it doesn't parse or names such a keyword as a family
+/// (`12px inherit`): it is then ignored, as in CSS.
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
     if is_font_keyword(v) {
         let initial = v.trim().eq_ignore_ascii_case("initial");
@@ -203,6 +223,9 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         return FONT.map(|k| (k, value(k))).to_vec();
     }
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
+    if names_css_wide_family(f.font_family) {
+        return Vec::new();
+    }
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
     vec![
         ("font-style", or(f.font_style)),
@@ -701,6 +724,9 @@ pub(super) struct Styles {
     unsplit_fonts: bool,
     /// Declared properties of each element queried so far.
     cache: RefCell<HashMap<roxmltree::NodeId, Rc<HashMap<String, String>>>>,
+    /// Those of them whose `!important` overrides another of a rule, for [`variables`], of the elements
+    /// that have any.
+    over_important: RefCell<HashMap<roxmltree::NodeId, HashSet<String>>>,
 }
 
 impl Styles {
@@ -716,7 +742,7 @@ impl Styles {
         }
         let index = Index::new(&rules);
         let sizes = per_block(rules.iter().map(|r| &r.decls), Size::of);
-        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default() }
+        Self { rules, sizes, index, unsupported, unsplit_fonts: false, cache: RefCell::default(), over_important: RefCell::default() }
     }
 
     /// The cascade with [`UNSPLIT_FONT`] values, for [`variables`] to work out.
@@ -757,9 +783,13 @@ impl Styles {
                 _ => blocks.push((&r.decls, r.selector.specificity)),
             }
         }
-        let mut order = 0;
+        let (mut order, mut important) = (0, HashSet::new());
         for (block, specificity) in blocks {
             for (k, v, imp) in counted(block.iter()) {
+                // One with a `var()` is taken out of its rule.
+                if self.unsplit_fonts && *imp && !variables::has_reference(v) && !v.starts_with(UNSPLIT_FONT) {
+                    important.insert(k.clone());
+                }
                 order += 1;
                 put(k, v, (*imp, false, specificity, order));
             }
@@ -772,10 +802,21 @@ impl Styles {
                 put(k, v, (*imp, true, (0, 0, 0), order));
             }
         }
+        important.retain(|k| best.get(k).is_some_and(|(key, _)| key.0));
+        if !important.is_empty() {
+            self.over_important.borrow_mut().insert(n.id(), important);
+        }
         let set = best.into_iter().filter(|(k, (_, v))| !reverts_layer(v) || is_color(k));
         let m: Rc<HashMap<String, String>> = Rc::new(set.map(|(k, (_, v))| (k, v)).collect());
         self.cache.borrow_mut().insert(n.id(), m.clone());
         m
+    }
+
+    /// The properties [`Self::declared`] gives for `n` that a rule also gives with `!important` and without
+    /// a `var()`, so that they only win with it. Only the cascade of [`Self::with_unsplit_fonts`] keeps them.
+    pub(super) fn over_important(&self, n: XNode) -> HashSet<String> {
+        self.declared(n);
+        self.over_important.borrow().get(&n.id()).cloned().unwrap_or_default()
     }
 
     /// What `of` makes of the declarations of each rule, in the order [`Styles::matches_any`] numbers the

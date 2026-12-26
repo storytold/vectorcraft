@@ -48,6 +48,9 @@ fn a_variable_has_the_value_of_the_nearest_element_that_sets_it() {
         ("", format!(r#"{RECT} style="--C:blue;fill:var(--c,red)"/>"#)),
         // A declaration that isn't one leaves the one before it.
         ("", format!(r#"<g fill="blue">{RECT} style="fill:red;fill:var(c)"/></g>"#)),
+        // An important one overrides the important one before it, and not what a child sets itself.
+        ("", format!(r#"{RECT} style="--c:red;fill:blue!important;fill:var(--c)!important"/>"#)),
+        ("", format!(r#"<g style="--c:blue;fill:var(--c)!important">{RECT} fill="inherit" style="fill:red"/></g>"#)),
         // `currentColor` is the color of the element that is painted.
         ("", format!(r#"<g color="blue" style="--c:currentColor">{RECT} color="red" fill="var(--c)"/></g>"#)),
         ("", format!(r#"<g style="--c:red;color:var(--c)">{RECT} fill="currentColor"/></g>"#)),
