@@ -491,7 +491,7 @@ impl PrintService for PaperPrint {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         self.1.borrow_mut().push(printer.to_string());
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height, saved: false };
         Papers::Ready(match printer {
             "Card" => vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)],
             _ => vec![],
@@ -657,7 +657,7 @@ impl PrintService for CardPrinters {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let (width, height) = if printer == "Badge" { (200.0, 300.0) } else { (153.0, 243.0) };
-        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height }])
+        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height, saved: false }])
     }
 }
 
@@ -698,7 +698,7 @@ impl PrintService for NearLetter {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let width = if printer == "Far" { 611.6 } else { 611.2 };
-        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0 }])
+        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0, saved: false }])
     }
 }
 
@@ -854,6 +854,121 @@ fn a_preset_size_the_printer_does_not_list_stays_a_choice() {
     // A3 is offered while it is chosen, so choosing another size and going back works.
     set(&mut app, "media", json!("letter"));
     set(&mut app, "media", json!("a3"));
+}
+
+/// Printers on a Mac with paper sizes saved under Manage Custom Sizes: Office's driver lists no papers, and Card's lists
+/// US Letter. Lid was removed in macOS by the time Late is looked up. Each job's paper is recorded.
+struct SavedPaperPrint(Rc<RefCell<Vec<Option<String>>>>);
+
+impl PrintService for SavedPaperPrint {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true), Printer::new("Card"), Printer::new("Late")]
+    }
+
+    fn applies_paper(&self) -> bool {
+        true
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push(job.paper.map(str::to_owned));
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let mut papers = match printer {
+            "Card" => crate::print::ppd_papers("*PaperDimension Letter/US Letter: \"612 792\"\n"),
+            _ => vec![],
+        };
+        let saved = [("Jar", 144.5, 72.0), ("Lid", 144.5, 72.0), ("My Letter", 612.0, 792.0), ("Flyer", 792.0, 612.0), ("Dot", 2.0, 2.0)];
+        let saved = saved.into_iter().filter(|(name, ..)| printer != "Late" || *name != "Lid");
+        crate::print::add_saved_papers(&mut papers, saved.map(|(name, w, h)| (name.to_string(), w, h)));
+        Papers::Ready(papers)
+    }
+}
+
+#[test]
+fn sizes_saved_in_macos_are_listed_by_name_and_print_at_their_size() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    // The saved size, the printer and the paper its job asks for.
+    let cases = [
+        // On a driver without papers of its own, the dialog's own papers stay too.
+        ("Office", "printer:Custom.144.5x72\tJar", (144.5, 72.0), Some("Custom.144.5x72")),
+        ("Card", "printer:Custom.144.5x72\tLid", (144.5, 72.0), Some("Custom.144.5x72")),
+        // Sizes of a paper the dialog or the driver has keep their names, and that paper stays `letter`.
+        ("Card", "printer:Custom.612x792\tMy Letter", (612.0, 792.0), Some("Custom.612x792")),
+        ("Card", "printer:Custom.792x612\tFlyer", (792.0, 612.0), Some("Custom.792x612")),
+        ("Card", "letter", (612.0, 792.0), Some("Letter")),
+        ("Office", "a4", (595.28, 841.89), None),
+    ];
+    for (printer, media, (width, height), paper) in cases {
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "printer", json!(printer));
+        pump(&mut app);
+        assert!(try_set(&mut app, "media", json!("printer:Custom.2x2\tDot")).is_err(), "2 pt is under the smallest paper");
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        if media.starts_with("printer:") {
+            let f = fields(&app);
+            assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(width), Some(height)), "{media}: {f}");
+        }
+        confirm(&mut app);
+        assert!(!is_open(&app), "{media}");
+        assert_eq!(sent.borrow_mut().pop(), Some(paper.map(str::to_owned)), "{printer}, {media}");
+    }
+}
+
+#[test]
+fn a_size_saved_in_macos_stays_chosen_on_another_printer() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom.144.5x72\tLid"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Card"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "printer:Custom.144.5x72\tLid");
+    confirm(&mut app);
+    assert_eq!(*sent.borrow(), [Some("Custom.144.5x72".to_string())]);
+}
+
+#[test]
+fn a_saved_size_removed_in_macos_becomes_custom_not_another_of_its_size() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom.144.5x72\tLid"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Late"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!((f["media"].as_str(), f["width"].as_f64(), f["height"].as_f64()), (Some("custom"), Some(144.5), Some(72.0)), "{f}");
+}
+
+#[test]
+fn a_driver_with_a_full_list_leaves_saved_sizes_their_room() {
+    let ppd: String = (0..450).map(|i| format!("*PaperDimension P{i}: \"{} 243\"\n", 100 + i)).collect();
+    let mut papers = crate::print::ppd_papers(&ppd);
+    assert_eq!(papers.len(), 400);
+    crate::print::add_saved_papers(&mut papers, (0..450).map(|i| (format!("Jar {i}"), 144.5, 72.0)));
+    assert_eq!(papers.iter().filter(|p| p.saved).count(), 400);
+    assert_eq!(papers[400].label, "Jar 0");
+}
+
+#[test]
+fn a_windows_form_named_like_a_custom_size_is_no_saved_size() {
+    let papers = crate::print::windows_papers(&driver_sizes("Custom.8\t850\t1100\nCustom.8\t827\t1169"));
+    assert_eq!(papers.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["Custom.8\t850x1100", "Custom.8\t827x1169"]);
+    assert!(papers.iter().all(|p| p.saved_keyword().is_none()), "{papers:?}");
 }
 
 struct WindowsForms(&'static str);
@@ -1246,7 +1361,9 @@ fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
 
         fn papers(&mut self, _: &str, _: bool) -> Papers {
             Papers::Ready(
-                ["CR80", "CR80Alt"].map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0 }).to_vec(),
+                ["CR80", "CR80Alt"]
+                    .map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0, saved: false })
+                    .to_vec(),
             )
         }
     }

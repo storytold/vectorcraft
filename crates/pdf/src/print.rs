@@ -86,8 +86,9 @@ pub struct PrintOptions {
     pub postscript: bool,
     /// The job goes to a print queue, which puts each page on the paper as it is (macOS does
     /// not turn a landscape page to the paper): a page whose paper the layout turned to landscape
-    /// is written upright, the art turned a quarter anticlockwise, as a printer driver turns a
-    /// landscape job. Paper that is wide in Portrait, and transverse pages, stay as they are.
+    /// is turned back to the paper's own shape, the art a quarter anticlockwise, as a printer driver
+    /// turns a landscape job. Letter is written upright, and paper that is itself wide (a 4 × 2 in
+    /// label) wide. Paper that is wide in Portrait, and transverse pages, stay as they are.
     pub for_printer: bool,
     /// How composite PDF output writes the colors of a CMYK document that has no printer profile.
     pub colors: DocumentColors,
@@ -1190,7 +1191,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
             };
             // Only the paper the layout turned: custom paper can be wide in Portrait.
             let turned = l.orientation.landscape() && !set.transverse;
-            Some(if opts.for_printer && turned { upright(sheet) } else { sheet })
+            Some(if opts.for_printer && turned { turned_back(sheet) } else { sheet })
         })
         .collect();
     let order = job.order(set);
@@ -1201,11 +1202,12 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     Ok(PrintPlan { plates, device_inks, sheets, order, title, created, warnings, setting_notes: job.setting_notes, doc })
 }
 
-/// Landscape sheet `s` upright on the paper ([`PrintOptions::for_printer`]): a page wider than
-/// tall turns a quarter anticlockwise, its top to the paper's left edge.
-fn upright(mut s: PlannedSheet) -> PlannedSheet {
+/// Sheet `s`, whose paper the layout turned to landscape, back on the paper as it is
+/// ([`PrintOptions::for_printer`]): a quarter anticlockwise, its top to the paper's left edge. A
+/// square one stays.
+fn turned_back(mut s: PlannedSheet) -> PlannedSheet {
     let (w, h) = s.size;
-    if w <= h {
+    if w == h {
         return s;
     }
     // y down: the top-right corner (w, 0) goes to the top-left, the top-left to the bottom-left.

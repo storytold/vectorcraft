@@ -411,11 +411,15 @@ fn own_media() -> Vec<(String, String)> {
 
 /// The Size choices for a printer whose driver offers `papers`, with `current` (the row's choice) kept when it is one of
 /// the dialog's own papers. A paper the dialog has itself, by size, keeps the dialog's id (so `letter` stays `letter`)
-/// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers: the dialog's own
-/// list.
+/// under the driver's name; the others are `printer:<keyword>`. Custom is always offered. No papers of the driver's: the
+/// dialog's own list. The sizes the user saved in macOS follow under their names, before Custom.
 fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
-    let mut out = if papers.is_empty() {
-        own_media()
+    let custom = Media::Custom.id();
+    let mut out = if papers.iter().all(|p| p.saved) {
+        let mut out = own_media();
+        let at = out.iter().position(|(i, _)| i == custom).unwrap_or(out.len());
+        out.splice(at..at, papers.iter().map(|p| (format!("{PRINTER_PAPER}{}", p.key), p.label.clone())));
+        out
     } else {
         let mut out: Vec<(String, String)> = Vec::new();
         for p in papers {
@@ -424,7 +428,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
                 out.push((id, p.label.clone()));
             }
         }
-        out.push((Media::Custom.id().to_string(), tl!(Media::Custom.label()).to_string()));
+        out.push((custom.to_string(), tl!(Media::Custom.label()).to_string()));
         out
     };
     if !current.is_empty() && !current.starts_with(PRINTER_PAPER) && out.iter().all(|(i, _)| i != current) {
@@ -435,8 +439,12 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The dialog's own paper of the size of `p`, either way up, to within half a point.
+/// The dialog's own paper of the size of `p`, either way up, to within half a point. None for a size the user saved in
+/// macOS, which keeps its name.
 fn own_media_of(p: &Paper) -> Option<Media> {
+    if p.saved {
+        return None;
+    }
     let (w, h) = (p.width.min(p.height), p.width.max(p.height));
     Media::ALL.iter().copied().find(|m| m.size().is_some_and(|(mw, mh)| (mw.min(mh) - w).abs() <= 0.5 && (mw.max(mh) - h).abs() <= 0.5))
 }
@@ -456,13 +464,14 @@ fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a P
 
 /// The driver's keyword for the paper the Size row names, for the job to ask the queue for: the printer's own paper
 /// (`printer:CR80`), or the driver's paper of the size of one of the dialog's own papers (`letter` on a driver that lists
-/// `Letter`). `None` when the driver lists no such paper, or names it with characters a keyword can't hold.
+/// `Letter`), or CUPS's custom size for one the user saved in macOS. `None` when the driver lists no such paper, or names
+/// it with characters a keyword can't hold.
 fn driver_paper_key<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a str> {
     let paper = printer_paper(fields, papers).or_else(|| {
         let own = Media::from_name(fields.text("media")?).filter(|m| *m != Media::Custom)?;
         papers.iter().find(|p| own_media_of(p) == Some(own))
     })?;
-    crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str())
+    paper.saved_keyword().or_else(|| crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str()))
 }
 
 /// The driver's keyword for the paper of the PPD page size `preview` (`print.preview`) lays the job out on, either way
@@ -494,9 +503,10 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
 
 /// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
 /// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
+/// A size saved in macOS has the same key on every printer.
 fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
     let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
-    papers.iter().find(|p| name(p) == name(old) && same_size(old, p))
+    papers.iter().find(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
@@ -2617,6 +2627,17 @@ mod plate_cache_tests {
                 update.nodes.iter().filter(|(_, node)| announces(node)).count()
             })
             .sum()
+    }
+
+    #[test]
+    fn sizes_saved_in_macos_follow_the_other_papers_before_custom() {
+        for (driver, first) in [("", Media::LABELS[0]), ("*PaperDimension CR80/CR80 Card: \"153 243\"\n", "CR80 Card")] {
+            let mut papers = crate::print::ppd_papers(driver);
+            crate::print::add_saved_papers(&mut papers, [("Jar".to_string(), 144.5, 72.0)]);
+            let labels: Vec<String> = super::media_choices(&papers, "").into_iter().map(|(_, label)| label).collect();
+            assert_eq!(labels.first().map(String::as_str), Some(first), "{labels:?}");
+            assert_eq!(labels[labels.len() - 2..], ["Jar", Media::Custom.label()], "{labels:?}");
+        }
     }
 
     /// Done checks the settings without decoding the images that nothing has tried to decode.

@@ -140,7 +140,7 @@ impl PrintService for PpdPaperQueues {
     }
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
-        let paper = |key: &str, label: &str, width, height| Paper { key: key.into(), label: label.into(), width, height };
+        let paper = |key: &str, label: &str, width, height| Paper { key: key.into(), label: label.into(), width, height, saved: false };
         let mut papers = vec![paper("Letter", "US Letter", 612.0, 792.0)];
         if printer == "A4 Queue" {
             papers.push(paper("A4 Wide", "A4 Wide", 842.0, 595.0));
