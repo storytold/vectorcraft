@@ -6,7 +6,7 @@
 use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
 use super::state::{Builder, GlyphRun, GlyphText, HeldStroke};
-use super::{Affine, HashMap, HashSet, Look, Paint, Placement, StrokeProps, TextLine, Upright};
+use super::{Affine, BezPath, HashMap, HashSet, Look, Paint, Placement, Rect, StrokeProps, TextLine, Upright};
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -25,6 +25,10 @@ const MAX_SPAN_BYTES: usize = 8 << 20;
 /// The most filled glyphs of a span kept for the strokes over them ([`ActualText::unstroked`]), for
 /// bounded memory on hostile input. A stroke over a later one has no text.
 const MAX_SPAN_FILLS: usize = 1 << 16;
+
+/// The most glyphs drawn between two alike at one place that are compared with them in a span
+/// ([`ActualText::again`]), for bounded work on hostile input. Past it the second one is drawn too.
+const MAX_SPAN_PAIRS: usize = 1 << 22;
 
 /// Only one replacement is retained: the outermost owner, even after it is consumed.
 /// Depth is counted separately so ignored deep tags still unwind to the right owner.
@@ -71,6 +75,51 @@ pub(super) struct ActualText {
     aside: Option<Cursor>,
     /// The owner's span has a painted glyph in a font kept with the document.
     kept: bool,
+    /// What was drawn last at each place ([`Self::again`]).
+    drawn: HashMap<Place, Drawn>,
+    /// How many bytes were put in [`Self::drawn`], those replaced since included. Past [`MAX_SPAN_BYTES`]
+    /// it is given up.
+    drawn_bytes: usize,
+    /// How many glyphs of the span were drawn ([`Self::again`]).
+    glyphs: usize,
+    /// A box round all that each glyph noted there paints, in the order they were drawn, and the place
+    /// among the glyphs of the span of the last one that repeats it.
+    reaches: Vec<(Rect, usize)>,
+    /// How many of [`Self::reaches`] were compared with glyphs drawn again ([`MAX_SPAN_PAIRS`]).
+    pairs: usize,
+    /// How many times something else was drawn, or the blend mode or the soft mask changed
+    /// ([`Self::end_pass`]).
+    pass: usize,
+}
+
+/// What a span drew last at a place ([`ActualText::spot`]).
+#[derive(Default)]
+struct Drawn {
+    fill: Option<Drawing>,
+    /// The last stroke over that fill, or with no fill below it.
+    stroke: Option<Drawing>,
+    /// That fill is on a line of type and no stroke is over it yet.
+    unstroked: bool,
+}
+
+/// A glyph of a span as it was drawn, without its outline.
+struct Drawing {
+    run: GlyphRun,
+    /// [`ActualText::pass`] then.
+    pass: usize,
+    /// Its place in [`ActualText::reaches`].
+    index: usize,
+}
+
+/// What a glyph of a span is to those drawn before it at the same place ([`ActualText::again`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Again {
+    /// Nothing was drawn there, or it is the first stroke over a glyph filled there.
+    First,
+    /// It is drawn as before, so that it adds nothing.
+    Repeats,
+    /// It is drawn over them. The type of the span can't draw it, so it comes in as an outline.
+    Over,
 }
 
 /// How far the glyphs of a span have drawn its replacement.
@@ -209,6 +258,79 @@ impl ActualText {
         let near = self.placements.get(&(font, glyph, origin))?.iter().rev().filter(|at| at.same_as(&g.at));
         let mut near = near.map(|at| (font, glyph, origin, Some(way(at)))).filter(|place| self.unstroked.contains_key(place));
         near.clone().find(free).or_else(|| near.next())
+    }
+
+    /// Where glyph `g` is drawn, for the glyphs drawn there again ([`Self::again`]): for a stroke that is
+    /// just as no glyph filled there, the last of those it is over on a line that no stroke is over yet,
+    /// or the last one ([`Self::kept_fill`]).
+    fn spot(&self, g: &SpanGlyph) -> Place {
+        let (font, glyph, origin) = (g.font, g.glyph, g.origin());
+        let place = |turn| (font, glyph, origin, Some(turn));
+        let own = place(g.placement.unwrap_or_else(|| way(&g.at)));
+        let free = |spot: &Place| self.drawn.get(spot).is_some_and(|drawn| drawn.unstroked);
+        if !g.strokes() || free(&own) || self.ways.contains(&place(way(&g.at))) {
+            return own;
+        }
+        let near = self.placements.get(&(font, glyph, origin)).into_iter().flatten().rev().filter(|at| at.same_as(&g.at));
+        near.map(|at| place(way(at))).find(free).unwrap_or(own)
+    }
+
+    /// What glyph `g`, drawn next, is to those the span drew before at the same place, which it is
+    /// noted with. `until`: the place among the glyphs of the span of the last one that repeats it
+    /// ([`last_repeats`]), if they wait too. `blended`: a blend mode or a soft mask is on. A glyph that
+    /// [`adds_nothing`] over the one drawn last at its place repeats it, unless another one drawn between
+    /// the two reaches it and isn't repeated after it: the last glyph over each point then looks the same.
+    fn again(&mut self, g: &SpanGlyph, until: Option<usize>, blended: bool) -> Again {
+        let at = self.glyphs;
+        self.glyphs = at.saturating_add(1);
+        let Some((run, reach)) = g.drawing() else {
+            // One of a Type 3 font or a space with ink, which may be over any of the others.
+            if g.outline.is_none() || g.drawn().is_some() {
+                self.end_pass();
+            }
+            return Again::First;
+        };
+        if self.drawn_bytes > MAX_SPAN_BYTES {
+            return Again::First;
+        }
+        let pass = self.pass;
+        let spot = self.spot(g);
+        let drawn = self.drawn.entry(spot).or_default();
+        let first = drawn.fill.is_none() && drawn.stroke.is_none();
+        let last = if g.strokes() { &drawn.stroke } else { &drawn.fill };
+        let repeats = last.as_ref().filter(|last| last.pass == pass && adds_nothing(&last.run, &run, blended)).is_some_and(|last| {
+            let since = self.reaches.get(last.index.saturating_add(1)..).unwrap_or_default();
+            self.pairs = self.pairs.saturating_add(since.len());
+            let meets = |a: &Rect| a.x0 < reach.x1 && reach.x0 < a.x1 && a.y0 < reach.y1 && reach.y0 < a.y1;
+            self.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < at && meets(a))
+        });
+        let again = if first || (g.strokes() && drawn.unstroked) {
+            Again::First
+        } else if repeats {
+            return Again::Repeats;
+        } else {
+            Again::Over
+        };
+        let dashes = run.stroke.as_ref().map_or(0, |stroke| std::mem::size_of_val(stroke.dash_array.as_slice()));
+        let bytes = std::mem::size_of::<Drawing>().saturating_add(g.look_bytes()).saturating_add(dashes);
+        let last = Some(Drawing { run, pass, index: self.reaches.len() });
+        self.reaches.push((reach, until.unwrap_or(at)));
+        if g.strokes() {
+            (drawn.stroke, drawn.unstroked) = (last, false);
+        } else {
+            *drawn = Drawn { fill: last, stroke: None, unstroked: again == Again::First };
+        }
+        self.drawn_bytes = self.drawn_bytes.saturating_add(bytes);
+        if self.drawn_bytes > MAX_SPAN_BYTES {
+            (self.drawn, self.reaches) = (HashMap::new(), vec![]);
+        }
+        again
+    }
+
+    /// Something else is drawn next, or the blend mode or the soft mask changes: a glyph drawn just as
+    /// before after it is drawn over it, or shows another way.
+    pub(super) fn end_pass(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
     }
 
     /// Strokes over glyphs filled before go on with the part of the replacement that starts at
@@ -373,6 +495,8 @@ pub(super) struct SpanGlyph {
     own: String,
     /// What it is drawn from; `None` for a Type 3 glyph.
     outline: Option<Box<SpanOutline>>,
+    /// It is drawn over glyphs of the span at the same place ([`Again::Over`]).
+    over: bool,
 }
 
 /// A glyph of a span in an outline font (see [`ActualGlyph`]).
@@ -382,6 +506,8 @@ struct SpanOutline {
     stroke: Option<StrokeProps>,
     ctm: Affine,
     overprint: bool,
+    /// The text-showing operator that shows it: another one may be open when it is placed.
+    text: GlyphText,
     width: Option<f32>,
     /// The horizontal center of a glyph set upright (thousandths of an em).
     vx: Option<f64>,
@@ -456,6 +582,20 @@ impl SpanGlyph {
         glyph_run(&o.glyph, o.m, drawn, self.opacity, o.ctm, o.overprint, GlyphText::default())
     }
 
+    /// How it is drawn, without its outline, and a box round all it paints; `None` for a Type 3 glyph, a
+    /// space and one that shows nothing.
+    fn drawing(&self) -> Option<(GlyphRun, Rect)> {
+        let text = self.outline.as_ref().filter(|_| !self.space())?.text;
+        let run = self.drawn()?;
+        let reach = run.reach();
+        Some((GlyphRun { path: BezPath::new(), text, ..run }, reach))
+    }
+
+    /// It as [`ActualText::again`] tells; `None` when it adds nothing.
+    fn drawn_again(self, again: Again) -> Option<Self> {
+        (again != Again::Repeats).then(|| Self { over: again == Again::Over, ..self })
+    }
+
     /// Does it stroke as `other` does?
     fn strokes_like(&self, other: &Self) -> bool {
         let (a, b) = (&self.look, &other.look);
@@ -471,6 +611,38 @@ impl SpanGlyph {
     }
 }
 
+/// Does `later`, drawn over `earlier` at the same place, look as it does alone? It is drawn alike, and
+/// hides what is below it (`blended`: a blend mode or a soft mask is on) or replaces the earlier one in
+/// their text object, where text knockout is on (ISO 32000-1, 9.3.8).
+fn adds_nothing(earlier: &GlyphRun, later: &GlyphRun, blended: bool) -> bool {
+    let hides = !blended && later.opacity >= 0.999 && matches!(later.paint, Paint::Solid { .. });
+    let replaces = later.text.object.is_some() && later.text.object == earlier.text.object;
+    (hides || replaces) && earlier.draws_as(later)
+}
+
+/// For each of the glyphs `waiting`, the index of the last one that repeats it: of those after it at the
+/// same place, one after another, where each [`adds_nothing`] over the one before. Its own index where
+/// none does. It keeps the glyphs and not their [`GlyphRun`]s, each of which has a paint of its own: the
+/// glyphs may share one long gradient.
+fn last_repeats(waiting: &[SpanGlyph], blended: bool) -> Vec<usize> {
+    let mut until: Vec<usize> = (0..waiting.len()).collect();
+    let mut next: HashMap<_, (usize, &SpanGlyph)> = HashMap::new();
+    for (i, g) in waiting.iter().enumerate().rev() {
+        let Some((run, _)) = g.drawing() else { continue };
+        // Another paint is told without drawing the later one again.
+        let alike = next.get(&(g.place(), g.strokes())).filter(|(_, later)| later.paint() == g.paint());
+        let last = match alike {
+            Some((last, later)) if later.drawing().is_some_and(|(later, _)| adds_nothing(&run, &later, blended)) => *last,
+            _ => i,
+        };
+        if let Some(until) = until.get_mut(i) {
+            *until = last;
+        }
+        next.insert((g.place(), g.strokes()), (last, g));
+    }
+    until
+}
+
 /// Which of the glyphs `waiting` strokes each of them, as the strokes are matched once they are placed
 /// ([`Builder::settle_strokes`]): those drawn one after another go over the last glyphs filled before
 /// them at the same places, in order. The work is in proportion to the number of glyphs.
@@ -482,6 +654,9 @@ fn strokes_over(waiting: &[SpanGlyph]) -> Vec<Option<usize>> {
         let stroking = first.strokes();
         let mut pass: HashMap<_, Vec<usize>> = HashMap::new();
         while let Some((i, g)) = glyphs.next_if(|(_, g)| g.strokes() == stroking) {
+            if g.over {
+                continue;
+            }
             if stroking {
                 pass.entry(g.place()).or_default().push(i);
             } else if g.look.fill.is_some() {
@@ -578,10 +753,10 @@ impl Builder<'_> {
         let vx = upright.then(|| self.fonts.get(&font).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(o.glyph_id().to_u32())));
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         let top = vx.map(|vx| Upright { top: m * kurbo::Point::new(vx, 880.0) });
-        let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, width, vx };
+        let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, text: self.glyph_text(), width, vx };
         let glyph = Some(o.glyph_id().to_u32());
         let (look, outline) = (Arc::new(look), Some(Box::new(outline)));
-        self.span_glyph(SpanGlyph { font, glyph, at, placement: None, look, opacity, advance, top, own, outline });
+        self.span_glyph(SpanGlyph { font, glyph, at, placement: None, look, opacity, advance, top, own, outline, over: false });
     }
 
     /// A Type 3 glyph in a span with replacement text, which stands for `own` itself.
@@ -589,7 +764,7 @@ impl Builder<'_> {
         // Glyphs of a Type 3 font kept as art before the span are below its type.
         self.flush_type3();
         let look = Arc::new(look);
-        self.span_glyph(SpanGlyph { font, glyph: None, at, placement: None, look, opacity, advance, top: None, own, outline: None });
+        self.span_glyph(SpanGlyph { font, glyph: None, at, placement: None, look, opacity, advance, top: None, own, outline: None, over: false });
     }
 
     /// Glyph `g` waits for the end of its span, or is placed if the span's glyphs were already.
@@ -607,7 +782,11 @@ impl Builder<'_> {
             self.actual.waiting_bytes = bytes;
             self.actual.waiting.push(g);
         } else {
-            self.place_span_glyph(g);
+            let blended = self.composites(1.0);
+            let again = self.actual.again(&g, None, blended);
+            if let Some(g) = g.drawn_again(again) {
+                self.place_span_glyph(g);
+            }
         }
     }
 
@@ -623,6 +802,7 @@ impl Builder<'_> {
         let waiting = std::mem::take(&mut self.actual.waiting);
         self.actual.waiting_bytes = 0;
         self.actual.gathering = false;
+        let waiting = self.waiting_drawn(waiting);
         if waiting.iter().any(|g| self.under_strokes(|| g.drawn())) {
             self.park_text(false);
         }
@@ -637,6 +817,16 @@ impl Builder<'_> {
             }
             self.place_span_glyph(g);
         }
+    }
+
+    /// The glyphs `waiting` without those drawn just as before at the same place, and which are over
+    /// others there ([`ActualText::again`]).
+    fn waiting_drawn(&mut self, waiting: Vec<SpanGlyph>) -> Vec<SpanGlyph> {
+        let blended = self.composites(1.0);
+        // They are the first glyphs of the span, so their places here are those among all of its glyphs.
+        let until = last_repeats(&waiting, blended);
+        let again: Vec<Again> = waiting.iter().zip(until).map(|(g, until)| self.actual.again(g, Some(until), blended)).collect();
+        waiting.into_iter().zip(again).filter_map(|(g, again)| g.drawn_again(again)).collect()
     }
 
     /// Which of the glyphs `waiting` show something, in a span with strokes a space too if the file gives
@@ -682,8 +872,9 @@ impl Builder<'_> {
 
     /// Where each of the glyphs `waiting` stands next to the one before it, on the lines they will
     /// make from the open one on. A stroke over a glyph filled is of its style, as a stroke of its
-    /// own look is. `None` for a glyph that strokes one of them filled before it. `shows` tells which
-    /// show something ([`Self::glyphs_shown`]).
+    /// own look is. `None` for a glyph that strokes one of them filled before it, and for one over others
+    /// at the same place ([`Again::Over`]), whose outline ends the line. `shows` tells which show
+    /// something ([`Self::glyphs_shown`]).
     fn span_starts(&self, waiting: &[SpanGlyph], shows: &[bool]) -> Vec<Option<Start>> {
         let probe = |line: &mut TextLine, g: &SpanGlyph, blank: bool| line.probe_glyph(&g.look, g.at, g.opacity, g.advance, g.top, blank);
         // A line of strokes over fills takes no glyph of a span ([`Self::push_span_glyph`]), and one
@@ -697,6 +888,11 @@ impl Builder<'_> {
         let mut stroked = Stroked::default();
         for ((g, shows), stroke) in waiting.iter().zip(shows.iter().copied()).zip(strokes_over(waiting)) {
             let (place, blank) = (g.place(), g.space() && !shows);
+            if g.over {
+                line = None;
+                starts.push(None);
+                continue;
+            }
             if g.strokes() && filled.contains(&place) {
                 starts.push(None);
                 continue;
@@ -768,6 +964,7 @@ impl Builder<'_> {
         let stroking = g.strokes();
         if let Some(stroke) = &g.look.stroke
             && stroking
+            && !g.over
             && self.actual.pending.is_none()
         {
             let o = &outline;
@@ -779,7 +976,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: g.look.overprint_stroke,
-                glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, self.glyph_text(g.opacity)),
+                glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, o.text),
                 actual: Some(SpanGlyphId(g.glyph)),
                 first: (0, 0),
             };
@@ -796,8 +993,9 @@ impl Builder<'_> {
             self.end_fills();
         }
         let owner = self.actual.pending.is_some();
-        self.push_span_glyph(g, spaces, textless, |builder| builder.park_text(!stroking));
-        if g.look.fill.is_some() {
+        // Nor does a stroke after a glyph over others go on a line below that one.
+        self.push_span_glyph(g, spaces, textless, |builder| builder.park_text(!stroking && !g.over));
+        if g.look.fill.is_some() && !g.over {
             self.actual.filled(g.place(), owner);
         }
         self.keep_span_outline(g, outline);
@@ -809,10 +1007,15 @@ impl Builder<'_> {
     /// took no part, it is drawn by the type of the stroke that took the part, or, when no stroke did
     /// yet, comes in as an outline (`true`). So do the strokes over the other glyphs of that part
     /// then, whose type would draw it again, and a stroke that starts where a glyph was filled but
-    /// has another glyph, size or angle than any there. A `blank` glyph shows nothing. The strokes over
+    /// has another glyph, size or angle than any there, and a glyph over others at the same place
+    /// ([`Again::Over`]). A `blank` glyph shows nothing. The strokes over
     /// glyphs filled before draw their part again from its start, and any other glyph goes on where the
     /// glyphs before them were ([`ActualText::repeat`]).
     fn take_filled_part(&mut self, g: &SpanGlyph, blank: bool) -> bool {
+        if g.over {
+            self.repeat_span(None);
+            return true;
+        }
         let mut place = g.place();
         if !g.strokes() || self.actual.pending.is_some() || !self.actual.filled_at.contains(&(place.0, place.2)) {
             self.resume_span();
@@ -886,7 +1089,7 @@ impl Builder<'_> {
         }
         if let Some(line) = &mut self.text {
             line.note_spaces(spaces);
-            if g.look.fill.is_some() && g.look.stroke.is_none() {
+            if g.look.fill.is_some() && g.look.stroke.is_none() && !textless {
                 line.note_filled_glyph(SpanGlyphId(g.glyph));
             }
             line.note_span_glyph(&text, g.draws(spaces.is_some()));
@@ -915,7 +1118,7 @@ impl Builder<'_> {
     /// a painted glyph with ink whose characters are not in the part of the replacement on its line.
     /// A matched glyph marks where the file put the characters it draws.
     fn keep_span_outline(&mut self, g: &SpanGlyph, o: SpanOutline) {
-        let SpanOutline { glyph, m, stroke, ctm, overprint, width, vx } = o;
+        let SpanOutline { glyph, m, stroke, ctm, overprint, text, width, vx } = o;
         let drawn = g.paint().cloned().map(|paint| (paint, stroke));
         let outline = glyph.outline();
         // A font the file carries for a family that isn't available draws the replacement's
@@ -959,7 +1162,7 @@ impl Builder<'_> {
             }
         }
         let painted = drawn.is_some();
-        self.keep_glyph(&glyph, m, drawn, g.opacity, ctm, overprint);
+        self.text_glyphs.extend(glyph_run(&glyph, m, drawn, g.opacity, ctm, overprint, text));
         let mut ink = outline;
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
