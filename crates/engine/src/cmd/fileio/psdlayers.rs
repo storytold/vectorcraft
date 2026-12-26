@@ -33,16 +33,17 @@
 //!
 //! In an RGB file, the images of the layers and of the merges carry the RGB ICC profile the file
 //! embeds (image resource 1039) and keep the file's color numbers, and a fill's CMYK, Lab or
-//! Grayscale color, taken as sRGB, is converted into that profile. In a Grayscale or Duotone file
-//! they carry its gray profile: a fill's Grayscale color is in the file's numbers, and any other
-//! gray of a fill is converted into the profile, which has no place for a color that isn't gray. The
-//! images of layer masks carry none, and a shape that comes in as a path has its color converted
-//! from the profile. A profile that is damaged, too large, or not one of the file's kind of colors
-//! is left out. The linear colors of a 32-bit RGB file get sRGB's curve, and their profile is that
-//! curve with the primaries of the one the file embeds ([`samples_profile`]). Merges, blend modes and
-//! adjustments work on the file's color numbers, whatever its profile, except where a fill whose
-//! color can't be converted into the profile is merged: what it is merged with is converted to sRGB
-//! first, and the image of the merge carries no profile.
+//! Grayscale color, taken as sRGB, is converted into that profile. In a Grayscale or Duotone file of
+//! 8 or 16 bits they carry its gray profile: a fill's Grayscale color is in the file's numbers, and
+//! any other gray of a fill is converted into the profile, which has no place for a color that isn't
+//! gray. The images of layer masks carry none, and a shape that comes in as a path has a color in the
+//! file's numbers converted from the profile. A profile that is damaged, too large, or not one of the
+//! file's kind of colors is left out. The linear colors of a 32-bit file get sRGB's curve: the profile
+//! of an RGB one is that curve with the primaries and media white of the one the file embeds, and a
+//! gray one has none ([`samples_profile`]). Merges, blend modes and adjustments work on the file's
+//! color numbers, whatever its profile, except where a fill whose color can't be converted into the
+//! profile is merged: what it is merged with is converted to sRGB first, and the image of the merge
+//! carries no profile.
 //!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment

@@ -2409,8 +2409,8 @@ fn gray_layers_past_the_profile_allowance_are_srgb() {
 
 /// The layers of a 32-bit RGB file, whose linear colors get sRGB's curve, carry a profile of that
 /// curve and the primaries of the one the file embeds. Here those have red and green swapped, so
-/// each number shows as the color with the two swapped. An RGB fill's color carries it too, and a
-/// Lab one's is converted into it.
+/// each number shows as the color with the two swapped. A linear 128 / 255 is stored as 188. An RGB
+/// fill's color carries the profile too, and a Lab one's is converted into it.
 #[test]
 fn thirty_two_bit_layers_keep_the_primaries_of_the_profile() {
     use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
@@ -2418,6 +2418,7 @@ fn thirty_two_bit_layers_keep_the_primaries_of_the_profile() {
     let fill = |title, values: &[(&[u8], f64)]| L { blocks: vec![(*b"SoCo", descriptor(values))], ..layer(title, [0, 0, 0, 0], [0; 4]) };
     let layers = [
         layer("Pixels", [0, 0, 1, 1], [255, 0, 0, 128]),
+        layer("Middle", [0, 0, 1, 1], [128, 0, 255, 255]),
         fill("Rgb", &[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]),
         // L 87.8, a −79.3, b 81.0 is sRGB's green.
         fill("Lab", &[(b"Lmnc", 87.8), (b"A   ", -79.3), (b"B   ", 81.0)]),
@@ -2425,8 +2426,12 @@ fn thirty_two_bit_layers_keep_the_primaries_of_the_profile() {
     let f = file_in(1, 1, &layers, 32, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
     let (s, r) = open(&f, json!({}));
     let d = &s.doc().unwrap().doc;
-    let want =
-        [("Pixels", [255, 0, 0, 128], [0, 255, 0], 1), ("Rgb", [200, 40, 90, 255], [40, 200, 90], 1), ("Lab", [255, 0, 0, 255], [0, 255, 0], 8)];
+    let want = [
+        ("Pixels", [255, 0, 0, 128], [0, 255, 0], 1),
+        ("Middle", [188, 0, 255, 255], [0, 188, 255], 1),
+        ("Rgb", [200, 40, 90, 255], [40, 200, 90], 1),
+        ("Lab", [255, 0, 0, 255], [0, 255, 0], 8),
+    ];
     assert_eq!(d.layers.len(), want.len(), "{r}");
     for (l, (title, numbers, [r, g, b], by)) in d.layers.iter().zip(want) {
         let (stored, px) = tagged_png(cmyk_blob(d, &l.children().unwrap()[0]));
