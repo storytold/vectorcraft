@@ -3919,6 +3919,41 @@ fn a_groups_own_paint_counts_towards_the_anchors_written() {
     assert_eq!(written(&group), 16);
 }
 
+/// A gradient of 12 stops that fills a group counts the 10 lines past the second stop once for each of
+/// the 3 shapes it paints: two squares and a compound path of two squares.
+#[test]
+fn a_groups_own_gradient_counts_its_lines_for_each_shape() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()));
+    let compound = Node::new(NodeId(73), NodeKind::Compound { children: vec![square(74), square(75)], rule: Default::default() });
+    let mut group = Node::group(NodeId(70), vec![square(71), square(72), Arc::new(compound)]);
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    group.appearance = Appearance::basic(ramp, Paint::None, 0.0).into();
+    // GUARDS: the lines of a group's gradient counted once, however many paths are painted with it.
+    assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2 * 4 * 4 + 3 * 10);
+}
+
+/// A gradient that repeats across a group counts, for each shape of the group, the runs that cross it.
+#[test]
+fn a_groups_own_repeating_gradient_counts_the_runs_over_each_shape() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop};
+
+    let rectangle = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 4.0)), Appearance::default_art()));
+    let mut group = Node::group(NodeId(70), vec![rectangle(71, 0.0, 4.0), rectangle(72, 8.0, 16.0)]);
+    for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let ramp = Gradient { spread, repeats: 4, ..Gradient::new(GradientKind::Linear, stops) };
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(ramp)));
+        // A fill fits to x = 0 through 16, so the two shapes paint one and two runs.
+        group.appearance = Appearance::basic(ramp.clone(), Paint::None, 0.0).into();
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 18);
+        // The stroke fits to x = -2 through 18. Its two painted boxes cross two and three runs.
+        group.appearance = Appearance::basic(Paint::None, ramp, 4.0).into();
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 22);
+    }
+}
+
 /// A group's own fill paints the shapes of its members alone. A mask on a member, the fill of a group
 /// among the members, the art that a clip group cuts and a hidden member count once.
 #[test]

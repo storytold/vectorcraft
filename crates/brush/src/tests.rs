@@ -3944,6 +3944,27 @@ fn pieces_of_type_come_off_the_callers_limit_by_their_text() {
     assert_eq!(within(9), (3, 0));
 }
 
+/// For a caller that counts the lines of gradients, a square with a gradient of 12 stops comes off the
+/// limit as an object, 4 anchors and the 10 lines past the second stop: with room for 3 pieces, 3 are made.
+#[test]
+fn pieces_with_gradients_come_off_the_limit_by_their_lines() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    // GUARDS: a piece came off the limit as 5 whatever its gradient, so 9 were made for 3 to be written.
+    let doc = Document::new(1.0, 1.0);
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let mut art = rect_art(10.0, 4.0);
+    art.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let brush = Brush { name: "b".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let within = |mut left: usize| {
+        let pieces = stroke_pieces_within_lines(&doc, &brush, &line(0.0, 0.0, 1000.0, 0.0), &stroke(1.0), &mut left);
+        (pieces.len(), left)
+    };
+    let (all, left) = within(1_000_000);
+    assert!(all > 9, "{all} pieces");
+    assert_eq!(1_000_000 - left, 15 * all);
+    assert_eq!(within(3 * 15), (3, 0));
+}
+
 /// Pieces sized by the stroke's width profile come off the caller's limit too, with the outlines
 /// that replace the strokes of their art.
 #[test]

@@ -40,10 +40,10 @@ pub(super) use blends::unbaked_blends;
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
 pub(super) use copies::{
-    COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
-    TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
+    COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, NAMES_COPIED, PIECES_MADE,
+    SHORT_TEXT, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
-pub(super) use copies::{copied_anchor_limit, instance_ids};
+pub(super) use copies::{copied_anchor_limit, instance_ids, own_names};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
@@ -117,7 +117,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points, bytes of text and gradient stops in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -257,8 +257,9 @@ struct Charges {
     kept_freeform_patches: usize,
     piece_stops: usize,
     kept_piece_stops: usize,
-    /// The length of [`Writer::mesh_order`].
+    /// The lengths of [`Writer::mesh_order`] and [`Writer::name_order`].
     meshes: usize,
+    names: usize,
     /// The reader's checks of Transform's copies left ([`Writer::copies_left`]), and those that the
     /// definitions written took.
     copies_left: crate::import::CopyChecks,
@@ -337,8 +338,9 @@ pub(super) struct Writer<'a> {
     undistorted_groups: bool,
     /// How many copies of art that repeats in the data the art being written is in: the art of a
     /// symbol instance or an inline graphic written as that art, the pieces of a stroke of a brush
-    /// with art of its own and a pattern's tiles. The anchors of the paths in it, and the bytes of the
-    /// text of the type in it ([`vectorcraft_brush::type_size`]), are charged ([`Self::take_art`]).
+    /// with art of its own and a pattern's tiles. The anchors of the paths in it, the bytes of the text
+    /// of the type in it ([`vectorcraft_brush::type_size`]) and the lines of its gradients
+    /// ([`vectorcraft_doc::live::gradient_lines`]) are charged ([`Self::take_art`]).
     copied: u32,
     /// The anchors and bytes of text of such copies written so far, and of those in the definitions
     /// written.
@@ -359,8 +361,9 @@ pub(super) struct Writer<'a> {
     symbol_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// The most anchors of copies written ([`copies::MAX_COPIED_ANCHORS`]).
     max_copied_anchors: usize,
-    /// The bytes of the names written for objects and layers in such copies ([`Self::name_in_room`]),
-    /// and the most of them ([`copies::MAX_COPIED_NAMES`]).
+    /// The bytes of the names written for objects and layers in such copies and in those that effects,
+    /// repeats and blends make ([`Self::name_in_room`]), and the most of them
+    /// ([`copies::MAX_COPIED_NAMES`]).
     copied_names: usize,
     max_copied_names: usize,
     /// The document's symbol instances ([`copies::instance_ids`]).
@@ -632,13 +635,28 @@ pub(super) struct Writer<'a> {
     piece_stops: usize,
     /// How many of the saved document's gradient meshes are not written yet, by id, from before
     /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written
-    /// ([`Self::mesh_place`]). Each counts as one object, and every other mesh as its patches
+    /// ([`Self::art_place`]). Each counts as one object, and every other mesh as its patches
     /// ([`Self::write_mesh`]).
     pub(super) own_meshes: HashMap<NodeId, [usize; 4]>,
     /// The meshes taken from [`Self::own_meshes`], in the order written, so art taken back out puts
     /// them back ([`Self::give_back`]). Those of a definition that stays are not among them
     /// ([`Self::keep_since`]).
     mesh_order: Vec<(NodeId, usize)>,
+    /// How many of the saved document's objects and layers with each name are not written yet, from
+    /// before baking, which copies them ([`copies::own_names`]), in each place one is written
+    /// ([`Self::art_place`]). Every other name counts as that of a copy ([`Self::name_in_room`]).
+    pub(super) own_names: HashMap<&'a str, [usize; 4]>,
+    /// The names taken from [`Self::own_names`], in the order written, as in [`Self::mesh_order`].
+    name_order: Vec<(&'a str, usize)>,
+    /// The long names that short ones stand for in the art that copies are made of
+    /// ([`Self::art_to_copy`]), by the short one.
+    short_names: HashMap<String, Arc<str>>,
+    /// The art of symbols and patterns by its address, held here so that no other art gets that
+    /// address, and as copies are made of it ([`Self::art_to_copy`]).
+    copied_art: HashMap<*const Node, (Arc<Node>, Arc<Node>)>,
+    /// The brushes with long names in their art as pieces are made with them, by name
+    /// ([`Self::brush_to_copy`]).
+    copied_brushes: HashMap<String, Option<Rc<vectorcraft_brush::Brush>>>,
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
@@ -829,6 +847,11 @@ impl<'a> Writer<'a> {
             piece_stops: gradient_art::MAX_FILE_STOPS,
             own_meshes: HashMap::new(),
             mesh_order: vec![],
+            own_names: HashMap::new(),
+            name_order: vec![],
+            short_names: HashMap::new(),
+            copied_art: HashMap::new(),
+            copied_brushes: HashMap::new(),
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             copies_left: crate::import::CopyChecks::ALL,
@@ -1023,6 +1046,7 @@ impl<'a> Writer<'a> {
             piece_stops: self.piece_stops,
             kept_piece_stops: self.definition_piece_stops,
             meshes: self.mesh_order.len(),
+            names: self.name_order.len(),
             copies_left: self.copies_left,
             kept_copies: self.definition_copies,
         }
@@ -1095,6 +1119,7 @@ impl<'a> Writer<'a> {
         self.definition_copies = c.kept_copies.plus(c.copies_left.less(self.copies_left));
         self.painted = c.painted;
         self.mesh_order.truncate(c.meshes);
+        self.name_order.truncate(c.names);
     }
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
@@ -1130,6 +1155,7 @@ impl<'a> Writer<'a> {
                 *left += 1;
             }
         }
+        self.names_back(c.names);
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
         }
@@ -1227,7 +1253,7 @@ impl<'a> Writer<'a> {
     /// which has the document layer's id, is bound to.
     pub(super) fn layer(&mut self, n: &Node) {
         if n.is_layer() {
-            return self.write_layer(n, n, &[]);
+            return self.write_layer(n, n, &[], false);
         }
         let members = n.children().map(Vec::as_slice).unwrap_or_default();
         self.effects(n);
@@ -1240,7 +1266,7 @@ impl<'a> Writer<'a> {
                 // layer's clipping.
                 let layer = Node { name: l.name.clone().or_else(|| n.name.clone()), visible: n.visible && l.visible, ..(**l).clone() };
                 let added: Vec<Arc<Node>> = members.iter().filter(|c| !c.is_layer()).cloned().collect();
-                self.write_layer(&layer, n, &added);
+                self.write_layer(&layer, n, &added, false);
             }
             None => {
                 let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
@@ -1253,7 +1279,7 @@ impl<'a> Writer<'a> {
                     (orig.visible, orig.locked) = (true, false);
                 }
                 self.layered = Some(n.id);
-                self.write_layer(&layer, n, &[Arc::new(object)]);
+                self.write_layer(&layer, n, &[Arc::new(object)], true);
                 self.layered = None;
             }
         }
@@ -1262,8 +1288,9 @@ impl<'a> Writer<'a> {
     /// A layer or sublayer: `%AI5_BeginLayer`, its options `Lb`, its name `Ln` and as an XML id, its art (its
     /// clipping path last, with `W`, when it clips), `after` (outside the clipping path), its transparency
     /// (`Xy`, `0 0 Xd`, `7 () XW`) when it has any, `LB`, `%AI5_EndLayer--`. `whole` is the
-    /// document's object that `n` is written for: its variables are bound to the layer.
-    fn write_layer(&mut self, n: &Node, whole: &Node, after: &[Arc<Node>]) {
+    /// document's object that `n` is written for: its variables are bound to the layer. A synthetic
+    /// layer uses the object's name without charging it to the name budget.
+    fn write_layer(&mut self, n: &Node, whole: &Node, after: &[Arc<Node>], synthetic: bool) {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
@@ -1272,7 +1299,8 @@ impl<'a> Writer<'a> {
         }
         let flag = |b: bool| u8::from(b);
         let dim = dim_images.unwrap_or(50);
-        let name = n.name.as_deref().filter(|s| self.name_in_room(s)).unwrap_or("Layer");
+        let name = n.name.as_deref().and_then(|s| self.name_in_room(s, synthetic));
+        let name = name.as_deref().unwrap_or("Layer");
         // Ruler guides are kept in the document's native copy only.
         let children: Vec<Arc<Node>> = children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
         let children = &children;
@@ -1449,7 +1477,7 @@ impl<'a> Writer<'a> {
     fn object(&mut self, n: &Node, around: u32) {
         let tag = self.series_tag.take();
         if let NodeKind::Layer { .. } = n.kind {
-            return self.write_layer(n, n, &[]);
+            return self.write_layer(n, n, &[], false);
         }
         // Ruler guides are kept in the document's native copy only: no object, state or style.
         if n.is_ruler_guide() {
@@ -1571,7 +1599,9 @@ impl<'a> Writer<'a> {
                     #[cfg(test)]
                     INSTANCES_PLACED.with(|c| c.set(c.get() + 1));
                     // Stained by the instance's fill, as the canvas draws it.
-                    let stained = vectorcraft_brush::instance_art(&sym.art, n);
+                    let stained = vectorcraft_brush::instance_art(&self.art_to_copy(&sym.art), n);
+                    #[cfg(test)]
+                    NAMES_COPIED.with(|c| c.set(c.get() + copies::long_names(&stained)));
                     // Through the symbol's 9-slice guides when it has them, as the canvas draws it;
                     // placing through them needs room for the most objects it can make, and the
                     // objects it makes count.
@@ -1878,11 +1908,11 @@ impl<'a> Writer<'a> {
     /// gets an XML id and an empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an
     /// opacity mask (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first,
     /// see [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
-    /// [`blends`]) or a member of an Objects on Path group ([`on_path`]). In a copy of art there may be
-    /// no room for the name ([`Self::name_in_room`]); `n` is then written as an object without one.
+    /// [`blends`]) or a member of an Objects on Path group ([`on_path`]). There may be no room for the
+    /// name of a copy ([`Self::name_in_room`]); `n` is then written as an object without one.
     /// False when `n` has an opacity mask that is left out: nested too deep, or its art doesn't fit.
     fn dictionary(&mut self, n: &Node) -> bool {
-        let name = n.name.as_deref().filter(|s| !s.is_empty() && self.name_in_room(s));
+        let name = n.name.as_deref().filter(|s| !s.is_empty()).and_then(|s| self.name_in_room(s, false));
         let moved = std::mem::take(&mut self.wrap_moved);
         let wrap = n.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look && !moved);
         let placed = std::mem::take(&mut self.placed);
@@ -1925,7 +1955,7 @@ impl<'a> Writer<'a> {
             self.body.push_str(&e);
         }
         if has_id {
-            let id = self.take_id(name.unwrap_or("XMLID"));
+            let id = self.take_id(name.as_deref().unwrap_or("XMLID"));
             let _ = writeln!(self.body, "%_/XMLUID : {} ; (AI10_ArtUID) ,", ps::bytes(id.as_bytes()));
             if name.is_none() {
                 // The XML id names the object unless the dictionary gives it another name.
@@ -2538,12 +2568,15 @@ impl<'a> Writer<'a> {
         let anchors = self.copy_in_room(b.art(), whole)? > 0;
         let most = self.copies_worth_making(anchors);
         let mut left = most;
-        let art = vectorcraft_brush::stroke_pieces_within(self.doc, b, &path.to_bezpath(), st, &mut left);
+        let short = self.brush_to_copy(b);
+        let art = vectorcraft_brush::stroke_pieces_within_lines(self.doc, short.as_deref().unwrap_or(b), &path.to_bezpath(), st, &mut left);
         if anchors {
             self.made_anchors = self.made_anchors.saturating_add(most - left);
         }
         #[cfg(test)]
         PIECES_MADE.with(|c| c.set(c.get() + art.len()));
+        #[cfg(test)]
+        NAMES_COPIED.with(|c| c.set(c.get() + art.iter().map(copies::long_names).sum::<usize>()));
         if left == 0 {
             // Pieces with anchors that don't fit as objects count as such when they are written.
             self.leave_out(anchors);
@@ -3002,7 +3035,9 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 self.warn(LIVE);
-                let mut art_node = (*sym.art).clone();
+                let mut art_node = (*self.art_to_copy(&sym.art)).clone();
+                #[cfg(test)]
+                NAMES_COPIED.with(|c| c.set(c.get() + copies::long_names(&art_node)));
                 // Strokes scale with the art, as on the canvas.
                 doc.inline_placement(&art.symbol, t.xf * ig.xf).place(&mut art_node);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);

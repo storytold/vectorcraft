@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
+use vectorcraft_doc::live::{paint_lines, unpainted_lines};
 use vectorcraft_doc::overprint::reshapes_only;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
@@ -1488,6 +1489,9 @@ pub(crate) enum Room<'a> {
     All,
     /// Pieces of this many objects, their anchors and the size of their type ([`crate::type_size`]).
     Size(&'a mut usize),
+    /// [`Self::Size`] with the lines that place the gradients of the pieces
+    /// ([`vectorcraft_doc::live::paint_lines`]) taken off too.
+    SizeWithLines(&'a mut usize),
     /// Pieces of strokes in `doc` within `left`, with what [`crate::draws_brushed`] found of `doc`.
     Objects { left: &'a mut crate::PieceRoom, doc: &'a Document, known: &'a mut crate::Known },
 }
@@ -1496,7 +1500,7 @@ impl Room<'_> {
     fn spent(&self) -> bool {
         match self {
             Room::All => false,
-            Room::Size(left) => **left == 0,
+            Room::Size(left) | Room::SizeWithLines(left) => **left == 0,
             Room::Objects { left, .. } => left.spent(),
         }
     }
@@ -1517,9 +1521,18 @@ impl Room<'_> {
 
     /// Take piece `n`, whose paths hold `anchors` anchors ([`anchors_of`]), off what is left.
     fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
+        if let Room::SizeWithLines(left) = self {
+            let (mut lines, mut unpainted) = (0_usize, 0_usize);
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                lines = lines.saturating_add(paint_lines(n));
+                // A compound path paints its members.
+                unpainted = n.children().into_iter().flatten().fold(unpainted, |sum, c| sum.saturating_add(unpainted_lines(n, c)));
+            });
+            **left = left.saturating_sub(lines.saturating_sub(unpainted));
+        }
         match self {
             Room::All => {}
-            Room::Size(left) => {
+            Room::Size(left) | Room::SizeWithLines(left) => {
                 let mut size = n.count_with_masks().saturating_add(anchors());
                 vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
                     if let NodeKind::Text(t) = &n.kind {

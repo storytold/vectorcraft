@@ -9,27 +9,31 @@
 //! ([`type_size`]) where it is written as type, and by the anchors of its outlines where it is written
 //! as those. A long text that a copy can't be written without (the name of a swatch it is painted
 //! with or of its graphic style, a linked file's path, the changes of a dynamic instance) counts by
-//! its bytes too ([`long_text`]). A copy of a symbol's art with a path, an image or type past the limit
+//! its bytes too ([`long_text`]), and so does each line that places a stop of a gradient past the
+//! second ([`gradient_lines`]). A copy of a symbol's art with a path, an image or type past the limit
 //! is left out whole ([`Writer::copy_whole`]). The pieces of a brush and the tiles of a pattern are left
 //! out object by object. The names of the objects in copies have a limit of their own
 //! ([`MAX_COPIED_NAMES`]), past which an object is written without its name.
 //!
-//! The copies that Transform effects, repeats and blends make count by their anchors, before any art is
-//! written when baking makes them ([`vectorcraft_effects::with_copied_anchor_limit`]) and as the object
-//! is written otherwise ([`Writer::expanded_in_room`]). They count the anchors of the paths copied: a
-//! stroke written as its outline adds none, and each piece of the outline is an object toward the
-//! object limit. Their texts and names count only in a copy of symbol, brush or pattern art. An object
-//! whose own copies don't fit is written without them, or left out with the copy of a symbol's art it
-//! is in.
+//! The copies that Transform effects, repeats and blends make count by their anchors, their type and the
+//! lines of their gradients, before any art is written when baking makes them
+//! ([`vectorcraft_effects::with_copied_anchor_limit`]) and as the object is written otherwise
+//! ([`Writer::expanded_in_room`]). They count the anchors of the paths copied: a stroke written as its
+//! outline adds none, and each piece of the outline is an object toward the object limit. Their other
+//! long texts count only in a copy of symbol, brush or pattern art. Their names count as those of the
+//! other copies do: a name written more often than objects of the document have it is a copy's
+//! ([`Writer::own_names`]). An object whose own copies don't fit is written without them, or left out
+//! with the copy of a symbol's art it is in.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
-use vectorcraft_brush::type_size;
+use vectorcraft_brush::{Brush, type_size};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::live::{EnvelopeKind, with_copy_room, without_copies};
+use vectorcraft_doc::live::{EnvelopeKind, gradient_lines, paint_lines, with_copy_room, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
 use vectorcraft_effects::{BakedCopies, written_anchors};
@@ -80,6 +84,9 @@ thread_local! {
     pub(in crate::ai_editing) static PIECES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many tiles of pattern fills written as their tiles have been made on this thread.
     pub(in crate::ai_editing) static TILES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes of long names ([`long_names`]) in the copies of symbols' art and the pieces of brushes
+    /// made on this thread to write them.
+    pub(in crate::ai_editing) static NAMES_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`Writer::max_copied_anchors`] of a new writer.
@@ -190,6 +197,48 @@ pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
     ids
 }
 
+/// How many objects and layers of `doc`, whose brushes are `brushes`, have each name, in each place that
+/// one is written ([`Writer::art_place`]): on its layers and in its patterns' and brushes' art, and in its
+/// symbols' art. Those in the art of opacity masks count too.
+pub(in crate::ai_editing) fn own_names<'a>(doc: &'a Document, brushes: &'a [Brush]) -> HashMap<&'a str, [usize; 4]> {
+    let global = doc.layers.iter().chain(doc.patterns.iter().flat_map(|p| p.art.iter())).map(|n| &**n);
+    let roots = global.chain(brushes.iter().flat_map(Brush::art)).map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&*s.art, 2)));
+    let mut names: HashMap<&str, [usize; 4]> = HashMap::new();
+    for (n, place) in roots {
+        walk_with_masks(n, &mut |n| {
+            if let Some(name) = n.name.as_deref() {
+                names.entry(name).or_default().iter_mut().skip(place).take(2).for_each(|left| *left += 1);
+            }
+        });
+    }
+    names
+}
+
+/// The bytes of the names in `n`, itself and its opacity masks' art included, that are longer than
+/// [`SHORT_TEXT`]. The others hold no more than the objects they name.
+pub(super) fn long_names(n: &Node) -> usize {
+    let mut bytes = 0_usize;
+    walk_with_masks(n, &mut |n| {
+        if let Some(name) = n.name.as_deref().filter(|name| name.len() > SHORT_TEXT) {
+            bytes = bytes.saturating_add(name.len());
+        }
+    });
+    bytes
+}
+
+/// Each name in `n` that [`long_names`] counts becomes what `short` gives for it.
+fn shorten_names(n: &mut Node, short: &mut dyn FnMut(&str) -> String) {
+    if let Some(name) = n.name.as_mut().filter(|name| name.len() > SHORT_TEXT) {
+        *name = short(name);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        shorten_names(Arc::make_mut(&mut mask.art), short);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        shorten_names(Arc::make_mut(c), short);
+    }
+}
+
 /// An empty group with all that `n` has but its art, which isn't copied.
 pub(super) fn emptied(n: &Node) -> Node {
     Node {
@@ -280,13 +329,16 @@ impl Region {
 /// The anchors and mesh points that art holds, which a copy of it copies: those of its paths and of
 /// the frames and paths its type is in or on, which the writer charges ([`Writer::take_art`]), those of
 /// its meshes, envelopes, blend spines and text wraps, which it doesn't, the size of its type
-/// ([`type_size`]), and all of those of its opacity masks' art. Art that is charged more than `most`
-/// ([`Self::written`]), or that holds more than `all` ([`Self::made`]), isn't counted further. The
-/// paths of the objects `unshown` are copied too, but they are cut away before they are charged.
+/// ([`type_size`]) with the lines of its gradients ([`paint_lines`]), and all of those of its opacity
+/// masks' art. Art that is charged more than `most` ([`Self::written`]), or that holds more than `all`
+/// ([`Self::made`]), isn't counted further. The paths of the objects `unshown` are copied too, but they
+/// are cut away before they are charged.
 struct Held<'a> {
     charged: usize,
     other: usize,
     typed: usize,
+    /// Whether the objects counted are members of a compound path, which paints them instead.
+    members: bool,
     /// Whether it holds an image with a long text ([`link_text`], [`swatch_name`]), which the writer
     /// counts as made with the image ([`Writer::image_text_made`]). A link has one with `links` only.
     texts: bool,
@@ -298,7 +350,7 @@ struct Held<'a> {
 
 impl Held<'_> {
     fn new(most: usize, all: usize) -> Self {
-        Self { charged: 0, other: 0, typed: 0, texts: false, links: false, most, all, unshown: None }
+        Self { charged: 0, other: 0, typed: 0, members: false, texts: false, links: false, most, all, unshown: None }
     }
 
     /// The anchors, mesh points and bytes of type counted, charged or not.
@@ -306,7 +358,7 @@ impl Held<'_> {
         self.charged.saturating_add(self.other).saturating_add(self.typed)
     }
 
-    /// What a copy written with its type as type is charged.
+    /// What a copy written with its type as type is charged, the lines of its gradients included.
     fn written(&self) -> usize {
         self.charged.saturating_add(self.typed)
     }
@@ -361,9 +413,14 @@ impl Held<'_> {
         };
         self.charged = self.charged.saturating_add(charged);
         self.other = self.other.saturating_add(other);
+        if !self.done() && !self.members {
+            self.typed = self.typed.saturating_add(paint_lines(n));
+        }
+        let members = std::mem::replace(&mut self.members, matches!(n.kind, NodeKind::Compound { .. }));
         for c in n.children().into_iter().flatten() {
             self.node(c);
         }
+        self.members = members;
     }
 }
 
@@ -509,22 +566,91 @@ impl Writer<'_> {
         true
     }
 
-    /// Whether an object or a layer named `name` is written with it. The document's own always is, and
-    /// so is one in a definition, except in one repeat of a pattern, which holds copies of its art. In a
-    /// copy of art the names count toward [`MAX_COPIED_NAMES`], those in art that is taken out again
-    /// too, because their ids are kept. An object whose name doesn't fit is written without it, with a
-    /// warning, and doesn't count as left out.
-    pub(super) fn name_in_room(&mut self, name: &str) -> bool {
-        if self.copied == 0 {
-            return true;
+    /// The name that an object or a layer named `name` is written with, which is the one `name` stands
+    /// for in a copy ([`Self::art_to_copy`]), or `None` when it is written without one. An object in a
+    /// copy of symbol, brush or pattern art counts its name toward [`MAX_COPIED_NAMES`], in art that is
+    /// taken out again too, because its id is kept. Elsewhere, a definition included, a name is written
+    /// as often as objects of the document have it ([`Self::own_names`]) and counts after that: the
+    /// copies that effects, repeats and blends make have the names of the document's objects. An object
+    /// whose name doesn't fit is written without it, with a warning, and doesn't count as left out.
+    /// A synthetic layer's name is resolved without using any room.
+    pub(super) fn name_in_room<'n>(&mut self, name: &'n str, synthetic: bool) -> Option<Cow<'n, str>> {
+        let long = self.short_names.get(name).cloned();
+        let whole = long.as_deref().unwrap_or(name);
+        if !synthetic && (self.copied > 0 || !self.take_own_name(whole)) {
+            let names = self.copied_names.saturating_add(whole.len());
+            if names > self.max_copied_names {
+                self.warn(OBJECT_LIMIT);
+                return None;
+            }
+            self.copied_names = names;
         }
-        let names = self.copied_names.saturating_add(name.len());
-        if names > self.max_copied_names {
-            self.warn(OBJECT_LIMIT);
-            return false;
-        }
-        self.copied_names = names;
+        Some(long.map_or(Cow::Borrowed(name), |long| Cow::Owned(long.to_string())))
+    }
+
+    /// Whether one of the document's objects named `name` is still to be written, which then is.
+    fn take_own_name(&mut self, name: &str) -> bool {
+        let place = self.art_place();
+        let Some((&own, _)) = self.own_names.get_key_value(name) else { return false };
+        let Some(left) = self.own_names.get_mut(name).and_then(|l| l.get_mut(place)).filter(|left| **left > 0) else { return false };
+        *left -= 1;
+        self.name_order.push((own, place));
         true
+    }
+
+    /// The names written since `names` were ([`Self::name_order`]) are in art that is taken out again.
+    pub(super) fn names_back(&mut self, names: usize) {
+        for (name, place) in self.name_order.drain(names.min(self.name_order.len())..) {
+            if let Some(left) = self.own_names.get_mut(name).and_then(|l| l.get_mut(place)) {
+                *left += 1;
+            }
+        }
+    }
+
+    /// `art`, of a symbol or a pattern, as copies are made of it: a short name stands for each long one
+    /// ([`Self::short_names`]), which [`Self::name_in_room`] gives back where it is written. Each copy
+    /// holds the names of its art in memory, whether or not there is room to write them.
+    pub(super) fn art_to_copy(&mut self, art: &Arc<Node>) -> Arc<Node> {
+        let key = Arc::as_ptr(art);
+        if let Some((_, short)) = self.copied_art.get(&key) {
+            return short.clone();
+        }
+        let mut short = art.clone();
+        if long_names(art) > 0 {
+            shorten_names(Arc::make_mut(&mut short), &mut |name| self.short_name(name));
+        }
+        self.copied_art.insert(key, (art.clone(), short.clone()));
+        short
+    }
+
+    /// [`Self::art_to_copy`] for the art of `brush`: `None` when it has no long names.
+    pub(super) fn brush_to_copy(&mut self, brush: &Brush) -> Option<Rc<Brush>> {
+        if let Some(short) = self.copied_brushes.get(&brush.name) {
+            return short.clone();
+        }
+        let long = brush.art().into_iter().any(|n| long_names(n) > 0);
+        let short = long.then(|| {
+            let mut short = brush.clone();
+            for n in short.art_mut() {
+                shorten_names(n, &mut |name| self.short_name(name));
+            }
+            Rc::new(short)
+        });
+        self.copied_brushes.insert(brush.name.clone(), short.clone());
+        short
+    }
+
+    /// A short name to stand for `name`, which no object of the document has.
+    fn short_name(&mut self, name: &str) -> String {
+        let taken = |short: &String| self.short_names.contains_key(short) || self.own_names.contains_key(short.as_str());
+        let mut number = self.short_names.len();
+        let mut short = format!("\u{1}{number}");
+        while taken(&short) {
+            number += 1;
+            short = format!("\u{1}{number}");
+        }
+        self.short_names.insert(short.clone(), name.into());
+        short
     }
 
     /// The room for the texts of a live instance ([`long_text`]): any in the document's own art, and in
@@ -570,10 +696,14 @@ impl Writer<'_> {
         if written { text } else { 0 }
     }
 
-    /// [`Self::paint_text`] of the `fill` and the `stroke` of one path.
+    /// What the `fill` and the `stroke` of one path count beside its anchors in a copy of art:
+    /// [`Self::paint_text`], and the lines that place their gradients ([`gradient_lines`]).
     pub(super) fn look_text(&self, fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>) -> usize {
-        let fill = fill.map_or(0, |f| self.paint_text(&f.paint));
-        fill.saturating_add(stroke.map_or(0, |s| self.paint_text(&s.paint)))
+        if self.copied == 0 {
+            return 0;
+        }
+        let of = |paint: &Paint| self.paint_text(paint).saturating_add(gradient_lines(paint, None));
+        fill.map_or(0, |f| of(&f.paint)).saturating_add(stroke.map_or(0, |s| of(&s.paint)))
     }
 
     /// The room for anchors of copies ([`Self::copied_anchor_room`]) once a copy of more anchors is no

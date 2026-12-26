@@ -1958,8 +1958,8 @@ fn transform_moves(fx: &[&Effect]) -> Option<Vec<serde_json::Value>> {
 
 /// Type `n` in each place that Transform effects that only move ([`transform_moves`]) copy its
 /// glyph outlines to: `n` moved there, the original's place first, with the copies there is room for
-/// ([`vectorcraft_doc::live::copies_fit`]), each of the anchors of `n`'s frame or path. `None` for
-/// other objects; for type that is hidden, in perspective, has effects, transparency, an opacity
+/// ([`vectorcraft_doc::live::copies_fit`]), each of the anchors of `n`'s frame or path and the size of
+/// its text ([`vectorcraft_doc::live::own_anchors`]). `None` for other objects; for type that is hidden, in perspective, has effects, transparency, an opacity
 /// mask or fills and strokes of its own (beyond its characters'), has characters painted with a
 /// gradient or pattern, underlined or struck through, has character strokes and is scaled or sheared, holds inline
 /// graphics or has no glyphs; when the effects would stop copies of its outlines early

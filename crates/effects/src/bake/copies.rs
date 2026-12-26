@@ -9,7 +9,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use vectorcraft_doc::live::{is_drawn_live, own_anchors, replaces_instance, with_copy_room, without_copies};
+use vectorcraft_color::{GradientKind, Paint};
+use vectorcraft_doc::live::{
+    gradient_lines, is_drawn_live, own_anchors, paint_lines, path_gradient_boxes, replaces_instance, unpainted_lines, with_copy_room,
+    without_copies,
+};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
@@ -17,8 +21,8 @@ use super::{
     DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
     needs_own_bake,
 };
-use crate::group::{has_plain_group_paint, paints};
-use crate::reshape::{geometry_makes_copies, is_drawn_image};
+use crate::group::{has_plain_group_paint, member_shapes, paints};
+use crate::reshape::{clip_bounds, geometry_makes_copies, is_drawn_image};
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
 /// tried until the document is baked again ([`bake_copies_again`]).
@@ -27,7 +31,8 @@ const REFUSED_LIMITS: usize = 2;
 /// What baking did with the copies of art ([`with_copied_anchor_limit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BakedCopies {
-    /// The anchors that the copies hold, but for those in the art that takes the place of a symbol
+    /// The anchors that the copies hold, with the text of their type and the lines of their gradients
+    /// ([`vectorcraft_doc::live::own_anchors`]), but for those in the art that takes the place of a symbol
     /// instance. That art keeps the instance's id, so a writer can count it as it writes it.
     pub anchors: usize,
     /// Whether an object was baked without its copies, in any of the bakes ([`bake_copies_again`]).
@@ -212,46 +217,72 @@ impl Spent {
 }
 
 /// The anchors that `n`, art of `doc`, holds once a writer has evaluated the live objects left in it,
-/// such as those in its opacity masks: type in an envelope and a placed document hold none before. A
-/// gradient mesh stays one. Each fill and stroke that a group such as a blend's step has of its own
-/// ([`has_plain_group_paint`]) counts as many again as the shapes it paints hold: a writer makes art in
-/// the shape of the group's members of it ([`crate::group::member_shapes`]). Opacity masks, the paint
-/// that groups among the members have of their own and what a clip group shows inside its clipping path
-/// are not part of those shapes. The copies that those live objects make are left out, as the writer
-/// counts them when it evaluates the objects, and so is the art in place of the symbol instances with
-/// the ids `instances`. Art that holds more than `most` isn't counted further.
+/// such as those in its opacity masks: a placed document holds none before. The text of its type and the
+/// lines of its gradients count as anchors ([`own_anchors`]). A gradient mesh stays one. Each fill and
+/// stroke that a group such as a blend's step has of its own ([`has_plain_group_paint`]) counts as many
+/// again as the shapes it paints hold, and the lines of its gradient once for each shape: a writer makes
+/// art in the shape of the group's members of it ([`crate::group::member_shapes`]). Opacity masks, the
+/// paint that groups among the members have of their own and what a clip group shows inside its clipping
+/// path are not part of those shapes. The copies that those live objects make are left out, as the writer
+/// counts them when it evaluates the objects, and so is the art in place of the symbol instances with the
+/// ids `instances`. Art that holds more than `most` isn't counted further.
 pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize) -> usize {
-    /// Adds the anchors of `n` to `total`. The anchors of the shape that a group around `n` paints of
-    /// it are given back.
-    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) -> usize {
+    /// Adds the anchors of `n` to `total`. The anchors of the shapes that a group around `n` paints of
+    /// it, and how many shapes those are, are given back.
+    fn add(doc: &Document, n: &Node, instances: &HashSet<NodeId>, most: usize, total: &mut usize) -> (usize, usize) {
         if *total > most {
-            return 0;
+            return (0, 0);
         }
         if let Some(m) = n.extras().mask.as_deref() {
             add(doc, &m.art, instances, most, total);
         }
         if replaces_instance(n, instances) {
-            return 0;
+            return (0, 0);
         }
         let live = is_drawn_live(n) && !matches!(n.kind, NodeKind::Mesh(_));
         let evaluated = live.then(|| without_copies(|| crate::live::expand_live_deep(Some(doc), n)));
         let art = evaluated.as_ref().unwrap_or(n);
         let own = own_anchors(art);
         *total = total.saturating_add(own);
-        let (mut shape, clips) = (own, art.clips());
+        // A shape painted anew holds none of the lines of the gradients of what it is the shape of.
+        let (mut shape, clips) = (own.saturating_sub(paint_lines(art)), art.clips());
+        // A path, a compound path with its members, a compound shape and type are one shape each.
+        let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
+        let mut shapes = usize::from(whole);
         for (i, c) in art.children().into_iter().flatten().enumerate() {
-            let member = add(doc, c, instances, most, total);
+            let before = *total;
+            let (member, members) = add(doc, c, instances, most, total);
+            *total = before.max(total.saturating_sub(unpainted_lines(art, c)));
             // A clip group's shape is that of its clipping path, its first member.
             if !clips || i == 0 {
                 shape = shape.saturating_add(member);
+                if !whole {
+                    shapes = shapes.saturating_add(members);
+                }
             }
         }
-        if has_plain_group_paint(art) {
-            let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
-            *total = total.saturating_add(rows.saturating_mul(shape));
+        if *total <= most && has_plain_group_paint(art) {
+            // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
+            // that cross the shape.
+            let mut geometry = None;
+            for row in art.appearance.items.iter().filter(|i| paints(i)) {
+                let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
+                    let (bounds, members) = geometry.get_or_insert_with(|| without_copies(|| (clip_bounds(art), member_shapes(Some(doc), art))));
+                    members.iter().fold(0usize, |sum, (path, _)| {
+                        let place = path_gradient_boxes(row, &path.to_bezpath(), *bounds);
+                        sum.saturating_add(gradient_lines(row.paint(), Some(place)))
+                    })
+                } else {
+                    gradient_lines(row.paint(), None).saturating_mul(shapes)
+                };
+                *total = total.saturating_add(shape).saturating_add(lines);
+                if *total > most {
+                    break;
+                }
+            }
         }
         let unpainted = !n.visible || n.is_guide() || n.extras().drawn_instance || is_drawn_image(n);
-        if unpainted { 0 } else { shape }
+        if unpainted { (0, 0) } else { (shape, shapes) }
     }
     let mut total = 0;
     add(doc, n, instances, most, &mut total);

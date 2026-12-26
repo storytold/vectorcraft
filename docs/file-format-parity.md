@@ -334,18 +334,20 @@ private editing data. VectorCraft:
   English letter, three for most Japanese characters) counts as an anchor, and type written as its outlines counts by
   their anchors. So does each byte past the first 64 of the name of a spot, global or gradient swatch or of a graphic
   style on an object in a copy, of a linked image's path and folder, and of the symbol's name and the changes of a
-  symbol instance. Copies past that are left out with a warning. A copy of a symbol's art, for an instance or an inline
-  graphic, is left out whole, with any type and images in it, and so is type written as its outlines with its inline
-  graphics. The pieces of a brush and the tiles of a pattern are left out object by object. A symbol instance in a copy
+  symbol instance. So does each stop past the second of a linear or conic gradient, up to 256 stops, on the fill or
+  stroke of an object in a copy. Copies past that are left out with a warning. A copy of a symbol's art, for an
+  instance or an inline graphic, is left out whole, with any type and images in it, and so is type written as its
+  outlines with its inline graphics. The pieces of a brush and the tiles of a pattern are left out object by object. A symbol instance in a copy
   whose name and changes don't fit is written as its art. The names of the objects and layers in copies hold up to
   4,000,000 bytes in all: past that, the objects are written without their names, with a warning, and the layers are
   named Layer.
   The copies that a Transform effect, a repeat, a Repeater or a blend makes count toward the 4,000,000 anchors too, by
-  the paths they are written as: warped type, placed documents and meshes in a repeat included. Copies of type that is
-  written as text count only the anchors of its frame or path, and the names of the objects in these copies don't
-  count. In a copy of the art of a symbol, a brush or a pattern, the text and the names count as the rest of that art
-  does. An object whose copies don't fit is written without them: a blend as its key objects, and repeated art once.
-  In a copy of a symbol's art, it is left out with that copy. Later objects keep the room that is left.
+  the paths they are written as: warped type, placed documents and meshes in a repeat included. The text of type and the
+  stops of gradients in these copies count as they do in a copy of a symbol's art, and so do the names of the objects,
+  as those of the art of a placed document do: a name counts each time it is written after as many times as objects of
+  the document have it, whichever of them are written first. An object whose copies don't fit is written without
+  them: a blend as its key objects, and repeated art once. In a copy of a symbol's art, it is left out with that copy.
+  Later objects keep the room that is left.
   Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.

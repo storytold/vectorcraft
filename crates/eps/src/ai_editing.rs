@@ -290,8 +290,8 @@
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
-//! Transform effects, repeats and blends make past 4,000,000 anchors and bytes of text in all, and the
-//! names of the objects in copies of the art of symbols, brushes and patterns past 4,000,000 bytes in all.
+//! Transform effects, repeats and blends make past 4,000,000 anchors, bytes of text and gradient stops
+//! in all, and the names of the objects in those copies past 4,000,000 bytes in all.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
@@ -587,6 +587,9 @@ fn export_held_inner(
     let links = writer::style_links(&unbaked);
     // The meshes the document holds, before baking copies them.
     let own_meshes = writer::own_meshes(&unbaked);
+    // The names of its objects, before baking copies them too.
+    let brushes = vectorcraft_brush::library(&unbaked);
+    let own_names = writer::own_names(&unbaked, &brushes);
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -632,6 +635,7 @@ fn export_held_inner(
     w.hidden_moved = hidden_moved;
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
+    w.own_names = own_names;
     w.instances = instances;
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;

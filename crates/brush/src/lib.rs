@@ -30,6 +30,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
 pub use serde_json;
+pub use vectorcraft_doc::live::type_size;
 
 /// Key of the brush library in `Document::unknown`.
 pub const DOC_KEY: &str = "brushes";
@@ -1592,20 +1593,23 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
-/// The size of type `t` beside the anchors of paths, for a limit on copies: a byte of its text and of
-/// its ruby readings counts as an anchor, and a run without text as one byte.
-pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
-    let runs = t.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len().max(1)));
-    t.ruby.iter().fold(runs, |n, r| n.saturating_add(r.text.len()))
-}
-
 /// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
 /// no more than `left` objects, anchors and bytes of type ([`type_size`]): the pieces come off it as
 /// they are made, and none is made once it is 0. The last piece can hold more than was left.
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+    pieces_in_room(doc, brush, bp, stroke, warp::Room::Size(left))
+}
+
+/// [`stroke_pieces_within`] for a caller that counts the lines placing the gradients of the pieces too
+/// ([`vectorcraft_doc::live::paint_lines`]): they come off `left` with the anchors.
+pub fn stroke_pieces_within_lines(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+    pieces_in_room(doc, brush, bp, stroke, warp::Room::SizeWithLines(left))
+}
+
+/// [`stroke_pieces`] of `brush` as far as there is `room` for them.
+fn pieces_in_room(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, mut room: warp::Room<'_>) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    let mut room = warp::Room::Size(left);
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
@@ -1760,7 +1764,7 @@ fn stroke_pieces_at(
     }
     match room {
         warp::Room::Objects { known, .. } => leave_out_brushed(doc, &mut out, known),
-        warp::Room::All | warp::Room::Size(_) => leave_out_brushed(doc, &mut out, &mut Known::new()),
+        warp::Room::All | warp::Room::Size(_) | warp::Room::SizeWithLines(_) => leave_out_brushed(doc, &mut out, &mut Known::new()),
     }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
     if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {

@@ -160,7 +160,7 @@ impl Writer<'_> {
         }
         // In a symbol's art, corners are written in the space an image's matrix is written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
-        let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
+        let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.art_place())).is_some_and(|left| *left > 0);
         let own = if first { 1 } else { patch_objects(m) };
         // Without room for the mesh's own objects, or for one anchor of a region, it is left out
         // ([`Self::write_mesh`]) before its corners are measured and a region is cut for it. A mesh none
@@ -183,11 +183,12 @@ impl Writer<'_> {
         Some(MeshArt { region, objects, anchors, first, record })
     }
 
-    /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`]: 0 on the
-    /// layers, 2 in a symbol's definition (an instance baked into art on a layer keeps the ids of
-    /// its symbol's objects), and 1 more in the drawn look of an object with an art style, which is
-    /// written beside the object.
-    fn mesh_place(&self) -> usize {
+    /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`] and
+    /// [`Writer::own_names`]: 0 on the layers and in the definition of a pattern or a brush, 2 in a
+    /// symbol's definition (an instance baked into art on a layer keeps the ids of its symbol's
+    /// objects), and 1 more in the drawn look of an object with an art style, which is written beside
+    /// the object.
+    pub(super) fn art_place(&self) -> usize {
         2 * usize::from(self.in_symbol) + usize::from(self.in_look)
     }
 
@@ -255,7 +256,7 @@ impl Writer<'_> {
         }
         // Built whenever there is room ([`Self::mesh_art`]).
         let record = record?;
-        let place = self.mesh_place();
+        let place = self.art_place();
         if first && let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
             *left = left.saturating_sub(1);
             self.mesh_order.push((id, place));
@@ -294,7 +295,7 @@ pub(super) fn patch_objects(m: &GradientMesh) -> usize {
 }
 
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
-/// included, by id, in each place one is written ([`Writer::mesh_place`]).
+/// included, by id, in each place one is written ([`Writer::art_place`]).
 pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 4]> {
     let mut own = HashMap::new();
     let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, 2)));
