@@ -24,7 +24,9 @@
 //!   (`layer.showAll`); Alt-click a lock does the same with `layer.lockOthers` and
 //!   `layer.unlockAll`. Ctrl/Cmd+Alt-click an eye switches the other layers to Outline and the
 //!   row's layer to Preview (`layer.outlineOthers`), or switches every layer to Preview when the
-//!   others are in Outline (`layer.previewAll`).
+//!   others are in Outline (`layer.previewAll`). The eye cell of a hidden row is blank and still takes
+//!   clicks. While the rows have the keys, Ctrl/Cmd+Shift+2 (`LOCK_KEY`) locks or unlocks the
+//!   highlighted rows in one undo step.
 //! - A ruler guide's row selects the guide (`guide.select`) and leaves no row highlighted, so
 //!   Delete then deletes the guide; dragged onto another layer's row the guide goes there
 //!   (`guide.setLayer`), and onto the trash it is deleted (`guide.remove`).
@@ -59,6 +61,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft::keymap::{Chord, Key, Mods};
 use craft::layers::ui::filter::{FilterBy, LayerFilter};
 use craft::layers::ui::options::LayersSettings;
 use craft::layers::ui::panel::{Groups, LayerRowLook, LayersFooter, LayersPanel};
@@ -66,7 +69,7 @@ use craft::layers::ui::thumbs::ThumbContents;
 use craft::layers::ui::tree::LayerRowKey;
 use craft::ui::contract::{Bind, PlainData, Tracked};
 use craft::ui::list::{ThumbPoints, ThumbSize};
-use egui::{Color32, Ui};
+use egui::{Color32, Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
@@ -92,6 +95,16 @@ pub(crate) use rows::end_removed_sweep;
 #[cfg(test)]
 pub(crate) use thumbs::layer_thumbnails;
 pub(crate) use thumbs::{NodeThumb, NodeThumbs, forget, link_thumbnails, node_arc, retain_open, thumb_options};
+
+/// The key that locks and unlocks rows while the rows have the keys, VectorCraft's own choice: every highlighted row the
+/// panel lists takes the new state of the row with the focus ring, and a row outside the highlighted ones changes alone.
+/// No default shortcut uses it, and a command the user gives it to has it instead ([`lock_key`]).
+pub(crate) const LOCK_KEY: Chord = Chord::new(Mods { cmd: true, ctrl: false, alt: false, shift: true }, Key::Num2);
+
+/// [`LOCK_KEY`], unless a command has it in the shortcut set in use: the rows would take the press from the command.
+fn lock_key(ctx: &Context) -> Option<Chord> {
+    (!crate::shortcuts::is_shortcut(ctx, LOCK_KEY)).then_some(LOCK_KEY)
+}
 
 /// Layers panel options (≡ › Panel Options…), kept with the UI state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, PlainData)]
@@ -288,6 +301,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .filter_types([FilterBy::Objects])
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
+        .hidden_eye_box(false)
         // No row lists its object's effects: the Appearance panel lists and edits them.
         .effects_parts(false)
         .blend_rows(false)
@@ -307,6 +321,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .footer(LayersFooter::Host(Box::new(|ui| controls::footer(&tree, ui, &mut footer))))
         // Revert keeps the UID but replaces the drawing that the row edits belonged to.
         .document((uid, st.reverts));
+    // The lock cells are no focus stops: this key locks and unlocks rows from the keyboard.
+    if let Some(key) = lock_key(ui.ctx()) {
+        panel = panel.lock_key(key);
+    }
     if let Some(id) = reveal {
         panel = panel.reveal(RowId::Node(id), Groups::Open);
     }
@@ -529,6 +547,8 @@ fn listed_when_opened(tree: &DocLayers<'_>, filter: &LayerFilter, id: NodeId) ->
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_columns;
 #[cfg(test)]
 mod tests_drop;
 #[cfg(test)]

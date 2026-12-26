@@ -35,6 +35,8 @@ pub(crate) const MAX_DEPTH: u32 = 50;
 pub(crate) const MAX_STATES: usize = 65_536;
 /// The interpreter's limit on saved graphics states.
 const MAX_INTERPRETER_SAVED_STATES: usize = 4_096;
+/// The interpreter's limit on forms drawn within forms on a page.
+const MAX_INTERPRETER_NESTED_PAINTS: usize = 50_000;
 /// The most content operators walked per page (a guard against forms drawn within each other
 /// many times over): the art past it can't be told apart by group. A drawing of a million paths
 /// takes a few million; the walk reads about 15 million a second, twice as fast as the
@@ -62,6 +64,12 @@ const MAX_INKS: usize = 4096;
 const MAX_NESTED_IMAGE_NOTES: usize = 1 << 17;
 /// The most changes of ink noted per page in the paths, and in the text (24 bytes each).
 const MAX_INK_CHANGES: usize = 2_000_000;
+/// The most painted paths per page whose see-through text before them is noted (24 bytes each), and
+/// the most stretches of paths the interpreter may not draw. On a page with more of the first, all
+/// of the text is told as one.
+const MAX_SEE_THROUGH_RUNS: usize = 2_000_000;
+/// The most stretches of see-through text compared for each glyph.
+const MAX_RUNS_COMPARED: usize = 64;
 /// The deepest layers nest in the configuration's `/Order`.
 pub(crate) const MAX_NESTING: usize = 32;
 
@@ -469,8 +477,16 @@ pub(crate) struct Scan<'p> {
     /// and last the text after them all: one more entry than `paints`.
     pub texts: Vec<TextOverprint>,
     /// The see-through, blended and masked text before each of [`Self::paints`], counted as
-    /// [`Self::texts`] is. Told only where there is some.
-    see_through_text: Changes<SeeThroughText>,
+    /// [`Self::texts`] is, in order. Told only where there is some. Empty when it isn't told for
+    /// each path: [`Self::page_see_through_text`] then stands for all of it.
+    see_through_text: Vec<SeeThroughRun>,
+    /// The see-through, blended and masked text of the whole page, as if no path were painted
+    /// between it.
+    page_see_through_text: SeeThroughText,
+    /// The paths of [`Self::paints`] the interpreter may not draw, in order.
+    doubtful: Vec<Doubtful>,
+    /// How many of those the interpreter doesn't draw ([`Self::match_see_through_text`]).
+    missing: usize,
     /// Something on the page overprints (when nothing does, the overprint flags in `paints` and
     /// `texts` aren't read).
     pub overprints: bool,
@@ -656,9 +672,98 @@ fn nested_image_note(mixed: bool, other: bool) -> Option<&'static str> {
 }
 
 impl Scan<'_> {
-    /// The see-through, blended or masked text before the `k`-th path.
+    /// The see-through, blended or masked text before the `k`-th path the interpreter draws
+    /// ([`Self::match_see_through_text`]). When it can be the text before several of the walk's
+    /// paths, what holds for each of them, or for all of the page's when they are more than
+    /// [`MAX_RUNS_COMPARED`].
     pub fn see_through_text(&self, k: usize) -> SeeThroughText {
-        self.see_through_text.at(k)
+        // The path it is before is the walk's `k`-th and as many more as the interpreter left out
+        // before it: at most `missing`, and at least those no path after it can make up for. So the
+        // walk is sure of at most `k` paths before it, and of at least `k` less those in doubt that
+        // are drawn.
+        let drawn = self.doubted().saturating_sub(self.missing);
+        let from = self.see_through_text.partition_point(|r| r.before < k || self.certain_before(r.before) < k.saturating_sub(drawn));
+        let to = self.see_through_text.partition_point(|r| r.before <= k.saturating_add(self.missing) && self.certain_before(r.before) <= k);
+        let runs = self.see_through_text.get(from..to).unwrap_or_default();
+        if self.see_through_text.is_empty() || runs.len() > MAX_RUNS_COMPARED {
+            return self.page_see_through_text;
+        }
+        // Text with only paths in doubt between may all be shown before the same path; text on both
+        // sides of any other path isn't.
+        let mut told: Option<SeeThroughText> = None;
+        let mut together: Option<(SeeThroughText, usize, usize)> = None;
+        for r in runs {
+            let certain = self.certain_before(r.before);
+            let text = match together {
+                Some((text, object, at)) if at == certain => text.and(r.text, object == r.object),
+                Some((text, ..)) => {
+                    told = Some(told.map_or(text, |t| t.or(text)));
+                    r.text
+                }
+                None => r.text,
+            };
+            together = Some((text, r.object, certain));
+        }
+        match (told, together) {
+            (Some(told), Some((text, ..))) => told.or(text),
+            (_, Some((text, ..))) => text,
+            _ => SeeThroughText::default(),
+        }
+    }
+
+    /// The interpreter may not draw the `k`-th path ([`Self::doubtful`]), one after those before.
+    fn doubt(&mut self, k: usize) {
+        let before = self.doubted();
+        let full = self.doubtful.len() >= max_see_through_runs();
+        match self.doubtful.last_mut() {
+            // With no room for more, the paths between are in doubt as well.
+            Some(d) if full || k <= d.last.saturating_add(1) => d.last = k,
+            _ => self.doubtful.push(Doubtful { first: k, last: k, before }),
+        }
+    }
+
+    /// How many paths the interpreter may not draw.
+    fn doubted(&self) -> usize {
+        self.doubtful.last().map_or(0, |d| d.before + d.count())
+    }
+
+    /// How many of the paths before the walk's `k`-th the interpreter draws for certain.
+    fn certain_before(&self, k: usize) -> usize {
+        let n = self.doubtful.partition_point(|d| d.first < k);
+        let doubted = n.checked_sub(1).and_then(|i| self.doubtful.get(i)).map_or(0, |d| d.before + d.count().min(k - d.first));
+        k.saturating_sub(doubted)
+    }
+
+    /// Does [`Self::see_through_text`] depend on which path the text is before?
+    pub fn see_through_text_varies(&self) -> bool {
+        self.see_through_text.iter().any(|r| r.text != self.page_see_through_text)
+    }
+
+    /// The interpreter draws `drawn` paths on the page (`None`: that isn't known). When it leaves
+    /// out some of the walk's, they are among those in doubt ([`Self::doubtful`]), and
+    /// [`Self::see_through_text`] is told from that. When these don't account for the count, all of
+    /// the page's text is told as one.
+    pub fn match_see_through_text(&mut self, drawn: Option<usize>) {
+        let missing = drawn.and_then(|n| self.paints.len().checked_sub(n));
+        if missing == Some(0) {
+            return;
+        }
+        let Some(missing) = missing.filter(|n| *n <= self.doubted()) else {
+            self.see_through_text = Vec::new();
+            return;
+        };
+        self.missing = missing;
+        // Text before a path in doubt or right after it may be shown with opaque text of another
+        // text object, filled or not, on the other side of that path.
+        for d in &self.doubtful {
+            let last = d.last.saturating_add(1);
+            let shown = self.texts.get(d.first..=last).unwrap_or_default().iter().filter(|t| **t != TextOverprint::None).count();
+            if shown > 1 {
+                let from = self.see_through_text.partition_point(|r| r.before < d.first);
+                let near = self.see_through_text.iter_mut().skip(from).take_while(|r| r.before <= last);
+                near.for_each(|r| (r.text.with_opaque, r.text.filled) = (false, true));
+            }
+        }
     }
 
     /// The colorant names of the ink the walk found `at` painted in: a path's, or the fills' (the
@@ -789,6 +894,64 @@ pub(crate) struct SeeThroughText {
     pub fill_stroke: bool,
     /// Some of it is stroked and not filled (`Tr` 1 or 5).
     pub stroke_only: bool,
+    /// Filled text, opaque or not, is shown with it, or it is filled itself.
+    filled: bool,
+}
+
+impl SeeThroughText {
+    /// This text and that shown after it, `next`, which is of the text object of the last of this
+    /// (`same_object`) or not.
+    fn and(self, next: Self, same_object: bool) -> Self {
+        Self {
+            knockout: if self.knockout == next.knockout { next.knockout } else { TextKnockout::Mixed },
+            one_object: self.one_object && next.one_object && same_object,
+            with_opaque: self.with_opaque && next.with_opaque,
+            fill_stroke: self.fill_stroke || next.fill_stroke,
+            stroke_only: self.stroke_only || next.stroke_only,
+            filled: self.filled || next.filled,
+        }
+    }
+
+    /// What holds whichever of this text and `other` is shown. Text that is only stroked, with no
+    /// filled text before the same path that its strokes could be taken for the strokes of, leaves
+    /// the other as it is.
+    fn or(self, other: Self) -> Self {
+        let mixed = |t: Self| t.stroke_only && t.filled;
+        Self {
+            knockout: if self.knockout == other.knockout { other.knockout } else { TextKnockout::Mixed },
+            one_object: self.one_object && other.one_object,
+            with_opaque: self.with_opaque && other.with_opaque,
+            fill_stroke: self.fill_stroke || other.fill_stroke,
+            stroke_only: mixed(self) || mixed(other) || (self.stroke_only && other.stroke_only),
+            filled: self.filled || other.filled,
+        }
+    }
+}
+
+/// The see-through, blended or masked text shown between two painted paths.
+struct SeeThroughRun {
+    /// The index in [`Scan::paints`] of the path after it.
+    before: usize,
+    text: SeeThroughText,
+    /// The text object of the last of it.
+    object: usize,
+}
+
+/// Painted paths, one after another, that the interpreter may not draw: those of a form that it may
+/// skip ([`Walker::draws_forms`]), the fills of shadings, which it may not be able to read, and
+/// those drawn where it may not have kept the graphics state.
+struct Doubtful {
+    /// The indices in [`Scan::paints`] of the first and of the last of them.
+    first: usize,
+    last: usize,
+    /// How many paths in doubt are before them.
+    before: usize,
+}
+
+impl Doubtful {
+    fn count(&self) -> usize {
+        self.last - self.first + 1
+    }
 }
 
 /// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
@@ -816,6 +979,11 @@ struct State<'p> {
     frames: usize,
     /// The current transformation matrix.
     ctm: Affine,
+    /// A box in the page's user space that holds all the clips set leave of it (`None`: no clip is
+    /// set).
+    clip: Option<Rect>,
+    /// The clips may leave less than that box.
+    clip_rough: bool,
     images: ImageState<'p>,
 }
 
@@ -991,6 +1159,26 @@ struct BuiltPath {
     closed: bool,
     /// A subpath before the last is drawn by a stroke whatever its caps.
     drawn: bool,
+    extent: Extent,
+    /// The extent of the path that ended last.
+    ended: Extent,
+}
+
+/// What a path covers, in user space.
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    /// Holds all the path's points, those of its curves' control points included (`None`: the path
+    /// is empty).
+    bounds: Option<Rect>,
+    /// The path is one `re`, which covers all of `bounds`.
+    rect: bool,
+}
+
+impl Extent {
+    fn add(&mut self, point: kurbo::Point) {
+        self.bounds = Some(self.bounds.map_or(Rect::from_points(point, point), |b| b.union_pt(point)));
+        self.rect = false;
+    }
 }
 
 impl BuiltPath {
@@ -1006,9 +1194,11 @@ impl BuiltPath {
             }
             TypedInstruction::RectPath(r) => {
                 let (x, y) = (r.0.as_f64(), r.1.as_f64());
+                let first = self.extent.bounds.is_none();
                 self.begin(point(x, y));
                 self.segment([point(x + r.2.as_f64(), y + r.3.as_f64())]);
                 self.close();
+                self.extent.rect = first;
                 return false;
             }
             TypedInstruction::LineTo(l) => {
@@ -1045,7 +1235,7 @@ impl BuiltPath {
             _ => return false,
         };
         // The path ends here. `begun` is [`path_paint`]'s to end.
-        let path = std::mem::replace(self, Self { begun: self.begun, ..Self::default() });
+        let path = std::mem::replace(self, Self { begun: self.begun, ended: self.extent, ..Self::default() });
         strokes && path.start.is_some() && (round || path.drawn || path.last_drawn())
     }
 
@@ -1058,6 +1248,7 @@ impl BuiltPath {
     fn begin(&mut self, start: kurbo::Point) {
         self.drawn |= self.last_drawn();
         (self.start, self.built, self.leaves, self.closed) = (Some(start), false, false, false);
+        self.extent.add(start);
     }
 
     /// A segment through `points`. The interpreter leaves out one with no point before it.
@@ -1068,6 +1259,7 @@ impl BuiltPath {
         }
         self.built = true;
         self.leaves |= points.iter().any(|p| *p != start);
+        points.into_iter().for_each(|p| self.extent.add(p));
     }
 
     fn close(&mut self) {
@@ -1079,23 +1271,29 @@ impl BuiltPath {
 
 /// Tracks whether an open text object has shown glyphs in a clipping mode.
 #[derive(Default)]
-struct TextClip(Option<bool>);
+struct TextClip {
+    /// `None`: no text object is open.
+    pending: Option<bool>,
+    /// The interpreter shows glyphs of this text object in a clipping mode. The clip applies to the
+    /// graphics state the object ends in, which may not be the one the mode was set in.
+    shown: bool,
+}
 
 impl TextClip {
     fn begin(&mut self) {
-        self.0 = Some(false);
+        self.pending = Some(false);
     }
 
     fn show(&mut self, mode: i64) {
         if (4..=7).contains(&mode)
-            && let Some(pending) = &mut self.0
+            && let Some(pending) = &mut self.pending
         {
             *pending = true;
         }
     }
 
     fn end(&mut self) -> bool {
-        self.0.take().unwrap_or_default()
+        self.pending.take().unwrap_or_default()
     }
 }
 
@@ -1129,6 +1327,22 @@ thread_local! {
 #[cfg(test)]
 fn max_ops() -> usize {
     TEST_MAX_OPS.with(std::cell::Cell::get)
+}
+
+/// [`MAX_SEE_THROUGH_RUNS`], lowered by tests that need a page past it.
+#[cfg(not(test))]
+fn max_see_through_runs() -> usize {
+    MAX_SEE_THROUGH_RUNS
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MAX_SEE_THROUGH_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_SEE_THROUGH_RUNS) };
+}
+
+#[cfg(test)]
+fn max_see_through_runs() -> usize {
+    TEST_MAX_SEE_THROUGH_RUNS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -1278,9 +1492,22 @@ pub(crate) struct Walker<'w, 'p> {
     /// The text since the last painted path that shows what is below it, and the text object
     /// ([`Self::text_object`]) of the last of it (`None`: there is none).
     see_through_text: Option<(SeeThroughText, usize)>,
-    /// The text object of the last text painted since the last painted path, and whether all of that
-    /// text is of it (`None`: there is none).
-    painted_text: Option<(usize, bool)>,
+    /// The text object of the last text painted since the last painted path, whether all of that
+    /// text is of it, and whether some of it is filled (`None`: there is none).
+    painted_text: Option<(usize, bool, bool)>,
+    /// [`Self::see_through_text`] of all the page's text so far.
+    page_see_through_text: Option<(SeeThroughText, usize)>,
+    /// [`Self::painted_text`] of all the page's text so far.
+    page_painted_text: Option<(usize, bool, bool)>,
+    /// See-through text is shown before more than [`MAX_SEE_THROUGH_RUNS`] paths.
+    see_through_text_cut: bool,
+    /// How many of the visible forms being walked the interpreter may skip.
+    doubted_forms: usize,
+    /// How many visible forms began so far.
+    forms: usize,
+    /// The part of the page in each of its boxes, in user space: whichever one it is opened to, the
+    /// interpreter draws there.
+    page_core: Rect,
     /// How many text objects began or ended so far: the text shown while it stays the same is of
     /// one.
     text_object: usize,
@@ -1809,17 +2036,24 @@ impl<'p> Walker<'_, 'p> {
         self.out.paints.push(on);
         self.out.texts.push(std::mem::take(&mut self.text));
         self.end_text_run(k);
+        // Whether a stroke draws depends on the graphics state it is drawn in.
+        if self.doubted_forms > 0 || self.states.len() >= MAX_INTERPRETER_SAVED_STATES {
+            self.out.doubt(k);
+        }
         self.inks_cut |= !self.out.paint_inks.set(k, s.inks[usize::from(stroke)]);
         self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink));
     }
 
-    /// Keep what the text before the `k`-th path is ([`Scan::see_through_text`]). Past
-    /// [`MAX_INK_CHANGES`] changes the last one kept stands.
+    /// Keep what the text before the `k`-th path is ([`Scan::see_through_text`]).
     fn end_text_run(&mut self, k: usize) {
-        let one_object = self.painted_text.take().is_some_and(|(_, one)| one);
-        if let Some((text, _)) = self.see_through_text.take() {
-            self.out.see_through_text.set(k, SeeThroughText { with_opaque: one_object, ..text });
+        let (_, with_opaque, filled) = self.painted_text.take().unwrap_or_default();
+        let Some((text, object)) = self.see_through_text.take() else { return };
+        self.see_through_text_cut |= self.out.see_through_text.len() >= max_see_through_runs();
+        if self.see_through_text_cut {
+            self.out.see_through_text = Vec::new();
+            return;
         }
+        self.out.see_through_text.push(SeeThroughRun { before: k, text: SeeThroughText { with_opaque, filled, ..text }, object });
     }
 
     /// The interpreter shows text. An operator without a glyph (`() Tj`) draws nothing: its graphics
@@ -1842,14 +2076,19 @@ impl<'p> Walker<'_, 'p> {
             return;
         }
         let s = self.state();
+        // Past the interpreter's limit on saved states, its mode may be another one.
+        text_clip.shown |= (4..=7).contains(&s.images.text_mode) || !self.follows_state();
         self.text_images(&s.images, op, res, depth);
         self.overprinting(s.fill || s.stroke);
         let now = TextOverprint::All { fill: s.fill, stroke: s.stroke };
         self.text = if self.text == TextOverprint::None || self.text == now { now } else { TextOverprint::Mixed };
         let (fills, strokes) = s.text_paints();
         if fills || strokes {
-            let one = self.painted_text.is_none_or(|(object, one)| one && object == self.text_object);
-            self.painted_text = Some((self.text_object, one));
+            let object = self.text_object;
+            for seen in [&mut self.painted_text, &mut self.page_painted_text] {
+                let filled = fills || seen.is_some_and(|(_, _, filled)| filled);
+                *seen = Some((object, seen.is_none_or(|(of, one, _)| one && of == object), filled));
+            }
         }
         // Only text that shows what is below it can composite with itself.
         if s.text_composites() {
@@ -1859,15 +2098,12 @@ impl<'p> Walker<'_, 'p> {
                 with_opaque: true,
                 fill_stroke: fills && strokes,
                 stroke_only: strokes && !fills,
+                filled: fills,
             };
-            let text = self.see_through_text.map_or(now, |(before, object)| SeeThroughText {
-                knockout: if before.knockout == now.knockout { now.knockout } else { TextKnockout::Mixed },
-                one_object: before.one_object && object == self.text_object,
-                with_opaque: true,
-                fill_stroke: before.fill_stroke || now.fill_stroke,
-                stroke_only: before.stroke_only || now.stroke_only,
-            });
-            self.see_through_text = Some((text, self.text_object));
+            let object = self.text_object;
+            for seen in [&mut self.see_through_text, &mut self.page_see_through_text] {
+                *seen = Some((seen.map_or(now, |(before, of)| before.and(now, of == object)), object));
+            }
         }
         // Text painted with a pattern isn't followed, so only the color spaces' inks count.
         for (run, inks) in self.text_inks.iter_mut().zip(s.inks) {
@@ -2559,6 +2795,58 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
+    /// Does the walk know which graphics state the interpreter draws with, past its limits too?
+    fn follows_state(&self) -> bool {
+        !self.ctm_lost && self.unkept == 0 && self.states.len() < MAX_INTERPRETER_SAVED_STATES
+    }
+
+    /// The path that just ended is a clip from now on, if `W` or `W*` made it one (`clips`; ISO
+    /// 32000-1 §8.5.4). Followed as the interpreter keeps the box round what its clips leave: a
+    /// form's `/BBox` isn't one of them.
+    fn clip_to_path(&mut self, clips: bool) {
+        let followed = self.follows_state();
+        let extent = self.path.ended;
+        let (true, Some(bounds), Some(state)) = (clips, extent.bounds, self.states.last_mut()) else { return };
+        let [a, b, c, d, ..] = state.ctm.as_coeffs();
+        let straight = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+        let clip = state.ctm.transform_rect_bbox(bounds);
+        // The interpreter widens a clip with no width or no height, but not both, to a pixel.
+        let flat = (bounds.width() == 0.0) != (bounds.height() == 0.0);
+        if !followed || flat || !clip.is_finite() {
+            state.clip_rough = true;
+            return;
+        }
+        state.clip_rough |= !(extent.rect && straight);
+        state.clip = Some(state.clip.map_or(clip, |before| before.intersect(clip)));
+    }
+
+    /// Count a text object that begins or ends with `op` ([`Self::text_object`]). Where one ends, its
+    /// text may be a clip from now on (ISO 32000-1 §9.3.6), whose extent isn't followed.
+    fn follow_text_object(&mut self, op: &TypedInstruction<'_, '_>, text_clip: &mut TextClip) {
+        let ends = matches!(op, TypedInstruction::EndText(_));
+        if !ends && !matches!(op, TypedInstruction::BeginText(_)) {
+            return;
+        }
+        self.text_object = self.text_object.saturating_add(1);
+        let clips = std::mem::take(&mut text_clip.shown) && ends;
+        if let Some(state) = self.states.last_mut() {
+            state.clip_rough |= clips;
+        }
+    }
+
+    /// The clips set leave no area: the interpreter skips the forms drawn there.
+    fn skips_forms(&self) -> bool {
+        let clip = self.states.last().and_then(|s| s.clip);
+        self.follows_state() && clip.is_some_and(|c| c.width() <= 0.0 || c.height() <= 0.0)
+    }
+
+    /// The interpreter is sure to draw a form here, if it isn't hidden: the clips set leave some of
+    /// the page, and it is within its limits.
+    fn draws_forms(&self) -> bool {
+        let shows = |s: &State<'_>| !s.clip_rough && s.clip.is_none_or(|c| c.intersect(self.page_core).area() > 1e-6);
+        self.follows_state() && self.forms < MAX_INTERPRETER_NESTED_PAINTS && self.states.last().is_some_and(shows)
+    }
+
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
             self.hidden_xobject(s, res, depth, self.state().images.text_mode, self.ctm());
@@ -2576,7 +2864,7 @@ impl<'p> Walker<'_, 'p> {
         if d.get::<Name<'_>>(b"Subtype").as_deref() != Some(b"Form") || d.get::<[f32; 4]>(b"BBox").is_none() {
             return;
         }
-        if !self.note_xobject_visibility(d, (true, true)) {
+        if self.skips_forms() || !self.note_xobject_visibility(d, (true, true)) {
             return;
         }
         if depth >= MAX_DEPTH {
@@ -2605,11 +2893,15 @@ impl<'p> Walker<'_, 'p> {
         if mark {
             self.begin(true);
         }
+        let doubted = usize::from(!self.draws_forms());
+        self.forms += 1;
         self.save();
         let covers_page = self.form_covers_page(d, self.ctm());
         self.concat(form_matrix(d));
         self.open_state_frame(covers_page);
+        self.doubted_forms += doubted;
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
+        self.doubted_forms -= doubted;
         self.restore();
         if mark {
             self.end();
@@ -2629,6 +2921,7 @@ impl<'p> Walker<'_, 'p> {
             let strokes = self.path.follow(&op, self.states.last().is_some_and(|s| s.round_caps));
             if let Some(sides) = path_paint(&op, &mut self.path.begun) {
                 self.follow_path_paint(sides, res);
+                self.clip_to_path(shape.clip);
                 if let Some(covers_page) = self.frame_clips(shape) {
                     self.open_state_frame(covers_page);
                 }
@@ -2640,9 +2933,7 @@ impl<'p> Walker<'_, 'p> {
                 let ink = shading.and_then(|dict| self.shading_ink(&dict.get::<Object<'_>>(b"Shading")?));
                 self.set_pattern(stroke, ink);
             }
-            if matches!(op, TypedInstruction::BeginText(_) | TypedInstruction::EndText(_)) {
-                self.text_object = self.text_object.saturating_add(1);
-            }
+            self.follow_text_object(&op, text_clip);
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     let group = if let Some((dict, id)) = marked_content_oc(bdc.1, res) {
@@ -2743,6 +3034,7 @@ impl<'p> Walker<'_, 'p> {
                         self.painted(false);
                         if self.out.paints.len() > at {
                             self.out.shadings.push(at);
+                            self.out.doubt(at);
                         }
                         self.restore();
                     }
@@ -3176,6 +3468,16 @@ pub(crate) fn walk_page<'w, 'p>(
         text: TextOverprint::None,
         see_through_text: None,
         painted_text: None,
+        page_see_through_text: None,
+        page_painted_text: None,
+        see_through_text_cut: false,
+        doubted_forms: 0,
+        forms: 0,
+        page_core: [crate::CropTo::Media, crate::CropTo::Crop, crate::CropTo::Bleed, crate::CropTo::Trim, crate::CropTo::Art]
+            .map(|which| crate::pages::page_box(page, which))
+            .into_iter()
+            .reduce(|a, b| a.intersect(b))
+            .unwrap_or_default(),
         text_object: 0,
         path: BuiltPath::default(),
         stream_floor: (0, 0),
@@ -3191,6 +3493,9 @@ pub(crate) fn walk_page<'w, 'p>(
     }
     w.out.texts.push(w.text);
     w.end_text_run(w.out.paints.len());
+    if let (Some((text, _)), Some((_, with_opaque, filled))) = (w.page_see_through_text, w.page_painted_text) {
+        w.out.page_see_through_text = SeeThroughText { with_opaque, filled, ..text };
+    }
     w
 }
 
@@ -3242,4 +3547,86 @@ fn trailer_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
     let open = from + rest.get(from..)?.windows(2).position(|w| w == b"<<")?;
     let d = Dict::from_bytes(rest.get(open..)?)?;
     Some(d.data())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page that paints `paths` paths, those `doubtful` in doubt, with see-through text in a text
+    /// object of its own before each and after the last, its text knockout off where `off`.
+    fn page(paths: usize, doubtful: impl Fn(usize) -> bool, off: impl Fn(usize) -> bool) -> Scan<'static> {
+        let mut scan = Scan {
+            paints: vec![false; paths],
+            texts: vec![TextOverprint::All { fill: false, stroke: false }; paths + 1],
+            page_see_through_text: SeeThroughText { knockout: TextKnockout::Mixed, ..Default::default() },
+            ..Default::default()
+        };
+        (0..paths).filter(|&k| doubtful(k)).for_each(|k| scan.doubt(k));
+        let run = |k| {
+            let knockout = if off(k) { TextKnockout::Off } else { TextKnockout::On };
+            SeeThroughRun { before: k, text: SeeThroughText { knockout, one_object: true, with_opaque: true, ..Default::default() }, object: k }
+        };
+        scan.see_through_text = (0..=paths).map(run).collect();
+        scan
+    }
+
+    /// The see-through text before each path drawn is told as what holds for it whichever of the
+    /// paths in doubt are left out, for each number of them, on every page of four paths.
+    #[test]
+    fn see_through_text_is_told_as_what_holds_whichever_paths_are_left_out() {
+        const PATHS: usize = 4;
+        let set = |bits: u32, k: usize| (bits >> k) & 1 == 1;
+        let mut told = 0;
+        for doubtful in 0..1u32 << PATHS {
+            for off in 0..1u32 << (PATHS + 1) {
+                for missing in 0..=doubtful.count_ones() {
+                    let mut scan = page(PATHS, |k| set(doubtful, k), |k| set(off, k));
+                    let drawn = PATHS - missing as usize;
+                    scan.match_see_through_text(Some(drawn));
+                    for k in 0..=drawn {
+                        let mut holds: Option<(TextKnockout, bool)> = None;
+                        for left_out in (0..1u32 << PATHS).filter(|l| l & !doubtful == 0 && l.count_ones() == missing) {
+                            // The text the interpreter shows before its `k`-th path.
+                            let shown: Vec<usize> = (0..=PATHS).filter(|&j| (0..j).filter(|&i| !set(left_out, i)).count() == k).collect();
+                            for &j in &shown {
+                                let knockout = if set(off, j) { TextKnockout::Off } else { TextKnockout::On };
+                                let alone = shown.len() == 1;
+                                holds = Some(holds.map_or((knockout, alone), |(before, one)| {
+                                    (if before == knockout { before } else { TextKnockout::Mixed }, one && alone)
+                                }));
+                            }
+                        }
+                        let text = scan.see_through_text(k);
+                        assert_eq!(Some((text.knockout, text.one_object)), holds, "{doubtful:04b} {off:05b}: {missing} left out, before {k}");
+                        told += 1;
+                    }
+                }
+            }
+        }
+        // 2^5 choices of knockout, for each choice of paths in doubt and number of them left out:
+        // the sum over d in doubt of C(4, d) times the 5 + 4 + … places text is shown at.
+        assert_eq!(told, 32 * (5 + 4 * 9 + 6 * 12 + 4 * 14 + 15));
+    }
+
+    /// Text that may be before more of the walk's paths than are compared is told as all of the
+    /// page's, and so is all of it when the paths in doubt don't account for those not drawn.
+    #[test]
+    fn see_through_text_that_can_be_before_too_many_paths_is_told_as_the_pages() {
+        let whole = |missing: usize| {
+            // A hundred paths in doubt, a hundred that aren't, and a hundred in doubt.
+            let mut scan = page(300, |k| !(100..200).contains(&k), |_| true);
+            scan.match_see_through_text(Some(300 - missing));
+            scan
+        };
+        let within = MAX_RUNS_COMPARED - 1;
+        // The text before the 100th path drawn is before that of the walk or of the next `missing`.
+        assert_eq!(whole(within).see_through_text(100).knockout, TextKnockout::Off);
+        assert_eq!(whole(within + 1).see_through_text(100).knockout, TextKnockout::Mixed);
+        assert_eq!(whole(200).see_through_text(0).knockout, TextKnockout::Mixed, "all of 101 paths in doubt");
+        assert_eq!(whole(201).see_through_text(100).knockout, TextKnockout::Mixed, "more than are in doubt");
+        let mut scan = page(3, |_| true, |_| true);
+        scan.match_see_through_text(None);
+        assert_eq!(scan.see_through_text(0).knockout, TextKnockout::Mixed, "not counted");
+    }
 }

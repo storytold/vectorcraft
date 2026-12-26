@@ -1232,6 +1232,338 @@ fn a_hidden_mesh_without_room_is_not_left_out() {
     }
 }
 
+/// The anchors on the layers of `doc` written with room for `limit` anchors of copies and read back,
+/// opacity masks included, and whether art was left out.
+fn drawn_within(doc: &Document, limit: usize) -> (usize, bool) {
+    let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+    let (none, back) = (HashSet::new(), crate::ai_alone(&out.program).unwrap().0);
+    let drawn = back.layers.iter().map(|l| vectorcraft_doc::live::drawn_anchors(l, &none)).sum();
+    (drawn, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+}
+
+/// `n` with a Transform effect that makes three copies of it.
+fn copied(mut n: Node) -> Node {
+    n.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 50.0, "copies": 3})));
+    n
+}
+
+/// A Repeater of `art` within `boundary`, whose Transform effect moves the copies.
+fn distorted_repeater(doc: &mut Document, art: Node, boundary: Node) -> Node {
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.distorted, grid.clipped) = (true, false);
+    let effects = vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// Art that holds a path of `anchors` anchors, or two, and copies of them, by `kind`.
+fn copying(doc: &mut Document, kind: &str, anchors: usize) -> Node {
+    let mut art = polygon(doc, anchors);
+    let repeat = |doc: &mut Document, art: Node| {
+        Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 8.0, 12.0)))
+    };
+    match kind {
+        "path" => copied(art),
+        "gradient" => {
+            art.appearance.set_fill(gradient_paint(sunset(), None, None));
+            copied(art)
+        }
+        "group" => {
+            let group = group(doc, vec![art], false);
+            copied(group)
+        }
+        "repeat" => repeat(doc, art),
+        "repeater" => {
+            let boundary = square(doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+            distorted_repeater(doc, art, boundary)
+        }
+        "blend" => {
+            let mut last = polygon(doc, anchors);
+            last.transform(Affine::translate((200.0, 0.0)), true);
+            let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+            blend_of(doc, vec![Arc::new(art), Arc::new(last)], BlendSpec { spacing: BlendSpacing::Steps(3), ease, ..Default::default() })
+        }
+        "mask" => {
+            let mut masked = square(doc, Rect::new(0.0, 0.0, 200.0, 40.0), Color::BLACK);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(copied(art), true)));
+            masked
+        }
+        "styled mask" => {
+            let mut masked = copying(doc, "mask", anchors);
+            masked.appearance.effects = vec![drop_shadow()];
+            masked
+        }
+        "nested" => {
+            let repeat = repeat(doc, art);
+            let group = group(doc, vec![repeat], false);
+            copied(group)
+        }
+        _ => panic!("{kind}"),
+    }
+}
+
+/// The copies that Transform effects, repeats and blends make count toward the limit on the anchors
+/// of copies, once each: they are all written when the limit is just what they hold, and with room
+/// for one anchor less the object is written without them, with the warning. The document's own art
+/// needs no room. The same goes for a large canvas, whose art is scaled, and beside a template
+/// sublayer, for which the document is baked twice.
+#[test]
+fn copies_made_by_effects_repeats_and_blends_stay_within_the_anchor_limit() {
+    // GUARDS: these copies written as the document's own art, however many anchors they held.
+    for (width, template) in [(400.0, false), (400.0, true), (20000.0, false)] {
+        for kind in ["path", "gradient", "group", "repeat", "repeater", "blend", "mask", "styled mask", "nested"] {
+            let case = format!("{kind}, {width} wide, template {template}");
+            let mut doc = Document::new(width, 300.0);
+            let own = polygon(&mut doc, 1000);
+            put(&mut doc, own);
+            let art = copying(&mut doc, kind, 100);
+            put(&mut doc, art);
+            if template {
+                let traced = copying(&mut doc, "path", 4);
+                let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+                    *template = true;
+                    children.push(Arc::new(traced));
+                }
+                put(&mut doc, notes);
+            }
+            let (whole, left_out) = drawn_within(&doc, writer::MAX_COPIED_ANCHORS);
+            assert!(!left_out, "{case}");
+            let (plain, left_out) = drawn_within(&doc, 0);
+            assert!(left_out && plain >= 1100, "{case}: {plain} anchors without copies");
+            assert!(whole >= plain + 300, "{case}: {whole} anchors, {plain} without copies");
+            let copies = whole - plain;
+            assert_eq!(drawn_within(&doc, copies), (whole, false), "{case}: room for {copies}");
+            let (less, left_out) = drawn_within(&doc, copies - 1);
+            assert!(left_out && less < whole, "{case}: {less} of {whole} anchors");
+        }
+    }
+}
+
+/// A repeat, or a Repeater with distorted copies, of point type in an envelope or of a gradient mesh,
+/// which hold no anchors before they are drawn, by `kind`.
+fn repeat_of_live_art(doc: &mut Document, kind: &str) -> Node {
+    let art = if kind.contains("mesh") {
+        let colors = |r: usize, c: usize| Color::rgb(0.5 * c as f32, 0.2, 0.5 * r as f32);
+        mesh_node(doc, grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 1, 1, colors))
+    } else {
+        let type_on = text_node(doc, vectorcraft_doc::TextObject::point(Point::new(5.0, 30.0), "Hill", style(24.0, Color::BLACK)));
+        let bent = live_envelope_kinds().into_iter().find(|(name, _)| *name == "arc").map(|(_, kind)| kind).unwrap();
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(type_on)],
+            kind: Box::new(bent),
+            fidelity: 50.0,
+            editing: false,
+            options: vectorcraft_doc::live::EnvelopeOptions::NEW,
+            frame: Box::default(),
+        };
+        Node::new(doc.alloc_id(), envelope)
+    };
+    if kind.starts_with("repeater") {
+        let boundary = square(doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+        distorted_repeater(doc, art, boundary)
+    } else {
+        Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 8.0, 12.0)))
+    }
+}
+
+/// Copies of art that is made of paths only once it is drawn count by those paths: when they don't
+/// fit, the object is written without them, with the warning.
+#[test]
+fn copies_of_warped_type_and_meshes_stay_within_the_anchor_limit() {
+    // GUARDS: this art measured before it was drawn, when it holds no anchors, so its copies were
+    // written as the document's own art however many anchors they held.
+    for kind in ["repeat of type", "repeat of a mesh", "repeater of type"] {
+        let mut doc = Document::new(400.0, 300.0);
+        let repeat = repeat_of_live_art(&mut doc, kind);
+        put(&mut doc, repeat);
+        let (whole, left_out) = drawn_within(&doc, writer::MAX_COPIED_ANCHORS);
+        assert!(!left_out, "{kind}");
+        let (plain, left_out) = drawn_within(&doc, 0);
+        assert!(left_out && plain > 0 && whole > 2 * plain, "{kind}: {whole} anchors, {plain} without copies");
+        assert_eq!(drawn_within(&doc, 2 * whole), (whole, false), "{kind}");
+        assert_eq!(drawn_within(&doc, (whole - plain) / 2), (plain, true), "{kind}");
+    }
+}
+
+/// The copies of type that stays type take no room: a repeat of it is written whole without any.
+#[test]
+fn copies_of_type_that_stays_type_need_no_room() {
+    let mut doc = Document::new(400.0, 300.0);
+    let label = text_node(&mut doc, vectorcraft_doc::TextObject::point(Point::new(5.0, 30.0), "Hill", style(24.0, Color::BLACK)));
+    let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(label)], 8.0, 12.0)));
+    put(&mut doc, repeat);
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let mut labels = 0;
+        crate::ai_alone(&out.program).unwrap().0.walk(|n| labels += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        (labels, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    assert_eq!(written(writer::MAX_COPIED_ANCHORS), (9, false));
+    assert_eq!(written(0), (9, false));
+}
+
+/// Copies that don't fit leave the room to those of the objects after them.
+#[test]
+fn copies_of_one_object_that_can_not_fit_leave_the_room_to_others() {
+    for kind in ["path", "repeat", "blend"] {
+        let doc_of = |anchors: &[usize]| {
+            let mut doc = Document::new(400.0, 300.0);
+            for &anchors in anchors {
+                let art = copying(&mut doc, kind, anchors);
+                put(&mut doc, art);
+            }
+            doc
+        };
+        let (large, small) = (doc_of(&[500]), doc_of(&[100]));
+        let whole = drawn_within(&small, writer::MAX_COPIED_ANCHORS).0;
+        let room = whole - drawn_within(&small, 0).0;
+        let plain = drawn_within(&large, 0).0;
+        assert_eq!(drawn_within(&doc_of(&[500, 100]), room), (plain + whole, true), "{kind}");
+        assert_eq!(drawn_within(&doc_of(&[100, 100]), 2 * room), (2 * whole, false), "{kind}");
+        assert!(drawn_within(&doc_of(&[100, 100]), 2 * room - 1).1, "{kind}");
+    }
+}
+
+/// The copies of an object that fit stay when so many after them don't that no more are tried, and
+/// when the document is baked again for its template sublayers.
+#[test]
+fn copies_that_fit_stay_when_the_document_is_baked_again() {
+    // GUARDS: the second bake left out the copies that the first had kept, once enough others had
+    // been left out.
+    let drawn = |template: bool| {
+        let mut doc = Document::new(400.0, 300.0);
+        for anchors in [100, 500, 500, 500] {
+            let art = copying(&mut doc, "path", anchors);
+            put(&mut doc, art);
+        }
+        if template {
+            let traced = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+            let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+                *template = true;
+                children.push(Arc::new(traced));
+            }
+            put(&mut doc, notes);
+        }
+        // Room for the copies of the first, and not for those of another.
+        drawn_within(&doc, 1000)
+    };
+    let (once, left_out) = drawn(false);
+    assert!(once >= 1900 && left_out, "{once} anchors");
+    let (again, left_out) = drawn(true);
+    assert!(again >= once && left_out, "{again} anchors, {once} without the template");
+}
+
+/// The copies that a layer's effect makes don't need room for those of its template sublayer, which
+/// aren't written: they are written when they fit alone. The art of the template sublayer is then
+/// where it is without copies, not moved with the farthest copy, so the warning stays.
+#[test]
+fn copies_of_a_layer_need_no_room_for_its_template_sublayer() {
+    // GUARDS: copies that didn't fit with those of the template sublayer were left out for good, and
+    // so were those of layers past the ones whose copies were tried in the first bake.
+    let doc_of = |layers: usize| {
+        let mut doc = Document::new(100.0, 80.0);
+        let look = serde_json::json!({"moveH": 5, "copies": 2});
+        doc.layers = (0..layers).map(|_| Arc::new(dressed(&mut doc, Some(look.clone()), true))).collect();
+        doc
+    };
+    let (whole, left_out) = drawn_within(&doc_of(1), writer::MAX_COPIED_ANCHORS);
+    assert!(!left_out);
+    let (plain, left_out) = drawn_within(&doc_of(1), 0);
+    assert!(left_out && plain > 0 && whole > plain, "{whole} anchors, {plain} without copies");
+    // Room for the layer's own copies alone.
+    let room = whole - plain;
+    assert_eq!(drawn_within(&doc_of(1), room), (whole, true));
+    assert_eq!(drawn_within(&doc_of(1), room - 1), (plain, true));
+    assert_eq!(drawn_within(&doc_of(3), room), (whole + 2 * plain, true));
+    let back = with_copied_anchors(room, || read_back(&doc_of(1)));
+    let (_, kept) = printed_boxes(&back.layers[0]);
+    let [notes] = kept.as_slice() else { panic!("{} layers that don't print", kept.len()) };
+    let held: Vec<_> = notes.children().unwrap().iter().flat_map(|c| printed_boxes(c).0).collect();
+    assert_eq!(held, [[6000, 4000, 8000, 6000]], "the template's art");
+}
+
+/// The copies in the art of a template sublayer, which is written as the first bake made it, still
+/// count when the layer is baked again without that art.
+#[test]
+fn copies_in_a_template_sublayer_leave_no_room_to_other_layers() {
+    let mut doc = Document::new(100.0, 80.0);
+    // 4 anchors of copies of the green square, and 12 of the blue one in the template sublayer.
+    let mut art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5})), true);
+    let [green, notes] = art.children_mut().unwrap().as_mut_slice() else { panic!("not a square and a layer") };
+    let copies = |n: i32| fx("distort.transform", serde_json::json!({"moveV": 5, "copies": n}));
+    Arc::make_mut(green).appearance.effects.push(copies(1));
+    Arc::make_mut(&mut Arc::make_mut(notes).children_mut().unwrap()[0]).appearance.effects.push(copies(3));
+    // 8 anchors of copies of its green square.
+    let after = dressed(&mut doc, Some(serde_json::json!({"moveH": 5, "copies": 2})), false);
+    doc.layers = vec![Arc::new(art), Arc::new(after)];
+    let (whole, left_out) = drawn_within(&doc, 16 + 8);
+    assert_eq!((whole, left_out), (drawn_within(&doc, writer::MAX_COPIED_ANCHORS).0, false));
+    // GUARDS: the second bake counted 4 anchors for the first layer, so the copies of the other one
+    // were written past the limit.
+    assert_eq!(drawn_within(&doc, 16 + 7), (whole - 8, true));
+}
+
+/// The art of a symbol instance with an effect of its own counts once for each copy, whether its own
+/// effect makes the copies or that of the group it is in.
+#[test]
+fn copies_of_an_instance_count_once() {
+    // GUARDS: baking gave the copies of the instance in a group ids of their own, so only one of them
+    // was found and counted.
+    for grouped in [true, false] {
+        let mut doc = Document::new(400.0, 100.0);
+        let art = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", art);
+        let n = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        let n = if grouped {
+            let mut moved = n;
+            moved.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveV": 10.0})));
+            let group = group(&mut doc, vec![moved], false);
+            copied(group)
+        } else {
+            copied(n)
+        };
+        put(&mut doc, n);
+        let (whole, left_out) = drawn_within(&doc, writer::MAX_COPIED_ANCHORS);
+        assert!(whole >= 400 && !left_out, "in a group {grouped}: {whole} anchors");
+        assert_eq!(drawn_within(&doc, whole), (whole, false), "in a group {grouped}");
+        let (less, left_out) = drawn_within(&doc, whole / 2);
+        assert!(left_out && less < whole, "in a group {grouped}: {less} of {whole} anchors");
+    }
+}
+
+/// A blend stays live while its steps fit, and is written as its key objects otherwise.
+#[test]
+fn a_live_blend_without_room_for_its_steps_is_written_as_its_keys() {
+    let mut doc = Document::new(400.0, 100.0);
+    let keys = vec![key_square(&mut doc, 20.0, 20.0, 20.0, Color::BLACK), key_square(&mut doc, 220.0, 20.0, 20.0, Color::BLACK)];
+    let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+    put(&mut doc, blend);
+    for (limit, live) in [(100, true), (5, false)] {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let mut blends = 0;
+        crate::ai_alone(&out.program).unwrap().0.walk(|n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+        assert_eq!((blends > 0, drawn_within(&doc, limit)), (live, (8, !live)), "room for {limit}");
+    }
+}
+
+/// Effects that make no copies need no room, however many anchors they reshape.
+#[test]
+fn art_that_effects_do_not_copy_needs_no_room() {
+    let mut doc = Document::new(400.0, 100.0);
+    for grouped in [false, true] {
+        let art = polygon(&mut doc, 5000);
+        let mut n = if grouped { group(&mut doc, vec![art], false) } else { art };
+        n.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 10.0})));
+        put(&mut doc, n);
+    }
+    let whole = drawn_within(&doc, writer::MAX_COPIED_ANCHORS);
+    assert!(whole.0 >= 10_000 && !whole.1, "{whole:?}");
+    assert_eq!(drawn_within(&doc, 0), whole);
+}
+
 /// `bytes` letters and spaces, in words of four letters.
 fn story(bytes: usize) -> String {
     (0..bytes).map(|i| if i % 5 == 4 && i + 1 < bytes { ' ' } else { 'a' }).collect()

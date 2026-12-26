@@ -80,6 +80,7 @@ use std::rc::Rc;
 use usvg::roxmltree;
 
 use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
+use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
 use crate::MAX_ELEMENT_DEPTH;
 use curves::Curves;
@@ -1026,15 +1027,21 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// Notes the elements the `feImage`s of `elements` show whose `filter` names the filter the
-    /// `feImage` is in: usvg drops that `filter`. Each `filter` is read once.
+    /// `feImage` is in: usvg drops that `filter`. Each `filter`, and the id of each filter, is read once.
     fn drop_filters(&mut self, elements: &[XNode<'a, 'i>]) {
-        let mut named: HashMap<roxmltree::NodeId, HashSet<&str>> = HashMap::new();
+        let mut names = Names::default();
+        // The id of each element that holds a `feImage`, and the ids in the `filter` of each one shown.
+        let mut holders: HashMap<roxmltree::NodeId, Option<usize>> = HashMap::new();
+        let mut named: HashMap<roxmltree::NodeId, HashSet<usize>> = HashMap::new();
         for image in elements.iter().filter(|n| svg_name(**n) == Some("feImage")) {
-            let Some(filter) = image.parent_element().and_then(id_of) else { continue };
+            let Some(holder) = image.parent_element() else { continue };
+            let id = || id_of(holder).map(|id| names.number(id.as_bytes()));
+            let Some(filter) = *holders.entry(holder.id()).or_insert_with(id) else { continue };
             let Some(shown) = self.shown_by(*image) else { continue };
             let own = self.own(shown)[FILTER];
-            let read = || own.value.filter(|_| !own.inherits).map(|v| urls(FILTER, v)).into_iter().flatten().collect();
-            if named.entry(shown.id()).or_insert_with(read).contains(filter) {
+            let ids = || own.value.filter(|_| !own.inherits).map(|v| urls(FILTER, v)).into_iter().flatten();
+            let read = || ids().map(|id| names.number(id.as_bytes())).collect();
+            if named.entry(shown.id()).or_insert_with(read).contains(&filter) {
                 self.unfiltered.insert(shown.id());
             }
         }
@@ -2551,6 +2558,18 @@ mod tests {
         let copy = "<filter id='f'><feImage href='#x'/></filter><use id='x' href='#y' filter='url(#f)'/>";
         assert!(is_endless(&format!("{copy}<defs><rect id='y' width='5' height='5' filter='inherit'/></defs>")));
         assert_read(&format!("{copy}<defs><rect id='y' width='5' height='5'/></defs>"));
+    }
+
+    /// The id of a filter is looked up once, however many images are in it, and so are the ids in the
+    /// `filter` of what they show.
+    #[test]
+    fn a_filter_id_is_looked_up_once_for_all_its_images() {
+        let id = "f".repeat(1000);
+        let images = "<feImage href='#x'/>".repeat(100);
+        let shown = "<g id='x' filter='url(#g)'><rect width='5' height='5'/></g>";
+        let read = crate::import::scan::bytes_read(|| assert_read(&format!("<filter id='{id}'>{images}</filter>{shown}<filter id='g'/>")));
+        assert!(read >= id.len(), "the lookup of the id is counted: {read}");
+        assert!(read <= 2 * id.len(), "{read} bytes of names read, for an id of {}", id.len());
     }
 
     #[test]
