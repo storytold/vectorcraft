@@ -788,10 +788,18 @@ pub fn keep_parts(n: &Node, m: &mut Node, doc: Option<&Document>) {
     }
     let Some((path, _)) = crate::reshape::leaf_geometry(m) else { return };
     let ctx = GeomContext { doc, ..GeomContext::of(n) };
-    let parts: Vec<_> = n.appearance.items.iter().map(|item| part_after(item, &path, &ctx)).collect();
-    for (item, part) in m.appearance.items.iter_mut().zip(parts) {
-        if let Some(part) = part {
-            part.keep(item);
+    // Fills that paint the same subpaths share them, and the effects run once for them.
+    let mut parts: Vec<(&AppearanceItem, Option<Arc<open_fills::FillPart>>)> = vec![];
+    for (item, source) in m.appearance.items.iter_mut().zip(&n.appearance.items).filter(|(_, source)| paints_part(source)) {
+        let same = |of: &AppearanceItem| of.effects()[0].id == source.effects()[0].id && kept_part(of) == kept_part(source);
+        let known = parts.iter().find(|(of, _)| same(of)).map(|(_, part)| part.clone());
+        let part = known.unwrap_or_else(|| {
+            let part = part_after(source, &path, &ctx).map(|part| Arc::new(part.into()));
+            parts.push((source, part.clone()));
+            part
+        });
+        if let (AppearanceItem::Fill(f), Some(part)) = (item, part) {
+            f.part = Some(part);
         }
     }
 }

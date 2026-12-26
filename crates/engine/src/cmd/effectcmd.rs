@@ -1687,8 +1687,10 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
             return true;
         }
         n.appearance.items.iter().filter(|i| draws(i)).any(|i| {
-            matches!(i.paint(), Paint::Pattern { pattern, .. }
-                if seen[1].insert(pattern)
+            // A placement without an inverse draws no tiles.
+            matches!(i.paint(), Paint::Pattern { pattern, xf }
+                if xf.inverse().is_finite()
+                    && seen[1].insert(pattern)
                     && d.pattern(pattern).is_some_and(|p| p.art.iter().any(|c| effects::has_crop_marks(c) || adds_art(d, c, seen))))
         })
     }

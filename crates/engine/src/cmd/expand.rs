@@ -985,8 +985,8 @@ fn shapes_fill(item: &AppearanceItem) -> bool {
 
 /// The open subpaths of path `from`, which has the fills and strokes `items`, as fill `index` of them
 /// paints them, with the geometry effects of the fill, which measure all of `from`, in their outline.
-/// `None` when it has none, or when one of them closes an open subpath: the setting does not hide the
-/// fill of a closed path.
+/// `None` when it has none, when one of them closes an open subpath, as the setting does not hide the
+/// fill of a closed path, or when one could not be applied in full.
 fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], index: usize) -> Option<Node> {
     // A live-effect plug-in is given all the fills and strokes, and told which one it is on. This
     // hidden effect tells the art of the fill from that of the others.
@@ -1000,7 +1000,7 @@ fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], inde
     own.set_clipping_path(false);
     // The effects go by the id of the path.
     own.id = from.id;
-    let mut baked = vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own)?;
+    let mut baked = vectorcraft_render::effects::try_whole_effects(|| vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own)).ok()??;
     fn keep_marked(n: &mut Node) -> bool {
         if !matches!(n.kind, NodeKind::Compound { .. })
             && let Some(children) = n.children_mut()

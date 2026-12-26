@@ -851,6 +851,34 @@ fn expand_keeps_where_effects_put_the_fill_of_the_open_subpaths() {
     }
 }
 
+/// A live-effect plug-in that fails on the open subpaths alone does not stop Expand: the fill that stays
+/// on them keeps the effect.
+#[test]
+fn expand_keeps_a_plug_in_that_fails_on_the_open_subpaths() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let plugin = "test.engine.openfill.refuses";
+    // Only the open subpaths alone end with an open one: the square is the last of the path.
+    let module = tpl::when_given(&tpl::manifest(plugin, "effect", "{}"), tpl::Given::Input, r#""closed":false}]"#, r#"{"objects":"none"}"#);
+    registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let mut s = session();
+    let id = filled(&mut s, "M60 10 L90 10 L90 40 M10 10 L40 10 L40 40 L10 40 Z");
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    let live = format!("plugin.{plugin}");
+    fill_effect(&mut s, id, effect(&live, json!({})));
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
+    let drawn = [IN_SQUARE, IN_CORNER].map(|p| shows(&picture(&s), p));
+    registry::remove(plugin);
+    let mut open = vec![];
+    doc(&s).walk(|n| {
+        if n.path_data().is_some_and(|path| path.subpaths.iter().any(|sp| !sp.closed)) {
+            let effects = n.appearance.items.iter().flat_map(|i| i.effects());
+            open.push(effects.map(|e| e.id.clone()).collect::<Vec<_>>());
+        }
+    });
+    assert_eq!((open, drawn), (vec![vec![live]], [true, false]));
+}
+
 /// A live-effect plug-in on the fill that stays on the open subpaths is told which fill of the whole path
 /// it is on, as when it is drawn.
 #[test]
@@ -1666,6 +1694,34 @@ fn expand_appearance_expands_a_path_painted_with_the_crop_marks_of_a_pattern() {
     let mut offsets = 0;
     doc(&s).walk(|n| offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count());
     assert_eq!(offsets, 0);
+}
+
+/// A pattern placed by a transform without an inverse draws no tiles, so the Crop Marks in it do not
+/// make the path one that draws, and Expand Appearance leaves the path.
+#[test]
+fn expand_appearance_leaves_a_path_whose_pattern_cannot_be_placed() {
+    let mut s = session();
+    let tile = filled(&mut s, BENT);
+    own_effect(&mut s, tile, effect("cropMarks", json!({})));
+    let bent = filled(&mut s, BENT);
+    stroked(&mut s, bent);
+    own_effect(&mut s, bent, offset(5.0));
+    s.edit("t", |d, _| {
+        let art = d.node(tile).unwrap().clone();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(art)]));
+        for i in &mut d.node_mut(bent).unwrap().appearance.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.paint = Paint::Pattern { pattern: "Marks".into(), xf: Affine::scale(0.0) };
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    set(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [bent.0]}));
+    let (before, steps) = (doc(&s).node(bent).unwrap().clone(), undo_steps(&s));
+    s.execute("effect.expandAppearance", &json!({})).ok();
+    assert_eq!((doc(&s).node(bent).unwrap(), undo_steps(&s)), (&before, steps));
 }
 
 /// Object › Expand bakes the effects of a blend's keys with the setting on, as it does without it.
