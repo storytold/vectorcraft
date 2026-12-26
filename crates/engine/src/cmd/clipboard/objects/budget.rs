@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use craft_geom::{Affine, FillRule, PathData};
-use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
 
@@ -15,6 +14,9 @@ const IMAGE_BYTES_AN_OBJECT: usize = 1 << 16;
 /// The objects that a fallback of an object in symbol art, or of one that shows some, counts as at
 /// least.
 const FALLBACK_OBJECTS: u64 = 512;
+/// The objects that a placed document counts as in a PNG that draws it. Its file is not opened to
+/// count them.
+pub(super) const PLACED_FILE_OBJECTS: u64 = MAX_SYMBOL_NODES / 256;
 
 /// The copy has no room left for the art of a symbol instance.
 #[derive(Debug, PartialEq)]
@@ -30,8 +32,9 @@ pub(super) struct SymbolBudget {
     fallbacks_left: u64,
     /// How many times there was no room for art.
     refusals: u64,
-    /// The objects that the art of each symbol counted so far shows, by name.
-    arts: HashMap<String, u64>,
+    /// The objects that the art of each symbol counted so far shows, by name and by whether a PNG draws
+    /// it ([`Self::shown`]).
+    arts: HashMap<(String, bool), u64>,
 }
 
 impl Default for SymbolBudget {
@@ -99,7 +102,7 @@ impl SymbolBudget {
     /// The objects that the symbol instances and inline graphics in `n`, an object of `doc`, show, the
     /// instances in that art included, when there is room for all of them. They are not counted yet.
     pub(super) fn room_for(&mut self, doc: &Document, n: &Node) -> Result<u64, NoRoom> {
-        let all = self.shown(doc, n);
+        let all = self.shown(doc, n, false);
         if all > self.left {
             self.refusals += 1;
             return Err(NoRoom);
@@ -129,7 +132,7 @@ impl SymbolBudget {
     /// as one PNG draws at most. One that draws such art, or of an object in it (`inside`), counts at
     /// least [`FALLBACK_OBJECTS`].
     pub(super) fn fallback(&mut self, doc: &Document, n: &Node, drawn: bool, inside: bool) -> Result<(), NoRoom> {
-        let art = if drawn { self.shown(doc, n).min(MAX_SYMBOL_NODES) } else { 0 };
+        let art = if drawn { self.shown(doc, n, true).min(MAX_SYMBOL_NODES) } else { 0 };
         let cost = if inside || art > 0 { art.max(FALLBACK_OBJECTS) } else { 0 };
         self.fallbacks_left = self.fallbacks_left.checked_sub(cost).ok_or(NoRoom)?;
         Ok(())
@@ -137,41 +140,44 @@ impl SymbolBudget {
 
     /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
     /// holds its art and with what the instances in that art show, all the way down. What a Repeat holds
-    /// counts for each of its copies.
-    fn shown(&mut self, doc: &Document, n: &Node) -> u64 {
+    /// counts for each of its copies. With `drawn`, what a PNG of `n` draws: placed documents count too
+    /// ([`PLACED_FILE_OBJECTS`]), and hidden members and disabled opacity masks do not.
+    fn shown(&mut self, doc: &Document, n: &Node, drawn: bool) -> u64 {
         let mut all = 0_u64;
-        for c in n.children().into_iter().flatten() {
-            all = all.saturating_add(self.shown(doc, c));
+        for c in n.children().into_iter().flatten().filter(|c| !drawn || c.visible) {
+            all = all.saturating_add(self.shown(doc, c, drawn));
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
                 // Placing art through 9-slice guides keeps an instance in it whole.
-                all = self.art(doc, symbol).saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
+                all = self.art(doc, symbol, drawn).saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
             }
+            NodeKind::PlacedDocument(_) if drawn => all = PLACED_FILE_OBJECTS,
             NodeKind::Text(t) => {
                 for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                    all = all.saturating_add(self.art(doc, &graphic.symbol)).saturating_add(1);
+                    all = all.saturating_add(self.art(doc, &graphic.symbol, drawn)).saturating_add(1);
                 }
             }
             NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(Some(doc)) as u64),
             _ => {}
         }
-        if let Some(mask) = n.extras().mask.as_deref() {
-            all = all.saturating_add(self.shown(doc, &mask.art));
+        if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
+            all = all.saturating_add(self.shown(doc, &mask.art, drawn));
         }
         all
     }
 
     /// The objects in the art of the symbol of `doc` named `symbol`, with those that the instances in
     /// it show. An instance inside its own symbol shows nothing.
-    fn art(&mut self, doc: &Document, symbol: &str) -> u64 {
-        if let Some(art) = self.arts.get(symbol) {
+    fn art(&mut self, doc: &Document, symbol: &str, drawn: bool) -> u64 {
+        let key = (symbol.to_string(), drawn);
+        if let Some(art) = self.arts.get(&key) {
             return *art;
         }
-        self.arts.insert(symbol.to_string(), 0);
+        self.arts.insert(key.clone(), 0);
         let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
-        let art = weight(doc, &found.art).saturating_add(self.shown(doc, &found.art));
-        self.arts.insert(symbol.to_string(), art);
+        let art = weight_for(doc, &found.art, drawn).saturating_add(self.shown(doc, &found.art, drawn));
+        self.arts.insert(key, art);
         art
     }
 }
@@ -212,17 +218,25 @@ fn graphics_weight(doc: &Document, n: &Node) -> u64 {
 /// The objects in `n`, art of `doc`, its masks included, with those that long paths, type (one for
 /// each byte of its text) and large images count as.
 pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
-    let mut total = 0_u64;
-    walk_with_masks(n, &mut |c| {
-        let more = match &c.kind {
-            NodeKind::Path { path, .. } => anchor_objects(path),
-            NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
-            NodeKind::Image(im) => {
-                im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT
-            }
-            _ => 0,
-        };
-        total = total.saturating_add(more as u64).saturating_add(1);
-    });
+    weight_for(doc, n, false)
+}
+
+/// [`weight`], without the hidden members and disabled opacity masks when `drawn`.
+fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
+    let more = match &n.kind {
+        NodeKind::Path { path, .. } => anchor_objects(path),
+        NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
+        NodeKind::Image(im) => {
+            im.pixels.as_deref().or_else(|| doc.images.get(&im.key)).map_or(0, |blob| blob.bytes.len()) / IMAGE_BYTES_AN_OBJECT
+        }
+        _ => 0,
+    };
+    let mut total = (more as u64).saturating_add(1);
+    for child in n.children().into_iter().flatten().filter(|c| !drawn || c.visible) {
+        total = total.saturating_add(weight_for(doc, child, drawn));
+    }
+    if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
+        total = total.saturating_add(weight_for(doc, &mask.art, drawn));
+    }
     total
 }

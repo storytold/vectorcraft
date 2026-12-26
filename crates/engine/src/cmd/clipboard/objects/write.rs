@@ -955,7 +955,7 @@ impl<'a> Writer<'a> {
     /// path stays. Measure and draw with the resources in `clip`, or the writer's clipboard when
     /// it is absent. Returns `None` when the core cannot carry the rest of `art`, `art` holds more than
     /// [`MAX_DISTORTED_IMAGES`] of them, one cannot be drawn at that scale, or together they exceed
-    /// the pixel or payload limits. When `clip` is supplied, they must also fit the symbol fallback budget.
+    /// the pixel or payload limits. They must also fit the symbol fallback budget.
     pub(super) fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64, clip: Option<&Clipboard>) -> Option<()> {
         let count = art.iter().map(distorted_images).sum::<usize>();
         if count == 0 || count > MAX_DISTORTED_IMAGES {
@@ -988,15 +988,14 @@ impl<'a> Writer<'a> {
         let mut keys = std::collections::HashSet::with_capacity(count);
         let clip = clip.unwrap_or(self.clip);
         let inside = !self.showing.is_empty();
+        let doc = resources.as_ref().unwrap_or(&self.doc);
         // The supplied clipboard can define different symbols with the same names.
         if resources.is_some() {
             self.symbols.forget_symbols();
         }
         let mut draw = |n: &mut Node| {
             let b = bounds.pop_front()?;
-            if let Some(doc) = &resources {
-                self.symbols.fallback(doc, n, true, inside).ok()?;
-            }
+            self.symbols.fallback(doc, n, true, inside).ok()?;
             let (png, (width, height), xf) = Self::picture(clip, unshown(n), b, scale)?;
             let blob = ImageBlob::png(png);
             let key = blob.content_key();

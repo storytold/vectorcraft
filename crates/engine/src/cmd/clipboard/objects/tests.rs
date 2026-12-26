@@ -1648,6 +1648,33 @@ fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
     assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Image { .. })));
 }
 
+/// 256 placed documents fill the room for PNGs. Each copy in a Repeater counts, and so does one in a
+/// mask or in the art of a symbol. A hidden one in a group does not count.
+#[test]
+fn placed_files_charge_png_work_through_containers() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{OpacityMask, RepeatSpec, Symbol};
+
+    let (_dir, mut clip) = copy_placed_document("clipboard-placed-png-budget", &doubling_symbols(0).to_document());
+    let placed = clip.nodes[0].clone();
+    let mut hidden = placed.clone();
+    hidden.visible = false;
+    let group = Node::group(NodeId(9002), vec![Arc::new(placed.clone()), Arc::new(hidden)]);
+    let repeat = Node::new(NodeId(9003), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(group.clone())], 3, Some(40.0))));
+    let mut masked = Node::group(NodeId(9004), vec![]);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(repeat.clone(), true)));
+    clip.symbols.push(Symbol { name: "Placed art".into(), art: Arc::new(masked.clone()), dynamic: false });
+    let instance = Node::new(NodeId(9005), NodeKind::SymbolInstance { symbol: "Placed art".into(), xf: Affine::IDENTITY });
+    let doc = clip.to_document();
+    for (node, fit) in [(placed, 256), (group, 256), (repeat, 85), (masked, 85), (instance, 85)] {
+        let mut budget = SymbolBudget::default();
+        for _ in 0..fit {
+            assert_eq!(budget.fallback(&doc, &node, true, false), Ok(()), "{:?}", node.id);
+        }
+        assert_eq!(budget.fallback(&doc, &node, true, false), Err(NoRoom), "{:?}", node.id);
+    }
+}
+
 /// A placed document's distorted image uses the document's own symbol in its opacity mask.
 #[test]
 fn a_placed_documents_distorted_image_pastes_with_its_own_symbol_in_the_mask() {
@@ -2367,22 +2394,32 @@ fn distorted_images_charge_the_symbol_art_in_their_masks() {
         image.extras_mut().mask = Some(Box::new(mask.clone()));
     }
 
-    let clip = Clipboard::default();
     // Each mask's symbol art costs the minimum charge of 512 objects per PNG.
     for (count, room, want) in [(2, 512, None), (2, 1024, Some(())), (3, 1024, None)] {
-        let mut writer = super::write::Writer::new(&clip, usize::MAX);
-        let used = MAX_SYMBOL_NODES - room;
-        writer.symbols = SymbolBudget::with_room(used);
-        writer.symbols.spend(used).unwrap();
-        writer.symbols.give_back(used);
+        for replacement in [false, true] {
+            let empty = Clipboard::default();
+            let clip = if replacement { &empty } else { &resources };
+            let mut writer = super::write::Writer::new(clip, usize::MAX);
+            let used = MAX_SYMBOL_NODES - room;
+            writer.symbols = SymbolBudget::with_room(used);
+            writer.symbols.spend(used).unwrap();
+            writer.symbols.give_back(used);
 
-        let mut art = images[..count].to_vec();
-        assert_eq!(writer.draw_distorted_images(&mut art, 1.0, Some(&resources)), want, "{count} images with room for {room} objects");
-        if count == 3 {
-            // The oversized third image prevents all drawing, leaving room for both smaller images.
-            let doc = resources.to_document();
-            for image in &images[..2] {
-                assert_eq!(writer.symbols.fallback(&doc, image, true, false), Ok(()));
+            let mut art = images[..count].to_vec();
+            assert_eq!(
+                writer.draw_distorted_images(&mut art, 1.0, replacement.then_some(&resources)),
+                want,
+                "{count} images with room for {room} objects, replacement clipboard: {replacement}"
+            );
+            if count == 2 && room == 512 {
+                assert_eq!(art[1], images[1], "a refused image keeps its mask and distortion");
+            }
+            if count == 3 {
+                // The oversized third image prevents all drawing, leaving room for both smaller images.
+                let doc = resources.to_document();
+                for image in &images[..2] {
+                    assert_eq!(writer.symbols.fallback(&doc, image, true, false), Ok(()));
+                }
             }
         }
     }
@@ -2604,6 +2641,43 @@ fn the_symbol_art_limit_counts_what_each_object_shows() {
     other.symbols[3].art = other.symbols[0].art.clone();
     budget.forget_symbols();
     assert_eq!(budget.room_for(&other, &clip.nodes[0]), Ok(2));
+}
+
+/// PNG work excludes disabled masks, while retained symbol art includes them.
+#[test]
+fn disabled_masks_only_cost_room_when_retained() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, OpacityMask};
+
+    let mut clip = doubling_symbols(3);
+    let mut masked = Node::group(NodeId(9001), vec![]);
+    let mut mask = OpacityMask::new(clip.nodes[0].clone(), true);
+    mask.disabled = true;
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let doc = clip.to_document();
+    let mut budget = SymbolBudget::with_room(S3_OBJECTS);
+    assert_eq!(budget.room_for(&doc, &masked), Ok(S3_OBJECTS));
+    // An exhausted PNG budget still accepts a disabled mask.
+    budget.spend(S3_OBJECTS).unwrap();
+    budget.give_back(MAX_SYMBOL_NODES);
+    assert_eq!(budget.fallback(&doc, &masked, true, false), Ok(()));
+    masked.extras_mut().mask.as_mut().unwrap().disabled = false;
+    assert_eq!(budget.fallback(&doc, &masked, true, false), Err(NoRoom));
+
+    let hidden = Node::group(NodeId(9002), vec![clip.symbols[0].art.clone(); 1024]);
+    let mut mask = OpacityMask::new(hidden, true);
+    mask.disabled = true;
+    let mut art = (*clip.symbols[0].art).clone();
+    art.extras_mut().mask = Some(Box::new(mask));
+    clip.symbols[0].art = Arc::new(art);
+    let doc = clip.to_document();
+    let mut budget = SymbolBudget::with_room(MAX_SYMBOL_NODES - 512);
+    budget.spend(MAX_SYMBOL_NODES - 512).unwrap();
+    budget.give_back(MAX_SYMBOL_NODES - 512);
+    budget.spend(MAX_SYMBOL_NODES - 512).unwrap();
+    assert!(budget.room_for(&doc, &clip.nodes[0]).is_err());
+    assert_eq!(budget.fallback(&doc, &clip.nodes[0], true, false), Ok(()));
+    assert_eq!(budget.fallback(&doc, &clip.nodes[0], true, false), Err(NoRoom));
 }
 
 /// The copies of a Repeater are counted as the document lays them out, with the size of the art of
