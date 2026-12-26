@@ -12,7 +12,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Pages (`VMpObj` on the document `pages` list), or the trailer page size when no page is stored | artboards, keeping their relative positions |
 | Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
 | Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
-| Clip groups whose first child is a path or compound path | clip groups. The shape keeps its own fill under the art inside it and its own stroke over that art. A shape with nothing left inside opens as a path or compound path with its paint |
+| Clip groups whose first child is a path or compound path | clip groups. The shape keeps its own fill under the art inside it and its own stroke over that art. A shape with nothing left inside, or only empty groups, opens as a path or compound path with its paint |
 | Composite paths | compound paths (even-odd when a child says so). The paths of a composite path inside another join the outer compound path |
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |

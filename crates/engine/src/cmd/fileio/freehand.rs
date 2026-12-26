@@ -135,9 +135,10 @@ impl Builder {
             }
             Item::ClipGroup { clip, children } => {
                 let art: Vec<_> = children.iter().filter_map(|k| self.item(k)).collect();
-                if art.is_empty() {
-                    // Nothing is left to clip. The shape opens as a plain path with its own paint.
-                    return Some(self.path_node(clip, false));
+                if !art.iter().any(|n| holds_art(n)) {
+                    // Nothing is left to clip. The shape opens as the path or compound path it is, with
+                    // its own paint.
+                    return Some(if clip.subpaths.len() > 1 { self.compound(clip) } else { self.path_node(clip, false) });
                 }
                 // A clipping path paints its fill under the art it clips and its stroke over it.
                 let mut nodes = vec![self.path_node(clip, true)];
@@ -386,6 +387,15 @@ fn unblend_deep(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
 /// How many levels of objects `n` has: 1 without objects in it.
 fn levels(n: &Node) -> usize {
     1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
+}
+
+/// Whether `n` is anything but a group with nothing in it, or with only such groups. An image that
+/// was left out can leave one behind.
+fn holds_art(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().any(|n| holds_art(n)),
+        _ => true,
+    }
 }
 
 /// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
@@ -668,10 +678,14 @@ mod tests {
         path
     }
 
-    /// `node` is the path of [`framed`], with its paint, and clips when `clips` is set.
+    /// `node` is the path of [`framed`] with its paint: a clipping path when `clips` is set, else a
+    /// compound path.
     fn assert_framed(node: &Node, clips: bool) {
-        let NodeKind::Path { path, rule: FillRule::EvenOdd, clipping, .. } = &node.kind else { panic!("{:?}", node.kind) };
-        assert_eq!((path.subpaths.len(), *clipping), (2, clips));
+        match &node.kind {
+            NodeKind::Path { path, rule: FillRule::EvenOdd, clipping: true, .. } if clips => assert_eq!(path.subpaths.len(), 2),
+            NodeKind::Compound { children, rule: FillRule::EvenOdd } if !clips => assert_eq!(children.len(), 2),
+            other => panic!("clips {clips}: {other:?}"),
+        }
         let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance) };
         assert_eq!(fill.paint, Paint::solid(color(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })));
         assert_eq!((&stroke.paint, stroke.width), (&Paint::solid(color(Rgba { r: 0.0, g: 0.0, b: 1.0, a: 1.0 })), 2.0));
@@ -698,9 +712,20 @@ mod tests {
 
     #[test]
     fn a_shape_with_nothing_inside_it_opens_as_a_plain_shape_with_its_paint() {
-        let mut builder = Builder::new(Document::new(100.0, 80.0));
-        let node = builder.item(&Item::ClipGroup { clip: framed(), children: Vec::new() }).unwrap();
-        assert_framed(&node, false);
+        let lost = || Item::Image(placed(b"not an image file"));
+        let empty = || Item::Group(Vec::new());
+        for children in [
+            vec![],
+            vec![empty()],
+            vec![lost()],
+            vec![lost(), empty()],
+            vec![Item::Group(vec![lost()])],
+            vec![Item::Group(vec![Item::Group(vec![lost()]), empty()])],
+        ] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.item(&Item::ClipGroup { clip: framed(), children }).unwrap();
+            assert_framed(&node, false);
+        }
     }
 
     #[test]
@@ -710,7 +735,7 @@ mod tests {
         let stroke = Stroke { color: red, width: 0.0, dash: Vec::new(), start_arrow: None, end_arrow: None };
         let stroked = FhPath { stroke: Some(stroke), ..unpainted.clone() };
         let blend = Item::Blend { ends: Box::new([Item::Path(unpainted.clone()), Item::Path(unpainted.clone())]), steps: 2 };
-        for object in [Item::Path(unpainted), Item::Path(stroked), blend, Item::Group(Vec::new())] {
+        for object in [Item::Path(unpainted.clone()), Item::Path(stroked), blend, Item::Group(vec![Item::Path(unpainted)])] {
             let item = Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), object.clone()] };
             let mut builder = Builder::new(Document::new(100.0, 80.0));
             let node = builder.item(&item).unwrap();
@@ -725,7 +750,7 @@ mod tests {
                     assert_eq!(strokes, usize::from(path.stroke.is_some()));
                 }
                 (Item::Blend { .. }, NodeKind::Blend { children, .. }) => assert_eq!(children.len(), 2, "{children:?}"),
-                (Item::Group(_), NodeKind::Group { children, clip: false }) => assert!(children.is_empty(), "{children:?}"),
+                (Item::Group(_), NodeKind::Group { children, clip: false }) => assert_eq!(children.len(), 1, "{children:?}"),
                 (object, kind) => panic!("unexpected node for {object:?}: {kind:?}"),
             }
         }
