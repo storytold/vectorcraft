@@ -32,6 +32,7 @@ use vectorcraft_engine::font_export::{
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
+pub(crate) mod add_art;
 pub(crate) mod auto_kern;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
@@ -2510,7 +2511,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // The settings scroll inside the dialog, so a control that takes the focus scrolls into view.
     let mut measured_width = width;
     let mut measured_rect = fit_rect;
+    let mut dropped_art = None;
     dialog.show(ui, |ui, _| {
+        dropped_art = dropped_art.take().or_else(|| add_art::dropped(ui, st.map(|st| (st.uid, st.reverts))?));
         let body_width = ui.max_rect().width();
         // The tabs and the open settings can take less than the contents need for their wide layout.
         if fit_rect.is_none() {
@@ -2542,7 +2545,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     });
     #[cfg(not(target_arch = "wasm32"))]
     let asked_install = contents.asked.install;
-    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, .. } = contents.asked;
+    let window::Asked { preview, action, collection, coverage, mut jump, add, assign, add_art, .. } = contents.asked;
     if measured_width != width {
         s.min_dialog_width = measured_width;
         ctx.request_repaint();
@@ -2606,6 +2609,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             Err(error) => s.fail(error),
         }
     }
+    add_art::asked(app, &mut s, &ctx, add_art, dropped_art.as_deref());
     if open {
         auto_kern::save_result(&mut s, app, &ctx);
     }
@@ -2820,6 +2824,9 @@ mod tests {
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Artboard, Document, Node};
     use vectorcraft_engine::font_export::collect;
+
+    include!("tests/support/font_studio/tests.rs");
+
     fn app_with_artboards(rects: &[Rect]) -> VectorcraftApp {
         let mut doc = Document::new(275., 275.);
         doc.artboards[0].name = "A".into();
@@ -4043,45 +4050,6 @@ mod tests {
             assert!(panel.enabled("A  U+0041 Go to glyph artboard"));
             assert_eq!(panel.shows("The font already has the maximum number of mapped glyphs."), at_limit);
         }
-    }
-
-    fn place_glyph_in_copy(doc: &Document) -> Result<Artboard, String> {
-        let mut session = vectorcraft_engine::Session::new();
-        session.add_document(doc.clone(), None);
-        session.execute("document.addGlyphArtboard", &serde_json::json!({"character": "B"})).map_err(|error| error.to_string())?;
-        Ok(session.doc().map_err(|error| error.to_string())?.doc.artboards[doc.artboards.len()].clone())
-    }
-
-    #[test]
-    fn missing_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
-        let mut doc = Document::new(100., 100.);
-        doc.artboards[0].name = "A".into();
-        let layer = doc.layers[0].id;
-        let artwork = Rect::new(150., 30., 190., 70.);
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
-        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
-        let board = place_glyph_in_copy(&doc)?;
-        assert_eq!(board.name, "U+0042");
-        let placed = board.rect;
-        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn the_first_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
-        let mut doc = Document::new(100., 100.);
-        doc.artboards.clear();
-        let no_artwork = place_glyph_in_copy(&doc)?;
-        assert_eq!(no_artwork.name, "U+0042");
-        assert_eq!(no_artwork.rect, Rect::new(632., 0., 1244., 792.));
-        let artwork = Rect::new(700., 50., 730., 80.);
-        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
-        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|error| error.to_string())?;
-        let board = place_glyph_in_copy(&doc)?;
-        assert_eq!(board.name, "U+0042");
-        let placed = board.rect;
-        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
-        Ok(())
     }
 
     #[test]

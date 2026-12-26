@@ -902,6 +902,31 @@ fn a_step_of_a_blend_that_is_a_group_with_a_fill_of_its_own_is_painted() {
     assert_drawn(&d, 25, [0, 0, 200]);
 }
 
+/// The steps of a live blend between two paths with a Multiply fill isolate their blending as the
+/// nearer key does: the step next to the isolating key covers the art below it, and the others
+/// multiply with it, on the canvas and in the file.
+#[test]
+fn a_step_next_to_an_isolating_key_does_not_blend_with_the_art_below() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind};
+
+    let multiplied_orange = [102, 122, 51];
+    for (first, second) in [(true, false), (false, true), (false, false)] {
+        let [next_to_first, next_to_second] = [first, second].map(|isolate| if isolate { BLUE } else { multiplied_orange });
+        let mut d = Document::new(100.0, 20.0);
+        add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 20.0), (1.0, 0.6, 0.2)));
+        // Both keys are 16 wide, at x 2 and 82, so the three steps are at x 22, 42 and 62.
+        let a = multiplied(&mut d, first);
+        let mut b = multiplied(&mut d, second);
+        b.transform(craft_geom::Affine::translate((80.0, 0.0)), false);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        add(&mut d, Node::new(NodeId(0), NodeKind::Blend { children: vec![a.into(), b.into()], spec }));
+        assert_drawn(&d, 10, next_to_first);
+        assert_drawn(&d, 30, next_to_first);
+        assert_drawn(&d, 70, next_to_second);
+        assert_drawn(&d, 90, next_to_second);
+    }
+}
+
 /// A blend that is neutral to knockout knocks out inside a knockout group. The blend is one element
 /// of that group: the art below shows through as much as the steps let it.
 #[test]

@@ -1164,6 +1164,7 @@ impl Renderer {
             None => self.group_art(f, a, cache),
         };
         self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art, images));
+        self.ask_for_placed_files(f, a, std::slice::from_ref(&art));
     }
 
     /// The art of `a` that [`Self::draw_fx_group`] draws in frame `f`, in the inks of the visible

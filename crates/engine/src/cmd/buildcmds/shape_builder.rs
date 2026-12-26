@@ -255,7 +255,7 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
         // In isolation mode only the isolated layer or group's paths bound areas, and the new path
         // goes inside it.
         let found = b::fill_area_roots(d, st.isolation, named.as_deref()).map(|(roots, scope)| {
-            let mut finder = b::AreaFinder::new(d, &roots, scope, gap, open_filled_as_closed);
+            let mut finder = b::AreaFinder::new(d, &roots, scope, gap, open_filled_as_closed).one_shot();
             let area = finder.find(pt);
             (area, finder.gaps_limited())
         });

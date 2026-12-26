@@ -58,7 +58,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
-use vectorcraft_doc::hit::placed_within;
+use vectorcraft_doc::hit::{drawn_document, outermost, placed_within};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Scaling, Selection, StrokeLayer,
     SymbolBoxes,
@@ -234,6 +234,25 @@ pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measur
     }
     let (objects, approximate) = exact_page_bounds(doc, &selection.whole(), m);
     let rect = union_opt(objects, selection.anchors_box(doc))?;
+    Some(PageBoundsReadout { rect, approximate })
+}
+
+/// [`anchor_bounds_with`] where the canvas shows the selection of `doc`
+/// ([`drawn_anchor_page_readout_with`]).
+pub fn drawn_anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Option<Rect> {
+    drawn_anchor_page_readout_with(selection, doc, m).map(|readout| readout.rect)
+}
+
+/// [`anchor_page_readout_with`] where the canvas shows the selection of `doc`: a key that a blend
+/// turns or moves, and the selected anchors in it, are measured where the blend draws them, also
+/// with the blend selected.
+pub fn drawn_anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measure) -> Option<PageBoundsReadout> {
+    if selection.anchors.is_empty() {
+        return None;
+    }
+    let whole = outermost(doc, &selection.whole());
+    let (objects, approximate) = exact_page_bounds(&drawn_document(doc, whole.iter().copied()), &whole, m);
+    let rect = union_opt(objects, selection.drawn_anchors_box(doc))?;
     Some(PageBoundsReadout { rect, approximate })
 }
 
@@ -3097,8 +3116,14 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
         if let Some((_, st)) = strokes.next_if(|(index, _)| *index == i)
             && let Some(region) = stroke::with_trimmed_outline(|| Some((stroke::outline_region(&path, rule, st), true)))
         {
-            let fill =
-                FillLayer { opacity: st.opacity, blend: st.blend, visible: st.visible, overprint: st.overprint, ..FillLayer::new(st.paint.clone()) };
+            let fill = FillLayer {
+                opacity: st.opacity,
+                blend: st.blend,
+                visible: st.visible,
+                overprint: st.overprint,
+                darkened: st.darkened,
+                ..FillLayer::new(st.paint.clone())
+            };
             let ap = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
             pieces.push(Arc::new(Node::path(n.id, region, ap)));
         } else {

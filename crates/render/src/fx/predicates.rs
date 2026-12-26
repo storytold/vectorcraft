@@ -157,15 +157,17 @@ pub(crate) fn has_object_fx(n: &Node) -> bool {
 /// Does the measure of `n` keep the hidden objects, guides and template layers in it, which its own
 /// effects read? That of a Shaper group does, and that of an object with a visible geometry,
 /// Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its own visible fills or
-/// strokes.
+/// strokes, other than the one by which Document Setup › Don't Fill Open Paths leaves open subpaths
+/// out of a fill ([`vectorcraft_doc::open_fills::CLOSED_PARTS`]).
 pub(crate) fn keeps_undrawn(n: &Node) -> bool {
+    use vectorcraft_doc::open_fills::is_part_effect;
     n.extras().shaper.is_some()
         || effects::has_geometry(&n.appearance.effects)
         || effects::has_pathfinder(n)
         || effects::has_crop_marks(n)
         || effects::has_revolve(n)
         || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible && !is_part_effect(&e.id)))
 }
 
 /// The alternate-art dispatches other than a group or layer's own container appearance.

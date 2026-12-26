@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Blend"],
             Some("Cmd+Alt+Shift+B"),
-            "{} release the selected blends: the key objects come back and the spine (if the blend has one) stays as a path with no fill or stroke, below them; a blend with a name, opacity, blend mode, isolation, opacity mask or appearance of its own comes back as a group keeping them (and its knockout) → {ids (the keys), spines: [ids], groups: [ids]}",
+            "{} release the selected blends: the key objects come back and the spine (if the blend has one) stays as a path with no fill or stroke, below them; a blend with a name, opacity, blend mode, isolation, opacity mask or appearance of its own comes back as a group keeping them (and its knockout, except that Knockout Group is off with a visible 3D effect) → {ids (the keys), spines: [ids], groups: [ids]}",
             has_blend,
             blend_release
         ),
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Blend"],
             None,
-            "{} replace the selected blends by groups of their keys and steps, each keeping the blend's id, name, transparency (knockout and isolation included), opacity mask and appearance; a step of one subpath is a plain path, also between compound paths → {ids}",
+            "{} replace the selected blends by groups of their keys and steps, each keeping the blend's id, name, transparency (knockout and isolation included, except that Knockout Group is off with a visible 3D effect), opacity mask and appearance; a step of one subpath is a plain path, also between compound paths → {ids}",
             has_blend,
             blend_expand
         ),
@@ -210,7 +210,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Envelope Distort"],
             None,
-            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask, and its effects on a group around the content with the envelope's id) → {ids}",
+            "{} release the selected envelopes into their content and their shape (a grey gradient mesh for warp and mesh envelopes, the path for a top-object envelope; the content keeps the envelope's opacity, blend mode and opacity mask, and its effects on a group around the content with the envelope's id, whose Knockout Group is off with a visible 3D effect) → {ids}",
             has_envelope,
             env_release
         ),
@@ -228,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined, symbol instances as their art, except in a clipping path, whether the envelope is in it or holds it, where an instance adds nothing to the region and stays an undistorted instance; in a clipping path, the art of placed documents clipped to their distorted frames, by which the path keeps clipping), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined, symbol instances as their art, except in a clipping path, whether the envelope is in it or holds it, where an instance adds nothing to the region and stays an undistorted instance; in a clipping path, the art of placed documents clipped to their distorted frames, by which the path keeps clipping), keeping name, effects, opacity, blend mode, isolation, knockout (except that Knockout Group is off with a visible 3D effect), opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),

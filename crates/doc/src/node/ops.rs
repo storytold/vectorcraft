@@ -504,17 +504,17 @@ impl Node {
         match &self.kind {
             NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
             NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
-            NodeKind::Repeat(r) => {
-                let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
-                let most = past.iter().copied().fold(0.0, f64::max);
-                match symbols {
-                    Some(s) => r.reach_of_copies(s, &past),
-                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
+            NodeKind::Repeat(r) => match symbols {
+                Some(s) => r.reach_of_copies(s, |n| n.letters_past_bounds(symbols)),
+                None => {
+                    let most = r.repeated().iter().map(|n| n.letters_past_bounds(None)).fold(0.0, f64::max);
+                    if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) {
                         r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+                    } else {
+                        most
                     }
-                    None => most,
                 }
-            }
+            },
             _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
         }
     }
@@ -1032,14 +1032,13 @@ impl Node {
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
-    /// graph's art is drawn square to, the boxes a path stands for between 9-slice guides and in a
-    /// repeat, and the box and the art that its gradients follow.
+    /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
+    /// a path stands for between 9-slice guides and in a repeat, and the box and the art that its
+    /// gradients follow.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
-        if let Some(graph) = &mut e.graph
-            && !sc.keep_box_angle
-        {
-            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        if let Some(graph) = &mut e.graph {
+            graph.transform_axes(a);
         }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
@@ -1129,7 +1128,7 @@ impl Node {
     /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
     fn scale_strokes_and_effects(&mut self, a: Affine, sc: &Scaling) {
         let Some(k) = sc.stroke_factor(a) else { return };
-        if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
+        if matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a, sc.repeater_extent)) {
             return;
         }
         self.appearance.scale_strokes(k);
@@ -1147,7 +1146,7 @@ impl Node {
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
         #[cfg(test)]
         super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
-        let whole = Scaling { repeater_extent: false, ..*sc };
+        let whole = sc.with_repeaters_whole();
         let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
         self.transform_extras(a, sc);
