@@ -38,6 +38,9 @@ pub struct Padded {
     /// The area needed more runs than [`MAX_SPREAD_RUNS`] (or more than half the stops allowed,
     /// two to a run), or runs past [`MAX_SPREAD_LEVEL`]: the gradient pads past the runs written.
     pub capped: bool,
+    /// The runs left out some of the stops along the curves of Smooth midpoints, to fit the stops
+    /// allowed.
+    pub simplified: bool,
 }
 
 impl Gradient {
@@ -67,7 +70,11 @@ impl Gradient {
             return None;
         }
         if self.mirrors_a_hue_turn() {
-            return self.as_classic_curve().padded_runs(geom, area, max_stops, keep_model);
+            let curve = self.as_classic_curve();
+            let mut padded = curve.padded_runs(geom, area, max_stops, keep_model)?;
+            let fewer = padded.gradient.stops.len() < whole_run(&curve.stops).len().saturating_mul(padded.runs);
+            padded.simplified |= fewer && !self.painted_midpoints().is_straight();
+            return Some(padded);
         }
         let period = geom.period(kind, self.repeat_count());
         let corners = [Point::new(area.x0, area.y0), Point::new(area.x1, area.y0), Point::new(area.x1, area.y1), Point::new(area.x0, area.y1)];
@@ -92,7 +99,7 @@ impl Gradient {
             _ => lo,
         };
         let n = (hi - lo).min(most as f64).max(1.0);
-        let (one, midpoints) = self.one_run(n as usize, budget / n as usize, keep_model);
+        let (one, midpoints, simplified) = self.one_run(n as usize, budget / n as usize, keep_model);
         // A radial or diamond writes its runs among the levels from 0, which its stops' offsets
         // (single-precision fractions of the outermost level) tell apart only so far out, the
         // nearer the closer its stops lie: past that, the runs end there and the gradient pads.
@@ -115,7 +122,7 @@ impl Gradient {
         };
         let gradient = Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() };
         let first = if centered { lo / (lo + n) } else { 0.0 };
-        Some(Padded { gradient, geom, first, runs: n as usize, capped })
+        Some(Padded { gradient, geom, first, runs: n as usize, capped, simplified })
     }
 
     /// The gradient as it runs from the start of its vector (0) to its end (1), as one that
@@ -152,7 +159,7 @@ impl Gradient {
         let n = self.repeat_count() as usize;
         let budget = max_stops.min(MAX_SPREAD_STOPS);
         let kept = n.min(budget / 2).max(1);
-        let (one, midpoints) = self.one_run(kept, budget / kept, keep_model);
+        let (one, midpoints, _) = self.one_run(kept, budget / kept, keep_model);
         let stops = self.runs(&one, false, 0.0, kept, n as f64);
         Cow::Owned(Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() })
     }
@@ -169,13 +176,23 @@ impl Gradient {
         if self.stops.len() <= max_stops.max(2) {
             return Cow::Borrowed(self);
         }
-        let (stops, midpoints) = self.one_run(1, max_stops, true);
+        let (stops, midpoints, _) = self.one_run(1, max_stops, true);
         Cow::Owned(Gradient { stops, midpoints, ..self.clone() })
     }
 
     /// Does a stop have a CMYK or gray color, the amounts of ink of which a file in inks keeps?
     pub fn has_ink_colors(&self) -> bool {
         self.stops.iter().any(|s| matches!(s.color, Color::Cmyk { .. } | Color::Gray { .. }))
+    }
+
+    /// The gradient without its stops' links to swatches, for output that holds only the colors on
+    /// screen: its runs then follow the curve of a Smooth midpoint between two swatches too.
+    pub fn without_links(&self) -> Gradient {
+        let mut g = self.clone();
+        for s in &mut g.stops {
+            (s.swatch, s.tint, s.plates) = (None, 1.0, None);
+        }
+        g
     }
 
     /// Do its midpoints mix Straight where those of `source`, whose runs it has written out, mix
@@ -191,16 +208,19 @@ impl Gradient {
     /// curves instead, so every run still looks the same, except between two inks that one stop
     /// can't hold: those keep their inks and their midpoint, drawn Straight. A Classic gradient's
     /// stops on the curves have the colors [`Self::sample_keep_model`] gives with `keep_model`,
-    /// else those of [`Self::sample`].
-    fn one_run(&self, runs: usize, budget: usize, keep_model: bool) -> (Vec<GradientStop>, MidpointCurve) {
+    /// else those of [`Self::sample`]. Also gives whether the run left out some of the stops along
+    /// the curves to fit `budget`.
+    fn one_run(&self, runs: usize, budget: usize, keep_model: bool) -> (Vec<GradientStop>, MidpointCurve, bool) {
         let midpoints = self.painted_midpoints();
         let whole = whole_run(&self.stops);
         if !midpoints.is_straight() && moved_midpoints(&whole).saturating_mul(runs) > MAX_SMOOTH_MIDPOINTS {
+            let own = whole.len();
             let run = Gradient { stops: whole, ..self.clone() };
             let stops = run.midpoint_stops_on(midpoints, keep_model, |a, b| !a.shares_ink(b)).into_owned().stops;
-            return (fit_run(stops, budget, self.method), MidpointCurve::Straight);
+            let simplified = stops.len() > own && stops.len() > budget.max(2);
+            return (fit_run(stops, budget, self.method), MidpointCurve::Straight, simplified);
         }
-        (fit_run(whole, budget, self.method), midpoints)
+        (fit_run(whole, budget, self.method), midpoints, false)
     }
 
     /// One cycle of a gradient that repeats or reflects, which repeated end to end paints it, as
@@ -215,7 +235,7 @@ impl Gradient {
             return self.as_classic_curve().cycle();
         }
         let runs = if self.spread == GradientSpread::Reflect { 2 } else { 1 };
-        let (one, midpoints) = self.one_run(runs, usize::MAX, false);
+        let (one, midpoints, _) = self.one_run(runs, usize::MAX, false);
         let stops = self.runs(&one, false, 0.0, runs, runs as f64);
         Some((Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() }, runs as u32))
     }

@@ -4,7 +4,7 @@
 
 use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
@@ -434,6 +434,30 @@ fn spread_gradients_give_repeating_css_gradients() {
     let conic = css(GradientKind::Conic, GradientSpread::Repeat, ring).unwrap();
     assert!(conic.starts_with("conic-gradient(from 90deg at 40px 30px, #ffffff 0%, #000000 25%, #ffffff 25%"), "{conic}");
     assert!(conic.ends_with("#000000 100%)"), "{conic}");
+}
+
+/// A reflected cycle with more Smooth midpoints than one gradient draws Smooth has stops along
+/// their curves, between stops of two process swatches too: CSS holds colors only.
+#[test]
+fn reflected_smooth_midpoints_between_swatches_keep_their_curves_in_css() {
+    let stops = (0..=129u8).map(|i| {
+        let (name, color) = if i.is_multiple_of(2) { ("Ink", Color::BLACK) } else { ("Snow", Color::rgb(0.9, 0.9, 0.9)) };
+        GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new(f32::from(i) / 129.0, color) }
+    });
+    let mut d = doc();
+    let g = Gradient {
+        spread: vectorcraft_color::GradientSpread::Reflect,
+        repeats: 2,
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        ..Gradient::new(GradientKind::Linear, stops.collect())
+    };
+    let mut n = rect(&mut d, (0.0, 0.0, 100.0, 60.0), 0.0);
+    n.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0).into();
+    let id = add(&mut d, n);
+    let css = prop(&one(&d, id, &CssOptions::default()), "background-image").map(str::to_string).unwrap();
+    // One stop for each midpoint would make 260 stops and 258 midpoints.
+    let written = css.matches('#').count();
+    assert!(css.starts_with("repeating-linear-gradient(") && written > 4 * 258, "{written} stops");
 }
 
 #[test]

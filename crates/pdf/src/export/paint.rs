@@ -546,6 +546,7 @@ impl Exporter<'_> {
                         Some(padded) => {
                             self.warn_capped(padded.capped);
                             self.warn_straightened(padded.gradient.straightens(&g.gradient));
+                            self.warn_simplified(padded.simplified);
                             padded_paint(g, padded)
                         }
                         // Levels over `bounds` that are not finite (a vector of no length): the
@@ -918,9 +919,9 @@ impl Exporter<'_> {
         }
         // A diamond that repeats or reflects: its stops repeated over the levels the area reaches
         // from the center, then split into quadrants, each of which runs those levels.
-        let (diamond, geom, capped) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) {
-            Some(padded) => (padded.gradient, padded.geom, padded.capped),
-            None => (g.gradient.clone(), g.resolve(bounds), false),
+        let (diamond, geom, capped, simplified) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) {
+            Some(padded) => (padded.gradient, padded.geom, padded.capped, padded.simplified),
+            None => (g.gradient.clone(), g.resolve(bounds), false, false),
         };
         // A Perceptual one of spot inks whose ink curve no longer fits with its stops repeated.
         if !diamond.method.is_classic() && !diamond.fits_ink_tints() {
@@ -946,6 +947,7 @@ impl Exporter<'_> {
         self.warn("diamond gradients are exported as four linear gradients");
         self.warn_capped(capped);
         self.warn_straightened(straightened);
+        self.warn_simplified(simplified);
         for (paint, path) in drawn {
             s.set_stroke(None);
             s.set_fill(Some(krilla::paint::Fill { paint, opacity: krilla::num::NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
@@ -971,13 +973,14 @@ impl Exporter<'_> {
         if !g.gradient.method.is_classic() && !padded.gradient.fits_ink_tints() {
             return false;
         }
-        let (capped, straightened) = (padded.capped, padded.gradient.straightens(&g.gradient));
+        let (capped, straightened, simplified) = (padded.capped, padded.gradient.straightens(&g.gradient), padded.simplified);
         let paint = padded_paint(g, padded);
         let (Some(paint), Some(path)) = (self.paint(s, &paint, bounds), to_path(s, &kurbo::Shape::to_path(&area.abs(), 0.1))) else {
             return false;
         };
         self.warn_capped(capped);
         self.warn_straightened(straightened);
+        self.warn_simplified(simplified);
         s.set_stroke(None);
         s.set_fill(Some(krilla::paint::Fill { paint, opacity: krilla::num::NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
         s.draw_path(&path);
@@ -1004,6 +1007,17 @@ impl Exporter<'_> {
             self.warn(format!(
                 "gradients that repeat or reflect with more than {} Smooth midpoints in all are exported with those between a swatch and another color Straight",
                 vectorcraft_color::gradient::MAX_SMOOTH_MIDPOINTS
+            ));
+        }
+    }
+
+    /// Warn when the runs written of a gradient that repeats or reflects left out stops along the
+    /// curves of its Smooth midpoints ([`vectorcraft_color::gradient::Padded::simplified`]).
+    fn warn_simplified(&mut self, simplified: bool) {
+        if simplified {
+            self.warn(format!(
+                "gradients that repeat or reflect are exported with fewer stops along the curves of their Smooth midpoints when all their runs would need more than {}",
+                vectorcraft_color::gradient::MAX_SPREAD_STOPS
             ));
         }
     }

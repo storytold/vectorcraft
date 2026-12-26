@@ -95,22 +95,81 @@ fn whole_marks(written: &[Option<&str>]) -> Vec<Option<MidpointMark>> {
     marks
 }
 
+/// How far (0..1) a marked stop's color and opacity may lie from the mix its mark stands for
+/// ([`on_the_curve`]): past the rounding of written colors.
+const MARK_COLOR_ROOM: f32 = 0.02;
+
+/// The stop `s` of an SVG gradient, unlinked and with a centered midpoint.
+fn stop_of(s: &usvg::Stop) -> GradientStop {
+    let c = s.color();
+    GradientStop { opacity: s.opacity().get(), ..GradientStop::new(s.offset().get(), Color::rgb8(c.red, c.green, c.blue)) }
+}
+
+/// Does the stop `s` between `a` and `b` have the color and opacity that the mark's midpoint on `a`
+/// gives there? Our export rounds offsets to four decimals, or six on a Smooth curve, so the mix,
+/// one for the color and the opacity, may be that of an offset as near as that.
+fn on_the_curve((midpoint, curve): MidpointMark, a: &usvg::Stop, s: &usvg::Stop, b: &usvg::Stop) -> bool {
+    let (from, to) = (GradientStop { midpoint: midpoint.clamp(0.0, 1.0), ..stop_of(a) }, stop_of(b));
+    if from.offset >= to.offset {
+        return true;
+    }
+    let room = if curve.is_straight() { 1.5e-4 } else { 2e-6 };
+    let mix = |t: f32| curve.mix_at(&from, &to, t.clamp(from.offset, to.offset));
+    let (low, high) = (mix(s.offset().get() - room), mix(s.offset().get() + room));
+    let channels = |s: &usvg::Stop| {
+        let c = s.color();
+        [f32::from(c.red) / 255.0, f32::from(c.green) / 255.0, f32::from(c.blue) / 255.0, s.opacity().get()]
+    };
+    // The mixes that every channel so far allows.
+    let (mut least, mut most) = (low, high);
+    for ((x, y), shown) in channels(a).into_iter().zip(channels(b)).zip(channels(s)) {
+        let (span, gone) = (y - x, shown - x);
+        if span == 0.0 {
+            if gone.abs() > MARK_COLOR_ROOM {
+                return false;
+            }
+            continue;
+        }
+        let (p, q) = ((gone - MARK_COLOR_ROOM) / span, (gone + MARK_COLOR_ROOM) / span);
+        (least, most) = (least.max(p.min(q)), most.min(p.max(q)));
+    }
+    least <= most
+}
+
+/// The `marks` of `stops` whose stops still lie on the curve they stand for
+/// ([`on_the_curve`]): in a file where an editor added, moved or recolored a stop, folding the
+/// others would change the gradient.
+fn marks_on_curves(stops: &[usvg::Stop], marks: &[Option<MidpointMark>]) -> Vec<Option<MidpointMark>> {
+    let mut kept = vec![None; marks.len()];
+    let mut start = 0;
+    for run in marks.chunk_by(|a, b| a.is_some() == b.is_some()) {
+        let (from, end) = (start, start + run.len());
+        start = end;
+        let ends = from.checked_sub(1).and_then(|i| stops.get(i)).zip(stops.get(end));
+        let (Some(&Some(mark)), Some((a, b))) = (run.first(), ends) else { continue };
+        if stops[from..end].iter().all(|s| on_the_curve(mark, a, s, b)) {
+            kept[from..end].fill(Some(mark));
+        }
+    }
+    kept
+}
+
 /// A gradient's stops, with the midpoint stops `marks` names folded back into the midpoints of
-/// the stops before them, and the curve of those midpoints.
+/// the stops before them where they lie on those midpoints' curve ([`marks_on_curves`]), and the
+/// curve of those midpoints.
 pub(super) fn gradient_stops(g: &usvg::BaseGradient, marks: Option<&[Option<MidpointMark>]>) -> (Vec<GradientStop>, MidpointCurve) {
-    let marks = marks.filter(|m| m.len() == g.stops().len());
+    let marks = marks.filter(|m| m.len() == g.stops().len()).map(|m| marks_on_curves(g.stops(), m)).unwrap_or_default();
     let mut out: Vec<GradientStop> = Vec::with_capacity(g.stops().len());
     let mut midpoints = MidpointCurve::Straight;
     for (i, s) in g.stops().iter().enumerate() {
-        if let (Some((mid, curve)), Some(prev)) = (marks.and_then(|m| m.get(i).copied().flatten()), out.last_mut()) {
+        if let (Some((mid, curve)), Some(prev)) = (marks.get(i).copied().flatten(), out.last_mut()) {
             prev.midpoint = mid.clamp(0.0, 1.0);
             if !curve.is_straight() {
                 midpoints = curve;
             }
             continue;
         }
-        let c = s.color();
-        out.push(GradientStop { opacity: s.opacity().get(), ..GradientStop::new(s.offset().get(), Color::rgb8(c.red, c.green, c.blue)) });
+        out.push(stop_of(s));
     }
     (out, midpoints)
 }

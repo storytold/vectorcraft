@@ -163,6 +163,18 @@ fn smooth_midpoints_come_back() {
     assert_eq!((one[0].midpoints, one[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, written));
     let (shown, own) = (one[0].sample(0.9).0.to_rgb()[0], want.sample(0.9).0.to_rgb()[0]);
     assert!((shown - own).abs() < 0.01 && (own - 0.72).abs() < 0.01, "{shown} is not {own}");
+    // A stop an editor adds on the curve splits its marks in two groups. The one after it no longer
+    // follows the midpoint's curve between the stops around it, so it stays as stops.
+    let place = |line: &str| line.split("offset=\"").nth(1).and_then(|l| l.split('"').next()).and_then(|v| v.parse::<f32>().ok());
+    let mut lines: Vec<&str> = svg.lines().collect();
+    let after = lines.iter().position(|l| place(l).is_some_and(|o| o > 0.4512)).expect("a stop past 0.4512");
+    lines.insert(after, "<stop offset=\"0.4512\" stop-color=\"#161616\"/>");
+    let split = imported_gradients(&lines.join("\n"));
+    assert!(split[0].stops.len() > 4, "the stops after the added one: {:?}", split[0].stops);
+    for t in [0.3, 0.4, 0.6, 0.75, 0.9] {
+        let (shown, own) = (split[0].sample(t).0.to_rgb()[0], want.sample(t).0.to_rgb()[0]);
+        assert!((shown - own).abs() < 0.01, "at {t}: {shown} is not {own}");
+    }
 }
 
 /// Beside a Smooth midpoint, the stop of a Straight one an edited file has stays a stop: folded, it

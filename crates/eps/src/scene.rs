@@ -66,6 +66,7 @@ const SPREAD_CAPPED: &str =
     "gradients that repeat or reflect are written with at most 256 runs of their stops (at most 16384 stops); they pad past those";
 pub(crate) const SPREAD_STRAIGHTENED: &str =
     "gradients that repeat or reflect with more than 256 Smooth midpoints in all are written with those between a swatch and another color Straight";
+pub(crate) const SPREAD_SIMPLIFIED: &str = "gradients that repeat or reflect are written with fewer stops along the curves of their Smooth midpoints when all their runs would need more than 16384";
 const IMAGE_GRADIENTS_KNOCK_OUT: &str =
     "overprinting freeform and contour gradients knock out the process inks below them when the output device separates the page";
 const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
@@ -2065,6 +2066,9 @@ impl<'a> Scene<'a> {
             }
             if padded.gradient.straightens(&g.gradient) {
                 self.warn(SPREAD_STRAIGHTENED);
+            }
+            if padded.simplified {
+                self.warn(SPREAD_SIMPLIFIED);
             }
             let geom = padded.geom;
             let paint = GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), ..g.clone() };
