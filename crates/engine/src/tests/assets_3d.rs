@@ -208,6 +208,16 @@ fn graphics_are_drawn_over_the_gradient_of_their_face() {
     let picture = &made[front].as_ref().unwrap().png;
     let (left, middle, right) = (pixel(picture, 2, 64), pixel(picture, 64, 64), pixel(picture, 125, 64));
     assert!(left[1] > 200 && left[2] < 50 && is_red(middle) && is_blue(right), "{left:?} {middle:?} {right:?}");
+    // A contour gradient runs inward from every edge under the graphic.
+    fill_with_gradient(&mut s, asset, contour_from("#00ff00"));
+    let d = &s.doc().unwrap().doc;
+    let parts = vectorcraft_render::effects::three_d_meshes_in(Some(d), d.node(d.asset(asset).unwrap().nodes[0]).unwrap()).unwrap();
+    let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default()).unwrap();
+    let picture = &made[front].as_ref().unwrap().png;
+    let [left, right] = [0, 127].map(|x| pixel(picture, x, 64));
+    let [inside, middle] = [32, 64].map(|x| pixel(picture, x, 64));
+    assert!(left[1] > 200 && left[2] < 60 && right[1] > 200 && right[2] < 60, "{left:?} {right:?}");
+    assert!(is_blue(inside) && is_red(middle), "{inside:?} {middle:?}");
 }
 
 #[test]

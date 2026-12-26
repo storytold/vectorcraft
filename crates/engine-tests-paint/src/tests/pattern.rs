@@ -1078,6 +1078,189 @@ fn move_tile_with_art_follows_art_that_snaps_to_the_pixel_grid() {
     assert_eq!(doc(&s).pattern("P").unwrap().tile, start + moved, "the tile moved as far");
 }
 
+/// An instance, selected, that draws its symbol's 40 × 30 art from (`x`, `y`), the symbol's origin:
+/// the art lies off the 20 × 20 square around that origin.
+fn card_instance(s: &mut Session, x: f64, y: f64) -> NodeId {
+    let d = doc_mut(s);
+    let card = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0));
+    let art = Node::path(d.alloc_id(), card, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Card".into(), art: Arc::new(art), dynamic: false });
+    let id = d.alloc_id();
+    let xf = Affine::translate((x, y));
+    let layer = d.default_layer();
+    d.insert(layer, usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "Card".into(), xf })).unwrap();
+    sel(s, &[id]);
+    id
+}
+
+/// Make Pattern from a symbol instance gives a tile the size of the symbol's art, where the
+/// instance draws it; a `width` keeps the tile centered on the art.
+#[test]
+fn make_from_a_symbol_instance_sizes_the_tile_to_its_art() {
+    let mut s = session();
+    let card = card_instance(&mut s, 100.0, 50.0);
+    s.execute("object.pattern.make", &json!({"name": "Cards", "edit": false})).unwrap();
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(100.0, 50.0, 140.0, 80.0));
+    s.execute("object.pattern.make", &json!({"name": "Wide", "ids": [card.0], "width": 60, "edit": false})).unwrap();
+    assert_eq!(doc(&s).pattern("Wide").unwrap().tile, Rect::new(90.0, 50.0, 150.0, 80.0));
+}
+
+/// The tile of a symbol instance whose art turns another symbol fits the turned art's outline, not
+/// the turned box around it: in Make, Pattern Options, Replace Pattern Art and Move Tile with Art.
+/// Place Pattern Art centers the group by that outline too.
+#[test]
+fn a_tile_fits_the_outline_of_a_symbol_turned_inside_a_symbol() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let d = doc_mut(&mut s);
+    let corners = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+    let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+    let triangle = Node::path(d.alloc_id(), triangle, vectorcraft_doc::Appearance::default_art());
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let turned = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangle".into(), xf: turn });
+    for (name, art) in [("Triangle", triangle), ("Outer", turned)] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let outer = d.alloc_id();
+    let xf = Affine::translate((200.0, 50.0));
+    let layer = d.default_layer();
+    d.insert(layer, usize::MAX, Node::new(outer, NodeKind::SymbolInstance { symbol: "Outer".into(), xf })).unwrap();
+    // The turned triangle points up at the origin, with its long side level below it.
+    let side = 100.0 / 2f64.sqrt();
+    let fits = |s: &Session, name: &str, dx: f64| {
+        let tile = doc(s).pattern(name).unwrap().tile;
+        let want = Rect::new(200.0 - side + dx, 50.0, 200.0 + side + dx, 50.0 + side);
+        assert!(close(tile.origin(), want.origin()) && close(Point::new(tile.x1, tile.y1), Point::new(want.x1, want.y1)), "{name}: {tile:?}");
+    };
+    s.execute("object.pattern.make", &json!({"name": "Made", "ids": [outer.0], "edit": false})).unwrap();
+    fits(&s, "Made", 0.0);
+    s.execute("object.pattern.make", &json!({"name": "Other", "ids": [square.0], "edit": false})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Other", "sizeTileToArt": true})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Other", "ids": [outer.0]})).unwrap();
+    fits(&s, "Other", 0.0);
+    let placed = id_of(&s.execute("pattern.placeArt", &json!({"name": "Made", "x": 200, "y": 150})).unwrap());
+    let marker = node(&s, placed).children().unwrap()[0].geometric_bounds().unwrap();
+    assert!(close(marker.center(), Point::new(200.0, 150.0)), "the tile is placed around the point: {marker:?}");
+    sel(&mut s, &[outer]);
+    s.execute("object.pattern.make", &json!({"name": "Edited"})).unwrap();
+    s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
+    let art = tile_art(&s);
+    sel(&mut s, &art);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    fits(&s, "Edited", 10.0);
+    s.execute("pattern.options", &json!({"sizeTileToArt": true})).unwrap();
+    fits(&s, "Edited", 10.0);
+}
+
+/// The tile of an envelope around a symbol instance holds the art that the envelope draws past its
+/// surface, in Make and in Size Tile to Art.
+#[test]
+fn a_tile_holds_the_symbol_art_an_envelope_draws_past_its_surface() {
+    let mut s = session();
+    let d = doc_mut(&mut s);
+    let art = craft_geom::shapes::rectangle(Rect::new(20.0, 25.0, 40.0, 45.0));
+    let art = Node::path(d.alloc_id(), art, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Far".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+    // The mesh is twice the size of the 20 pt square around the origin that it bends the art from.
+    let points = vectorcraft_doc::live::grid_points(Rect::new(0.0, 0.0, 40.0, 40.0), 1, 1);
+    let kind = Box::new(vectorcraft_doc::live::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] });
+    let (options, frame) = (vectorcraft_doc::live::EnvelopeOptions::NEW, Box::new(Affine::IDENTITY));
+    let envelope = NodeKind::Envelope { content: vec![Arc::new(instance)], kind, fidelity: 50.0, editing: false, options, frame };
+    let id = d.alloc_id();
+    let layer = d.default_layer();
+    d.insert(layer, usize::MAX, Node::new(id, envelope)).unwrap();
+    let check = |s: &Session, what: &str| {
+        let tile = doc(s).pattern("Bent").unwrap().tile;
+        assert!(close(tile.origin(), Point::new(60.0, 70.0)) && close(Point::new(tile.x1, tile.y1), Point::new(100.0, 110.0)), "{what}: {tile:?}");
+    };
+    s.execute("object.pattern.make", &json!({"name": "Bent", "ids": [id.0], "edit": false})).unwrap();
+    check(&s, "Make");
+    s.execute("pattern.options", &json!({"name": "Bent", "width": 20, "height": 10})).unwrap();
+    assert_eq!(doc(&s).pattern("Bent").unwrap().tile.size(), craft_geom::kurbo::Size::new(20.0, 10.0));
+    s.execute("pattern.options", &json!({"name": "Bent", "sizeTileToArt": true})).unwrap();
+    check(&s, "Size Tile to Art");
+}
+
+/// A tile made from a level line, or from an instance of a symbol of one, is 1 pt high around the
+/// line, and Size Tile to Art keeps that height when there is no spacing.
+#[test]
+fn a_tile_sized_to_a_level_line_is_a_point_high() {
+    let mut s = session();
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 100, "y1": 50, "x2": 140, "y2": 50})).unwrap());
+    let check = |s: &Session, name: &str| {
+        let tile = doc(s).pattern(name).unwrap().tile;
+        assert!(close(tile.origin(), Point::new(100.0, 49.5)) && close(Point::new(tile.x1, tile.y1), Point::new(140.0, 50.5)), "{name}: {tile:?}");
+    };
+    s.execute("object.pattern.make", &json!({"name": "Line", "ids": [line.0], "edit": false})).unwrap();
+    check(&s, "Line");
+    sel(&mut s, &[line]);
+    let instance = id_of(&s.execute("symbol.new", &json!({"name": "Rule"})).unwrap());
+    s.execute("object.pattern.make", &json!({"name": "Rules", "ids": [instance.0], "edit": false})).unwrap();
+    check(&s, "Rules");
+    s.execute("pattern.options", &json!({"name": "Rules", "sizeTileToArt": true})).unwrap();
+    check(&s, "Rules");
+}
+
+/// Size Tile to Art fits the tile to the art a symbol instance draws, from Pattern Options, Save a
+/// Copy and Done.
+#[test]
+fn size_tile_to_art_fits_the_art_of_a_symbol_instance() {
+    let mut s = session();
+    card_instance(&mut s, 100.0, 50.0);
+    s.execute("object.pattern.make", &json!({"name": "Cards"})).unwrap();
+    let tile = |s: &Session, name: &str| doc(s).pattern(name).unwrap().tile;
+    s.execute("pattern.options", &json!({"sizeTileToArt": true, "hSpacing": 4, "vSpacing": 6})).unwrap();
+    assert_eq!(tile(&s, "Cards"), Rect::new(98.0, 47.0, 142.0, 83.0), "in pattern editing mode");
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("object.pattern.saveCopy", &json!({"name": "Copy"})).unwrap();
+    assert_eq!(tile(&s, "Copy"), Rect::new(108.0, 47.0, 152.0, 83.0), "Save a Copy");
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    assert_eq!(tile(&s, "Cards"), Rect::new(108.0, 47.0, 152.0, 83.0), "Done");
+    s.execute("pattern.options", &json!({"name": "Cards", "hSpacing": 0})).unwrap();
+    assert_eq!(tile(&s, "Cards"), Rect::new(110.0, 47.0, 150.0, 83.0), "the stored art");
+}
+
+/// Replace Pattern Art moves the tile to where a symbol instance draws its art, or with Size Tile
+/// to Art on fits the tile to that art.
+#[test]
+fn replace_art_with_a_symbol_instance_places_the_tile_by_its_art() {
+    let mut s = session();
+    make_dots(&mut s);
+    let card = card_instance(&mut s, 100.0, 50.0);
+    // The square's bounds start at (0, 0) and the drawn card's at (100, 50).
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots"})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().tile, Rect::new(95.0, 45.0, 115.0, 65.0));
+    let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [square.0]})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().tile, Rect::new(-5.0, -5.0, 15.0, 15.0), "back from the card");
+    s.execute("pattern.options", &json!({"name": "Dots", "sizeTileToArt": true})).unwrap();
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots", "ids": [card.0]})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().tile, Rect::new(100.0, 50.0, 140.0, 80.0));
+}
+
+/// Move Tile with Art measures a symbol instance by its art: the square that is leftmost in the
+/// drawn art sets how far the tile moves, though the instance's origin square lies left of it.
+#[test]
+fn move_tile_with_art_measures_a_symbol_instance_by_its_art() {
+    let mut s = session();
+    let card = card_instance(&mut s, 150.0, 50.0);
+    let square = rect(&mut s, 145.0, 20.0, 10.0, 10.0);
+    sel(&mut s, &[card, square]);
+    s.execute("object.pattern.make", &json!({"name": "P"})).unwrap();
+    s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
+    let art = tile_art(&s);
+    let square = *art.iter().find(|id| matches!(node(&s, **id).kind, NodeKind::Path { .. })).unwrap();
+    doc_mut(&mut s).node_mut(square).unwrap().extras_mut().pixel_aligned = true;
+    let start = doc(&s).pattern("P").unwrap().tile;
+    let before = bounds_of(&s, square).origin();
+    sel(&mut s, &art);
+    s.execute("object.move", &json!({"dx": 0.3, "dy": 0})).unwrap();
+    let moved = bounds_of(&s, square).origin() - before;
+    assert!((moved.x - 0.3).abs() > 1e-6, "the square snapped to the grid: {moved:?}");
+    assert_eq!(doc(&s).pattern("P").unwrap().tile, start + moved);
+}
+
 /// `pattern.options {proportional}`, which the Pattern Options panel's Constrain Width and Height
 /// Proportions link passes (#8566): a width or height given alone changes the other in proportion,
 /// in one undo step. Without it the other side stays, and with both given the width wins, as in

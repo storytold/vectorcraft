@@ -683,6 +683,45 @@ fn a_gradient_is_exported_as_a_picture_of_the_art_in_every_format() {
     }
 }
 
+/// Every format writes a contour gradient as one picture of the art: red along the four edges of the
+/// square, and blue from 20 pt inside them.
+#[test]
+fn a_contour_gradient_is_exported_as_a_picture_of_the_art_in_every_format() {
+    for (format, names) in [
+        ("usda", vec!["Box.usda", "Box-texture-1.png"]),
+        ("usdz", vec!["Box.usdz"]),
+        ("gltf", vec!["Box.gltf"]),
+        ("obj", vec!["Box.obj", "Box.mtl", "Box-texture-1.png"]),
+    ] {
+        let (mut s, asset) = painted(format);
+        fill_with_gradient(&mut s, asset, contour_from("#ff0000"));
+        let reply = run(&mut s, "assets.export3D", json!({"textureSize": 128}));
+        assert!(reply["warnings"].is_null(), "{format}: {}", reply["warnings"]);
+        let out = files(&reply);
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names, "{format}");
+        let picture = match format {
+            "gltf" => {
+                let g: Value = serde_json::from_slice(&out[0].1).unwrap();
+                assert_eq!(g["images"].as_array().map(Vec::len), Some(1));
+                continue;
+            }
+            "usdz" => {
+                let start = out[0].1.windows(4).position(|w| w == b"\x89PNG").unwrap();
+                &out[0].1[start..]
+            }
+            _ => &out[out.len() - 1].1[..],
+        };
+        for (what, (x, y)) in [("left", (0, 64)), ("top", (64, 0)), ("right", (127, 64)), ("bottom", (64, 127))] {
+            let edge = pixel(picture, x, y);
+            assert!(is_red(edge), "{format} {what}: {edge:?}");
+        }
+        for (x, y) in [(64, 64), (32, 64), (64, 96)] {
+            let inside = pixel(picture, x, y);
+            assert!(is_blue(inside), "{format} {x} {y}: {inside:?}");
+        }
+    }
+}
+
 /// Put a Transform effect with `params` before the 3D effect of the object of 3D asset `asset`.
 fn transform_first(s: &mut Session, asset: u64, params: Value) {
     let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0];
@@ -708,10 +747,10 @@ fn a_paint_turned_before_the_3d_effect_is_exported_turned() {
     // Red at the left turns counterclockwise to the bottom.
     let picture = &files(&reply)[1].1;
     assert!(is_red(pixel(picture, 64, 125)) && is_blue(pixel(picture, 64, 2)), "{:?}", pixel(picture, 64, 125));
-    s.edit("Contour", |d, _| {
+    s.edit("Freeform", |d, _| {
         for item in &mut d.node_mut(id).unwrap().appearance.items {
             if let Paint::Gradient(g) = item.paint_mut() {
-                g.gradient.kind = vectorcraft_doc::color::GradientKind::Contour;
+                g.gradient.kind = vectorcraft_doc::color::GradientKind::Freeform;
             }
         }
         Ok(())

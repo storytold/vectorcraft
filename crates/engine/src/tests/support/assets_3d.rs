@@ -123,6 +123,11 @@ fn red_to_blue() -> Value {
     json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]})
 }
 
+/// A contour gradient from `edge` at the outline to blue 20 pt inside it.
+fn contour_from(edge: &str) -> Value {
+    json!({"kind": "contour", "contour": {"distance": 20.0}, "stops": [{"offset": 0, "color": edge}, {"offset": 1, "color": "#0000ff"}]})
+}
+
 /// The 100 × 100 square of [`mapped`] without its graphics.
 fn painted(format: &str) -> (Session, u64) {
     let (mut s, asset) = mapped(format);
