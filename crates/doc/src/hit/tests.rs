@@ -825,11 +825,7 @@ fn shifted_art(s: &SymbolBoxes<'_>, n: &Node) -> Option<Node> {
         if shift {
             m = shifted(&m);
         }
-        if copy {
-            Node::group(n.id, vec![Arc::new(shifted(&m)), Arc::new(m)])
-        } else {
-            m
-        }
+        if copy { Node::group(n.id, vec![Arc::new(shifted(&m)), Arc::new(m)]) } else { m }
     }
     let mut found = false;
     let art = draw(s, n, &mut found);
