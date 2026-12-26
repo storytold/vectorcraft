@@ -816,11 +816,11 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-/// Replace blend `id` by a group of its keys and steps in place, keeping everything about the
-/// blend itself: id, name, visibility, lock, transparency (isolation included), opacity mask and
-/// appearance, without the visible Pathfinder effects, which would combine its steps, unless its 3D
-/// effect builds faces from them ([`settle_object_pieces`]). The knockout is kept too, unless a
-/// visible 3D effect builds a solid ([`blend_group`]).
+/// Replace blend `id` by a group of its keys and steps in place, keeping its id, name, visibility, lock,
+/// transparency (isolation included), opacity mask and effects. The visible Pathfinder effects, which would
+/// combine its steps, stay only where its 3D effect builds faces from them ([`settle_object_pieces`]). Its
+/// own fills and strokes stay only where the faces of a 3D effect follow them ([`drop_unused_paint`]). The
+/// knockout is kept unless a visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
     let mut g = blend_group(d, n);

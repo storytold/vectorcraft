@@ -27914,7 +27914,9 @@ images interpolate their transforms (type also its colours, stroke weight and si
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
 opacity mask and appearance (Release on a group around the keys and spine when the blend has any), except that
-Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)), and `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
+Knockout Group is off on the group with a visible 3D effect ([three-d.md](three-d.md)). `object.blend.expand` also drops
+the blend's own fills and strokes, which the canvas does not draw, unless an effect such as Outline Stroke reads them
+to shape the faces of a 3D effect. `object.expand` with `object: true` expands the blends in the selection, including those inside generated steps. Blends in the opacity mask of an expanded object stay live.
 
 ## Objects on Path
 
