@@ -541,9 +541,12 @@ fn a_blend_of_symbol_instances_holds_the_spikes_of_the_steps_that_grow() {
     let mut united = Document::new(400.0, 400.0);
     united.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
     let boxes = united.symbol_boxes();
-    let key = instance("Shape", 1.0);
+    let key = instance("Shape", 2.0);
     assert!(type_reach_within(&boxes, &blend(&key, &key)) > 20.0, "a blend of instances of a compound shape");
     assert!(type_reach_within(&boxes, &key) > 20.0, "an instance of the compound shape after the blend");
+    // One that only moves the shape needs the room of the shape itself.
+    let shape = type_reach_within(&boxes, &united.symbols[0].art);
+    assert_eq!(type_reach_within(&boxes, &instance("Shape", 1.0)), shape, "an instance that only moves the compound shape");
 
     // Keys of one size have steps of that size, which need no more room than the keys.
     let even = type_reach_within(&symbols, &blend(&small, &instance("Square", 1.0)));

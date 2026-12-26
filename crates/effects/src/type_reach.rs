@@ -758,6 +758,15 @@ fn reach_within(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
             return symbols.measured_width(counting.moved_kind(), symbol, measure).unwrap_or(0.0);
         }
         NodeKind::SymbolInstance { .. } => return member_type_reach(symbols, n, counting),
+        // The steps between keys that only move their art only move it too.
+        NodeKind::Blend { children, spec }
+            if spec.orientation != BlendOrientation::AlignToPath
+                && n.projection().is_none()
+                && !children.is_empty()
+                && children.iter().all(|c| only_moves_art(symbols, c)) =>
+        {
+            children.as_slice()
+        }
         _ if live::is_live(n) => return member_type_reach(symbols, n, counting),
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if counting.clips => {
             let clip = united.clipping_path().map(|c| clipping_type_in(c, false, counting.joined));

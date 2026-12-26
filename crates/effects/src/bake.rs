@@ -3665,7 +3665,7 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
         return None;
     }
     let reshaped = !crate::reshape::geometry_effects(n).is_empty();
-    if !reshaped && !has_pathfinder(n) && !has_own_paint(n) {
+    if (!reshaped && !has_pathfinder(n) && !has_own_paint(n)) || is_plain_compound_shape(n) {
         return None;
     }
     // The geometry effects of `n` reshape its live members, which are then no live objects that the
@@ -3676,6 +3676,15 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
         crate::reshape::unmark_symbol_art(&mut art);
     }
     Some(art)
+}
+
+/// Is `n` a compound shape without effects of its own that paints solid fills only? An envelope bends
+/// its members, which then combine to the same bent shape, so it stays a compound shape.
+fn is_plain_compound_shape(n: &Node) -> bool {
+    let plain = |i: &AppearanceItem| {
+        !crate::paints(i) || matches!(i, AppearanceItem::Fill(f) if f.effects.is_empty() && matches!(f.paint, Paint::Solid { .. }))
+    };
+    n.is_compound_shape() && !n.appearance.effects.iter().any(|e| e.visible) && n.appearance.items.iter().all(plain)
 }
 
 /// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.

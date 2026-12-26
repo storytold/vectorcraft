@@ -1918,8 +1918,8 @@ fn an_envelope_around_an_instance_counts_as_its_own_shape_in_perspective() {
     }
 }
 
-/// The guides cut the triangle of a mask and place its patterned rectangle whole by the middle cell.
-/// The corners end where the two shapes overlap, not where their boxes do, which share the whole
+/// The guides cut the triangle of a mask and its patterned rectangle, as a clipping path keeps its shape
+/// whatever its paint. The corners end where the two shapes overlap, not where their boxes do, which share the whole
 /// height of 10 pt.
 #[test]
 fn the_corners_of_a_sliced_instance_end_at_the_overlap_its_mask_clips_to() {
@@ -1949,8 +1949,8 @@ fn the_corners_of_a_sliced_instance_end_at_the_overlap_its_mask_clips_to() {
     let doc = s.doc().unwrap().doc.clone();
     for symbols in [doc.symbol_boxes(), doc.symbol_boxes().with_exact_geometry()] {
         let [a, _, c, _] = doc.node(id).unwrap().drawn_corners(&symbols).unwrap();
-        // The rectangle is drawn from x -15 to 85, where the triangle is 6.25 pt high.
-        let (got, want) = (Rect::from_points(a, c), Rect::new(0.0, 0.0, 85.0, 6.25));
+        // The rectangle is cut from x 5 to 85, where the triangle is 6.25 pt high.
+        let (got, want) = (Rect::from_points(a, c), Rect::new(5.0, 0.0, 85.0, 6.25));
         for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
             assert!((a - b).abs() < 0.01, "{got:?}, not {want:?}");
         }
