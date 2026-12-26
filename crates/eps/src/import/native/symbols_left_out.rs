@@ -835,7 +835,8 @@ mod tests {
             masked.extras_mut().mask = Some(Box::new(mask));
             masked
         };
-        let makes: [(&str, &dyn Fn(&mut Document) -> Node); 2] = [("a blend", &blend), ("a masked object", &masked)];
+        type Make<'a> = &'a dyn Fn(&mut Document) -> Node;
+        let makes: [(&str, Make<'_>); 2] = [("a blend", &blend), ("a masked object", &masked)];
         for (what, make) in makes {
             // Hidden itself, in a hidden group, or on a layer that doesn't print.
             for case in ["itself", "group", "layer", "shown", "slot", "unread", "key", "clipping", "clear", "wrap"] {
