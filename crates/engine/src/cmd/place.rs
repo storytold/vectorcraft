@@ -2492,3 +2492,31 @@ pub(crate) fn image_info(s: &mut Session, p: &Value) -> Result<Value> {
         "height": size.height(),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In a clip group whose marked clipping path lies above its members, a hidden object or a guide
+    /// below the path is not taken for the path, nor the path for art.
+    #[test]
+    fn a_marked_clipping_path_above_its_members_is_not_art() {
+        let path = |id: u64| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let group = |member: Node| {
+            let mut clip = path(2);
+            clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            clip.set_clipping_path(true);
+            Arc::new(Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(member), Arc::new(clip)], clip: true }))
+        };
+        let (mut hidden, mut guide) = (path(1), path(1));
+        hidden.visible = false;
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        assert!(!holds_art(&group(hidden), false) && holds_art(&group(path(1)), false));
+        assert!(!holds_objects(&group(guide.clone()), false) && holds_objects(&group(path(1)), false));
+        let mut guides = vec![];
+        take_guides(&group(guide), true, &mut guides);
+        assert_eq!(guides.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(1)]);
+    }
+}

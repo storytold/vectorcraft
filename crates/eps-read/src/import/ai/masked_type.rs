@@ -54,7 +54,7 @@ impl Around {
     /// Around the child `at` of `n`, itself with this around it.
     pub(super) fn child(self, n: &Node, at: usize) -> Self {
         let unpainted = n.appearance.items.is_empty() && n.appearance.effects.is_empty();
-        let plain = unpainted && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !(at == 0 && n.clips());
+        let plain = unpainted && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.clipping_path_index() != Some(at);
         Self { non_printing: non_printing_in(n, self.non_printing), knockout: n.knockout.resolve(self.knockout), shapes: self.shapes || !plain }
     }
 
@@ -121,7 +121,7 @@ impl Find<'_> {
             let around = around.child(n, at);
             self.node(c, shown && around.draws(c), depth + 1, in_mask, around);
             if in_mask && let Some(found) = self.found.get_mut(&c.id) {
-                (found.place, found.clips, found.can_go) = (Some((n.id, at)), at == 0 && n.clips(), can_go(n, at));
+                (found.place, found.clips, found.can_go) = (Some((n.id, at)), n.clipping_path_index() == Some(at), can_go(n, at));
             }
         }
     }

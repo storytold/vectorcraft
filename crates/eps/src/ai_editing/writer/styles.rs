@@ -273,14 +273,14 @@ fn candidate(n: &Node, wrapping: bool) -> bool {
     }
 }
 
-/// Does the first of clipping group `children` clip by a path or compound path with points, and none of
-/// the others, which a group's style leaves without styles, need an art style of its own: for a brush, a
-/// paint stack ([`paint_stack`]) or a link to a graphic style?
+/// Is the clipping path of clipping group `children` a path or compound path with points, and does none
+/// of the others, which a group's style leaves without styles, need an art style of its own: for a brush,
+/// a paint stack ([`paint_stack`]) or a link to a graphic style?
 fn clips_plain_art(children: &[Arc<Node>]) -> bool {
     fn needs_style(n: &Node) -> bool {
         brushed(n) || paint_stack(n) || n.extras().graphic_style.is_some() || n.children().is_some_and(|c| c.iter().any(|c| needs_style(c)))
     }
-    children.split_first().is_some_and(|(first, rest)| clip_path(first).is_some() && !rest.iter().any(|c| needs_style(c)))
+    vectorcraft_doc::split_clipping_path(children).is_some_and(|(clip, mut rest)| clip_path(clip).is_some() && !rest.any(|c| needs_style(c)))
 }
 
 /// Is `orig`, one of the [`styled_objects`], written without an art style in a graph, which then
@@ -390,14 +390,14 @@ const WARPED_COPIES: usize = 4;
 /// each copy of a Transform, or the pieces of its Warp. `None` for art that isn't made of those.
 fn look_size(n: &Node) -> Option<(usize, usize)> {
     match &n.kind {
-        NodeKind::Group { children, clip: false } => members_size(children, 0),
+        NodeKind::Group { children, clip: false } => members_size(children.iter(), 0),
         _ => art_size(n, 0),
     }
 }
 
 /// [`look_size`] of the members `nodes` of a group, at `depth`.
-fn members_size(nodes: &[Arc<Node>], depth: usize) -> Option<(usize, usize)> {
-    nodes.iter().try_fold((0_usize, 0_usize), |(objects, images), c| {
+fn members_size<'a>(mut nodes: impl Iterator<Item = &'a Arc<Node>>, depth: usize) -> Option<(usize, usize)> {
+    nodes.try_fold((0_usize, 0_usize), |(objects, images), c| {
         let (o, i) = art_size(c, depth)?;
         Some((objects.saturating_add(o), images.saturating_add(i)))
     })
@@ -408,15 +408,14 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
     match &n.kind {
         NodeKind::Image(_) if !n.is_distorted_image() => Some((1, 1)),
         NodeKind::Group { children, clip } if depth < MAX_LOOK_DEPTH => {
-            let (own, members) = if *clip {
-                let (clip, rest) = children.split_first()?;
+            let (own, (objects, images)) = if *clip {
+                let (clip, rest) = vectorcraft_doc::split_clipping_path(children)?;
                 let (path, _) = super::clip_path(clip)?;
                 let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-                (1 + super::clip_object_count(&subpaths, None, None), rest)
+                (1 + super::clip_object_count(&subpaths, None, None), members_size(rest, depth + 1)?)
             } else {
-                (1, children.as_slice())
+                (1, members_size(children.iter(), depth + 1)?)
             };
-            let (objects, images) = members_size(members, depth + 1)?;
             Some((objects.saturating_add(own), images))
         }
         _ => None,

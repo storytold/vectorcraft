@@ -521,7 +521,7 @@ impl Writer<'_> {
         self.scale_kept(symbol, xf, inner, fixed)
             && (overrides.is_empty()
                 || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some()
-                    && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version)))
+                    && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version).is_some()))
     }
 
     /// The most that instances in the art of `symbol` scale the art of theirs, as

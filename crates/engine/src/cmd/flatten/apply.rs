@@ -4277,8 +4277,8 @@ fn flatten_expanded_with(
     let mut roots = vec![];
     // The art of a layer at 0% opacity does not draw, so it covers nothing.
     for l in d.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
-        let children = l.children().map_or(&[][..], Vec::as_slice);
-        roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
+        let members = l.children_over_clipping_path().skip(usize::from(l.clipping_path().is_some()));
+        roots.extend(members.filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
     let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());

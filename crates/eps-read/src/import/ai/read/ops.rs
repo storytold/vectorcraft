@@ -2886,9 +2886,9 @@ enum Outline {
 /// The [`Outline`] of all that is in group or other container `n` together. A clipping group is
 /// painted along its clipping path alone, so what it clips counts only for its blends and envelopes.
 fn members_outline(n: &Node, depth: usize) -> Outline {
-    let clips = n.clips();
+    let clip = n.clipping_path_index();
     let member = |(i, c): (usize, &Arc<Node>)| {
-        if !clips || i == 0 {
+        if clip.is_none_or(|clip| i == clip) {
             outline_in_group(c, depth + 1)
         } else if holds_live(c, depth + 1) {
             Outline::Checked

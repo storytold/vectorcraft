@@ -729,10 +729,12 @@ thread_local! {
 pub(in crate::ai_editing) struct FileBlends(HashMap<usize, (Arc<Node>, bool)>);
 
 impl FileBlends {
-    /// Is the art that placed document `p` of `doc` shows drawn at the document's own size?
+    /// Is the art that placed document `p` of `doc` shows drawn at the document's own size? That is what
+    /// baking made of its file's art, else the art given in place of it, else the file's own.
     fn may_hold(&mut self, doc: &Document, p: &PlacedDocument) -> bool {
         let Some(read) = p.art_read(Some(doc)).0 else { return false };
-        self.0.entry(Arc::as_ptr(&read.art) as usize).or_insert_with(|| (read.art.clone(), needs_full_size(&read.art))).1
+        let art = doc.baked_placed_art(&p.key).unwrap_or_else(|| read.shown_art());
+        self.0.entry(Arc::as_ptr(art) as usize).or_insert_with(|| (art.clone(), needs_full_size(art))).1
     }
 }
 
@@ -933,6 +935,66 @@ mod tests {
     use super::super::SYMBOL_LIMIT;
     use super::*;
     use crate::import::blend_work;
+
+    /// A placed file counts at full size by the art that the document shows for it: what baking made of
+    /// the file's art, else the art given in its place, else the file's own.
+    #[test]
+    fn a_placed_file_counts_by_the_art_shown_for_it() {
+        use vectorcraft_doc::placed_document::prime;
+        let square = |id: u64, x: f64| {
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Arc::new(Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        };
+        let blend = || {
+            let kind = NodeKind::Blend { children: vec![square(1, 0.0), square(2, 50.0)], spec: Box::new(BlendSpec::default()) };
+            Node::group(NodeId(3), vec![Arc::new(Node::new(NodeId(4), kind))])
+        };
+        let plain = || Node::group(NodeId(5), vec![square(6, 0.0)]);
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("shown.vectorcraft"),
+            key: "ai-editing-counted-by-the-art-shown".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = vectorcraft_doc::ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        prime(&placed, blob.bytes.clone(), (Document::new(100.0, 20.0), plain(), Rect::new(0.0, 0.0, 100.0, 20.0)));
+        let mut doc = Document::new(200.0, 100.0);
+        doc.images.insert(placed.key.clone(), blob);
+        let shown = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed.clone())));
+        doc.insert(doc.default_layer(), 0, shown).unwrap();
+        let mut doc = doc.with_placed_art().into_owned();
+        let mut files = FileBlends::default();
+        assert!(!files.may_hold(&doc, &placed), "the file's own art has no blend");
+        doc.set_placed_art(&placed.key, Arc::new(blend()));
+        assert!(files.may_hold(&doc, &placed), "the art given in its place has one");
+        doc.bake_placed_art(&placed.key, plain());
+        assert!(!files.may_hold(&doc, &placed), "the baked art has none");
+    }
+
+    /// A clipping path is compared with clipping paths wherever it lies in its group: a filled member
+    /// below a marked path without a fill is art, as the filled member above one is.
+    #[test]
+    fn a_marked_clipping_path_is_compared_with_clipping_paths() {
+        let square = |id: u64, fill: Paint| {
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let group = |above: bool| {
+            let mut clip = square(1, Paint::None);
+            clip.set_clipping_path(true);
+            let mut children = vec![Arc::new(clip), Arc::new(square(2, Paint::solid(Color::BLACK)))];
+            if above {
+                children.reverse();
+            }
+            Arc::new(Node::new(NodeId(3), NodeKind::Group { children, clip: true }))
+        };
+        // Neither the strokes, which are all left out, nor the fills differ among the clipping paths or the art.
+        assert!(!left_out_against_drawn(&[group(false), group(true)]));
+        assert!(left_out_against_drawn(&[group(false), Arc::new(square(4, Paint::None))]), "art without a fill beside art with one");
+    }
 
     /// The steps of the blends in each step count by what is in them, as the reader counts them, before
     /// any is laid out: a blend with three steps between two blends, each with four steps between two

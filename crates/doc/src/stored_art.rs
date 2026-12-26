@@ -506,7 +506,7 @@ impl Document {
         for step in &steps {
             clips = match step {
                 Step::Mask => false,
-                Step::Child(i) if n.clips() => *i == 0,
+                Step::Child(i) if n.clips() => n.clipping_path_index() == Some(*i),
                 Step::Child(_) => clips,
             };
             let Some(next) = at(n, std::slice::from_ref(step)) else { return false };
@@ -717,6 +717,19 @@ mod tests {
         assert_eq!([12, 15, 16, 17].map(|id| d.stored_node(NodeId(id)).is_some()), [true, true, false, false]);
         assert!(d.stored_node_mut(NodeId(16)).is_none());
         assert_eq!([12, 16, 17].map(|id| d.variant_source(NodeId(id))), [None, Some(NodeId(12)), Some(NodeId(15))]);
+    }
+
+    /// A clip group's marked object is its clipping path wherever it lies in the group, and the object
+    /// below it is art.
+    #[test]
+    fn a_marked_clipping_path_is_told_apart_above_its_art() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut path = rect(12);
+        path.set_clipping_path(true);
+        let mut group = Node::group(NodeId(10), vec![rect(11).into(), path.into()]);
+        group.set_clips(true);
+        d.insert(d.default_layer(), 0, group).unwrap();
+        assert_eq!([11, 12].map(|id| d.stored_in_clipping_path(NodeId(id))), [false, true]);
     }
 
     /// A clip group's first object is its clipping path in every stored art, with what it holds. Its

@@ -22027,7 +22027,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   `warnings` includes those that only the artboards' files give, naming up to three artboards
   (`in the files of artboards “A”, “B”: …`), with the number of an artboard whose name another one has too
   (`2 (“A”)`). Warnings about options come after the others. A warning that the master file gives is not repeated
-  for an artboard's file, also where that file gives it about another object.
+  for an artboard's file, also where that file gives it about another object. A warning that an artboard's file holds
+  only the previews of placed documents or linked images is given for each such file, also when the master file gives
+  it (`the file of artboard 1 “A”: …`).
   The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
   one the file-access policy refuses, it leaves every file unwritten. The same check applies to EPS saves that write
   multiple files. A write that the operating system refuses later can still leave some of the files written.

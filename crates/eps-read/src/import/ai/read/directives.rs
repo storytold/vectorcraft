@@ -1475,7 +1475,7 @@ pub(crate) fn cut_to_tile(doc: &mut Document, art: Vec<Arc<Node>>, tile: Rect) -
     let path = craft_geom::shapes::rectangle(tile);
     let bare = |n: &Node| n.appearance.items.is_empty() && n.appearance.effects.is_empty();
     let clips = |n: &Node| matches!(&n.kind, NodeKind::Path { path: p, clipping: true, .. } if *p == path) && bare(n);
-    let cut = matches!(art.as_slice(), [one] if one.clips() && bare(one) && one.children().and_then(|c| c.first()).is_some_and(|c| clips(c)));
+    let cut = matches!(art.as_slice(), [one] if bare(one) && one.clipping_path().is_some_and(|c| clips(c)));
     if cut || within_tile(doc, &art, tile) {
         return (art, Ok(0));
     }
