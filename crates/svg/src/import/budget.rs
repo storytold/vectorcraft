@@ -193,11 +193,15 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
-/// The value of attribute `name` of `n`, in a namespace usvg reads attributes of: none, SVG, XLink or
-/// XML.
+/// Does usvg read the attributes in the namespace `ns`: none, SVG, XLink or XML?
+pub(super) fn reads_namespace(ns: Option<&str>) -> bool {
+    matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI))
+}
+
+/// The value of attribute `name` of `n`, in a namespace usvg reads attributes of ([`reads_namespace`]):
+/// that of the first when there are more.
 pub(super) fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
-    let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
-    n.attributes().find(|a| a.name() == name && read(a.namespace())).map(|a| a.value())
+    n.attributes().find(|a| a.name() == name && reads_namespace(a.namespace())).map(|a| a.value())
 }
 
 /// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
@@ -672,7 +676,7 @@ fn sheet_parts(css: &str) -> usize {
 /// the last of them. Those in a string, a comment or a function end none. The cascade, the search for
 /// colors and `simplecss` find the end of some of these in different places (a string with a line break or
 /// a `\`, a function in a function): from one of those on, every `;` and brace counts.
-fn attribute_parts(style: &str) -> usize {
+pub(super) fn attribute_parts(style: &str) -> usize {
     const ENDS: [char; 3] = [';', '{', '}'];
     // Do all find the end of a function that holds `inside` at the first `)`? It is one string, or has none.
     let plain = |inside: &str| {

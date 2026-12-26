@@ -10,10 +10,7 @@
 //! where rules match differently, so the prepass writes what the style sheets set in `style`
 //! attributes first ([`needs_inline_styles`]).
 
-use std::collections::HashSet;
-
-use super::super::budget::{is_part, link_target, svg_name};
-use super::super::foreign_object::usvg_reads;
+use super::super::budget::{is_part, link_target, svg_name, value};
 use super::super::prepass::tag_name_end;
 use super::super::unused_symbols::{ELSEWHERE, SHAPES, holding};
 use super::super::variables::content;
@@ -30,6 +27,18 @@ const MAX_READ: usize = 1 << 20;
 /// The warning about the elements no copy is made of because of a limit.
 pub(super) const LIMIT: &str =
     "too many or too large groups with text shown through <use> elements: the rest show their text without the properties the <use> passes on";
+
+/// The warning about the elements no copy is made of because rules may not match it as they match them.
+const SHEETS: &str =
+    "the style sheets could not be written in the elements: text in a group a <use> shows doesn't take the properties the <use> passes on";
+
+/// The warning about the elements no copy is made of because of the namespaces around them ([`rebinds`]).
+const REBOUND: &str =
+    "a namespace prefix means something else around a group with text: text a <use> shows there doesn't take the properties the <use> passes on";
+
+/// The warning about the elements no copy is made of because an entity holds part of them or the `<use>`.
+const ENTITY: &str =
+    "an XML entity holds a <use> of a group with text, or part of the group: its text doesn't take the properties the <use> passes on";
 
 /// Does `xml` have style sheets, and a `<use>` of an element that holds a text, which [`text_uses`]
 /// may copy? Not where an entity holds elements: it can repeat them, and each takes other styles.
@@ -85,21 +94,29 @@ pub(super) fn text_uses(
         style_ids: first_ids(style_xml),
         styled,
         slot_of,
+        reader: Reader { slot_of, css: if std::ptr::addr_eq(xml, style_xml) { cx.css.clone() } else { Rc::new(Styles::new(xml)) } },
         slots,
         inst,
         edits,
         warnings,
         copies: HashMap::new(),
-        rebound: HashSet::new(),
+        divided: HashSet::new(),
+        root_names: xml.root_element().namespaces().map(|n| (n.name(), n.uri())).collect(),
+        names: HashMap::new(),
         copied: 0,
         read: 0,
+        refused_work: 0,
+        refused_read: 0,
         made: 0,
     };
-    // One that nothing shows takes nothing from the limits, and those in definitions come last.
-    let displayed = displayed(xml, &uses.ids, slot_of);
+    // One that nothing shows takes nothing from the limits. Those that link to a text come before those
+    // that need a copy, and of each those in definitions come last.
+    let displayed = displayed(xml, &uses.ids, &uses.reader);
     let defined = |n: &XNode| n.ancestors().any(|a| a.is_element() && is_definition(a.tag_name().name()));
-    let (last, first): (Vec<_>, Vec<_>) = xml.descendants().filter(is_use).filter(|n| displayed.contains(&n.id())).partition(defined);
-    for u in first.into_iter().chain(last) {
+    let links_to_text = |n: &XNode| link_target(*n, &uses.ids).is_some_and(|t| slot_of.contains_key(&t.id()));
+    let mut shown: Vec<_> = xml.descendants().filter(is_use).filter(|n| displayed.contains(&n.id())).collect();
+    shown.sort_by_cached_key(|n| (!links_to_text(n), defined(n)));
+    for u in shown {
         let Some(q) = qualifier(svg, u) else { continue };
         match uses.shown(cx, u) {
             Some(Shown::Text(i)) => {
@@ -124,20 +141,21 @@ fn is_use(n: &XNode) -> bool {
         && !n.ancestors().any(|a| a.is_element() && a.tag_name().name() == "clipPath")
 }
 
-/// The declarations of the namespaces element `n` has in scope and `root` lacks. `None` when a prefix
-/// means something else in `n`: declaring it could change what the element declaring it is.
-fn declarations(n: XNode, root: XNode) -> Option<String> {
-    let known: HashMap<_, _> = root.namespaces().map(|n| (n.name(), n.uri())).collect();
-    // Before anything is written: a URI can be as long as the file.
-    if n.namespaces().any(|n| known.get(&n.name()).is_some_and(|uri| *uri != n.uri())) {
-        return None;
-    }
+/// Does a prefix of the root element, whose namespaces are `known`, mean something else in `n`?
+/// Declaring it could then change what the element declaring it is.
+fn rebinds(n: XNode, known: &HashMap<Option<&str>, &str>) -> bool {
+    n.namespaces().any(|n| known.get(&n.name()).is_some_and(|uri| *uri != n.uri()))
+}
+
+/// The declarations of the namespaces element `n` has in scope and the root element, whose namespaces
+/// are `known`, lacks.
+fn declarations(n: XNode, known: &HashMap<Option<&str>, &str>) -> String {
     let mut out = String::new();
     for namespace in n.namespaces().filter(|n| !known.contains_key(&n.name())) {
         let name = namespace.name().map_or_else(String::new, |name| format!(":{name}"));
         let _ = write!(out, " xmlns{name}=\"{}\"", xml_escape(namespace.uri()));
     }
-    Some(out)
+    out
 }
 
 /// Is the element `name` one that draws nothing where it stands?
@@ -148,13 +166,8 @@ fn is_definition(name: &str) -> bool {
 /// The elements of `xml` that can show: those outside definitions, what they link to or name in a
 /// `url(#…)`, and what those hold and name in turn. What a style sheet names counts as shown.
 /// `shown` holds the elements a `<use>` finds by their ids; the other links find theirs in
-/// [`depth::by_id`]. An element usvg doesn't read shows nothing, with all it holds, but for a text
-/// with a slot (`slot_of`), as a placeholder stands for it.
-fn displayed<'a, 'i>(
-    xml: &'a roxmltree::Document<'i>,
-    shown: &HashMap<&'a str, XNode<'a, 'i>>,
-    slot_of: &HashMap<roxmltree::NodeId, usize>,
-) -> HashSet<roxmltree::NodeId> {
+/// [`depth::by_id`]. An element usvg leaves out ([`Reader::shows`]) shows nothing, with all it holds.
+fn displayed<'a, 'i>(xml: &'a roxmltree::Document<'i>, shown: &HashMap<&'a str, XNode<'a, 'i>>, reader: &Reader) -> HashSet<roxmltree::NodeId> {
     let named = depth::by_id(xml);
     let mut todo = vec![xml.root_element()];
     for sheet in xml.descendants().filter(|n| n.has_tag_name("style")) {
@@ -162,7 +175,7 @@ fn displayed<'a, 'i>(
     }
     let (mut found, mut read) = (HashSet::new(), HashSet::new());
     while let Some(n) = todo.pop() {
-        if !is_read(&n, slot_of) || !found.insert(n.id()) {
+        if !reader.shows(&n) || !found.insert(n.id()) {
             continue;
         }
         todo.extend(link_target(n, if n.tag_name().name() == "use" { shown } else { &named }));
@@ -179,26 +192,58 @@ fn displayed<'a, 'i>(
             todo.extend(span.attributes().flat_map(|a| urls(a.value())).filter_map(|id| named.get(id).copied()));
             inside.extend(span.children().filter(|c| matches!(svg_name(*c), Some("tspan" | "textPath" | "a"))));
         }
-        todo.extend(shown_children(n, slot_of));
+        todo.extend(reader.children(n));
     }
     found
 }
 
-/// Is element `n` read: by usvg, or as a text with a slot (`slot_of`)?
-fn is_read(n: &XNode, slot_of: &HashMap<roxmltree::NodeId, usize>) -> bool {
-    is_part(n) || slot_of.contains_key(&n.id())
+/// What of the XML usvg's text comes from is read and shows.
+struct Reader<'r> {
+    slot_of: &'r HashMap<roxmltree::NodeId, usize>,
+    /// The styles of the XML as usvg reads it.
+    css: Rc<Styles>,
 }
 
-/// The children of `n` that show in it, of those that are read ([`is_read`]): none in a shape, a text
-/// or a `<use>`, and in a `<switch>` only the first whose conditions hold.
-fn shown_children<'a, 'i>(n: XNode<'a, 'i>, slot_of: &HashMap<roxmltree::NodeId, usize>) -> impl Iterator<Item = XNode<'a, 'i>> {
-    let name = svg_name(n);
-    let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
-    let is_switch = name == Some("switch");
-    n.children()
-        .filter(move |c| holds && is_read(c, slot_of) && (!is_switch || usvg_reads(*c)))
-        .take(if is_switch { 1 } else { usize::MAX })
-        .filter(|c| !is_definition(c.tag_name().name()))
+impl Reader<'_> {
+    /// Is element `n` read: by usvg, or as a text with a slot (`slot_of`)?
+    fn reads(&self, n: &XNode) -> bool {
+        is_part(n) || self.slot_of.contains_key(&n.id())
+    }
+
+    /// Is element `n` displayed, by its own `display` alone? usvg doesn't look at that of a definition.
+    fn displays(&self, n: &XNode) -> bool {
+        // As usvg reads it: white space around the value of the attribute makes it another.
+        is_definition(n.tag_name().name())
+            || self.css.declared(*n).get("display").map(String::as_str).or_else(|| value(*n, "display")) != Some("none")
+    }
+
+    /// Does element `n` show where something shows what it stands in, or links to it? Not one that isn't
+    /// displayed or whose conditions don't hold, which usvg doesn't look at in a definition either.
+    fn shows(&self, n: &XNode) -> bool {
+        self.reads(n) && (is_definition(n.tag_name().name()) || usvg_reads(*n)) && self.displays(n)
+    }
+
+    /// The children of `n` that stand in it, displayed or not: none in a shape, a text or a `<use>`, and
+    /// in a `<switch>` only the first whose conditions hold.
+    fn standing<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+        let name = svg_name(n);
+        let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
+        let is_switch = name == Some("switch");
+        n.children()
+            .filter(move |c| holds && self.reads(c) && (!is_switch || usvg_reads(*c)))
+            .take(if is_switch { 1 } else { usize::MAX })
+            .filter(|c| !is_definition(c.tag_name().name()) && usvg_reads(*c))
+    }
+
+    /// The children of `n` that show in it ([`Self::standing`]).
+    fn children<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+        self.standing(n).filter(move |c| self.displays(c))
+    }
+}
+
+/// Does `outer` hold all of `inner`?
+fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 /// The ids of the `url(#…)`s in `value` ([`depth::urls`]), and in each declaration and comment of it
@@ -255,9 +300,25 @@ enum Part {
     Nothing,
     /// The placeholder of this slot, for a text.
     Text(usize),
+    /// The placeholder of this slot, for a text in an element that isn't displayed.
+    Undisplayed(usize),
     /// What a `<use>` shows there ([`Uses::shown`]).
     Use,
 }
+
+/// How an element stands in one that is copied.
+#[derive(Clone, Copy)]
+enum Held {
+    /// It shows.
+    Shown,
+    /// It isn't displayed, or is in one that isn't: the copy keeps it as it is.
+    Undisplayed,
+    /// It draws nothing there, whatever its styles are: the copy leaves it out.
+    LeftOut,
+}
+
+/// Elements in document order, each with its namespace prefix and what stands for it.
+type Parts<'r, 'a, 'i> = Vec<(XNode<'a, 'i>, &'r str, Part)>;
 
 /// What [`text_uses`] reads and makes. `'a` is the XML usvg's text comes from, `'b` the one the
 /// styles of the texts are read from.
@@ -278,6 +339,7 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     /// The element of `style_xml` for each text and each `<use>`.
     styled: HashMap<roxmltree::NodeId, XNode<'b, 'j>>,
     slot_of: &'r HashMap<roxmltree::NodeId, usize>,
+    reader: Reader<'r>,
     slots: &'r mut TextSlots,
     inst: &'r mut Instances,
     edits: &'r mut Vec<(Range<usize>, String)>,
@@ -285,21 +347,29 @@ struct Uses<'r, 'a, 'i, 'b, 'j> {
     /// The copy made of each element for what it inherits ([`Ctx::environment`]); `None` where the
     /// element itself serves.
     copies: HashMap<(roxmltree::NodeId, usize), Option<usize>>,
-    /// The elements whose children can't be copied, for the namespaces in scope ([`declarations`]).
-    rebound: HashSet<roxmltree::NodeId>,
+    /// The elements an entity holds part of, which can't be copied.
+    divided: HashSet<roxmltree::NodeId>,
+    /// The namespaces the root element has in scope, by prefix.
+    root_names: HashMap<Option<&'a str>, &'a str>,
+    /// What [`Self::names`] says of each element asked about.
+    names: HashMap<roxmltree::NodeId, Option<usize>>,
     /// The bytes of the elements copied so far, up to [`MAX_COPIED`].
     copied: usize,
-    /// The elements read for copies so far, up to [`MAX_READ`].
+    /// The elements read for copies so far, and the namespaces around them, up to [`MAX_READ`].
     read: usize,
+    /// The [`Instances::work`] and the elements read so far for the warnings about elements that get
+    /// no copy ([`Self::refuse`]), each up to a limit of its own as high as that for the copies.
+    refused_work: usize,
+    refused_read: usize,
     /// How many copies have been written.
     made: usize,
 }
 
-impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
+impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
     /// What `<use>` `u` in the styles `cx` shows in place of what it links to; `None` where that
     /// serves as it is.
     fn shown(&mut self, cx: &Ctx, u: XNode<'a, 'i>) -> Option<Shown> {
-        let target = link_target(u, &self.ids)?;
+        let target = link_target(u, &self.ids).filter(|t| self.reader.shows(t))?;
         let Some(&shared) = self.slot_of.get(&target.id()) else { return self.copy(cx, u, target).map(Shown::Copy) };
         let (style_u, style_t) = (*self.styled.get(&u.id())?, *self.styled.get(&target.id())?);
         let i = use_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, style_u, self.warnings);
@@ -309,7 +379,7 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
     /// Can `<use>` `u` show its text otherwise in the styles `cx` than where it stands? For one that
     /// shows a container, what it passes on tells: comparing copies would write one for each place.
     fn differs(&mut self, cx: &Ctx, u: XNode<'a, 'i>) -> bool {
-        let Some(target) = link_target(u, &self.ids) else { return false };
+        let Some(target) = link_target(u, &self.ids).filter(|t| self.reader.shows(t)) else { return false };
         if self.slot_of.contains_key(&target.id()) {
             return self.shown(cx, u) != self.shown(self.cx, u);
         }
@@ -363,10 +433,6 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         if !self.copying || !self.holders.contains(&c.id()) || self.left_out.has(u, c) {
             return None;
         }
-        // An entity holds it: each place that repeats it would show the same copy.
-        if u.range().start < u.document().root_element().range().start {
-            return None;
-        }
         let style_u = *self.styled.get(&u.id())?;
         let style_c = match self.styled.get(&c.id()) {
             Some(n) => *n,
@@ -380,6 +446,11 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         if style_c.parent_element().is_some_and(|p| self.cx.environment(p) == key.1) {
             return None;
         }
+        // An entity holds it: each place that repeats it would show the same copy.
+        if u.range().start < u.document().root_element().range().start {
+            self.refuse(&cx.instance(style_c, style_u), c, ENTITY);
+            return None;
+        }
         if let Some(copy) = self.copies.get(&key) {
             return *copy;
         }
@@ -390,91 +461,72 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
         copy
     }
 
+    /// Add `warning` if a text in element `c`, which gets no copy, differs in the styles `cx`. Finding
+    /// out takes nothing from what is left for the copies, and is not done again once it is added.
+    fn refuse(&mut self, cx: &Ctx, c: XNode<'a, 'i>, warning: &str) {
+        if self.warnings.iter().any(|w| w == warning) {
+            return;
+        }
+        std::mem::swap(&mut self.inst.work, &mut self.refused_work);
+        std::mem::swap(&mut self.read, &mut self.refused_read);
+        let differs = self.parts(cx, c, true).is_some();
+        std::mem::swap(&mut self.inst.work, &mut self.refused_work);
+        std::mem::swap(&mut self.read, &mut self.refused_read);
+        if differs {
+            self.warn(warning.into());
+        }
+    }
+
+    /// The bytes of the namespaces that what is in element `around` has in scope; `None` when it can't
+    /// be copied for them ([`rebinds`]).
+    fn names(&mut self, around: XNode<'a, 'i>) -> Option<usize> {
+        if let Some(bytes) = self.names.get(&around.id()) {
+            return *bytes;
+        }
+        self.read = self.read.saturating_add(around.namespaces().count());
+        let bytes: Option<usize> = if rebinds(around, &self.root_names) {
+            None
+        } else {
+            Some(around.namespaces().map(|n| n.name().map_or(0, str::len) + n.uri().len()).sum())
+        };
+        self.names.insert(around.id(), bytes);
+        bytes
+    }
+
     /// Write a copy of element `c`, in the styles `cx`, if a text in it differs there. `None` when
-    /// none does, when its source can't be copied (an entity holds part of it), past
-    /// [`MAX_COPIED`] or [`MAX_READ`], or with style sheets left.
+    /// none does, when its source can't be copied (an entity holds part of it, or a prefix means
+    /// something else around it), past [`MAX_COPIED`] or [`MAX_READ`], or with style sheets left.
     fn make_copy(&mut self, cx: &Ctx, c: XNode<'a, 'i>) -> Option<usize> {
-        let holds = |outer: &Range<usize>, inner: &Range<usize>| outer.start <= inner.start && inner.end <= outer.end;
         // No `<use>` shows what is at the end of the SVG, so the copies there are only read once.
         let root = c.document().root_element();
         let q = qualifier(self.svg, root)?;
         let range = c.range();
         let around = c.parent_element()?;
-        if c == root || !holds(&root.range(), &range) || self.rebound.contains(&around.id()) {
-            return None;
-        }
-        let at = content(self.svg, root)?.end;
-
-        let mut parts = vec![];
-        let mut differs = false;
-        let mut past = range.start;
-        // The one child, if any, that each shape and each `<switch>` shows ([`shown_children`]).
-        let mut only = HashMap::new();
-        for n in c.descendants().filter(XNode::is_element) {
-            let r = n.range();
-            if !holds(&range, &r) {
-                return None;
-            }
-            self.read += 1;
-            if self.read > MAX_READ {
-                self.warn_of_limit();
-                return None;
-            }
-            if r.start < past {
-                continue;
-            }
-            let q = qualifier(self.svg, n)?;
-            let hidden = n.parent().and_then(|p| only.get(&p.id())).is_some_and(|shown| *shown != Some(n.id()));
-            let part = if hidden {
-                Part::Nothing
-            } else if let Some(&shared) = self.slot_of.get(&n.id()) {
-                let style_t = *self.styled.get(&n.id())?;
-                let i = instance_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, self.warnings);
-                differs |= i != shared;
-                Part::Text(i)
-            } else if !is_part(&n) || is_definition(n.tag_name().name()) && n != c {
-                Part::Nothing
-            } else if is_use(&n) {
-                // In the copy, one usvg leaves out would no longer lead back to itself.
-                if link_target(n, &self.ids).is_some_and(|target| self.left_out.has(n, target)) {
-                    Part::Nothing
-                } else {
-                    differs |= self.differs(cx, n);
-                    Part::Use
-                }
-            } else {
-                if svg_name(n).is_some_and(|name| name == "switch" || SHAPES.contains(&name)) {
-                    only.insert(n.id(), shown_children(n, self.slot_of).next().map(|c| c.id()));
-                }
-                Part::Element
-            };
-            // What is in the others is replaced with them, or usvg doesn't read it.
-            if !matches!(part, Part::Element) {
-                past = r.end;
-            }
-            parts.push((n, q, part));
-        }
-        if !differs {
-            return None;
-        }
-        if self.has_sheets {
-            self.warn(
-                "the style sheets could not be written in the elements: text in a group a <use> shows doesn't take the properties the <use> passes on"
-                    .into(),
-            );
-            return None;
-        }
-        let names: usize = around.namespaces().map(|n| n.name().map_or(0, str::len) + n.uri().len()).sum();
-        let copied = self.copied.saturating_add(range.len()).saturating_add(names);
-        if copied > MAX_COPIED {
+        if self.read > MAX_READ {
             self.warn_of_limit();
             return None;
         }
-
-        let Some(declared) = declarations(around, root) else {
-            self.rebound.insert(around.id());
-            return None;
+        // Before its texts are built: one that can't be copied leaves the work to the others.
+        let names = self.names(around);
+        let copied = self.copied.saturating_add(range.len()).saturating_add(names.unwrap_or(0));
+        let refused = if !holds(&root.range(), &range) || self.divided.contains(&c.id()) {
+            Some(ENTITY)
+        } else if self.has_sheets {
+            Some(SHEETS)
+        } else if names.is_none() {
+            Some(REBOUND)
+        } else if copied > MAX_COPIED {
+            Some(LIMIT)
+        } else {
+            None
         };
+        if let Some(warning) = refused {
+            self.refuse(cx, c, warning);
+            return None;
+        }
+        let parts = self.parts(cx, c, false)?;
+        let at = content(self.svg, root)?.end;
+        let declared = declarations(around, &self.root_names);
         // Only what is written counts towards the limit, and what this links to is copied only now: an
         // element that is not copied leaves no copies of that behind.
         self.copied = copied;
@@ -494,13 +546,98 @@ impl<'a, 'i> Uses<'_, 'a, 'i, '_, '_> {
                     }
                     Some(Shown::Text(i)) => edits.push((n.range(), self.text_group(q, cx, n, i, id)?)),
                 },
-                Part::Text(i) => edits.push((n.range(), self.text(q, n, i)?)),
+                Part::Text(i) | Part::Undisplayed(i) => edits.push((n.range(), self.text(q, n, i)?)),
                 Part::Nothing => edits.push((n.range(), String::new())),
             }
         }
         self.edits.push((at..at, format!("<{q}defs{declared}>{}</{q}defs>", edited(self.svg, range, edits))));
         self.slots.has_copies = true;
         Some(k)
+    }
+
+    /// The elements in `n`, which itself stands as `held` says, each with how it does.
+    fn held(&self, n: XNode<'a, 'i>, held: Held) -> Vec<(XNode<'a, 'i>, Held)> {
+        let mut standing = self.reader.standing(n).peekable();
+        let mut held_there = |c: &XNode| {
+            if standing.next_if(|s| s.id() == c.id()).is_none() {
+                Held::LeftOut
+            } else if matches!(held, Held::Shown) && !self.reader.displays(c) {
+                Held::Undisplayed
+            } else {
+                held
+            }
+        };
+        n.children().filter(XNode::is_element).map(|c| (c, held_there(&c))).collect()
+    }
+
+    /// What stands for each part of element `c` in a copy of it in the styles `cx`. `None` when no text
+    /// in it differs there, past [`MAX_READ`], and when an entity holds part of it. With `asking`,
+    /// only whether a text differs counts: an entity can hold it, and the first that does ends it.
+    fn parts(&mut self, cx: &Ctx, c: XNode<'a, 'i>, asking: bool) -> Option<Parts<'r, 'a, 'i>> {
+        let range = c.range();
+        let mut parts = vec![];
+        let mut todo = vec![(c, Held::Shown)];
+        while let Some((n, held)) = todo.pop() {
+            self.read = self.read.saturating_add(1);
+            if self.read > MAX_READ {
+                self.warn_of_limit();
+                return None;
+            }
+            let q = qualifier(self.svg, n).filter(|_| holds(&range, &n.range()));
+            if q.is_none() && !asking {
+                self.divided.insert(c.id());
+                self.refuse(cx, c, ENTITY);
+                return None;
+            }
+            // In the copy, a `<use>` usvg leaves out would no longer lead back to itself.
+            let left_out = || is_use(&n) && link_target(n, &self.ids).is_some_and(|target| self.left_out.has(n, target));
+            let part = match (held, self.slot_of.get(&n.id())) {
+                (Held::LeftOut, _) => Part::Nothing,
+                (Held::Shown, Some(&shared)) => Part::Text(shared),
+                (Held::Undisplayed, Some(&shared)) => Part::Undisplayed(shared),
+                _ if left_out() => Part::Nothing,
+                (Held::Shown, None) if is_use(&n) => Part::Use,
+                _ => Part::Element,
+            };
+            if asking {
+                let differs = match part {
+                    Part::Text(shared) => self.instance(cx, n, shared)? != shared,
+                    Part::Use => self.differs(cx, n),
+                    Part::Element | Part::Nothing | Part::Undisplayed(_) => false,
+                };
+                if differs {
+                    return Some(parts);
+                }
+            }
+            // What is in the others is replaced with them, or usvg doesn't read it.
+            if matches!(part, Part::Element) && !is_use(&n) {
+                todo.extend(self.held(n, held).into_iter().rev());
+            }
+            parts.push((n, q.unwrap_or_default(), part));
+        }
+        if asking {
+            return None;
+        }
+        // Only now that all of it can be copied: building the texts takes from the work left for them.
+        let mut differs = false;
+        for (n, _, part) in &mut parts {
+            match part {
+                Part::Text(i) => {
+                    let shared = *i;
+                    *i = self.instance(cx, *n, shared)?;
+                    differs |= *i != shared;
+                }
+                Part::Use => differs |= self.differs(cx, *n),
+                Part::Element | Part::Nothing | Part::Undisplayed(_) => {}
+            }
+        }
+        differs.then_some(parts)
+    }
+
+    /// The slot of text `t`, whose own is `shared`, in the styles `cx` ([`instance_slot`]).
+    fn instance(&mut self, cx: &Ctx, t: XNode<'a, 'i>, shared: usize) -> Option<usize> {
+        let style_t = *self.styled.get(&t.id())?;
+        Some(instance_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, self.warnings))
     }
 
     /// The edits that make the start tag of element `n` that of its copy: with the id `id` or none.

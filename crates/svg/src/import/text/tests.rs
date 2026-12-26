@@ -69,6 +69,18 @@ fn uses_of_a_text_on_a_path_read_the_path_once() {
     assert_eq!((texts, reads), (51, 1));
 }
 
+/// No text is built for a `<use>` that shows none, as its conditions or those of the text don't hold.
+#[test]
+fn a_use_of_a_text_that_does_not_show_builds_no_text() {
+    for (text, used, texts) in [("en", "en", 2), ("de", "en", 1), ("en", "de", 1)] {
+        let text = format!(r#"<defs><text id="t" systemLanguage="{text}">a</text></defs>"#);
+        let shows = format!(r##"<use href="#t" font-size="30" systemLanguage="{used}"/>"##);
+        for body in [format!("{text}{shows}"), format!(r#"{text}<clipPath id="c">{shows}</clipPath>"#)] {
+            assert_eq!(prepared(&body).0, texts, "{body}");
+        }
+    }
+}
+
 /// The copies of groups with a text, with the namespaces they declare, stay within their limit, and an
 /// SVG they would take past the limits on what usvg makes of it is written without them.
 #[test]
@@ -134,6 +146,10 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         format!("<switch><flowRoot><flowPara>b</flowPara></flowRoot>{shows}</switch>"),
         // An attribute in another namespace is no condition.
         r##"<switch xmlns:m="urn:m"><use m:systemLanguage="de" href="#g" font-size="30"/><g/></switch>"##.to_string(),
+        format!(r#"<g systemLanguage="de,en-US">{shows}</g>"#),
+        // usvg looks at neither the conditions nor the `display` of a definition.
+        format!(r##"<symbol id="s" systemLanguage="de" display="none">{shows}</symbol><use href="#s"/>"##),
+        format!(r##"<mask id="m" systemLanguage="de" display="none">{shows}</mask><path mask="url(#m)"/>"##),
     ] {
         assert!(copies(&body), "{body}");
     }
@@ -156,6 +172,13 @@ fn uses_in_definitions_that_show_pass_their_properties_on() {
         format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<o fill="url(#p)"/><flowPara>b</flowPara></flowRoot>"##),
         format!("<switch><g/>{shows}</switch>"),
         format!("<switch><flowRoot>{region}<flowPara>b</flowPara></flowRoot>{shows}</switch>"),
+        // In an element whose conditions don't hold or that isn't displayed.
+        format!(r#"<g systemLanguage="de">{shows}</g>"#),
+        format!(r#"<g requiredExtensions="urn:o"><g>{shows}</g></g>"#),
+        format!(r#"<g style="display:none">{shows}</g>"#),
+        format!(r##"<defs><g id="s" display="none">{shows}</g></defs><use href="#s"/>"##),
+        format!(r#"<switch><g display="none">{shows}</g><g/></switch>"#),
+        r##"<use href="#g" font-size="30" systemLanguage="de"/>"##.to_string(),
     ] {
         assert!(!copies(&body), "{body}");
     }

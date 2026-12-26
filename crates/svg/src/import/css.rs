@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use craft_svg::tree::usvg::roxmltree;
 
+use super::budget::value;
 use super::scan::find_any;
 use super::variables;
 
@@ -703,9 +704,10 @@ impl Styles {
         out
     }
 
-    /// A property specified on this element (rules and `style` beat the presentation attribute).
+    /// A property specified on this element (rules and `style` beat the presentation attribute, which is
+    /// none in a namespace usvg doesn't read).
     pub(super) fn own(&self, n: XNode, name: &str) -> Option<String> {
-        self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| v.trim().to_string()))
+        self.declared(n).get(name).cloned().or_else(|| value(n, name).map(|v| v.trim().to_string()))
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.

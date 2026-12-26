@@ -33,7 +33,7 @@
 use craft_svg::tree::usvg;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
@@ -50,6 +50,7 @@ use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spac
 pub(super) use copies::needs_inline_styles;
 
 use super::css::{Styles, XNode};
+use super::foreign_object::usvg_reads;
 use super::{DEFAULT_FONT_SIZE, PT_PER_IN, budget, circles, depth, href, vector_effect};
 use crate::xml_escape;
 
@@ -700,8 +701,9 @@ fn clip_uses(
         let Some(t) = ids.get(id) else { continue };
         let Some(&shared) = slot_of.get(&t.id()) else { continue };
         let Some(q) = qualifier(svg, u) else { continue };
-        // An undisplayed `<use>` adds nothing to the clip (usvg leaves it out as it is).
-        if cx.css.own(style_u, "display").is_some_and(|d| d.trim() == "none") {
+        // An undisplayed `<use>`, and one whose conditions or whose text's don't hold, add nothing to the
+        // clip (usvg leaves them out as they are).
+        if cx.css.own(style_u, "display").is_some_and(|d| d.trim() == "none") || !usvg_reads(u) || !usvg_reads(*t) {
             continue;
         }
         let style_t = style_ids.get(id).copied().filter(|s| s.tag_name() == t.tag_name());
@@ -868,7 +870,13 @@ fn use_placement(cx: &Ctx, u: XNode, style_u: XNode) -> String {
     format!("{} translate({x} {y})", own_transform(&cx.css, style_u))
 }
 
-/// Write the start tag of the group that takes `<use>` `u`'s place: its attributes in no namespace
+/// The attributes of `n` usvg reads, the first of each name ([`budget::value`]).
+fn svg_attributes<'a, 'i>(n: XNode<'a, 'i>) -> impl Iterator<Item = roxmltree::Attribute<'a, 'i>> {
+    let mut names = HashSet::new();
+    n.attributes().filter(move |a| budget::reads_namespace(a.namespace()) && names.insert(a.name()))
+}
+
+/// Write the start tag of the group that takes `<use>` `u`'s place: its attributes ([`svg_attributes`])
 /// other than its link, place and size, and as its `style` the properties rules and its `style` set
 /// on it (from `style_u`), then its placement ([`use_placement`]) and its non-inherited properties
 /// and `visibility`, so no rule that matches the group changes it. The group's id is `id`.
@@ -878,7 +886,7 @@ fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode, id: 
         let _ = write!(out, " id=\"{}\"", xml_escape(id));
     }
     let placing = |name: &str| matches!(name, "id" | "style" | "href" | "x" | "y" | "width" | "height" | "transform");
-    for a in u.attributes().filter(|a| a.namespace().is_none() && !placing(a.name())) {
+    for a in svg_attributes(u).filter(|a| !placing(a.name())) {
         let _ = write!(out, " {}=\"{}\"", a.name(), xml_escape(a.value()));
     }
     let declared = cx.css.declared(style_u);
@@ -901,11 +909,11 @@ fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode, id: 
     let _ = write!(out, " style=\"{}\">", xml_escape(&style));
 }
 
-/// Write a copy of `<use>` `u` in a `<defs>`: its attributes in no namespace, its link as `href`,
+/// Write a copy of `<use>` `u` in a `<defs>`: its attributes ([`svg_attributes`]), its link as `href`,
 /// and the properties set on it by rules and its `style` (from `style_u`) as its `style`.
 fn use_copy(out: &mut String, q: &str, css: &Styles, u: XNode, style_u: XNode) {
     let _ = write!(out, "<{q}defs{}><{q}use", binding(q, u));
-    for a in u.attributes().filter(|a| a.namespace().is_none() && !matches!(a.name(), "style" | "href")) {
+    for a in svg_attributes(u).filter(|a| !matches!(a.name(), "style" | "href")) {
         let _ = write!(out, " {}=\"{}\"", a.name(), xml_escape(a.value()));
     }
     if let Some(h) = href(u) {
@@ -1133,11 +1141,16 @@ fn passed_on(n: XNode, css: &Styles) -> Vec<(String, String)> {
             || matches!(name, "opacity" | "clip-path" | "mask" | "filter" | "mix-blend-mode" | "isolation" | "display")
             || (name.starts_with("data-") && name != FACE)
     };
-    let mut own: Vec<(String, String)> =
-        n.attributes().filter(|a| a.namespace().is_none() && !stays(a.name())).map(|a| (a.name().to_string(), a.value().to_string())).collect();
+    // Each value a text reads: [`budget::value`] takes the first of a name, and these two have their own rules.
+    let mut own: Vec<(String, String)> = own_language(n).map(|v| ("lang".to_string(), v.to_string())).into_iter().collect();
+    own.extend(n.attribute((roxmltree::NS_XML_URI, "space")).map(|v| ("space".to_string(), v.to_string())));
+    let mut names = HashSet::from(["lang", "space"]);
+    for a in n.attributes().filter(|a| budget::reads_namespace(a.namespace()) && !stays(a.name())) {
+        if names.insert(a.name()) {
+            own.push((a.name().to_string(), a.value().to_string()));
+        }
+    }
     own.extend(css.declared(n).iter().filter(|(k, _)| !stays(k)).map(|(k, v)| (format!("style {k}"), v.clone())));
-    let in_xml = |name: &str| n.attribute((roxmltree::NS_XML_URI, name)).map(|v| (format!("xml:{name}"), v.to_string()));
-    own.extend(["lang", "space"].into_iter().filter_map(in_xml));
     own.sort();
     own
 }
@@ -1365,7 +1378,7 @@ impl Ctx {
         // The element that gives the list is the one whose attribute says what it names.
         let listed = self.lineage(n).find_map(|a| {
             let families = css.own(a, "font-family").filter(|v| v != "inherit")?;
-            let face = a.attribute(FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
+            let face = budget::value(a, FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
             Some((families, face))
         });
         if let Some((family, style)) = listed.and_then(|(families, face)| listed_family(&families, face)) {
@@ -1479,11 +1492,7 @@ impl Ctx {
     /// the alphabetic baseline on the `<text>` and around it, and the parent's inside it.
     fn baseline(&self, n: XNode) -> Option<[f64; 3]> {
         // An attribute in another application's namespace (`x:dominant-baseline`) is none of these.
-        let attribute = |a: XNode, name: &str| a.attributes().find(|t| t.name() == name && t.namespace().is_none()).map(|t| t.value().to_string());
-        let own = |a: XNode, name: &str| {
-            let value = self.css.declared(a).get(name).cloned().or_else(|| attribute(a, name));
-            value.map(|v| v.trim().to_ascii_lowercase())
-        };
+        let own = |a: XNode, name: &str| self.css.own(a, name).map(|v| v.trim().to_ascii_lowercase());
         let aligned = self.lineage(n).map(|a| own(a, "alignment-baseline")).find(|v| v.as_deref() != Some("inherit")).flatten();
         let aligned = match aligned.as_deref() {
             // SVG 1.1's names for the edges of the line box.

@@ -408,8 +408,14 @@ fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
     // One whose text stays as it is needs no copy, and one that nothing shows doesn't count first.
     let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
     let unseen = r##"<use href="#a" font-size="30"/>"##;
-    // In an unused symbol, an element the import doesn't read, and a switch that shows its first child.
-    for unseen in [format!("<symbol>{unseen}</symbol>"), format!("<unknown>{unseen}</unknown>"), format!("<switch><g/>{unseen}</switch>")] {
+    // In an unused symbol, an element the import doesn't read, a switch that shows its first child, and a
+    // group for another language.
+    for unseen in [
+        format!("<symbol>{unseen}</symbol>"),
+        format!("<unknown>{unseen}</unknown>"),
+        format!("<switch><g/>{unseen}</switch>"),
+        format!(r#"<g systemLanguage="de">{unseen}</g>"#),
+    ] {
         let (d, w) = import_with_report(&svg(&format!(
             r##"<defs>{}{}</defs>{unseen}<use href="#a"/><use href="#b" font-size="40"/>"##,
             group("a"),
@@ -420,8 +426,15 @@ fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
         assert_eq!(sizes.len(), 2, "{unseen} {sizes:?}");
         assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{unseen} {sizes:?} {w:?}");
     }
-    // Nor does one that doesn't show in a group that is copied: in a switch after its first child, and in a shape.
-    for hidden in [format!("<switch><g/>{unseen}</switch>"), format!(r#"<path d="M0 0H9V9Z">{unseen}</path>"#)] {
+    // Nor does one that doesn't show in a group that is copied: in a switch after its first child, in a
+    // shape, and in a group for another language or that isn't displayed.
+    for hidden in [
+        format!("<switch><g/>{unseen}</switch>"),
+        format!(r#"<path d="M0 0H9V9Z">{unseen}</path>"#),
+        format!(r#"<g systemLanguage="de">{unseen}</g>"#),
+        format!(r#"<g display="none">{unseen}</g>"#),
+        format!(r#"<style>.n{{display:none}}</style><g class="n">{unseen}</g>"#),
+    ] {
         let (d, w) = import_with_report(&svg(&format!(
             r##"<defs>{}{}<g id="h"><text y="50">HI</text>{hidden}</g></defs><use href="#h" font-size="20"/><use href="#b" font-size="40"/>"##,
             group("a"),
@@ -487,6 +500,7 @@ fn a_container_that_is_not_copied_leaves_the_limit_to_the_others() {
     .unwrap();
     let last = texts(&d).last().unwrap().first_style().size;
     assert!(close(last, 40.0, 1e-9), "{last} {w:?}");
+    assert!(!w.iter().any(|w| w.contains("groups with text shown through <use> elements")), "{w:?}");
 }
 
 /// A text or a `<use>` of one that declares its own namespace prefix opens as one without a prefix.
@@ -528,6 +542,127 @@ fn a_use_of_a_container_under_too_many_rules_opens_with_a_warning() {
     .unwrap();
     assert!(close(only_text(&d).first_style().size, 12.0, 1e-9));
     assert_eq!(w.iter().filter(|w| w.contains("style sheets could not be written")).count(), 1, "{w:?}");
+    // simplecss keeps the function as one value. The parts counter sees a comment in the
+    // function and counts every semicolon from there on: 3,999,999 parts before inlining.
+    // Inlining adds the fill declaration and a final semicolon, for 4,000,001 parts.
+    let parts = ";".repeat(3_999_998);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>rect{{fill:#f00}}</style><rect style="x:f(/*{parts}*/)" width="9" height="9"/>
+        <defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 12.0, 1e-9));
+    assert_eq!(path_fills(&d), [red()]);
+    assert_eq!(w.iter().filter(|w| w.contains("style sheets could not be written")).count(), 1, "{w:?}");
+}
+
+/// A long declaration on artwork outside the copied group fits within the parts limit.
+#[test]
+fn a_long_style_value_allows_style_sheets_to_be_written() {
+    let family = "x".repeat(4_000_001);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>rect{{fill:#f00}}</style><rect style="font-family:{family}" width="9" height="9"/>
+        <defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{w:?}");
+    assert!(!w.iter().any(|w| w.contains("style sheets could not be written")), "{w:?}");
+}
+
+/// A `<use>` of a group past the limit on what is copied leaves the work on texts to the others, and one
+/// of a group that is copied leaves it to those that link to a text.
+#[test]
+fn uses_of_groups_leave_the_work_on_texts_to_the_others() {
+    // As above, the text on this path in more than eleven sizes is past the limit on that work.
+    let path = format!(r#"<path id="p" d="M0 0{}"/>"#, "h1".repeat(90_000));
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#long" font-size="{}"/>"##, i * 10)).collect();
+    let long = "x".repeat(1 << 20);
+    for (comment, last, over) in [(long.as_str(), "g", false), ("", "t", true)] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{path}<g id="long"><!--{comment}--><text><textPath href="#p">HI</textPath></text></g>
+            <text id="t" y="50">HI</text><g id="g"><text y="50">HI</text></g></defs>{uses}<use href="#{last}" font-size="45"/>"##
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 14, "{last} {sizes:?}");
+        assert!(close(sizes[13], 45.0, 1e-9), "{last} {sizes:?} {w:?}");
+        assert!(close(sizes[0], if over { 10.0 } else { 12.0 }, 1e-9), "{last} {sizes:?}");
+        assert_eq!(w.iter().any(|w| w.contains("KiB of text and text paths shown through <use> elements")), over, "{last} {w:?}");
+        assert_eq!(w.iter().any(|w| w.contains("groups with text shown through <use> elements")), !over, "{last} {w:?}");
+    }
+    // Nor do groups that an entity holds part of take any of it.
+    let groups: String = (1..=13).map(|i| format!(r##"<g id="e{i}"><text><textPath href="#p">HI</textPath></text>&e;</g>"##)).collect();
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#e{i}" font-size="{}"/>"##, i * 10)).collect();
+    let (d, w) = import_with_report(&format!(
+        "<!DOCTYPE svg [<!ENTITY e \"<rect width='9' height='9'/>\">]>{}",
+        svg(&format!(r##"<defs>{path}{groups}<g id="g"><text y="50">HI</text></g></defs>{uses}<use href="#g" font-size="45"/>"##))
+    ))
+    .unwrap();
+    let last = texts(&d).last().unwrap().first_style().size;
+    assert!(close(last, 45.0, 1e-9), "{last} {w:?}");
+}
+
+/// What a group draws beside its text stays in the copy that shows the text in other properties, also
+/// where white space in its `display` keeps it from being `none`, or its `style` gives it two.
+#[test]
+fn a_copied_group_keeps_its_other_art() {
+    let twice = "display:inline!important;display:none!important";
+    for display in [r#"display=" none ""#.to_string(), format!(r#"style="{twice}""#)] {
+        let art = |size: &str| {
+            open(&format!(
+                r##"<defs><g id="g"><text y="50">HI</text><rect {display} width="9" height="9" fill="#f00"/></g></defs><use href="#g" {size}/>"##
+            ))
+        };
+        let (plain, copied) = (art(""), art(r#"font-size="40""#));
+        assert_eq!(path_fills(&plain), [red()], "{display}");
+        assert_eq!(path_fills(&copied), [red()], "{display}");
+        assert!(close(only_text(&copied).first_style().size, 40.0, 1e-9), "{display}");
+    }
+}
+
+/// A property an attribute in the SVG namespace sets passes on as one without a namespace does, the first
+/// of a name counting, and one in another namespace sets none.
+#[test]
+fn properties_with_a_namespace_prefix_pass_on_to_the_texts() {
+    let text = r#"<text id="t" y="50">HI</text>"#;
+    let s = r#"xmlns:s="http://www.w3.org/2000/svg""#;
+    for (body, given) in [
+        (format!(r##"<g {s} s:font-size="40">{text}</g><use href="#t"/>"##), vec![40.0, 12.0]),
+        (format!(r##"<defs>{text}</defs><g {s} s:font-size="40"><use href="#t"/></g><use href="#t"/>"##), vec![40.0, 12.0]),
+        (
+            format!(r##"<defs><g {s} s:font-size="40" font-size="20">{text}</g></defs><g {s} font-size="20" s:font-size="40"><use href="#t"/></g>"##),
+            vec![20.0],
+        ),
+        (format!(r##"<g xmlns:o="urn:o" o:font-size="40">{text}</g>"##), vec![12.0]),
+    ] {
+        let sizes: Vec<f64> = texts(&open(&body)).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), given.len(), "{body} {sizes:?}");
+        assert!(sizes.iter().zip(given).all(|(&size, given)| close(size, given, 1e-9)), "{body} {sizes:?}");
+    }
+}
+
+/// Where a group can't be copied for the namespaces around it or for an entity, and its text would take
+/// something from the `<use>`, the import says so once.
+#[test]
+fn uses_of_groups_that_can_not_be_copied_open_with_a_warning() {
+    let warned = |doctype: &str, body: &str, warning: &str, size: f64| {
+        let (d, w) = import_with_report(&format!("{doctype}{}", svg(body))).unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert!(sizes.len() == 2 && sizes.iter().all(|&s| close(s, size, 1e-9)), "{body} {sizes:?}");
+        w.iter().filter(|w| w.contains(warning)).count()
+    };
+    let uses = r##"<use href="#g" font-size="30"/><use href="#g" y="90" font-size="40"/>"##;
+    let rebound = |text: &str| format!(r##"<defs><g xmlns:xlink="urn:other"><g id="g"><text y="50" {text}>HI</text></g></g></defs>{uses}"##);
+    assert_eq!(warned("", &rebound(""), "namespace prefix", 12.0), 1);
+    assert_eq!(warned("", &rebound(r#"font-size="9""#), "namespace prefix", 9.0), 0, "the text takes nothing from the <use>");
+
+    let entity = |text: &str| format!("<!DOCTYPE svg [<!ENTITY e \"{text}\">]>");
+    let part = r##"<defs><g id="g"><text y="50">HI</text>&e;</g></defs>"##;
+    assert_eq!(warned(&entity("<rect width='9' height='9'/>"), &format!("{part}{uses}"), "XML entity", 12.0), 1);
+    let whole = r##"<defs><g id="g">&e;</g></defs>"##;
+    assert_eq!(warned(&entity("<text y='50'>HI</text>"), &format!("{whole}{uses}"), "XML entity", 12.0), 1);
+    let shown = r##"<defs><g id="g"><text y="50">HI</text></g></defs>&e;&e;"##;
+    assert_eq!(warned(&entity("<use href='#g' font-size='30'/>"), shown, "XML entity", 12.0), 1);
 }
 
 /// The language of the run that holds `part`.

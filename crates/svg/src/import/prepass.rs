@@ -183,6 +183,16 @@ impl Edits {
         self.list.iter().map(|(_, text)| text.len()).sum::<usize>() + self.again
     }
 
+    /// Does a `style` value replaced by `preserve_matches` (list entries from `first` on), or a new
+    /// `style` attribute, have too many parts? XML escapes can add parts to this count.
+    fn has_too_many_style_parts(&self, first: usize) -> bool {
+        use super::budget::{MAX_STYLE_PARTS, attribute_parts};
+
+        let past = |text: &str| text.len() > MAX_STYLE_PARTS && attribute_parts(text) > MAX_STYLE_PARTS;
+        // Additions to existing attributes left here are on elements no rule matched.
+        self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|(_, has_style, text)| !*has_style && past(text))
+    }
+
     /// `svg` with the edits made; overlapping ones and ranges off character boundaries are
     /// skipped.
     pub(super) fn apply(self, svg: &str) -> Cow<'_, str> {
@@ -395,10 +405,10 @@ fn inline_styles(svg: &str, xml: &roxmltree::Document, marked: bool, edits: &mut
     if marked {
         return id_styles::preserve_matches(svg, xml, edits, &mut found.warnings);
     }
-    // Only for the texts in what `<use>`s show: where the rules set too much, the sheets stay, and the
-    // text import says what that leaves out.
+    // Only for the texts in what `<use>`s show: keep the sheets if inlining fails or would write a `style`
+    // attribute with too many parts. The text import warns when the sheets prevent copying.
     let before = edits.clone();
-    if id_styles::preserve_matches(svg, xml, edits, &mut vec![]).is_err() {
+    if id_styles::preserve_matches(svg, xml, edits, &mut vec![]).is_err() || edits.has_too_many_style_parts(before.list.len()) {
         *edits = before;
     }
     Ok(())
