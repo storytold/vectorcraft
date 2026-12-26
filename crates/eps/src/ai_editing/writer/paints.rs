@@ -355,6 +355,8 @@ pub(super) struct DefinitionsMark {
     assets: usize,
     styles: (usize, u64),
     warnings: usize,
+    /// Whether an image was left out for lack of room ([`Writer::image`]).
+    image_left_out: bool,
 }
 
 pub(in crate::ai_editing) const DIAMOND: &str =
@@ -475,6 +477,7 @@ impl Writer<'_> {
             assets: self.asset_order.len(),
             styles: self.styles.written(),
             warnings: self.warnings.len(),
+            image_left_out: self.image_left_out,
         }
     }
 
@@ -484,6 +487,7 @@ impl Writer<'_> {
     /// its place counts what it leaves out.
     pub(super) fn definitions_rollback(&mut self, mark: DefinitionsMark) {
         self.forget_left_out(mark.charges);
+        self.image_left_out = mark.image_left_out;
         let warnings = mark.warnings;
         self.definitions_back(mark);
         self.warnings.truncate(warnings);
