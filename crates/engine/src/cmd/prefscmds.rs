@@ -1105,9 +1105,12 @@ impl Session {
     }
 
     /// Once the fonts were scanned, scan again now: the fonts of the folder set last appear (or go) in
-    /// the font menus, and type in them lays out again. The first scan reads it anyway.
+    /// the font menus, and type in them lays out again. The first scan reads it anyway. The web has no
+    /// font folders.
     fn fonts_folder_changed(&mut self) {
-        if vectorcraft_text::FontDb::global().installed_fonts_changed() {
+        // Not only when the installed fonts changed: the same folder can be confined now, or no longer be, and then
+        // other fonts of it are listed.
+        if cfg!(not(target_arch = "wasm32")) && vectorcraft_text::FontDb::global().installed_fonts_ready() {
             // Its result only counts the faces cataloged.
             let _ = super::fonts::rescan(self, &serde_json::Value::Null);
         }

@@ -285,8 +285,9 @@ fn an_import_checks_the_size_under_the_name_a_preset_gets() {
     save_proof(&mut a, "original");
     let mut preset = a.prefs.pdf_presets[0].clone();
     let limit = usize::try_from(MAX_PRESET_FILE).unwrap();
-    preset.description.clear();
-    preset.description = "x".repeat(limit - crate::store::preset_file(&preset).unwrap().1.len());
+    // Measured with a letter in it: a file leaves out an empty description.
+    preset.description = "x".into();
+    preset.description = "x".repeat(limit - crate::store::preset_file(&preset).unwrap().1.len() + 1);
     assert_eq!(crate::store::preset_file(&preset).unwrap().1.len(), limit);
     let mut other = preset.clone();
     (other.name, other.description) = ("Other".into(), String::new());
@@ -542,6 +543,40 @@ fn preset_rollbacks_keep_a_delete_of_the_renamed_file_beside_a_later_save() {
     saved_a.restore(&mut a);
     saved_c.restore(&mut c);
     assert!(file_names(&dir).is_empty());
+}
+
+/// Where file names keep case apart, the preset is back once a case rename, a save under the old name after
+/// it and a later delete of the renamed file are all taken back, in any order. The save can hold the same
+/// bytes as the preset did.
+#[cfg(not(any(windows, target_vendor = "apple")))]
+#[test]
+fn a_case_rename_a_save_and_a_late_delete_all_taken_back_bring_the_preset_back() {
+    for description in ["", "theirs"] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let root = fresh_dir("rollback-case-late-delete-taken-back");
+            let dir = root.join("PDF Presets");
+            let (mut a, mut b, mut c) = (Session::new(), Session::new(), Session::new());
+            a.attach_pdf_preset_store(dir.clone());
+            a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+            c.attach_pdf_preset_store(dir.clone());
+            let first = format!("{}.vcpdfpresets", file_stem("Web"));
+            let before = std::fs::read(dir.join(&first)).unwrap();
+            let saved_a = crate::cmd::prefscmds::SavedPrefs::of(&a);
+            a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+            b.attach_pdf_preset_store(dir.clone());
+            let (saved_b, saved_c) = (crate::cmd::prefscmds::SavedPrefs::of(&b), crate::cmd::prefscmds::SavedPrefs::of(&c));
+            c.execute("pdf.preset.save", &json!({"name": "Web", "description": description})).unwrap();
+            b.execute("pdf.preset.delete", &json!({"name": "WEB"})).unwrap();
+
+            let mut batches = [Some((saved_a, a)), Some((saved_b, b)), Some((saved_c, c))];
+            for i in order {
+                let (saved, mut session) = batches[i].take().unwrap();
+                saved.restore(&mut session);
+            }
+            assert_eq!(file_names(&dir), [first.as_str()], "{order:?}, {description:?}");
+            assert_eq!(std::fs::read(dir.join(first)).unwrap(), before, "{order:?}, {description:?}");
+        }
+    }
 }
 
 /// The same when another program deletes the renamed file: the rename has nothing to take back then.
