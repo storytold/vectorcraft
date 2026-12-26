@@ -288,7 +288,7 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::new(d.refs.clone(), d.hidden_layers()),
+            conv: Converter::new(d.refs.clone(), d.hidden_layers(), d.referenced_blocks()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             bounds: HashMap::new(),

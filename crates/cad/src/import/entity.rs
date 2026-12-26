@@ -258,6 +258,14 @@ impl Item {
 /// The tags (upper case) and texts of attributes.
 type TagTexts = HashSet<(String, String)>;
 
+/// What a block read from a referenced drawing brings from there.
+pub(crate) struct Referenced {
+    /// What `rename` in `build` puts before the names its art uses, with the bar.
+    pub prefix: String,
+    /// The lookups of that drawing.
+    pub refs: Rc<Refs>,
+}
+
 /// Turns entity records into items, noting what it leaves out.
 #[derive(Default)]
 pub(crate) struct Converter {
@@ -274,9 +282,11 @@ pub(crate) struct Converter {
     pub(super) points: PointStyle,
     /// Which attributes show: as the imported drawing says, in referenced drawings too.
     pub(super) attributes: AttributeDisplay,
-    /// The constant attributes that blocks show, as [`Self::shown_constants`] found them, by
-    /// `prefix` and the block's name.
-    shown_constants: HashMap<(String, String), Rc<TagTexts>>,
+    /// The constant attributes that blocks show, as [`Self::shown_constants`] found them, by the
+    /// block's name (upper case, with `prefix`).
+    shown_constants: HashMap<String, Rc<TagTexts>>,
+    /// The blocks read from referenced drawings, by the same names.
+    referenced: HashMap<String, Referenced>,
     /// The entities being converted are a block's.
     pub(super) in_block: bool,
     /// That block is a dimension's art.
@@ -318,10 +328,10 @@ const REGION_BROKEN: &str = "regions whose outlines break off are closed with st
 const REGION_AMBIGUOUS: &str = "region edges on curves that cross themselves may come in along the wrong part of the curve";
 
 impl Converter {
-    /// A converter for the imported drawing, whose lookups are `refs` and whose layers `hidden`
-    /// (upper case) are off or frozen.
-    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>) -> Self {
-        Self { points: refs.points, attributes: refs.attribute_display, refs, hidden, ..Self::default() }
+    /// A converter for the imported drawing, whose lookups are `refs`, whose layers `hidden`
+    /// (upper case) are off or frozen, and whose blocks `referenced` come from other drawings.
+    pub fn new(refs: Rc<Refs>, hidden: HashSet<String>, referenced: HashMap<String, Referenced>) -> Self {
+        Self { points: refs.points, attributes: refs.attribute_display, refs, hidden, referenced, ..Self::default() }
     }
 
     pub(super) fn warn(&mut self, w: &str) {
@@ -378,12 +388,19 @@ impl Converter {
     /// Whether a block's art on `layer` shows: art on layer 0 is on the layer of what places the
     /// block.
     pub(super) fn shows_in_block(&self, layer: &str) -> bool {
-        layer == "0" || !self.hidden.contains(&format!("{}{layer}", self.prefix).to_uppercase())
+        self.shows_under(&self.prefix, layer)
+    }
+
+    /// [`Self::shows_in_block`] for a block whose names get `prefix` put before them.
+    fn shows_under(&self, prefix: &str, layer: &str) -> bool {
+        layer == "0" || !self.hidden.contains(&format!("{prefix}{layer}").to_uppercase())
     }
 
     /// Whether an attribute on `layer` shows, of an insert or multileader on layer `placed`. One on
-    /// that same layer comes in with it, also when the layer is hidden. `placed` counts as it is
-    /// named: layer 0 inside a block is not the layer of what places that block.
+    /// that same layer comes in with it, also when the layer is hidden. So does one on layer 0,
+    /// which takes the layer of its insert or multileader as the block's art does (`layer_name` in
+    /// `build`). `placed` counts as it is named: layer 0 inside a block is not the layer of what
+    /// places that block.
     pub(super) fn shows_with(&self, layer: &str, placed: &str) -> bool {
         // No copy of `placed`: each of many attributes is compared with it.
         fn upper(s: &str) -> impl Iterator<Item = char> {
@@ -399,16 +416,19 @@ impl Converter {
 
     /// The tag (upper case) and text of each constant attribute that `block` (upper case) shows.
     fn shown_constants(&mut self, block: &str) -> Rc<TagTexts> {
-        let Some(constants) = self.refs.constants.get(block).filter(|c| !c.is_empty()) else {
-            return Rc::default();
-        };
-        let key = (self.prefix.clone(), block.to_string());
-        if let Some(shown) = self.shown_constants.get(&key) {
+        let name = format!("{}{block}", self.prefix).to_uppercase();
+        if let Some(shown) = self.shown_constants.get(&name) {
             return shown.clone();
         }
-        let shown: TagTexts = constants.iter().filter(|(_, c)| self.shows_constant(c)).map(|(tag, c)| (tag.clone(), c.text.clone())).collect();
+        // The art of a referenced drawing replaces a copy of the block that this one saved.
+        let (prefix, refs) = self.referenced.get(&name).map_or((&self.prefix, &self.refs), |r| (&r.prefix, &r.refs));
+        // A reference itself has no name there: its art is that drawing's model space.
+        let constants = name.strip_prefix(&prefix.to_uppercase()).and_then(|own| refs.constants.get(own));
+        let Some(constants) = constants.filter(|c| !c.is_empty()) else { return Rc::default() };
+        let shows = |c: &Constant| self.attributes.shows(c.flags) && self.shows_under(prefix, &c.layer);
+        let shown: TagTexts = constants.iter().filter(|(_, c)| shows(c)).map(|(tag, c)| (tag.clone(), c.text.clone())).collect();
         let shown = Rc::new(shown);
-        self.shown_constants.insert(key, shown.clone());
+        self.shown_constants.insert(name, shown.clone());
         shown
     }
 

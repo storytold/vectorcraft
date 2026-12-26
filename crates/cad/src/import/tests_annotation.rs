@@ -980,6 +980,40 @@ fn one_shown_constant_attribute_of_several_alike_is_enough() {
 }
 
 #[test]
+fn an_invisible_constant_definition_leaves_the_shown_one_of_its_tag() {
+    // Two constant attributes with one tag and text, the first or the second an invisible entity
+    // (group 60): the block shows the other, so an insert that repeats the text adds nothing.
+    let (tables, blocks) = tag_block(2);
+    let constant = with_flags(&with_flags(&blocks, "2"), "2");
+    let definitions: Vec<usize> = (0..constant.len()).filter(|i| constant[*i].1 == "ATTDEF").collect();
+    assert_eq!(definitions.len(), 2);
+    for at in definitions {
+        let mut blocks = constant.clone();
+        blocks.insert(at + 2, (60, "1".to_string()));
+        let r = owned_drawing(&tables, &blocks, &tag_insert("default"));
+        assert_eq!(symbol_words(&r), ["default"]);
+        assert!(texts(&r.document).is_empty(), "a copy with the definition at {at} invisible");
+    }
+}
+
+#[test]
+fn attributes_on_layer_0_are_on_the_layer_of_what_they_belong_to() {
+    // Layer 0 is off, and the insert or multileader is on a layer that is on: its attribute on
+    // layer 0 shows, in that layer's color (index 1, red).
+    let (tables, blocks) = tag_block(1);
+    let layers = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "0"), (70, "0"), (62, "-7"), (6, "CONTINUOUS")];
+    let notes = [(0, "LAYER"), (2, "Notes"), (70, "0"), (62, "1"), (6, "CONTINUOUS"), (0, "ENDTAB")];
+    let tables: OwnedTags = tables.into_iter().chain(layers.into_iter().chain(notes).map(|(c, v)| (c, v.to_string()))).collect();
+    for (kind, entities) in [("INSERT", tag_insert("A-1")), ("MULTILEADER", block_note(1))] {
+        let r = owned_drawing(&tables, &blocks, &on_layer(&entities, kind, "Notes"));
+        let texts = texts(&r.document);
+        let [text] = &texts[..] else { panic!("{} texts of {kind}", texts.len()) };
+        let NodeKind::Text(t) = &text.kind else { panic!("not text: {:?}", text.kind) };
+        assert_eq!(rgb(Some(&t.first_style().fill)), RED, "{kind}");
+    }
+}
+
+#[test]
 fn multiline_attributes_keep_their_lines() {
     let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "LINE A\\PLINE B")];
     let embedded = embedded.map(|(c, v)| (c, v.to_string()));

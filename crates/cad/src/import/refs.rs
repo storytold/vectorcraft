@@ -338,7 +338,10 @@ impl Refs {
                     constants.insert((tag, constant));
                     continue;
                 }
-                valued.insert(tag);
+                // One left here though it is constant never shows, and no insert has a value for it.
+                if flags & 2 == 0 {
+                    valued.insert(tag);
+                }
                 let Some((handle, block)) = place else { continue };
                 let multiline = attribute_lines(e).filter(|m| m.style.len() <= MAX_NAME);
                 let def = attribute_definition(e)
@@ -348,7 +351,8 @@ impl Refs {
                     });
                 refs.attributes.insert(handle, def);
             }
-            constants.retain(|(tag, _)| !valued.contains(tag));
+            // An external reference shows the drawing it names or nothing, not a copy saved here.
+            constants.retain(|(tag, _)| !b.is_xref() && !valued.contains(tag));
             // Of two blocks with one name the import keeps the last.
             refs.constants.insert(b.name.to_uppercase(), constants);
         }

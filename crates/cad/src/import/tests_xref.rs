@@ -277,6 +277,45 @@ fn a_references_attributes_show_as_the_host_says() {
 }
 
 #[test]
+fn attributes_repeat_the_constants_of_the_drawing_read_not_of_a_saved_copy() {
+    // A block of a line and constant attributes of the tag `A`, each a text and its layer.
+    let block = |name: &'static str, flags: &'static str, path: &[(i32, &'static str)], constants: &[(&'static str, &'static str)]| {
+        let mut b = vec![(0, "BLOCK"), (8, "0"), (2, name), (70, flags), (10, "0"), (20, "0")];
+        b.extend_from_slice(path);
+        b.extend([(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "9"), (21, "0")]);
+        for (text, layer) in constants {
+            b.extend([(0, "ATTDEF"), (8, *layer), (10, "3"), (20, "1"), (40, "2"), (1, *text), (2, "A"), (70, "2")]);
+        }
+        b.push((0, "ENDBLK"));
+        b
+    };
+    let child = drawing(&[], &layer("Off", "-1"), &block("Tag", "2", &[], &[("new", "0"), ("off", "Off")]), WALL);
+    // The host saved both blocks with a constant that the drawing read no longer has.
+    let mut blocks = block("Plan", "4", &[(3, "Plan"), (1, "plan.dxf")], &[("old", "0")]);
+    blocks.extend(block("Plan|Tag", "18", &[], &[("old", "0")]));
+    // Whether the drawing is found, and whether the insert's attribute comes in.
+    let cases = [
+        ("Plan", "old", true, true),
+        ("Plan|Tag", "old", true, true),
+        ("Plan|Tag", "new", true, false),
+        ("Plan|Tag", "off", true, true),
+        // Without the drawing, the reference shows nothing and the saved copy of its block shows.
+        ("Plan", "old", false, true),
+        ("Plan|Tag", "old", false, false),
+    ];
+    for (name, text, found, kept) in cases {
+        let mut insert = vec![(0, "INSERT"), (8, "0"), (66, "1"), (2, name), (10, "0"), (20, "0")];
+        insert.extend([(0, "ATTRIB"), (8, "0"), (10, "3"), (20, "5"), (40, "2"), (1, text), (2, "A"), (70, "0"), (0, "SEQEND")]);
+        let host = drawing(&[], &[], &blocks, &insert);
+        let files = [("plan.dxf", child.clone())];
+        let r = Disk::new(if found { &files } else { &[] }).import(&host, &points());
+        let own: Vec<String> = r.document.layers.iter().flat_map(|l| words(l)).collect();
+        let want: &[&str] = if kept { &[text] } else { &[] };
+        assert_eq!(own, want, "{text} of an insert of {name}, drawing found: {found}: {:?}", r.warnings);
+    }
+}
+
+#[test]
 fn the_names_a_references_multilines_copy_count_its_own_name() {
     // 40 multilines of two lines in a reference with a name of 500 bytes, which goes before the
     // layer (but layer 0) and the linetype (but the keywords) of every part: up to 5 a multiline,
