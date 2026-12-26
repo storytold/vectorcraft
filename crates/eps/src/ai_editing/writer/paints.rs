@@ -716,8 +716,8 @@ impl Writer<'_> {
     /// it, its tile ([`tile_holds_art`]) or one period of its tiling ([`Fold`]) can be the
     /// definition's, and it isn't used in another pattern's definition or nested more than
     /// [`MAX_NEST`] deep? A definition shows all the patterns in its art, so in the tiles of others
-    /// it can't hold one that is nested past [`MAX_TILE_DEPTH`] there. A large canvas's symbol art
-    /// uses the original document, whose same-name tiles can differ from the reduced page's.
+    /// it can't hold one that is nested past [`MAX_TILE_DEPTH`] there. A tile and its art are at their
+    /// own size, whatever the canvas.
     pub(super) fn pattern_writable(&self, name: &str) -> bool {
         if !self.defining.is_empty() || self.nest >= MAX_NEST || (self.in_symbol && !self.symbols_live) {
             return false;
@@ -732,15 +732,15 @@ impl Writer<'_> {
     /// when neither its tile nor one period of its tiling can be the definition's. Worked out once
     /// for each pattern.
     fn tile_form(&self, name: &str) -> NestedForm {
-        let mut checked = self.pattern_forms.borrow_mut();
-        let forms = checked.entry(std::ptr::from_ref(self.doc)).or_default();
+        let mut forms = self.pattern_forms.borrow_mut();
         if let Some(&form) = forms.get(name) {
             return form;
         }
-        let form = self.doc.pattern(name).and_then(|def| {
-            let tile = tile_holds_art(def, self.doc).then_some(TileForm::Tile);
-            let form = tile.or_else(|| Fold::of(def, self.doc).map(|_| TileForm::Period))?;
-            Some((form, tile_levels(self.doc, name)))
+        let doc = self.symbol_doc;
+        let form = doc.pattern(name).and_then(|def| {
+            let tile = tile_holds_art(def, doc).then_some(TileForm::Tile);
+            let form = tile.or_else(|| Fold::of(def, doc).map(|_| TileForm::Period))?;
+            Some((form, tile_levels(doc, name)))
         });
         forms.insert(name.to_string(), form);
         form
@@ -770,7 +770,8 @@ impl Writer<'_> {
         if self.still_short(short) {
             return false;
         }
-        let doc = self.doc;
+        // The reader scales the layers of a large canvas, not the definitions.
+        let doc = self.symbol_doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
@@ -783,10 +784,12 @@ impl Writer<'_> {
             self.short_patterns.insert(name.to_string(), short);
             return false;
         }
+        let page_doc = std::mem::replace(&mut self.doc, doc);
         let (cell, folded) = match &fold {
             Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
             None => (def.tile, None),
         };
+        self.doc = page_doc;
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
@@ -830,9 +833,11 @@ impl Writer<'_> {
         let used_in = (std::mem::take(&mut self.in_look), std::mem::replace(&mut self.copied, u32::from(repeated.is_some())));
         let rebound = self.on_path.rebound;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
+        let page_doc = std::mem::replace(&mut self.doc, doc);
         for a in folded.as_ref().unwrap_or(&def.art) {
             self.node(a);
         }
+        self.doc = page_doc;
         self.flat_gradients = flat;
         (self.in_look, self.copied) = used_in;
         self.on_path.rebound = rebound;
@@ -863,6 +868,7 @@ impl Writer<'_> {
         self.keep_since(before);
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
+            self.lost_folded_styles(name);
         }
         let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition

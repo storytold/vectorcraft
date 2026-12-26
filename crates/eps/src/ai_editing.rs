@@ -184,10 +184,9 @@
 //!   Type on the layers, or in a symbol's art outside its opacity masks, with fills, strokes or live
 //!   effects of its own, or linked to a graphic style, is written the same way: its outlines as the
 //!   drawn look, then its text object on `%_` lines. On a large canvas the objects on the layers and in
-//!   their opacity masks have art styles, their strokes and effects at the canvas's scale, and type
-//!   in a symbol's definition has one at the symbol's own size, but the objects in the opacity masks of
-//!   the definitions of symbols and patterns have none. The styles are written in a
-//!   non-printing block after the symbols
+//!   their opacity masks have art styles, their strokes and effects at the canvas's scale, and those of
+//!   the definitions of symbols and patterns have theirs at the definition's own size. The styles are
+//!   written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
@@ -295,7 +294,7 @@
 //! large or too small, opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and, on
-//! a large canvas, every brush and the art styles in the opacity masks of symbols and patterns, are left out; art past
+//! a large canvas, all brushes are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
@@ -530,12 +529,14 @@ fn export_held_inner(
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking. On a large
-    // canvas those of the layers and of their opacity masks do, at the canvas's scale, and the type of
-    // symbols, at its own size; those in the opacity masks of symbols and patterns don't.
-    let applied_groups = writer::applied_groups(doc, scale == 1.0);
+    // canvas those of the layers and of their opacity masks do at the canvas's scale, and those of the
+    // definitions of symbols and patterns at their own size.
+    let (mut applied_groups, mut defined_groups) = (writer::applied_groups(doc), writer::defined_groups(doc));
+    if scale == 1.0 {
+        applied_groups.extend(std::mem::take(&mut defined_groups));
+    }
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
-    let styles_left_out = scale != 1.0 && writer::leave_out_masks(doc, &mut symbol_styled, &mut pattern_styled);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -630,13 +631,10 @@ fn export_held_inner(
     w.max_objects = max_objects;
     w.image_effects = image_effects;
     w.reserve_swatch_gradients();
-    w.applied_groups = applied_groups;
+    (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
     w.styled = styled.clone();
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     w.panel_styles(own_styles);
-    if styles_left_out {
-        w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
-    }
     if keep_wraps {
         // The document before baking, which leaves the wrap objects that may be written as they are
         // unchanged. A wrap object's art style is made here as it is made when the object is written:

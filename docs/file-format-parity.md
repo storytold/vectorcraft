@@ -269,7 +269,7 @@ private editing data. VectorCraft:
   with fills, strokes or effects the reader doesn't read back, with a name another style has, with names over 1,024
   bytes and past 4,096 styles are left out with a warning. A panel with no style written opens with a new document's
   styles, with a warning. On a large canvas the art styles of objects on the layers and in their opacity masks, and the graphic styles, are
-  written at the canvas's scale and open at their size; type in a symbol's art has one at the symbol's own size, and objects in the opacity masks of symbols and patterns have none there. The Brushes panel's Calligraphic brushes, and its
+  written at the canvas's scale and open at their size; type in a symbol's art and objects in the opacity masks of symbols and patterns have one at the symbol's or pattern's own size, without a link to a graphic style that has stroke weights or effect sizes. The Brushes panel's Calligraphic brushes, and its
   Scatter and Art brushes with their art, are written in its order: Scatter and Art brushes in Tints, in Tints and Shades or keeping their
   art's colors, Art brushes that run their art from left to right without overlap at a fixed width, with their
   width, flips and scale (Stretch Between Guides with guides that leave art between them), and art of paths and

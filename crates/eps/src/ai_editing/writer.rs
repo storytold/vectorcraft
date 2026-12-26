@@ -59,10 +59,11 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, leave_out_masks, style_links, styled_definitions, styled_objects};
+pub(super) use styles::{StyledMap, applied_groups, defined_groups, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{
-    OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
+    DEFINITION_STYLES, FOLDED_STYLES, LARGE_CANVAS_STYLES, OUTLINES_READ, PANEL_DISTORTS, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS,
+    TYPE_DISTORTS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
 };
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
 pub(super) use variables::marked_objects;
@@ -461,9 +462,8 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// What each pattern's definition holds and how deep its tiles nest, by document and pattern name.
-    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
-    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, folds::NestedForm>>>,
+    /// What each pattern's definition holds and how deep its tiles nest, by pattern name.
+    pattern_forms: RefCell<HashMap<String, folds::NestedForm>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -539,8 +539,8 @@ pub(super) struct Writer<'a> {
     /// Symbol instances on the layers may be written as instances ([`Self::live_instance`]); false
     /// on a large canvas, where they are written as their art.
     pub(super) symbols_live: bool,
-    /// The document symbols are defined from: on a large canvas, the document at its own size
-    /// (symbols' art is in its own space, which the canvas's scale doesn't change).
+    /// The document symbols and patterns are defined from: on a large canvas, the document at its own
+    /// size (their art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
     /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
     typed_symbols: bool,
@@ -610,6 +610,10 @@ pub(super) struct Writer<'a> {
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
+    /// On a large canvas, such groups in symbols' and patterns' art ([`styles::defined_groups`]): their
+    /// pieces have a style in the definitions, which are at their own size, and none where the art is
+    /// drawn on the layers. On an ordinary canvas they are among [`Self::applied_groups`].
+    pub(super) defined_groups: HashSet<NodeId>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
     /// An object's drawn look is being written: no object in it is written with a style, and its
@@ -832,6 +836,7 @@ impl<'a> Writer<'a> {
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
+            defined_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
             in_look: false,
             drawn: 0,
@@ -2231,7 +2236,7 @@ impl<'a> Writer<'a> {
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             // Without its style ([`Self::with_applied_style`]) the group may fit as its members,
             // which take one object less than the group.
-            if applied && !self.applied_groups.contains(&art.id) {
+            if applied && !self.takes_applied_style(art.id) {
                 self.forget_left_out(charges);
                 return self.mask(m);
             }
