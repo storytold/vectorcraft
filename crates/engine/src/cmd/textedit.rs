@@ -5,7 +5,7 @@ use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::text::TypeStyles;
+use vectorcraft_doc::text::{FileFonts, TypeStyles, text_hash};
 use vectorcraft_doc::{
     Appearance, CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, RubySpan, Selection, TextKind, TextObject, TextRun, TypeFragment,
 };
@@ -243,6 +243,9 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
     // The first frame takes the whole story first, so the replace keeps the story's first style
     // and paragraph styles follow as for one type object.
     let t = text_mut(d, first).ok_or(EngineError::NoNode(first))?;
+    if let Some(fonts) = same_story_fonts(&frames, text) {
+        t.file_fonts = Some(fonts);
+    }
     t.runs = vectorcraft_text::thread::story(&refs);
     t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&refs, &[]));
     set_plain_text(d, first, text)?;
@@ -259,6 +262,24 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
         refresh_bounds(t);
     }
     Ok(last)
+}
+
+/// The fonts a file carries for the story of `frames`, for one frame to hold it whole, when `text` is
+/// the text the story has and every frame with text is drawn in the same ones.
+fn same_story_fonts(frames: &[TextObject], text: &str) -> Option<Box<FileFonts>> {
+    let mut filled = frames.iter().filter(|t| t.runs.iter().any(|r| !r.text.is_empty()));
+    let first = filled.next()?;
+    let fonts = first.file_fonts_in_use();
+    if fonts.is_empty() || !filled.all(|t| t.file_fonts_in_use() == fonts) {
+        return None;
+    }
+    let story: String = frames.iter().flat_map(|t| &t.runs).map(|r| r.text.as_str()).collect();
+    if story != text {
+        return None;
+    }
+    let mut kept = first.file_fonts.clone()?;
+    kept.text = text_hash([text]);
+    Some(kept)
 }
 
 /// The byte offset that `k` holds, read with [`index`].

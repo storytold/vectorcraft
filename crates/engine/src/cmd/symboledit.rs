@@ -753,17 +753,27 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
-        let fragment = TypeFragment {
-            runs: vectorcraft_text::thread::story(&source),
-            paras: vectorcraft_text::thread::story_paras(&source, &[]),
-            ruby: vectorcraft_text::thread::story_ruby(&source),
-        };
-        for ((id, frame), (part, lead)) in
-            ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
-        {
-            if let Some(next) = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical) {
-                updates.insert(*id, next);
+        // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
+        let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
+            let mut runs = vectorcraft_text::thread::story(&source);
+            super::fileio::name_story_fonts(&mut runs, fonts);
+            let fragment = TypeFragment {
+                runs,
+                paras: vectorcraft_text::thread::story_paras(&source, &[]),
+                ruby: vectorcraft_text::thread::story_ruby(&source),
+            };
+            ids.iter()
+                .zip(&targets)
+                .zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
+                .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
+                .collect()
+        });
+        for (id, mut next) in fitted {
+            if !fonts.is_empty() {
+                let Some(bound) = super::fileio::fitted_in_story_fonts(doc, stored[&id], next, &fonts) else { continue };
+                next = bound;
             }
+            updates.insert(id, next);
         }
     }
     replace_thread_frames(art, &mut updates)
