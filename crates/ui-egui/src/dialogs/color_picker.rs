@@ -311,7 +311,10 @@ impl Open {
                     ) => {
                         (document, reverts, stroke, owner, type_paths, characters, defaults_only, index)
                             == (doc, rev, line, row, paths, text, defaults, current)
-                            && !runs_replaced(stops, current_stops, *index, |before, after, i| before.get(i) != after.get(i))
+                            && !runs_replaced(stops, current_stops, *index, |before, after, i| {
+                                let color = |stops: &[StopLook]| stops.get(i).map(|(_, look)| look.0);
+                                stop_replaced(before, after, i) || color(before) != color(after)
+                            })
                     }
                     (
                         Target::FreeformPoint { document, reverts, stroke, owner, type_paths, characters, index, .. },

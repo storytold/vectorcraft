@@ -248,7 +248,7 @@ impl Session {
     }
 
     /// The type object ID, selected start byte within its frame, and paint of each selected run.
-    /// Includes every frame after Select All in threaded text.
+    /// Includes every frame with text after Select All in a threaded story.
     pub fn proxy_character_paints(&self, stroke: bool) -> Vec<(NodeId, usize, &Paint)> {
         let Some((scope, st)) = self.proxy_text_selection().zip(self.active()) else { return vec![] };
         selected_character_styles(&st.doc, scope)
