@@ -3020,8 +3020,8 @@ mod tests {
     }
 
     /// A paragraph style without tab stops of its own counts with all of Normal's, as the reader counts
-    /// it, also where their positions are past those read at the style's scale: on a large canvas a
-    /// style can be at the document's size and Normal at the canvas's.
+    /// it, and loses nothing of them, also where their positions are past those read at the style's
+    /// scale: on a large canvas a style can be at the document's size and Normal at the canvas's.
     #[test]
     fn styles_with_normals_tab_stops_count_them_at_another_scale() {
         use crate::import::{MAX_PARA_STYLE_TABS, MAX_TAB_POSITION, MAX_TABS, NORMAL_PARA_STYLE};
@@ -3033,10 +3033,17 @@ mod tests {
         assert_eq!([10.0, 1.0].map(|scale| held_tabs(&stops, scale).len()), [MAX_TABS, 0]);
         // Normal's stops and those of the named styles but the last fill the reader's number.
         let names: Vec<String> = (0..MAX_PARA_STYLE_TABS / MAX_TABS).map(|i| format!("S{i}")).collect();
-        let mut defs = vec![def(NORMAL_PARA_STYLE, json!({"tabs": stops}))];
+        let hyphenation = HyphenationOptions { zone: 2000.0, ..HyphenationOptions::default() };
+        let mut defs = vec![def(NORMAL_PARA_STYLE, json!({"tabs": stops, "hyphenation": hyphenation}))];
         defs.extend(names.iter().map(|name| def(name, json!({"left_indent": 5.0}))));
         defs.push(def("No tabs", json!({"tabs": []})));
-        let sheets = ParaSheets::of(&defs, |name| if name == NORMAL_PARA_STYLE { 10.0 } else { 1.0 }, |_| true).0;
+        let of = |defs: &[TextStyleDef]| ParaSheets::of(defs, |name| if name == NORMAL_PARA_STYLE { 10.0 } else { 1.0 }, |_| true).0;
+        // Within the number nothing is lost: what a style doesn't set is Normal's, held at its scale.
+        let within = of(&defs[..names.len()]);
+        assert_eq!((within.holds(&names[names.len() - 2]), within.lost), (true, false));
+        let own = of(&[def(NORMAL_PARA_STYLE, json!({})), def("Zone", json!({"hyphenation": hyphenation}))]);
+        assert_eq!((own.holds("Zone"), own.lost), (true, true), "a zone past those read at the style's own scale");
+        let sheets = of(&defs);
         let left_out: Vec<&str> = defs[1..].iter().map(|d| d.name.as_str()).filter(|name| !sheets.holds(name)).collect();
         assert_eq!((left_out, sheets.lost), (vec![names[names.len() - 1].as_str()], true));
     }

@@ -61,12 +61,7 @@ impl ParaSheets {
             let at = scale(&d.name);
             let (mut style, mut set, mut held) = defined(&normal, &d.attrs, at);
             if style.tabs.len() > stops && set.remove("tabs").is_some() {
-                held = false;
-            }
-            // A sheet without stops of its own has all of Normal's, also those past the positions read
-            // at the style's scale.
-            if !set.contains_key("tabs") {
-                style.tabs.clone_from(&normal.tabs);
+                (style.tabs, held) = (normal.tabs.clone(), false);
             }
             let left = stops.checked_sub(style.tabs.len())?;
             let mut own = attributes(&style, &style.tabs, at);
@@ -197,7 +192,15 @@ fn defined(base: &ParaStyle, attrs: &Map<String, Value>, scale: f64) -> (ParaSty
         }
     }
     // A style can be for type in any script, Hangul too.
-    let kept = held_para(&style, true, None, scale);
+    let mut kept = held_para(&style, true, None, scale);
+    // Tab stops and hyphenation options that the style doesn't set are in `base`'s sheet, which holds
+    // them at its own scale.
+    if !set.contains_key("tabs") {
+        kept.tabs.clone_from(&style.tabs);
+    }
+    if !set.contains_key("hyphenation") {
+        kept.hyphenation.clone_from(&style.hyphenation);
+    }
     let held = held && kept == style;
     (kept, set, held)
 }
