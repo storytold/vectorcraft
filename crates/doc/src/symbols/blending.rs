@@ -77,14 +77,12 @@ fn open_brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
     })
 }
 
-/// The brushes of [`open_brushed_strokes`].
-fn shown_brushes(n: &Node) -> impl Iterator<Item = Shown> {
-    open_brushed_strokes(n).filter_map(|s| {
-        let name = s.brush.clone()?;
-        Some(match &s.brush_placement {
-            Some(key) => Shown::FileBrush(key.clone(), name),
-            None => Shown::Brush(name),
-        })
+/// The brush that `s` draws with.
+fn shown_brush(s: &StrokeLayer) -> Option<Shown> {
+    let name = s.brush.clone()?;
+    Some(match &s.brush_placement {
+        Some(key) => Shown::FileBrush(key.clone(), name),
+        None => Shown::Brush(name),
     })
 }
 
@@ -133,14 +131,16 @@ impl SymbolBoxes<'_> {
             NodeKind::PlacedDocument(p) => return self.placed_art_blends(p),
             _ => {}
         }
-        shows.extend(shown_brushes(n));
+        shows.extend(open_brushed_strokes(n).filter_map(shown_brush));
         false
     }
 
     /// Whether blending in the art of the brushes that `n`'s strokes draw with reaches the art below
-    /// `n` unless `n` isolates it, as [`Self::shown_art_blends`] counts it.
+    /// `n` unless `n` isolates it, as [`Self::shown_art_blends`] counts it, but for the strokes without
+    /// paint or width, which draw no brush art.
     pub fn brush_art_blends(&self, n: &Node) -> bool {
-        shown_brushes(n).any(|brush| self.art_blends(&brush))
+        let mut painted = open_brushed_strokes(n).filter(|s| !s.paint.is_none() && s.width > 0.0);
+        painted.any(|s| shown_brush(s).is_some_and(|brush| self.art_blends(&brush)))
     }
 
     /// Whether blending in the art of the file placed as `p` reaches the art below it. Exact drawing,

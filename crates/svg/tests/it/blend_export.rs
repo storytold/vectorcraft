@@ -1360,33 +1360,86 @@ fn hidden_art_reports_no_lost_blend_modes() {
     }
 }
 
-/// SVG isolates a masked group around an instance, so the blend mode of the symbol's art is lost
-/// there, which is reported. That of art that doesn't blend, or that the instance isolates, isn't.
+/// SVG isolates a masked group, so the blend mode of art that an object in it shows by name is lost
+/// there, which is reported: that of a symbol, a placed file or a brush. So is one on a masked object
+/// in the art of a symbol or a file, in a half-opaque group. That of art that doesn't blend, that the
+/// object isolates or that a stroke without paint doesn't draw isn't.
 #[test]
-fn a_masked_group_around_an_instance_reports_the_lost_blend_mode_of_its_art() {
+fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+
     let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
     let r = Rect::new(0.0, 0.0, 20.0, 20.0);
-    for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
-        let mut d = Document::new(20.0, 20.0);
-        let (yellow, mut top, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]), rect(&mut d, r, [255; 3]));
-        top.blend = blend;
-        let art = Node::group(d.alloc_id(), vec![top.into()]);
-        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
-        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
-        instance.isolate = isolate;
-        let mut group = Node::group(d.alloc_id(), vec![instance.into()]);
-        group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
-        add(&mut d, yellow);
-        add(&mut d, group);
-        let (warnings, svg) = lost_blends(&d);
-        let want: &[&str] = if blend == BlendMode::Multiply && !isolate { &[warning] } else { &[] };
-        assert_eq!(warnings, want, "{blend:?}, isolate {isolate}: {svg}");
+    let cases = [
+        ("masked", "symbol", true),
+        ("masked", "file", true),
+        ("masked", "brush", true),
+        ("masked", "brush without paint", false),
+        ("half", "symbol", true),
+        ("half", "file", true),
+    ];
+    for (around, shows, lost) in cases {
+        for (blend, isolate) in [(BlendMode::Multiply, false), (BlendMode::Multiply, true), (BlendMode::Normal, false)] {
+            let case = format!("{around} group around a {shows}, {blend:?}, isolate {isolate}");
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, mut top, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]), rect(&mut d, r, [255; 3]));
+            top.blend = blend;
+            let mask = Some(Box::new(OpacityMask::new(white, true)));
+            let mut art = Node::group(d.alloc_id(), vec![top.into()]);
+            if around == "half" {
+                art.extras_mut().mask = mask.clone();
+                art = Node::group(d.alloc_id(), vec![art.into()]);
+            }
+            let mut n = match shows {
+                "symbol" => {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY })
+                }
+                "file" => {
+                    let p = PlacedDocument {
+                        link: LinkInfo::new("/art/card.vectorcraft"),
+                        key: format!("svg-lost-blend {case}"),
+                        bounding: false,
+                        page_box: Default::default(),
+                        width: 20.0,
+                        height: 20.0,
+                        xf: craft_geom::Affine::IDENTITY,
+                        placement: Default::default(),
+                    };
+                    let blob = ImageBlob::new("application/json", p.key.as_bytes().to_vec());
+                    placed_document::prime(&p, blob.bytes.clone(), (Document::new(20.0, 20.0), art, r));
+                    d.images.insert(p.key.clone(), blob);
+                    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+                }
+                _ => {
+                    store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+                    let mut n = rect(&mut d, r, [200, 0, 0]);
+                    let stroke = if shows == "brush" { Paint::solid(Color::BLACK) } else { Paint::None };
+                    n.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 0, 0)), stroke, 1.0).into();
+                    n.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+                    n
+                }
+            };
+            n.isolate = isolate;
+            let mut group = Node::group(d.alloc_id(), vec![n.into()]);
+            if around == "half" {
+                group.opacity = 0.5;
+            } else {
+                group.extras_mut().mask = mask;
+            }
+            add(&mut d, yellow);
+            add(&mut d, group);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if lost && blend == BlendMode::Multiply && !isolate { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{case}: {svg}");
+        }
     }
 }
 
-/// The art of a symbol instance that is isolated or translucent has nothing below it, as the only art
-/// of a pattern has, so their blend modes aren't lost. They are where another instance shows the
-/// symbol over other art, in either order, and where they reach art in the symbol or the pattern
+/// The art of a symbol instance that is isolated has nothing below it, as the only art of a pattern
+/// has, so their blend modes aren't lost. They are where another instance, translucent or not, shows
+/// the symbol over other art, in either order, and where they reach art in the symbol or the pattern
 /// itself. The instances share the symbol's art, or each has its own.
 #[test]
 fn art_of_an_isolated_instance_reports_no_lost_blend_mode() {
@@ -1423,7 +1476,7 @@ fn art_of_an_isolated_instance_reports_no_lost_blend_mode() {
                 }
                 let (warnings, svg) = lost_blends(&d);
                 let case = format!("over art {over_art}, scale {scale}, {uses:?}");
-                let want: &[&str] = if over_art || uses.contains(&"plain") { &[warning] } else { &[] };
+                let want: &[&str] = if over_art || uses != ["isolated"] { &[warning] } else { &[] };
                 assert_eq!(warnings, want, "{case}: {svg}");
                 assert_eq!(svg.contains("<use "), scale == 1.0, "{case}: {svg}");
             }
@@ -1441,6 +1494,189 @@ fn art_of_an_isolated_instance_reports_no_lost_blend_mode() {
         let (warnings, svg) = lost_blends(&d);
         let want: &[&str] = if over_art { &[warning] } else { &[] };
         assert_eq!(warnings, want, "pattern, over art {over_art}: {svg}");
+    }
+}
+
+/// The blend modes of a knockout group in symbol art reach the art below the instance on the canvas, so
+/// the export warns where SVG isolates the instance, or a group around it. With Isolate Blending on
+/// they reach nothing, on the canvas either.
+#[test]
+fn a_knockout_group_in_symbol_art_that_svg_isolates_is_reported() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let cases = [("plain", false), ("half instance", true), ("shadowed instance", true), ("half group", true), ("nested symbol", true)];
+    for (case, lost) in cases {
+        for isolate in [false, true] {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            let instance = |d: &mut Document, symbol: &str| {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY })
+            };
+            let mut n = instance(&mut d, "Badge");
+            if case == "nested symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Holder".into(), art: n.into() });
+                n = instance(&mut d, "Holder");
+            }
+            if case == "half group" {
+                n = Node::group(d.alloc_id(), vec![n.into()]);
+            }
+            if case == "shadowed instance" {
+                n.appearance.effects.push(drop_shadow());
+            } else if case != "plain" {
+                n.opacity = 0.5;
+            }
+            n.isolate = isolate;
+            add(&mut d, yellow);
+            add(&mut d, n);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if lost && !isolate { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{case}, isolated {isolate}: {svg}");
+        }
+    }
+}
+
+/// The warning about a knockout group in symbol art does not depend on which instance is written first:
+/// one of the symbol that holds the group, or one of a symbol that shows it 64 or 70 symbols deep. With
+/// overrides on every instance it is the same.
+#[test]
+fn a_knockout_group_in_symbol_art_is_reported_whichever_symbol_comes_first() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for overridden in [false, true] {
+        let instance = |d: &mut Document, symbol: &str| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+            if overridden {
+                let whole = vectorcraft_doc::symbol_overrides::SymbolOverride { blend: Some(BlendMode::Normal), ..Default::default() };
+                n.extras_mut().symbol_overrides.push(whole);
+            }
+            n
+        };
+        for shown in [&["Badge"][..], &["Level 70"], &["Badge", "Level 64"], &["Level 64", "Badge"]] {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Badge".into(), art: art.into() });
+            let mut below = "Badge".to_string();
+            for level in 1..=70 {
+                let art = instance(&mut d, &below);
+                below = format!("Level {level}");
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: below.clone(), art: art.into() });
+            }
+            add(&mut d, yellow);
+            for symbol in shown {
+                let mut n = instance(&mut d, symbol);
+                n.opacity = 0.5;
+                add(&mut d, n);
+            }
+            let (warnings, svg) = lost_blends(&d);
+            assert_eq!(warnings, [warning], "{shown:?}, overrides {overridden}: {svg}");
+        }
+    }
+}
+
+/// A sampled paint of None takes the paints of symbol art away, so a knockout group in it has no blend
+/// mode to lose. A sampled red keeps them. The instance shows the group itself or through another symbol,
+/// where its paint replaces the sampled None of the instance in that symbol.
+#[test]
+fn symbol_art_without_paint_reports_no_lost_blend_mode() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for symbol in ["Badge", "Holder"] {
+        for (sampled, lost) in [(Paint::None, false), (Paint::solid(Color::rgb8(255, 0, 0)), true)] {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+            held.extras_mut().repeater_color = Some(Box::new(Paint::None));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Holder".into(), art: held.into() });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+            n.opacity = 0.5;
+            n.extras_mut().repeater_color = Some(Box::new(sampled));
+            add(&mut d, yellow);
+            add(&mut d, n);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if lost { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{symbol}, warns {lost}: {svg}");
+        }
+    }
+}
+
+/// An instance whose symbol's art is a cyan Multiply square, as the element of a knockout group that
+/// isn't isolated, multiplies with the yellow below the group, to green: on the canvas, in the file and
+/// in the file opened again, over another element too. Under one that blends, the instance needs a mask,
+/// whose group can't take a blend mode from its art, so the export isolates the group and warns.
+#[test]
+fn an_instance_in_a_knockout_group_blends_with_the_art_below_the_group() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for case in ["alone", "over red", "under magenta"] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, red, mut cyan) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+        cyan.blend = BlendMode::Multiply;
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: cyan.into() });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut members = vec![instance.into()];
+        if case == "over red" {
+            members.insert(0, red.into());
+        }
+        let under = case == "under magenta";
+        if under {
+            let mut magenta = rect(&mut d, Rect::new(14.0, 14.0, 20.0, 20.0), [255, 0, 255]);
+            magenta.blend = BlendMode::Multiply;
+            members.push(magenta.into());
+        }
+        let mut group = Node::group(d.alloc_id(), members);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, yellow);
+        add(&mut d, group);
+        let (warnings, svg) = lost_blends(&d);
+        let want: &[&str] = if under { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "{case}: {svg}");
+        let mut images = vec![("canvas", render_artboard(&d))];
+        if !under {
+            images.push(("file", resvg_render(&svg, 20, 20)));
+            images.push(("reopened", render_artboard(&vectorcraft_svg::import(&svg).unwrap())));
+        }
+        for (what, image) in images {
+            let got = image.over_white(8, 8);
+            assert!(within(got, [0, 255, 0], 3), "{case}, {what}: {got:?}\n{svg}");
+        }
+    }
+}
+
+/// An instance that sets the Multiply art of its symbol to Normal needs no mask of its own under a magenta
+/// Multiply square in a knockout group, so the magenta still blends with the yellow below the group.
+#[test]
+fn an_instance_that_takes_its_symbols_blend_mode_away_lets_the_one_above_it_blend() {
+    let mut d = Document::new(20.0, 20.0);
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (yellow, mut cyan) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
+    let mut magenta = rect(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0), [255, 0, 255]);
+    (cyan.blend, magenta.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Badge".into(), art: cyan.into() });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+    let normal = vectorcraft_doc::symbol_overrides::SymbolOverride { blend: Some(BlendMode::Normal), ..Default::default() };
+    instance.extras_mut().symbol_overrides.push(normal);
+    let mut group = Node::group(d.alloc_id(), vec![instance.into(), magenta.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, yellow);
+    add(&mut d, group);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+    for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20))] {
+        for (at, want) in [(5, [0, 255, 255]), (15, [255, 0, 0])] {
+            let got = image.over_white(at, at);
+            assert!(within(got, want, 3), "{what} at {at}: {got:?}, want {want:?}\n{svg}");
+        }
     }
 }
 
