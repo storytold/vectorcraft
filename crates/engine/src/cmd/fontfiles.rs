@@ -446,7 +446,7 @@ fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
         "kept": [], "skipped": [{"file": "B.ttf", "reason": "not a file"}],
     });
     let mut out = report.clone();
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     include_rescan_result(&mut out, &json!({"families": 5, "faces": 8, "warning": warning}));
     assert_eq!(out["warning"], warning);
     assert_eq!(out["families"], 5);
