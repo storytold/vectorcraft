@@ -71,12 +71,12 @@ pub mod testing {
 }
 
 #[cfg(test)]
-use axis::nice_axis;
-#[cfg(test)]
 use columns::{fill_totals, total_text};
 #[cfg(test)]
 use data::fmt_value;
 #[cfg(test)]
 use generate::generate;
+#[cfg(test)]
+use vectorcraft_doc::graph::scale::nice_axis;
 #[cfg(test)]
 mod tests;

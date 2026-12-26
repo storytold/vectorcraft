@@ -1,17 +1,21 @@
 //! The fill and stroke a live graph keeps for a series, as its records give them (version 7 specification,
 //! appendix A.3): a customization names the series (`Gl`) and the part of it (`Gx`: 2 all of it with its
 //! legend, 6 its marks and its legend's mark), and says that it sets a paint style (`1 Gp`), which the paint
-//! operators and `Gf` give. A series in the paint the graph draws it in by default has none.
+//! operators and `Gf` give. A series in the paint the graph draws it in by default has none. A paint style is black or
+//! white, a process or custom color or a pattern (`Gf`'s styles 0 to 3), or in the Windows version 4.0 alone a blend (4),
+//! so a gradient is left out of it, and the style has the graph's default paint in its place.
 
 use std::fmt::Write;
+use std::sync::Arc;
 
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{
-    ColorMode, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, MAX_GRAPH_SERIES, SERIES_LINE_WIDTH, SeriesPaint, StrokeLayer, default_gray,
-    default_series_color,
+    ColorMode, Document, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, MAX_GRAPH_SERIES, Node, SERIES_LINE_WIDTH, SeriesPaint, StrokeLayer,
+    default_gray, default_series_color,
 };
 
-use super::{Records, columns_per_series, default_fill, draws_design, draws_lines, ink_style};
+use super::designs::{copies_show_design, draws_design};
+use super::{Records, columns_per_series, default_fill, draws_lines, ink_style};
 use crate::ai_ops::{dash_fits, line_style};
 
 /// Most customizations one graph applies.
@@ -21,7 +25,7 @@ pub(crate) const MAX_CUSTOMIZATIONS: usize = 4096;
 /// labels of a graph have fewer than 64 customizations.
 const _: () = assert!(5 * MAX_GRAPH_SERIES + 64 <= MAX_CUSTOMIZATIONS);
 
-/// Longest name in bytes of a swatch that a series' customization uses. A series with a longer one has none.
+/// Longest name in bytes of a swatch that a series' customization uses. A paint with a longer one is left out.
 pub(crate) const MAX_SWATCH_NAME: usize = 255;
 
 /// The paint style a customization sets: the fill with its overprint, and the stroke.
@@ -42,17 +46,72 @@ pub(super) struct SeriesLook {
     marks: Option<Look>,
 }
 
-/// The series paint customizations and whether they leave out any series paint.
-/// A series drawn by default or with a graph design needs no paint customization.
-pub(super) fn looks(g: &GraphSpec, series: usize, mode: ColorMode) -> (Vec<SeriesLook>, bool) {
+/// The series paint customizations of graph `g`, drawn as `children` in `doc`, and whether they leave out any series paint.
+/// A series drawn by default needs no paint customization. One drawn with a graph design has the paint it is drawn in
+/// without the design, unless its copies aren't in the design's own paint ([`copies_show_design`]): the reader keeps a
+/// graph with such copies and a painted series as its art. `patterns` are the pattern paints the file defines.
+pub(super) fn looks(g: &GraphSpec, children: &[Arc<Node>], series: usize, doc: &Document, patterns: &[Paint]) -> (Vec<SeriesLook>, bool) {
     let mut left_out = false;
-    let looks = (0..series).filter_map(|s| series_look(g, s, mode, &mut left_out)).collect();
+    let mut looks = vec![];
+    for s in 0..series {
+        if draws_design(g, s)
+            && let Some(slot) = g.series_paints.get(s)
+        {
+            left_out |= [slot.fill_opacity, slot.stroke_opacity, slot.opacity, slot.group_opacity].into_iter().flatten().any(|o| o != 1.0)
+                || [slot.fill_blend, slot.stroke_blend, slot.blend, slot.group_blend].into_iter().flatten().any(|b| b != BlendMode::Normal)
+                || slot.group_isolate
+                || slot.group_knockout.unwrap_or_default() != vectorcraft_doc::Knockout::Neutral
+                || slot.group_knockout_shape
+                || slot.fill_unit_box
+                || slot.stroke_unit_box
+                || slot.no_outline
+                || slot.no_line;
+        }
+        let Some(look) = series_look(g, s, doc.color_mode, patterns, &mut left_out) else { continue };
+        if copies_show_design(doc, children, g, s) {
+            looks.push(look);
+        } else {
+            left_out = true;
+        }
+    }
     (looks, left_out)
 }
 
-fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, left_out: &mut bool) -> Option<SeriesLook> {
+/// The paint `kept` for a series of type `kind` (`filled_lines`: drawn as bands) as its records give it, and whether they
+/// leave out some of it. A fill or stroke that a paint style can't give is as if the graph kept none: a gradient, a
+/// pattern that isn't one of `patterns`, a swatch with a name past [`MAX_SWATCH_NAME`], and a stroke with dashes the
+/// format can't list.
+fn written_slot(kept: &SeriesPaint, (kind, filled_lines): (GraphKind, bool), patterns: &[Paint]) -> (SeriesPaint, bool) {
+    let held = |p: &Paint| match p {
+        Paint::None => true,
+        Paint::Solid { swatch, .. } => swatch.as_ref().is_none_or(|name| name.len() <= MAX_SWATCH_NAME),
+        Paint::Pattern { .. } => patterns.contains(p),
+        Paint::Gradient(_) => false,
+    };
+    let default_width = if draws_lines(kind) && !filled_lines { SERIES_LINE_WIDTH } else { kind.default_mark_stroke_width() };
+    let width = kept.stroke_width.unwrap_or(default_width);
+    let drawn_dashes_fit = |p: &Paint| {
+        let mut st = StrokeLayer::new(p.clone(), width);
+        if let Some(style) = &kept.stroke_style {
+            style.apply(&mut st);
+        }
+        let drawn = !p.is_none() && width > 0.0 && width.is_finite();
+        !drawn || (dash_fits(&st) && st.dash.as_ref().is_none_or(|d| !d.align_corners))
+    };
+    let fill = kept.fill.as_ref().is_none_or(held);
+    let stroke = kept.stroke.as_ref().is_none_or(|p| held(p) && drawn_dashes_fit(p));
+    let mut slot = kept.clone();
+    if !fill {
+        (slot.fill, slot.fill_overprint) = (None, false);
+    }
+    if !stroke {
+        (slot.stroke, slot.stroke_width, slot.stroke_overprint, slot.stroke_style) = (None, None, false, None);
+    }
+    (slot, !(fill && stroke))
+}
+
+fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], left_out: &mut bool) -> Option<SeriesLook> {
     let slot = g.series_paints.get(s)?;
-    (!draws_design(g, s)).then_some(())?;
     let kind = g.series_kind(s);
     let lines = draws_lines(kind);
     let filled_lines = lines && g.filled_lines;
@@ -65,16 +124,10 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, left_out: &mut bool) ->
     };
     *left_out |= stroke_left_out && slot.stroke.as_ref().is_some_and(|p| !p.is_none());
     let cmyk = (mode == ColorMode::Cmyk).then_some(0.0);
+    let keeps_fill = slot.fill.is_some();
+    let (slot, partly) = &written_slot(slot, (kind, filled_lines), patterns);
+    *left_out |= *partly;
     (!default_look(s, slot, (kind, filled_lines), cmyk)).then_some(())?;
-    let held = |p: &Paint| match p {
-        Paint::None => true,
-        Paint::Solid { swatch, .. } => swatch.as_ref().is_none_or(|name| name.len() <= MAX_SWATCH_NAME),
-        Paint::Gradient(_) | Paint::Pattern { .. } => false,
-    };
-    if !slot.fill.iter().chain(&slot.stroke).all(held) {
-        *left_out = true;
-        return None;
-    }
     let default = || Paint::solid(default_series_color(s, mode));
     let filled = |paint: Paint| (!paint.is_none()).then_some((paint, slot.fill_overprint));
     let fill = filled(slot.fill.clone().unwrap_or_else(default));
@@ -90,19 +143,13 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, left_out: &mut bool) ->
     let mark = stroke(Paint::solid(default_gray(1.0, 0.0, mode)), mark_width);
     let series_line = (lines && !filled_lines && (slot.stroke.is_some() || slot.stroke_overprint))
         .then(|| Look { fill: None, stroke: stroke(default(), SERIES_LINE_WIDTH) });
-    // Either stroke that uses the series' paint carries its dash style.
-    let styled_stroke = slot.stroke.as_ref().and(mark.as_ref().or_else(|| series_line.as_ref().and_then(|look| look.stroke.as_ref())));
-    if styled_stroke.is_some_and(|st| !dash_fits(st) || st.dash.as_ref().is_some_and(|d| d.align_corners)) {
-        *left_out = true;
-        return None;
-    }
     let column = s * columns_per_series(g.kind);
     if !lines {
         return Some(SeriesLook { column, whole: Some(Look { fill, stroke: mark }), marks: None });
     }
     let whole = if filled_lines {
         // A band has the color of the series' stroke when the series keeps no fill, and a thin black outline.
-        let band = slot.fill.clone().or_else(|| slot.stroke.clone().filter(|p| !p.is_none())).unwrap_or_else(default);
+        let band = slot.fill.clone().or_else(|| slot.stroke.clone().filter(|p| !keeps_fill && !p.is_none())).unwrap_or_else(default);
         let outline = line(Paint::solid(default_gray(0.0, 1.0, mode)), FILLED_LINE_OUTLINE_WIDTH);
         Some(Look { fill: filled(band), stroke: Some(outline) })
     } else {
@@ -181,12 +228,12 @@ impl Records {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sample::{by_hand, edit_graphs, kept, painted_in_records, painted_kinds, spec};
-    use super::super::{Designs, records};
+    use super::super::sample::{by_hand, edit_graphs, inked, kept, painted_in_records, painted_kinds, spec};
+    use super::super::{Designs, EditingForm, records};
     use super::*;
     use vectorcraft_color::GradientPaint;
     use vectorcraft_color::gradient::Gradient;
-    use vectorcraft_doc::{Dash, Document};
+    use vectorcraft_doc::{Appearance, Dash, PatternDef};
 
     /// The operators of an RGB paint.
     fn ops(p: &Paint, stroke: bool) -> String {
@@ -248,7 +295,7 @@ mod tests {
     }
 
     /// A graph whose series keep no paint, or the one the graph draws them in by default, has no more records than
-    /// without this, and so has one drawn with graph designs.
+    /// without this.
     #[test]
     fn a_series_in_the_default_paint_has_no_customization() {
         let mut graphs: Vec<(&str, Document)> = kept();
@@ -264,18 +311,61 @@ mod tests {
             };
             graphs.push((what, painted_in_records(spec(kind), vec![default(0), default(1)])));
         }
-        let (_, mut designed) = kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").expect("a graph with designs");
-        edit_graphs(&mut designed, &|g| g.series_paints = by_hand());
-        graphs.push(("columns drawn with a design", designed));
         for (what, doc) in &graphs {
             let [before, after] = heads(doc).unwrap_or_else(|| panic!("{what}: records"));
             assert_eq!(after, before, "{what}");
         }
     }
 
-    /// Paint that does not fit sets a warning flag. The customizations keep paint that fits in the same or another series.
+    /// The records of the graph in `doc` in the version 7 form.
+    fn made(doc: &Document) -> Records {
+        let art = &doc.layers[0].children().expect("a layer")[0];
+        records(art, craft_geom::Affine::IDENTITY, false, &mut Designs::new(doc), None).expect("graph records")
+    }
+
+    /// A series drawn with a graph design has the customization of the same series without the design, after the design's
+    /// own. A series whose copies aren't in the design's own paint has none, and its paint is left out.
     #[test]
-    fn a_series_that_keeps_a_gradient_has_no_customization() {
+    fn a_series_drawn_with_a_design_has_the_customization_of_its_paint() {
+        let (_, mut doc) = kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").expect("a graph with designs");
+        edit_graphs(&mut doc, &|g| g.series_paints = by_hand());
+        let plain = customizations("columns", &painted_in_records(spec(GraphKind::Column), by_hand()));
+        let designed = customizations("columns drawn with a design", &doc);
+        let (designs, paints) = designed.split_at(designed.len() - plain.len());
+        assert_eq!((designs.matches("GD\n").count(), designs.contains("Gp"), paints), (2, false, plain.as_str()));
+        assert!(!made(&doc).paint_left_out);
+        let art = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 20.0));
+        let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.graph_designs[0].art = Arc::new(Node::path(doc.alloc_id(), art, blue));
+        assert!(made(&doc).paint_left_out);
+        assert!(!customizations("columns drawn as red copies of a blue design", &doc).contains("Gp"));
+    }
+
+    /// A line graph with gradient markers has customizations for its lines, which the graph doesn't draw, and for its
+    /// markers, in the graph's default color in place of the gradient.
+    #[test]
+    fn a_hidden_line_is_kept_beside_a_gradient_fill() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let paint = SeriesPaint { fill: Some(gradient), stroke: Some(blue), ..SeriesPaint::default() };
+        let mut g = spec(GraphKind::Line);
+        g.connect_points = false;
+        let doc = painted_in_records(g, vec![paint]);
+        assert!(made(&doc).paint_left_out);
+        let line = "%_0 Gl\n%_0 0 1 XA\n%_0 R\n%_1 w 0 J 0 j 10 M [] 0 d\n%_0 1 0 1 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
+        let markers = format!("%_{}%_0 O\n%_1 0 0 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n%_GT\n", default_fill_ops());
+        assert_eq!(customizations("a line graph", &doc), format!("{line}{markers}"));
+    }
+
+    /// The operators of the fill the first series has by default.
+    fn default_fill_ops() -> String {
+        ops(&Paint::solid(default_series_color(0, ColorMode::Rgb)), false)
+    }
+
+    /// Paint that does not fit sets a warning flag and has the graph's default paint in its place. The customizations keep
+    /// paint that fits in the same or another series.
+    #[test]
+    fn a_paint_that_does_not_fit_leaves_the_others_of_its_series() {
         let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
         let pattern = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
         let long = Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some("a".repeat(MAX_SWATCH_NAME + 1)), tint: 1.0 };
@@ -284,45 +374,80 @@ mod tests {
             paint.stroke_style.as_mut().expect("a stroke style").dash = Some(Dash { pattern, offset: 0.0, align_corners });
             paint
         };
-        for (what, paint, left_out) in [
-            ("a gradient fill", SeriesPaint { fill: Some(gradient.clone()), ..by_hand().remove(0) }, true),
-            ("a gradient stroke", SeriesPaint { stroke: Some(gradient), ..by_hand().remove(0) }, true),
-            ("a pattern fill", SeriesPaint { fill: Some(pattern), ..by_hand().remove(0) }, true),
-            ("a long swatch name", SeriesPaint { fill: Some(long), ..by_hand().remove(0) }, true),
-            ("seven different dash lengths", dashed((1..=7).map(f64::from).collect(), false), true),
-            ("dashes fitted to corners", dashed(vec![6.0, 3.0], true), true),
-            ("a held paint", by_hand().remove(0), false),
+        let line = "%_0 0 1 XA\n%_1 R\n%_3 w 1 J 2 j 4 M [6 3] 1 d\n";
+        let line_alone: &str = &format!("%_{}%_0 O\n{line}%_1 1 0 1 0 Gf\n", default_fill_ops());
+        let fill_alone = "%_1 0 0 Xa\n%_1 O\n%_1 0 1 0 0 Gf\n";
+        let both: &str = &format!("%_1 0 0 Xa\n%_1 O\n{line}%_1 1 1 1 0 Gf\n");
+        for (what, paint, left_out, own) in [
+            ("a gradient fill", SeriesPaint { fill: Some(gradient.clone()), ..by_hand().remove(0) }, true, line_alone),
+            ("a gradient stroke", SeriesPaint { stroke: Some(gradient.clone()), ..by_hand().remove(0) }, true, fill_alone),
+            ("a pattern fill", SeriesPaint { fill: Some(pattern), ..by_hand().remove(0) }, true, line_alone),
+            ("a long swatch name", SeriesPaint { fill: Some(long), ..by_hand().remove(0) }, true, line_alone),
+            ("seven different dash lengths", dashed((1..=7).map(f64::from).collect(), false), true, fill_alone),
+            ("dashes fitted to corners", dashed(vec![6.0, 3.0], true), true, fill_alone),
+            ("a held paint", by_hand().remove(0), false, both),
         ] {
             let doc = painted_in_records(spec(GraphKind::Column), vec![paint, by_hand().remove(1)]);
-            let art = &doc.layers[0].children().expect("a layer")[0];
-            let r = records(art, craft_geom::Affine::IDENTITY, false, &mut Designs::new(&doc), None).expect("graph records");
-            assert_eq!(r.paint_left_out, left_out, "{what}");
+            assert_eq!(made(&doc).paint_left_out, left_out, "{what}");
             let green = "%_1 Gl\n%_0 1 0 Xa\n%_0 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n%_GT\n";
-            let styles = customizations(what, &doc);
-            if left_out {
-                assert_eq!(styles, green, "{what}");
-            } else {
-                assert!(styles.starts_with("%_0 Gl\n") && styles.ends_with(green), "{what}");
-            }
+            assert_eq!(customizations(what, &doc), format!("%_0 Gl\n{own}%_1 Gp\n%_2 0 Gx\n%_GX\n{green}"), "{what}");
         }
         let mut g = spec(GraphKind::Line);
         g.filled_lines = true;
         let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
         let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let default_band = &format!("%_{}", default_fill_ops());
         for (fill, stroke_style, left_out, band) in [
+            (Some(gradient), None, true, default_band.as_str()),
             (Some(red), None, true, "%_1 0 0 Xa\n"),
             (None, None, false, "%_0 0 1 Xa\n"),
             (None, by_hand().remove(0).stroke_style, true, "%_0 0 1 Xa\n"),
         ] {
             let paint = SeriesPaint { fill, stroke: Some(blue.clone()), stroke_style, ..SeriesPaint::default() };
             let doc = painted_in_records(g.clone(), vec![paint, by_hand().remove(1)]);
-            let art = &doc.layers[0].children().expect("a layer")[0];
-            let r = records(art, craft_geom::Affine::IDENTITY, false, &mut Designs::new(&doc), None).expect("graph records");
-            assert_eq!(r.paint_left_out, left_out);
+            assert_eq!(made(&doc).paint_left_out, left_out);
             let styles = customizations("filled lines with a widthless stroke", &doc);
             assert!(styles.starts_with(&format!("%_0 Gl\n{band}")));
             assert!(styles.ends_with("%_0 1 0 Xa\n%_0 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n%_GT\n"));
         }
+    }
+
+    /// A pattern a series is drawn in and the file defines is a paint style, 2 in `Gf`, on the fill and on the stroke. A
+    /// graph drawn in another pattern has no records, and a pattern the art doesn't show is left out. The version 7 form
+    /// defines a pattern of plain art within its tile.
+    #[test]
+    fn a_pattern_the_file_defines_is_a_series_paint_style() {
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
+        let with = |patterns: Vec<Paint>| Some(EditingForm { patterns, ..EditingForm::default() });
+        for stroke in [false, true] {
+            let mut doc = inked(GraphKind::Column, &pattern, stroke);
+            let head = |doc: &Document, form: Option<EditingForm>| {
+                let art = &doc.layers[0].children().expect("a layer")[0];
+                let mut r = records(art, craft_geom::Affine::IDENTITY, false, &mut Designs::new(doc), form.as_ref())?;
+                assert_eq!((r.paint_left_out, &r.patterns), (false, &vec![pattern.clone()]), "{form:?}");
+                r.paint_series(|p, stroke| {
+                    let op = if stroke { 'P' } else { 'p' };
+                    if *p == pattern { format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] {op}\n") } else { ops(p, stroke) }
+                });
+                Some(r.head)
+            };
+            let style = if stroke { "%_1 1 0 2 0 Gf\n" } else { "%_1 0 2 0 0 Gf\n" };
+            let shows = |head: Option<String>| head.map(|head| head.contains("%_(Dots) 0 0 1 1 ") && head.contains(style));
+            assert_eq!(shows(head(&doc, with(vec![pattern.clone()]))), Some(true), "stroke: {stroke}");
+            assert_eq!(head(&doc, with(vec![])), None, "stroke: {stroke}");
+            assert_eq!(head(&doc, None), None, "stroke: {stroke}, no such pattern");
+            let dot = craft_geom::shapes::ellipse(craft_geom::Rect::new(2.0, 2.0, 8.0, 8.0));
+            let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let dot = Arc::new(Node::path(doc.alloc_id(), dot, red));
+            let mut def = PatternDef::new("Dots", vec![dot]);
+            def.tile = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+            doc.patterns = vec![def];
+            assert_eq!(shows(head(&doc, None)), Some(true), "stroke: {stroke}");
+            doc.patterns[0].tile = craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0);
+            assert_eq!(head(&doc, None), None, "stroke: {stroke}, art past the tile");
+        }
+        let hidden = SeriesPaint { fill: Some(pattern), ..SeriesPaint::default() };
+        assert!(made(&painted_in_records(spec(GraphKind::Column), vec![hidden])).paint_left_out);
     }
 
     #[test]
@@ -348,11 +473,9 @@ mod tests {
         paint.stroke_style.as_mut().expect("a stroke style").dash =
             Some(Dash { pattern: (1..=7).map(f64::from).collect(), offset: 0.0, align_corners: false });
         let doc = painted_in_records(spec(GraphKind::Line), vec![paint, by_hand().remove(1)]);
-        let art = &doc.layers[0].children().expect("a layer")[0];
-        let mut r = records(art, craft_geom::Affine::IDENTITY, false, &mut Designs::new(&doc), None).expect("graph records");
-        assert!(r.paint_left_out);
-        r.paint_series(ops);
-        assert!(!r.head.contains("%_0 Gl\n"));
+        assert!(made(&doc).paint_left_out);
+        let markers = "%_0 Gl\n%_1 0 0 Xa\n%_1 O\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n%_1 Gl\n";
+        assert!(customizations("a line graph", &doc).starts_with(markers));
     }
 
     /// The most series a graph may have, all painted by hand, each have their customization, fewer than the reader

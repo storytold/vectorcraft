@@ -14,13 +14,14 @@
 //! pie, scatter, area), its series of that type or of one that combines with it, the settings it
 //! keeps, a table it holds, axis lines painted with one solid line, labels drawn in the character
 //! styles it keeps for them ([`labels`]), and drawn art it attaches the graph
-//! to (each series' group a direct member of the graph's, of paths painted with one solid fill and one
-//! plain line, or for a line or scatter graph with the line it draws by default beside marks without
-//! one, and the plot's bottom edge and those of its value axes ([`axis_edges`]) drawn as stroked lines
-//! or, for a pie graph, the wedges of its pies), and column and marker designs whose art a definition
-//! holds: groups that only group, guides, and paths of one subpath with one solid fill and one plain line
-//! at most. A design comes back as those guides and paths, in one group, without the names of its objects.
-//! Any other graph is written as its art, with a warning.
+//! to (each series' group a direct member of the graph's, of paths painted with one fill and one
+//! plain line, of one color, pattern or gradient the file holds as it is ([`inks`]), or for a line or
+//! scatter graph with the line it draws by default beside marks without one, and the plot's bottom edge,
+//! or the line at the zero of its value scale ([`Plot`]), and the edges of its value axes ([`axis_edges`])
+//! drawn as stroked lines or, for a pie graph, the wedges of its pies), and column and marker designs
+//! whose art a definition holds: groups that only group, guides, and paths of one subpath with one solid
+//! fill and one plain line at most. A design comes back as those guides and paths, in one group,
+//! without the names of its objects. Any other graph is written as its art, with a warning.
 //!
 //! A graph's value axes are given by the axis its series are measured against (`Gy`'s `whichAxis`) and by
 //! `useBothAxis` (`Gd`), which has the axis without series show the other one's values (the
@@ -30,6 +31,7 @@
 //! kept with the graph.
 
 mod designs;
+mod inks;
 mod labels;
 mod series;
 
@@ -44,11 +46,14 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, ColorMode, DEFAULT_FILLED_LINE_WIDTH, Dash, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind,
     GraphSpec, LabelRows, LabelStyles, LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind,
     PiePosition, PieSort, SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeAlign, StrokeLayer, TextObject, TickLength, ValueAxisSide,
-    default_series_color, graph::graph_art_without_type,
+    default_series_color,
+    graph::{graph_art_without_type, scale::zero_fraction},
 };
 
-pub(crate) use self::designs::{Copies, draws_design, framed_by};
-pub use self::designs::{Designs, definition};
+pub(crate) use self::designs::{Copies, copies_in_own_paint, design_of, draws_design, framed_by};
+pub use self::designs::{Designs, definition, pattern_placement};
+pub(crate) use self::inks::SeriesInks;
+pub use self::inks::{EditingForm, series_patterns};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
 pub(crate) use self::series::{MAX_CUSTOMIZATIONS, MAX_SWATCH_NAME, default_look, default_series_fill};
 use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};
@@ -96,6 +101,9 @@ pub(crate) const NEAR_DEFAULT: f32 = 0.05;
 /// The last line of a graph's customizations.
 const END_CUSTOM: &str = "%_GT\n";
 
+/// The warning for series gradients that follow redrawn marks differently after reopening.
+pub const SERIES_GRADIENT_ANCHORING: &str = "reopening this file changes how some graph series gradients follow marks when data edits redraw them";
+
 /// A graph's records: what goes before its group (`%_Gs` to `%_GC`, or to `%_GT` with customizations),
 /// and the `Go` line that follows each series' group, by the group's id. `%_GS` follows the group.
 pub struct Records {
@@ -106,8 +114,13 @@ pub struct Records {
     /// The graph designs the records name, each once: the setup holds their definitions
     /// ([`definition`]).
     pub designs: Vec<String>,
+    /// The pattern paints the graph's series are drawn in, each once, whose patterns the setup defines too: in the
+    /// version 7 form as the designs are, from [`Designs::pattern`], placed by [`pattern_placement`].
+    pub patterns: Vec<Paint>,
     /// The graph records leave out a fill or stroke the graph keeps for a series.
     pub paint_left_out: bool,
+    /// A series gradient changes how its placement follows a redrawn mark on reopen.
+    pub gradient_anchoring_changes: bool,
     /// The paint and weight of the axis lines and tick marks of a graph that keeps one for them, and
     /// whether its bottom axis is a value axis: [`Self::paint_axes`] adds its customizations.
     axis_line: Option<(Paint, f64, bool)>,
@@ -148,14 +161,32 @@ impl Records {
     }
 }
 
-/// `Gf`'s `fillStyle` or `strokeStyle` of the paint that the operators `ops` set: 0 black or white, 1 process, 3 custom
-/// color.
+/// `Gf`'s `fillStyle` or `strokeStyle` of the paint that the operators `ops` set: 0 black or white, 1 process, 2 pattern,
+/// 3 custom color.
 fn ink_style(ops: &str) -> u8 {
     match ops.split_whitespace().next_back() {
         Some("g" | "G") => 0,
         Some("k" | "K" | "Xa" | "XA") => 1,
+        Some("p" | "P") => 2,
         _ => 3,
     }
+}
+
+/// Whether the wedges of pie graph `n`, or the axis lines of another graph on the edges of its plot in `axes`, are
+/// where the reader takes them to be: `children` are the graph's parts, and `series` how many series it has.
+fn drawn_where_read(n: &Node, children: &[std::sync::Arc<Node>], g: &GraphSpec, (axes, series): (Option<(Plot, Edges)>, usize)) -> bool {
+    let Some(axes) = axes else {
+        let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
+        return unmoved(n, g) && pie_layout(groups, g) == Some((g.pie_position, g.pie_sort));
+    };
+    let r = g.rect;
+    let in_series = |c: &Node| c.extras().series_index.is_some();
+    // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
+    g.angle.abs() < 90.0
+        && draws_axes(n, axes, &in_series)
+        && !draws_any(n, r, edges_without_axis(g, series), &in_series)
+        && n.geometric_bounds()
+            .is_some_and(|placed| r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE)
 }
 
 /// The line that ends a graph's records, after its group.
@@ -164,11 +195,11 @@ pub const END: &str = "%_GS";
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
 /// through `to_art` and its graph designs those of `designs`; `None` when the reader would not read
 /// them back as the same graph. They take the graph's copies of its designs from what the file's graphs
-/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `kept_instances`:
-/// for the editing data, which keeps the art's opacity, the symbol instances in `n` that stay instances
-/// there, where the graph keeps a stroke for its axis lines; `None` for the version 7 form, which has none.
+/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `form`: what the
+/// editing data, which keeps the art's opacity, writes of `n` as it is; `None` for the version 7 form.
 /// `cmyk`: the file says it is a CMYK document's, so its colors are in CMYK ([`in_mode`]).
-pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, kept_instances: Option<&HashSet<NodeId>>) -> Option<Records> {
+pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, form: Option<&EditingForm>) -> Option<Records> {
+    let kept_instances = form.map(|f| &f.kept_instances);
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
@@ -207,31 +238,28 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, kept
     let series = width.div_ceil(columns_per_series(g.kind));
     let (right, copies_axis) = right_axis(g, series)?;
     let all_right = right.iter().all(|r| *r);
-    let edges = axis_edges(g, series);
+    let axes = (g.kind != GraphKind::Pie).then(|| (Plot::of(g, &cells), axis_edges(g, series)));
     let step = columns_per_series(g.kind);
     (0..series).all(|s| kind_code(g.series_kind(s)).is_some()).then_some(())?;
-    let (tags, paint_left_out) = series_groups(children, g, &right, first_col, cmyk)?;
-    if g.kind == GraphKind::Pie {
-        let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
-        (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
-    } else {
-        // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
-        (g.angle.abs() < 90.0 && draws_axes(n, r, edges)).then_some(())?;
-        (!draws_any(n, r, edges_without_axis(g, series), &|c| c.extras().series_index.is_some())).then_some(())?;
-        let placed = n.geometric_bounds()?;
-        (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
-    }
+    let file_unit = to_art.determinant().abs().sqrt().recip();
+    let patterns = series_patterns(n);
+    let defined = match form {
+        Some(form) => patterns.iter().all(|p| form.patterns.contains(p)),
+        None => designs.hold_patterns(&patterns, to_art),
+    };
+    defined.then_some(())?;
+    let (tags, gradient_anchoring_changes) = series_groups(children, g, (&right, first_col), cmyk, form, file_unit)?;
+    drawn_where_read(n, children, g, (axes, series)).then_some(())?;
     let axis_line = match g.label_styles.axis_rows.as_ref().filter(|rows| !only_overprints(rows)) {
         None => None,
         Some(rows) => {
             // Art made of an object may hold lines the reader would take for axis lines.
             made_art_has_no_lines(designs.document(), n, kept_instances).then_some(())?;
-            let (paint, width) = drawn_axis_line(rows, n, (r, edges), kept_instances).filter(|_| g.kind != GraphKind::Pie)?;
+            let (paint, width) = axes.and_then(|axes| drawn_axis_line(rows, n, axes, kept_instances))?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
-    let (painted, customization_paint_left_out) = series::looks(g, series, designs.document().color_mode);
-    let paint_left_out = paint_left_out || customization_paint_left_out;
+    let (painted, paint_left_out) = series::looks(g, children, series, designs.document(), &patterns);
     let copies_before = designs.copies();
     let (designed, designs) = designs::customizations(g, width, designs)?;
 
@@ -332,7 +360,7 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, kept
     if !styled.is_empty() || !designed.is_empty() {
         let _ = write!(head, "%_2 Gt\n{styled}{designed}{END_CUSTOM}");
     }
-    Some(Records { head, tags, designs, paint_left_out, axis_line, labels, series: painted, copies_before })
+    Some(Records { head, tags, designs, patterns, paint_left_out, gradient_anchoring_changes, axis_line, labels, series: painted, copies_before })
 }
 
 /// Whether each of the `series` series of graph `g` is measured against the right axis, and `useBothAxis`:
@@ -354,36 +382,63 @@ fn right_axis(g: &GraphSpec, series: usize) -> Option<(Vec<bool>, bool)> {
     (both && distinct && !matches!(g.kind, GraphKind::Scatter | GraphKind::Pie)).then_some((sides, all))
 }
 
-/// Edges of a graph's plot.
+/// The plot of a graph, and the height across it that its value scale has 0 at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plot {
+    rect: Rect,
+    /// Where the horizontal axis line is drawn: at the zero of the left (or only) scale, or on the edge nearest it
+    /// when the scale doesn't hold 0. That is the bottom edge unless the scale goes below 0.
+    zero: f64,
+}
+
+impl Plot {
+    /// The plot of graph `g` with the cells `cells`, of any type but a pie or radar graph, with the scale the graph is
+    /// drawn with ([`GraphSpec::value_scales`]).
+    pub(crate) fn of(g: &GraphSpec, cells: &[Vec<Option<f64>>]) -> Self {
+        let [left, _] = g.value_scales(cells);
+        Self { rect: g.rect, zero: g.rect.y1 - zero_fraction(left) * g.rect.height() }
+    }
+}
+
+/// Edges of a graph's plot, and the line across it at the zero of its scale ([`Plot`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Edges {
     left: bool,
     right: bool,
     bottom: bool,
+    zero: bool,
 }
 
 impl Edges {
     pub(crate) fn with(self, other: Self) -> Self {
-        Self { left: self.left | other.left, right: self.right | other.right, bottom: self.bottom | other.bottom }
+        Self { left: self.left | other.left, right: self.right | other.right, bottom: self.bottom | other.bottom, zero: self.zero | other.zero }
     }
 
-    /// Whether these are all the edges `needed`.
+    /// Those of these edges that a path has which is in a series' group (`in_series`) or not. A series of zeros
+    /// has a line at the zero of the scale, which isn't the axis line.
+    pub(crate) fn axes_of(self, in_series: bool) -> Self {
+        Self { zero: self.zero && !in_series, ..self }
+    }
+
+    /// Whether these are all the edges `needed`. The line at the zero of the scale stands for the bottom edge: a
+    /// graph's horizontal axis line is on either.
     pub(crate) fn cover(self, needed: Self) -> bool {
-        self.with(needed) == self
+        (self.left || !needed.left) && (self.right || !needed.right) && (self.bottom || self.zero || !needed.bottom)
     }
 
     /// Those of these edges of plot `plot`, along which path `n` has a line, whose line `window` surely shows a
     /// part of ([`surely_shows`]).
-    pub(crate) fn shown(self, n: &Node, plot: Rect, window: Window) -> Self {
+    pub(crate) fn shown(self, n: &Node, Plot { rect, zero }: Plot, window: Window) -> Self {
         if self == Self::default() || window == UNCLIPPED {
             return self;
         }
         let shows = surely_shows(n, window);
         let line = |x0: f64, y0: f64, x1: f64, y1: f64| shows(Rect::new(x0, y0, x1, y1));
         Self {
-            left: self.left && line(plot.x0, plot.y0, plot.x0, plot.y1),
-            right: self.right && line(plot.x1, plot.y0, plot.x1, plot.y1),
-            bottom: self.bottom && line(plot.x0, plot.y1, plot.x1, plot.y1),
+            left: self.left && line(rect.x0, rect.y0, rect.x0, rect.y1),
+            right: self.right && line(rect.x1, rect.y0, rect.x1, rect.y1),
+            bottom: self.bottom && line(rect.x0, rect.y1, rect.x1, rect.y1),
+            zero: self.zero && line(rect.x0, zero, rect.x1, zero),
         }
     }
 }
@@ -533,8 +588,8 @@ fn in_window(b: Rect, window: Rect) -> bool {
 }
 
 /// The plot edges the art of graph `g` of `series` series has axis lines on for the reader to keep the graph:
-/// the bottom one, and the left and the right one where the value axis is. A graph with series on each of two
-/// axes needs the left one only.
+/// the bottom one, which a line at the zero of the scale stands for ([`Edges::cover`]), and the left and the
+/// right one where the value axis is. A graph with series on each of two axes needs the left one only.
 pub(crate) fn axis_edges(g: &GraphSpec, series: usize) -> Edges {
     let mixed = g.separate_scales && g.right_series.len() < series;
     let right = match g.value_axis {
@@ -542,7 +597,7 @@ pub(crate) fn axis_edges(g: &GraphSpec, series: usize) -> Edges {
         ValueAxisSide::Right => true,
         ValueAxisSide::Both => !mixed,
     };
-    Edges { left: g.value_axis != ValueAxisSide::Right, right, bottom: true }
+    Edges { left: g.value_axis != ValueAxisSide::Right, right, bottom: true, zero: false }
 }
 
 /// The left or right plot edge the value axis of graph `g` isn't on: its art has an axis line there only when
@@ -556,7 +611,7 @@ pub(crate) fn edges_without_axis(g: &GraphSpec, series: usize) -> Edges {
     if g.category_tick_length == TickLength::Full && g.kind != GraphKind::Scatter && ticks_at_edges {
         return Edges::default();
     }
-    Edges { left: g.value_axis == ValueAxisSide::Right, right: g.value_axis == ValueAxisSide::Left, bottom: false }
+    Edges { left: g.value_axis == ValueAxisSide::Right, right: g.value_axis == ValueAxisSide::Left, ..Edges::default() }
 }
 
 /// Whether `n` has a stroke that shows: one of no width draws nothing, and the writers leave it out.
@@ -587,9 +642,8 @@ pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn
             && stroke_shows(n)
         {
             // A side of a closed outline, such as a frame around the plot, isn't an axis line.
-            let ends = |sp: &SubPath| sp.anchors.first().zip(sp.anchors.last()).is_some_and(|(a, b)| a.p == b.p);
             let mut open = kurbo::BezPath::new();
-            for sp in path.subpaths.iter().filter(|sp| !sp.closed && !ends(sp)) {
+            for sp in path.subpaths.iter().filter(|sp| !closed_outline(sp)) {
                 sp.to_bezpath_into(&mut open);
             }
             for (x, pieces, shown) in &mut drawn {
@@ -634,7 +688,7 @@ fn kept_axis_line(rows: &LabelRows) -> Option<(Paint, f64)> {
 
 /// The stroke `rows` keep for the axis lines of graph `n` ([`kept_axis_line`]), when the reader finds the same
 /// one on the art, on the edges of the plot it needs (`plot`). `kept_instances` as in [`records`].
-fn drawn_axis_line(rows: &LabelRows, n: &Node, plot: (Rect, Edges), kept_instances: Option<&HashSet<NodeId>>) -> Option<(Paint, f64)> {
+fn drawn_axis_line(rows: &LabelRows, n: &Node, plot: (Plot, Edges), kept_instances: Option<&HashSet<NodeId>>) -> Option<(Paint, f64)> {
     let kept = kept_axis_line(rows)?;
     // Stroked type may be written as its outlines, which the reader reads as paths.
     let outlined = stroked_type_outlined(n);
@@ -652,7 +706,7 @@ fn drawn_axis_line(rows: &LabelRows, n: &Node, plot: (Rect, Edges), kept_instanc
 /// undashed and knocking out, or an edge is missing: a graph keeps one stroke for all of its axis lines.
 pub(crate) fn axis_stroke(
     art: &Node,
-    (plot, needed): (Rect, Edges),
+    (plot, needed): (Plot, Edges),
     series: &dyn Fn(&Node) -> bool,
     counts: &dyn Fn(&Node) -> bool,
 ) -> Option<(Paint, f64)> {
@@ -1060,24 +1114,35 @@ pub(crate) fn series_overprint(marks: &[std::sync::Arc<Node>], fill: bool) -> Op
     rows.all(|on| on == first).then_some(first)
 }
 
-/// The visible fill and [`Line`] `p` is written with as one path object ([`plain_layers`]). `None` when it
-/// has other paint, or isn't one path of one subpath.
+/// The visible solid fill and [`Line`] `p` is written with as one path object ([`plain_layers`]). `None` when
+/// it has other paint, or isn't one path of one subpath.
 fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<Line>)> {
+    plain_layers(p)?;
+    mark_paint(p)
+}
+
+/// The visible fill and [`Line`] mark `p` of a series is painted with ([`layers`]). `None` when it has other
+/// paint, or isn't one path of one subpath.
+fn mark_paint(p: &Node) -> Option<(Option<Paint>, Option<Line>)> {
     let NodeKind::Path { path, guide: false, clipping: false, .. } = &p.kind else { return None };
     (path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() == 1).then_some(())?;
-    let (fill, line) = plain_layers(p)?;
+    let (fill, line) = layers(p)?;
     Some((fill.map(|f| f.paint.clone()), line.map(|s| (s.paint.clone(), s.width, SeriesStrokeStyle::of(s)))))
 }
 
-/// The visible fill of `p` and the visible line over it: a solid fill, and a solid line written as a
-/// stroke ([`plain_stroke`]), each opaque, in Normal mode and without effects of its own. `None` when
-/// it has other paint, or more than one of either.
+/// The [`layers`] of `p` when each is a solid color.
 fn plain_layers(p: &Node) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
+    let solid = |item: &AppearanceItem| matches!(item.paint(), Paint::Solid { .. });
+    if drawn_items(p).all(solid) { layers(p) } else { None }
+}
+
+/// The visible fill of `p` and the visible line over it, one written as a stroke ([`plain_stroke`]), each
+/// opaque, in Normal mode and without effects of its own. `None` when it has other paint, or more than one
+/// of either.
+fn layers(p: &Node) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
     let (mut fill, mut line) = (None, None);
     for item in drawn_items(p) {
-        let plain =
-            item.opacity() == 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty() && matches!(item.paint(), Paint::Solid { .. });
-        plain.then_some(())?;
+        (item.opacity() == 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty()).then_some(())?;
         match item {
             AppearanceItem::Fill(f) if fill.is_none() && line.is_none() => fill = Some(f),
             AppearanceItem::Stroke(s) if line.is_none() && plain_stroke(s) => line = Some(s),
@@ -1105,7 +1170,8 @@ pub(crate) fn flat(p: &Node) -> bool {
 /// The `Go` line of each series' group among `children` of graph `g`: a group whose series index is one
 /// of the series the table has (`right` tells for each whether it is on the right axis), each once, of
 /// paths [`as_drawn`] with one fill and one line alike, caps, joins, miter limit and dashes included
-/// ([`plain_paint`]), that all overprint or all don't ([`series_overprint`]), without a setting the
+/// ([`mark_paint`]), whose gradients are one the series keeps ([`SeriesInks`]) and whose paint a file in
+/// `form` holds, that all overprint or all don't ([`series_overprint`]), without a setting the
 /// series would lose ([`held_by_series`]), every path filled unless the series is drawn as lines, whose lines and
 /// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
 /// filled lines, a filled path outlined as [`band_outline`] and [`drawn_line_style`] say is a band, any other
@@ -1113,17 +1179,18 @@ pub(crate) fn flat(p: &Node) -> bool {
 /// series' line, as the reader reads it. A series drawn with a graph design ([`draws_design`]) has a
 /// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
 /// first of the columns the series takes ([`columns_per_series`]), after the label column when there is
-/// one (`first_col`). True beside the lines when the graph keeps a paint for a series drawn with a
-/// design that none of its other marks shows. `None` when a series has no such group. The lines are
+/// one (`first_col`). The flag reports gradient anchoring changes.
+/// `None` when a series has no such group. The lines are
 /// compared in the colors written for them ([`paint_as_written`], which takes `cmyk`).
 fn series_groups(
     children: &[std::sync::Arc<Node>],
     g: &GraphSpec,
-    right: &[bool],
-    first_col: usize,
+    (right, first_col): (&[bool], usize),
     cmyk: Option<&Document>,
+    form: Option<&EditingForm>,
+    file_unit: f64,
 ) -> Option<(HashMap<NodeId, String>, bool)> {
-    let mut left_out = false;
+    let mut gradient_anchoring_changes = false;
     let step = columns_per_series(g.kind);
     let mut tags = HashMap::new();
     let mut seen = vec![false; right.len()];
@@ -1141,6 +1208,7 @@ fn series_groups(
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
         series_overprint(paths, true).and(series_overprint(paths, false))?;
         let design = draws_design(g, s);
+        let inks = SeriesInks::of(paths.iter().map(|p| &**p), file_unit);
         let (mut paints, mut lines, mut marks) = (vec![], vec![], vec![]);
         for p in paths {
             as_drawn(p).then_some(())?;
@@ -1148,8 +1216,9 @@ fn series_groups(
                 continue;
             }
             held_by_series(p).then_some(())?;
-            let (fill, outline) = plain_paint(p)?;
-            let outline = outline.map(|(paint, width, style)| (paint_as_written(paint, cmyk), width, style));
+            let (fill, outline) = mark_paint(p)?;
+            let fill = fill.map(|paint| inks.fill(p, paint));
+            let outline = outline.map(|(paint, width, style)| (paint_as_written(inks.stroke(paint), cmyk), width, style));
             if bands && fill.is_some() && band_outline(outline.as_ref(), cmyk.is_some()) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
                 drawn_line_style(p).then_some(())?;
@@ -1165,19 +1234,16 @@ fn series_groups(
         let fill = paints.iter().find_map(Clone::clone);
         paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
         (line || paints.iter().all(Option::is_some)).then_some(())?;
-        // The reader keeps an empty stroke for a series whose copies no line joins.
-        let empty_line = |p: &Paint| line && g.connect_points && !bands && p.is_none();
-        left_out |= design
-            && g.series_paints.get(s).is_some_and(|p| {
-                let stroke = p.stroke_overprint || p.stroke.as_ref().is_some_and(|p| !empty_line(p));
-                ((p.fill.is_some() || p.fill_overprint) && fill.is_none()) || (paints.is_empty() && stroke)
-            });
         // A design's copies are groups, which have no line of their own.
         let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks, cmyk.map(|_| 0.0));
-        (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
+        let stroke = one_stroke(&lines, &marks);
+        (default || stroke.is_some()).then_some(())?;
+        let stroke = stroke.flatten().map(|(paint, ..)| paint);
+        inks.held(paths.iter().map(|p| &**p), fill.as_ref(), stroke.as_ref(), form).then_some(())?;
+        gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.anchoring_changes(slot));
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }
-    seen.iter().all(|s| *s).then_some((tags, left_out))
+    seen.iter().all(|s| *s).then_some((tags, gradient_anchoring_changes))
 }
 
 /// Whether series `series` of a line or scatter graph has the strokes the graph draws when the series
@@ -1500,18 +1566,20 @@ pub(crate) fn masked(n: &Node) -> bool {
 
 /// Whether `art` draws the edges `needed` of plot `plot` as straight lines, each a shown path of one
 /// subpath with a plain line ([`plain_paint`]) in a shown group, as the reader finds the axes. A line under
-/// an opacity mask ([`masked`]) doesn't count.
-fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
+/// an opacity mask ([`masked`]) doesn't count, nor does one at the zero of the scale in a series' group, which
+/// `series` picks: a series of zeros has one there.
+fn draws_axes(art: &Node, (plot, needed): (Plot, Edges), series: &dyn Fn(&Node) -> bool) -> bool {
     let mut drawn = Edges::default();
-    let mut stack = vec![art];
-    while let Some(n) = stack.pop() {
+    let mut stack = vec![(art, false)];
+    while let Some((n, in_series)) = stack.pop() {
         if !n.visible || n.opacity <= 0.0 || (masked(n) && !std::ptr::eq(n, art)) || drawn.cover(needed) {
             continue;
         }
+        let in_series = in_series || series(n);
         match &n.kind {
-            NodeKind::Group { children, clip: false } => stack.extend(children.iter().map(|c| &**c)),
+            NodeKind::Group { children, clip: false } => stack.extend(children.iter().map(|c| (&**c, in_series))),
             NodeKind::Path { .. } if plain_paint(n).is_some_and(|(_, line)| line.is_some()) => {
-                drawn = drawn.with(edges_drawn(n, plot));
+                drawn = drawn.with(edges_drawn(n, plot).axes_of(in_series));
             }
             _ => {}
         }
@@ -1519,15 +1587,29 @@ fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
     drawn.cover(needed)
 }
 
-/// The left, right and bottom edges of plot `plot` (the document's y runs down) that path `p` has a
-/// straight line along.
-pub(crate) fn edges_drawn(p: &Node, plot: Rect) -> Edges {
-    let NodeKind::Path { path, .. } = &p.kind else { return Edges::default() };
-    edges_along(path.to_bezpath().segments(), plot)
+/// Which left, right, and bottom edges of `plot` (the document's y runs down) path `p` has straight segments along,
+/// and whether it draws a line at the zero of the scale. The zero match excludes guides and sides of closed or filled
+/// subpaths taller than [`EDGE`]. Flat subpaths can count as lines at zero.
+pub(crate) fn edges_drawn(p: &Node, plot: Plot) -> Edges {
+    let NodeKind::Path { path, guide, .. } = &p.kind else { return Edges::default() };
+    let filled = p.appearance.has_drawn_fill();
+    path.subpaths.iter().fold(Edges::default(), |edges, sp| {
+        let mut line = kurbo::BezPath::new();
+        sp.to_bezpath_into(&mut line);
+        let along = edges_along(line.segments(), plot);
+        let shape = (filled || closed_outline(sp)) && line.bounding_box().height() > EDGE;
+        edges.with(Edges { zero: along.zero && !guide && !shape, ..along })
+    })
 }
 
-/// The edges of `plot` that `segments` draw as straight lines from corner to corner.
-fn edges_along(segments: impl Iterator<Item = PathSeg>, plot: Rect) -> Edges {
+/// Whether subpath `sp` is closed, or ends where it starts.
+fn closed_outline(sp: &SubPath) -> bool {
+    sp.closed || sp.anchors.first().zip(sp.anchors.last()).is_some_and(|(a, b)| a.p == b.p)
+}
+
+/// The edges of `plot` that `segments` draw as straight lines from corner to corner, and whether one goes from
+/// side to side at the zero of its scale.
+fn edges_along(segments: impl Iterator<Item = PathSeg>, Plot { rect: plot, zero }: Plot) -> Edges {
     let near = |a: Point, b: Point| (a - b).hypot() <= EDGE;
     let on = |s: &PathSeg, a: Point, b: Point| match s {
         PathSeg::Line(l) => (near(l.p0, a) && near(l.p1, b)) || (near(l.p0, b) && near(l.p1, a)),
@@ -1535,8 +1617,14 @@ fn edges_along(segments: impl Iterator<Item = PathSeg>, plot: Rect) -> Edges {
     };
     let (top_left, top_right) = (Point::new(plot.x0, plot.y0), Point::new(plot.x1, plot.y0));
     let (bottom_left, bottom_right) = (Point::new(plot.x0, plot.y1), Point::new(plot.x1, plot.y1));
+    let (zero_left, zero_right) = (Point::new(plot.x0, zero), Point::new(plot.x1, zero));
     segments.fold(Edges::default(), |edges, s| {
-        edges.with(Edges { left: on(&s, top_left, bottom_left), right: on(&s, top_right, bottom_right), bottom: on(&s, bottom_left, bottom_right) })
+        edges.with(Edges {
+            left: on(&s, top_left, bottom_left),
+            right: on(&s, top_right, bottom_right),
+            bottom: on(&s, bottom_left, bottom_right),
+            zero: on(&s, zero_left, zero_right),
+        })
     })
 }
 
@@ -1550,8 +1638,8 @@ pub mod sample {
     use craft_geom::{PathData, Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{
-        ColorMode, ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows, LineCap, LineJoin, Node, PiePosition,
-        PieSort, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
+        ColorMode, ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows, LineCap, LineJoin, Node, NodeKind,
+        PiePosition, PieSort, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
     };
 
     use super::labels::sample as labels;
@@ -1695,6 +1783,64 @@ pub mod sample {
         n
     }
 
+    /// Draw the horizontal axis line of `n`, a graph [`graph`] drew, at the height `y`.
+    pub(super) fn move_axis_line(n: &mut Node, y: f64) {
+        let axes = n.children_mut().and_then(|members| members.first_mut()).unwrap();
+        let line = Arc::make_mut(axes).children_mut().and_then(|lines| lines.last_mut()).unwrap();
+        let b = line.geometric_bounds().unwrap();
+        if let NodeKind::Path { path, .. } = &mut Arc::make_mut(line).kind {
+            *path = shapes::line(Point::new(b.x0, y), Point::new(b.x1, y));
+        }
+    }
+
+    /// The graph `g` in a document as [`document`] has it, with its horizontal axis line at the height `y`.
+    fn with_axis_line_at(g: GraphSpec, y: f64) -> Document {
+        let mut doc = document(g);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        if let Some(n) = layer.children_mut().and_then(|c| c.last_mut()) {
+            move_axis_line(Arc::make_mut(n), y);
+        }
+        doc
+    }
+
+    /// Graphs with values or limits below 0 and their horizontal axis line where the graph tools draw it, at the zero
+    /// of the scale or on the edge nearest it, and one with that line on the plot's bottom edge.
+    fn kept_below_zero() -> Vec<(&'static str, Document)> {
+        // The values are from -5 to 10, in steps of 5: 0 is 50 of the plot's 150 points up.
+        let mixed = |kind: GraphKind| {
+            let mut g = spec(kind);
+            g.set_cells(vec![vec![Some(-5.0), Some(3.0)], vec![Some(10.0), None], vec![Some(4.0), Some(6.0)]]);
+            g
+        };
+        let mut stacked = spec(GraphKind::StackedColumn);
+        // The columns stack to 10 above 0 and to 5 below it.
+        stacked.set_cells(vec![vec![Some(-2.0), Some(-3.0)], vec![Some(7.0), Some(3.0)], vec![Some(4.0), Some(-1.0)]]);
+        let mut points = spec(GraphKind::Scatter);
+        // Each point's height, then its place across.
+        points.set_cells(vec![vec![Some(-5.0), Some(3.0)], vec![Some(10.0), Some(2.0)], vec![Some(4.0), Some(6.0)]]);
+        let limited = |lo: f64, hi: f64| {
+            let mut g = mixed(GraphKind::Line);
+            (g.ticks, g.axis_min, g.axis_max) = (4, Some(lo), Some(hi));
+            g
+        };
+        let mut right = mixed(GraphKind::Column);
+        right.value_axis = ValueAxisSide::Right;
+        let mut painted = mixed(GraphKind::Column);
+        painted.label_styles.axis_rows = Some(painted_axes());
+        vec![
+            ("columns below 0", with_axis_line_at(mixed(GraphKind::Column), 200.0)),
+            ("columns stacked below 0", with_axis_line_at(stacked, 200.0)),
+            ("a line below 0", with_axis_line_at(mixed(GraphKind::Line), 200.0)),
+            ("an area below 0", with_axis_line_at(mixed(GraphKind::Area), 200.0)),
+            ("points below 0", with_axis_line_at(points, 200.0)),
+            ("columns below 0 with the value axis on the right", with_axis_line_at(right, 200.0)),
+            ("columns below 0 with painted axis lines", with_axis_line_at(painted, 200.0)),
+            ("limits around 0", with_axis_line_at(limited(-20.0, 40.0), 200.0)),
+            ("limits below 0", with_axis_line_at(limited(-40.0, -20.0), 100.0)),
+            ("columns below 0 with the axis line on the bottom edge", document(mixed(GraphKind::Column))),
+        ]
+    }
+
     /// A 400 × 300 document holding `g` drawn by [`graph`] on its layer.
     pub fn document(g: GraphSpec) -> Document {
         let mut doc = Document::new(400.0, 300.0);
@@ -1785,6 +1931,31 @@ pub mod sample {
             },
             SeriesPaint { fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), stroke: Some(Paint::None), ..SeriesPaint::default() },
         ]
+    }
+
+    /// A graph of `kind` that keeps `paint` for its first series and draws each filled mark of it with that: its fill or,
+    /// with `stroke`, its stroke 2 points wide. The second series is drawn by default.
+    pub fn inked(kind: GraphKind, paint: &Paint, stroke: bool) -> Document {
+        let kept = if stroke {
+            SeriesPaint { stroke: Some(paint.clone()), stroke_width: Some(2.0), ..SeriesPaint::default() }
+        } else {
+            SeriesPaint { fill: Some(paint.clone()), ..SeriesPaint::default() }
+        };
+        let mut doc = painted_in_records(spec(kind), vec![kept]);
+        for n in doc.layers.iter_mut().filter_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            for c in Arc::make_mut(n).children_mut().into_iter().flatten().filter(|c| c.extras().series_index == Some(0)) {
+                for p in Arc::make_mut(c).children_mut().into_iter().flatten() {
+                    let p = Arc::make_mut(p);
+                    let Some(own) = p.appearance.fill().map(|f| f.paint.clone()).filter(|own| !own.is_none()) else { continue };
+                    if stroke {
+                        p.appearance = Appearance::basic(own, paint.clone(), 2.0).into();
+                    } else if let Some(f) = p.appearance.fill_mut() {
+                        f.paint = paint.clone();
+                    }
+                }
+            }
+        }
+        doc
     }
 
     /// Graphs of each kind of series, each series painted as [`by_hand`] says and drawn by default
@@ -2137,6 +2308,7 @@ pub mod sample {
                 }),
             ),
         ]);
+        cases.extend(kept_below_zero());
         cases.extend(kept_customizations());
         cases.extend(labels::kept());
         cases.extend(kept_designs());
@@ -2449,6 +2621,10 @@ pub mod sample {
                 }
             }),
         ]);
+        // The values are from -5 to 7.5: 0 is at the height 190.
+        let mut below = spec(GraphKind::Column);
+        below.rows[0][0] = -5.0;
+        cases.push(("an axis line between the zero of the scale and the bottom edge", with_axis_line_at(below, 220.0)));
         cases.extend(unkept_customizations());
         cases.extend(labels::unkept());
         cases.extend(unkept_designs());
@@ -2497,29 +2673,35 @@ mod tests {
         super::records(n, to_art, false, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), None)
     }
 
-    /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
+    /// A paint kept for a series drawn with a design is in the records, though none of its marks shows it. Only the part
+    /// a paint style can't give, a gradient, is noted as left out.
     #[test]
-    fn a_paint_only_a_design_covers_is_noted_as_left_out() {
+    fn a_paint_a_design_covers_is_in_the_records() {
         let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
         let fill = vectorcraft_doc::SeriesPaint { fill: Some(red.clone()), ..Default::default() };
-        let line = vectorcraft_doc::SeriesPaint { stroke: Some(red), stroke_width: Some(1.0), ..Default::default() };
-        for (case, paint, left_out) in [
-            ("vertically scaled columns", None, false),
-            ("vertically scaled columns", Some(&fill), true),
-            ("vertically scaled columns", Some(&line), true),
-            ("markers", Some(&fill), true),
-            // The series' lines show it.
-            ("markers", Some(&line), false),
-            // The columns of a series without a design show it.
-            ("column", Some(&fill), false),
+        let translucent = vectorcraft_doc::SeriesPaint { fill_opacity: Some(0.5), ..fill.clone() };
+        let line = vectorcraft_doc::SeriesPaint { stroke: Some(red.clone()), stroke_width: Some(1.0), ..Default::default() };
+        let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::gradient::Gradient::default());
+        let gradient = vectorcraft_doc::SeriesPaint { fill: Some(Paint::Gradient(Box::new(gradient))), stroke: Some(red), ..Default::default() };
+        for (case, paint, given, left_out) in [
+            ("vertically scaled columns", None, 0, false),
+            ("vertically scaled columns", Some(&fill), 1, false),
+            ("vertically scaled columns", Some(&translucent), 1, true),
+            ("vertically scaled columns", Some(&line), 1, false),
+            ("markers", Some(&fill), 1, false),
+            // One style for the lines and one for the markers.
+            ("markers", Some(&line), 2, false),
+            ("markers", Some(&gradient), 2, true),
+            ("column", Some(&fill), 1, false),
         ] {
             let (_, doc) = sample::kept().into_iter().find(|(what, _)| *what == case).unwrap_or_else(|| panic!("{case}"));
             let mut n = doc.layers[0].children().map(|c| Node::clone(&c[0])).unwrap_or_else(|| panic!("{case}: a graph"));
             if let Some(g) = n.extras_mut().graph.as_deref_mut() {
                 g.series_paints = paint.cloned().into_iter().collect();
             }
-            let r = super::records(&n, Affine::IDENTITY, false, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
-            assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
+            let mut r = super::records(&n, Affine::IDENTITY, false, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
+            r.paint_series(|_, stroke| if stroke { "0 G\n".into() } else { "0 g\n".into() });
+            assert_eq!((r.head.matches("%_1 Gp\n").count(), r.paint_left_out), (given, left_out), "{case}: {paint:?}");
         }
     }
 
@@ -2606,6 +2788,7 @@ mod tests {
         for (what, hidden) in [("a tick outside the region", [&on_plot, &tick]), ("a path around the region", [&inside, &past])] {
             let hidden = group(hidden.to_vec(), true);
             let art = group(vec![&axis, &hidden], false);
+            let plot = Plot { rect: plot, zero: plot.y1 };
             assert_eq!(axis_stroke(&art, (plot, Edges::default()), &|_| false, &|_| true), Some((red.clone(), 1.0)), "{what}");
         }
     }
@@ -2637,7 +2820,7 @@ mod tests {
             ("a disabled mask", group(mask(line.clone(), true)), true),
             ("a masked graph", mask(group(line.clone()), false), true),
         ] {
-            assert_eq!(draws_axes(&art, plot, right), drawn, "{what}");
+            assert_eq!(draws_axes(&art, (Plot { rect: plot, zero: plot.y1 }, right), &|_| false), drawn, "{what}");
         }
     }
 
@@ -2675,6 +2858,7 @@ mod tests {
             two.move_to(from);
             two.line_to(to);
         }
+        let axes = Plot { rect: plot, zero: plot.y1 };
         let axis = path(PathData::from_bezpath(&two), black.clone());
         // An L whose box holds the axis and whose region doesn't.
         let mut l = kurbo::BezPath::new();
@@ -2704,7 +2888,7 @@ mod tests {
         for (what, clip, shown) in cases {
             let clipped = group(vec![clip, axis.clone()], true);
             let art = group(vec![clipped], false);
-            let stroke = axis_stroke(&art, (plot, right), &|_| false, &|_| true);
+            let stroke = axis_stroke(&art, (axes, right), &|_| false, &|_| true);
             assert_eq!(stroke, shown.then(|| (black.clone(), 10.0)), "{what}");
         }
         // A stroke on one side of a line shows where the line does, whichever side it is, a dashed
@@ -2729,7 +2913,7 @@ mod tests {
             ("a dashed stroke in a region around a part of it", &dashed, Rect::new(250.0, 120.0, 320.0, 180.0), Edges::default()),
             ("a see-through stroke", &clear, around, Edges::default()),
         ] {
-            assert_eq!(right.shown(n, plot, Window { around: whole, whole }), shown, "{what}");
+            assert_eq!(right.shown(n, axes, Window { around: whole, whole }), shown, "{what}");
         }
         // The region of a clipping group isn't measured.
         let by_group = {
@@ -2737,7 +2921,74 @@ mod tests {
             group(vec![clip, axis.clone()], true)
         };
         let art = group(vec![by_group], false);
-        assert_eq!(axis_stroke(&art, (plot, right), &|_| false, &|_| true), None, "a clipping group");
+        assert_eq!(axis_stroke(&art, (axes, right), &|_| false, &|_| true), None, "a clipping group");
+    }
+
+    /// A clip group shows the horizontal axis line where the line is: a region around the plot's bottom edge doesn't
+    /// show one at the zero of the scale, nor the other way round.
+    #[test]
+    fn a_line_at_the_zero_of_the_scale_shows_where_it_is_drawn() {
+        use craft_geom::shapes;
+        let rect = Rect::new(100.0, 100.0, 300.0, 250.0);
+        let plot = Plot { rect, zero: 200.0 };
+        let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut line = |y: f64| {
+            let path = shapes::line(Point::new(300.0, y), Point::new(100.0, y));
+            Node::path(doc.alloc_id(), path, Appearance::basic(Paint::None, black.clone(), 1.0))
+        };
+        let bottom = Edges { bottom: true, ..Edges::default() };
+        let zero = Edges { zero: true, ..Edges::default() };
+        let (above, below) = (Rect::new(50.0, 190.0, 350.0, 210.0), Rect::new(50.0, 240.0, 350.0, 260.0));
+        for (what, y, edges, own, other) in [("the zero", 200.0, zero, above, below), ("the bottom edge", 250.0, bottom, below, above)] {
+            let n = line(y);
+            assert_eq!(edges_drawn(&n, plot), edges, "{what}");
+            let needed = axis_edges(&GraphSpec::default(), 1);
+            assert!(!edges.cover(needed), "{what} without the left edge");
+            assert!(edges.with(Edges { left: true, ..Edges::default() }).cover(needed), "{what} and the left edge");
+            assert_eq!(edges.shown(&n, plot, Window { around: own, whole: own }), edges, "{what}");
+            assert_eq!(edges.shown(&n, plot, Window { around: other, whole: other }), Edges::default(), "{what}");
+        }
+        assert_eq!(edges_drawn(&line(225.0), plot), Edges::default(), "a line between the two");
+    }
+
+    /// A graph is in the records with its horizontal axis line at the zero of its value scale, or on the edge of its
+    /// plot nearest that zero, and with one on the plot's bottom edge, whatever its scale.
+    #[test]
+    fn a_graphs_axis_line_is_at_the_zero_of_its_scale_or_on_the_bottom_edge() {
+        // A graph's name, how it differs from the sample graph, and the height of the zero of its scale.
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut GraphSpec), f64);
+        // The plot is from 100 at the top to 250 at the bottom.
+        let limits = |lo: f64, hi: f64| move |g: &mut GraphSpec| (g.ticks, g.axis_min, g.axis_max) = (4, Some(lo), Some(hi));
+        let cases: [Case; 6] = [
+            // The values are from -5 to 10, in steps of 5.
+            ("values on both sides of 0", &|g| g.rows[0] = vec![-5.0, 10.0], 200.0),
+            // The left scale is from -5 to 10, and the right one from 0 to 6.
+            (
+                "a series on a right scale",
+                &|g| {
+                    g.rows = vec![vec![-5.0, 3.0], vec![10.0, 2.0], vec![4.0, 6.0]];
+                    (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![1]);
+                },
+                200.0,
+            ),
+            ("limits around 0", &limits(-20.0, 40.0), 200.0),
+            ("limits from 0", &limits(0.0, 40.0), 250.0),
+            ("limits below 0", &limits(-40.0, -20.0), 100.0),
+            ("limits above 0", &limits(20.0, 40.0), 250.0),
+        ];
+        for (what, change, zero) in cases {
+            for (y, kept) in [(zero, true), (250.0, true), (180.0, false)] {
+                let mut g = sample::spec(GraphKind::Column);
+                change(&mut g);
+                g.label_styles.axis_rows = Some(axis_rows(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), 2.0));
+                let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+                let mut n = sample::graph(&mut doc, g);
+                sample::move_axis_line(&mut n, y);
+                let made = records(&n, Affine::IDENTITY);
+                assert_eq!(made.and_then(|r| r.axis_line).is_some(), kept, "{what}: a line at {y}");
+            }
+        }
     }
 
     /// A series of another type and one beside it on the right axis get a graph style of their own (`Gy`, `2 1 Gx`),

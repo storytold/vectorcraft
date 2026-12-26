@@ -241,6 +241,42 @@ pub fn dash_fits(st: &StrokeLayer) -> bool {
     st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
 }
 
+/// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
+pub fn matrix(m: Affine) -> String {
+    let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
+    format!("[{}]", n.join(" "))
+}
+
+/// `v` rounded to ten decimals, without trailing zeros (0 when not finite).
+pub fn precise(v: f64) -> String {
+    let r = (v * 1e10).round() / 1e10;
+    if !r.is_finite() {
+        return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
+    }
+    format!("{}", r + 0.0)
+}
+
+/// The operator that paints fills (with `stroke`, strokes) with the pattern defined as `name`, placed by `m` (the
+/// pattern's space, y up from the lower left corner of its tile → art space): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p`,
+/// `P` for strokes (§5.4).
+pub fn pattern_paint(name: &str, m: Affine, stroke: bool) -> String {
+    format!("{} 0 0 1 1 0 0 0 0 0 {} {}\n", ps::bytes(name.as_bytes()), matrix(m), if stroke { 'P' } else { 'p' })
+}
+
+/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
+/// space with y down from the tile's upper left corner, and back: it is its own inverse.
+pub fn tile_flip(height: f64) -> Affine {
+    Affine::translate((0.0, height)) * Affine::FLIP_Y
+}
+
+/// Does a pattern placed by `m` still place once `m` is written ([`matrix`]), as the
+/// reader takes it: are its numbers finite and can it be inverted?
+pub fn written_places(m: Affine) -> bool {
+    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+    let det = written.determinant();
+    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
+}
+
 /// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
 pub fn plain_stroke(st: &StrokeLayer) -> bool {
     vectorcraft_effects::stroke::is_plain(st) && dash_fits(st)

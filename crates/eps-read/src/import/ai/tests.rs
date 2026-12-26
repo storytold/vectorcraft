@@ -20621,7 +20621,7 @@ fn a_pattern_fill_in_brush_art_turns_over_with_the_art() {
     }
 }
 
-use read::{GRAPH_PLAIN, GRAPH_UNENDED};
+use read::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED};
 use vectorcraft_doc::{GraphKind, TickLength};
 
 /// Editing data in the legacy format (version 7 specification, chapter 2): `%AI5_FileFormat 2.0`,
@@ -20879,6 +20879,56 @@ fn a_graph_whose_records_read_whole_keeps_its_data_and_settings() {
     let axes = kids[2].children().unwrap()[0].geometric_bounds().unwrap();
     assert!(same_rect(g.rect, axes), "the plot is where the axes are: {:?} {axes:?}", g.rect);
     assert_eq!(g.placed, a[0].geometric_bounds());
+}
+
+/// A graph whose scale goes below 0 keeps its data with its horizontal axis line at the zero of the scale, on the
+/// top edge of the plot when the whole scale is below 0, and with that line on the plot's bottom edge. With the
+/// line anywhere else it stays plain art, as a graph without values below 0 does with a line above the bottom edge.
+#[test]
+fn a_graph_with_values_below_0_has_its_axis_line_at_the_zero_of_its_scale() {
+    // The plot is from 100 at the bottom to 200 at the top.
+    let left = |y: u32| format!("100 200 m\n100 100 L\nS\n100 {y} m\n300 {y} L\nS\n");
+    let right = |y: u32| format!("300 200 m\n300 100 L\nS\n100 {y} m\n300 {y} L\nS\n");
+    let below = |text: &str| text.replace("(Q1) Gc 5 3", "(Q1) Gc -5 3");
+    let left_limits = |limits: &str| live_graph().replace("%_0 14 0 0 0 2 0 ( units) GA", &format!("%_1 14 {limits} 2 0 ( units) GA"));
+    let on_right = live_graph().replace("44 Gy", "45 Gy").replace("%_0 14 0 0 0 0 0 () GA", "%_1 14 -10 30 10 0 0 () GA");
+    let painted = stroked_axes("%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n", "0.5 0 0 0 K\n2 w");
+    let closed_line = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\ns\n";
+    let guide = "100 200 m\n100 100 L\nS\n100 140 m\n300 140 L\n(S) *\n";
+    // A closed box around the part of the plot above 0.
+    let boxed = format!("100 200 m\n100 100 L\nS\n{}s\n", rect_path(100.0, 140.0, 300.0, 200.0));
+    // Three sides of that box, open on the right, with a fill.
+    let open_box = "100 200 m\n100 100 L\nS\n0 g\n300 200 m\n100 200 L\n100 140 L\n300 140 L\nB\n";
+    // The series West as a line at 0 from side to side of the plot.
+    let west = west_line().replace("140 120 m\n180 150 L", "100 140 m\n300 140 L");
+    let series_line = below(&customized("%_1 Gl\n%_7 0 0 14 0 1 0 0 6 44 Gy\n%_2 1 Gx\n%_GX\n", [series_bar(110.0), west]));
+    for (what, text, plain) in [
+        // From -5 to 7.5 in steps of 2.5.
+        ("values below 0", with_edges(&below(&live_graph()), &left(140)), false),
+        ("values below 0, a closed line at zero", with_edges(&below(&live_graph()), closed_line), false),
+        ("values below 0, a guide at zero", with_edges(&below(&live_graph()), guide), true),
+        ("values below 0, the line on the bottom edge", below(&live_graph()), false),
+        ("values below 0, the line between the two", with_edges(&below(&live_graph()), &left(120)), true),
+        ("values below 0, painted axis lines", with_edges(&below(&painted), &left(140)), false),
+        ("limits around 0", with_edges(&left_limits("-10 30 10"), &left(125)), false),
+        ("limits around 0 on the right", with_edges(&on_right, &right(125)), false),
+        ("limits below 0", with_edges(&left_limits("-20 -10 5"), &left(200)), false),
+        ("limits below 0, the line in the plot", with_edges(&left_limits("-20 -10 5"), &left(140)), true),
+        ("no values below 0, the line above the bottom edge", with_edges(&live_graph(), &left(140)), true),
+        ("values below 0, a box in place of the axis line", with_edges(&below(&live_graph()), &boxed), true),
+        ("values below 0, an open filled box in place of the axis line", with_edges(&below(&live_graph()), open_box), true),
+        ("values below 0, a series' line along the axis line", with_edges(&series_line, &left(140)), false),
+        ("values below 0, a series' line and no axis line", with_edges(&series_line, "100 200 m\n100 100 L\nS\n"), true),
+    ] {
+        let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let warnings: &[&str] = if plain { &[GRAPH_PLAIN] } else { &[] };
+        assert_eq!(r.warnings, warnings, "{what}");
+        assert_eq!(live_graphs(&r.doc).0.len(), usize::from(!plain), "{what}");
+    }
+    let g = one_live_graph(&with_edges(&below(&painted), &left(140)));
+    assert_eq!(g.cells(), [[Some(-5.0), Some(3.0)], [Some(7.0), None], [Some(4.0), Some(6.0)]]);
+    let stroke = g.label_styles.axis_rows.as_ref().map(|rows| (rows.paint.stroke.clone(), rows.paint.stroke_width));
+    assert_eq!(stroke, Some((Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(2.0))));
 }
 
 /// The graph types the records give: 5 grouped column, 6 stacked column, 7 line, 10 area; and the
@@ -21485,15 +21535,57 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
     }
 }
 
+/// A paint style given to a series that is drawn with copies of a design is the paint the series keeps under the design
+/// when every copy is in the design's own paint. With a copy in another paint the graph keeps its drawn art as plain
+/// objects, with one note.
+#[test]
+fn a_paint_style_under_a_design_is_kept_when_the_copies_show_the_design() {
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    let customs = "%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n%_1 Gl\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
+    for (color, live) in [("1 0 0 Xa", true), ("0 0 0 1 k", true), ("0 1 0 0 k", false)] {
+        let west = design_copy(140.0).replace("0 0 0 1 k", color);
+        let s = pattern_read7(&setup, &layer7("Graph", &customized(customs, [design_copy(110.0), west])));
+        let (graphs, _) = live_graphs(&s.doc);
+        if !live {
+            assert_eq!((s.warnings.as_slice(), graphs.len()), (&[GRAPH_PLAIN.to_string()][..], 0), "{color}");
+            continue;
+        }
+        assert_eq!((s.warnings.len(), graphs.len()), (0, 1), "{color}: {:?}", s.warnings);
+        let g = graphs[0].extras().graph.clone().unwrap();
+        assert_eq!(g.series_columns.iter().flatten().filter(|c| c.design == "Bars").count(), 2, "{color}");
+        let kept = vectorcraft_doc::SeriesPaint { fill: Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), ..Default::default() };
+        assert_eq!(g.series_paints, [vectorcraft_doc::SeriesPaint::default(), kept], "{color}");
+    }
+    let (design, whole) = customs.split_once("%_1 Gl\n").unwrap();
+    let whole = format!("%_1 Gl\n{whole}");
+    let legend = whole.replace("%_2 0 Gx", "%_19 0 Gx");
+    let marks = whole.replace("%_2 0 Gx", "%_6 0 Gx");
+    let other_marks = marks.replace("%_0 1 0 0 k", "%_1 0 0 0 k");
+    for (what, paints) in [
+        ("whole series then legend", format!("{whole}{legend}")),
+        ("legend then whole series", format!("{legend}{whole}")),
+        ("marks alone", marks),
+        ("whole series then different marks", format!("{whole}{other_marks}")),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &designed_columns(&format!("{design}{paints}"))));
+        assert_eq!(s.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&s.doc), (vec![], 0), "{what}");
+    }
+}
+
 /// The one live graph of a file whose layer holds `text`, read without a warning.
 fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
     one_live_graph_with_header(text, "")
 }
 
 fn one_live_graph_with_header(text: &str, header: &str) -> Box<vectorcraft_doc::GraphSpec> {
+    one_live_graph_with_notes(text, header, &[])
+}
+
+fn one_live_graph_with_notes(text: &str, header: &str, notes: &[&str]) -> Box<vectorcraft_doc::GraphSpec> {
     let file = stream7(&layer7("Graph", text)).replacen("%%EndComments", &format!("{header}%%EndComments"), 1);
     let r = read(file.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
-    assert_eq!(r.warnings.len(), 0, "{text}: {:?}", r.warnings);
+    assert_eq!(r.warnings, notes, "{text}");
     let (graphs, tagged) = live_graphs(&r.doc);
     assert_eq!((graphs.len(), tagged), (1, 2), "{text}");
     graphs[0].extras().graph.clone().unwrap_or_else(|| panic!("{text}: a live graph"))
@@ -21759,7 +21851,8 @@ fn a_series_in_its_default_color_takes_the_paint_of_its_customizations() {
         ("a pattern", format!("{red}%_(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}", apply("1 1", 2)), &stroked),
         ("a color with a long name", format!("{red}%_0 1 0 0 ({long}) 0 x\n{}", apply("1 1", 2)), &stroked),
     ] {
-        let g = one_live_graph(&plain_columns(&customs));
+        let notes: &[_] = if what == "a pattern" { &[GRAPH_PATTERN_UNREAD] } else { &[] };
+        let g = one_live_graph_with_notes(&plain_columns(&customs), "", notes);
         assert_eq!(g.series_paints[0], *want, "{what}");
         assert_eq!(g.series_paints[1], drawn, "{what}: its art isn't in the default color");
     }

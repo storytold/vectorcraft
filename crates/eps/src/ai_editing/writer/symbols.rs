@@ -645,7 +645,7 @@ impl Writer<'_> {
         let m = self.instance_space * xf * self.definition_xf(symbol).inverse();
         let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
         for v in m.as_coeffs() {
-            self.body.push_str(&super::images::precise(v));
+            self.body.push_str(&crate::ai_ops::precise(v));
             self.body.push(' ');
         }
         self.body.push_str("/RTransformMatrix\n;\n");
@@ -777,7 +777,7 @@ impl Writer<'_> {
         if let Some(grid) = self.symbol_grids.get(name).copied() {
             match grid {
                 Ok(grid) => {
-                    let grid = grid.map(super::images::precise).join(" ");
+                    let grid = grid.map(crate::ai_ops::precise).join(" ");
                     let _ = write!(
                         entries,
                         "%_1 /Bool ({}) ,\n%_{grid} 0 0 /RealMatrix\n%_ ({}) ,\n",
