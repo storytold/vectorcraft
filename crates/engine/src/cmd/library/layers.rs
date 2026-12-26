@@ -1,0 +1,172 @@
+//! The layers of a graphic's art. Area type flows only around the wrap objects of its own top-level
+//! layer, so art of several layers that would flow another way on one layer is stored on several, and
+//! is placed on one layer without the text wrap options that would change its lines there.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use vectorcraft_doc::text::{MAX_WRAP_WORK, wrap_sources, wrap_work};
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, TextKind, TextObject, WrapShape};
+use vectorcraft_text::{FontDb, layout};
+
+use crate::cmd::textwrap_results::set_wrap_alone;
+
+/// The warning of a placed graphic whose type flows around a wrap object that was on another layer
+/// ([`put_on_one_layer`]).
+pub(super) const FLOWS_BETWEEN_LAYERS: &str = "Area type in the graphic can flow around a wrap object that was on another layer, because the graphic is placed on one layer. To change that, release the text wrap of that object.";
+
+/// Area type that flows around a wrap object.
+struct Flow {
+    object: NodeId,
+    text: NodeId,
+    /// The outline of the object in the type's text space.
+    shape: WrapShape,
+    /// Whether the outline is near enough to the type's frame to change its lines ([`reaches`]).
+    near: bool,
+}
+
+/// Whether the wrap object with outline `shape`, in the text space of area type `t`, is near enough
+/// to change the lines of `t`. Invert Wrap keeps type out of all but the outline, wherever that is.
+fn reaches(shape: &WrapShape, t: &TextObject) -> bool {
+    let TextKind::Area { frame } = &t.kind else { return false };
+    let offset = shape.wrap.offset.max(0.0);
+    shape.wrap.invert || shape.path.bounds().zip(frame.bounds()).is_some_and(|(outline, frame)| outline.inflate(offset, offset).overlaps(frame))
+}
+
+/// Every pair of area type and a wrap object that it flows around in `doc`. `None` when working them
+/// out takes more than [`MAX_WRAP_WORK`].
+fn flows(doc: &Document) -> Option<Vec<Flow>> {
+    if wrap_work(doc) > MAX_WRAP_WORK {
+        return None;
+    }
+    let mut flows = vec![];
+    wrap_sources(doc, |text, objects, shapes| {
+        if let NodeKind::Text(t) = &text.kind {
+            flows.extend(objects.iter().zip(shapes).map(|(n, shape)| Flow { object: n.id, text: text.id, near: reaches(&shape, t), shape }));
+        }
+    });
+    Some(flows)
+}
+
+/// The candidate wrap objects that change the lines of nearby type. In threaded text they can also
+/// move words to another frame, so they always count there.
+fn changing(doc: &Document, flows: &[Flow], candidate: impl Fn(&Flow) -> bool) -> HashSet<NodeId> {
+    // The most objects near one frame that are each laid out alone. Of more, all of them count.
+    const MAX_INDIVIDUAL_LAYOUTS: usize = 8;
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let mut changed = HashSet::new();
+    // Wrap sources arrive in stacking order in one group per frame.
+    for flows in flows.chunk_by(|a, b| a.text == b.text) {
+        let Some(first) = flows.first() else { continue };
+        let candidates: Vec<_> = flows.iter().map(|f| (f, f.near && candidate(f))).collect();
+        let objects: Vec<_> = candidates.iter().filter_map(|(f, selected)| selected.then_some(f.object)).collect();
+        if objects.is_empty() {
+            continue;
+        }
+        if threaded.contains(&first.text) {
+            changed.extend(objects);
+            continue;
+        }
+        let Some(NodeKind::Text(t)) = doc.node(first.text).map(|n| &n.kind) else { continue };
+        let mut t = (**t).clone();
+        let mut lines = |include: &dyn Fn(NodeId) -> bool| {
+            t.wrap = candidates.iter().filter(|(f, selected)| !selected || include(f.object)).map(|(f, _)| f.shape.clone()).collect();
+            let layout = layout(FontDb::global(), &t);
+            layout.lines.iter().map(|l| (l.start, l.end, l.x0, l.x1, l.baseline, l.region)).collect::<Vec<_>>()
+        };
+        let without = lines(&|_| false);
+        let with_all = lines(&|_| true);
+        if without == with_all {
+            continue;
+        }
+        if (2..=MAX_INDIVIDUAL_LAYOUTS).contains(&objects.len()) {
+            let individual: HashSet<_> = objects.iter().copied().filter(|&id| lines(&|object| object == id) != without).collect();
+            if individual.len() < objects.len()
+                && lines(&|id| individual.contains(&id)) == with_all
+                && lines(&|id| !individual.contains(&id)) == without
+            {
+                changed.extend(individual);
+                continue;
+            }
+        }
+        changed.extend(objects);
+    }
+    changed
+}
+
+/// Puts the objects of `doc`, which are all on one layer, on a layer for each of the layers they came
+/// from, when type would flow around the wrap object of another layer on one. `from` is the top-level
+/// layer of each object, bottom first. The stacking order stays, so objects that are not stacked
+/// layer by layer stay on one layer.
+pub(super) fn keep_layers_apart(doc: &mut Document, from: &[NodeId]) {
+    let [layer] = doc.layers.as_slice() else { return };
+    let layer = layer.clone();
+    let Some(art) = layer.children().filter(|art| art.len() == from.len()) else { return };
+    let mut runs: Vec<(NodeId, Vec<Arc<Node>>)> = vec![];
+    for (n, from) in art.iter().zip(from) {
+        match runs.last_mut() {
+            Some((last, run)) if last == from => run.push(n.clone()),
+            _ => runs.push((*from, vec![n.clone()])),
+        }
+    }
+    let distinct: HashSet<NodeId> = runs.iter().map(|(from, _)| *from).collect();
+    if runs.len() < 2 || distinct.len() < runs.len() {
+        return;
+    }
+    let on_one = flows(doc);
+    let mut layers = Vec::with_capacity(runs.len());
+    for (i, (_, run)) in runs.into_iter().enumerate() {
+        let mut own = (*layer).clone();
+        if i > 0 {
+            own.id = doc.alloc_id();
+            own.name = own.name.map(|name| format!("{name} {}", i + 1));
+        }
+        if let Some(children) = own.children_mut() {
+            *children = run;
+        }
+        layers.push(Arc::new(own));
+    }
+    let one = std::mem::replace(&mut doc.layers, layers);
+    // Each flow on several layers is one on a single layer too, so as many are the same ones.
+    if let (Some(on_one), Some(apart)) = (on_one, flows(doc))
+        && on_one.len() == apart.len()
+    {
+        doc.layers = one;
+    }
+}
+
+/// Puts the art of the layers of `doc`, the measured document of a graphic, on one layer. The objects
+/// that would change the lines of another layer's area type there lose their text wrap options. An
+/// object that also changes the lines of its own layer's type keeps them, and so does one that holds
+/// area type, which would start to flow around the objects above. Returns whether there is such an
+/// object: the type then has to be measured again.
+pub(super) fn put_on_one_layer(doc: &mut Document) -> bool {
+    let [first, _, ..] = doc.layers.as_slice() else { return false };
+    let mut one = Node::layer(first.id, "", LayerColor::Preset(0));
+    if let Some(children) = one.children_mut() {
+        *children = doc.layers.iter().filter_map(|l| l.children()).flatten().cloned().collect();
+    }
+    let apart = flows(doc);
+    doc.layers = vec![Arc::new(one)];
+    let (Some(apart), Some(on_one)) = (apart, flows(doc)) else { return true };
+    let own: HashSet<(NodeId, NodeId)> = apart.iter().map(|f| (f.object, f.text)).collect();
+    let _fonts = (!doc.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));
+    let crossing = changing(doc, &on_one, |f| !own.contains(&(f.object, f.text)));
+    let used = changing(doc, &apart, |f| crossing.contains(&f.object));
+    let mut kept = false;
+    for id in crossing {
+        if used.contains(&id) || doc.node(id).is_none_or(holds_area_type) {
+            kept = true;
+        } else if let Some(n) = doc.node_mut(id) {
+            set_wrap_alone(n, None);
+        }
+    }
+    kept
+}
+
+/// Whether there is area type in `n`.
+fn holds_area_type(n: &Node) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| found |= matches!(&c.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+    found
+}

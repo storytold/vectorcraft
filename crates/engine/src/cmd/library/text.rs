@@ -212,7 +212,7 @@ fn stored_text(doc: &Document, mut t: TextObject, name: String, cmd: &str) -> Re
     t.type_path_paint = None;
     measure(doc, &mut t);
     let kept = Clipboard::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-    let art = stored_art(&kept, doc.color_mode, "the type draws nothing", cmd)?;
+    let art = stored_art(&kept, &[], doc.color_mode, "the type draws nothing", cmd)?;
     Ok(LibraryText { name, data: art.data, thumbnail: art.thumbnail })
 }
 
