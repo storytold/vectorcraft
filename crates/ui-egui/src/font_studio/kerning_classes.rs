@@ -130,6 +130,7 @@ fn pair_fields(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) 
         // A class that was removed leaves the choice.
         let current = picked.take().filter(|name| side.iter().any(|class| class.name == *name)).unwrap_or(first);
         let entries: Vec<_> = side.iter().map(|class| Entry::new(class.name.clone(), class.name.clone())).collect();
+        Text::new(caption).show(ui);
         let select = fitted_select(ui, Select::new(caption, Bind::given(current.clone()), &entries));
         *picked = Some(select.show(ui).events.committed().cloned().unwrap_or(current));
     }
