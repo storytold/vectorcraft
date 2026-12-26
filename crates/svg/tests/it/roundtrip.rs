@@ -618,6 +618,34 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     assert!(!stopped.contains("<textPath"), "{stopped}");
 }
 
+/// A `<textPath>` writes a paragraph break as a space, for which type on a path leaves no room, so
+/// type of two paragraphs once round a closed path is outlined, with an end bracket or without one.
+/// A break that ends the text moves a centered or right-aligned line only.
+#[test]
+fn text_of_two_paragraphs_once_round_a_closed_path_is_outlined() {
+    use vectorcraft_doc::Justify;
+    for (text, justify, live) in [
+        ("To Go", Justify::Left, true),
+        ("To\n", Justify::Left, true),
+        ("To\nGo", Justify::Left, false),
+        ("To Go", Justify::Center, true),
+        ("To\n", Justify::Center, false),
+        ("To\n", Justify::Right, false),
+    ] {
+        for end in [None, Some(0.0), Some(1.0)] {
+            let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
+            t.para.justify = justify;
+            t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: 0.0, end };
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let (svg, warnings) =
+                vectorcraft_svg::export_with_report(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{text:?} {end:?}: {svg}");
+            assert!(live || svg.contains("<path"), "the glyphs are drawn, {end:?}: {svg}");
+            assert_eq!(warnings.iter().any(|w| w.contains("paragraph break")), !live, "{text:?} {end:?}: {warnings:?}");
+        }
+    }
+}
+
 /// Type once round a closed path with Character Rotation, or a Horizontal Scale unlike its Vertical
 /// Scale, is outlined with an end bracket as without one; Baseline Shift is the `<textPath>`'s `dy`.
 #[test]
@@ -636,6 +664,55 @@ fn character_styles_once_round_a_closed_path_keep_their_look() {
             let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
             assert_eq!(svg.contains("<textPath"), live, "{case}, {end:?}: {svg}");
             assert_eq!(svg.contains(" dy=\"-4\""), case == "shifted", "{case}, {end:?}: {svg}");
+        }
+    }
+}
+
+/// Type on a path with Optical kerning is outlined, as the layout works out the space between its
+/// characters: on an open path, and on a closed one with an end bracket or without one. A kerning
+/// value replaces the Optical kerning, and the type stays a `<textPath>`.
+#[test]
+fn text_on_a_path_with_optical_kerning_is_outlined() {
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((180.0, 100.0));
+    let open = PathData::from_bezpath(&line);
+    let closed = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    for (path, end) in [(&open, None), (&closed, None), (&closed, Some(0.0))] {
+        for (optical_kerning, kerning, live) in [(false, None, true), (true, None, false), (true, Some(0.0), true)] {
+            let case = format!("closed {}, end {end:?}, Optical {optical_kerning}, kerning {kerning:?}", path.is_closed());
+            let mut t = TextObject::point(Point::ZERO, "To", CharStyle { size: 14.0, optical_kerning, kerning, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: path.clone(), start: 0.0, end };
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let (svg, warnings) =
+                vectorcraft_svg::export_with_report(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{case}: {svg}");
+            assert_eq!(warnings.iter().any(|w| w.contains("Optical kerning")), !live, "{case}: {warnings:?}");
+        }
+    }
+}
+
+/// Type on a path whose characters advance by whole points, with System Layout on or Fractional
+/// Widths off, is outlined: the reader of a `<textPath>` sets the font's own widths. On an open path,
+/// and on a closed one with an end bracket or without one.
+#[test]
+fn text_on_a_path_with_whole_point_advances_is_outlined() {
+    let mut line = craft_geom::BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((180.0, 100.0));
+    let open = PathData::from_bezpath(&line);
+    let closed = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    for (path, end) in [(&open, None), (&closed, None), (&closed, Some(0.0))] {
+        for (system_layout, fractional_widths, live) in [(false, true, true), (true, true, false), (false, false, false)] {
+            let case = format!("closed {}, end {end:?}, System Layout {system_layout}, Fractional Widths {fractional_widths}", path.is_closed());
+            let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 13.0, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: path.clone(), start: 0.0, end };
+            (t.system_layout, t.fractional_widths) = (system_layout, fractional_widths);
+            let id = Document::new(200.0, 200.0).alloc_id();
+            let (svg, warnings) =
+                vectorcraft_svg::export_with_report(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+            assert_eq!(svg.contains("<textPath"), live, "{case}: {svg}");
+            assert_eq!(warnings.iter().any(|w| w.contains("System Layout on or Fractional Widths off")), !live, "{case}: {warnings:?}");
         }
     }
 }

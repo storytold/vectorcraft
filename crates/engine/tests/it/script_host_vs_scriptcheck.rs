@@ -518,9 +518,10 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
+         flowLinksHorizontally flowLinksHorizontally= \
          insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
+         rowGutter= spacing spacing= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
     ),
     ("TextRange.", "prototype"),
     (

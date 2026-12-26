@@ -1,10 +1,11 @@
 //! A text frame's layout in the script object model: its rows, columns and gutters,
-//! `opticalAlignment`, `antialias`, `startTValue`, `endTValue`, `anchor` and `matrix`.
+//! `flowLinksHorizontally`, `opticalAlignment`, `antialias`, `startTValue`, `endTValue`, `spacing`,
+//! `anchor` and `matrix`.
 
 use craft_geom::{ArcPath, CubicBez, Homography, ParamCurve};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{TextKind, TextObject};
+use vectorcraft_doc::{TextFlow, TextKind, TextObject};
 
 use crate::*;
 
@@ -131,6 +132,31 @@ fn area_type_reads_and_sets_its_rows_columns_and_gutters() {
     no_step(&mut s, &format!("{FRAME} t.rowCount = 3; t.columnCount = 2; t.rowGutter = 6.5; t.columnGutter = 24;"));
 }
 
+/// Scaled type can have gutters past the limit: each takes its own value back, and stays as it is
+/// when the other gutter or a count changes.
+#[test]
+fn a_gutter_past_the_limit_takes_its_own_value_back() {
+    for row_gutter in [Some(11_000.0), None] {
+        let rows = row_gutter.unwrap_or(12_000.0);
+        for (change, want) in
+            [("t.columnCount = 2;", [rows, 12_000.0]), ("t.columnGutter = 24;", [rows, 24.0]), ("t.rowGutter = 6;", [6.0, 12_000.0])]
+        {
+            let mut s = new_doc();
+            let id = area_type(&mut s, 10.0);
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+            (t.area.rows, t.area.gutter, t.area.row_gutter) = (2, 12_000.0, row_gutter);
+            let both = format!("{FRAME} vc.log([t.rowGutter, t.columnGutter]);");
+            assert_eq!(numbers(&mut s, &both), [rows, 12_000.0]);
+            no_step(&mut s, &format!("{FRAME} t.rowGutter = t.rowGutter; t.columnGutter = t.columnGutter;"));
+            refused(&mut s, &format!("{FRAME} t.rowGutter = 10500;"), "rowGutter must be 0 to 10000");
+            refused(&mut s, &format!("{FRAME} t.columnGutter = 10500;"), "columnGutter must be 0 to 10000");
+            one_step(&mut s, &format!("{FRAME} {change}"));
+            assert_eq!(numbers(&mut s, &both), want, "{change}");
+        }
+    }
+}
+
 #[test]
 fn area_members_refuse_bad_values_other_type_and_locked_frames() {
     let mut s = new_doc();
@@ -144,19 +170,47 @@ fn area_members_refuse_bad_values_other_type_and_locked_frames() {
         ("t.columnGutter = 10001;", "columnGutter must be 0 to 10000"),
         ("t.columnGutter = NaN;", "is not a finite number"),
         ("t.locked = true; t.rowCount = 2;", "Cannot edit TextFrame"),
+        ("t.flowLinksHorizontally = 1;", "flowLinksHorizontally must be true or false"),
+        ("t.flowLinksHorizontally = 'true';", "flowLinksHorizontally must be true or false"),
+        ("t.locked = true; t.flowLinksHorizontally = true;", "Cannot edit TextFrame"),
+        ("t.hidden = true; t.flowLinksHorizontally = true;", "Cannot edit TextFrame"),
         ("t.startTValue;", "TextFrame.startTValue is for type on a path only"),
         ("t.endTValue = 1;", "TextFrame.endTValue is for type on a path only"),
+        ("t.spacing;", "TextFrame.spacing is for type on a path only"),
+        ("t.spacing = 5;", "TextFrame.spacing is for type on a path only"),
         ("t.anchor;", "TextFrame.anchor is for point type only"),
         ("t.anchor = [0, 0];", "TextFrame.anchor is for point type only"),
     ] {
         refused(&mut s, &format!("{FRAME} {source}"), part);
     }
     point_type(&mut s, 0.0);
-    for name in ["rowCount", "columnCount", "rowGutter", "columnGutter"] {
+    for name in ["rowCount", "columnCount", "rowGutter", "columnGutter", "flowLinksHorizontally"] {
         let part = format!("TextFrame.{name} is for area type only");
         refused(&mut s, &format!("{FRAME} t.{name};"), &part);
         refused(&mut s, &format!("{FRAME} t.{name} = 2;"), &part);
     }
+    refused(&mut s, &format!("{FRAME} t.spacing;"), "TextFrame.spacing is for type on a path only");
+}
+
+#[test]
+fn flow_links_horizontally_sets_the_text_flow_of_the_frame_alone() {
+    let mut s = new_doc();
+    let (a, b) = (area_type(&mut s, 10.0), area_type(&mut s, 200.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.areaOptions", &json!({"ids": [b.0], "rows": 2, "columns": 3, "gutter": 7})).unwrap();
+    // The frame made last is the topmost.
+    let read = format!("{FRAME} vc.log(t.flowLinksHorizontally);");
+    assert_eq!(log(&mut s, &read), [json!(false)]);
+    no_step(&mut s, &format!("{FRAME} t.flowLinksHorizontally = false;"));
+    one_step(&mut s, &format!("{FRAME} t.flowLinksHorizontally = true;"));
+    assert_eq!(log(&mut s, &read), [json!(true)]);
+    let [first, second] = [a, b].map(|id| type_of(&s, id).area);
+    assert_eq!((first.flow, second.flow), (TextFlow::Columns, TextFlow::Rows));
+    assert_eq!((second.rows, second.columns, second.gutter), (2, 3, 7.0));
+    no_step(&mut s, &format!("{FRAME} t.flowLinksHorizontally = true;"));
+    one_step(&mut s, &format!("{FRAME} t.flowLinksHorizontally = false;"));
+    assert_eq!(type_of(&s, b).area.flow, TextFlow::Columns);
 }
 
 #[test]
@@ -234,6 +288,47 @@ fn t_values_place_the_ends_of_type_on_an_open_path_by_its_segments() {
         one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
         assert_eq!(places(&s, id), (0.0, None), "from {before}");
     }
+}
+
+#[test]
+fn spacing_reads_and_sets_the_spacing_of_type_on_a_path() {
+    let mut s = new_doc();
+    let id = path_type(&mut s, false);
+    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 0.25, "effect": "skew"})).unwrap();
+    let read = format!("{FRAME} vc.log([t.spacing]);");
+    assert_eq!(numbers(&mut s, &read), [0.0]);
+    no_step(&mut s, &format!("{FRAME} t.spacing = 0;"));
+    for to in [12.5, -1000.0, 1000.0] {
+        one_step(&mut s, &format!("{FRAME} t.spacing = {to};"));
+        assert_eq!(type_of(&s, id).path_spacing, to);
+        assert_eq!(numbers(&mut s, &read), [to]);
+        no_step(&mut s, &format!("{FRAME} t.spacing = {to}; t.spacing = t.spacing;"));
+    }
+    // The other options of the type stay as they are.
+    assert_eq!((places(&s, id), type_of(&s, id).path_effect.id()), ((0.25, None), "skew"));
+    for (source, part) in [
+        ("t.spacing = 1000.5;", "spacing must be -1000 to 1000"),
+        ("t.spacing = -1001;", "spacing must be -1000 to 1000"),
+        ("t.spacing = '7';", "spacing must be a finite number"),
+        ("t.spacing = NaN;", "is not a finite number"),
+        ("t.locked = true; t.spacing = 7;", "Cannot edit TextFrame"),
+        ("t.hidden = true; t.spacing = 7;", "Cannot edit TextFrame"),
+        ("t.flowLinksHorizontally;", "TextFrame.flowLinksHorizontally is for area type only"),
+    ] {
+        refused(&mut s, &format!("{FRAME} {source}"), part);
+    }
+}
+
+#[test]
+fn a_spacing_past_the_limit_takes_its_own_value_back() {
+    let mut s = new_doc();
+    let id = path_type(&mut s, false);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+    t.path_spacing = 1500.0;
+    assert_eq!(numbers(&mut s, &format!("{FRAME} vc.log([t.spacing]);")), [1500.0]);
+    no_step(&mut s, &format!("{FRAME} t.spacing = t.spacing;"));
+    refused(&mut s, &format!("{FRAME} t.spacing = 1400;"), "spacing must be -1000 to 1000");
 }
 
 /// A curve's T value is its own parameter, which is not the share of its length.
