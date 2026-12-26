@@ -33,10 +33,11 @@
 //! * **The own fill and stroke of type** over characters without paint are the fill and stroke of
 //!   the `<text>` where that draws the same picture: one solid fill, one plain solid stroke or one
 //!   of each. A see-through one alone is the element's `opacity`. One plain solid opaque stroke
-//!   under characters with solid fills is the text's stroke too, with `paint-order="stroke"`. They
-//!   open as the characters' paint, but for a stroke under the fill, which opens as the object's
-//!   own. Other fills and strokes, those of type that a reader would set differently and all of
-//!   them in SVG Tiny 1.2 are written on the glyph outlines, beside the text without them.
+//!   over or under characters with solid fills is the text's stroke too, with
+//!   `paint-order="stroke"` under them. They open as the characters' paint, but for a stroke under
+//!   the fill, which opens as the object's own. Other fills and strokes, those of type that a
+//!   reader would set differently and all of them in SVG Tiny 1.2 are written on the glyph
+//!   outlines, beside the text without them.
 //! * Live geometry effects are written as their result and raster effects (shadows, glows, blurs)
 //!   as SVG filters.
 //! * **Freeform gradients**, which SVG can't express, fill or stroke objects as an `<image>` of

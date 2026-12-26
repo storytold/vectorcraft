@@ -138,7 +138,12 @@ pub(crate) fn same_family(a: &str, b: &str) -> bool {
 /// takes for one family.
 pub(crate) fn folded_family(name: &str) -> impl Iterator<Item = char> {
     // Letters with several lowercase forms (`σ`, `ς`) and those written as two (`ß`) have one each this way.
-    name.chars().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase)
+    // The dotless `ı` is a letter apart from `i`, whose capital it shares.
+    name.chars().flat_map(|c| {
+        let (dotless, cased) = if c == 'ı' { (Some(c), None) } else { (None, Some(c)) };
+        let cased = cased.into_iter().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase);
+        dotless.into_iter().chain(cased)
+    })
 }
 
 impl FaceNames {
@@ -1102,7 +1107,10 @@ mod tests {
         for (a, b) in [("Uppertest Sans", "UPPERTEST sans"), ("ΟΔΟΣ", "οδος"), ("Straße", "STRASSE"), ("STRAẞE", "straße")] {
             assert!(same_family(a, b), "{a}, {b}");
         }
-        assert!(!same_family("Uppertest Sans", "Uppertest Sans 2") && !same_family("Cafe", "Café"));
+        for (a, b) in [("Uppertest Sans", "Uppertest Sans 2"), ("Cafe", "Café"), ("Itest", "ıtest"), ("itest", "ıtest")] {
+            assert!(!same_family(a, b), "{a}, {b}");
+        }
+        assert!(same_family("Kapı Sans", "KAPı sans"));
     }
 
     /// An embedded copy's own name goes before the names an installed copy of the face is found by.

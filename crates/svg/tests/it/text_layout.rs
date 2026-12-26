@@ -771,6 +771,49 @@ fn font_features_open_as_the_settings_they_were_written_from() {
     }
 }
 
+/// The ligature setting of a font that has its ligatures under `clig` alone is written as `clig`, and
+/// opens as the ligature setting of the type. Another font keeps its own ligatures without it.
+#[test]
+fn the_ligature_setting_of_a_font_with_only_clig_opens_again() {
+    // The pair kerning test font under a name of its own, its ligatures under `clig`.
+    let mut font = vectorcraft_text::test_fonts::pair_kerning_font().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [(b"liga".to_vec(), b"clig".to_vec()), (utf16("Pairtest"), utf16("Cligtest"))] {
+        while let Some(at) = font.windows(from.len()).position(|w| w == from) {
+            font[at..at + to.len()].copy_from_slice(&to);
+        }
+    }
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.style_face(&tracked("Cligtest Sans", 0.0)).unwrap();
+    assert!(face.has_substitution_feature(*b"clig") && !face.has_substitution_feature(*b"liga"));
+
+    let features = |svg: &str| the_text(&vectorcraft_svg::import(svg).unwrap()).runs[0].style.features.join(" ");
+    // Tracking and manual kerning open as one letter spacing.
+    for (tracking, kerning, clig, opened) in [(20.0, None, 1, ""), (0.0, Some(100.0), 1, "liga"), (100.0, Some(-100.0), 0, "-liga")] {
+        let svg = line_svg("fi", CharStyle { kerning, ..tracked("Cligtest Sans", tracking) });
+        assert!(svg.contains(&format!("font-feature-settings:&quot;clig&quot; {clig}")), "{tracking} {kerning:?}: {svg}");
+        assert_eq!(features(&svg), opened, "{tracking} {kerning:?}: {svg}");
+    }
+    for (family, settings, opened) in [
+        ("Cligtest Sans", "'clig' 0", "-liga"),
+        ("Cligtest Sans", "'clig' 0, 'liga' 0", "-liga"),
+        ("Cligtest Sans", "'clig' 0, 'liga' 1", "-liga"),
+        ("Cligtest Sans", "'clig' 1, 'liga' 0", ""),
+        ("Source Serif 4", "'clig' 0", ""),
+        ("Source Serif 4", "'clig' 0, 'liga' 1", ""),
+        ("Source Serif 4", "'clig' 1, 'liga' 0", "-liga"),
+        // Without the font, `liga` alone decides.
+        ("Missingclig Sans", "'clig' 0", ""),
+        ("Missingclig Sans", "'clig' 1, 'liga' 0", "-liga"),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text y="20" style="font-family: '{family}'; font-feature-settings: {settings}">fi</text></svg>"#
+        );
+        assert_eq!(features(&svg), opened, "{family}: {settings}");
+    }
+}
+
 /// Identically styled runs retain their own language, even when SVG export uses fewer spans.
 #[test]
 fn live_text_keeps_run_languages() {
