@@ -5809,7 +5809,7 @@ through `$`:
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
   a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
-  them to its paths.
+  them to its paths. It keeps its own opacity mask when the compound path has none.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -5966,7 +5966,8 @@ through `$`:
   gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint, fill rule,
   transparency (opacity, blend mode and opacity mask among it) and pixel alignment, as one does that
-  `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A pixel-aligned compound path snaps a path it takes to
+  `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A path with an opacity mask of its own keeps that mask
+  when the compound path has none. A pixel-aligned compound path snaps a path it takes to
   the pixel grid. `node.move` leaves the
   clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
   is released, and puts a row given index 0 there directly above the clipping path.
@@ -15125,7 +15126,8 @@ pattern or a symbol counts as the isolated object. Width edits also require the 
 For the Live Paint Bucket, this scope applies to painting existing faces and edges. Without a group,
 `livePaint.fill` can convert selected artwork outside isolation into a Live Paint group.
 `livePaint.make`, `livePaint.merge` and `livePaint.fill` move isolation to the Live Paint group when they put the
-isolated object among the group's hidden source paths.
+isolated object among the group's hidden source paths. When the group is outside the opacity mask, pattern or symbol
+being edited, isolation returns to that editing layer instead.
 When Knife cuts a compound member with a supported bounds-fitted gradient, it may update the enclosing compound's
 stored gradient fit to preserve its appearance. The pieces of an isolated compound member that meet in a hole another
 member makes stay joined, so a straight drag through that hole can leave the whole member uncut. Other parts of the drag
