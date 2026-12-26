@@ -4641,8 +4641,14 @@ fn one_piece(n: &Node) -> Node {
 /// ([`Node::separate_type_path`]).
 pub(crate) fn places_no_image(n: &Node) -> bool {
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-    n.type_path_shape().is_some_and(|frame| !frame.appearance.is_basic() || frame.appearance.items.iter().any(brushed))
-        || crate::has_solid(n)
+    n.type_path_shape().is_some_and(|frame| {
+        let a = &frame.appearance;
+        (!a.is_basic() || a.items.iter().any(brushed))
+            && (a.items.iter().any(crate::draws)
+                || crate::raster::paints_without_input(&a.effects)
+                || crate::has_crop_marks(&frame)
+                || has_painted_effects(&frame))
+    }) || crate::has_solid(n)
         || crate::has_revolve(n)
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
