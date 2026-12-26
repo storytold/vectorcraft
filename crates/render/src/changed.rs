@@ -153,6 +153,7 @@ impl crate::Renderer {
         self.rasterize_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.shown_kept = self.shown_bounds.len();
+        self.drawn_effects.retain(|_, e| e.0.strong_count() > 0);
     }
 
     /// The bytes of the art made to measure objects that this renderer holds to draw them

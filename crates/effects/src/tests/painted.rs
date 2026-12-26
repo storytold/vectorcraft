@@ -470,6 +470,46 @@ fn a_fills_painted_effect_without_a_document_is_incomplete_only_when_it_fails() 
     vectorcraft_plugins::registry::remove(before);
 }
 
+/// Without a document, a painting plug-in whose run takes more steps than are left for 3D geometry is not
+/// run to find out whether its pieces name a swatch: on a group, on a fill, and on each of the two fills
+/// of a piece that the effect before it returned.
+#[test]
+fn a_painted_effect_past_the_steps_left_is_not_run_for_its_swatches() {
+    let (id, before) = ("test.effects.stepsnodoc", "test.effects.stepsnodoc.before");
+    install_painting(id, &json!({"objects": "none"}));
+    let fill = |r: f32| serde_json::to_value(Paint::solid(Color::rgb(r, 0.0, 0.0))).unwrap();
+    install_painting(before, &json!({"objects": [{"path": square_at(0.0), "fills": [fill(1.0), fill(0.5)]}]}));
+    let plugin = |id: &str| visible(&format!("plugin.{id}"), json!({}));
+    let filled = |effects: Vec<Effect>| {
+        let mut n = Node::path(NodeId(2), square_at(0.0), green());
+        let row = n.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+        n.appearance.items[row].effects_mut().extend(effects);
+        n
+    };
+    // The steps of the run of the effect before it are taken first.
+    let one = vectorcraft_three_d::geometry_work();
+    assert!(crate::spend_painted_run(&square_at(0.0)));
+    let one = vectorcraft_three_d::geometry_work() - one;
+    for (what, n, left) in [
+        ("a group", grouped(vec![filled(vec![])], plugin(id)), 0),
+        ("a fill", filled(vec![plugin(id)]), 0),
+        ("two fills of a piece", filled(vec![plugin(before), plugin(id)]), one),
+    ] {
+        // A run that fails is listed by the document view it is made in.
+        let runs = |left: u64| {
+            let deferrals = vectorcraft_plugins::deferred::Deferrals::new();
+            let drawn = || deferrals.view(|| crate::try_whole_effects(|| reshape(None, &n, None).is_some()));
+            let drawn = vectorcraft_three_d::within_geometry_work(left, drawn);
+            assert_eq!(drawn, Err(crate::IncompleteEffect), "{what} with {left} steps");
+            deferrals.list().iter().any(|d| d.plugin.ends_with("stepsnodoc"))
+        };
+        assert!(runs(u64::MAX), "{what}");
+        assert!(!runs(left), "{what} with {left} steps");
+    }
+    vectorcraft_plugins::registry::remove(id);
+    vectorcraft_plugins::registry::remove(before);
+}
+
 /// In the art of a type object, the art that the effects of an inline graphic left nothing of stays one
 /// of the type's shapes, so Crop to the type crops to its other shapes.
 #[test]

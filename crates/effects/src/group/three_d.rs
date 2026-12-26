@@ -192,9 +192,10 @@ fn holds_measured_art(n: &Node) -> bool {
     n.extras().measured_by_last || n.children().into_iter().flatten().any(|c| holds_measured_art(c))
 }
 
-/// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group in it that its last member
-/// measures measured by that member.
-pub(crate) fn measured_bounds(n: &Node) -> Option<craft_geom::Rect> {
+/// The geometric bounds of `n`, its symbol instances measured by their art in `doc`
+/// ([`Node::geometric_bounds_in`]), with each group in it that its last member measures measured by that
+/// member.
+pub(crate) fn measured_bounds(doc: Option<&Document>, n: &Node) -> Option<craft_geom::Rect> {
     fn keep_last(n: &mut Node) {
         let marked = n.extras().measured_by_last;
         let Some(children) = n.children_mut() else { return };
@@ -206,11 +207,11 @@ pub(crate) fn measured_bounds(n: &Node) -> Option<craft_geom::Rect> {
         }
     }
     if !holds_measured_art(n) {
-        return n.geometric_bounds();
+        return n.geometric_bounds_in(doc);
     }
     let mut art = n.clone();
     keep_last(&mut art);
-    art.geometric_bounds()
+    art.geometric_bounds_in(doc)
 }
 
 /// [`super::evaluate_container`] of `n` with the 3D effects of its members left on them, unprojected: each
@@ -265,7 +266,8 @@ pub(super) fn note_members_left() {
 /// Do the geometry effects of `n`, or of a group or layer around it, reshape the 3D art of the members of
 /// `n`? Not for an object other than a group or layer, a compound shape, a group or layer with a
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
-/// members, not their faces), and one with crop marks, a Vector Halftone or a 3D effect of its own.
+/// members, not their faces), and one with crop marks around its whole art, a Vector Halftone or a 3D
+/// effect of its own.
 pub fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
@@ -274,9 +276,10 @@ fn has_three_d(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
-/// Does `n` have crop marks or a Vector Halftone, which take its 3D art as their object?
+/// Does `n` have crop marks around its whole art ([`crate::has_outer_crop_marks`]) or a Vector Halftone,
+/// which take its 3D art as their object? Marks that its copies carry are made with the copies.
 fn is_marked(n: &Node) -> bool {
-    crate::has_crop_marks(n) || crate::addons::halftone::has_halftone(n)
+    crate::has_outer_crop_marks(n) || crate::addons::halftone::has_halftone(n)
 }
 
 /// The members of `n` that its effects reshape: without its clipping path, and without the source art of

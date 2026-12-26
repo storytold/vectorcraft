@@ -318,7 +318,7 @@ pub(in crate::ai_editing) fn marked_objects(source: &Document, baked: &Document)
     source.walk(|n| {
         let grouped = match &n.kind {
             NodeKind::Text(_) => !threaded.contains(&n.id),
-            _ => vectorcraft_effects::has_crop_marks(n),
+            _ => vectorcraft_effects::has_outer_crop_marks(n),
         };
         if grouped && bindings.contains_key(&n.id) {
             marked.insert(n.id, n);

@@ -5,6 +5,7 @@ use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::node::ClipHooks;
 use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
+use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -779,7 +780,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
         && let Some(e) =
             crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
     {
-        return Some(e);
+        // The crop marks that its copies carry clip nothing.
+        return Some(crate::without_carried_marks(&e).into_owned());
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
@@ -795,7 +797,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
     if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects_on_art();
-        if let Some(mut e) = crate::group::evaluate_container(None, &o) {
+        if let Some(e) = crate::group::evaluate_container(None, &o) {
+            // As above, the crop marks that its copies carry clip nothing.
+            let mut e = crate::without_carried_marks(&e).into_owned();
             if let Some(h) = cur.projection() {
                 crate::reshape::project_leaves(&mut e, &h, None);
             }
@@ -1221,16 +1225,23 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     let shapes = if first == second { first } else { shapes };
     let paths: Vec<(PathData, FillRule)> = shapes.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-    // Shapes too many to unite, such as a thousand copies, clip as the subpaths of one path.
-    match craft_pathops::try_unite_all(&refs) {
-        Ok(united) => united.to_bezpath(),
-        Err(_) => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
+    let areas: Vec<&PathData> = paths.iter().map(|(p, _)| p).collect();
+    let united = spend_union_work(&areas).then(|| craft_pathops::try_unite_all(&refs));
+    // Shapes too many to unite, such as a thousand copies, clip as the subpaths of one path. So do
+    // those whose union takes more steps than are left for 3D geometry.
+    match united {
+        Some(Ok(united)) => united.to_bezpath(),
+        _ => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
     }
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
+/// Empty when finding it takes more steps than are left for 3D geometry.
 fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
     let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
+    if !spend_boolean_work(paths.iter().map(|(p, _)| p)) {
+        return BezPath::new();
+    }
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
     craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
 }

@@ -1,11 +1,13 @@
+use std::borrow::Cow;
+
 use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::live::{EnvelopeKind, GradientMesh};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
-    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, RepeatKind, RepeatSpec, StrokeGradientMode, StrokeLayer,
-    Symbol,
+    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, PatternDef, PlacedDocument, RepeatKind, RepeatSpec,
+    StrokeGradientMode, StrokeLayer, Symbol,
 };
 
 use super::*;
@@ -1045,6 +1047,230 @@ fn clip_group(id: u64, clip: Rect, art: Node) -> Node {
     Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clipping_path(id + 1, clip)), Arc::new(art)], clip: true })
 }
 
+/// Twenty bars side by side in one path, each across the whole of a square of 80 pt: upright ones or
+/// lying ones. A path of each together has 20 × 20 crossings of bars, each of four pairs of sides.
+fn bars(id: u64, upright: bool) -> Node {
+    let bar = |i: i32| {
+        let (from, to) = (f64::from(i) * 4.0 + 1.0, f64::from(i) * 4.0 + 3.0);
+        let r = if upright { Rect::new(from, 0.0, to, 80.0) } else { Rect::new(0.0, from, 80.0, to) };
+        shapes::rectangle(r).subpaths
+    };
+    let path = PathData::new((0..20).flat_map(bar).collect());
+    Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0))
+}
+
+/// The steps that the pairs of sides in the crossings of upright and lying [`bars`] count as.
+const CROSSINGS: u64 = 20 * 20 * 4 * 64;
+
+/// What `build` gives, and the steps of 3D geometry it counts.
+fn counted<T>(build: impl FnOnce() -> T) -> (T, u64) {
+    let before = vectorcraft_three_d::geometry_work();
+    let built = build();
+    (built, vectorcraft_three_d::geometry_work() - before)
+}
+
+/// Cutting a clipping group's art to its clipping path counts the sides that may cross, before the
+/// cut: art and a clipping path of many segments take more steps than plain ones, and art whose cut
+/// takes more than are left is refused.
+#[test]
+fn a_clipping_group_counts_the_cuts_of_its_art_before_they_are_made() {
+    let d = document();
+    let group = |clip: Node| Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bars(12, false))], clip: true });
+    let grid = group(bars(11, true));
+    let (cut, steps) = counted(|| resolve(Some(&d), &grid, "Extrude").map(Cow::into_owned));
+    assert!(cut.is_ok());
+    assert!(steps >= CROSSINGS, "{steps}");
+    let few = counted(|| resolve(Some(&d), &group(clipping_path(11, Rect::new(-1.0, -1.0, 81.0, 81.0))), "Extrude").is_ok());
+    assert!(few.0 && few.1 < steps / 4, "a plain clipping path: {} of {steps}", few.1);
+    let limited = vectorcraft_three_d::within_geometry_work(CROSSINGS - 1, || resolve(Some(&d), &grid, "Extrude").map(Cow::into_owned));
+    assert!(limited.is_err_and(|e| e.contains("too many objects")));
+}
+
+/// A clipping path of several shapes counts their union before it is made, and an image cut to a
+/// clipping path counts the cut.
+#[test]
+fn a_clipping_path_counts_the_union_of_its_shapes_and_the_cut_of_an_image() {
+    let mask = Node::group(NodeId(11), vec![Arc::new(bars(13, true)), Arc::new(bars(14, false))]);
+    let (outline, steps) = counted(|| crate::clip_outline(&mask));
+    assert!(outline.is_some());
+    assert!(steps >= CROSSINGS, "{steps}");
+    // Past the limit the shapes are not united: every bar keeps its own outline.
+    let (kept, _) = vectorcraft_three_d::within_geometry_work(1, || crate::clip_outline(&mask)).unwrap();
+    assert_eq!(PathData::from_bezpath(&kept).subpaths.len(), 40);
+
+    // An image outside a clipping path's shape, within its bounds, is cut to find that.
+    let corner = PathData::single(craft_geom::SubPath::polyline(&[Point::new(-60.0, -60.0), Point::new(60.0, -60.0), Point::new(-60.0, 60.0)], true));
+    let mut clip = clipping_path(16, Rect::ZERO);
+    if let NodeKind::Path { path, .. } = &mut clip.kind {
+        *path = corner;
+    }
+    let mut photo = image(17);
+    if let NodeKind::Image(i) = &mut photo.kind {
+        i.xf = Affine::translate((45.0, 45.0));
+    }
+    let art = |children: Vec<Node>| Node::new(NodeId(10), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: true });
+    let shape = rect(12, -50.0, -50.0, -40.0, -40.0, 0.0);
+    let with_image = art(vec![clip.clone(), photo, shape.clone()]);
+    let without = art(vec![clip, shape]);
+    let d = document();
+    let ((image_left_out, more), (plain, fewer)) =
+        (counted(|| resolve(Some(&d), &with_image, "Extrude").is_ok()), counted(|| resolve(Some(&d), &without, "Extrude").is_ok()));
+    assert!(image_left_out && plain);
+    // The image counts as an object listed and one cut, 32 steps each; its frame and the clipping
+    // path have seven segments of 8 steps, and each has its own corners as pairs of 64.
+    assert!(more >= fewer + 2 * 32 + 7 * 8 + 7 * 64, "{more} {fewer}");
+}
+
+/// The copies of a repeat, and the art of a symbol instance with its opacity masks, count their
+/// anchors.
+#[test]
+fn copies_of_art_count_their_anchors() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars(0, true)) });
+    let (placed, steps) = counted(|| resolve(Some(&d), &instance(30, "Bars", Affine::IDENTITY), "Extrude").is_ok());
+    assert!(placed && steps >= 80 * 16, "{steps}");
+    // The art of a linked opacity mask, and of a linked mask on that art, is placed with the symbol's.
+    // An unlinked mask's art is shared and counts nothing.
+    let mut masked = |name: &str, linked: bool| {
+        let mask = |art: Node| {
+            let mut m = vectorcraft_doc::OpacityMask::new(art, true);
+            m.linked = linked;
+            Some(Box::new(m))
+        };
+        let (mut art, mut inner) = (bars(0, true), bars(0, false));
+        inner.extras_mut().mask = mask(bars(0, true));
+        art.extras_mut().mask = mask(inner);
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        counted(|| resolve(Some(&d), &instance(31, name, Affine::IDENTITY), "Extrude").is_ok())
+    };
+    let (placed, linked) = masked("Linked", true);
+    assert!(placed && linked >= steps + 2 * 80 * 16, "{linked} {steps}");
+    assert_eq!(masked("Unlinked", false), (true, steps));
+    let n = repeat(RepeatSpec::grid(vec![Arc::new(bars(21, true))], 10.0, 10.0));
+    let (resolved, steps) = counted(|| resolve(Some(&d), &n, "Extrude").map(Cow::into_owned));
+    let mut copies = 0u64;
+    resolved.unwrap().walk(&mut |c| copies += u64::from(c.path_data().is_some()));
+    assert!(copies >= 2, "{copies}");
+    // Eighty anchors each, of 16 steps.
+    assert!(steps >= copies * 80 * 16, "{steps} for {copies} copies");
+    // Each copy of a repeat holds the art of an unlinked mask too.
+    let mut source = bars(21, true);
+    let mut mask = vectorcraft_doc::OpacityMask::new(bars(22, false), true);
+    mask.linked = false;
+    source.extras_mut().mask = Some(Box::new(mask));
+    let n = repeat(RepeatSpec::grid(vec![Arc::new(source)], 10.0, 10.0));
+    let (resolved, masked) = counted(|| resolve(Some(&d), &n, "Extrude").is_ok());
+    assert!(resolved && masked >= 2 * copies * 80 * 16, "{masked} for {copies} masked copies, {steps} without masks");
+}
+
+/// A gradient path that crosses a symbol's 9-slice guides is placed once in each cell, and the art of
+/// a linked opacity mask is placed with each copy: every copy counts its anchors. The copies share an
+/// unlinked mask's art, which counts nothing.
+#[test]
+fn the_copies_in_9_slice_cells_count_the_anchors_of_their_masks() {
+    let mut d = document();
+    let mut sliced = |name: &str, linked: bool| {
+        let mut art = bars(0, true);
+        art.appearance = Appearance::basic(gradient(), Paint::None, 0.0).into();
+        let mut mask = vectorcraft_doc::OpacityMask::new(bars(0, false), true);
+        mask.linked = linked;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+        counted(|| resolve(Some(&d), &instance(31, name, Affine::scale(2.0)), "Extrude").is_ok())
+    };
+    let ((placed, linked), (shared, unlinked)) = (sliced("Linked", true), sliced("Unlinked", false));
+    assert!(placed && shared);
+    // Nine cells, with the 80 anchors of the mask in each, of 16 steps.
+    assert_eq!(linked - unlinked, 9 * 80 * 16, "{linked} {unlinked}");
+}
+
+/// The copies a Transform effect makes before a 3D effect count their anchors, whether they are one
+/// outline or, painted with a gradient, a shape each. Past the steps left no copies are made.
+#[test]
+fn the_copies_before_a_3d_effect_count_their_anchors() {
+    let copies = [crate::new_effect("distort.transform", &json!({"moveH": 100.0, "copies": 2})).unwrap()];
+    let shapes = |paint: Paint| {
+        let mut n = bars(20, true);
+        n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        let path = n.path_data().unwrap().clone();
+        let shapes = solid_shapes(&n, (path, FillRule::NonZero), n.appearance.items.to_vec(), &copies, (crate::REVOLVE, &json!({})));
+        shapes.iter().map(|s| s.path.anchor_count()).collect::<Vec<_>>()
+    };
+    // Eighty anchors each, of 16 steps.
+    let ((apart, steps), (one, outline)) = (counted(|| shapes(red_to_blue())), counted(|| shapes(Paint::solid(Color::BLACK))));
+    assert_eq!((apart, one), (vec![80; 3], vec![3 * 80]));
+    assert!(steps >= 3 * 80 * 16 && outline >= 3 * 80 * 16, "{steps} {outline}");
+    let limited = vectorcraft_three_d::within_geometry_work(3 * 80 * 16 - 1, || shapes(red_to_blue()));
+    assert_eq!(limited, [80]);
+}
+
+/// The whole art that the gradient of a cut piece follows counts its steps before an effect moves it with
+/// the piece. Past the steps left the gradient has no place.
+#[test]
+fn the_whole_art_of_a_cut_piece_counts_its_anchors_when_it_moves() {
+    let moved = [crate::new_effect("distort.transform", &json!({"moveH": 100.0})).unwrap()];
+    let whole = |art: Option<Node>| {
+        let mut n = rect(1, 0.0, 0.0, 10.0, 10.0, 0.0);
+        n.extras_mut().gradient_art = art.map(Arc::new);
+        let path = n.path_data().unwrap().clone();
+        let mut shapes = vec![carried::profile_of(&n, path, FillRule::NonZero, n.appearance.items.to_vec())];
+        carried::reshape(&moved, &mut shapes, &GeomContext::of(&n), carried::Room { most: 0, drawn: carried::Drawn::Every });
+        shapes[0].whole.as_ref().and_then(|w| w.geometric_bounds()).map(|b| b.x0)
+    };
+    let ((none, piece), (at, all)) = (counted(|| whole(None)), counted(|| whole(Some(bars(20, true)))));
+    assert_eq!((none, at), (None, Some(101.0)));
+    // The art is one object of 32 steps, with eighty anchors of 16.
+    assert_eq!(all - piece, 32 + 80 * 16);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(all - 1, || whole(Some(bars(20, true)))), None);
+}
+
+/// The type path that a gradient fits counts its anchors when an effect reshapes it, those read and those
+/// made, and once for the shape itself and each copy that a Transform effect makes of it.
+#[test]
+fn the_type_path_that_a_gradient_fits_counts_its_anchors() {
+    let steps_of = |params: Value, frame: Option<PathData>| {
+        let effects = [crate::new_effect("distort.transform", &params).unwrap()];
+        let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+        let fit = frame.as_ref().and_then(PathData::bounds);
+        let letters = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let mut made = vec![Profile { fit, frame, ..Profile::new(letters, FillRule::NonZero, fill) }];
+        let room = carried::Room { most: carried::MAX_APART, drawn: carried::Drawn::Every };
+        let ((), steps) = counted(|| {
+            carried::reshape(&effects, &mut made, &GeomContext::default(), room);
+        });
+        (made.len(), steps)
+    };
+    let frame = bars(20, true).path_data().cloned();
+    // Eighty anchors, of 16 steps each time.
+    for (params, shapes, times) in [(json!({"moveH": 50.0}), 1, 2), (json!({"moveH": 100.0, "copies": 2}), 3, 3)] {
+        let ((plain, without), (framed, with)) = (steps_of(params.clone(), None), steps_of(params, frame.clone()));
+        assert_eq!((plain, framed), (shapes, shapes));
+        assert_eq!(with - without, times * 80 * 16, "{shapes} shapes");
+    }
+    // The copies of the path share the two million anchors of geometry effects with the letters: past them
+    // the copies are one shape.
+    let squares = (0..8000).flat_map(|i| shapes::rectangle(Rect::new(f64::from(i) * 2.0, 0.0, f64::from(i) * 2.0 + 1.0, 1.0)).subpaths);
+    let large = PathData::new(squares.collect());
+    let copies = json!({"moveH": 10.0, "copies": 62});
+    assert_eq!(steps_of(copies.clone(), None).0, 63);
+    assert_eq!(steps_of(copies, Some(large)).0, 1);
+}
+
+/// A gradient mesh counts the quads its patches are cut into before they are cut, however few pieces
+/// they make, and is refused when they are more than are left.
+#[test]
+fn a_gradient_mesh_counts_its_quads_before_its_pieces_are_made() {
+    let d = document();
+    let plain = mesh(20, 1, 2, |_| 0.5);
+    // Two patches of 8 × 8 quads, of 32 steps each.
+    let quads = 2 * 64 * 32;
+    let (built, steps) = counted(|| resolve(Some(&d), &plain, "Extrude").is_ok());
+    assert!(built && steps > quads, "{steps}");
+    let limited = vectorcraft_three_d::within_geometry_work(quads - 1, || resolve(Some(&d), &plain, "Extrude").map(Cow::into_owned));
+    assert!(limited.is_err_and(|e| e.contains("too many objects")));
+}
+
 fn blend(id: u64, steps: u32) -> Node {
     let keys = vec![Arc::new(rect(id + 1, 100.0, 100.0, 140.0, 140.0, 0.0)), Arc::new(rect(id + 2, 300.0, 120.0, 360.0, 180.0, 0.0))];
     let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() };
@@ -1341,27 +1567,53 @@ fn intertwine(id: u64) -> Node {
     Node::new(NodeId(id), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(rect(id + 2, 120.0, 110.0, 160.0, 140.0, 0.0))] })
 }
 
-/// A placed document that shows a rectangle.
-fn placed_document(id: u64) -> Node {
-    let placed = vectorcraft_doc::PlacedDocument {
-        link: vectorcraft_doc::LinkInfo::new("/art/solid-source.vectorcraft"),
-        key: "solid-source".into(),
+/// An envelope that bends `content` into an arc.
+fn arc(id: u64, content: Vec<Node>) -> Node {
+    let kind = NodeKind::Envelope {
+        content: content.into_iter().map(Arc::new).collect(),
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    Node::new(NodeId(id), kind)
+}
+
+/// The object that shows the file `key`, 40 by 30 pt, with its top left corner at (100, 100).
+fn placement(key: &str) -> PlacedDocument {
+    PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new(format!("/art/{key}.vectorcraft")),
+        key: key.into(),
         bounding: false,
         page_box: Default::default(),
         width: 40.0,
         height: 30.0,
-        xf: Affine::IDENTITY,
+        xf: Affine::translate((100.0, 100.0)),
         placement: Default::default(),
-    };
-    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]), Rect::new(0.0, 0.0, 40.0, 30.0));
-    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
-    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed)))
+    }
+}
+
+/// Placed document `p` as an object of `d`, with its file read already: `file` with the resources
+/// and `art` in the coordinates of its 40 by 30 pt artboard.
+fn place(d: &mut Document, p: &PlacedDocument, id: u64, (file, art): (Document, Node)) -> Node {
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", p.key.as_bytes().to_vec());
+    vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 30.0)));
+    d.images.insert(p.key.clone(), blob);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p.clone())))
+}
+
+/// A placed document that shows a rectangle, read already.
+fn placed_document(id: u64, key: &str) -> Node {
+    let art = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]);
+    place(&mut document(), &placement(key), id, (Document::new(0.0, 0.0), art))
 }
 
 /// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
 /// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
-/// one of them graded, and an Intertwine with a raised part.
-fn live_sources() -> Vec<(&'static str, Node)> {
+/// one of them graded, an Intertwine with a raised part and a placed document that shows a rectangle,
+/// read already under `key`.
+fn live_sources(key: &str) -> Vec<(&'static str, Node)> {
     let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
     let repeater = |clipped: bool, effects: Vec<Effect>| {
         let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
@@ -1390,6 +1642,7 @@ fn live_sources() -> Vec<(&'static str, Node)> {
         ("envelope", Node::new(NodeId(20), envelope)),
         ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
         ("Intertwine", intertwine(20)),
+        ("placed document", placed_document(20, key)),
     ]
 }
 
@@ -1407,13 +1660,13 @@ fn faces(n: &Node) -> Vec<Rect> {
     out
 }
 
-/// Every 3D effect draws an envelope, a Repeat, a gradient mesh or an Intertwine as it draws the group
-/// Expand makes of it (a clipping group for a clipped Repeater), the faces and their order included,
-/// alone and in a group.
+/// Every 3D effect draws an envelope, a Repeat, a gradient mesh, an Intertwine or a placed document as
+/// it draws the group Expand makes of it (a clipping group for a clipped Repeater), the faces and their
+/// order included, alone and in a group.
 #[test]
 fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
     let d = document();
-    for (what, live) in live_sources() {
+    for (what, live) in live_sources("solid-live-source") {
         let expanded = crate::expanded_live_group(Some(&d), &live);
         assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
         assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
@@ -1537,25 +1790,243 @@ fn an_intertwine_past_the_work_limit_is_refused_before_its_members_are_copied() 
     assert!(solid_art_in(Some(&d), &n).is_none());
 }
 
-/// A placed document draws flat with a 3D effect: the refusal names it, alone, in a group and in an
-/// Intertwine.
+/// The names of the patterns that paint the shapes in `n`.
+fn patterns(n: &Node) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    n.walk(&mut |c| {
+        out.extend(c.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    out
+}
+
+/// The faces of `n`, an object of `d` with no 3D effect, turned to the viewer.
+fn front_faces(d: &Document, n: &Node) -> Vec<Rect> {
+    let n = with(n.clone(), ROTATE, front());
+    assert_eq!(validate_three_d_in(Some(d), &n, ROTATE, &json!({})), Ok(()));
+    faces(&solid_art_in(Some(d), &n).unwrap())
+}
+
+/// `drawn` holds the boxes `expected` and no others, in any order.
+fn assert_faces(drawn: &[Rect], expected: &[Rect], what: &str) {
+    assert_eq!(drawn.len(), expected.len(), "{what}: {drawn:?}");
+    let mut left = drawn.to_vec();
+    for b in expected {
+        let at = left.iter().position(|a| close(*a, *b, 0.1));
+        left.remove(at.unwrap_or_else(|| panic!("{what}: no face at {b:?}: {drawn:?}")));
+    }
+}
+
+/// The solids of a placed document use the symbols and patterns of its file, also where the document
+/// it is placed in has others of the same names, and the art after it uses the document's again. The
+/// document commands build from holds the pattern its faces name.
 #[test]
-fn a_placed_document_is_refused_by_name() {
-    let d = document();
-    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed_document(42))]);
-    let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed_document(42))] });
-    for id in TYPES {
-        for (n, message) in [
-            (placed_document(42), "a placed document: expand it first"),
-            (group.clone(), "release or expand its placed documents first"),
-            (woven.clone(), "release or expand its placed documents first"),
-        ] {
-            let n = with(n, id, json!({}));
+fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
+    let tile = |side: f64| PatternDef { tile: Rect::new(0.0, 0.0, side, side), ..PatternDef::new("Tile", vec![]) };
+    let tiled = |id: u64, r: Rect| {
+        let fill = vectorcraft_doc::pattern::pattern_paint("Tile");
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut d = document();
+    d.patterns.push(tile(50.0));
+    let mut file = Document::new(40.0, 30.0);
+    file.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(rect(0, 0.0, 0.0, 10.0, 20.0, 0.0)) });
+    file.patterns.push(tile(5.0));
+    let shown = Node::group(NodeId(0), vec![Arc::new(instance(0, "Box", Affine::IDENTITY)), tiled(0, Rect::new(20.0, 0.0, 40.0, 30.0))]);
+    let p = placement("solid-same-names");
+    let placed = place(&mut d, &p, 20, (file, shown));
+
+    let (own, other) = (Rect::new(100.0, 100.0, 110.0, 120.0), Rect::new(120.0, 100.0, 140.0, 130.0));
+    assert_faces(&front_faces(&d, &placed), &[own, other], "alone");
+    let after = instance(30, "Box", Affine::translate((500.0, 0.0)));
+    let group = Node::group(NodeId(40), vec![Arc::new(placed.clone()), Arc::new(after.clone())]);
+    let expected = [vec![own, other], front_faces(&d, &after)].concat();
+    assert_faces(&front_faces(&d, &group), &expected, "before an instance of the document's symbol");
+
+    let n = with(placed, EXTRUDE, json!({}));
+    let within = three_d_document(&d, [&n]);
+    let named = patterns(&solid_art_in(Some(&within), &n).unwrap());
+    assert_eq!(named.iter().map(String::as_str).collect::<Vec<_>>(), ["placed:solid-same-names/Tile"]);
+    assert_eq!(within.pattern("placed:solid-same-names/Tile").map(|p| p.tile.width()), Some(5.0), "the pattern of the file");
+    assert!(d.pattern("placed:solid-same-names/Tile").is_none(), "the document keeps its own patterns only");
+}
+
+/// A file placed in a placed file, and one in the art of a symbol of a placed file, build the solids
+/// of their art.
+#[test]
+fn the_files_placed_in_a_placed_file_build_solids() {
+    for (key, in_symbol) in [("solid-outer", false), ("solid-outer-symbol", true)] {
+        let mut d = document();
+        let mut inner = placement("solid-inner");
+        inner.xf = Affine::scale(0.5);
+        let mut file = Document::new(40.0, 30.0);
+        // Read under the name it has in the document that shows the outer file.
+        let held = inner.within(&placement(key));
+        let small = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]);
+        place(&mut Document::new(0.0, 0.0), &held, 0, (Document::new(40.0, 30.0), small));
+        file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", held.key.as_bytes().to_vec()));
+        let inner = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner)));
+        let shown = if in_symbol {
+            file.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(inner) });
+            instance(0, "Box", Affine::IDENTITY)
+        } else {
+            inner
+        };
+        let art = Node::group(NodeId(0), vec![Arc::new(shown), Arc::new(rect(0, 30.0, 0.0, 40.0, 30.0, 0.0))]);
+        let placed = place(&mut d, &placement(key), 20, (file, art));
+        let expected = [Rect::new(100.0, 100.0, 120.0, 115.0), Rect::new(130.0, 100.0, 140.0, 130.0)];
+        assert_faces(&front_faces(&d, &placed), &expected, key);
+    }
+}
+
+/// Art that the crop of a placed document cuts builds the solid of the part inside it, at the size
+/// and place of the placement.
+#[test]
+fn a_cropped_placed_documents_solids_stay_inside_the_crop() {
+    let mut d = document();
+    let clip = clip_group(0, Rect::new(0.0, 0.0, 40.0, 30.0), rect(0, 20.0, -50.0, 90.0, 10.0, 0.0));
+    let mut p = placement("solid-cropped");
+    p.xf = Affine::translate((100.0, 100.0)) * Affine::scale(2.0);
+    let placed = place(&mut d, &p, 20, (Document::new(40.0, 30.0), clip));
+    assert_faces(&front_faces(&d, &placed), &[Rect::new(140.0, 100.0, 180.0, 120.0)], "cropped");
+}
+
+/// A placed document whose art holds more objects than the work limit is refused before any of the art
+/// is copied, and so is one placed in another file.
+#[test]
+fn a_placed_document_past_the_work_limit_is_refused_before_its_art_is_copied() {
+    let mut d = document();
+    let row = Arc::new(Node::group(NodeId(0), (0..512).map(|_| Arc::new(rect(0, 0.0, 0.0, 10.0, 10.0, 0.0))).collect()));
+    let full = Node::group(NodeId(0), vec![row; source::MAX_WORK / 512]);
+    assert!(full.count_with_masks() > source::MAX_WORK);
+    let outer = placement("solid-past-limit-outer");
+    let inner = placement("solid-past-limit-inner");
+    place(&mut Document::new(0.0, 0.0), &inner.within(&outer), 0, (Document::new(40.0, 30.0), full.clone()));
+    let mut file = Document::new(40.0, 30.0);
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    let holds = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner))))]);
+    let nested = place(&mut d, &outer, 21, (file, holds));
+    let alone = place(&mut d, &placement("solid-past-limit"), 20, (Document::new(40.0, 30.0), full));
+    // The nested file is reached through the outer placed document, the two objects of its art
+    // evaluated and listed, and the inner placed document.
+    for (what, placed, most) in [("alone", alone, 1), ("in another file", nested, 8)] {
+        for id in TYPES {
+            let n = with(placed.clone(), id, json!({}));
             let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
-            assert!(err.contains(message), "{id}: {err}");
-            assert!(art(&d, &n, id).is_none(), "{id}");
+            assert!(err.contains("hold too many objects"), "{id}, {what}: {err}");
+            let work = source::WORK.with(std::cell::Cell::get);
+            assert!(work <= most, "{id}, {what}: {work}");
+            assert!(art(&d, &n, id).is_none(), "{id}, {what}");
         }
     }
+}
+
+/// A placed document whose art holds an image is refused with that file and Image Trace named, also
+/// when another placed file shows it, and one whose file isn't read with the file named, alone, in a
+/// group and in an Intertwine. Each draws as without the effect.
+#[test]
+fn a_placed_document_with_an_image_or_no_file_is_refused_by_name() {
+    let mut d = document();
+    let pictured = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(image(0))]);
+    let (outer, inner) = (placement("solid-image-outer"), placement("solid-image-inner"));
+    place(&mut document(), &inner.within(&outer), 0, (Document::new(40.0, 30.0), pictured.clone()));
+    let mut file = Document::new(40.0, 30.0);
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    let holds = plain_group(0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner)))]);
+    let nested = place(&mut d, &outer, 42, (file, holds));
+    let pictured = place(&mut d, &placement("solid-image"), 42, (Document::new(40.0, 30.0), pictured));
+    let missing = Node::new(NodeId(42), NodeKind::PlacedDocument(Box::new(placement("solid-missing"))));
+    let traced =
+        |file: &str| format!("an image in the placed document \"{file}.vectorcraft\": trace it first with Object › Image Trace › Make in that file.");
+    let cases = [
+        (pictured, traced("solid-image")),
+        (nested, traced("solid-image-inner")),
+        (missing, "the placed document \"solid-missing.vectorcraft\": its file isn't read".to_string()),
+    ];
+    for (placed, message) in &cases {
+        let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed.clone())]);
+        let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed.clone())] });
+        for id in TYPES {
+            for n in [placed, &group, &woven] {
+                let n = with(n.clone(), id, json!({}));
+                let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+                assert!(err.contains(message.as_str()), "{id}: {err}");
+                assert!(art(&d, &n, id).is_none(), "{id}");
+            }
+        }
+    }
+}
+
+/// An envelope around a placed document whose file isn't read, or is shown by its saved preview, is
+/// refused with the file named, also when a symbol, another placed file or a pattern whose tiles it
+/// bends shows the placed document. One that doesn't show in the bent art refuses nothing.
+#[test]
+fn a_placed_document_without_its_file_in_an_envelope_is_refused_by_name() {
+    let mut d = document();
+    let missing = |id: u64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placement("bent-missing"))));
+    let square = || rect(41, 100.0, 100.0, 140.0, 130.0, 0.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Missing".into(), art: Arc::new(missing(0)) });
+    let previewed = PlacedDocument { key: "bent-previewed".into(), ..placement("bent-missing") };
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/json", b"no file".to_vec());
+    blob.proxy = Some(Arc::new(png.into_inner()));
+    assert!(vectorcraft_doc::placed_document::read_saved_preview(&previewed, &blob).is_some_and(|read| read.is_preview()));
+    d.images.insert(previewed.key.clone(), blob);
+    let previewed = Node::new(NodeId(42), NodeKind::PlacedDocument(Box::new(previewed)));
+    let tiled = |name: &str| {
+        let fill = vectorcraft_doc::pattern::pattern_paint(name);
+        Node::path(NodeId(42), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 130.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let hidden = || Node { visible: false, ..missing(42) };
+    d.patterns.push(PatternDef::new("Shown", vec![Arc::new(square()), Arc::new(missing(0))]));
+    d.patterns.push(PatternDef::new("Hidden", vec![Arc::new(square()), Arc::new(hidden())]));
+    let outer = plain_group(0, vec![square(), missing(0)]);
+    let outer = place(&mut d, &placement("bent-outer"), 42, (Document::new(40.0, 30.0), outer));
+    let empty = place(&mut d, &placement("bent-empty"), 42, (Document::new(40.0, 30.0), plain_group(0, vec![])));
+    let clipped_by = |clip: Node| Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square())], clip: true });
+    let clip = rect(44, 200.0, 200.0, 220.0, 220.0, 0.0);
+    let outside = Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(missing(42))], clip: true });
+    let cases = [
+        ("a placed document", missing(42), true),
+        ("one in a group", plain_group(43, vec![missing(42)]), true),
+        ("one in an envelope", arc(43, vec![missing(42)]), true),
+        ("one in a symbol", instance(43, "Missing", Affine::IDENTITY), true),
+        ("one in a placed file", outer, true),
+        ("one shown by its preview", previewed, true),
+        ("one in the tiles of a pattern fill", tiled("Shown"), true),
+        ("one in the tiles of a clipping path", clipped_by(tiled("Shown")), true),
+        ("a hidden one", hidden(), false),
+        ("a hidden one in the tiles of a pattern fill", tiled("Hidden"), false),
+        ("one that clips", clipped_by(missing(42)), false),
+        ("one outside the clipping path around it", outside, true),
+        ("a file without art", empty, false),
+    ];
+    for (what, member, refused) in cases {
+        for id in [EXTRUDE, crate::REVOLVE] {
+            let mut n = with(arc(40, vec![square(), member.clone()]), id, json!({}));
+            if let NodeKind::Envelope { options, .. } = &mut n.kind {
+                (options.distort_appearance, options.distort_pattern_fills) = (true, true);
+            }
+            let result = validate_three_d_in(Some(&d), &n, id, &json!({}));
+            let named = result.as_ref().is_err_and(|e| e.contains("the placed document \"bent-missing.vectorcraft\": its file isn't read"));
+            assert_eq!((result.is_err(), named), (refused, refused), "{id}: {what}: {result:?}");
+            assert_eq!(art(&d, &n, id).is_none(), refused, "{id}: {what}");
+        }
+    }
+}
+
+/// Outline mode shows a placed document as its box crossed from corner to corner, which builds no
+/// solid.
+#[test]
+fn the_crossed_box_of_a_placed_document_builds_no_solid() {
+    let d = document();
+    let n = with(placed_document(20, "solid-crossed"), EXTRUDE, json!({}));
+    assert!(solid_art_in(Some(&d), &n).is_some());
+    let _crossed = vectorcraft_doc::placed_document::Crossed::set(true);
+    assert!(solid_art_in(Some(&d), &n).is_none());
 }
 
 /// An envelope around a Repeat of more copies, a blend of more steps, or a gradient mesh of more
@@ -1570,17 +2041,6 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
         (*r, *c) = (rows, cols);
         Node::new(NodeId(id), NodeKind::Repeat(spec))
     };
-    let envelope = |id: u64, content: Vec<Node>| {
-        let kind = NodeKind::Envelope {
-            content: content.into_iter().map(Arc::new).collect(),
-            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
-            frame: Box::new(Affine::IDENTITY),
-            options: Default::default(),
-            fidelity: 50.0,
-            editing: false,
-        };
-        Node::new(NodeId(id), kind)
-    };
     let square = || rect(21, 0.0, 0.0, 10.0, 10.0, 0.0);
     let many = || grid(22, square(), 70, 70);
     let keys = (0..6).map(|i| Arc::new(rect(31 + i, 100.0 * i as f64, 0.0, 100.0 * i as f64 + 40.0, 40.0, 0.0))).collect();
@@ -1589,7 +2049,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
     let cases = [
         ("a Repeat", many()),
         ("a Repeat in a group", Node::group(NodeId(23), vec![Arc::new(many())])),
-        ("a Repeat in an envelope", envelope(24, vec![many()])),
+        ("a Repeat in an envelope", arc(24, vec![many()])),
         ("a Repeat in a Repeat", grid(25, grid(22, square(), 40, 40), 1, 3)),
         ("a Repeat in an Intertwine", Node::new(NodeId(26), NodeKind::Intertwine { children: vec![Arc::new(many())] })),
         ("a blend", steps),
@@ -1597,7 +2057,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
         ("a Repeat of a gradient mesh", grid(25, mesh(27, 40, 40, |_| 0.5), 1, 3)),
     ];
     for (what, content) in cases {
-        let n = with(envelope(20, vec![content]), EXTRUDE, json!({}));
+        let n = with(arc(20, vec![content]), EXTRUDE, json!({}));
         let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
         assert!(err.contains("takes at most 4096 objects"), "{what}: {err}");
         assert_eq!(source::WORK.with(std::cell::Cell::get), 1, "{what}: only the envelope itself is visited");
@@ -1607,7 +2067,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
     let mut source = square();
     source.visible = false;
     for (what, content) in [("a hidden Repeat", hidden), ("a Repeat of a hidden object", grid(22, source, 70, 70))] {
-        let n = with(envelope(20, vec![square(), content]), EXTRUDE, json!({}));
+        let n = with(arc(20, vec![square(), content]), EXTRUDE, json!({}));
         assert_eq!(validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})), Ok(()), "{what}");
     }
 }
@@ -1669,7 +2129,7 @@ fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
         n.knockout = Knockout::On;
         crate::bake_appearance(Some(&d), &n).unwrap().knockout
     };
-    let mut sources = live_sources();
+    let mut sources = live_sources("solid-baked-source");
     sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
     let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
     for id in TYPES {
@@ -1893,6 +2353,55 @@ fn compound_shapes_combining_more_members_than_the_work_limit_are_refused() {
         let err = refused(&group(source::MAX_WORK / 1024)).unwrap_err();
         assert!(err.contains("hold too many objects") || err.contains("too complex to combine"), "{what}: {err}");
     }
+}
+
+/// The art of a symbol among the members of a compound shape counts its anchors when it is placed, as
+/// that of an instance outside one does.
+#[test]
+fn a_compound_shape_counts_the_anchors_of_the_symbols_it_places() {
+    let mut d = document();
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars(0, true)) });
+    let steps = |member: Node| {
+        let (built, steps) = counted(|| resolve(Some(&d), &painted_compound_shape(vec![member]), "Extrude").is_ok());
+        assert!(built);
+        steps
+    };
+    let (path, placed) = (steps(bars(1, true)), steps(instance(1, "Bars", Affine::IDENTITY)));
+    // Eighty anchors, of 16 steps each.
+    assert!(placed >= path + 80 * 16, "{placed} {path}");
+}
+
+/// The copies that 9-slice guides make of a symbol's art among the members of a compound shape count
+/// their anchors, with those of the linked opacity mask placed with each copy. The copies share an
+/// unlinked mask's art, which counts nothing.
+#[test]
+fn a_compound_shape_counts_the_copies_in_the_9_slice_cells_of_its_symbols() {
+    let mut d = document();
+    let mut add = |name: &str, linked: bool| {
+        let mut art = rect(0, 0.0, 0.0, 100.0, 100.0, 0.0);
+        art.appearance = Appearance::basic(gradient(), Paint::None, 0.0).into();
+        let mut mask = vectorcraft_doc::OpacityMask::new(bars(0, false), true);
+        mask.linked = linked;
+        art.extras_mut().mask = Some(Box::new(mask));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice(name, Some(vectorcraft_doc::SymbolNineSlice::default()));
+    };
+    add("Linked", true);
+    add("Unlinked", false);
+    let builds = |name: &str| {
+        let shape = painted_compound_shape(vec![instance(31, name, Affine::scale(2.0))]);
+        resolve(Some(&d), &shape, "Extrude").is_ok()
+    };
+    let ((placed, linked), (shared, unlinked)) = (counted(|| builds("Linked")), counted(|| builds("Unlinked")));
+    assert!(placed && shared);
+    // Nine cells, with the 80 anchors of the mask in each, of 16 steps.
+    let mask = 80 * 16;
+    assert_eq!(linked - unlinked, 9 * mask, "{linked} {unlinked}");
+    // Room for the mask of the symbol's own art is not enough for the one in each cell.
+    let within = |steps: u64, name: &str| vectorcraft_three_d::within_geometry_work(steps, || builds(name));
+    assert!(within(unlinked, "Unlinked"));
+    assert!(!within(unlinked + mask, "Linked"));
+    assert!(within(linked, "Linked"));
 }
 
 /// A 3D effect on a compound shape whose members can't be combined is refused with the reason: the

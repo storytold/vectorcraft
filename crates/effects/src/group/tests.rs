@@ -18,6 +18,28 @@ fn sq(id: u64, x: f64, color: Color) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0)))
 }
 
+/// A compound shape and a Pathfinder effect count the booleans on their members as steps of 3D
+/// geometry before they are made. When they are more than a check of a 3D effect has left, the shape
+/// has no area and the members stay as they are.
+#[test]
+fn pathfinder_operations_count_their_booleans() {
+    let steps = |build: &dyn Fn()| {
+        let before = vectorcraft_three_d::geometry_work();
+        build();
+        vectorcraft_three_d::geometry_work() - before
+    };
+    // Two squares side by side that overlap: ten pairs of sides or more, of 64 steps each.
+    let least = 10 * 64;
+    let mut shape = group_with("pathfinder.add");
+    let united = |g: &Node| pathfinder_children(None, g, None).unwrap().len();
+    assert!(steps(&|| assert_eq!(united(&shape), 1)) >= least);
+    assert_eq!(vectorcraft_three_d::within_geometry_work(least - 1, || united(&shape)), 2);
+    shape.appearance.effects.clear();
+    shape.extras_mut().compound_shape = true;
+    assert!(steps(&|| assert!(compound_shape_area(None, &shape, None).is_some())) >= least);
+    assert!(vectorcraft_three_d::within_geometry_work(least - 1, || compound_shape_area(None, &shape, None)).is_none());
+}
+
 fn group_with(effect: &str) -> Node {
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
     g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
@@ -1784,12 +1806,11 @@ fn the_light_in_a_distorted_repeater_is_rounded_once() {
     assert!(lights.iter().all(|light| light == "topLeft"), "{lights:?}");
 }
 
-/// A placed document draws flat with a 3D effect, so its art in a group is without the effect.
-#[test]
-fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+/// A placed document 300 pt wide whose file, read already, shows the 100 pt square.
+fn placed_square(key: &str) -> NodeKind {
     let placed = vectorcraft_doc::PlacedDocument {
-        link: vectorcraft_doc::LinkInfo::new("/art/flat-member.vectorcraft"),
-        key: "flat-member".into(),
+        link: vectorcraft_doc::LinkInfo::new(format!("/art/{key}.vectorcraft")),
+        key: key.into(),
         bounding: false,
         page_box: Default::default(),
         width: 300.0,
@@ -1799,18 +1820,25 @@ fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
     };
     let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(square_at_100())]), Rect::new(0.0, 0.0, 300.0, 300.0));
     vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
-    let member =
-        with_effect(Node::new(NodeId(20), NodeKind::PlacedDocument(Box::new(placed))), effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    NodeKind::PlacedDocument(Box::new(placed))
+}
+
+/// Outline mode shows a placed document as its crossed box, which draws flat with a 3D effect, so
+/// that box in a group is without the effect.
+#[test]
+fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+    let member = with_effect(Node::new(NodeId(20), placed_square("flat-member")), effect(crate::solids::EXTRUDE, serde_json::json!({})));
     let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let _crossed = vectorcraft_doc::placed_document::Crossed::set(true);
     let art = evaluate_container(None, &g).unwrap();
     let member = &art.children().unwrap()[0];
     assert!(member.appearance.effects.is_empty(), "{:?}", member.appearance.effects);
     let w = member.geometric_bounds().unwrap().width();
-    assert!((w - 100.0).abs() < 0.1, "{w}");
+    assert!((w - 300.0).abs() < 0.1, "{w}");
 }
 
-/// An envelope, a repeat, a gradient mesh or an Intertwine in a group keeps its 3D effect, with its
-/// other effects in their order, on the group of its art, as a blend does.
+/// An envelope, a repeat, a gradient mesh, an Intertwine or a placed document in a group keeps its 3D
+/// effect, with its other effects in their order, on the group of its art, as a blend does.
 #[test]
 fn live_objects_in_a_group_keep_their_3d_effects() {
     let solid = || effect(crate::solids::EXTRUDE, serde_json::json!({}));
@@ -1830,7 +1858,13 @@ fn live_objects_in_a_group_keep_their_3d_effects() {
     let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
     let mesh = vectorcraft_doc::live::GradientMesh::for_path(&square, 1, 1, Color::BLACK, vectorcraft_doc::live::MeshAppearance::Flat, 0.0).unwrap();
     let woven = NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] };
-    let kinds = [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope), ("gradient mesh", NodeKind::Mesh(mesh)), ("Intertwine", woven)];
+    let kinds = [
+        ("repeat", NodeKind::Repeat(grid)),
+        ("envelope", envelope),
+        ("gradient mesh", NodeKind::Mesh(mesh)),
+        ("Intertwine", woven),
+        ("placed document", placed_square("solid-member-of-a-group")),
+    ];
     for (what, kind) in kinds {
         for own in [vec![solid()], vec![solid(), scaled(50.0)], vec![scaled(50.0), solid()]] {
             let expected: Vec<String> = own.iter().map(|e| e.id.clone()).collect();
@@ -7285,6 +7319,34 @@ fn a_compound_shape_past_one_callers_room_is_combined_within_a_larger_one() {
     assert!((po::area(&area, FillRule::NonZero).abs() - 800.0).abs() < 0.01);
 }
 
+/// A shape refused because the steps for 3D geometry were spent is combined where that limit does not
+/// hold, also in the evaluation that refused it. Once they are spent, no members are gathered for an
+/// operation that would not run.
+#[test]
+fn a_shape_refused_for_the_steps_of_3d_geometry_is_combined_without_that_limit() {
+    use vectorcraft_three_d::{spend_geometry_work, whole_geometry_work, within_geometry_work};
+    let _scope = RefusedScope::enter(None);
+    let mut shape = group_with("pathfinder.add");
+    let shapes_of = |g: &Node| pathfinder_children(None, g, None).unwrap().len();
+    let limited = within_geometry_work(1, || (shapes_of(&shape), whole_geometry_work(|| shapes_of(&shape))));
+    assert_eq!(limited, (2, 1), "both members inside the limit, one shape without it");
+    let walked = |f: &dyn Fn()| {
+        within_geometry_work(0, || {
+            assert!(!spend_geometry_work(1));
+            let before = OBJECTS_WALKED.get();
+            f();
+            OBJECTS_WALKED.get() - before
+        })
+    };
+    assert_eq!(walked(&|| assert_eq!(shapes_of(&shape), 2)), 0);
+    shape.appearance.effects.clear();
+    shape.extras_mut().compound_shape = true;
+    let has_area = |g: &Node| compound_shape_area(None, g, None).is_some();
+    let limited = within_geometry_work(1, || (has_area(&shape), whole_geometry_work(|| has_area(&shape))));
+    assert_eq!(limited, (false, true));
+    assert_eq!(walked(&|| assert!(!has_area(&shape))), 0);
+}
+
 /// The members of nested compound shapes past the limits are visited a few times for each level, so a
 /// nest that visits fewer members than the drawing may gives each of them its own effects.
 #[test]
@@ -8242,6 +8304,44 @@ fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {
         }
     });
     assert_eq!(fills, [(true, Some(true))], "the square's dashes, with no effect left to drop them");
+}
+
+/// The copies of a group that each carry its shadow leave out the open paths too, when an effect
+/// listed after the copies closes them, also when a Transform effect between two that make copies has
+/// moved the art, which makes a compound path of a path with an open and a closed part.
+#[test]
+fn a_groups_fill_leaves_out_the_open_paths_closed_after_copies_that_carry_a_shadow() {
+    let line = || craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let node = |id: u64, path: PathData| Arc::new(Node::path(NodeId(id), path, Appearance::default()));
+    let mixed = PathData::new(square.subpaths.iter().cloned().chain([line()]).collect());
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let copies = |v: f64| effect("distort.transform", serde_json::json!({"moveV": v, "copies": 1}));
+    let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+    let moved = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    for (what, members) in [("two paths", vec![node(1, square), node(2, PathData::single(line()))]), ("one path of both", vec![node(1, mixed)])] {
+        for (before, squares) in [
+            (vec![shadow(), copies(100.0)], 2),
+            (vec![shadow(), copies(100.0), copies(400.0)], 4),
+            (vec![shadow(), copies(100.0), moved(), copies(400.0)], 4),
+        ] {
+            let mut g = Node::group(NodeId(10), members.clone());
+            g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+            g.appearance.effects = before.iter().cloned().chain([offset_10()]).collect();
+            let shown = d.with_open_fills_hidden_in(&g);
+            assert_eq!(crate::reshape::copied_container_raster_at(&shown), Some(before.len() - 1), "each copy carries the shadow");
+            let drawn = evaluate_container(Some(&d), &shown).unwrap();
+            let mut fills = vec![];
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red) {
+                    fills.extend(n.geometric_bounds().map(|b| b.x1 < 50.0));
+                }
+            });
+            assert_eq!(fills, vec![true; squares], "{what}: the squares and not the lines");
+        }
+    }
 }
 
 /// Which subpaths a group's fill leaves out does not depend on the names of its members.

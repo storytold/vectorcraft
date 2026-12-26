@@ -402,7 +402,7 @@ pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> R) -> R {
     let _brushes = BrushOwners::name();
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
-    let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
+    let placed = symbols.placed_resources().filter(|_| crate::effects::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
     measure(placed.as_ref().unwrap_or(symbols))
 }
@@ -420,8 +420,8 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
-/// For a path, compound path, type or image whose own Rasterize effect is followed by Transform
-/// effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
+/// For a path, compound path, type, image or symbol instance whose own Rasterize effect is followed by
+/// Transform effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
 /// effects hidden, which the image is made of, and the maps they place the image by, the lowest
 /// first (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.

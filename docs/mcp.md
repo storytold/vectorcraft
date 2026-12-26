@@ -8895,10 +8895,11 @@ When a Shaper Group's own Transform effect makes copies, each copy holds the fac
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
 a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
-Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
-geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
+Vector Halftone, a live-effect plug-in that paints (also one on a fill or stroke of the group's own), a
+perspective, or both Crop Marks and a painted fill or stroke with geometry effects of its own. The copies of the
+solids that a 3D effect of the group or of any other object draws carry
 those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
-or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+effect also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
 that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
 group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
@@ -8924,8 +8925,13 @@ objects overlap by the bounds they are drawn in. The 3D effects of paths, type a
 opacity masks and inline graphics in type do not change the areas.
 
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
-in the plain group Object › Expand makes. The group's raster effects draw around all of that art, the copies of a
-Transform effect included. The overlap areas are found before the group's own effects, so `at` and `area`, and the
+in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
+Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, visible
+Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, a visible 3D effect listed after that
+Transform effect, or a visible Rasterize effect or
+color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
+exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
+overlap areas are found before the group's own effects, so `at` and `area`, and the
 Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
 and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
@@ -9950,20 +9956,23 @@ already walks Image Trace. Short agent entry points:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
-  budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
+  budget, the command is refused: delete the hidden rows first. A row's own geometry effects stay live on that row's
+  path in each copy, except that a painted row with a Transform effect that has Random on becomes the art it draws; the
+  command is refused when that row's effects cannot be applied in full. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
-  shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
-  perspective, or a painted row with geometry effects of its own. The brush art then goes
+  shape with a linked opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints
+  (also one on a painted row), a perspective, or both Crop Marks and a painted row with geometry effects of its own.
+  The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
   is on in the Transform effect, such copies are objects of their own, and a brushed stroke that draws brush art on them
   is refused before any edit: hide or delete the Transform effect first. When no brushed stroke draws brush art, for
   want of a paint, a width, an opacity above 0 or painted art in its brush, no copies are made and the brushed strokes
   are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
-  an empty group. The editable shape keeps all its effects when its copies carry a raster effect. Otherwise it keeps its geometry and Pathfinder effects,
+  an empty group. The editable shape keeps all its effects when its copies carry a raster effect, so copies past the effects budget do not refuse the command there. Otherwise it keeps its geometry and Pathfinder effects,
   Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
   with "the compound shape is too complex to expand". When a visible geometry effect on the shape or one of its
   members can't be applied in full, for want of its live-effect plug-in or because it passes the effects budget, a
-  brushed stroke that draws brush art is refused before any edit: turn that effect off first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
+  brushed stroke that draws brush art is refused before any edit: turn that effect off or make fewer copies first. A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.
   Visible painted brush rows must all be above or all below the other painting rows. The generated
@@ -11363,10 +11372,11 @@ overprint such an image.
 ## Revolve (initial 3D effect)
 
 `effect.apply {effect: "threeD.revolve", params: {...}, ids?, item?}` applies a live Revolve to a path,
-compound path, type, clipping group, blend, envelope, repeat, gradient mesh, Intertwine, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
+compound path, type, clipping group, blend, envelope, repeat, gradient mesh, Intertwine, placed document, symbol instance, or a group or layer of them. `effect.dialog` opens compact options with artboard rotation and light gizmos, `effect.setParams` edits it, and
 `effect.expandAppearance` bakes it into shaded vector faces. Native saves keep the editable source;
-SVG/PDF exports bake the same faces the canvas draws. Only one Revolve is supported per profile.
-Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, a gradient mesh its flat-colored pieces (at most 4,096), an Intertwine its members and their raised parts, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
+SVG/PDF exports bake the same faces the canvas draws. A placed document that the canvas shows only by its file's preview
+draws there without the faces. Exports read the file and bake them; when the file can't be read they write its preview without the faces. Only one Revolve is supported per profile.
+Type sweeps as its glyph outlines and stays type. On a group or layer, every visible member sweeps about one axis on the chosen edge of the members' bounds together, in its own paint, and the members stay editable. A clipping group sweeps its art inside the clipping path, a blend its keys and steps, an envelope its bent art, a repeat its copies, a gradient mesh its flat-colored pieces (at most 4,096), an Intertwine its members and their raised parts, a placed document the art of its file inside its crop, and a symbol instance its symbol's art where the instance places it, alone or in a group ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)). An image, alone or in a group, is refused with "trace it first with Object › Image Trace › Make"; a group holding another object that can't be swept is refused, and so is type with no outlines or a group with no shape in it.
 A surface takes at most 16,384 profile points and 163,840 faces, the members of a group together, counted after any geometry effects before the Revolve. A straight segment takes one point, a curve takes at least four, and each contour takes one. Each curved segment takes 16 samples; on a surface over those limits every curve takes as many as fit, down to 4, and the call is refused below that with "reduce Segments or simplify the profile". The call is also refused with "reduce Segments or simplify the gradient" when the faces' copies of the paint would take more than 256 MiB, counted together for the members of a group and for the fills and strokes of one object that carry a Revolve. To find the holes, mesh export cuts each sampled piece of a closed contour where it crosses another closed contour, adding a profile point at each cut, and tests the middle of each part against the closed contours whose bounds share its cell of a grid over the profile. It refuses the profile as too complex when its contours overlap so much that the search would take more than 16,000,000 steps, where each path element tested, each contour looked at and each contour placed in a grid cell counts one.
 
 Parameters: `angle` (degrees, 0..360, default 360), `offset` (points, 0..100000, default 0),
@@ -11713,11 +11723,13 @@ played-back entry without it acts as `false`. Any value but true or false is an 
 the other 3D types to a path or compound path, live like Revolve (the source stays editable; SVG/PDF exports and
 `effect.expandAppearance` use the same shaded faces). An object takes one 3D effect, Revolve included. On a group or
 layer the 3D effect goes on the group itself: `effect.apply` and `effect.setParams` refuse one on its fill or stroke.
-Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine or a
+Every 3D type, `threeD.classicExtrude` and `threeD.revolve` included, also applies to a clipping group, a blend, an envelope, a repeat, a gradient mesh, an Intertwine, a placed document or a
 symbol instance, alone or in a group, and builds from the art it shows, the same way for the canvas, exports and
 `assets.add3D` ([three-d.md](three-d.md#clipping-groups-blends-and-symbol-instances)); like a group, it takes the
-effect on the object itself, not on a fill or stroke. An image, alone or in a group, is refused with "trace it first
-with Object › Image Trace › Make", and nothing changes. On a group, an opacity mask on a member, or on a group inside
+effect on the object itself, not on a fill or stroke. While the canvas has only the preview of a placed document's file,
+it draws the object without the solid; exports and `assets.add3D` read the file and build it. When the file can't be
+read, an export writes its preview without the solid. An image, alone or in a group, is refused with "trace it first
+with Object › Image Trace › Make", a placed document whose file can't be read with its file's name, and the command changes nothing. On a group, an opacity mask on a member, or on a group inside
 it, masks that member's solids ([three-d.md](three-d.md#groups)).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
@@ -14217,7 +14229,12 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
+glow replaces the object with the image). When the copies of a live object carry raster effects, listed before the
+Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
+copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
+the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
+raster effects of their own an image.
+Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
 members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
@@ -14837,12 +14854,15 @@ directly and names it by its `id`; an `xml` that isn't one such filter is an err
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
-object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect, Crop Marks,
+object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect,
 Vector Halftone, or a painted fill or stroke with
-geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
-do not carry, such as a color adjustment, is also listed before the Transform effect; on a Shaper Group with a
-painted fill or stroke of its own and a geometry effect listed after the copies; and on any object other than a path,
-compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of the solids
+geometry effects of its own; when a path, group, layer, blend, envelope, repeat, gradient mesh, Intertwine group or
+placed document has a live-effect plug-in that paints; when an effect that copies
+do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
+still has its filter, except on a blend, envelope, repeat, gradient mesh, Intertwine group or placed document, where one
+filter runs around the copies); when type or a symbol instance in perspective has Crop Marks listed there; when a blend,
+envelope, repeat, gradient mesh, Intertwine group or placed document has Crop Marks; and on a Shaper Group with a
+painted fill or stroke of its own and a geometry effect listed after the copies. The copies of the solids
 that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
 a symbol instance in perspective are made flat, each with its own filter, and then projected. When each copy places the
 image that a Rasterize effect made, as the description of Effect › Rasterize below says, the image includes a filter
@@ -16005,6 +16025,23 @@ duplicated, merged or deleted. Separations Preview shows it on each plate and PD
 selection, or around every artboard when nothing is selected; `effect.apply {effect: "cropMarks"}` adds live crop
 marks that follow the object. Both use Japanese marks (double lines at the trim and bleed edges, centre marks) when
 the preference `japaneseCropMarks` is on or `style: "japanese"` is given.
+
+Crop marks listed before a Transform effect that makes copies are drawn around each copy, moved, turned and scaled with
+it, and those listed after that effect once around all the copies. Marks do not count in the bounds that the copies,
+later effects or other marks are placed about, and of the later geometry effects only a Transform effect changes them. A
+raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
+copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
+Registration. An object with a linked opacity mask, Vector Halftone, a perspective, a live-effect plug-in that paints what
+it returns, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
+one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
+all the copies when it is listed after it. An object with a 3D effect has them around the object itself. In the copies
+that a Repeat or another live object makes, later effects and color adjustments can treat the marks as part of the art.
+`object.rasterize` makes its image large enough for the marks around each copy.
+SVG and PDF export can keep type whose copies carry only Crop Marks as type when every Transform effect only moves the
+copies (none rotates, scales, reflects or moves them at random), the marks of the copies do not overlap, and nothing in
+the object could reach the marks of another copy: no member, fill, stroke or type path in it has a raster effect, a 3D
+effect, Vector Halftone, crop marks of its own, a brushed stroke or a symbol with effects or brushes. Otherwise the type
+is exported as outlines. These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"japaneseCropMarks","value":true}}}
@@ -19886,8 +19923,10 @@ become opaque black and the rest become transparent. The description of Effect �
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
 whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
 clip group with the art's outline, or with the edges of the image that a Rasterize effect on white makes of the art
-when that effect does not clip to the art. With no params, `document.rasterEffectsSettings` reports the settings. Changes
-take one undo step.
+when that effect does not clip to the art. Where a Transform effect moves such an image of a fill or stroke, the clip
+group has the edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of
+an object whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
+settings. Changes take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
 inks of objects that shadows, glows, Feather, nonlinear Gaussian Blur, Radial Blur or Effect › Rasterize turn into images
@@ -19986,29 +20025,34 @@ Object › Rasterize with a transparent `bitmap` makes a dark pixel opaque black
 its rendered alpha is at least 50%. Object › Rasterize bakes the selected art's opacity into the image, so a
 fully covered black pixel at 40% opacity becomes transparent.
 Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
-only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
-32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
-those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
-so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+only visible raster effect still in the object's own list, and makes an image of at most 64 million pixels and at most
+32,768 pixels per side. That image holds what the raster effects of the object's fills and strokes paint.
+For a group or layer, a Transform that makes copies can move earlier raster effects, and those of its own fills and
+strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's
+appearance, so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+Geometry effects on a fill or stroke of the group's own, such as Offset Path, then run on what that fill or stroke
+paints in each copy.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
 and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
-on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
+in the object's own list with it, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
 uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
-When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
-they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
-copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image or a
+symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
+on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
 raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
-Transform), for type and
-images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
-a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
-its inline graphics.
+Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
+or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
+frame, without its inline graphics. What a raster effect of the object's fills and strokes paints, such as a Drop
+Shadow, is part of the image and moves with its pixel grid, on the canvas and in PDF export, SVG export and Expand
+Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
@@ -20024,9 +20068,9 @@ Feather, Inner Glow or Rasterize with `clippingMask`, which cut it to the outlin
 fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the moved
 art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
-object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
-Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
-place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
+only visible raster effect in the object's own list and the image is within the size limits above.
+The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
+is left, the result is that place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
 with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
 place, as described above; with `clippingMask`, each image in that group has its own clip group. An object whose
 Transform effects can't make all the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
@@ -20038,8 +20082,9 @@ the earlier ones inside it. The 1,001 places are then counted from that Rasteriz
 image an earlier one is inside, with each Rasterize after a Transform effect counted as a raster effect. At most
 eight placed images are nested in the last one. When the images would pass 4,004 draws or that depth, the first
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
-As many of the later images as the limits allow stay nested. When the copied art can't be painted as one path, as
-with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
+place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
+the instance. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
 does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
 the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
 Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the
@@ -20055,12 +20100,12 @@ geometry effect such as Roughen follows the Transform effects, Rasterize makes i
 a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
-the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
+the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
 per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
-If another visible raster effect stays on the parent or the grid exceeds either limit, PDF and SVG also finish
+If another visible raster effect stays in the path's own list or the grid exceeds either limit, PDF and SVG also finish
 the image with Document Raster Effects Settings and fill the gap with white.
 PDF settings can also flatten transparency or resample images.
 When a CMYK document is drawn in ink planes, the outermost transparent `bitmap` effect reads its content blended
@@ -22638,7 +22683,8 @@ move it on flat art: a gradient follows Transform, Free Distort and the Warp eff
 place on each copy of a Transform effect, each copy is a solid of its own; otherwise, as for a pattern with Transform
 Patterns off, the copies are one solid. One Transform makes at most 64 such solids. Past that, when the copies of an
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
-an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
+an effect takes, when the copied outlines, with the copies of a type path whose gradient they show, would have more
+than 2,000,000 anchors or 8,000,000 lines, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
 paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on.
 A contour gradient and a gradient along or across a stroke follow the outline of the art as the effects before the 3D

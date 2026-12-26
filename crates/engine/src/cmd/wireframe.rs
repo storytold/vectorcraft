@@ -88,6 +88,7 @@ fn expand_as_wireframes(s: &mut Session, p: &Value) -> Result<Value> {
     // Every wireframe is built before the edit, so a failure leaves the document and its history as
     // they are.
     let d = &s.doc()?.doc;
+    let within = effects::three_d_document(d, roots.iter().filter_map(|id| d.node(super::path::compound_or_self(d, *id))));
     let mut wires = vec![];
     let mut seen = std::collections::HashSet::new();
     for id in roots {
@@ -101,7 +102,7 @@ fn expand_as_wireframes(s: &mut Session, p: &Value) -> Result<Value> {
         if !effects::has_revolve(n) && !effects::has_solid(n) {
             continue;
         }
-        let wire = effects::three_d_wireframe_with(Some(d), n, strokes).map_err(|e| bad(C, format!("object {}: {e}", id.0)))?;
+        let wire = effects::three_d_wireframe_with(Some(&within), n, strokes).map_err(|e| bad(C, format!("object {}: {e}", id.0)))?;
         wires.push((id, wire));
     }
     if wires.is_empty() {

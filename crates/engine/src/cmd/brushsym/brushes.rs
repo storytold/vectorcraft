@@ -1126,12 +1126,16 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
 
 /// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
 /// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
-/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out.
-fn expand_brushes_within(d: &Document, n: &Node) -> Node {
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out. A path whose
+/// fill or stroke has a random Transform effect becomes the art it draws ([`random_row_art`]).
+fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if brush::has_brush(n)
         && let Some(g) = brush::expand(d, n)
     {
-        return g;
+        return Ok(g);
+    }
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        return random_row_art(d, n);
     }
     let mut out = n.clone();
     if let NodeKind::Group { children, .. } = &mut out.kind {
@@ -1140,10 +1144,28 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Node {
                 || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
         });
         for c in children {
-            *c = Arc::new(expand_brushes_within(d, c));
+            *c = Arc::new(expand_brushes_within(d, c)?);
         }
     }
-    out
+    Ok(out)
+}
+
+/// `n`, a path with one fill or stroke, as the art it draws when that row paints with a Transform
+/// effect with Random on: the object's id seeds Random, and each expanded path gets an id of its
+/// own. An error when the row's effects cannot be applied in full. Any other path stays as it is, a
+/// hidden row's included.
+fn random_row_art(d: &Document, n: &Node) -> Result<Node> {
+    use crate::cmd::expand;
+    use vectorcraft_render::effects;
+
+    if !n.appearance.items.iter().any(effects::paints) || !expand::has_seeded(n) {
+        return Ok(n.clone());
+    }
+    effects::try_whole_effects(|| expand::bake_seeded(d, n)).ok().flatten().ok_or_else(|| {
+        EngineError::Other(
+            "a fill or stroke of the compound shape has a random Transform effect that cannot be expanded in full; turn off its Random first".into(),
+        )
+    })
 }
 
 /// Is `item` a hidden fill or stroke without a brush that paints when it is shown? Expanding the
@@ -1153,9 +1175,9 @@ fn keeps_hidden_row(item: &AppearanceItem) -> bool {
 }
 
 /// `evaluated`, the evaluated art of the compound shape `n` whose copies carry its raster effects,
-/// with its hidden fills and strokes as hidden paths in each copy ([`with_hidden_paths`]). Its effects
-/// were applied in full in `evaluated`. An error when the paths of the hidden rows keep them from
-/// being applied in full, or leave room for fewer copies.
+/// every effect applied in full, with its hidden fills and strokes as hidden paths in each copy
+/// ([`with_hidden_paths`]). An error when the paths of the hidden rows keep effects from being
+/// applied in full, or leave room for fewer copies.
 fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
     use vectorcraft_render::effects;
 
@@ -1163,8 +1185,7 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
         return Ok(evaluated.clone());
     }
     let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
-    let all = effects::try_whole_effects(evaluate).ok().flatten();
-    all.and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
+    effects::try_whole_effects(evaluate).ok().flatten().and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
         )
@@ -1233,7 +1254,7 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
 
     let incomplete = || {
         EngineError::Other(
-            "a geometry effect on the compound shape or its members could not be applied in full; turn it off before expanding the brush art".into(),
+            "a geometry effect on the compound shape or its members could not be applied in full; turn it off or make fewer copies first".into(),
         )
     };
     let brush_below = compound_brush_below_paint(n)?;
@@ -1278,8 +1299,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
 
     // The effect stack reshapes the member area before the brush is painted. Generate the brush
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
-    let (evaluated, whole) = drawn_and_whole(|| effects::evaluate_container(Some(d), n));
-    let evaluated = evaluated.ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    let (marked, whole) = drawn_and_whole(|| effects::evaluate_container(Some(d), n));
+    let marked = marked.ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    // The crop marks that copies carry are no part of the area the brush paints around.
+    let evaluated = effects::without_carried_marks(&marked);
     let paths = evaluated.children().into_iter().flatten();
     // Does each copy of the shape's Transform effect carry the raster effects listed before it, or
     // those of the shape's own fills and strokes?
@@ -1294,10 +1317,12 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         return Err(incomplete());
     }
     // Such copies cannot share one editable base: each stays a group with its effects, holding its
-    // paths, the hidden ones included, and their brush art.
+    // paths, the hidden ones included, their brush art and its crop marks. The groups replace the shape
+    // and its Transform effect, so art with fewer copies or without a later effect, refused above, does
+    // not take its place.
     if nested_brush {
-        let copies = with_hidden_rows(d, n, &evaluated)?;
-        let copies = copies.children().into_iter().flatten().map(|c| Arc::new(expand_brushes_within(d, c))).collect();
+        let copies = with_hidden_rows(d, n, &marked)?;
+        let copies = copies.children().into_iter().flatten().map(|c| expand_brushes_within(d, c).map(Arc::new)).collect::<Result<_>>()?;
         let mut group = Node::group(NodeId(0), copies);
         group.visible = n.visible;
         group.name = n.name.clone();
@@ -1398,4 +1423,33 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
     let spec = find_command("path.freehand").ok_or_else(|| EngineError::UnknownCommand("path.freehand".into()))?;
     let checked = crate::schemas::check(spec, p, s.replaying())?;
     crate::cmd::draw2::freehand_brushed(s, checked.as_ref().unwrap_or(p), name.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::Appearance;
+
+    /// Hidden paths join the visible art they were evaluated with, which keeps its own geometry, and
+    /// join no art that is built another way.
+    #[test]
+    fn hidden_paths_join_only_art_built_alike() {
+        let square = |width: f64, visible: bool| {
+            let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            fill.visible = visible;
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, 10.0));
+            Arc::new(Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }))
+        };
+        let drawn = Node::group(NodeId(2), vec![square(10.0, true)]);
+        for width in [10.0, 20.0] {
+            let all = Node::group(NodeId(2), vec![square(width, false), square(width, true)]);
+            let want = Node::group(NodeId(2), vec![square(width, false), square(10.0, true)]);
+            assert_eq!(with_hidden_paths(&drawn, &all), Some(want), "{width}");
+        }
+        let fewer = Node::group(NodeId(2), vec![square(10.0, false)]);
+        let more = Node::group(NodeId(2), vec![square(10.0, false), square(10.0, true), square(10.0, true)]);
+        for all in [fewer, more, (*square(10.0, true)).clone()] {
+            assert_eq!(with_hidden_paths(&drawn, &all), None);
+        }
+    }
 }

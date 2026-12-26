@@ -317,6 +317,8 @@ pub struct Renderer {
     /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
     /// all of them.
     fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
+    /// The symbol instance already charged to the frame while its Rasterize stage is drawn.
+    fx_stage_instance: Option<NodeId>,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,
@@ -414,7 +416,7 @@ pub struct Renderer {
     /// the effect budget, or of a 3D effect whose copies carry the object's raster effects, held
     /// weakly, and the object's raster effects as they are drawn around it
     /// ([`effects::drawn_outer_effects`], [`effects::finish_solids`]). Entries whose art is gone go
-    /// when another is added.
+    /// when another is added and when a frame ends (`let_go_of_measured`).
     drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.

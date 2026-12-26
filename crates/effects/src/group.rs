@@ -31,6 +31,7 @@ use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::RepeaterCharges;
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
+use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::reshape::SymbolNodes;
 
@@ -810,7 +811,8 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     let _refused = RefusedScope::enter(doc);
     // Held until the instances left in the art are drawn.
     let total = art_total(n);
-    let mut art = reshaped_art(doc, n, hook, nodes)?;
+    // The crop marks that copies among the members carry take no part in the operation.
+    let mut art = crate::without_carried_marks(&reshaped_art(doc, n, hook, nodes)?).into_owned();
     // The instances left in the art of a placed document share a total too.
     let _total = total.or_else(PlacedTotal::enter);
     if let Some(h) = hook {
@@ -998,8 +1000,9 @@ fn shape_op(mode: ShapeMode) -> po::BoolOp {
 /// The area compound shape `n` draws: each visible member's shape (a group's leaves together, type
 /// as its outlines through `hook`, open paths closed) combined with the area of the members below
 /// it by the member's shape mode; the backmost member starts the area. `None` when `n` is not a
-/// compound shape, or its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
-/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)).
+/// compound shape, its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
+/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)), or combining
+/// them takes more steps than a check of a 3D effect has left ([`spend_union_work`]).
 pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<PathData> {
     let charges = RepeaterCharges::now();
     // The caller takes the members as they are, or evaluates them again.
@@ -1010,8 +1013,9 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
 /// `None`, this gives what [`leaves`] gives for the members one after another, which the caller then
 /// uses or takes the charges for back ([`RepeaterCharges::take_back`]). It gives nothing, and charges
 /// nothing, where the members were not all gathered here as they take part: for an object that is not a
-/// compound shape, for one refused before ([`refused_before`]), once `nodes` has refused symbol art,
-/// which it then does for all the members, and for a Shaper group, whose original shapes take no part.
+/// compound shape, for one refused before ([`refused_before`]), once the steps left for 3D geometry are
+/// spent ([`spend_geometry_work`]), once `nodes` has refused symbol art, which it then does for all the
+/// members, and for a Shaper group, whose original shapes take no part.
 fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<PathData, Option<Vec<Node>>> {
     combined_members(doc, n, hook, nodes, false).map(|(area, _)| area)
 }
@@ -1019,14 +1023,24 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
 /// [`compound_shape_area`] with the art [`member_art`] gives, for a caller with a limit on its work: its
 /// members take at most `room` objects of symbol art, and a symbol of more is not placed. With the area,
 /// how many objects of symbol art and shapes were made for it. `None` also when the members can't be
-/// combined.
+/// combined, or when placing the art or combining them takes more steps than are left for 3D geometry.
 pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room: usize) -> Option<(PathData, usize)> {
     let nodes = SymbolNodes::default();
     nodes.restart_with(room as u64);
     let before = nodes.left();
     // Charging a count past the room marks it spent, which refuses the whole area.
     let fits = |count: u64| count <= nodes.left() || nodes.charge_count(count);
-    let hook = |m: &Node| member_art_within(doc, m, Some(&fits));
+    let hook = |m: &Node| {
+        let refuse = || {
+            nodes.charge_count(u64::MAX);
+            None
+        };
+        if !crate::solids::spend_symbol_anchors(doc, m) {
+            return refuse();
+        }
+        let placed = member_art_within(doc, m, Some(&fits))?;
+        if crate::solids::spend_sliced_anchors(doc, m, &placed) { Some(placed) } else { refuse() }
+    };
     let charges = RepeaterCharges::now();
     let (area, shapes) = combined_members(doc, n, Some(&hook), &nodes, true).inspect_err(|_| charges.take_back()).ok()?;
     let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
@@ -1045,7 +1059,8 @@ fn combined_members(
 ) -> Result<(PathData, usize), Option<Vec<Node>>> {
     let _refused = RefusedScope::enter(doc);
     let Some(children) = n.children().filter(|_| n.is_compound_shape() && !nodes.spent()) else { return Err(None) };
-    if refused_before(n, None, hook.is_some(), nodes) {
+    // Once the steps for 3D geometry are spent no members are combined, so none are gathered for it.
+    if refused_before(n, None, hook.is_some(), nodes) || !spend_geometry_work(0) {
         return Err(None);
     }
     let (counted, charges) = (CountedArt::now(nodes), RepeaterCharges::now());
@@ -1059,7 +1074,7 @@ fn combined_members(
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    if nodes.spent() || !within_budget(&all) {
+    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all) {
         note_refused(n, PastBudget::Area, hook.is_some(), nodes, counted);
         if nodes.spent() || n.extras().shaper.is_some() {
             charges.take_back();
@@ -1322,8 +1337,13 @@ fn refused_before(n: &Node, effects: Option<&[Effect]>, hooked: bool, nodes: &Sy
 }
 
 /// Keep `n` for [`refused_before`], with `past` past the budget. `nodes` counted the symbol art of its
-/// members, starting with `counted`.
+/// members, starting with `counted`. Once the steps left for 3D geometry are spent
+/// ([`spend_geometry_work`]) nothing is kept: they can have refused `n` or changed what its members gave,
+/// and an evaluation inside this one can run without that limit.
 fn note_refused(n: &Node, past: PastBudget, hooked: bool, nodes: &SymbolNodes, counted: CountedArt) {
+    if !spend_geometry_work(0) {
+        return;
+    }
     let Some(members) = n.children().cloned() else { return };
     let shape = RefusedShape {
         members,
@@ -1695,6 +1715,14 @@ pub fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
     true
 }
 
+/// Counts the steps of the booleans a Pathfinder operation makes of `leaves` before they are made
+/// ([`spend_union_work`]). `false` when they do not fit the steps left for 3D geometry, which only the
+/// check of a 3D effect limits.
+fn spend_leaves<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
+    let shapes: Vec<PathData> = leaves.into_iter().filter_map(geometry).map(|(path, _)| path).collect();
+    spend_union_work(&shapes.iter().collect::<Vec<_>>())
+}
+
 /// Are `leaves` within that budget wherever they are moved, turned or scaled, and with each segment cut
 /// into `pieces`? Every pair of shapes counts as overlapping, as turning them can make their bounds
 /// overlap. No more of `leaves` are made once they pass the budget.
@@ -1742,8 +1770,10 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         return Some(out);
     }
     let _refused = RefusedScope::enter(doc);
-    // The area of a compound shape is looked up on its own ([`compound_shape_area_in`]).
-    if !group.is_compound_shape() && refused_before(group, Some(&group.appearance.effects), hook.is_some(), &SymbolNodes::default()) {
+    // The area of a compound shape is looked up on its own ([`compound_shape_area_in`]). Once the steps
+    // for 3D geometry are spent no operation runs, so no members are gathered for one.
+    let refused = || !group.is_compound_shape() && refused_before(group, Some(&group.appearance.effects), hook.is_some(), &SymbolNodes::default());
+    if !spend_geometry_work(0) || refused() {
         crate::note_incomplete_effect();
         return Some(source.to_vec());
     }
@@ -1825,7 +1855,7 @@ fn pathfinder_pieces(
             }
             let lv = shaped_leaves(doc, lv, &mut 0);
             charges.take_back();
-            if nodes.spent() || !within_budget(&lv) {
+            if nodes.spent() || !within_budget(&lv) || !spend_leaves(&lv) {
                 return past_budget(lv, members, nodes, taken_in);
             }
             taken_in = true;
@@ -1858,7 +1888,7 @@ fn pathfinder_pieces(
                 shaped_leaves(doc, lv, &mut segments)
             })
             .collect();
-        if nodes.spent() || !within_budget(all.iter().flatten()) {
+        if nodes.spent() || !within_budget(all.iter().flatten()) || !spend_leaves(all.iter().flatten()) {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         }
         taken_in = true;
@@ -2265,7 +2295,8 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
     let _refused = RefusedScope::enter_drawing(doc);
     let _paths = crate::reshape::PathShapes::enter();
     let mut out = vec![];
-    members(doc, n, &mut out, &mut None);
+    // The crop marks that copies among the members carry are no shape of theirs.
+    members(doc, &crate::without_carried_marks(n), &mut out, &mut None);
     out
 }
 
@@ -2378,22 +2409,26 @@ fn take_sublayer_guides(n: &mut Node, out: &mut Vec<Arc<Node>>, is_guide: &impl 
 /// or art made from it: they are not drawn. `art` then holds only what the group draws and is no
 /// Shaper group. Other art stays as it is, the Shaper groups among its members included.
 pub(crate) fn drop_shaper_sources(art: &mut Node) {
-    if art.extras().shaper.is_none() {
-        return;
-    }
+    take_shaper_sources(art);
+}
+
+/// [`drop_shaper_sources`] that returns the original shapes it takes out.
+fn take_shaper_sources(art: &mut Node) -> Option<Arc<Node>> {
+    art.extras().shaper.as_ref()?;
     art.extras_mut().shaper = None;
-    if !art.clips()
-        && let Some(ch) = art.children_mut().filter(|ch| !ch.is_empty())
-    {
-        ch.remove(0);
+    if art.clips() {
+        return None;
     }
+    art.children_mut().filter(|ch| !ch.is_empty()).map(|ch| ch.remove(0))
 }
 
 /// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group with own
 /// fills or strokes that become art (`paint`) still has its original shapes, whose geometry they
-/// paint too.
+/// paint too. When only hidden ones do and a Transform effect makes copies, those shapes are in
+/// `sources` instead, reshaped as the art was.
 struct PreparedContainer {
     m: Node,
+    sources: Option<Node>,
     guides: Vec<Arc<Node>>,
     paint: bool,
     carry: crate::Carry,
@@ -2522,6 +2557,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         drop_shaper_sources(&mut m);
     }
     let mut carry = crate::Carry::default();
+    let mut sources = None;
     let mut before_effects = None;
     // Its ruler guides take no part: they go back above the evaluated art at the end. With effects
     // that replace or copy the art, so do its guides among the art and those in its sublayers and
@@ -2546,6 +2582,17 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             m = crate::reshape::outlined_members(doc, &m);
             members_as_drawn(doc, &mut m);
         }
+        // Art without a visible fill or stroke of its own can be copied whole, which leaves out the
+        // original shapes that the hidden ones paint too: the shapes take the effects on their own.
+        if paint
+            && !has_own_paint(n)
+            && crate::reshape::geometry_makes_copies(&n.appearance.effects)
+            && let Some(shapes) = take_shaper_sources(&mut m)
+        {
+            let mut shapes = Node::group(n.id, vec![shapes]);
+            crate::reshape::reshape_leaves_as(&mut shapes, m.clone(), &fx, &n.appearance.effects, doc);
+            sources = Some(shapes);
+        }
         // An effect that can close an open subpath runs on the members before the group's own fills
         // paint them, so which subpaths those fills leave out is settled before the first such effect.
         if n.appearance.items.iter().any(open_fills::fills_only_closed) && fx.iter().any(|e| !open_fills::keeps_ends(&e.id)) {
@@ -2562,7 +2609,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    Some(PreparedContainer { m, guides, paint, carry, before_effects })
+    Some(PreparedContainer { m, sources, guides, paint, carry, before_effects })
 }
 
 /// `n`, a group or layer, as plain art: its Pathfinder effects evaluated, its geometry effects
@@ -2596,8 +2643,10 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
 /// the 3D effect ([`evaluate_container`]). When each copy that a Transform effect makes of the solids
 /// carries the raster effects listed before that Transform effect ([`crate::copies_carry_raster`]),
 /// also the effects left to draw once around all the copies. With `None`, the object's own raster
-/// effects draw around the art and no copy carries them.
+/// effects draw around the art and no copy carries them. The copies have no crop marks
+/// ([`crate::marks::solids_without_marks`]).
 pub fn finish_solids(doc: Option<&Document>, solids: Node) -> (Node, Option<Vec<Effect>>) {
+    let solids = crate::marks::solids_without_marks(solids);
     let carried = crate::copies_carry_raster(&solids);
     let art = evaluate_container(doc, &solids).unwrap_or(solids);
     let around = carried.then(|| art.appearance.effects.clone());
@@ -2618,7 +2667,7 @@ pub fn solids_may_carry_raster(n: &Node) -> bool {
     // Revolve builds the solids of an object that also has another 3D effect.
     let Some(index) = at(crate::is_revolve).or_else(|| at(crate::is_three_d)) else { return false };
     crate::geometry_makes_copies(effects.get(index..).unwrap_or_default())
-        && crate::copies_carry_raster(&crate::solids::built_group(n, index, vec![]))
+        && crate::copies_carry_raster(&crate::marks::solids_without_marks(crate::solids::built_group(n, index, vec![])))
 }
 
 /// [`evaluate_container_rows`], and the Transform effects of `n` left out of the art
@@ -2644,7 +2693,7 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t, keep));
     }
-    let PreparedContainer { mut m, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
+    let PreparedContainer { mut m, sources, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
@@ -2652,9 +2701,10 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
         // Members that are still live here (under traps, or past a Pathfinder's budget) stay live.
         let charges = RepeaterCharges::now();
-        let shapes = member_shapes(doc, &m);
+        let mut shapes = sources.map_or_else(Vec::new, |s| member_shapes(doc, &s));
+        shapes.extend(member_shapes(doc, &m));
         drop_shaper_sources(&mut m);
-        let bounds = crate::reshape::clip_bounds(&m);
+        let bounds = crate::reshape::clip_bounds(doc, &m);
         charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
         let closed = before_effects.map(|(m, refusals)| vectorcraft_doc::live::without_second_charge(refusals, || closed_shapes(doc, n, m)));
@@ -2759,14 +2809,50 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
 /// `source`, whose own fills or strokes paint: without the art of those, which has the group's id,
 /// in the art itself or in each copy that an earlier Transform effect made
 /// ([`crate::reshape::copied_container_art`]).
-fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
+fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<Rect> {
     let members = piece.children()?;
     if let Some(t) = crate::reshape::copied_container_raster_at(source) {
         let mut before = source.clone();
         before.appearance.effects.truncate(t);
-        return members.iter().fold(None, |b, copy| craft_geom::union_opt(b, faces_bounds(&before, copy)));
+        return members.iter().fold(None, |b, copy| craft_geom::union_opt(b, faces_bounds(doc, &before, copy)));
     }
-    measured_bounds(&Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()))
+    measured_bounds(doc, &Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()))
+}
+
+/// Take the open subpaths out of the art that the own fills of the container `id` paint in `art`, its
+/// evaluated art, where those fills paint only closed ones ([`open_fills::fills_only_closed`]).
+fn settle_closed_parts(id: NodeId, art: &mut Node) {
+    let Some(members) = art.children_mut() else { return };
+    members.retain_mut(|c| {
+        if is_container(c) {
+            settle_closed_parts(id, Arc::make_mut(c));
+            return true;
+        }
+        if c.id != id || !c.appearance.items.iter().any(open_fills::fills_only_closed) {
+            return true;
+        }
+        let c = Arc::make_mut(c);
+        for i in &mut c.appearance.items {
+            i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
+        }
+        keep_closed_subpaths(c)
+    });
+}
+
+/// Take the open subpaths out of `n`, a path or compound path: art with several subpaths is a
+/// compound path once an effect has reshaped it. Is anything left?
+fn keep_closed_subpaths(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Path { path, .. } => {
+            path.subpaths.retain(|sp| sp.closed);
+            !path.subpaths.is_empty()
+        }
+        NodeKind::Compound { children, .. } => {
+            children.retain_mut(|c| keep_closed_subpaths(Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        _ => true,
+    }
 }
 
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
@@ -2774,7 +2860,8 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// evaluated on what they make as one piece ([`evaluate_container`]), with the raster effects
 /// among them, and that piece copied by the Transform effect, each copy a group of its own carrying
 /// those raster effects moved, turned, reflected and scaled with it
-/// ([`crate::reshape::copied_container_art`]). The art keeps the kind,
+/// ([`crate::reshape::copied_container_art`]) and holding the crop marks among those effects
+/// ([`crate::marks::carried_marks`]). The art keeps the kind,
 /// transparency and opacity mask of `n` and the raster effects from `t` on, which paint once around
 /// all the copies; a clip group's or clipping layer's copies each clip, except where a Pathfinder
 /// operation replaced the layer's members ([`combine_members`]), and the art itself does not.
@@ -2792,7 +2879,9 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         (p, crate::Carry::default())
     });
     drop(outlined);
-    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    crate::marks::draw_type_paths(doc, &source, &mut piece);
+    // The copies are recolored once, together.
+    piece.appearance.effects.retain(|e| !is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
     piece.visible = true;
@@ -2805,16 +2894,26 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     (piece.extras_mut().attrs, piece.extras_mut().slice) = (None, None);
     // The copies are made about the piece's bounds, measured first: a layer leaves its hidden
     // members out of them, and a group does not. A Shaper group's are those of the shapes it draws,
-    // without the art of its own fills and strokes, which paint its original shapes too.
-    let measure = |piece: &Node| if source.extras().shaper.is_some() { faces_bounds(&source, piece) } else { measured_bounds(piece) };
+    // without the art of its own fills and strokes, which paint its original shapes too. The crop
+    // marks that the copies of an earlier Transform effect carry are left out as well.
+    let measure = |piece: &Node| {
+        let piece = &*crate::without_carried_marks(piece);
+        if source.extras().shaper.is_some() { faces_bounds(doc, &source, piece) } else { measured_bounds(doc, piece) }
+    };
     // Its reference point counts the raster effects before it as the Transform effects that ran left them.
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
     let about = measure(&piece).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, &piece, n.id.0, measure)));
+    // An effect after the copies runs on the art of the own fills, and can close an open subpath.
+    if n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)) {
+        settle_closed_parts(n.id, &mut piece);
+    }
+    let marks = crate::marks::carried_marks(doc, &source, &mut piece);
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
+    let piece = crate::marks::with_marks(piece, marks);
     let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.
@@ -2855,7 +2954,7 @@ fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
     }
     let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n, paints)?;
     drop_shaper_sources(&mut m);
-    let bounds = crate::reshape::clip_bounds(&m)?;
+    let bounds = crate::reshape::clip_bounds(Some(doc), &m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;
     for (item, original) in out.items.iter_mut().zip(&n.appearance.items) {

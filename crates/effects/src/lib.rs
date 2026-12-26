@@ -113,7 +113,7 @@ pub use live::{
     expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object,
     paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
-pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
+pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, without_carried_marks, without_outer_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
@@ -127,15 +127,15 @@ pub use raster::{
 pub use reshape::builds_solid;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
-    clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined,
-    expand_outlined_with_type_row_raster, follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies,
-    has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art,
-    has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art, item_image_group, needs_outline, outer_effects,
-    outline_art, outline_art_with_complete_inlines, outline_text, outline_text_with_complete_graphics, outline_text_with_graphics,
-    outline_text_with_inlines, outline_text_with_instances, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group,
-    project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_rows_for_proof, reshape_type_with_inline_art_checked,
-    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, stroke_boundary, try_separate_type_clip,
-    try_separate_type_clip_reserving, unmark_inlines,
+    clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster,
+    drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels, geometry_makes_copies, gives_image_shape,
+    has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,
+    has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options, has_type_row_raster, image_paint, instance_as_art,
+    item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
+    outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece,
+    paint_type_piece, painted_row_effects, placed_image_group, places_art_images, project_leaves, project_leaves_reserving, reshape,
+    reshape_type_checked, reshape_type_rows_for_proof, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
+    separate_clipping_text_paint, separate_type_clip, stroke_boundary, try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -153,9 +153,9 @@ pub use solids::{
     validate_three_d_at, validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
 };
 pub use solids::{
-    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, appearance_graphic_symbols, exports_three_d,
-    graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
-    takes_three_d_art,
+    GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, any_placed_document, appearance_graphic_symbols,
+    exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol,
+    shown_graphic_symbols, shows_placed_document, takes_three_d_art, three_d_document,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
@@ -176,6 +176,7 @@ pub use type_reach::{
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
+pub use vectorcraft_three_d::{geometry_work, whole_geometry_work, within_geometry_work};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, takes_map_version, warp_point, warp_version};
 
 mod catalog;
@@ -187,7 +188,9 @@ pub use catalog::{
     plugin_effects, raster_px_range, texture_surface_range,
 };
 pub use distort::transform_translation;
-pub(crate) use geometry::{Budget, HiddenArt, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
+pub(crate) use geometry::{
+    Budget, HiddenArt, apply_counted, note_incomplete_effect, painted_run_needs_document, requires_whole_effects, spend_painted_run, trial_effects,
+};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
     apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, requires_complete_outlines,

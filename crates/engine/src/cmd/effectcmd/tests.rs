@@ -6,6 +6,72 @@ use crate::{NodeId, Session};
 
 include!("../../tests/support/cmd/effectcmd/tests.rs");
 
+/// Art of a placed file needs the file's images, patterns and material textures, on type paths as
+/// well, until the document holds them.
+#[test]
+fn detects_missing_placed_resources() {
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, PatternDef, TextKind, TextObject};
+
+    let mut d = Document::new(100.0, 100.0);
+    let image_key = format!("{RESOURCE_PREFIX}file/image");
+    let image = Node::new(
+        NodeId(1),
+        NodeKind::Image(Box::new(ImageObject {
+            key: image_key.clone(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    assert!(super::needs_placed_resources(&d, &image));
+    d.images.insert(image_key, ImageBlob::new("image/png", vec![]));
+    assert!(!super::needs_placed_resources(&d, &image));
+
+    let shape = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let pattern = format!("{RESOURCE_PREFIX}file/pattern");
+    let fill = Paint::Pattern { pattern: pattern.clone(), xf: Affine::IDENTITY };
+    let patterned = Node::path(NodeId(2), shape.clone(), Appearance::basic(fill, Paint::None, 0.0));
+    assert!(super::needs_placed_resources(&d, &patterned));
+    d.patterns.push(PatternDef::new(&pattern, vec![]));
+    assert!(!super::needs_placed_resources(&d, &patterned));
+
+    let texture = format!("{RESOURCE_PREFIX}file/texture");
+    let mut appearance = Appearance::default_art();
+    appearance.effects.push(Effect {
+        id: "threeD.extrude".into(),
+        params: json!({"material": {"maps": {"baseColor": {"key": texture.as_str()}}}}),
+        visible: true,
+    });
+    let textured = Node::path(NodeId(3), shape.clone(), appearance.clone());
+    let mut text = TextObject::point(Point::ZERO, "Hi", Default::default());
+    text.kind = TextKind::Area { frame: shape };
+    text.type_path_paint = Some(Box::new(appearance));
+    let text = Node::new(NodeId(4), NodeKind::Text(Box::new(text)));
+    assert!(super::needs_placed_resources(&d, &textured));
+    assert!(super::needs_placed_resources(&d, &text));
+    d.images.insert(texture, ImageBlob::new("image/png", vec![]));
+    assert!(!super::needs_placed_resources(&d, &textured));
+    assert!(!super::needs_placed_resources(&d, &text));
+
+    // A brush of a file that is not read, on a stroke that paints and on a hidden one.
+    for visible in [true, false] {
+        let mut look = Appearance::default_art();
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.brush_placement, stroke.visible) = (Some("Nib".into()), Some("unread file".into()), visible);
+        let brushed = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        assert_eq!(super::needs_placed_resources(&d, &brushed), visible);
+        let plain = super::without_placed_brushes(&d, &brushed).expect("the stroke names a brush");
+        assert_eq!(plain.appearance.stroke().unwrap().brush, None, "visible {visible}");
+        assert!(super::without_placed_brushes(&d, &plain).is_none(), "visible {visible}");
+    }
+}
+
 /// Give symbol instance `id` a linked opacity mask that hides nothing: its art is another instance of
 /// the symbol, off the artboard, and it does not clip. With that art in its mask, the instance keeps its
 /// own effects live in the art of the group around it.
@@ -190,17 +256,17 @@ fn an_image_past_the_pixels_left_stays_unmade() {
 
     let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, ..super::RasterBudget::new() };
     let rows = n.appearance.items.len();
-    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err());
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err());
     assert_eq!((budget.images, budget.pixels, budget.left), (10, pixels - 1, 1), "nothing is taken");
 
     let mut budget = super::RasterBudget { images: 10, pixels, ..super::RasterBudget::new() };
-    let (image, _) = super::raster_image(&mut d, &n, rows, &mut budget).unwrap().expect("the image is made");
+    let (image, _) = super::raster_image(&mut d, &n, rows, false, &mut budget).unwrap().expect("the image is made");
     let NodeKind::Image(img) = &image.kind else { panic!("not an image") };
     assert_eq!(u64::from(img.width) * u64::from(img.height), pixels, "the charge is the image's size");
     assert_eq!((budget.images, budget.pixels, budget.left), (9, 0, 0));
 
     let mut budget = super::RasterBudget { images: 0, pixels, ..super::RasterBudget::new() };
-    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "no image is left");
 }
 
 /// An object whose upper fill casts a shadow on the fill under it stays as it is when the raster
@@ -271,13 +337,13 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
         let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
 
         let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, ..super::RasterBudget::new() };
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).is_err(), "{tint}%: three images may be needed");
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, ..super::RasterBudget::new() };
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).is_err(), "{tint}%: and their pixels");
 
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, ..super::RasterBudget::new() };
         let before = d.images.len();
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).unwrap().is_some());
         assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
     }
 }
@@ -396,7 +462,7 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     };
     let mut d = s.doc().unwrap().doc.as_ref().clone();
     let before = d.node(id).cloned().unwrap();
-    assert!(effects::crop_marks_art(&before).is_some(), "the object has crop marks");
+    assert!(effects::crop_marks_art(Some(&d), &before).is_some(), "the object has crop marks");
     let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
     let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
@@ -408,6 +474,56 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert!(draw(&d) == drawn, "the object draws as before");
     assert_eq!(d.images.keys().cloned().collect::<Vec<_>>(), keys, "no image is added");
     assert_eq!((budget.images, budget.pixels), (0, u64::MAX), "the budget is as it was");
+}
+
+/// A group with Crop Marks stays as it is when the stroke of one member can't be outlined. The pattern
+/// and the brush that the solids of a placed document in it use don't stay behind in the document.
+#[test]
+fn crop_marks_left_as_they_are_bring_in_nothing_of_a_placed_file() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, PatternDef, pattern::pattern_paint};
+
+    let dir = crate::tests_links::Folder::new("expand-crop-marks-placed-3d");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let round = Calligraphic { size: 5.0, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Ribbon".into(), kind: BrushKind::Calligraphic(round) }]);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = Some("Ribbon".into());
+    let line = Node::path(NodeId(900), craft_geom::shapes::line((0.0, 5.0).into(), (10.0, 5.0).into()), stroked);
+    let back = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let back = Node::path(NodeId(901), back, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(back), Arc::new(line)]));
+    let card = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, card, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0))).unwrap();
+    crate::tests_links::write(&src, &vectorcraft_format::save_file(&d));
+
+    let (mut s, path) = path_with_a_missing_brush();
+    let card = NodeId(s.execute("file.place", &json!({"path": src})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [card.0], "effect": effects::EXTRUDE, "item": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [path.0, card.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [group.0], "effect": "cropMarks", "params": {}})).unwrap();
+
+    let before = s.doc().unwrap().doc.as_ref().clone();
+    let expand = |id: NodeId| {
+        let mut d = before.clone();
+        let brushes = vectorcraft_brush::library(&d);
+        let (mut out, mut raster) = (vec![], super::RasterBudget::new());
+        super::expand_node(&mut d, id, &brushes, &mut out, &mut raster);
+        (d, out, raster.strokes_left)
+    };
+    let (d, _, left) = expand(card);
+    assert_eq!(left, 0);
+    assert!(d.pattern("Tile").is_some() && vectorcraft_brush::find(&d, "Ribbon").is_some(), "both join when it expands");
+    let (d, out, left) = expand(group);
+    assert!(left > 0 && out.is_empty(), "the stroke is left: {out:?}");
+    assert_eq!(d.node(group), before.node(group), "the group stays as it is");
+    assert_eq!(d.patterns, before.patterns);
+    assert_eq!(d.unknown, before.unknown, "the brush library");
 }
 
 /// Both expansion and rasterizing a container must detect plug-in effects on drawable frames.

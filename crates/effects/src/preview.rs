@@ -70,11 +70,12 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
-    has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
-    has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects,
-    outline_art, paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
-    solids_may_carry_raster, stage_maps, staged, without_clipped_raster,
+    container_outer_effects, copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged,
+    finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster,
+    has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster, is_pathfinder,
+    item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images, raster_effects,
+    raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged, without_carried_marks,
+    without_clipped_raster, without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -387,7 +388,7 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let (mut art, _) = crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).own_art(n))?;
     crate::group::take_measured_art(&mut art);
-    Some(art)
+    Some(without_carried_marks(&art).into_owned())
 }
 
 /// Whether `n` is measured by art of its own with Use Preview Bounds, or an object in it is: a
@@ -492,7 +493,7 @@ fn has_raster_clip(fx: &[RasterFx]) -> bool {
 /// Whether measuring `fx` needs [`RasterBounds::extent`]: one of the effects the renderer draws can
 /// paint where its input has no pixels, as a Rasterize on white paints its whole image, or is a
 /// Radial Blur, whose center and reach follow the size of that area.
-fn needs_extent(fx: &[RasterFx]) -> bool {
+pub(crate) fn needs_extent(fx: &[RasterFx]) -> bool {
     drawn_rasterize(fx).iter().any(|fx| !needs_paint(fx) || matches!(fx, RasterFx::Pixel(PixelFx::RadialBlur { .. })))
 }
 
@@ -1307,8 +1308,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn build_projected_art(&self, n: &Node) -> Option<Projected> {
         #[cfg(test)]
         SOLIDS_BUILT.set(SOLIDS_BUILT.get() + 1);
-        let doc = Some(self.symbols.document());
-        let art = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?;
+        // The resources of placed files are added once for all the objects measured.
+        let shown = crate::shows_placed_document(self.symbols, n);
+        let placed = shown.then(|| self.symbols.placed_resources()).flatten();
+        let doc = placed.as_deref().or(Some(self.symbols.document()));
+        let art = crate::marks::solids_without_marks(revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?);
         if copies_carry_raster(&art) {
             let (art, around) = finish_solids(doc, art);
             return Some(Projected { art, around });
@@ -1650,7 +1654,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             _ => c.transform_bounds_in(self.symbols, a, true),
         };
         let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if whole && let Some(art) = crop_marks_art(n) {
+        if whole && let Some(art) = crop_marks_art(Some(doc), n) {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
@@ -1660,7 +1664,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.paint_solids(n, &solids, &around, a, whole);
         }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
-        let art = matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_));
+        let art = places_art_images(n);
         if (leaf || art)
             && let Some(group) = self.placed_group(n)
         {
@@ -1668,15 +1672,20 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
         }
         // The image is of the art before those Transform effects, which make no copies of the fills and
-        // strokes of an image.
+        // strokes of an image, nor of the art of a symbol instance.
         if art && let Some(placed) = self.staged_paint(n, a) {
             return Painted { bounds: placed, raster: true };
         }
-        // A path without paint of its own has only what an effect such as a Rasterize on white paints.
-        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
+        let copies = copies_carry_raster(n) || has_copied_row_raster(n);
+        // A path without paint of its own has only what an effect such as a Rasterize on white
+        // paints, and the crop marks that its copies carry.
+        if leaf
+            && !n.appearance.items.iter().any(paints)
+            && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0))
+            && !(copies && has_crop_marks(n))
+        {
             return Painted::default();
         }
-        let copies = copies_carry_raster(n) || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if container {
             if (copies || (reshapes(n) || has_own_paint(n)) && (whole || self.has_raster_reach(n)))
@@ -1946,6 +1955,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
             && !self.symbol_draws(symbol, false)
             && !self.art_paints_on_page(symbol)
+            && !self.symbols.measure_art(symbol, |art| vectorcraft_doc::symbol_overrides::counts_images(art, n)).unwrap_or(false)
     }
 
     /// The art of symbol instance `n` as it is drawn before the instance's own raster stack, with
@@ -2394,8 +2404,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// [`Self::member_extent`], measured whether or not it is kept.
     fn fresh_member_extent(&self, n: &Node) -> Option<Rect> {
-        if let Some(art) = crop_marks_art(n) {
+        if let Some(art) = crop_marks_art(Some(self.symbols.document()), n) {
             return self.raster_extent(&art);
+        }
+        // The copies of any other object than a group or layer, with the crop marks they carry.
+        if has_crop_marks(n)
+            && !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && (!matches!(n.kind, NodeKind::SymbolInstance { .. }) || self.charge_instance().is_some())
+            && let Some(art) = reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref())
+        {
+            return self.member_extent(&art);
         }
         if let Some(group) = self.placed_group(n) {
             if !self.in_symbol_art.get() {
@@ -2419,14 +2437,20 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if let Some((solids, around)) = self.solids_of(n) {
             return Some(self.grown_extent(self.raster_extent(&solids)?, &around));
         }
+        // The copies of a live object that carry its raster effects are measured with them in its art.
+        if vectorcraft_doc::live::is_live(n)
+            && copies_carry_raster(n)
+            && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, None))
+        {
+            return self.member_extent(&art);
+        }
         // The copies of a group or layer that carry its raster effects are measured with them.
         let ran = self.ran(n);
-        let own = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-            outer_effects(n)
-        } else {
-            &ran.as_deref().unwrap_or(n).appearance.effects
+        let own = match n.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => container_outer_effects(Some(self.symbols.document()), n),
+            _ => Cow::Borrowed(ran.as_deref().unwrap_or(n).appearance.effects.as_slice()),
         };
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(own, n.id.0)))
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&own, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
@@ -2518,7 +2542,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         crate::clip_outline(art.as_deref().unwrap_or(n)).map(|(g, _)| g)
     }
 
-    /// The contours, for measuring, of what raster effects on `n`, a path, type or an image, clip to
+    /// The contours, for measuring, of what raster effects on `n`, a path, type, an image or a symbol instance, clip to
     /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
     /// cancel each other out in it, which leaves its bounds as they are.
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
@@ -2537,7 +2561,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
-    /// type or an image, and the places it is drawn in: the box of an image on white, else the outline
+    /// type, an image or a symbol instance, and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
@@ -2584,8 +2608,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(self.placing(node, || maps.iter().filter_map(place).reduce(|x, y| x.union(y))))
     }
 
-    /// A path, type or an image whose own Rasterize effect is followed by Transform effects that move
-    /// or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
+    /// A path, type, an image or a symbol instance whose own Rasterize effect is followed by Transform
+    /// effects that move or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
     /// place the image. `None` for any other object, and for one the renderer draws through other art
     /// (with a 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of
     /// that art after its Transform effects.
@@ -2645,6 +2669,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if !self.three_d {
             crate::group::take_measured_art(&mut art);
         }
+        // The marks that copies of the object's members carry are left out, as its own are.
+        let mut art = without_carried_marks(&art).into_owned();
         // The art's members can still need evaluation: type's fills and strokes, the members of
         // an evaluated group, and the objects in a symbol's art, including their trimmed strokes.
         if let Some(m) = self.clip_art(&art).or_else(|| self.with_drawn_members(&art)) {
@@ -2766,7 +2792,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn shown_symbol_art(&self, n: &Node) -> Option<Arc<Node>> {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
         let art = self.symbols.measure_art(symbol, Arc::clone)?;
-        if n.extras().symbol_overrides.is_empty() && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n) {
+        if n.extras().symbol_overrides.is_empty()
+            && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
+            && !vectorcraft_doc::symbol_overrides::counts_images(&art, n)
+        {
             return Some(vectorcraft_doc::symbol_overrides::root_shown(&art));
         }
         Some(Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(&art, n)))
@@ -2861,8 +2890,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// geometry effects or potentially trimmed strokes is evaluated as the renderer evaluates it
     /// ([`expanded_live_group`]). Its evaluated art keeps those objects' geometry effects.
     /// The flag is set when trimming is the only reason to use the evaluated art.
+    /// The art is without the crop marks around the whole object. Those that its copies carry are in
+    /// it, as they count against the limits on copied art: callers take them out
+    /// ([`without_carried_marks`]).
     /// `None` when no evaluation is needed, and for a symbol instance past [`MAX_INSTANCES`].
     fn own_art(&self, n: &Node) -> Option<(Node, bool)> {
+        if has_outer_crop_marks(n) {
+            return self.own_art(&without_outer_crop_marks(n));
+        }
         let doc = Some(self.symbols.document());
         // A symbol instance with a 3D effect of its own counts toward MAX_INSTANCES before its art is built.
         let counted = matches!(n.kind, NodeKind::SymbolInstance { .. }) && self.projects(n);
