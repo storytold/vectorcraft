@@ -4101,11 +4101,7 @@ mod tests {
     /// off or where only the Normal character style gives one. Stroked type has Normal's too.
     #[test]
     fn type_without_a_stroke_takes_the_weight_its_styles_give() {
-        let sheets = [
-            ("Normal", "/5 << >>"),
-            ("Heavy", "/5 << /32 << /63 5 >> >> /6 0"),
-            ("Off", "/5 << /32 << /57 false /63 5 >> >> /6 0"),
-        ];
+        let sheets = [("Normal", "/5 << >>"), ("Heavy", "/5 << /32 << /63 5 >> >> /6 0"), ("Off", "/5 << /32 << /57 false /63 5 >> >> /6 0")];
         let mut texts = with_para_sheets("/57 false /63 2", &sheets, "");
         for sheet in ["/0 (Bold) /5 0 /6 << /63 3 >>", "/0 (Bare) /5 0 /6 << /57 false /63 3 >>", "/0 (Plain) /5 0 /6 << /61 1 >>"] {
             texts.char_sheets.push(read(sheet.as_bytes()).unwrap());
