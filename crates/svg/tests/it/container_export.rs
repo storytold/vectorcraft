@@ -144,7 +144,7 @@ fn live_objects_keep_their_attributes_in_a_group_with_a_geometry_effect() {
     }
 }
 
-/// The objects in an envelope keep their attributes in the art the envelope bends.
+/// The live objects and symbol instances in an envelope keep their attributes in the art it bends.
 #[test]
 fn live_objects_in_an_envelope_keep_their_attributes() {
     let (mut d, content) = attributed_live_objects();

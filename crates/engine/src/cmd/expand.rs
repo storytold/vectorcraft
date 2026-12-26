@@ -1231,9 +1231,10 @@ fn fresh_ids(d: &mut Document, n: &mut Node) {
 /// Expand the shown blends, envelopes, repeats and Intertwine groups under `root` that hold a
 /// pattern fill [`holds_transparent_image_patterns_within`] counts with `levels` into the art the exporters write for
 /// them ([`expand_live_deep`](vectorcraft_render::effects::expand_live_deep), under one budget for
-/// everything nested in each), so the shapes they draw are leaves. The objects that art holds count
-/// in `made`, and an object whose art would take `made` past `budget` stays live. Returns how many
-/// were expanded.
+/// everything nested in each), so the shapes they draw are leaves. The art has the object's
+/// attributes and its mode in a compound shape ([`Node::stand_in_for`]). The objects that art holds
+/// count in `made`, and an object whose art would take `made` past `budget` stays live. Returns how
+/// many were expanded.
 fn expand_live_with_transparent_image_patterns(
     d: &mut Document,
     root: NodeId,
@@ -1286,6 +1287,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         made.set(made.get() + size);
         g.id = *id;
+        g.stand_in_for(n);
         vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, *id));
         fresh_ids(d, &mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;

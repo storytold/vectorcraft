@@ -197,6 +197,51 @@ fn a_repeat_past_the_budget_stays_live() {
     }
 }
 
+/// A blend and a repeat of squares with a colorized image pattern fill, set to Subtract in a compound
+/// shape, become art with their attributes and shape mode when the pattern fills are expanded.
+#[test]
+fn live_objects_keep_their_attributes_and_shape_mode_when_their_patterns_are_expanded() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Node, NodeKind, RepeatSpec, ShapeMode};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = d.layers[0].id;
+    let square = d.node(square).unwrap().clone();
+    let keys = vec![Arc::new(d.reid(&square)), Arc::new(d.reid(&square))];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = NodeKind::Blend { children: keys, spec };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(d.reid(&square))], 5.0, 5.0));
+    let mut members = vec![Arc::new(d.reid(&square))];
+    for (kind, name) in [(blend, "blend"), (repeat, "repeat")] {
+        let mut n = Node::new(d.alloc_id(), kind);
+        n.edit_attrs(|a| {
+            a.url = format!("https://example.com/{name}");
+            a.svg_id = Some(format!("the-{name}"));
+            a.classes = vec![format!("kind-{name}")];
+            a.data = vec![("part".into(), name.into())];
+            a.events = vec![("onclick".into(), format!("show('{name}')"))];
+        });
+        n.extras_mut().shape_mode = ShapeMode::Subtract;
+        members.push(Arc::new(n));
+    }
+    let attrs = [members[1].extras().attrs.clone(), members[2].extras().attrs.clone()];
+    let mut shape = Node::group(d.alloc_id(), members);
+    shape.extras_mut().compound_shape = true;
+    let id = d.insert(Some(layer), 0, shape).unwrap();
+
+    crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap();
+
+    let [_, blend, repeat] = d.node(id).unwrap().children().unwrap().as_slice() else { panic!("three members") };
+    for (member, attrs) in [blend, repeat].into_iter().zip(attrs) {
+        assert!(matches!(member.kind, NodeKind::Group { .. }), "{member:?}");
+        assert!(attrs.is_some());
+        assert_eq!(member.extras().attrs, attrs);
+        assert_eq!(member.extras().shape_mode, ShapeMode::Subtract);
+    }
+}
+
 /// [`colorized_pattern_over_blue`] with the square filled with a pattern named `outer` whose tile
 /// art is a 32 pt square filled with the colorized image pattern.
 fn nested_colorized_pattern_over_blue() -> Session {
