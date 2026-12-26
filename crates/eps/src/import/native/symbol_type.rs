@@ -54,6 +54,9 @@ type Regions = HashMap<String, Vec<Region>>;
 /// Text objects made from the text document: the story, the frame's place in it, and the object's id.
 type MadeText = Vec<(u32, usize, NodeId)>;
 
+/// What the text slots of a symbol's art take, with the slots ([`symbol_content`]).
+type SlotContent = (Vec<Content>, Vec<SlotInfo>);
+
 /// What each text slot became, by the slot's id.
 type FilledSlots = HashMap<NodeId, Filled>;
 
@@ -243,7 +246,7 @@ fn symbol_content(
     template: (f64, f64),
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
-) -> Result<Option<(Vec<Content>, Vec<SlotInfo>)>, &'static str> {
+) -> Result<Option<SlotContent>, &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
     let whole = infos.iter().all(|i| i.look.is_none() && i.frame == 0 && read.size(i).is_some_and(|(frames, _)| frames == 1));
@@ -1305,6 +1308,22 @@ mod tests {
         let mut t = vectorcraft_doc::TextObject::point(r.origin(), text, Default::default());
         (t.xf, t.kind) = (Affine::IDENTITY, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(r) });
         Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t))))
+    }
+
+    /// The page's hidden type can be that of a hidden instance that went with its symbol, so a hidden text
+    /// object whose type isn't made can't take it.
+    #[test]
+    fn hidden_page_type_can_be_that_of_a_symbol_left_out() {
+        let mut doc = Document::new(100.0, 100.0);
+        let made = |doc: &mut Document| -> Made { (Box::new(Node::group(doc.alloc_id(), vec![])), None) };
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: false, art_path: None, look: None, group: None, key: false };
+        let hidden = [page_text(&mut doc, Rect::new(0.0, 0.0, 40.0, 10.0), (0.0, 8.0), "Sale")];
+        let infos = [info];
+        for (left_hidden, made, refused) in [(true, None, true), (false, None, false), (true, Some(made(&mut doc)), false)] {
+            let instances = InstanceType { left_hidden, ..InstanceType::default() };
+            assert_eq!(instances.check_hidden(&infos, &[made], &hidden).err(), refused.then_some(SYMBOL_TYPE_SHARED_PAGE), "{left_hidden}");
+            assert_eq!(instances.check_hidden(&infos, &[None], &[]), Ok(()), "no hidden type on the page");
+        }
     }
 
     /// Texts next to each other on a line are compared one by one when no region has them all, each
