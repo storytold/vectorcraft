@@ -971,6 +971,21 @@ fn use_another_account_asks_first_while_a_picture_is_being_made() {
 }
 
 #[test]
+fn confirming_a_sign_out_stops_a_request_that_has_not_gone_out() {
+    let mut rig = Rig::signed_in();
+    // The sign-out does not succeed, so the account stays open.
+    for _ in 0..3 {
+        rig.service.then(LOGOUT, None);
+    }
+    let unsent = rig.app.artcraft_generate.unsent();
+    rig.click("Sign Out...");
+    assert!(!unsent.is_cancelled(), "not before the person confirms");
+    rig.click("Sign Out");
+    rig.see("ArtCraft could not be reached.");
+    assert!(unsent.is_cancelled() && rig.kept.holds_session());
+}
+
+#[test]
 fn a_sign_out_without_the_service_offers_to_remove_the_sign_in_here() {
     let mut rig = Rig::signed_in();
     for _ in 0..3 {

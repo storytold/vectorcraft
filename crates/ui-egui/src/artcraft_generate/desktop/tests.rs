@@ -28,6 +28,11 @@ impl Runtime {
         self.sending = 1;
     }
 
+    /// What stops a request that has not gone out.
+    pub(crate) fn unsent(&self) -> CancelToken {
+        self.unsent.clone()
+    }
+
     /// The description in the panel.
     pub(crate) fn description(&mut self) -> &mut String {
         &mut self.draft.description

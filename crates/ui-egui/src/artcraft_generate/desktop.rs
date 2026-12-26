@@ -305,7 +305,7 @@ pub struct Runtime {
     open: Option<Open>,
     /// Cancelled when the account changes. Turning ArtCraft off leaves it alone.
     work: CancelToken,
-    /// Stops an unsent request when the account changes, ArtCraft is turned off, or permission is revoked.
+    /// Stops an unsent request when the account changes, a sign-out starts, ArtCraft is turned off, or permission is revoked.
     unsent: CancelToken,
     /// The pictures being finished and whether a save failure was reported during that work.
     following: BTreeMap<JobId, bool>,
@@ -373,7 +373,7 @@ impl Default for Runtime {
 
 impl Runtime {
     /// Stops a request that has not gone out. One that has gone out goes on, since only its answer tells what was spent.
-    fn stop_unsent(&mut self) {
+    pub(crate) fn stop_unsent(&mut self) {
         self.unsent.cancel();
         self.unsent = CancelToken::new();
     }
