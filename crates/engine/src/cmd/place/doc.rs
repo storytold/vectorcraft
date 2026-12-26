@@ -15,7 +15,8 @@
 //!   (U+000D) ends a paragraph, and so does a page or section break (U+000C) at the end of a
 //!   paragraph's properties (PapxFkp); a line break
 //!   (U+000B) starts a new paragraph in the same formatting. A table's cells (cell marks, U+0007)
-//!   are separated by tabs and each row (a table terminating mark) is a paragraph. Tabs are tabs,
+//!   are separated by tabs and each row (a table terminating mark) is a paragraph; of merged cells,
+//!   only the first gives its text ([`merged`]). Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
 //!   U+0015), its result is read.
 //! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
@@ -30,9 +31,9 @@
 //!   note from a new paragraph, in the order of their references ([`notes`]). The references of
 //!   automatically numbered notes, and the places of the numbers in the notes' own text, are placed
 //!   as numbers in their own formatting: 1, 2, 3 for footnotes and i, ii, iii for endnotes. A note
-//!   referred to in hidden or deleted text or in a field's instructions is left out with that
-//!   reference. When the notes of one kind can't be read, the rest is placed without them. This
-//!   order and numbering are VectorCraft's own.
+//!   referred to in hidden or deleted text or in a field's instructions, or at the start of a field
+//!   without a result, is left out with that reference. When the notes of one kind can't be read,
+//!   the rest is placed without them. This order and numbering are VectorCraft's own.
 //! - Headers and footers: the text of each header and footer the document's sections use is placed
 //!   once after the notes, each from a new paragraph ([`headers`]): section after section, first the
 //!   headers and then the footers, of the first page, of odd pages (every page, when even pages have
@@ -74,17 +75,24 @@
 //!   `sprmPIncLvl`) or the text's (`sprmCIstdPermute`), and give text back the formatting of its
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
 //!
-//! Hidden text, deleted revisions, field instructions, pictures and embedded objects, symbols that
-//! can't be read, comment references and the comments are left out. The reply's warnings name the
-//! kinds of content that were left out or changed: pictures and objects, symbols that can't be read,
-//! text that names a symbol but isn't marked as one, fields, fields left out (no result, or nested
-//! too deep), text boxes, notes, headers and footers, comments, tracked changes and tables. Each
-//! warning comes once; content of one kind that was partly placed and partly left out has a warning
-//! for each. The headers and footers of more than 100,000 sections are left out as ones that can't
-//! be read are. A stream larger than [`MAX_STREAM`] bytes, a main text, text boxes, notes, headers
-//! and footers that together are longer than [`text::MAX_TEXT`] characters, more than
-//! [`MAX_PIECES`] pieces or [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character
-//! or of paragraph properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the sections, the
+//! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
+//!   an inline graphic where it is in the text, and so is the picture an embedded object shows. A
+//!   floating picture ([`floating`]) is one where its anchor (U+0008) is.
+//!
+//! Hidden text, deleted revisions, field instructions, drawn shapes, pictures in a group of shapes
+//! or filling a shape, symbols that can't be read, comment references and the comments are left out.
+//! The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
+//! floating shapes that can't be read, symbols that can't be read, text that names a symbol but isn't
+//! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, headers
+//! and footers, comments, tracked changes and tables, and the pictures left out for each reason. Each
+//! warning comes once; content of one kind that was partly placed and partly left
+//! out has a warning for each. The headers and footers of more than 100,000 sections are left out as
+//! ones that can't be read are. A stream larger than [`MAX_STREAM`] bytes (the `Data` stream, which
+//! holds the inline pictures, has the limits of the pictures instead), a main text, text boxes,
+//! notes, headers and footers that together are longer than [`text::MAX_TEXT`] characters, more than
+//! [`MAX_PIECES`] pieces or
+//! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
+//! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the sections, the
 //! property runs and the pieces' lists (some of which count each time they are applied),
 //! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
 //! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
@@ -97,15 +105,20 @@
 use std::borrow::Cow;
 
 use craft_cfb::CompoundFile;
-use vectorcraft_doc::text::Kashida;
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+use super::docx::pictures::Limits;
+use super::stories::{NOTE_NAMES, story_end};
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 
 mod boxes;
+mod floating;
 mod headers;
+mod merged;
 mod notes;
+mod pictures;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -168,8 +181,8 @@ pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
 
 /// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
 /// boxes, footnotes and endnotes, then its headers and footers and the text of their text boxes, with
-/// their character and paragraph formatting, and a warning for each kind of content left out or
-/// changed.
+/// their character and paragraph formatting and pictures, and a warning for each kind of content left
+/// out or changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
@@ -181,15 +194,20 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
-    let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
-    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors, 0), (&wd, &table), &pieces, &fib, cmd)?;
-    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
-    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;
+    let anchors = boxes::anchor_places(&text);
+    // The characters the document stores in the texts counted so far, also of ones that can't be read
+    // or are not placed.
+    let mut stored = fib.ccp_text as usize;
+    let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
+    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
+    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, &mut stored, cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {
-        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors, h.left_out), (&wd, &table), &pieces, &fib, cmd)?,
+        Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?,
         None => Some(vec![]),
     };
+    let header_anchors = headers.as_ref().map(|h| h.anchors.as_slice()).unwrap_or_default();
+    let floating = floating::Floating::read([&anchors, header_anchors], &wd, &table, &fib, cmd);
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
@@ -216,7 +234,11 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let headers = headers.unwrap_or_default();
     r.seen.unused_headers = headers.unused;
     r.headers = headers.starts;
+    r.pictures = pictures::Inline::new(&file, Limits::default());
+    r.floating = floating;
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
+    // Pictures aren't read after Cancel.
+    vectorcraft_doc::cancel::check()?;
     let warnings = r.warnings(&fib);
     Ok((r.finish(cmd)?, warnings))
 }
@@ -382,12 +404,14 @@ fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Ve
 
 /// The sprms the reader knows that a Prm0 can name, by their `isprm` (§2.9.215); each has a
 /// one-byte operand.
-const PRM0: [(u16, u16); 17] = [
+const PRM0: [(u16, u16); 19] = [
     (0x04, 0x2602),
     (0x05, 0x2461),
+    (0x18, 0x2416),
     (0x19, 0x2417),
     (0x41, 0x0800),
     (0x42, 0x0801),
+    (0x47, 0x0806),
     (0x53, 0x2A33),
     (0x55, 0x0835),
     (0x56, 0x0836),
@@ -661,19 +685,21 @@ thread_local! {
     pub(crate) static PRLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Calls `f` with each Prl of `grpprl`: its sprm and its operand.
-fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) {
+/// Calls `f` with each Prl of `grpprl`: its sprm and its operand. False when the list is cut short: its
+/// last Prl has no whole operand and is not zero bytes that fill the list up.
+fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
         #[cfg(test)]
         PRLS_READ.with(|n| n.set(n.get() + 1));
         let rest = grpprl.get(at + 2..).unwrap_or_default();
-        let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { return };
+        let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { break };
         // A variable operand's bytes follow its size.
         let op = if sprm >> 13 == 6 && !matches!(sprm, 0xD608 | 0xC615) { op.get(1..).unwrap_or_default() } else { op };
         f(sprm, op);
         at += 2 + n;
     }
+    grpprl.iter().skip(at).all(|b| *b == 0)
 }
 
 /// A style of the style sheet.
@@ -881,6 +907,12 @@ struct Chars {
     special: bool,
     /// Of a symbol, its font's number in the font table and its character code (sprmCSymbol).
     symbol: Option<(u16, u16)>,
+    /// Of a picture character, the position of its picture in the `Data` stream (sprmCPicLocation),
+    /// and whether it stands for binary data instead (sprmCFData).
+    location: Option<i32>,
+    data: bool,
+    /// Of an [`INLINE_CHAR`], the number of the picture it shows.
+    picture: Option<usize>,
 }
 
 impl Default for Chars {
@@ -904,6 +936,9 @@ impl Default for Chars {
             inserted: false,
             special: false,
             symbol: None,
+            location: None,
+            data: false,
+            picture: None,
         }
     }
 }
@@ -950,6 +985,9 @@ impl Chars {
             inserted: c.inserted.on(self.inserted),
             special: c.special.on(self.special),
             symbol: c.symbol.or(self.symbol),
+            location: c.location.or(self.location),
+            data: c.data.on(self.data),
+            picture: self.picture,
         }
     }
 }
@@ -1015,6 +1053,8 @@ struct CharsChange {
     inserted: Toggle,
     special: Toggle,
     symbol: Option<(u16, u16)>,
+    location: Option<i32>,
+    data: Toggle,
 }
 
 impl CharsChange {
@@ -1040,6 +1080,8 @@ impl CharsChange {
         match sprm {
             0x0800 => toggle(&mut self.deleted),
             0x0801 => toggle(&mut self.inserted),
+            0x0806 => toggle(&mut self.data),
+            0x6A03 => self.location = u32_at(op, 0).map(|v| v as i32).or(self.location),
             0x0835 => toggle(&mut self.bold),
             0x0836 => toggle(&mut self.italic),
             0x0837 => toggle(&mut self.strike),
@@ -1125,6 +1167,8 @@ impl CharsChange {
             inserted: toggle(self.inserted, later.inserted),
             special: toggle(self.special, later.special),
             symbol: later.symbol.or(self.symbol),
+            location: later.location.or(self.location),
+            data: toggle(self.data, later.data),
         }
     }
 }
@@ -1161,10 +1205,11 @@ impl Direct {
     }
 
     /// Takes character style `istd`, or none, dropping the formatting listed before it apart from
-    /// whether the text is deleted, inserted or a special character, and the symbol it stands for.
+    /// whether the text is deleted, inserted or a special character, and the symbol or picture it
+    /// stands for.
     fn restyle(&mut self, istd: Option<u16>) {
-        let CharsChange { deleted, inserted, special, symbol, .. } = self.change;
-        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, symbol, ..CharsChange::default() } };
+        let CharsChange { deleted, inserted, special, symbol, location, data, .. } = self.change;
+        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, symbol, location, data, ..CharsChange::default() } };
     }
 
     /// This, then `later` in the same list of properties.
@@ -1312,7 +1357,6 @@ impl Para {
 /// The kinds of content a warning names.
 #[derive(Clone, Copy, Default)]
 struct Seen {
-    pictures: bool,
     /// Symbols that could not be read.
     symbols: bool,
     /// Text that names a symbol but isn't marked as one.
@@ -1383,6 +1427,8 @@ struct Reader<'a> {
     fonts: &'a [Font],
     /// The lists of properties the pieces' Prm1s name.
     modifiers: &'a [Modifier],
+    pictures: pictures::Inline<'a>,
+    floating: floating::Floating<'a>,
     /// The paragraph being read.
     para: Para,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
@@ -1392,10 +1438,15 @@ struct Reader<'a> {
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
     cell_tab: bool,
+    /// The cells of the story being read that merged cells cover.
+    cells: merged::Cells,
     /// The fields open: true while their instructions are being read.
     fields: Vec<bool>,
     /// The fields of `fields` whose instructions are being read.
     in_instructions: usize,
+    /// The start of the outermost of those fields, where a note's reference can be: the note is shown
+    /// once the field has a result.
+    field_start: Option<usize>,
     /// Fields begun past [`MAX_FIELDS`] and not yet ended.
     field_overflow: usize,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
@@ -1429,12 +1480,16 @@ impl<'a> Reader<'a> {
             sheet,
             fonts,
             modifiers,
+            pictures: pictures::Inline::default(),
+            floating: floating::Floating::default(),
             para: Para::default(),
             pending: None,
             cell_end: None,
             cell_tab: false,
+            cells: merged::Cells::default(),
             fields: vec![],
             in_instructions: 0,
+            field_start: None,
             field_overflow: 0,
             spans: vec![],
             len: 0,
@@ -1461,32 +1516,33 @@ impl<'a> Reader<'a> {
         let mut paragraphs_read = 0usize;
         // The stories after the main text whose start has been reached.
         let mut parts_read = 0;
+        // The story being read is left out.
+        let mut left_out = false;
         let mut start = 0;
         while start < text.len() && !self.full {
-            let next = self.part_after(parts_read).filter(|(at, ..)| *at == start);
-            if let Some((_, _, part)) = next {
+            if let Some((_, shown, part)) = self.part_after(parts_read).filter(|(at, ..)| *at == start) {
                 self.end_story();
                 self.part = part;
                 parts_read += 1;
-            }
-            let story_end = self.part_after(parts_read).map_or(text.len(), |(at, ..)| at);
-            // A text box anchored in text that is left out, or a note whose reference is in such
-            // text, is left out with it.
-            if let Some((_, false, part)) = next {
+                // A text box anchored in text that is left out, or a note whose reference is in such
+                // text, is left out with it.
+                left_out = !shown;
                 match part {
+                    _ if shown || self.in_covered_cell(part) => {}
                     Part::Note { kind, .. } => set(&mut self.seen.hidden_notes, kind),
                     _ => self.seen.hidden_boxes = true,
                 }
-                start = story_end;
-                self.at = start;
-                continue;
             }
+            let story_end = self.part_after(parts_read).map_or(text.len(), |(at, ..)| at);
             // A paragraph runs to its mark: a paragraph or cell mark, or a page or section break at
             // the end of its paragraph properties.
             let ends = |&(c, fc, width, _): &Char| {
                 matches!(c, '\r' | '\u{7}')
                     || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
             };
+            if !left_out {
+                self.find_covered_cells(text, start..story_end, chpx, papx, ends);
+            }
             let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
             // The mark that guards a header or footer, after the mark of its last paragraph.
@@ -1499,6 +1555,11 @@ impl<'a> Reader<'a> {
             if paragraphs_read > MAX_PARAGRAPHS {
                 self.full = true;
                 return Ok(());
+            }
+            if left_out {
+                start = end;
+                self.at = start;
+                continue;
             }
             let (mark_fc, mark_prm) = segment.last().map(|&(_, fc, _, prm)| (fc, prm)).unwrap_or_default();
             let run = run_at(papx, mark_fc).and_then(|i| Some((papx.get(i)?, paragraphs.get_mut(i)?)));
@@ -1534,7 +1595,9 @@ impl<'a> Reader<'a> {
                     }
                 };
                 cached = Some((key, chars));
-                self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                if !self.covered(ch.0, &chars) {
+                    self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                }
                 self.at += 1;
             }
             start = end;
@@ -1627,37 +1690,22 @@ impl<'a> Reader<'a> {
         self.seen.unread_fields |= self.in_instructions > 0;
         self.fields.clear();
         self.in_instructions = 0;
+        self.field_start = None;
         self.field_overflow = 0;
         self.cell_tab = false;
         let from = std::mem::take(&mut self.story);
         let cell = self.cell_end.take();
         let last = self.pending.take().or(cell).unwrap_or_else(|| (self.para, self.spans.last().map_or(Chars::default(), |s| s.1)));
-        // The first of the breaks after the story's last text: its run, its place there, its
-        // formatting, and the number of breaks from it on.
-        let mut cut: Option<(usize, usize, Chars, usize)> = None;
-        let mut breaks = 0;
-        let mut blank = true;
-        'story: for i in (from.spans.saturating_sub(1)..self.spans.len()).rev() {
-            let Some((s, chars)) = self.spans.get(i) else { continue };
-            let own = if i + 1 == from.spans { from.last } else { 0 };
-            for (at, c) in s.get(own..).unwrap_or_default().char_indices().rev() {
-                if c == '\n' {
-                    breaks += 1;
-                    cut = Some((i, own + at, *chars, breaks));
-                } else if !c.is_whitespace() {
-                    blank = false;
-                    break 'story;
-                }
-            }
-        }
+        let (blank, cut) = story_end(&self.spans, from.spans, from.last);
         if blank {
             // Nothing of the story is kept.
             self.keep(from.spans, from.last, from.paras);
             self.pending = from.pending;
-        } else if let Some((i, at, mark, breaks)) = cut {
-            let paras = self.paras.len().saturating_sub(breaks);
+        } else if let Some(cut) = cut {
+            let paras = self.paras.len().saturating_sub(cut.breaks);
+            let mark = self.spans.get(cut.span).map_or(Chars::default(), |s| s.1);
             self.pending = self.paras.get(paras).map(|para| (*para, mark));
-            self.keep(i + 1, at, paras);
+            self.keep(cut.span + 1, cut.at, paras);
         } else {
             self.pending = Some(last);
         }
@@ -1748,11 +1796,11 @@ impl<'a> Reader<'a> {
         if chars.deleted {
             return;
         }
-        // A note is placed with its reference, whatever character that is: its mark can start with
-        // a field.
+        // A note is placed with its reference, whatever character that is. Its mark can start with a
+        // field, and then it is placed with the field's result.
         let left_out = self.field_overflow > 0 || self.in_instructions > 0 || chars.hidden;
         let number = match self.part {
-            Part::Main if !left_out => notes::refer(&mut self.notes, self.at),
+            Part::Main if !left_out && c != '\u{13}' => notes::refer(&mut self.notes, self.at),
             Part::Note { kind, index } if c == '\u{2}' => self.notes.get(kind).and_then(|n| n.number(index)).map(str::to_string),
             _ => None,
         };
@@ -1760,6 +1808,9 @@ impl<'a> Reader<'a> {
             '\u{13}' => {
                 if self.fields.len() < MAX_FIELDS && self.field_overflow == 0 {
                     self.fields.push(true);
+                    if self.in_instructions == 0 {
+                        self.field_start = (!left_out && matches!(self.part, Part::Main)).then_some(self.at);
+                    }
                     self.in_instructions += 1;
                 } else {
                     self.seen.unread_fields = true;
@@ -1774,6 +1825,13 @@ impl<'a> Reader<'a> {
                     }
                     self.seen.fields = true;
                 }
+                if self.in_instructions == 0
+                    && let Some(at) = self.field_start.take()
+                {
+                    // The reference of an automatically numbered note is never a field's start, so
+                    // there is no number to write.
+                    notes::refer(&mut self.notes, at);
+                }
                 return;
             }
             '\u{15}' => {
@@ -1782,6 +1840,9 @@ impl<'a> Reader<'a> {
                 } else if self.fields.pop() == Some(true) {
                     // A field that ends without a separator has no result.
                     self.in_instructions = self.in_instructions.saturating_sub(1);
+                    if self.in_instructions == 0 {
+                        self.field_start = None;
+                    }
                     self.seen.unread_fields = true;
                 }
                 return;
@@ -1792,6 +1853,9 @@ impl<'a> Reader<'a> {
             return;
         }
         let para = self.para;
+        let (location, data) = (chars.location, chars.data);
+        // They are of no other character, whose run they would split.
+        let chars = Chars { location: None, data: false, ..chars };
         match c {
             // The number of an automatically numbered note, at its reference and in its own text.
             '\u{2}' => number.iter().flat_map(|n| n.chars()).for_each(|c| self.put(c, chars)),
@@ -1803,7 +1867,16 @@ impl<'a> Reader<'a> {
             '\u{C}' if mark => self.end_paragraph(para, chars),
             '\u{B}' => self.end_paragraph(para, chars),
             '\u{8}' if self.boxes.iter_mut().any(|b| boxes::show(b, self.at)) => {}
-            '\u{1}' | '\u{8}' => self.seen.pictures = true,
+            // The data of a form field or a hyperlink, which shows nothing.
+            '\u{1}' if data => {}
+            '\u{1}' => {
+                let picture = self.pictures.read(location);
+                self.put_picture(picture, chars);
+            }
+            '\u{8}' => {
+                let picture = self.floating.show(self.at, &mut self.pictures);
+                self.put_picture(picture, chars);
+            }
             '\u{1E}' => self.put('\u{2011}', chars),
             '\u{1F}' => self.put('\u{AD}', chars),
             '\t' => self.put('\t', chars),
@@ -1829,6 +1902,14 @@ impl<'a> Reader<'a> {
         // A symbol font keeps its characters at U+F000 to U+F0FF.
         let code = if named.symbols && (0x20..=0xFF).contains(&code) { 0xF000 | code } else { code };
         char::from_u32(u32::from(code)).filter(|c| !c.is_control()).map(|c| (font, c))
+    }
+
+    /// Adds the picture with the number `picture` to the text, in formatting `chars`. None: it is left
+    /// out.
+    fn put_picture(&mut self, picture: Option<usize>, chars: Chars) {
+        if picture.is_some() {
+            self.put(INLINE_CHAR, Chars { picture, ..chars });
+        }
     }
 
     /// The end of a paragraph in formatting `para` whose mark is in formatting `mark`.
@@ -1880,10 +1961,14 @@ impl<'a> Reader<'a> {
         self.push('\n', mark);
     }
 
-    /// Adds `c` to the text in formatting `chars`. The limits hold for the story being read alone:
-    /// [`Self::end_story`] checks it with the ones before it, once the blank paragraphs at its end
-    /// are dropped.
-    fn push(&mut self, c: char, chars: Chars) {
+    /// Adds `c` to the text in formatting `chars`; each picture is a run of its own. The limits hold
+    /// for the story being read alone: [`Self::end_story`] checks it with the ones before it, once the
+    /// blank paragraphs at its end are dropped.
+    fn push(&mut self, c: char, mut chars: Chars) {
+        // A tab or a break written in the formatting of a picture shows none.
+        if c != INLINE_CHAR {
+            chars.picture = None;
+        }
         self.len += c.len_utf8();
         if self.len.saturating_sub(self.story.len) > text::MAX_TEXT {
             self.full = true;
@@ -1891,7 +1976,7 @@ impl<'a> Reader<'a> {
         }
         let runs = self.spans.len().saturating_sub(self.story.spans);
         match self.spans.last_mut() {
-            Some((s, f)) if *f == chars => s.push(c),
+            Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
@@ -1901,8 +1986,11 @@ impl<'a> Reader<'a> {
     /// the other stories `fib` gives a length.
     fn warnings(&self, fib: &Fib) -> Vec<String> {
         let mut out = vec![];
-        if self.seen.pictures {
-            out.push("the Word document's pictures and embedded objects were left out".to_string());
+        if self.pictures.shapes {
+            out.push("the Word document's drawn shapes, and floating pictures in a group or filling a shape, were left out".to_string());
+        }
+        if self.floating.unread {
+            out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
         }
         if self.seen.symbols {
             out.push("the Word document's symbols whose font or character can't be read were left out".to_string());
@@ -1932,12 +2020,12 @@ impl<'a> Reader<'a> {
         if self.seen.unread_anchors {
             out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
         }
-        for ((name, notes), _) in notes::NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
+        for ((name, notes), _) in NOTE_NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
             // The document may number them in another way.
             let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
             out.push(format!("the Word document's {name} were placed after its text{numbered}"));
         }
-        for (name, _) in notes::NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
+        for (name, _) in NOTE_NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
             out.push(format!("the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out"));
         }
         if self.seen.headers {
@@ -1956,6 +2044,7 @@ impl<'a> Reader<'a> {
             let list = if rest.is_empty() { (*last).to_string() } else { format!("{} and {last}", rest.join(", ")) };
             out.push(format!("the Word document's {list} were left out"));
         }
+        out.extend(self.pictures.warnings());
         out
     }
 
@@ -2011,6 +2100,7 @@ impl<'a> Reader<'a> {
             all.truncate(at);
             self.paras.pop();
         }
+        let mut pictures = self.pictures.take();
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
         for (s, chars) in &self.spans {
@@ -2020,13 +2110,18 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let style = self.style(chars);
+            if let Some(picture) = chars.picture {
+                runs.push(super::pictures::run(style));
+                pictures.shown.push(picture);
+                continue;
+            }
             match runs.last_mut() {
-                Some(r) if r.style == style => r.text.push_str(piece),
+                Some(r) if r.style == style && r.inline.is_none() => r.text.push_str(piece),
                 _ => runs.push(TextRun::new(piece, style)),
             }
         }
         let paras = self.paras.iter().map(Para::style).collect();
-        Ok(Story { runs, paras, right_markers: vec![], pictures: Default::default() })
+        Ok(Story { runs, paras, right_markers: vec![], pictures })
     }
 }
 

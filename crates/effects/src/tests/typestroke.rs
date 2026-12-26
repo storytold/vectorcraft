@@ -176,6 +176,33 @@ fn enlarged_tiny_type_keeps_the_lobes_the_canvas_keeps() {
     assert!(paints_lobe(200_000.0, true), "tiny type keeps it");
 }
 
+/// Each turn of a run is decided on its own: one that is trimmed does not trim the others.
+#[test]
+fn enlarged_tiny_type_trims_only_the_turns_the_canvas_trims() {
+    use kurbo::Shape;
+    // Three-quarter arcs around the origin and (0.2, 0) under a 0.04 pt stroke. Along each quarter
+    // turn, a curve of its own, their inner sides run backward by 0.022 and 0.003 pt: past the
+    // cutoff of 0.01 pt, and not past it.
+    let mut run = craft_geom::BezPath::new();
+    for (x, r) in [(0.0, 0.006), (0.2, 0.018)] {
+        run.move_to((x + r, 0.0));
+        kurbo::Arc::new((x, 0.0), (r, r), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(1e-5, |a, b, c| run.curve_to(a, b, c));
+    }
+    let st = CharStyle { stroke_cap: LineCap::Butt, ..style(0.04) };
+    let xf = Affine::scale_non_uniform(3000.0, 1000.0);
+    let outlined = |trim: bool| {
+        let mut piece = Node::path(NodeId(7), craft_geom::PathData::from_bezpath(&run), Appearance::default());
+        let filled = stroke::with_trim_inner_lobes(trim, || paint_type_piece(&mut piece, &st, BOX, xf));
+        filled.expect("a filled stroke").path_data().unwrap().to_bezpath()
+    };
+    // The lobes past the arcs' centers show in the quarters between their caps.
+    let (tight, wide) = (xf * kurbo::Point::new(0.004, -0.004), xf * kurbo::Point::new(0.2006, -0.0006));
+    let (swept, trimmed) = (outlined(false), outlined(true));
+    assert!(swept.winding(tight) != 0 && swept.winding(wide) != 0, "with trimming off both lobes are painted");
+    assert_eq!(trimmed.winding(tight), 0, "the lobe of the tight arc is trimmed");
+    assert_ne!(trimmed.winding(wide), 0, "that of the wide arc stays");
+}
+
 /// A thin stroke of tiny type that is too complex to outline at the size it is shown at is an error
 /// where outlines must be complete. It does not vanish as a sliver of its own size.
 #[test]

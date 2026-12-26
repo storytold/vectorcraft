@@ -320,6 +320,32 @@ fn pictures_count_once_toward_their_limits() {
     assert_eq!(draw(3, 2).unwrap_err(), TOO_LARGE);
 }
 
+/// A canceled export draws no picture it does not have yet and prepares no material.
+#[test]
+fn a_canceled_export_draws_no_more_pictures() {
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
+    let mut runs = 0;
+    let mut draw = |factor: f32| {
+        pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[factor]), |_| {
+            runs += 1;
+            Ok(vec![png_header(1, 0)])
+        })
+    };
+    assert_eq!(draw(0.0).unwrap(), [0]);
+    let base = SurfaceMaterial { base_color: Some(WHITE), ..Default::default() };
+    let (doc, surface) = textured(base, &[(Role::BaseColor, [[10, 20, 30, 255], [200, 100, 50, 255]])]);
+    let parts = [covered(WHITE, &surface)];
+    assert!(LibrarySurfaces::new(&doc, "usda", &parts, &[]).unwrap().is_some());
+    token.cancel();
+    vectorcraft_doc::cancel::scope(&token, None, || {
+        assert_eq!(draw(0.0).unwrap(), [0], "the picture is there");
+        assert_eq!(draw(1.0).unwrap_err(), "cancelled");
+        assert_eq!(LibrarySurfaces::new(&doc, "usda", &parts, &[]).err().as_deref(), Some("cancelled"));
+    });
+    assert_eq!(runs, 1);
+}
+
 /// Pictures that may still draw `left` pixels.
 fn pictures_with(left: u64) -> pictures::Pictures {
     let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
@@ -359,6 +385,22 @@ fn a_picture_past_the_pixel_limit_is_refused_before_it_is_drawn() {
         assert_eq!(refused(pixels), None, "{alpha}");
         assert!(drawn_too_many(refused(pixels - 1)), "{alpha}");
     }
+}
+
+/// An opacity picture past the pixel limit is refused before it is made, which leaves the color
+/// picture with its alpha. An opaque picture needs none and is not counted.
+#[test]
+fn an_opacity_picture_past_the_pixel_limit_is_refused_before_it_is_made() {
+    let mut full = pictures::Drawn::default();
+    full.reserve(pictures::MAX_DRAWN_PIXELS).unwrap();
+    let see_through = RgbaImage::from_pixel(2, 1, Rgba([90, 90, 90, 128]));
+    let mut image = see_through.clone();
+    assert!(pictures::split_alpha(&mut image, &mut full).unwrap_err().contains("draw too many pixels"));
+    assert_eq!(image, see_through);
+    let mut full = pictures::Drawn::default();
+    full.reserve(pictures::MAX_DRAWN_PIXELS).unwrap();
+    let mut opaque = RgbaImage::from_pixel(2, 1, Rgba([90, 90, 90, 255]));
+    assert_eq!(pictures::split_alpha(&mut opaque, &mut full).unwrap(), None);
 }
 
 /// Materials that differ only in a factor share their maps, and the byte limit covers the maps held

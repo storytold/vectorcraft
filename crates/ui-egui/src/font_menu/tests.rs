@@ -348,7 +348,8 @@ fn family_fields(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Show as _};
     ui.set_width(crate::tests::panel_harness::ROOM.x);
     super::font_fields(app, ui);
-    let sets = super::family_sets(None, &[]);
+    let library = crate::font_library::LibraryFonts::default();
+    let sets = super::family_sets(None, &[], &library);
     super::family_picker_with_store("Table font", Bind::given("Inter".to_owned()), &DefaultStore, &sets).show(ui);
     crate::panels::character::controls(app, ui, craft::text::ui::character::CharacterRows::PROPERTIES);
 }

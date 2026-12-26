@@ -591,6 +591,13 @@ fn a_panel_receives_theme_changes_with_the_effective_light_dark_value() {
     assert_eq!(events(&mut panel), 1, "contrast changes also refresh the panel");
     panel.advance(0.3);
     assert_eq!(events(&mut panel), 0, "an unchanged theme sends no event");
+    craft::ui::testing::style::report_os_contrast(panel.ctx(), craft::theme::Contrast::High);
+    panel.app().run("prefs.set", json!({"key": "uiContrast", "value": "system"})).unwrap();
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 0, "System shows the same High contrast");
+    craft::ui::testing::style::report_os_contrast(panel.ctx(), craft::theme::Contrast::Standard);
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 1, "a change of the system's contrast also refreshes the panel");
     panel.app().run("plugin.remove", json!({"id": THEME})).unwrap();
 }
 

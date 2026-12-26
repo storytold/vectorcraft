@@ -18,12 +18,12 @@ use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at}
 
 /// The FibRgFcLcb97 pairs of the shape anchors and of the text boxes of the main text, and of the
 /// headers and footers.
-const PLCS: [(usize, usize); 2] = [(40, 56), (41, 58)];
+pub(super) const PLCS: [(usize, usize); 2] = [(40, 56), (41, 58)];
 /// The place of the main text's text boxes in [`Fib::stories`]; the headers' and footers' are next.
 const STORY: usize = 4;
 /// The sizes of a CP, an SPA and an FTXBXS.
-const CP: usize = 4;
-const SPA: usize = 26;
+pub(super) const CP: usize = 4;
+pub(super) const SPA: usize = 26;
 const FTXBXS: usize = 22;
 /// The place of a text box whose anchor the text to place does not have.
 const NO_ANCHOR: usize = usize::MAX;
@@ -62,6 +62,8 @@ pub(super) struct Start {
     anchor: usize,
     /// Its anchor has been read, in text that is placed, or it has none.
     pub(super) shown: bool,
+    /// Its anchor is in a cell that a merged cell covers.
+    pub(super) covered: bool,
     /// Its anchor could not be read, so whether it is in text that is left out isn't known.
     pub(super) unread_anchor: bool,
 }
@@ -78,14 +80,19 @@ pub(super) fn show(boxes: &mut [Start], at: usize) -> bool {
     any
 }
 
-/// The shape anchors (U+0008) of `text`, the story of `owner`: each one's character position, and
-/// its place in `text`. Empty when `owner` has no text boxes, as nothing asks for them then.
-pub(super) fn anchor_places(text: &[Char], owner: Owner, fib: &Fib) -> Vec<(u32, Option<usize>)> {
+/// Marks the text boxes of `boxes` (ordered by anchor) anchored at `at` as in a covered cell.
+pub(super) fn cover(boxes: &mut [Start], at: usize) {
+    let first = boxes.partition_point(|b| b.anchor < at);
+    for b in boxes.iter_mut().skip(first).take_while(|b| b.anchor == at) {
+        b.covered = true;
+    }
+}
+
+/// The shape anchors (U+0008) of the story `text`: each one's character position, and its place in
+/// `text`.
+pub(super) fn anchor_places(text: &[Char]) -> Vec<(u32, Option<usize>)> {
     let mut cp = 0u32;
     let mut places = vec![];
-    if fib.stories.get(STORY + owner as usize).is_none_or(|len| *len == 0) {
-        return places;
-    }
     for (at, ch) in text.iter().enumerate() {
         if ch.0 == '\u{8}' {
             places.push((cp, Some(at)));
@@ -99,23 +106,23 @@ pub(super) fn anchor_places(text: &[Char], owner: Owner, fib: &Fib) -> Vec<(u32,
 /// one is. The WordDocument stream is `wd`, and the tables are in the stream `table`. `places` are
 /// the owner's anchors, by character position: their places in `text`, or None for one in a header
 /// or footer that is not placed, whose text box is not placed either. None, and `text` as it was,
-/// when the text boxes are damaged. The characters of `text` and the text boxes, and the `left_out`
-/// ones of the owner's text that `text` doesn't hold, together may be [`text::MAX_TEXT`].
+/// when the text boxes are damaged. The characters of the text boxes are added to `stored`, which may
+/// be [`text::MAX_TEXT`].
 pub(super) fn append(
     text: &mut Vec<Char>,
-    (owner, places, left_out): (Owner, &[(u32, Option<usize>)], usize),
+    (owner, places): (Owner, &[(u32, Option<usize>)]),
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
+    stored: &mut usize,
     cmd: &str,
 ) -> Result<Option<Vec<Start>>> {
     let Some(boxes) = listed(owner, table, pieces, fib, cmd) else { return Ok(None) };
     if boxes.is_empty() {
         return Ok(Some(vec![]));
     }
-    let used = left_out as u64 + text.iter().map(|c| c.0.len_utf16() as u64).sum::<u64>();
-    let total = boxes.iter().fold(used, |n, b| n + u64::from(b.cps.end - b.cps.start));
-    if total > text::MAX_TEXT as u64 {
+    *stored = boxes.iter().fold(*stored, |n, b| n.saturating_add((b.cps.end - b.cps.start) as usize));
+    if *stored > text::MAX_TEXT {
         return Err(too_long(cmd));
     }
     let anchors = anchors(owner, places, &boxes, table, fib, cmd);
@@ -143,7 +150,8 @@ pub(super) fn append(
         if anchor == Some(Anchor::LeftOut) {
             continue;
         }
-        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, unread_anchor: anchor == Some(Anchor::Unread) });
+        let unread_anchor = anchor == Some(Anchor::Unread);
+        out.push(Start { at: text.len(), anchor: at, shown: at == NO_ANCHOR, covered: false, unread_anchor });
         text.extend(chars);
     }
     Ok(Some(out))

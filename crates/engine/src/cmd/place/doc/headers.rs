@@ -13,7 +13,7 @@
 //!   a section's first page when the section does (`sprmSFTitlePage`, §2.6.4). The PlcfSed (§2.8.26)
 //!   locates the sections' properties.
 
-use super::boxes::{Owner, anchor_places, clipped, entries};
+use super::boxes::{anchor_places, clipped, entries};
 use super::notes::places;
 use super::{Char, Fib, Piece, Result, bytes_at, each_prl, main_text, spend, text, too_long, u16_at, u32_at};
 
@@ -43,27 +43,25 @@ pub(super) struct Headers {
     /// Where each one's text starts; it ends where the next one or the text does.
     pub(super) starts: Vec<usize>,
     /// The shape anchors of the header document: each one's CP there and its place in the text, or
-    /// None when it is in a story that is not placed. Empty when the document has no text boxes in
-    /// headers and footers.
+    /// None when it is in a story that is not placed.
     pub(super) anchors: Vec<(u32, Option<usize>)>,
     /// The document holds headers or footers with text that no section uses.
     pub(super) unused: bool,
-    /// The characters (UTF-16 code units) of the header document that are not in the text, which
-    /// count toward [`text::MAX_TEXT`] all the same.
-    pub(super) left_out: usize,
 }
 
 /// Adds the text of each header and footer the sections use to `text`, once: section after section,
 /// each one where its own text is stored. The WordDocument stream is `wd`, and the tables are in the
 /// stream `table`; the sections' properties are taken from `prl_left`. None, and `text` as it was,
 /// when the headers and footers are damaged or the document has more than [`MAX_SECTIONS`] sections.
-/// The characters of `text` and the header document together may be [`text::MAX_TEXT`].
+/// The characters of the header document, also of headers and footers that are not placed, are added
+/// to `stored`, which may be [`text::MAX_TEXT`].
 pub(super) fn append(
     text: &mut Vec<Char>,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
     prl_left: &mut usize,
+    stored: &mut usize,
     cmd: &str,
 ) -> Result<Option<Headers>> {
     let [footnotes, len, ..] = fib.stories;
@@ -84,14 +82,14 @@ pub(super) fn append(
     }
     let start = fib.ccp_text.checked_add(footnotes).filter(|s| s.checked_add(len).is_some_and(|e| pieces.last().is_some_and(|p| p.end >= e)));
     let Some(start) = start else { return Ok(None) };
-    let used: usize = text.iter().map(|c| c.0.len_utf16()).sum();
-    if used.saturating_add(end as usize) > text::MAX_TEXT {
+    *stored = stored.saturating_add(end as usize);
+    if *stored > text::MAX_TEXT {
         return Err(too_long(cmd));
     }
     let Ok(chars) = main_text(wd, &clipped(pieces, &(start..start + end)), end, cmd) else { return Ok(None) };
     let Some(stories) = stories(&chars, &cps) else { return Ok(None) };
 
-    let mut out = Headers { left_out: end as usize, ..Headers::default() };
+    let mut out = Headers::default();
     // The stories placed: where each starts in the header document and in the text, and its length.
     let mut placed: Vec<(usize, usize, usize)> = vec![];
     let shown = shown(&stories, &title_pages, facing);
@@ -102,7 +100,6 @@ pub(super) fn append(
             if shown.get(i) == Some(&true) {
                 placed.push((stories.get(i).map_or(0, |s| s.0), text.len(), story.len()));
                 out.starts.push(text.len());
-                out.left_out -= story.iter().map(|c| c.0.len_utf16()).sum::<usize>();
                 text.extend_from_slice(story);
             } else {
                 out.unused |= story.iter().any(|c| !c.0.is_whitespace());
@@ -110,7 +107,7 @@ pub(super) fn append(
         }
     }
     placed.sort_unstable();
-    out.anchors = anchor_places(&chars, Owner::Headers, fib);
+    out.anchors = anchor_places(&chars);
     for (_, place) in &mut out.anchors {
         *place = place.and_then(|at| {
             let story = placed.partition_point(|p| p.0 <= at).checked_sub(1)?;
@@ -151,11 +148,14 @@ fn title_pages(wd: &[u8], plc: &[u8], n: usize, prl_left: &mut usize, cmd: &str)
             let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
             let Some(grpprl) = grpprl else { return Ok(None) };
             spend(prl_left, grpprl.len(), cmd)?;
-            each_prl(grpprl, |sprm, op| {
+            let whole = each_prl(grpprl, |sprm, op| {
                 if sprm == TITLE_PAGE {
                     title_page = op.first().is_some_and(|b| *b != 0);
                 }
             });
+            if !whole {
+                return Ok(None);
+            }
         }
         out.push(title_page);
     }

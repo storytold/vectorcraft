@@ -13,21 +13,17 @@
 //!   mark of any other note is part of the text in both places; a mark that is a symbol
 //!   (`sprmCSymbol`) is placed as symbols are anywhere.
 //! - Footnotes are numbered 1, 2, 3 and endnotes i, ii, iii through the whole document, counting
-//!   the ones that are placed. An endnote past 3,999 has its number in digits, as numbered lists
-//!   have ([`NumberStyle::format`]). Starting numbers, restarts at pages or sections and other
-//!   number formats (section properties) are not read. This numbering is VectorCraft's own.
+//!   the ones whose references are placed, also a note whose own text is blank or hidden. An endnote
+//!   past 3,999 has its number in digits, as numbered lists have ([`note_number`]). Starting
+//!   numbers, restarts at pages or sections and other number formats (section properties) are not
+//!   read. This numbering is VectorCraft's own.
 
-use vectorcraft_doc::text::NumberStyle;
-
+use super::super::stories::note_number;
 use super::boxes::{clipped, entries};
 use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
 
-/// The names of the kinds of notes in warnings, in the order of [`append`]'s lists.
-pub(super) const NAMES: [&str; 2] = ["footnotes", "endnotes"];
 /// The FibRgFcLcb97 pairs of the footnotes' and the endnotes' references and text.
 const PLCS: [(usize, usize); 2] = [(2, 3), (46, 47)];
-/// The kinds' automatic numbers.
-const NUMBERS: [NumberStyle; 2] = [NumberStyle::Arabic, NumberStyle::LowerRoman];
 /// The sizes of a CP and of an aFtnIdx or aEndIdx.
 const CP: usize = 4;
 const INDEX: usize = 2;
@@ -42,6 +38,8 @@ pub(super) struct Note {
     automatic: bool,
     /// Its reference has been read, in text that is placed.
     pub(super) shown: bool,
+    /// Its reference is in a cell that a merged cell covers.
+    pub(super) covered: bool,
     /// The automatic number its reference was given.
     number: Option<String>,
 }
@@ -77,19 +75,30 @@ impl Notes {
 }
 
 /// Marks the footnote and the endnote of `notes` whose reference is the character at `at` of the
-/// main text as shown; the automatic number the reference is written as. The characters are asked
-/// about in their order.
+/// main text as in a covered cell.
+pub(super) fn cover(notes: &mut [Notes; 2], at: usize) {
+    for kind in notes {
+        let i = kind.list.partition_point(|n| n.reference < at);
+        if let Some(note) = kind.list.get_mut(i).filter(|n| n.reference == at) {
+            note.covered = true;
+        }
+    }
+}
+
+/// Marks the footnote and the endnote of `notes` whose reference is the character at `at` of the
+/// main text as shown, unless a covered cell has it; the automatic number the reference is written
+/// as. The characters are asked about in their order.
 pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
     let mut mark = None;
-    for (kind, style) in notes.iter_mut().zip(NUMBERS) {
+    for (index, kind) in notes.iter_mut().enumerate() {
         while kind.list.get(kind.next).is_some_and(|n| n.reference < at) {
             kind.next += 1;
         }
-        let Some(note) = kind.list.get_mut(kind.next).filter(|n| n.reference == at) else { continue };
+        let Some(note) = kind.list.get_mut(kind.next).filter(|n| n.reference == at && !n.covered) else { continue };
         note.shown = true;
         if note.automatic {
             kind.count += 1;
-            note.number = Some(style.format(kind.count));
+            note.number = Some(note_number(index, kind.count));
             mark = mark.or_else(|| note.number.clone());
         }
     }
@@ -99,19 +108,19 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
 /// Adds the text of the footnotes and then of the endnotes to `text`, whose first `main` characters
 /// are the main text of the WordDocument stream `wd`, whose tables are in the stream `table`; the
 /// notes of each kind. None, and no text of theirs, for a kind whose lists or text are damaged. The
-/// characters of `text` and the notes together may be [`text::MAX_TEXT`], which is checked before the
-/// notes' text is read.
+/// characters of the notes are added to `stored`, which may be [`text::MAX_TEXT`]; it is checked
+/// before the notes' text is read, and counts text that can't be read.
 pub(super) fn append(
     text: &mut Vec<Char>,
     main: usize,
     (wd, table): (&[u8], &[u8]),
     pieces: &[Piece],
     fib: &Fib,
+    stored: &mut usize,
     cmd: &str,
 ) -> Result<[Option<Notes>; 2]> {
     let [footnotes, headers, comments, endnotes, ..] = fib.stories;
     let start = [footnotes, headers, comments].into_iter().try_fold(fib.ccp_text, u32::checked_add);
-    let mut used: usize = text.iter().map(|c| c.0.len_utf16()).sum();
     let mut out = [None, None];
     let stories = [(Some(fib.ccp_text), footnotes), (start, endnotes)];
     for ((slot, (start, len)), plcs) in out.iter_mut().zip(stories).zip(PLCS) {
@@ -126,7 +135,8 @@ pub(super) fn append(
         let Some(cps) = start.and_then(|s| Some((s, s.checked_add(len)?))).filter(|(_, e)| pieces.last().is_some_and(|p| p.end >= *e)) else {
             continue;
         };
-        if used.saturating_add(end as usize) > text::MAX_TEXT {
+        *stored = stored.saturating_add(end as usize);
+        if *stored > text::MAX_TEXT {
             return Err(too_long(cmd));
         }
         let Ok(chars) = main_text(wd, &clipped(pieces, &(cps.0..cps.0 + end)), end, cmd) else { continue };
@@ -135,10 +145,9 @@ pub(super) fn append(
         let list = notes
             .into_iter()
             .zip(places)
-            .map(|((reference, automatic), at)| Note { at: from + at, reference, automatic, shown: false, number: None })
+            .map(|((reference, automatic), at)| Note { at: from + at, reference, automatic, shown: false, covered: false, number: None })
             .collect();
         *slot = Some(Notes { list, next: 0, count: 0 });
-        used += end as usize;
         text.extend(chars);
     }
     Ok(out)
@@ -169,6 +178,11 @@ fn listed(main: &[Char], refs: &[u8], txt: &[u8], len: u32) -> Option<Listed> {
     let end = u32_at(txt, CP * n)?;
     // The notes cover the story's text, from its first character to its last or the one before.
     if starts.first() != Some(&0) || starts.last().is_none_or(|s| *s >= end) || end > len || end.saturating_add(1) < len {
+        return None;
+    }
+    // Each note has text of its own. This is checked here because the notes of damaged lists are not
+    // counted.
+    if !starts.is_sorted_by(|a, b| a < b) {
         return None;
     }
     let mut notes = vec![];
@@ -204,7 +218,7 @@ mod tests {
 
     #[test]
     fn endnotes_past_3999_are_numbered_in_digits_at_the_reference_and_in_the_note() {
-        let note = |reference| Note { at: 0, reference, automatic: true, shown: false, number: None };
+        let note = |reference| Note { at: 0, reference, automatic: true, shown: false, covered: false, number: None };
         let endnotes = Notes { list: vec![note(4), note(9)], next: 0, count: 3998 };
         let mut notes = [Notes::default(), endnotes];
         let marks = [refer(&mut notes, 4), refer(&mut notes, 9)];

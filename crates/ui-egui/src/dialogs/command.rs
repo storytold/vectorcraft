@@ -854,7 +854,10 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     let (_, label) = row_name(crate::i18n::current(), command, key);
     if let Some(options) = rasterize_color_models(command, key, setting.cmyk).or_else(|| choices(command, key)) {
         let options = options.iter().map(|(l, v)| ((*v).to_string(), Label::from(form::choice_label(l)))).collect();
-        return Some(Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string))));
+        let param = Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string)));
+        // Custom names the switches in use and is no preset to apply.
+        let presets = command == crate::menus::snapping_presets::COMMAND;
+        return Some(if presets { param.disabled_options([crate::menus::snapping_presets::CUSTOM.0]) } else { param });
     }
     if command == "text.areaOptions" && key == "flow" {
         let options =
@@ -1082,6 +1085,7 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("object.rasterize", "background") => Some(RASTERIZE_BACKGROUNDS),
         ("object.mesh.create", "appearance") => Some(MESH_APPEARANCES),
         ("object.repeat.options", "gridType") => Some(REPEAT_GRID_TYPES),
+        (crate::menus::snapping_presets::COMMAND, "preset") => Some(crate::menus::snapping_presets::CHOICES),
         _ => None,
     }
 }
@@ -2027,10 +2031,10 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
     }
 
-    /// Params that are not an object go to the command as they do with Open Repeat Options After Making a Repeat
-    /// off: the preference opens no dialog for them.
+    /// Params that are not an object are refused with Open Repeat Options After Making a Repeat on as they are with
+    /// it off: no repeat is made and no dialog opens.
     #[test]
-    fn repeat_make_with_params_that_are_not_an_object_ignores_the_preference() {
+    fn repeat_make_with_params_that_are_not_an_object_is_refused() {
         let run = |on: bool| {
             let mut app = windowed();
             app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
@@ -2043,7 +2047,7 @@ mod tests {
         };
         let (off, on) = (run(false), run(true));
         assert!(!on.0, "no dialog opens");
-        assert_eq!(on.2, 2, "the command makes the repeat with its defaults");
+        assert_eq!(on.2, 1, "the rectangle is the only undo step: no repeat is made");
         assert_eq!(on, off, "the call does what it does with the preference off");
     }
 

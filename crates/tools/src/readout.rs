@@ -19,7 +19,8 @@ pub enum Readout {
     /// the axis.
     Reflect { center: Point, angle: f64 },
     /// A Shear tool drag: where the center of the selection's bounding box is, the angle of the
-    /// shear axis (0 horizontal, 90 vertical) and the shear angle.
+    /// shear axis on the page (0 horizontal, 90 vertical, plus the angle of a turned bounding box)
+    /// and the shear angle.
     Shear { center: Point, axis: f64, angle: f64 },
     /// The Paintbrush: the brush it paints with, if any.
     Brush { name: Option<String> },
