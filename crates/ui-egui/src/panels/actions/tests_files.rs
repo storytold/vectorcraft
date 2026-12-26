@@ -93,21 +93,27 @@ fn the_built_in_delete_unused_is_one_undo_step() {
 }
 
 /// The built-in Reflect Horizontal reflects a rotated object across the page's axis, as the Reflect
-/// dialog does, so its box turns the other way, and so does a saved step without a basis. A saved step
-/// that names the box still reflects across the box's own axis, and the box keeps its angle.
+/// dialog does. Its box turns the other way and its page bounds stay in place. A saved step without
+/// a basis also reverses the angle. A saved step that names the box keeps its angle.
 #[test]
 fn the_built_in_reflect_follows_the_page() {
     let mut app = new_app();
     app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let id =
-        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let id = vectorcraft_doc::NodeId(app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap()["id"].as_u64().unwrap());
     app.run("select.set", json!({"ids": [id.0]})).unwrap();
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     let angle = |app: &VectorcraftApp| app.session.active().unwrap().doc.bbox_angle(&[id]);
+    let bounds = |app: &VectorcraftApp| {
+        let rect = app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        [rect.x0, rect.y0, rect.x1, rect.y1]
+    };
+    let before = bounds(&app);
     let reflect = default_sets().actions.iter().position(|a| a.name == "Reflect Horizontal").unwrap();
     app.ui.actions = default_list();
     play(&mut app, 0, reflect).unwrap();
     assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
+    let after = bounds(&app);
+    assert!(before.into_iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{before:?} became {after:?}");
     let step = |params: Value| action("Reflect", &[("object.reflect", params)]);
     app.ui.actions = ActionList::new();
     push_set(&mut app, "Old", vec![step(json!({"axis": "vertical", "basis": "box"})), step(json!({"axis": "vertical"}))]);

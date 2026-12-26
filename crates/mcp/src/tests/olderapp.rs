@@ -1,4 +1,4 @@
-//! `transform` on a connected app from before the `pivot` of `object.scale` and `object.reflect`.
+//! `transform` on connected apps from before `pivot` and `basis`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,35 +11,56 @@ use crate::{Backend, Headless};
 /// The scales and reflections an [`Older`] app was asked for: each one's params.
 type Asked = Rc<RefCell<Vec<Value>>>;
 
-/// An app that refuses a scale or a reflection with a `pivot`, and without an `origin` acts about the
-/// center of the turned bounding box.
+/// An app that refuses `pivot` and uses the turned box center by default. Before `basis`, it also
+/// refuses that key and always uses the page axes.
 struct Older {
     app: Headless,
     asked: Asked,
+    before_basis: bool,
     dialog_open: bool,
+    failed_probe: Option<&'static str>,
+    malformed_guides: bool,
 }
 
 impl Backend for Older {
     fn call(&mut self, method: &str, mut request: Value) -> Result<Value, String> {
+        let command = request["command"].as_str().unwrap_or_default();
+        // The test reads bounds through run_command, independently of the direct inspect probe.
+        let probe = if method == "engine.execute" && command != "document.inspect" { command } else { method };
+        if self.failed_probe == Some(probe) {
+            return Err(format!("unknown command `{probe}`"));
+        }
+        if self.malformed_guides && probe == "guide.list" {
+            return Ok(json!({}));
+        }
         if self.dialog_open && method == "ui.inspect" {
             return Ok(json!({"dialogs": [{"key": "addon.arrange.offset"}]}));
         }
-        if method == "engine.execute" && matches!(request["command"].as_str(), Some("object.scale" | "object.reflect")) {
+        if self.dialog_open && method == "document.inspect" {
+            let mut doc = self.app.call(method, request)?;
+            doc["selectionRotation"] = json!(0.0);
+            return Ok(doc);
+        }
+        if method == "engine.execute" && matches!(command, "object.scale" | "object.reflect") {
             self.asked.borrow_mut().push(request["params"].clone());
-            if request["params"].get("pivot").is_some() {
-                return Err(format!(
-                    "invalid parameters for `{}`: unknown parameter `pivot`; the command takes: ids, origin, basis, copy",
-                    request["command"].as_str().unwrap()
-                ));
+            // Exercise both refusal orders across the two commands.
+            let keys = if command == "object.scale" { ["basis", "pivot"] } else { ["pivot", "basis"] };
+            for key in keys {
+                if (key == "pivot" || self.before_basis) && request["params"].get(key).is_some() {
+                    return Err(format!("invalid parameters for `{command}`: unknown parameter `{key}`"));
+                }
             }
-            if request["params"].get("origin").is_none_or(Value::is_null) {
+            if self.before_basis {
+                request["params"]["basis"] = json!("page");
+                request["params"]["pivot"] = json!("box");
+            } else if request["params"].get("origin").is_none_or(Value::is_null) {
                 request["params"]["pivot"] = json!("box");
             }
         }
         self.app.call(method, request)
     }
     fn has_ui(&self) -> bool {
-        self.dialog_open
+        self.dialog_open || self.failed_probe == Some("ui.inspect")
     }
     fn describe(&self) -> String {
         "older app".into()
@@ -47,12 +68,21 @@ impl Backend for Older {
 }
 
 fn older() -> (Server, Asked) {
-    older_with_dialog(false)
+    older_with(|_| {})
 }
 
-fn older_with_dialog(dialog_open: bool) -> (Server, Asked) {
+fn older_with(configure: impl FnOnce(&mut Older)) -> (Server, Asked) {
     let asked = Asked::default();
-    (Server::new(Box::new(Older { app: Headless::with_document(), asked: asked.clone(), dialog_open })), asked)
+    let mut backend = Older {
+        app: Headless::with_document(),
+        asked: asked.clone(),
+        before_basis: false,
+        dialog_open: false,
+        failed_probe: None,
+        malformed_guides: false,
+    };
+    configure(&mut backend);
+    (Server::new(Box::new(backend)), asked)
 }
 
 fn run(s: &mut Server, command: &str, params: Value) {
@@ -79,7 +109,8 @@ fn transform(s: &mut Server, args: &Value) -> Vec<String> {
 
 /// The page bounds of the selection: left, top, width, height.
 fn bounds(s: &mut Server) -> [f64; 4] {
-    let doc: Value = serde_json::from_str(&text_of(&call(s, 80, "doc_inspect", json!({"depth": 0})))).unwrap();
+    let reply = call(s, 80, "run_command", json!({"command": "document.inspect", "params": {"depth": 0}}));
+    let doc: Value = serde_json::from_str(&text_of(&reply)).unwrap();
     ["x", "y", "width", "height"].map(|k| doc["selectionBounds"][k].as_f64().unwrap())
 }
 
@@ -99,12 +130,15 @@ fn a_transform_in_an_older_app_acts_about_the_page_center() {
         (json!({"scaleX": 200}), false, vec!["object.scale"]),
         (json!({"rotate": 20, "scale": 50, "reflect": "horizontal"}), false, vec!["object.scale", "object.reflect"]),
     ] {
-        let (mut old, _) = older();
+        let (mut old, asked) = older();
         let mut new = server();
         triangle(&mut old, 30.0);
         triangle(&mut new, 30.0);
         let before = bounds(&mut old);
         let warnings = transform(&mut old, &args);
+        if args.get("origin").is_some_and(Value::is_null) {
+            assert!(asked.borrow()[0].get("origin").is_none(), "{args}");
+        }
         assert_eq!(warnings.len(), sent.len(), "{args}: {warnings:?}");
         for (warning, command) in warnings.iter().zip(sent) {
             assert!(warning.contains(command) && warning.contains("fixed `origin`"), "{args}: {warning}");
@@ -113,6 +147,33 @@ fn a_transform_in_an_older_app_acts_about_the_page_center() {
         let (got, want) = (bounds(&mut old), bounds(&mut new));
         assert!(near(got, want), "{args}: {got:?}, want {want:?}");
         assert_eq!(near(got, before), in_place, "{args}: {before:?} became {got:?}");
+    }
+}
+
+/// An app from before `basis` scales and flips a turned triangle as this one does, about the page
+/// center or a given `origin`.
+#[test]
+fn an_app_from_before_basis_scales_and_flips_along_the_page_axes() {
+    for operation in [json!({"scaleX": 200}), json!({"reflect": "vertical"})] {
+        for origin in [None, Some(json!([10, 20]))] {
+            let (mut old, asked) = older_with(|app| app.before_basis = true);
+            let mut new = server();
+            let mut args = operation.clone();
+            let explicit = origin.is_some();
+            if let Some(origin) = origin {
+                args["origin"] = origin;
+            }
+            triangle(&mut old, 30.0);
+            triangle(&mut new, 30.0);
+            let warnings = transform(&mut old, &args);
+            assert_eq!(warnings.len(), usize::from(!explicit), "{args}: {warnings:?}");
+            assert!(warnings.iter().all(|w| w.contains("fixed `origin`")), "{args}: {warnings:?}");
+            assert!(transform(&mut new, &args).is_empty(), "{args}");
+            assert!(near(bounds(&mut old), bounds(&mut new)), "{args}");
+            if explicit {
+                assert!(asked.borrow().iter().all(|p| p.get("pivot").is_none() && p["origin"] == args["origin"]), "{args}");
+            }
+        }
     }
 }
 
@@ -177,11 +238,10 @@ fn an_older_app_keeps_its_own_center_when_the_reported_bounds_do_not_give_it() {
     }
 }
 
-/// With a dialog open in the window, whose preview the reported bounds may show, the older app keeps
-/// its own center and the answer warns of it.
+/// An upright dialog preview of a turned box does not establish its center.
 #[test]
 fn an_older_app_keeps_its_own_center_with_a_dialog_open() {
-    let (mut s, asked) = older_with_dialog(true);
+    let (mut s, asked) = older_with(|app| app.dialog_open = true);
     triangle(&mut s, 30.0);
     let warnings = transform(&mut s, &json!({"scale": 50}));
     assert_eq!(warnings.len(), 1);
@@ -190,6 +250,25 @@ fn an_older_app_keeps_its_own_center_with_a_dialog_open() {
     let mut named = step.clone();
     named["pivot"] = json!("page");
     assert_eq!(*asked.borrow(), [named, step]);
+}
+
+/// When a query for the center fails, or lists no guides array, the move and the scale still run once
+/// each, and the answer warns of the center.
+#[test]
+fn an_older_app_scales_once_when_the_center_probe_fails() {
+    for probe in [Some("document.inspect"), Some("guide.list"), Some("prefs.get"), Some("info.readout"), Some("ui.inspect"), None] {
+        let (mut s, _) = older_with(|app| {
+            app.failed_probe = probe;
+            app.malformed_guides = probe.is_none();
+        });
+        triangle(&mut s, 30.0);
+        let [_, _, width, height] = bounds(&mut s);
+        let warnings = transform(&mut s, &json!({"dx": 20, "scale": 50}));
+        assert_eq!(warnings.len(), 1, "{probe:?}: {warnings:?}");
+        assert!(warnings[0].contains("that app's own center"), "{probe:?}: {warnings:?}");
+        let [_, _, scaled_width, scaled_height] = bounds(&mut s);
+        assert!((scaled_width - width / 2.0).abs() < 1e-6 && (scaled_height - height / 2.0).abs() < 1e-6, "{probe:?}");
+    }
 }
 
 /// A given `origin` is sent as it is, in one request without a `pivot`.
@@ -201,7 +280,7 @@ fn a_transform_with_an_origin_names_no_center() {
     assert_eq!(*asked.borrow(), [json!({"axis": "vertical", "basis": "page", "origin": [10, 20], "copy": false})]);
 }
 
-/// Only the refusal of `pivot` is tried again: any other error is the answer after one request.
+/// An error other than a refusal of `pivot` or `basis` is returned after one request.
 #[test]
 fn another_refusal_of_a_transform_is_reported_and_not_tried_again() {
     struct Busy(Asked);
