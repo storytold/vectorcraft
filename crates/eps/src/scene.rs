@@ -554,6 +554,10 @@ pub(crate) struct Scene<'a> {
     pending: usize,
     /// The most the page body may grow to ([`MAX_BODY`]).
     max_body: usize,
+    /// How many times something was left out at that limit.
+    left_out: usize,
+    /// Whether the object being written holds cut tiles with a part left out ([`Self::tiles`]).
+    cut_short: bool,
     /// Symbols and brush art being written inside one another.
     nest: u32,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
@@ -629,6 +633,8 @@ impl<'a> Scene<'a> {
             placements: vec![],
             pending: 0,
             max_body: MAX_BODY,
+            left_out: 0,
+            cut_short: false,
             nest: 0,
             pattern_depth: 0,
             painted: 0,
@@ -760,6 +766,9 @@ impl<'a> Scene<'a> {
     }
 
     fn warn(&mut self, w: &str) {
+        if w == TOO_LARGE {
+            self.left_out += 1;
+        }
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
@@ -1030,6 +1039,7 @@ impl<'a> Scene<'a> {
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
         let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
+        let outer_short = std::mem::take(&mut self.cut_short);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 children.iter().for_each(|c| self.node(c, false));
@@ -1116,7 +1126,7 @@ impl<'a> Scene<'a> {
             }
             _ => {}
         }
-        if self.size() > self.max_body {
+        if self.does_not_fit(outer_short) {
             self.painted = painted;
             self.body.truncate(was);
             self.unplace(placed);
@@ -1127,6 +1137,12 @@ impl<'a> Scene<'a> {
             }
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// Whether the object just written goes past the page limit, or holds cut tiles that do. `outer_short`
+    /// is [`Self::cut_short`] of the object around it.
+    fn does_not_fit(&mut self, outer_short: bool) -> bool {
+        std::mem::replace(&mut self.cut_short, outer_short) || self.size() > self.max_body
     }
 
     /// Report a Repeater written without its distortion when the page holds some of its copies, which
@@ -1250,13 +1266,15 @@ impl<'a> Scene<'a> {
             && g.contour().is_some()
         {
             let (body, warnings) = (self.body.len(), self.warnings.len());
-            let (placed, codes) = (self.placements.len(), self.codes.len());
+            let (placed, codes, left_out) = (self.placements.len(), self.codes.len(), self.left_out);
             let image = self.contour_image(g, bp, rule, overprint);
             if image.is_none() || self.size() > self.max_body {
                 self.body.truncate(body);
                 self.warnings.truncate(warnings);
                 self.unplace(placed);
                 self.forget_codes(codes);
+                // One color stands in for the image that did not fit.
+                self.left_out = left_out;
                 self.contour_fallback(g, bp, rule, overprint);
             }
             return;
@@ -1356,11 +1374,17 @@ impl<'a> Scene<'a> {
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
     /// The tiles of an overprinting fill overprint what is below it, and their objects cover each other
-    /// ([`Self::tile_cuts`]).
+    /// ([`Self::tile_cuts`]). When part of tiles cut that way is left out at the page limit, [`Self::node`]
+    /// leaves out the object they fill.
     fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
         match self.tile_cuts(def, paint_xf, offsets) {
             TileCuts::Apart => self.draw_tiles(def, paint_xf, offsets, None),
-            TileCuts::Cut(cuts) => self.draw_tiles(def, paint_xf, offsets, Some(&cuts)),
+            TileCuts::Cut(cuts) => {
+                let left_out = self.left_out;
+                self.draw_tiles(def, paint_xf, offsets, Some(&cuts));
+                // What is left out at the page limit may have covered an object that was cut for it.
+                self.cut_short |= self.left_out > left_out;
+            }
             TileCuts::Mixed => {
                 self.warn(TILES_KNOCK_OUT);
                 self.knocked_out(|s| s.draw_tiles(def, paint_xf, offsets, None));

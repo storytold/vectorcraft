@@ -414,6 +414,37 @@ fn cuts_that_would_hold_too_much_knock_out() {
     assert!(warned(&page(&tiled(art(), Rect::new(0.0, 0.0, 200.0, 200.0), true))));
 }
 
+/// An object is cut for the gradient that covers it only where the page has room for the gradient too: at
+/// any page limit, the fill is written with both or left out, also with another pattern fill over it.
+#[test]
+fn a_cut_tile_at_the_page_limit_is_written_whole_or_left_out() {
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 1.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let alone = tiled(vec![square(0.0, 8.0, cyan()), square(2.0, 6.0, gradient)], one(), true);
+    let mut dotted = alone.clone();
+    dotted.patterns.push(PatternDef { tile: one(), ..PatternDef::new("Dot", vec![Arc::new(square(20.0, 21.0, magenta()))]) });
+    let id = dotted.layers[0].children().unwrap().last().unwrap().id;
+    let items = &mut dotted.node_mut(id).unwrap().appearance.items;
+    let mut dot = items[0].clone();
+    let AppearanceItem::Fill(fill) = &mut dot else { panic!("a fill") };
+    fill.paint = vectorcraft_doc::pattern::pattern_paint("Dot");
+    items.push(dot);
+
+    for (case, d) in [("alone", alone), ("under a dot", dotted)] {
+        let page = |max| Scene::new(&d, &opts(&d)).with_max_body(max).run();
+        let full = page(usize::MAX).body;
+        assert!(full.contains(CYAN) && full.contains("W*") && full.contains("/ShadingType 2"), "{case}: {full}");
+        assert_eq!(full.contains(MAGENTA), case == "under a dot", "{case}: {full}");
+        let without = page(full.len() - 1);
+        assert!(without.body.contains(YELLOW) && !without.body.contains(CYAN), "{case}: {}", without.body);
+        assert!(without.warnings.iter().any(|w| w.contains("too large")), "{case}: {:?}", without.warnings);
+        for max in 1..=full.len() {
+            let body = page(max).body;
+            assert_eq!(body.contains(CYAN), body.contains("/ShadingType 2"), "{case}, up to {max}: {body}");
+        }
+    }
+}
+
 /// EPS writes a see-through group opaque with a warning, also where its art is cut.
 #[test]
 fn a_cut_tile_keeps_the_warning_of_its_groups() {
