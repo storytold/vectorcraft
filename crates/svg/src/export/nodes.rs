@@ -2232,34 +2232,32 @@ impl Writer<'_> {
             return;
         }
         let elements = Node::knockout_elements(children);
-        let hidden = self.kept_hidden(children);
+        let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             self.knockout_restores = false;
+            let over_fill = fill.is_some();
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-            let Some(unread) = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces) else {
+            let Some(unread) = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, self.opts.images == crate::ImageMode::Link) else {
                 if let Some(fill) = fill {
                     self.fill_under_pieces(fill, &pieces);
                 }
-                return self.warp_pieces(&elements, hidden);
+                return self.warp_pieces(&elements, hidden, over_fill);
             };
-            let fill = match fill {
-                Some(fill) => {
-                    let blends = self.holds_blend(&pieces);
-                    let masking_pieces: Vec<&Node> = pieces
-                        .into_iter()
-                        .zip(unread)
-                        .filter_map(|(piece, unread)| (unread || blends && self.blends_with_backdrop(piece)).then_some(piece))
-                        .collect();
-                    if masking_pieces.is_empty() {
-                        Some(fill)
-                    } else {
-                        self.fill_under_pieces(fill, &masking_pieces);
-                        None
-                    }
-                }
-                None => None,
-            };
-            return self.plain_elements(&elements, hidden, false, fill);
+            if let Some(fill) = fill {
+                let blends = self.holds_blend(&pieces);
+                let masking_pieces: Vec<&Node> = pieces
+                    .into_iter()
+                    .zip(unread)
+                    .filter_map(|(piece, unread)| (unread || blends && self.blends_with_backdrop(piece)).then_some(piece))
+                    .collect();
+                self.fill_under_pieces(fill, &masking_pieces);
+            }
+            for (i, c) in elements.iter().enumerate() {
+                self.hidden_up_to(&mut hidden, i);
+                self.knockout_element(c, over_fill && c.knockout_shape);
+            }
+            self.hidden_up_to(&mut hidden, elements.len());
+            return;
         }
         let all: Vec<&Node> = fill.iter().map(|f| f.node).chain(elements.iter().map(|c| &***c)).collect();
         // Blending in an element doesn't reach the elements below it: one drawn over them without
@@ -2460,12 +2458,13 @@ impl Writer<'_> {
     /// them keep their knockout opacity. Pieces that cover their whole knockout shape need no mask.
     fn knockout_opacities(&self, elements: &[&Node]) -> Vec<Option<f32>> {
         let pieces: Vec<&Node> = elements.iter().copied().filter(|c| c.knockout_outline().is_some()).collect();
-        let unread = if pieces.is_empty() { None } else { vectorcraft_effects::unread_warp_pieces(self.doc, &pieces) };
+        let unread = if pieces.is_empty() {
+            None
+        } else {
+            vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, self.opts.images == crate::ImageMode::Link)
+        };
         let mut unread = unread.into_iter().flatten();
-        elements
-            .iter()
-            .map(|c| if c.knockout_outline().is_some() && unread.next() == Some(false) { None } else { knockout_opacity(c) })
-            .collect()
+        elements.iter().map(|c| if c.knockout_outline().is_some() && unread.next() == Some(false) { None } else { knockout_opacity(c) }).collect()
     }
 
     /// The masks of the elements of a knockout group. From the top down, the elements that paint
@@ -2727,9 +2726,10 @@ impl Writer<'_> {
     /// (their triangles, [`vectorcraft_effects::knockout_silhouette`], black over white):
     /// only neighbors overlap, so each mask holds a few triangles and no mask nests in another.
     /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
-    /// is left out of its mask. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
-    /// place.
-    fn warp_pieces(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
+    /// is left out of its mask. When `over_fill` is true, a piece that paints as its knockout
+    /// shape is isolated from the fill by its mask or by [`Self::knockout_element`]. The `hidden`
+    /// pieces ([`Self::kept_hidden`]) are written in their place.
+    fn warp_pieces(&mut self, elements: &[&Arc<Node>], mut hidden: VecDeque<(usize, &Node)>, over_fill: bool) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
         let silhouette = |c: &Node| {
             let b = c.knockout_outline()?.geometric_bounds()?;
@@ -2751,7 +2751,7 @@ impl Writer<'_> {
                 .map(|(n, _)| n)
                 .collect();
             if above.is_empty() {
-                self.node(c);
+                self.knockout_element(c, over_fill && c.knockout_shape);
                 continue;
             }
             let region = self.region_attrs(&[own]);
@@ -2796,8 +2796,7 @@ impl Writer<'_> {
                     .is_none_or(|b| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1)
             })
         };
-        let candidates: Vec<&Node> =
-            pieces.iter().copied().filter(|c| !c.knockout_shape && overlaps(c)).take(MAX_KNOCKOUT_MASK_SHAPES + 1).collect();
+        let candidates: Vec<&Node> = pieces.iter().copied().filter(|c| !c.knockout_shape && overlaps(c)).take(MAX_KNOCKOUT_MASK_SHAPES + 1).collect();
         if candidates.len() > MAX_KNOCKOUT_MASK_SHAPES {
             self.warn(KNOCKOUT_FILL);
             return self.clip_part(fill.node, fill.shared);

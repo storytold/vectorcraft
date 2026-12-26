@@ -998,13 +998,21 @@ pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Op
 
 /// Which warp pieces may show what is below them because their image alpha is unknown or their
 /// masks, effects, appearance items or clip group contents can leave their knockout outline
-/// partly uncovered. `None` when any piece is translucent by [`warp_pieces_translucent`]'s
-/// criteria. JPEG bytes can establish opacity without decoding.
-pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node]) -> Option<Vec<bool>> {
+/// partly uncovered. Pass `links` when the output references linked files, whose source alpha is
+/// unknown when only a preview is stored. `None` when any piece is translucent by
+/// [`warp_pieces_translucent`]'s criteria. JPEG bytes can establish opacity without decoding.
+pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node], links: bool) -> Option<Vec<bool>> {
     warp_piece_reads(doc, pieces, None, true)
         .zip(pieces)
-        .map(|(unread, piece)| unread.map(|unread| unread || !covers_warp_outline(piece)))
+        .map(|(unread, piece)| unread.map(|unread| unread || (links && linked_warp_preview(doc, piece)) || !covers_warp_outline(piece)))
         .collect()
+}
+
+/// Whether the piece's linked image shows a stand-in for its source pixels.
+fn linked_warp_preview(doc: &Document, piece: &Node) -> bool {
+    let Some(image) = piece.warp_piece_image() else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    im.link.is_some() && doc.image_blob(im).is_some_and(|blob| blob.is_proxy())
 }
 
 /// Whether the piece's masks, appearance and children let an opaque image cover its knockout outline.
@@ -1018,9 +1026,9 @@ fn covers_warp_outline(piece: &Node) -> bool {
     }
     match &piece.kind {
         NodeKind::Image(_) => true,
-        NodeKind::Group { children, clip: true } if children.len() == 2 => piece
-            .warp_piece_image()
-            .is_some_and(|image| plain_appearance(image) && image.extras().mask.as_deref().is_none_or(|mask| mask.disabled)),
+        NodeKind::Group { children, clip: true } if children.len() == 2 => {
+            piece.warp_piece_image().is_some_and(|image| plain_appearance(image) && image.extras().mask.as_deref().is_none_or(|mask| mask.disabled))
+        }
         _ => false,
     }
 }

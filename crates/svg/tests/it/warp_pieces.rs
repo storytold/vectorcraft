@@ -309,13 +309,18 @@ fn masks_around_the_fill(svg: &str) -> usize {
     fill.ancestors().filter(|a| a.has_attribute("mask")).count()
 }
 
+/// Sets the source link of the image inside a warp piece cut by a clipping path.
+fn link_warp_piece(piece: &mut Node, link: Option<&str>) {
+    let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+    let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+    im.link = link.map(vectorcraft_doc::LinkInfo::new);
+}
+
 /// Warp pieces of an image that can't be read here knock out the fill of the clipping path that they
 /// are in, alone and beside another object: the image can be partly transparent where the file is
 /// drawn. A JPEG has no alpha, so its pieces need no mask.
 #[test]
 fn warp_pieces_of_an_unread_image_knock_out_the_fill_of_their_clipping_path() {
-    use vectorcraft_doc::LinkInfo;
-
     // The image's pixels (`None` when they are missing), its linked file, and the masks around the fill.
     for (blob, link, masks) in [
         (None, Some("linked.png"), 1),
@@ -329,15 +334,39 @@ fn warp_pieces_of_an_unread_image_knock_out_the_fill_of_their_clipping_path() {
             if let Some((mime, bytes)) = &blob {
                 d.images.insert("pic".into(), ImageBlob::new(*mime, bytes.clone()));
             }
-            clip_warp_pieces(&mut d, beside, |piece| {
-                let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
-                let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
-                im.link = link.map(LinkInfo::new);
-            });
+            clip_warp_pieces(&mut d, beside, |piece| link_warp_piece(piece, link));
             let svg = export_full(&d, &ExportOptions::default(), None).svg;
             let image = if link.is_some() { "xlink:href=\"linked.png\"" } else { "base64,YnJva2Vu" };
             assert!(svg.contains(image), "{blob:?}, beside {beside}: {svg}");
             assert_eq!(masks_around_the_fill(&svg), masks, "{blob:?}, {link:?}, beside {beside}: {svg}");
+        }
+    }
+}
+
+/// A warp image with an opaque stand-in needs a fill mask when the SVG links to its source,
+/// which may have transparent pixels. Embedding the opaque stand-in or linking to a known
+/// opaque source needs no fill mask.
+#[test]
+fn warp_pieces_of_a_linked_image_with_a_stand_in_knock_out_the_fill_of_their_clipping_path() {
+    use vectorcraft_svg::ImageMode;
+
+    for (images, stand_in, masks) in [(ImageMode::Link, true, 1), (ImageMode::Link, false, 0), (ImageMode::Embed, true, 0)] {
+        let opts = ExportOptions { images, ..Default::default() };
+        for beside in [false, true] {
+            let mut d = warped_pixels(&|p| p, false, [255, 0, 0, 255], |_| {});
+            let blob = d.images.get_mut("pic").unwrap();
+            if stand_in {
+                blob.proxy = Some(blob.bytes.clone());
+                assert!(blob.is_proxy());
+            }
+            clip_warp_pieces(&mut d, beside, |piece| link_warp_piece(piece, Some("linked.png")));
+            let svg = export_full(&d, &opts, None).svg;
+            assert_eq!(
+                svg.contains("xlink:href=\"linked.png\""),
+                images == ImageMode::Link,
+                "{images:?}, stand-in {stand_in}, beside {beside}: {svg}"
+            );
+            assert_eq!(masks_around_the_fill(&svg), masks, "{images:?}, stand-in {stand_in}, beside {beside}: {svg}");
         }
     }
 }
@@ -470,34 +499,43 @@ fn only_unread_warp_pieces_cut_triangles_out_of_the_fill() {
 
 /// The pieces of a half transparent image knock out the fill of the clipping path that they are in
 /// over their whole triangles, on the canvas and in the file, also with another object beside them.
-/// Pieces that paint as their shape leave the fill visible through their alpha. Those of an opaque
-/// image cover it and need no mask.
+/// Pieces that paint as their shape composite over the fill by their alpha, even with Multiply.
+/// Opaque pieces cover the fill and need no mask.
 #[test]
 fn warp_pieces_knock_out_the_fill_of_their_clipping_path() {
     let same = |p: Point| p;
     // The image's alpha, whether another object is beside the pieces, whether the pieces paint as
-    // their shape, the color over the pieces, and the masks around the fill.
-    for (alpha, beside, as_shape, want, masks) in [
-        (128, false, false, [255, 127, 127], 1),
-        (128, true, false, [255, 127, 127], 1),
-        (255, false, false, [255, 0, 0], 0),
-        (255, true, false, [255, 0, 0], 0),
-        (128, true, true, [128, 80, 0], 0),
+    // their shape, their blend mode, the color over the pieces, and the masks around the fill.
+    for (alpha, beside, as_shape, blend, want, masks) in [
+        (128, false, false, BlendMode::Normal, [255, 127, 127], 1),
+        (128, true, false, BlendMode::Normal, [255, 127, 127], 1),
+        (255, false, false, BlendMode::Normal, [255, 0, 0], 0),
+        (255, true, false, BlendMode::Normal, [255, 0, 0], 0),
+        (128, true, true, BlendMode::Normal, [128, 80, 0], 0),
+        (255, false, true, BlendMode::Multiply, [255, 0, 0], 0),
+        (255, true, true, BlendMode::Multiply, [255, 0, 0], 0),
+        (128, false, true, BlendMode::Multiply, [128, 80, 0], 0),
+        (128, true, true, BlendMode::Multiply, [128, 80, 0], 0),
     ] {
         let mut d = warped_pixels(&same, false, [255, 0, 0, alpha], |_| {});
-        clip_warp_pieces(&mut d, beside, |piece| piece.knockout_shape = as_shape);
+        clip_warp_pieces(&mut d, beside, |piece| {
+            piece.knockout_shape = as_shape;
+            piece.blend = blend;
+        });
         let svg = export_full(&d, &ExportOptions::default(), None).svg;
-        assert_eq!(masks_around_the_fill(&svg), masks, "alpha {alpha}, shape {as_shape}: {svg}");
+        let case = format!("alpha {alpha}, beside {beside}, shape {as_shape}, blend {blend:?}");
+        assert_eq!(masks_around_the_fill(&svg), masks, "{case}: {svg}");
         let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
         let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
         pixmap.fill(resvg::tiny_skia::Color::WHITE);
         resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
         let file = Image { width: 100, height: 100, rgba: pixmap.data().to_vec() };
         for (what, image) in [("file", &file), ("canvas", &render_artboard(&d))] {
-            for (x, y, want) in [(36, 40, want), (5, 5, [0, 160, 0])] {
+            // Sample both triangles of the last cell, including the topmost piece.
+            for (x, y, want) in [(36, 40, want), (74, 82, want), (86, 78, want), (5, 5, [0, 160, 0])] {
                 let got = image.over_white(x, y);
                 let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
-                assert!(off <= Some(3), "alpha {alpha}, shape {as_shape}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+                assert!(off <= Some(3), "{case}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
             }
         }
     }
