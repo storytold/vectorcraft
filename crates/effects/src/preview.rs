@@ -3127,12 +3127,13 @@ fn raised_group(n: &Node, children: &[Arc<Node>]) -> Node {
 /// plain group of its art and effects whose raised parts keep the ids of the members they are drawn
 /// from ([`raised_group`]), or `None` when it holds none. Those in a group or layer whose Pathfinder
 /// operation or own fills and strokes take shapes from its members stay as they are: an Intertwine
-/// group is no operand of an operation.
+/// group is no operand of an operation. Those in the clipping path of a clip group stay too: raised
+/// parts take no part in the area it clips by.
 /// `left` counts the objects the plain groups may still make: an Intertwine group that would make
 /// more stays as it is.
 fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
     let mut raised = Vec::new();
-    for (i, c) in n.children()?.iter().enumerate() {
+    for (i, c) in n.children()?.iter().enumerate().skip(usize::from(n.clips())) {
         let art = match &c.kind {
             NodeKind::Intertwine { children } => {
                 let made = children.iter().fold(0usize, |made, m| {
@@ -3451,6 +3452,19 @@ mod tests {
         assert_eq!(made(0), None);
         let plain = Node::group(NodeId(2), vec![square(3, true)]);
         assert_eq!(with_raised_ids(&plain, &mut { MAX_LIVE_OBJECTS }).map(|n| n.id), None, "no Intertwine group");
+
+        // One in the clipping path of a clip group stays, and one in the art it clips does not.
+        let mask = Arc::new(Node::group(NodeId(4), vec![woven(60, vec![square(61, true), square(62, false)])]));
+        let mut clip = Node::group(NodeId(5), vec![mask, woven(70, vec![square(71, true), square(72, false)])]);
+        clip.set_clips(true);
+        let art = with_raised_ids(&clip, &mut { MAX_LIVE_OBJECTS }).unwrap();
+        let mut kept = vec![];
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Intertwine { .. }) {
+                kept.push(n.id.0);
+            }
+        });
+        assert_eq!(kept, [60], "only the clipping path's stays");
     }
 
     /// Placed images inside the places of a later one are measured in every one of those places. The
