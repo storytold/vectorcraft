@@ -63,8 +63,8 @@ impl Spots {
     }
 
     /// Whether the documents of [`Self::plate`] and [`Self::process`] are drawn as Overprint Preview
-    /// draws them. Overprinting art then leaves the ink below it on a spot plate, and in the process
-    /// colors what is below it stays where the overprinting paint puts down no process ink.
+    /// draws them. Overprinting paint then leaves the ink below it on a spot plate, where only a solid
+    /// tint of that ink replaces it, and the process colors below it when it has no process ink.
     pub fn overprints(&self) -> bool {
         self.overprints.is_some()
     }
@@ -104,7 +104,9 @@ impl Spots {
         let mut white = BTreeMap::new();
         let mut change = |n: &mut Node| {
             if let Some(discard_white) = &self.overprints {
-                keep_overprints(n, &|p| !discard_white.discards(p) && (ink.is_some() || no_process_ink(d, p, discard_white)));
+                keep_overprints(n, &|p, image| {
+                    !discard_white.discards(p) && ink.map_or_else(|| no_process_ink(d, p, discard_white), |ink| image || !solid_in_ink(p, ink))
+                });
             }
             recolor(d, n, ink, &mut white);
         };
@@ -249,6 +251,11 @@ fn keeps_inks(e: &Effect, takes: &mut dyn FnMut(BlendMode) -> bool) -> bool {
         })
 }
 
+/// Whether paint `p` is a solid tint of spot ink `ink` above 0%, which covers all it paints.
+fn solid_in_ink(p: &Paint, ink: &str) -> bool {
+    matches!(p, Paint::Solid { swatch: Some(name), tint, .. } if (name == ink || name == REGISTRATION) && *tint > 0.0)
+}
+
 /// Whether paint `p` puts down no process ink: a solid color or a gradient in spot inks of `d`, or
 /// paper white.
 fn no_process_ink(d: &Document, p: &Paint, discard_white: &DiscardWhite) -> bool {
@@ -263,29 +270,30 @@ fn no_process_ink(d: &Document, p: &Paint, discard_white: &DiscardWhite) -> bool
 }
 
 /// Stop the fills, strokes, characters and image colors of `n` and its members overprinting where
-/// `keeps` refuses their paint. Those in opacity masks all stop, as a mask draws without overprints.
-fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint) -> bool) {
+/// `keeps` refuses their paint; it is told whether the paint colors an image. Those in opacity masks
+/// all stop, as a mask draws without overprints.
+fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, bool) -> bool) {
     let frame = match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
-                r.style.overprint_fill &= keeps(&r.style.fill);
-                r.style.overprint_stroke &= keeps(&r.style.stroke);
+                r.style.overprint_fill &= keeps(&r.style.fill, false);
+                r.style.overprint_stroke &= keeps(&r.style.stroke, false);
             }
             t.type_path_paint.as_deref_mut()
         }
         _ => None,
     };
     for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|a| &mut a.items)) {
-        let kept = keeps(item.paint());
+        let kept = keeps(item.paint(), false);
         *item.overprint_mut() &= kept;
     }
-    if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(keeps) {
+    if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, true)) {
         n.extras_mut().colorize_overprint = false;
     }
     if n.extras().mask.is_some()
         && let Some(mask) = &mut n.extras_mut().mask
     {
-        keep_overprints(Arc::make_mut(&mut mask.art), &|_| false);
+        keep_overprints(Arc::make_mut(&mut mask.art), &|_, _| false);
     }
     for c in n.children_mut().into_iter().flatten() {
         keep_overprints(Arc::make_mut(c), keeps);

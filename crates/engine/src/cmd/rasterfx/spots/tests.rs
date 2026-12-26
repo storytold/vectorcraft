@@ -93,15 +93,15 @@ fn a_text_frame_fill_glow_stays_in_process_colors() {
     );
 }
 
-/// Characters overprint on a spot plate as they do in the art, except paper white under Discard
-/// White Overprint, and in the process colors only where they put no process ink down.
+/// Characters overprint on the plate of a spot ink they have none of and, when they have no process
+/// ink, in the process colors, except paper white under Discard White Overprint.
 #[test]
 fn overprinting_characters_keep_the_colors_below_them_in_separations() {
     let mut d = document();
     let separate = BTreeSet::from(["Ink".to_owned()]);
     let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
     for (discard, fill, on_plate, on_process) in
-        [(true, black, true, false), (true, white.clone(), false, false), (false, white, true, true), (true, ink(), true, true)]
+        [(true, black, true, false), (true, white.clone(), false, false), (false, white, true, true), (true, ink(), false, true)]
     {
         d.setup.discard_white_overprint = discard;
         let style = CharStyle { fill, overprint_fill: true, ..Default::default() };
