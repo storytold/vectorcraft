@@ -110,8 +110,27 @@ fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
     let st = s.doc_mut().unwrap();
     st.measuring_failed(st.doc.clone(), crate::cmd::fonts::generation());
     crate::cmd::fonts::fonts_changed();
+    let written = s.with_layout_now(|s| frames(s, [first, second]));
+    assert_eq!(written, ["Het huizen", "blok"], "a copy laid out to be written after a layout that failed");
+    assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "the open document stays as it was");
     s.poll_fonts();
     assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"], "after a layout that failed");
+}
+
+/// A copy the fonts change under while it is laid out to be written is not marked as laid out in the
+/// new ones, so it is laid out again.
+#[test]
+fn a_copy_the_fonts_change_under_is_not_marked_as_laid_out_in_them() {
+    use crate::cmd::fonts::{fonts_changed, generation};
+    let mut doc = Arc::new(Document::new(200.0, 200.0));
+    Session::lay_out_copy(&mut doc, |doc| {
+        Arc::make_mut(doc).title = "laid out".into();
+        fonts_changed();
+        Ok(None)
+    });
+    assert_eq!(doc.title, "laid out");
+    assert_ne!(doc.type_measured.get(), 0, "it was laid out in the fonts before");
+    assert_ne!(doc.type_measured.get(), generation());
 }
 
 /// The text of each of the frames `ids`, without the space at its end.
