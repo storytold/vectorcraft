@@ -1471,6 +1471,9 @@ impl<'a> Scene<'a> {
                     if ws.straightened {
                         self.warn(SPREAD_STRAIGHTENED);
                     }
+                    if ws.simplified {
+                        self.warn(SPREAD_SIMPLIFIED);
+                    }
                     self.line("q");
                     self.push_path(&ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
@@ -2081,10 +2084,13 @@ impl<'a> Scene<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
-            let unrolled = if in_inks { g.gradient.unrolled_within(most) } else { g.gradient.unrolled() };
+            let (unrolled, simplified) = g.gradient.unrolled_simplified(in_inks);
             let paint = GradientPaint { gradient: unrolled.into_owned(), ..g.clone() };
             if paint.gradient.straightens(&g.gradient) {
                 self.warn(SPREAD_STRAIGHTENED);
+            }
+            if simplified {
+                self.warn(SPREAD_SIMPLIFIED);
             }
             return self.gradient(&paint, bounds, area);
         }

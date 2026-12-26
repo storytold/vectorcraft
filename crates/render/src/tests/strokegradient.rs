@@ -11,14 +11,19 @@ const SIZE: u32 = 200;
 
 /// `bp` stroked 20 pt with `g` laid `mode`, on a 200×200 page (white, or transparent).
 fn render(bp: &BezPath, g: Gradient, mode: StrokeGradientMode, white: bool) -> Rendered {
+    let background = white.then_some([255, 255, 255, 255]);
+    render_with(bp, g, mode, &RenderOptions { background, ..Default::default() })
+}
+
+/// [`render`] with the options `opts`.
+fn render_with(bp: &BezPath, g: Gradient, mode: StrokeGradientMode, opts: &RenderOptions) -> Rendered {
     let mut st = StrokeLayer::new(Paint::Gradient(Box::new(GradientPaint::new(g))), 20.0);
     st.gradient_mode = mode;
     let mut d = Document::new(SIZE as f64, SIZE as f64);
     let n = Node::path(d.alloc_id(), PathData::from_bezpath(bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
-    let background = white.then_some([255, 255, 255, 255]);
-    Renderer::new().render(&d, SIZE, SIZE, Affine::IDENTITY, &RenderOptions { background, ..Default::default() })
+    Renderer::new().render(&d, SIZE, SIZE, Affine::IDENTITY, opts)
 }
 
 fn line(a: (f64, f64), b: (f64, f64)) -> BezPath {
@@ -60,7 +65,7 @@ fn along_a_reflecting_gradient_runs_its_stops_that_many_times() {
 }
 
 /// Runs with more Smooth midpoints between two process swatches than one gradient draws Smooth
-/// still show their curves along a stroke.
+/// still show their curves along a stroke, drawn as on the canvas or with rich black.
 #[test]
 fn along_a_repeating_gradient_keeps_smooth_midpoints_between_swatches() {
     // 129 short spans up to 0.2, then one from black to white, twice along the stroke.
@@ -75,11 +80,14 @@ fn along_a_repeating_gradient_keeps_smooth_midpoints_between_swatches() {
         midpoints: vectorcraft_color::MidpointCurve::Smooth,
         ..Gradient::new(vectorcraft_color::GradientKind::Linear, stops.collect())
     };
-    let img = render(&line((20.0, 100.0), (180.0, 100.0)), g, StrokeGradientMode::Along, true);
-    for run in [0.0, 80.0] {
-        // Halfway from black to white the curve shows 0.116, where straight lines show 0.31.
-        let x = 20.0 + run + 80.0 * 0.6;
-        assert!((grey(&img, x, 100.0) - 0.116).abs() < 0.03, "at {x}: {}", grey(&img, x, 100.0));
+    for rich_black in [false, true] {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), rich_black, ..Default::default() };
+        let img = render_with(&line((20.0, 100.0), (180.0, 100.0)), g.clone(), StrokeGradientMode::Along, &opts);
+        for run in [0.0, 80.0] {
+            // Halfway from black to white the curve shows 0.116, where straight lines show 0.31.
+            let x = 20.0 + run + 80.0 * 0.6;
+            assert!((grey(&img, x, 100.0) - 0.116).abs() < 0.03, "rich black {rich_black}, at {x}: {}", grey(&img, x, 100.0));
+        }
     }
 }
 

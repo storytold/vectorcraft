@@ -298,8 +298,8 @@ fn lenient_repeats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Err
 /// How far (display RGB, 0..1) the straight line between a Perceptual gradient's neighbouring
 /// expanded stops may stray from the perceptual mix: under half a colour level.
 const PERCEPTUAL_TOLERANCE: f32 = 0.4 / 255.0;
-/// How far (0..1) rounding an expanded stop's offset may change its mix position before
-/// [`curve_stops`] places it by the rounded offset.
+/// How far (0..1) rounding an expanded stop's offset may change its mix, on the curve of the
+/// midpoint, before [`curve_stops`] places it by the rounded offset.
 const ROUNDED_MIX: f32 = 1e-4;
 /// Most times each half of a Perceptual gradient's segment (either side of its midpoint) is
 /// halved to keep within [`PERCEPTUAL_TOLERANCE`].
@@ -379,7 +379,7 @@ fn apart_from_ends(a: &GradientStop, b: &GradientStop, t: f32) -> bool {
 
 /// The stops at mix positions `mixes` (in order) between stops `a` and `b`: the offset, the mix
 /// position there and whether the stop stands for the midpoint (½). Between stops so close that
-/// rounding an offset changes its mix position by more than [`ROUNDED_MIX`], a position gives the
+/// rounding an offset changes the mix on `curve` by more than [`ROUNDED_MIX`], a position gives the
 /// offsets on either side of it, each with the mix position [`Gradient::sample`] has there, so
 /// straight lines between the stops follow the curve at every offset. The midpoint alone gives one
 /// stop when it is centered or `a` and `b` have the same color and opacity: the mix is one
@@ -405,7 +405,8 @@ fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>, curve: Midpo
     for v in mixes {
         let (t, mid) = (curve_offset(a, b, v), v == 0.5);
         let there = mix_position(a, b, t);
-        if (there - v).abs() <= ROUNDED_MIX {
+        // Beside a midpoint near a stop, a Smooth curve is many times as steep as the straight lines.
+        if (curve.shape(a, there) - curve.shape(a, v)).abs() <= ROUNDED_MIX {
             add(t, v, mid);
         } else if one {
             add(t, there, mid);

@@ -3822,7 +3822,8 @@ stroke, and to CSS's conic gradient, past 16,384 stops, and to Outline Stroke's 
 counts the gradient's stops before they are written: CSS then adds a stop for each midpoint, and for a Perceptual
 gradient or one mixed around the hue wheel stops along each span's curve, so the written gradient can hold more. When
 the repeats hold more than 256 Smooth midpoints, the stops along their curves are added first and count too; PDF and
-EPS export warn when they leave some of those out. PDF
+EPS export warn when they leave some of those out. In PDF and EPS, a midpoint between a swatch and another color, whose
+inks one stop can't hold, gets no such stops: it is written Straight, and the export warns. PDF
 import finds a sharp step between two colors in an axial or radial shading by halving the spans between its samples,
 so the step reads back where it is in the file (to 1/64 × 2^-14 of the axis) instead of blurred across the samples
 around it. A shading takes at most 16,384 samples, so the steps past the point where that budget runs out stay

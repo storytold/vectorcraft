@@ -705,6 +705,9 @@ pub struct WrittenSlices {
     /// The slices show Smooth midpoints between a swatch and another color Straight
     /// ([`Gradient::straightens`]).
     pub straightened: bool,
+    /// The gradient's runs left out some of the stops along the curves of its Smooth midpoints
+    /// ([`Gradient::unrolled_simplified`]).
+    pub simplified: bool,
 }
 
 /// How a file writer paints stroke `st` of `bp` (filled with `rule`) when its gradient runs along
@@ -724,10 +727,12 @@ fn slices_written(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[Be
         _ => craft_pathops::stroke_region(outlines).to_bezpath(),
     };
     let grow = if g.stops.iter().all(|s| s.opacity >= 1.0) { SLICE_GROW } else { 0.0 };
-    let mut unrolled = g.unrolled();
+    let (mut unrolled, mut simplified) = g.unrolled_simplified(false);
     let straightened = in_inks && unrolled.straightens(g);
     if !in_inks && unrolled.straightens(g) {
-        unrolled = std::borrow::Cow::Owned(g.without_links().unrolled().into_owned());
+        let unlinked = g.without_links();
+        let (curves, fewer) = unlinked.unrolled_simplified(false);
+        (unrolled, simplified) = (std::borrow::Cow::Owned(curves.into_owned()), fewer);
     }
     let slices = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
         .into_iter()
@@ -736,7 +741,7 @@ fn slices_written(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: &[Be
             (s.shape, paint)
         })
         .collect();
-    Some(WrittenSlices { clip, slices, straightened })
+    Some(WrittenSlices { clip, slices, straightened, simplified })
 }
 
 /// [`written_slices`] for a stroke that a writer of inks draws under `placed`: the colors keep their

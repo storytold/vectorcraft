@@ -553,13 +553,10 @@ impl Exporter<'_> {
                         // stops repeated along the vector, padding past it.
                         None => {
                             self.warn_capped(true);
-                            let gradient = if self.repeats_in_inks(&g.gradient) {
-                                g.gradient.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS)
-                            } else {
-                                g.gradient.unrolled()
-                            };
+                            let (gradient, simplified) = g.gradient.unrolled_simplified(self.repeats_in_inks(&g.gradient));
                             let gradient = gradient.into_owned();
                             self.warn_straightened(gradient.straightens(&g.gradient));
+                            self.warn_simplified(simplified);
                             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..(**g).clone() }))
                         }
                     };
@@ -1013,7 +1010,7 @@ impl Exporter<'_> {
 
     /// Warn when the runs written of a gradient that repeats or reflects left out stops along the
     /// curves of its Smooth midpoints ([`vectorcraft_color::gradient::Padded::simplified`]).
-    fn warn_simplified(&mut self, simplified: bool) {
+    pub(super) fn warn_simplified(&mut self, simplified: bool) {
         if simplified {
             self.warn(format!(
                 "gradients that repeat or reflect are exported with fewer stops along the curves of their Smooth midpoints when all their runs would need more than {}",

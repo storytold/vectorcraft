@@ -549,7 +549,7 @@ impl Renderer {
         let in_inks = mixed.is_some() && f.ink.is_plane();
         // Runs written along the curves of Smooth midpoints keep the amounts of ink on a plane.
         let keeps_inks = f.ink.is_plane() && g.is_spread() && !g.painted_midpoints().is_straight() && g.has_ink_colors();
-        let on_screen = f.ink.base() == Ink::Display && f.opts.proof.is_none();
+        let on_screen = matches!(f.ink.base(), Ink::Display | Ink::RichBlack) && f.opts.proof.is_none();
         let own = u64::from(keeps_inks) + 2 * u64::from(on_screen);
         let mixes = mixed.as_ref().map_or(own, |g| stops_key(g, in_inks).wrapping_add(own));
         let make = || -> Slices {

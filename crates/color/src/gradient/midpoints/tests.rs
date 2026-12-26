@@ -33,6 +33,21 @@ fn a_smooth_midpoint_at_80_percent_shows_the_measured_grays() {
     assert_eq!(g.expanded().filter_map(|s| s.3).collect::<Vec<_>>(), [0.8], "one stop stands for the midpoint");
 }
 
+/// Between close stops, where rounding an offset moves it far along a steep curve, the added stops
+/// have the mix the gradient has at their own offsets: here only the opacity changes.
+#[test]
+fn stops_added_between_close_stops_have_the_mix_at_their_offsets() {
+    let mut g = smooth(0.99);
+    g.stops[0] = GradientStop { opacity: 0.0, midpoint: 0.99, ..GradientStop::new(0.4, Color::BLACK) };
+    g.stops[1] = GradientStop::new(0.4001, Color::BLACK);
+    let stops = g.expanded_stops();
+    assert!(stops.len() > 4, "{stops:?}");
+    for (t, _, opacity) in &stops {
+        let want = g.sample(*t).1;
+        assert!((opacity - want).abs() < 0.002, "at {t}: {opacity} is not {want}");
+    }
+}
+
 /// A midpoint before the center is the mirror of the one as far after it: the values of
 /// `1 - (1 - t)^N` halfway.
 #[test]

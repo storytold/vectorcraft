@@ -160,6 +160,62 @@ fn a_steep_smooth_curve_keeps_its_colors() {
     }
 }
 
+/// Between stops so close that a steep curve changes by most of its range within a few steps of
+/// single precision, every step is written, and the midpoints and the stops come back.
+#[test]
+fn a_smooth_curve_steeper_than_offsets_can_hold_comes_back() {
+    let stop = |offset: f32, color: Color, midpoint: f32| GradientStop { midpoint, ..GradientStop::new(offset, color) };
+    let (black, white) = (Color::BLACK, Color::WHITE);
+    let steep = stop(0.3, black, 0.99);
+    let last = stop(1.0, white, 0.5);
+    let cases = [
+        ("plain", vec![steep.clone(), stop(0.300_01, white, 0.5), last.clone()]),
+        ("a sharp step at the steep end", vec![steep.clone(), stop(0.300_01, white, 0.5), stop(0.300_01, black, 0.5), last]),
+        ("closer", vec![stop(0.3, black, 0.99), stop(0.300_001, white, 0.5), stop(1.0, white, 0.5)]),
+        ("closest", vec![stop(0.3, black, 0.8), stop(0.300_000_6, white, 0.5), stop(1.0, white, 0.5)]),
+        ("steep on both sides of a stop", vec![steep, stop(0.300_01, white, 0.01), stop(0.300_02, black, 0.5)]),
+    ];
+    for (what, stops) in cases {
+        let mut g = black_to_white();
+        g.gradient.stops = stops;
+        g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+        let want = g.gradient.clone();
+        let d = doc_with(|d| {
+            vec![Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+            )]
+        });
+        let svg = export(&d, &ExportOptions::default());
+        if what == "plain" {
+            let grays: Vec<u8> =
+                svg.split("stop-color=\"#").skip(1).filter_map(|s| s.get(..2)).filter_map(|s| u8::from_str_radix(s, 16).ok()).collect();
+            assert!(grays.len() > 4 && grays.windows(2).all(|w| w[1].abs_diff(w[0]) < 64), "a jump in {grays:?}: {svg}");
+        }
+        let read = imported_gradients(&svg);
+        assert_eq!((read[0].midpoints, read[0].stops.len()), (want.midpoints, want.stops.len()), "{what}: {svg}");
+        for (got, own) in read[0].stops.iter().zip(&want.stops) {
+            assert!((got.midpoint - own.midpoint).abs() < 1e-6, "{what}: {:?}", read[0].stops);
+            assert!((got.offset - own.offset).abs() < 1e-8, "{what}: {:?}", read[0].stops);
+            assert_eq!(got.color.to_rgb(), own.color.to_rgb(), "{what}: {:?}", read[0].stops);
+        }
+    }
+}
+
+/// Between two stops closer than a marked stop's place on a curve can be told, the marked stop stays
+/// an ordinary one: here it is white halfway between two white and black stops, on no curve.
+#[test]
+fn a_marked_stop_between_stops_too_close_to_check_keeps_its_color() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs><linearGradient id="g"><stop offset="0.3" stop-color="#000"/>
+    <stop offset="0.3000005" stop-color="#fff" data-vc-midpoint="0.8 smooth"/><stop offset="0.300001" stop-color="#fff"/></linearGradient></defs>
+  <rect width="100" height="100" fill="url(#g)"/></svg>"##;
+    let read = imported_gradients(svg);
+    assert_eq!((read[0].midpoints, read[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, 3), "{:?}", read[0].stops);
+    assert_eq!(read[0].stops[1].color.to_rgb(), Color::WHITE.to_rgb());
+}
+
 /// Objects that share a gradient in units of their boxes, which usvg copies for them, all get its
 /// Smooth midpoint back.
 #[test]

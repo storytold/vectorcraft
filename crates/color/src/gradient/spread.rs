@@ -131,7 +131,14 @@ impl Gradient {
     /// stretch (a gradient along or across a stroke, a swatch's preview). Others as they are.
     /// Stops it adds on the curves of midpoints have the colors [`Self::sample`] shows.
     pub fn unrolled(&self) -> std::borrow::Cow<'_, Gradient> {
-        self.unrolled_runs(MAX_SPREAD_STOPS, false)
+        self.unrolled_runs(MAX_SPREAD_STOPS, false).0
+    }
+
+    /// [`Self::unrolled`] or, with `keep_model`, [`Self::unrolled_within`] of
+    /// [`MAX_SPREAD_STOPS`], and whether its runs left out some of the stops along the curves of
+    /// Smooth midpoints to fit that many ([`Padded::simplified`]).
+    pub fn unrolled_simplified(&self, keep_model: bool) -> (std::borrow::Cow<'_, Gradient>, bool) {
+        self.unrolled_runs(MAX_SPREAD_STOPS, keep_model)
     }
 
     /// [`Self::unrolled`] with at most `max_stops` stops: every run, each run without the stops
@@ -140,28 +147,32 @@ impl Gradient {
     /// Stops it adds on the curves of midpoints keep the inks, in the colors
     /// [`Self::sample_keep_model`] gives.
     pub fn unrolled_within(&self, max_stops: usize) -> std::borrow::Cow<'_, Gradient> {
-        self.unrolled_runs(max_stops, true)
+        self.unrolled_runs(max_stops, true).0
     }
 
-    /// [`Self::unrolled_within`] or, unless `keep_model`, with the colors of [`Self::unrolled`].
-    fn unrolled_runs(&self, max_stops: usize, keep_model: bool) -> std::borrow::Cow<'_, Gradient> {
+    /// [`Self::unrolled_within`] or, unless `keep_model`, with the colors of [`Self::unrolled`],
+    /// and whether the runs left out some of the stops along the curves of Smooth midpoints.
+    fn unrolled_runs(&self, max_stops: usize, keep_model: bool) -> (std::borrow::Cow<'_, Gradient>, bool) {
         use std::borrow::Cow;
         if !self.is_spread() {
-            return Cow::Borrowed(self);
+            return (Cow::Borrowed(self), false);
         }
         // Without stops there is nothing to repeat: it pads all the same.
         if self.stops.is_empty() {
-            return Cow::Owned(Gradient { spread: GradientSpread::Pad, repeats: 1, ..self.clone() });
-        }
-        if self.mirrors_a_hue_turn() {
-            return Cow::Owned(self.as_classic_curve().unrolled_runs(max_stops, keep_model).into_owned());
+            return (Cow::Owned(Gradient { spread: GradientSpread::Pad, repeats: 1, ..self.clone() }), false);
         }
         let n = self.repeat_count() as usize;
         let budget = max_stops.min(MAX_SPREAD_STOPS);
         let kept = n.min(budget / 2).max(1);
-        let (one, midpoints, _) = self.one_run(kept, budget / kept, keep_model);
+        if self.mirrors_a_hue_turn() {
+            let curve = self.as_classic_curve();
+            let unrolled = curve.unrolled_runs(max_stops, keep_model).0.into_owned();
+            let fewer = unrolled.stops.len() < whole_run(&curve.stops).len().saturating_mul(kept);
+            return (Cow::Owned(unrolled), fewer && !self.painted_midpoints().is_straight());
+        }
+        let (one, midpoints, simplified) = self.one_run(kept, budget / kept, keep_model);
         let stops = self.runs(&one, false, 0.0, kept, n as f64);
-        Cow::Owned(Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() })
+        (Cow::Owned(Gradient { stops, spread: GradientSpread::Pad, repeats: 1, midpoints, ..self.clone() }), simplified)
     }
 
     /// The gradient as [`Self::unrolled`] gives it with at most `max_stops` stops (at least two):

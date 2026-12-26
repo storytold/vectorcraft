@@ -85,20 +85,53 @@ fn in_own_profile(img: &craft_image_codecs::Image) -> bool {
         .is_some_and(|profile| profile.to_srgb(white, vectorcraft_color::cms::Intent::RelativeColorimetric).is_some())
 }
 
-/// How far apart two offsets must be for usvg to read them as different: just over four steps of
-/// single precision below 1.
-const OFFSET_GAP: f32 = 2.5e-7;
+/// Does usvg, which our import and some viewers read files with, take two gradient stops at offsets
+/// `a` and `b` (0..1) to be at one place: are they at most four steps of single precision apart? Of
+/// three stops in a row like that, it leaves out the middle one.
+pub(crate) fn one_place(a: f32, b: f32) -> bool {
+    a == b || a.to_bits().abs_diff(b.to_bits()) <= 4
+}
 
-/// Do viewers and our import read two gradient stops, each at its offset and the same as written, at
-/// one place?
-fn same_place(a: &(f32, String), b: &(f32, String)) -> bool {
-    a.1 == b.1 || (a.0 - b.0).abs() < OFFSET_GAP
+/// Which of a gradient's `stops` are written, each given with its offset as written and whether it
+/// lies along a Smooth curve. The gradient's own stops all are. A stop along a curve is left out at
+/// the written offset of another stop, and beside an own stop that it would make the middle one of
+/// three at [`one_place`], which would then be left out in its stead.
+fn written_stops(stops: &[(String, bool)]) -> Vec<bool> {
+    let places: Vec<(&str, f32, bool)> = stops.iter().map(|(text, along)| (text.as_str(), text.parse().unwrap_or(0.0), *along)).collect();
+    // For each stop, the next own stop: its offset as written and as a number, and whether the stop
+    // after it is at its place.
+    let (mut end, mut after) = (None, None);
+    let mut ends: Vec<Option<(&str, f32, bool)>> = Vec::with_capacity(places.len());
+    for &(text, at, along) in places.iter().rev() {
+        ends.push(end);
+        if !along {
+            end = Some((text, at, after.is_some_and(|next| one_place(at, next))));
+        }
+        after = Some(at);
+    }
+    // The own stop before, with whether the stop written before it is at its place, and the last
+    // stop written.
+    let (mut start, mut last): (Option<(&str, f32, bool)>, Option<(&str, f32)>) = (None, None);
+    let mut written = Vec::with_capacity(places.len());
+    for (&(text, at, along), end) in places.iter().zip(ends.into_iter().rev()) {
+        if !along {
+            start = Some((text, at, last.is_some_and(|before| one_place(before.1, at))));
+        }
+        let repeated = last.is_some_and(|before| before.0 == text) || end.is_some_and(|own| own.0 == text);
+        let hides = [start, end].into_iter().flatten().any(|own| own.2 && one_place(own.1, at));
+        let kept = !(along && (repeated || hides));
+        if kept {
+            last = Some((text, at));
+        }
+        written.push(kept);
+    }
+    written
 }
 
 /// How many decimals the offsets of `stops` with Smooth midpoints are written with: six, or as many
 /// more, up to the nine that hold single precision, as keep rounding from moving a color on the
 /// steepest curve by more than about half a color level.
-fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) -> u8 {
+pub(crate) fn smooth_offset_decimals(stops: &[vectorcraft_color::GradientStop]) -> u8 {
     let needed = stops
         .windows(2)
         .filter(|w| w[0].offset < w[1].offset && w[0].has_moved_midpoint())
@@ -566,40 +599,21 @@ impl Writer<'_> {
         };
         self.note_gradient_colors(&g.gradient);
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
-        // Of three stops at one written offset, viewers and our import drop the middle one, so a
-        // stop along a Smooth curve is left out where another is written ([`same_place`]). Six
-        // decimals, or more where the curve is steep, keep one of them, and with it the midpoint,
-        // between any two stops that four would tell apart.
+        // Six decimals, or more where the curve is steep, keep a stop along a Smooth curve, and with
+        // it the midpoint, between any two stops that four would tell apart.
         let decimals = if curve.is_empty() { 4 } else { smooth_offset_decimals(&g.gradient.stops) };
-        let expanded: Vec<_> =
-            g.gradient.expanded_with_midpoints().map(|(offset, c, o, mid)| ((offset, fmt_num(offset as f64, decimals)), c, o, mid)).collect();
-        let mut last = None;
-        // Where the next stop that stands for no midpoint is, for each stop, from the last one back.
-        let mut end = None;
-        let mut ends: Vec<_> = expanded
-            .iter()
-            .rev()
-            .map(|(place, .., mid)| {
-                let after = end;
-                if mid.is_none() {
-                    end = Some(place);
-                }
-                after
-            })
-            .collect();
-        ends.reverse();
+        let expanded: Vec<_> = g.gradient.expanded_with_midpoints().collect();
+        let places: Vec<(String, bool)> =
+            expanded.iter().map(|(offset, .., mid)| (fmt_num(f64::from(*offset), decimals), mid.is_some() && !curve.is_empty())).collect();
         let stops: Vec<String> = expanded
             .iter()
-            .zip(ends)
-            .filter_map(|((place, c, o, mid), end)| {
-                if mid.is_some() && !curve.is_empty() && [last, end].into_iter().flatten().any(|other| same_place(place, other)) {
-                    return None;
-                }
-                last = Some(place);
-                let offset = &place.1;
+            .zip(&places)
+            .zip(written_stops(&places))
+            .filter(|(_, written)| *written)
+            .map(|(((_, c, o, mid), (offset, _)), _)| {
                 let op = if *o < 1.0 { format!(" stop-opacity=\"{}\"", fmt_num(f64::from(*o), 3)) } else { String::new() };
                 let mid = mid.map(|m| format!(" data-vc-midpoint=\"{}{curve}\"", fmt_num(f64::from(m), 4))).unwrap_or_default();
-                Some(format!("<stop offset=\"{offset}\" stop-color=\"{}\"{op}{mid}/>", c.to_hex()))
+                format!("<stop offset=\"{offset}\" stop-color=\"{}\"{op}{mid}/>", c.to_hex())
             })
             .collect();
         let key = format!("{tag}{attrs}{}", stops.concat());

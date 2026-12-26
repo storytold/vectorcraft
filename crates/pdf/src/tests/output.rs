@@ -460,6 +460,41 @@ fn straightened_midpoints_between_repeated_inks_are_reported() {
     }
 }
 
+/// A gradient that repeats so often that its runs have no room for every stop along the curves of
+/// its Smooth midpoints is exported with fewer of them, and says so.
+#[test]
+fn simplified_curves_of_repeated_midpoints_are_reported() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, color) }
+    };
+    // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
+    let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
+    let cases =
+        [(GradientMethod::Classic, even, 3, false), (GradientMethod::Classic, even, 100, true), (GradientMethod::HueClockwise, mirrored, 100, true)];
+    for (method, spread, repeats, reported) in cases {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            method,
+            spread,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..=129).map(stop).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = gold_doc(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(gold_doc(g), "fill"), (along, "stroke")] {
+            let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+            let warned = r.warnings.iter().any(|w| w.contains("fewer stops along the curves of their Smooth midpoints"));
+            assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", r.warnings);
+        }
+    }
+}
+
 #[test]
 fn perceptual_spot_gradient_stops_keep_their_own_tints() {
     let paper = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));

@@ -1749,6 +1749,7 @@ impl Exporter<'_> {
                 {
                     self.warn("gradients along or across strokes are exported as slices of linear gradients");
                     self.warn_straightened(ws.straightened);
+                    self.warn_simplified(ws.simplified);
                     if st.opacity < 1.0 {
                         s.push_opacity(norm(st.opacity));
                         pushes += 1;
