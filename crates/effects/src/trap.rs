@@ -207,7 +207,12 @@ const EDGE_SAMPLES: usize = 128;
 /// reach, each on the outline of `a` and on that of `b`. Empty when they don't meet.
 fn edge_points(a: &PathData, b: &PathData, o: &TrapOptions) -> (Vec<Point>, Vec<Point>) {
     let precision = o.precision.min(po::DEFAULT_PRECISION);
-    let band = po::trap_band(a, FillRule::NonZero, b, FillRule::NonZero, o.thickness, o.height_width, precision);
+    let strip = |a, b| po::trap_band(a, FillRule::NonZero, b, FillRule::NonZero, o.thickness, o.height_width, precision);
+    let mut band = strip(a, b);
+    if band.is_empty() {
+        // A sharp corner of `b` can reach `a` across a gap that `a` doesn't reach across.
+        band = strip(b, a);
+    }
     let Some(near) = band.bounds() else { return Default::default() };
     let near = near.inflate(o.thickness + precision, o.thickness * o.height_width + precision);
     let segments = |p: &PathData| p.to_bezpath().segments().map(|s| (s, s.bounding_box())).filter(|(_, b)| b.overlaps(near)).collect::<Vec<_>>();
@@ -260,27 +265,43 @@ fn around(band: &PathData) -> Vec<Point> {
     points
 }
 
-/// How near the end of a run, in fractions of one, an edge of a repeating gradient still lies on it.
+/// How near the end of a run, in fractions of one, an edge of a repeating gradient at most still
+/// lies on it ([`seam_slack`]).
 const SEAM_SLACK: f64 = 0.01;
+
+/// How far a circle drawn with four curves strays from a round one, in parts of its radius.
+const ROUND_ERROR: f64 = 3e-4;
 
 /// The last ring of a repeating gradient that a trap can go on with: the offsets of stops farther out
 /// run together.
 const MAX_HELD_RING: f64 = 10_000.0;
 
-/// How far from an edge, in points, at most [`ends_at_seam`] looks for the object.
+/// How far from an edge, in points, at most [`ends_at_seam`] looks for the object, and a run that ends
+/// at the edge can end by the precision of the visible areas.
 const SEAM_STEP: f64 = 4.0 * po::DEFAULT_PRECISION;
+
+/// `p` moved `by` points the way the runs of a gradient follow each other there.
+fn along_runs(geom: &GradientGeom, kind: GradientKind, p: Point, by: f64) -> Point {
+    let middle = geom.focal.filter(|_| kind == GradientKind::Radial).unwrap_or(geom.start);
+    let along = if kind == GradientKind::Linear { geom.end - geom.start } else { p - middle };
+    p + along * (by / along.hypot())
+}
+
+/// How near the end of a run, in fractions of one, `points` count as on it: as near as the precision of
+/// the visible areas and of circles puts an edge drawn there. `run_at` gives the run at a point.
+fn seam_slack(geom: &GradientGeom, kind: GradientKind, points: &[Point], run_at: impl Fn(Point) -> f64) -> f64 {
+    let round = if kind == GradientKind::Linear { 0.0 } else { ROUND_ERROR };
+    let slack = |p: &Point| (run_at(along_runs(geom, kind, *p, SEAM_STEP)) - run_at(*p)).abs() + round * run_at(*p).abs();
+    points.iter().map(slack).fold(1e-6, f64::max).min(SEAM_SLACK)
+}
 
 /// Where one run of a gradient ends and the next starts along `points`, does the area `visible` that
 /// it paints lie on the side of the run that ends? Looked for next to the points, since other parts
 /// of the object can lie anywhere.
 fn ends_at_seam(geom: &GradientGeom, kind: GradientKind, visible: &PathData, points: &[Point]) -> bool {
     let outline = visible.to_bezpath();
-    let middle = geom.focal.filter(|_| kind == GradientKind::Radial).unwrap_or(geom.start);
     let inside = |by: f64| {
-        let moved = |p: &Point| {
-            let along = if kind == GradientKind::Linear { geom.end - geom.start } else { *p - middle };
-            *p + along * (by / along.hypot())
-        };
+        let moved = |p: &Point| along_runs(geom, kind, *p, by);
         let holds = |p: &Point| p.x.is_finite() && p.y.is_finite() && craft_geom::hit::fill_contains(&outline, FillRule::NonZero, *p);
         points.iter().map(moved).filter(holds).count()
     };
@@ -302,10 +323,16 @@ fn held(fill: &Paint, visible: &PathData, points: &[Point]) -> Result<Paint, Tra
     }
     let run_at = |p: Point| geom.param_at(kind, p) * runs;
     let (low, high) = points.iter().map(|p| run_at(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), r| (l.min(r), h.max(r)));
+    let slack = seam_slack(&geom, kind, points, run_at);
+    // No run ends in the middle of the rings.
+    let on_seam = |run: f64| (run - run.round()).abs() <= slack && (kind == GradientKind::Linear || run.round() > 0.0);
+    if !on_seam(low) && !on_seam(high) {
+        return Ok(fill.clone()); // No run ends at the edge: the gradient repeats past it as in the object.
+    }
     // Rounding can put the end of a run a hair past it.
     let (mut first, mut last) = ((low + 1e-6).floor(), (high - 1e-6).ceil());
     let seam = low.round();
-    if low >= seam - SEAM_SLACK && high <= seam + SEAM_SLACK {
+    if on_seam(low) && on_seam(high) && high.round() == seam {
         // The whole edge lies where one run ends and the next starts: the object shows one of them.
         (first, last) = if ends_at_seam(&geom, kind, visible, points) { (seam - 1.0, seam) } else { (seam, seam + 1.0) };
     }
@@ -421,15 +448,36 @@ fn alike(a: &[(Color, f32)], b: &[(Color, f32)], gradient: bool) -> bool {
     off.iter().all(|sum| sum / (n as f32) < near)
 }
 
+/// `fill` with each color replaced by the process inks it prints together with its spot ink.
+fn plates_of(fill: &Paint) -> Paint {
+    let mut plates = fill.clone();
+    match &mut plates {
+        Paint::Solid { color, .. } => *color = Color::cmyk(0.0, 0.0, 0.0, 0.0),
+        Paint::Gradient(g) => {
+            g.gradient.method = GradientMethod::Classic;
+            for s in &mut g.gradient.stops {
+                let [c, m, y, k] = s.plates.take().unwrap_or_default();
+                (s.color, s.swatch, s.tint) = (Color::cmyk(c, m, y, k), None, 1.0);
+            }
+        }
+        Paint::None | Paint::Pattern { .. } => {}
+    }
+    plates
+}
+
 /// Do two fills, each given with its points along their shared edge, print the same there (no trap
-/// needed): the same colors, from the same swatches?
+/// needed): the same colors, from the same swatches and with the same process inks beside them?
 fn same_color(a: (&Paint, &[Point]), b: (&Paint, &[Point])) -> bool {
+    let has_plates = |f: &Paint| matches!(f, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.plates.is_some()));
+    let plates = has_plates(a.0) || has_plates(b.0);
     let gradient = [a.0, b.0].iter().any(|f| matches!(f, Paint::Gradient(_)));
     let same = |fa: &Paint, fb: &Paint| match (colors_at(fa, a.1), colors_at(fb, b.1)) {
         (Some(ca), Some(cb)) => alike(&ca, &cb, gradient),
         _ => false,
     };
-    same(a.0, b.0) && links(a.0).union(&links(b.0)).all(|name| same(&share_of(a.0, name), &share_of(b.0, name)))
+    same(a.0, b.0)
+        && links(a.0).union(&links(b.0)).all(|name| same(&share_of(a.0, name), &share_of(b.0, name)))
+        && (!plates || same(&plates_of(a.0), &plates_of(b.0)))
 }
 
 /// The paint of a trap that spreads the fill `p`, and its opacity.
@@ -1038,12 +1086,12 @@ mod tests {
 
     #[test]
     fn a_gradient_past_the_stop_limit_still_takes_the_trap_of_a_pattern() {
-        // It runs along the edge, so the edge shows all of its runs.
+        // Its only run ends at the edge.
         let mut long = ramp_of(GradientKind::Linear, RIGHT, blue(), blue());
         let g = gradient_mut(&mut long.fill);
-        g.geom = Some(GradientGeom { start: Point::new(50.0, 0.0), end: Point::new(50.0, 40.0), aspect: 1.0, focal: None });
-        (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 100);
-        g.gradient.stops = (0..2000_u16).map(|k| GradientStop::new(f32::from(k) / 1999.0, blue())).collect();
+        g.geom = Some(GradientGeom { start: Point::new(100.0, 20.0), end: Point::new(50.0, 20.0), aspect: 1.0, focal: None });
+        g.gradient.spread = GradientSpread::Repeat;
+        g.gradient.stops = (0..20_000_u16).map(|k| GradientStop::new(f32::from(k) / 19_999.0, blue())).collect();
         let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true);
         let made = pieces(pattern(LEFT, "Dots")).map(|t| t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>());
         assert_eq!(made, Ok(vec![(0, 1)]));
@@ -1095,13 +1143,55 @@ mod tests {
     }
 
     #[test]
+    fn a_gradient_with_no_run_that_ends_at_the_edge_goes_on_repeating() {
+        // The edge at x = 50 lies in the middle of a run, and a quarter point past the end of one.
+        for (start, end) in [(49.5, 50.5), (-0.25, 49.75)] {
+            let mut fill = ramp(blue(), yellow()).fill;
+            let g = gradient_mut(&mut fill);
+            g.geom = Some(GradientGeom { start: Point::new(start, 20.0), end: Point::new(end, 20.0), aspect: 1.0, focal: None });
+            g.gradient.spread = GradientSpread::Repeat;
+            assert_eq!(held(&fill, &rectangle(LEFT), &[Point::new(50.0, 20.0)]), Ok(fill), "a run from {start} to {end}");
+        }
+    }
+
+    #[test]
+    fn a_corner_across_a_gap_traps_in_either_stacking_order() {
+        // The corner at (50, 40) is 1.2 pt from the disc: a trap 1 pt wide reaches across from the
+        // corner, but not from the disc.
+        let middle = 11.2 / std::f64::consts::SQRT_2;
+        let around = Rect::new(40.0 + middle, 30.0 + middle, 60.0 + middle, 50.0 + middle);
+        let mut disc = ramp_of(GradientKind::Linear, around, blue(), Color::cmyk(1.0, 0.8, 0.0, 0.2));
+        disc.path = craft_geom::shapes::ellipse(around);
+        let square = src(LEFT, yellow());
+        let o = TrapOptions { thickness: 1.0, ..Default::default() };
+        let made = |s: &[TrapSource]| traps(s, &o).iter().map(|t| (t.from, t.into)).collect::<Vec<_>>();
+        assert_eq!(made(&[square.clone(), disc.clone()]), [(0, 1)]);
+        assert_eq!(made(&[disc, square]), [(1, 0)]);
+    }
+
+    #[test]
+    fn gradients_with_other_process_inks_beside_one_spot_ink_trap() {
+        // Both show one color at the edge, from the same tint of one spot ink.
+        let spot = |r: Rect, plates: [f32; 4]| {
+            let mut s = ramp_of(GradientKind::Linear, r, blue(), blue());
+            for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
+                (stop.swatch, stop.plates) = (Some("Spot".into()), Some(plates));
+            }
+            s
+        };
+        let made = |plates| traps(&[spot(LEFT, [0.2, 0.0, 0.0, 0.0]), spot(RIGHT, plates)], &TrapOptions::default()).len();
+        assert_eq!(made([0.2, 0.0, 0.0, 0.0]), 0, "the same inks need no trap");
+        assert_eq!(made([0.0, 0.4, 0.0, 0.0]), 1);
+    }
+
+    #[test]
     fn an_edge_that_only_reaches_a_seam_keeps_the_runs_on_both_sides() {
         let mut fill = ramp_of(GradientKind::Radial, LEFT, blue(), yellow()).fill;
         let g = gradient_mut(&mut fill);
         g.geom = Some(GradientGeom { start: Point::new(0.0, 20.0), end: Point::new(20.0, 20.0), aspect: 1.0, focal: None });
         g.gradient.spread = GradientSpread::Repeat;
         // From just before the end of the first ring into the second.
-        let edge = [Point::new(19.9, 20.0), Point::new(24.0, 20.0)];
+        let edge = [Point::new(19.99, 20.0), Point::new(24.0, 20.0)];
         let held = held(&fill, &rectangle(LEFT), &edge).unwrap();
         assert_eq!(gradient(&held).gradient.stops.len(), 4);
         let near = colors_at(&held, &edge).unwrap()[0].0.to_cmyk();
