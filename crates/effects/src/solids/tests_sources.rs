@@ -1,6 +1,6 @@
 use craft_geom::{Affine, shapes};
 use serde_json::json;
-use vectorcraft_doc::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::live::{EnvelopeKind, GradientMesh};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
@@ -88,6 +88,21 @@ fn mesh_gradient(n: &Node) -> Option<GradientGeom> {
     }
 }
 
+/// `n` with the gradients of its strokes along them.
+fn along_the_stroke(mut n: Node) -> Node {
+    for item in &mut n.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.gradient_mode = StrokeGradientMode::Along;
+        }
+    }
+    n
+}
+
+/// The art whose outline the gradient of `m` follows.
+fn mesh_outline(m: &SolidMesh) -> Option<&Node> {
+    m.paint.as_ref()?.traced.as_deref()
+}
+
 #[test]
 fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
     let square = |fill: Paint, stroke: Paint| {
@@ -103,16 +118,14 @@ fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
     assert_eq!(mesh_gradient(&clipped(square(red_to_blue(), Paint::None))), whole);
     let stroked = square(Paint::None, red_to_blue());
     assert_eq!(mesh_gradient(&clipped(stroked.clone())), fitted(Rect::new(98.0, 98.0, 202.0, 202.0)));
-    // A gradient along the stroke does not become the fill of what the clip keeps of the stroke.
-    let mut along = stroked;
-    for item in &mut along.appearance.items {
-        if let AppearanceItem::Stroke(s) = item {
-            s.gradient_mode = StrokeGradientMode::Along;
-        }
-    }
-    let made = three_d_meshes(&clipped(along)).unwrap();
-    assert!(made[0].paint.is_none());
-    assert_eq!(made[0].color, [0.5, 0.0, 0.5, 1.0]);
+    // A gradient along the stroke does not become the fill of what the clip keeps of the stroke: it
+    // follows the whole square.
+    let along = along_the_stroke(stroked);
+    let made = three_d_meshes(&clipped(along.clone())).unwrap();
+    assert_eq!((made.len(), made[0].color, made[0].averaged), (1, [0.5, 0.0, 0.5, 1.0], false));
+    let art = mesh_outline(&made[0]).unwrap();
+    assert_eq!((art.path_data(), art.appearance.items.len()), (along.path_data(), 1));
+    assert_eq!(art.appearance.stroke(), along.appearance.stroke());
     // An effect that turns the art before the 3D effect turns the gradient with it: on the object, on
     // a member of a group and on a member of a clipping group.
     let turned = || with(square(red_to_blue(), Paint::None), "distort.transform", json!({"rotate": 90.0}));
@@ -174,6 +187,88 @@ fn freeform() -> Paint {
         g.gradient.kind = GradientKind::Freeform;
     }
     paint
+}
+
+/// [`red_to_blue`] as a contour gradient over `distance` points inward from the outline.
+fn contour(distance: f64) -> Paint {
+    let mut paint = red_to_blue();
+    if let Paint::Gradient(g) = &mut paint {
+        g.gradient.kind = GradientKind::Contour;
+        g.contour = Some(ContourGradient { distance, ..Default::default() });
+    }
+    paint
+}
+
+/// The bounds of the outline that the gradient of `m` follows ([`mesh_outline`]).
+fn outline_bounds(m: &SolidMesh) -> Option<Rect> {
+    mesh_outline(m)?.path_data()?.bounds()
+}
+
+/// A gradient that follows an outline, on art that a clipping path cuts, follows the outline of the
+/// whole art where an effect after the cut moves or turns it. An effect that flips or bends what the
+/// cut left leaves it one color.
+#[test]
+fn a_clipped_gradient_that_follows_an_outline_moves_with_the_whole_art() {
+    let mut stroked = filled_square(Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    let made = |art: Node, id: &str, params: Value| {
+        let cut = clip_group(10, Rect::new(100.0, 100.0, 150.0, 200.0), art);
+        three_d_meshes(&with(with(cut, id, params), EXTRUDE, json!({}))).unwrap()
+    };
+    let moved = Rect::new(130.0, 100.0, 230.0, 200.0);
+    for (what, art) in [("contour", filled_square(contour(20.0))), ("along", along_the_stroke(stroked))] {
+        let there = made(art.clone(), "distort.transform", json!({"moveH": 30.0}));
+        assert_eq!((there.len(), there[0].averaged), (1, false), "{what}");
+        let bounds = outline_bounds(&there[0]);
+        assert!(bounds.is_some_and(|b| close(b, moved, 1e-6)), "{what}: {bounds:?}");
+        for (id, params) in [("distort.transform", json!({"reflectX": true})), ("warp.arc", json!({"bend": 40}))] {
+            let there = made(art.clone(), id, params);
+            assert_eq!((there.len(), there[0].averaged, there[0].paint.is_none()), (1, true, true), "{what} {id}");
+        }
+    }
+    // The cut piece turns about its own center, (125, 150).
+    let turned = made(filled_square(contour(20.0)), "distort.transform", json!({"rotate": 90.0}));
+    let bounds = outline_bounds(&turned[0]);
+    assert!(bounds.is_some_and(|b| close(b, Rect::new(75.0, 75.0, 175.0, 175.0), 1e-6)), "{bounds:?}");
+}
+
+/// Each copy a Transform effect makes of art with a contour gradient, or with one along its stroke,
+/// has a gradient that follows the copy.
+#[test]
+fn the_copies_of_a_transform_effect_have_gradients_that_follow_their_own_outlines() {
+    let mut stroked = filled_square(Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    for (what, art) in [("contour", filled_square(contour(20.0))), ("along", along_the_stroke(stroked))] {
+        let copied = with(art, "distort.transform", json!({"moveH": 150.0, "copies": 2}));
+        let made = three_d_meshes(&with(copied, EXTRUDE, json!({}))).unwrap();
+        let mut lefts: Vec<f64> = made.iter().filter_map(|m| Some(outline_bounds(m)?.x0)).collect();
+        lefts.sort_by(f64::total_cmp);
+        assert_eq!((made.len(), lefts), (3, vec![100.0, 250.0, 400.0]), "{what}");
+    }
+}
+
+/// The distance of a contour gradient on the characters of type scales with the type, as on the
+/// canvas. On stretched type it has no one length: the gradient is one color.
+#[test]
+fn a_contour_gradient_on_characters_scales_with_the_type() {
+    let made = |scale: Affine| {
+        let style = vectorcraft_doc::CharStyle { size: 60.0, fill: contour(3.0), ..Default::default() };
+        let mut text = vectorcraft_doc::TextObject::point(Point::new(110.0, 145.0), "HH", style);
+        text.xf *= scale;
+        let word = Node::new(NodeId(60), NodeKind::Text(Box::new(text)));
+        three_d_meshes(&with(word, EXTRUDE, json!({}))).unwrap()
+    };
+    let distance = |m: &SolidMesh| match mesh_outline(m)?.appearance.items.first()?.paint() {
+        Paint::Gradient(g) => g.contour().map(|c| c.distance),
+        _ => None,
+    };
+    for scale in [1.0, 2.0] {
+        let made = made(Affine::scale(scale));
+        let reach = distance(&made[0]);
+        assert!(reach.is_some_and(|reach| (reach - 3.0 * scale).abs() < 1e-9), "{scale}: {reach:?}");
+    }
+    let stretched = made(Affine::scale_non_uniform(2.0, 1.0));
+    assert_eq!((stretched[0].averaged, stretched[0].paint.is_none()), (true, true));
 }
 
 /// The box that the gradient of the first mesh of `n` fits; `None` for a mesh in one color.
@@ -332,6 +427,28 @@ fn the_copies_of_a_transform_effect_keep_their_own_gradients_and_patterns() {
     }
 }
 
+/// Without room for the anchors of its copies, a shape under a 3D effect is alone and keeps the place of
+/// its gradient. The square has 4 anchors and its two copies 8.
+#[test]
+fn copies_without_room_leave_a_3d_shape_its_own_gradient() {
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room, without_copies};
+    let n = with(with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 150.0, "copies": 2})), EXTRUDE, json!({}));
+    let starts = || {
+        let made = three_d_meshes(&n).unwrap();
+        let start = |m: &SolidMesh| match &m.paint.as_ref()?.paint {
+            Paint::Gradient(g) => Some(g.geom?.start.x),
+            _ => None,
+        };
+        let mut starts: Vec<Option<f64>> = made.iter().map(start).collect();
+        starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        starts
+    };
+    let whole = vec![Some(100.0), Some(250.0), Some(400.0)];
+    assert_eq!(with_copy_room(8, starts), (whole, CopiesMade { copied: true, cut: false }));
+    assert_eq!(with_copy_room(7, starts), (vec![Some(100.0)], CopiesMade { copied: false, cut: true }));
+    assert_eq!(without_copies(starts), vec![Some(100.0)]);
+}
+
 /// A paint whose place an effect leaves unknown is one color, and the mesh tells that it is: a
 /// freeform gradient that an effect moves, the copies of a Transform effect past the limit or under
 /// Extrude & Bevel (Classic), and copies on the fill that carries the 3D effect.
@@ -459,34 +576,26 @@ fn copies_in_a_clipping_path_count_beside_the_shape_they_copy() {
 
 /// A Transform effect with copies on a clipping group makes as many shapes for the canvas as for the
 /// meshes, also when the meshes show the gradient or pattern in one color: a gradient on merged
-/// copies inside the clipping path or along a stroke there, and a pattern that moved with merged
-/// copies.
+/// copies inside the clipping path, and a pattern that moved with merged copies.
 #[test]
 fn copies_of_clipped_art_are_as_many_on_the_canvas_as_in_the_meshes() {
     let tiles = || Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY };
     // More copies than are shapes of their own, so they are one outline.
     let merged = |n: Node, patterns: bool| with(n, "distort.transform", json!({"moveH": 1.0, "copies": carried::MAX_APART, "patterns": patterns}));
     let grouped = |n: Node| plain_group(20, vec![n]);
-    let mut along = filled_square(Paint::None);
-    along.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
-    let stroked = along.clone();
-    for item in &mut along.appearance.items {
-        if let AppearanceItem::Stroke(s) = item {
-            s.gradient_mode = StrokeGradientMode::Along;
-        }
-    }
-    let mut freeform = red_to_blue();
-    if let Paint::Gradient(g) = &mut freeform {
-        g.gradient.kind = GradientKind::Freeform;
-    }
+    let mut stroked = filled_square(Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    let along = along_the_stroke(stroked.clone());
     for (what, art, want, one_color) in [
         ("solid color", filled_square(Paint::solid(Color::BLACK)), 1, false),
         ("gradient", filled_square(red_to_blue()), 2, false),
         ("gradient of merged copies", merged(filled_square(red_to_blue()), false), 2, true),
         ("gradient of a group's merged copies", merged(grouped(filled_square(red_to_blue())), false), 2, true),
         ("gradient on a stroke", stroked, 2, false),
-        ("gradient along a stroke", along, 2, true),
-        ("freeform gradient", filled_square(freeform), 1, true),
+        ("gradient along a stroke", along, 2, false),
+        ("contour gradient", filled_square(contour(20.0)), 2, false),
+        ("contour gradient without a distance", filled_square(contour(-20.0)), 2, true),
+        ("freeform gradient", filled_square(freeform()), 1, true),
         ("pattern that stays under merged copies", merged(filled_square(tiles()), false), 2, false),
         ("pattern of merged copies", merged(filled_square(tiles()), true), 2, true),
         ("pattern of a group's merged copies", merged(grouped(filled_square(tiles())), true), 2, true),
@@ -663,9 +772,14 @@ fn a_gradient_on_type_fits_the_layout() {
         Node::new(NodeId(33), NodeKind::Text(Box::new(t)))
     });
     let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
-    // Another gradient fits the frame as an effect leaves it.
-    let grown = mesh_fit(&with(with(linear, "path.offsetPath", json!({"offset": 10.0})), EXTRUDE, json!({})));
+    // Another gradient fits the frame as an effect leaves it, not the letters, whose sharp corners
+    // reach past it, and a later move takes the gradient along from there.
+    let offset = with(linear, "path.offsetPath", json!({"offset": 10.0}));
+    let grown = mesh_fit(&with(offset.clone(), EXTRUDE, json!({})));
     assert!(grown.is_some_and(|fit| close(fit, frame.inflate(10.0, 10.0), 1e-3)), "{grown:?}");
+    let moved = mesh_gradient(&with(with(offset, "distort.transform", json!({"moveH": 50.0})), EXTRUDE, json!({}))).unwrap();
+    let want = fitted(frame.inflate(10.0, 10.0) + craft_geom::Vec2::new(50.0, 0.0)).unwrap();
+    assert!(moved.start.distance(want.start) < 1e-3 && moved.end.distance(want.end) < 1e-3, "{moved:?}, not {want:?}");
     let cases = [
         ("fill", n, layout),
         ("stroke", stroked, layout.inflate(0.25, 0.25)),
@@ -684,6 +798,92 @@ fn a_gradient_on_type_fits_the_layout() {
     let [r, g, b, a] = made[0].color;
     assert!((r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01 && a == 1.0, "{:?}", made[0].color);
     assert!(made[0].paint.is_none() && made[0].averaged);
+}
+
+/// The gradient of a painted type path lies on each solid where flat art with the same effects places
+/// it, although a raised letter reaches past the path: one fitted to the path fits it as the effects
+/// leave it, and Free Distort and Warp move one with a place along with the box of the whole type.
+#[test]
+fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
+    let style = vectorcraft_doc::CharStyle { size: 24.0, baseline_shift: 30.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut text = vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "x", style);
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 40.0)) };
+    let type_with = |fill: Paint| {
+        let type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
+        Node::new(NodeId(33), NodeKind::Text(Box::new(vectorcraft_doc::TextObject { type_path_paint, ..text.clone() })))
+    };
+    let mut at_a_place = red_to_blue();
+    if let Paint::Gradient(g) = &mut at_a_place {
+        g.pin(Rect::new(30.0, 65.0, 90.0, 95.0));
+    }
+    let offset = ("path.offsetPath", json!({"offset": 10.0}));
+    let turn = ("distort.transform", json!({"rotate": 30.0, "moveH": 50.0}));
+    let copies = ("distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let shift = ("distort.transform", json!({"moveH": 50.0}));
+    let corners = ("distort.freeDistort", json!({"corners": [[0.1, 0.0], [0.9, 0.1], [1.5, 1.0], [0.0, 0.8]]}));
+    let arc = ("warp.arc", json!({"bend": 40}));
+    let after_offset = [
+        vec![turn.clone()],
+        vec![corners.clone()],
+        vec![turn.clone(), arc.clone()],
+        vec![shift, arc.clone()],
+        vec![copies.clone(), corners.clone()],
+        vec![copies, arc.clone()],
+    ]
+    .map(|list| (red_to_blue(), [vec![offset.clone()], list].concat()));
+    let with_a_place = [vec![turn.clone()], vec![corners], vec![turn, arc]].map(|list| (at_a_place.clone(), list));
+    let sorted = |mut places: Vec<GradientGeom>| {
+        places.sort_by(|a, b| a.start.x.total_cmp(&b.start.x));
+        places
+    };
+    for (fill, effects) in after_offset.into_iter().chain(with_a_place) {
+        let n = effects.iter().fold(type_with(fill), |n, (id, params)| with(n, id, params.clone()));
+        let mut flat = vec![];
+        crate::reshape::reshape(None, &n, None).unwrap().walk(&mut |c| {
+            if let (Some(path), Some(Paint::Gradient(g))) = (c.path_data(), c.appearance.items.first().map(AppearanceItem::paint)) {
+                let mut g = g.clone();
+                g.pin(path.bounds().unwrap());
+                flat.extend(g.geom);
+            }
+        });
+        let n = with(n, EXTRUDE, json!({}));
+        // Each face on the canvas shows its part of the gradient, not one of its own.
+        let mut faces = 0;
+        solid_art_in(None, &n).unwrap().walk(&mut |c| {
+            for item in &c.appearance.items {
+                if let Paint::Gradient(g) = item.paint() {
+                    faces += 1;
+                    assert!(g.geom.is_some(), "{effects:?}: a face without a place for its gradient");
+                }
+            }
+        });
+        assert!(faces > 0, "{effects:?}");
+        let made = three_d_meshes(&n).unwrap();
+        let placed = made.iter().filter_map(|m| if let Paint::Gradient(g) = &m.paint.as_ref()?.paint { g.geom } else { None });
+        let (placed, flat) = (sorted(placed.collect()), sorted(flat));
+        assert!(!flat.is_empty() && placed.len() == flat.len(), "{effects:?}: {placed:?}, not {flat:?}");
+        // A Warp effect fits its curves anew to the outlines it is given.
+        for (p, f) in placed.iter().zip(&flat) {
+            assert!(p.start.distance(f.start) < 0.01 && p.end.distance(f.end) < 0.01, "{effects:?}: {placed:?}, not {flat:?}");
+        }
+    }
+}
+
+/// The gradient of a type path that an effect leaves nothing of keeps its last box, and moves from there.
+#[test]
+fn the_gradient_of_a_type_path_that_an_effect_removed_moves_with_the_letters() {
+    let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 44.0));
+    let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+    let shape =
+        Profile { fit: Some(frame), frame: Some(shapes::rectangle(frame)), ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill) };
+    let effects = [("path.offsetPath", json!({"offset": -5.0})), ("distort.transform", json!({"moveH": 50.0}))];
+    let effects = effects.map(|(id, params)| crate::new_effect(id, &params).unwrap());
+    let mut made = vec![shape];
+    let room = Room { most: 0, drawn: carried::Drawn::Every };
+    carried::reshape(&effects, &mut made, &GeomContext::default(), room);
+    assert_eq!((made.len(), made[0].path.bounds()), (1, Some(Rect::new(55.0, 5.0, 145.0, 95.0))));
+    let Some(Paint::Gradient(g)) = made[0].items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+    assert!(same_place(g.geom, fitted(frame + craft_geom::Vec2::new(50.0, 0.0))), "{:?}", g.geom);
 }
 
 /// The original shapes of a Shaper group make no solid, hidden or not, when the group holds art that
