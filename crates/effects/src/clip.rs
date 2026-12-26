@@ -220,7 +220,8 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
     let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
-    empty.take_text_wrap(first);
+    // An empty path is within the outline limit.
+    let _ = empty.take_text_wrap(first);
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(rest);
     let pieces = m.children_mut()?;
@@ -504,6 +505,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
             if let Some(h) = cur.projection() {
                 crate::reshape::project_leaves(&mut e, &h, None);
             }
+            let _ = e.take_text_wrap(n);
             return Some(e);
         }
     }
@@ -522,6 +524,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     if let Some(h) = cur.projection() {
         crate::reshape::project_leaves(&mut p, &h, None);
     }
+    let _ = p.take_text_wrap(n);
     Some(p)
 }
 
@@ -622,6 +625,7 @@ fn transformed_path(n: &Node, plain: &Node) -> Option<Node> {
     p.extras_mut().mask = art.extras().mask.clone();
     p.appearance.effects = art.appearance.effects.clone();
     p.set_clipping_path(n.is_clipping_path());
+    let _ = p.take_text_wrap(n);
     Some(p)
 }
 

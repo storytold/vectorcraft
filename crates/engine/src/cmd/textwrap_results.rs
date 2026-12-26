@@ -1,11 +1,73 @@
 //! The text wrap options of art that takes the place of several objects.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
+use super::Result;
 use super::textwrap::WrapRefreshBudget;
+
+/// The warning of a command whose art goes without the text wrap options of its sources because of
+/// a limit on the work of wrapping type around it: the outline limit of [`Node::take_text_wrap`],
+/// [`pieces_keep`] or [`drop_costly_wraps`].
+pub(super) const WRAPS_DROPPED: &str =
+    "Text Wrap: wrapping text around the new art would take too much work, so text wrap options were removed from it";
+
+thread_local! {
+    /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
+    static DROPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
+/// options when `dropped`, what [`Node::take_text_wrap`] returned for it.
+pub(super) fn note_dropped(dropped: bool) {
+    DROPPED.set(DROPPED.get() || dropped);
+}
+
+/// What `run` returns, and whether it noted a loss of text wrap options ([`note_dropped`]). A loss
+/// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
+/// losses do not count.
+pub(super) fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    let outer = DROPPED.replace(false);
+    let out = run();
+    let dropped = DROPPED.replace(outer);
+    let out = out?;
+    note_dropped(dropped);
+    Ok((out, dropped))
+}
+
+/// What `run` returns. `run` changes a copy of the document, so the losses it notes
+/// ([`note_dropped`]) do not count.
+pub(super) fn on_copy<T>(run: impl FnOnce() -> T) -> T {
+    let outer = DROPPED.get();
+    let out = run();
+    DROPPED.set(outer);
+    out
+}
+
+/// Append a warning to the joined text and the list of individual warnings.
+pub(super) fn append_warning(reply: &mut Value, warning: &str) {
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(before) if !before.is_empty() => json!(format!("{before}; {warning}")),
+        _ => json!(warning),
+    };
+    if let Some(details) = reply["warningDetails"].as_array_mut() {
+        details.push(json!(warning));
+    } else {
+        reply["warningDetails"] = json!([warning]);
+    }
+}
+
+/// Append [`WRAPS_DROPPED`] to both warning fields when `dropped` and it is absent from `warningDetails`.
+pub(super) fn warn_dropped(reply: &mut Value, dropped: bool) {
+    if dropped && !reply["warningDetails"].as_array().is_some_and(|details| details.iter().any(|detail| detail == WRAPS_DROPPED)) {
+        append_warning(reply, WRAPS_DROPPED);
+    }
+}
 
 /// Whether type looks for wrap objects inside `n`: only groups and layers hold any.
 pub(super) fn holds_objects(n: &Node) -> bool {
@@ -136,25 +198,35 @@ pub(super) fn set_wrap_alone(n: &mut Node, wrap: Option<TextWrap>) {
 
 /// Takes the options off the objects among `made`, and in them, that `d` has and `before`, the
 /// document before the edit, does not, when wrapping the area type below them would exceed the work
-/// limit of an edit, which would then be refused.
-pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[NodeId]) {
-    fn drop_new(before: &Document, n: &mut Node) {
+/// limit of an edit, which would then be refused. The members `outlines` of such an object, paths
+/// without paint that are there only for type to run around, go with the options. Says whether any
+/// object lost its options, for the command to warn with [`WRAPS_DROPPED`].
+pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[NodeId], outlines: &HashSet<NodeId>) -> bool {
+    fn drop_new(before: &Document, n: &mut Node, outlines: &HashSet<NodeId>) -> bool {
+        let mut dropped = false;
         if n.extras().wrap.is_some() && before.node(n.id).is_none() {
             n.extras_mut().wrap = None;
+            dropped = true;
+            if let Some(members) = n.children_mut().filter(|_| !outlines.is_empty()) {
+                members.retain(|c| !outlines.contains(&c.id));
+            }
         }
         for c in n.children_mut().into_iter().flatten().filter(|c| holds_wrap(c)) {
-            drop_new(before, Arc::make_mut(c));
+            dropped |= drop_new(before, Arc::make_mut(c), outlines);
         }
+        dropped
     }
 
     if !made.iter().filter_map(|id| d.node(*id)).any(holds_wrap) || WrapRefreshBudget::fits(before, d) {
-        return;
+        return false;
     }
+    let mut dropped = false;
     for id in made {
         if let Some(n) = d.node_mut(*id) {
-            drop_new(before, n);
+            dropped |= drop_new(before, n, outlines);
         }
     }
+    dropped
 }
 
 fn clear_wraps(n: &mut Node) {
@@ -174,11 +246,17 @@ pub(super) fn carry_wrap(source: &Node, plain: &mut Node) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use serde_json::{Value, json};
     use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, wrap_outline_units};
-    use vectorcraft_doc::{Node, NodeKind, TextWrap};
+    use vectorcraft_doc::{Document, Node, NodeKind, TextWrap};
 
-    use super::{pieces_keep, shared_by_all, shared_by_wrap_objects, wraps_whole};
+    use super::{
+        WRAPS_DROPPED, drop_costly_wraps, note_dropped, on_copy, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped,
+        wraps_whole,
+    };
+    use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
 
     const NEAR: TextWrap = TextWrap { offset: 6.0, invert: false };
@@ -210,6 +288,13 @@ mod tests {
             run(s, "object.textWrap.make", json!({"ids": [id], "offset": w.offset, "invert": w.invert}));
         }
         id
+    }
+
+    /// Checks that `reply` warns once that the result lost its options when `dropped`, and has no
+    /// warning otherwise.
+    fn assert_warns(reply: &Value, dropped: bool, what: &str) {
+        let expected = if dropped { (json!(WRAPS_DROPPED), json!([WRAPS_DROPPED])) } else { (Value::Null, Value::Null) };
+        assert_eq!((reply["warning"].clone(), reply["warningDetails"].clone()), expected, "{what}");
     }
 
     fn node(s: &Session, id: u64) -> Node {
@@ -271,7 +356,7 @@ mod tests {
     }
 
     /// A mosaic of 4,000 tiles has 20,000 anchors and subpaths and keeps the text wrap. With more
-    /// tiles it is still made, without the options.
+    /// tiles it is still made, without the options and with a warning.
     #[test]
     fn an_object_mosaic_past_the_outline_limit_has_no_text_wrap() {
         for (rows, wrap) in [(40, Some(NEAR)), (41, None)] {
@@ -280,6 +365,7 @@ mod tests {
             let mosaic = run(&mut s, "object.createObjectMosaic", json!({"columns": 100, "rows": rows, "deleteRaster": true}));
             assert_eq!(mosaic["tiles"], json!(100 * rows));
             assert_eq!(node(&s, mosaic["id"].as_u64().unwrap()).extras().wrap, wrap, "{rows} rows");
+            assert_warns(&mosaic, wrap.is_none(), &format!("{rows} rows"));
         }
         // Sources with as large an outline raise the limit.
         let tile = std::sync::Arc::new(square(1, None));
@@ -288,8 +374,22 @@ mod tests {
         assert!(pieces_keep(NEAR, &tiles, MAX_TAKEN_WRAP + 5));
     }
 
+    /// A Vector Halftone whose dots have more than 20,000 anchors and subpaths is made without the
+    /// options, and the command warns.
+    #[test]
+    fn a_vector_halftone_past_the_outline_limit_has_no_text_wrap() {
+        for (frequency, wrap) in [(24, Some(NEAR)), (60, None)] {
+            let (mut s, _) = page();
+            image(&mut s, Some(NEAR));
+            let made = run(&mut s, "object.vectorHalftone", json!({"frequency": frequency}));
+            assert_eq!(node(&s, made["id"].as_u64().unwrap()).extras().wrap, wrap, "{frequency} lines");
+            assert_warns(&made, wrap.is_none(), &format!("{frequency} lines"));
+        }
+    }
+
     /// A mosaic keeps Invert Wrap when type can stay inside its tiles as it does inside the image:
-    /// there are few enough of them to join, and no spacing between them.
+    /// there are few enough of them to join, and no spacing between them. The command warns about
+    /// too many tiles, and not about spacing.
     #[test]
     fn an_object_mosaic_keeps_invert_wrap_when_its_tiles_join() {
         let inside = TextWrap { offset: 0.0, invert: true };
@@ -302,6 +402,7 @@ mod tests {
             let mosaic = run(&mut s, "object.createObjectMosaic", params);
             assert_eq!(node(&s, mosaic["id"].as_u64().unwrap()).extras().wrap, wrap, "{count} {spacing}");
             assert_eq!(lines(&s, t) == before, wrap.is_some(), "{count} {spacing}");
+            assert_warns(&mosaic, count == 20, &format!("{count} {spacing}"));
         }
         // A negative offset needs pieces that join too. One piece can be of any size.
         let tile = std::sync::Arc::new(square(1, None));
@@ -364,6 +465,7 @@ mod tests {
             let made = run(&mut s, "object.vectorHalftone", json!({"frequency": 18}));
             let found: Vec<TextWrap> = wraps(&node(&s, made["id"].as_u64().unwrap())).into_iter().map(|(w, _)| w).collect();
             assert_eq!(found, expected.into_iter().collect::<Vec<_>>(), "{upper:?} {lower:?}");
+            assert_warns(&made, false, "no limit takes the options");
         }
     }
 
@@ -574,7 +676,7 @@ mod tests {
     }
 
     /// With so much area type below that wrapping it around the new art is past the wrap work limit,
-    /// Object Mosaic and Vector Halftone still make their art, without the options.
+    /// Object Mosaic and Vector Halftone still make their art, without the options and with a warning.
     #[test]
     fn art_that_too_much_type_would_wrap_around_is_made_without_the_options() {
         let commands = [
@@ -586,8 +688,9 @@ mod tests {
                 let (mut s, t) = page();
                 image(&mut s, Some(NEAR));
                 copy_type(&mut s, t, copies);
-                let id = run(&mut s, command, params.clone())["id"].as_u64().unwrap();
-                node(&s, id)
+                let made = run(&mut s, command, params.clone());
+                assert_warns(&made, copies > 0, command);
+                node(&s, made["id"].as_u64().unwrap())
             };
             let one = make(0);
             assert_eq!(one.extras().wrap, Some(NEAR), "{command}");
@@ -624,8 +727,438 @@ mod tests {
         assert_eq!(lines(&s, t), before);
     }
 
+    /// How many paths in `n` paint nothing.
+    fn unpainted(n: &Node) -> usize {
+        let mut count = 0;
+        n.walk(&mut |c| count += usize::from(c.path_data().is_some() && c.appearance.items.iter().all(|i| i.paint().is_none())));
+        count
+    }
+
+    /// When wrapping the type around flattened art is past the work limit, the art has no options, the
+    /// covered part of the wrap object is left out and the command warns. An unpainted wrap object that
+    /// flattening keeps is not changed. One undo puts back the objects and the lines of type.
+    #[test]
+    fn flattened_art_past_the_work_limit_has_no_text_wrap_and_no_covered_parts() {
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (0, false)] {
+            let (mut s, t) = page();
+            let parts = [[0, 100, 100, 100], [0, 250, 100, 50]].map(|at| rectangle(&mut s, at, "#336699", true, None));
+            run(&mut s, "select.set", json!({"ids": parts}));
+            let wrapped = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+            run(&mut s, "object.textWrap.make", json!({"ids": [wrapped], "offset": NEAR.offset}));
+            let cover = rectangle(&mut s, [0, 90, 150, 120], "#cc3300", false, None);
+            let frame = rectangle(&mut s, [350, 300, 50, 50], "#cc3300", false, Some(FAR));
+            run(&mut s, "paint.setFill", json!({"none": true}));
+            let ids = [wrapped, cover, frame];
+            let (before, originals) = (lines(&s, t), ids.map(|id| node(&s, id)));
+            assert_eq!(starts(&s, t), [106]);
+            let made = {
+                let _limit = FitLimit::set(limit);
+                run(&mut s, "object.flattenTransparency", json!({"ids": ids}))
+            };
+            assert_eq!(made["ids"][1], json!(frame), "{limit}");
+            assert_eq!(node(&s, frame), originals[2], "{limit}");
+            let flat = node(&s, made["ids"][0].as_u64().unwrap());
+            assert_eq!(wraps(&flat), if kept { vec![(NEAR, [0, 100, 100, 300])] } else { vec![] }, "{limit}");
+            assert_eq!(unpainted(&flat), usize::from(kept), "{limit}");
+            let mut empty_groups = 0;
+            flat.walk(&mut |n| empty_groups += usize::from(n.children().is_some_and(Vec::is_empty)));
+            assert_eq!(empty_groups, 0, "{limit}");
+            assert_eq!(starts(&s, t), if kept { vec![106] } else { vec![] }, "{limit}");
+            assert_warns(&made, !kept, &format!("{limit}"));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(ids.map(|id| node(&s, id)), originals, "{limit}");
+            assert_eq!(lines(&s, t), before, "{limit}");
+        }
+    }
+
+    /// Past the work limit, the paths that are in new art only for type to run around go with its
+    /// options, and its other unpainted paths stay.
+    #[test]
+    fn only_the_paths_made_for_type_to_run_around_go_with_the_options() {
+        for (limit, kept) in [(MAX_WRAP_WORK, true), (0, false)] {
+            let (s, t) = page();
+            let before = Document::clone(&s.doc().unwrap().doc);
+            let mut d = before.clone();
+            let [covered, other, piece, id] = [(); 4].map(|()| d.alloc_id());
+            let mut art = group(Some(NEAR), [covered, other, piece].map(|id| square(id.0, None)).into());
+            art.id = id;
+            let (parent, at, _) = d.position(NodeId(t)).unwrap();
+            d.insert(parent, at + 1, art).unwrap();
+            let _limit = FitLimit::set(limit);
+            assert_eq!(drop_costly_wraps(&before, &mut d, &[id], &HashSet::from([covered])), !kept, "{limit}");
+            let art = d.node(id).unwrap();
+            assert_eq!(art.extras().wrap, kept.then_some(NEAR), "{limit}");
+            let members: Vec<NodeId> = art.children().unwrap().iter().map(|c| c.id).collect();
+            assert_eq!(members, if kept { vec![covered, other, piece] } else { vec![other, piece] }, "{limit}");
+        }
+    }
+
+    /// Stroke outlines keep wrap options within the outline limit and warn once when they grow past it.
+    #[test]
+    fn kept_stroke_outlines_report_dropped_text_wrap() {
+        for (count, wrapped, kept) in [(100, true, true), (4500, true, false), (4500, false, false)] {
+            let (mut s, _) = page();
+            let ids = [(); 2].map(|()| rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None));
+            s.edit("Add Strokes", |d, _| {
+                for id in ids {
+                    let n = d.node_mut(NodeId(id)).unwrap();
+                    let paths = (0..count).map(|i| {
+                        let y = f64::from(i) * 3.0;
+                        craft_geom::SubPath::polyline(&[craft_geom::Point::new(0.0, y), craft_geom::Point::new(100.0, y)], false)
+                    });
+                    *n.path_data_mut().unwrap() = craft_geom::PathData::new(paths.collect());
+                    n.appearance = vectorcraft_doc::Appearance::basic(
+                        vectorcraft_color::Paint::None,
+                        vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                        1.0,
+                    )
+                    .into();
+                    n.extras_mut().wrap = wrapped.then_some(NEAR);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let made = run(&mut s, "object.flattenTransparency", json!({"ids": ids, "strokesToOutlines": true}));
+            assert_warns(&made, wrapped && !kept, &format!("{count} {wrapped}"));
+            let made = made["ids"].as_array().unwrap();
+            assert_eq!(made.len(), ids.len());
+            for id in made {
+                let outlined = node(&s, id.as_u64().unwrap());
+                assert_eq!(outlined.extras().wrap, (wrapped && kept).then_some(NEAR));
+                assert_eq!(wrap_outline_units(&outlined) <= MAX_TAKEN_WRAP, kept);
+            }
+        }
+    }
+
+    /// One path of `count` triangles 4 pt wide, apart from each other.
+    fn triangles(count: usize) -> craft_geom::PathData {
+        let triangle = |i: usize| {
+            let (x, y) = ((i % 100) as f64 * 5.0, (i / 100) as f64 * 5.0);
+            let corners = [(0.0, 0.0), (4.0, 0.0), (2.0, 4.0)].map(|(dx, dy)| craft_geom::Point::new(x + dx, y + dy));
+            craft_geom::SubPath::polyline(&corners, true)
+        };
+        craft_geom::PathData::new((0..count).map(triangle).collect())
+    }
+
+    /// [`triangles`] filled with black.
+    fn filled(d: &mut Document, count: usize) -> Node {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        Node::path(d.alloc_id(), triangles(count), vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0))
+    }
+
+    /// `count` lines 100 pt long in one path, stroked with black. An outline of it has at least five
+    /// anchors and subpaths for each line, and the lines themselves have none for type to wrap around.
+    fn stroked(d: &mut Document, count: usize) -> Node {
+        let line = |i: usize| {
+            let y = i as f64 * 3.0;
+            craft_geom::SubPath::polyline(&[craft_geom::Point::new(0.0, y), craft_geom::Point::new(100.0, y)], false)
+        };
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 1.0);
+        Node::path(d.alloc_id(), craft_geom::PathData::new((0..count).map(line).collect()), look)
+    }
+
+    /// [`filled`] with four fills, which expand into four paths.
+    fn four_fills(d: &mut Document, count: usize) -> Node {
+        let mut n = filled(d, count);
+        let fill = n.appearance.items[0].clone();
+        n.appearance.items = vec![fill; 4];
+        n
+    }
+
+    /// A new document with the objects `make` gives, each with the options [`NEAR`], and their ids.
+    /// They are selected.
+    fn wrapped(make: impl FnOnce(&mut Document) -> Vec<Node>) -> (Session, Vec<u64>) {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        let ids = s
+            .edit("Add", |d, sel| {
+                let layer = d.default_layer();
+                let mut ids = vec![];
+                for mut n in make(d) {
+                    n.extras_mut().wrap = Some(NEAR);
+                    ids.push(d.insert(layer, 0, n)?);
+                }
+                sel.set(ids.iter().copied());
+                Ok(ids)
+            })
+            .unwrap();
+        (s, ids.iter().map(|id| id.0).collect())
+    }
+
+    /// The options of each object directly in the layer of `s`.
+    fn top_wraps(s: &Session) -> Vec<Option<TextWrap>> {
+        s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.extras().wrap).collect()
+    }
+
+    /// Outline Stroke, Expand, Expand Appearance and Delete Brush with Expand Strokes warn once when
+    /// the outlines of both selected objects are past the limit, and neither has the options.
+    /// Within the limit both keep them, without a warning.
+    #[test]
+    fn expanded_strokes_and_fills_past_the_outline_limit_warn_once() {
+        type Make = fn(&mut Document, usize) -> Node;
+        let oval = "10 pt. Oval";
+        let cases: [(&str, Value, Make, usize); _] = [
+            ("object.path.outlineStroke", json!({}), stroked, 4500),
+            ("object.expand", json!({"object": false, "fill": false}), stroked, 4500),
+            ("effect.expandAppearance", json!({}), four_fills, 1300),
+            ("brush.delete", json!({"name": oval, "expandStrokes": true}), four_fills, 1300),
+        ];
+        for (command, params, art, past) in cases {
+            for (count, kept) in [(10, true), (past, false)] {
+                let (mut s, ids) = wrapped(|d| [(); 2].map(|()| art(d, count)).into());
+                if command == "brush.delete" {
+                    run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
+                }
+                let made = run(&mut s, command, params.clone());
+                assert_eq!(top_wraps(&s), [kept.then_some(NEAR); 2], "{command} {count}");
+                assert_warns(&made, !kept, &format!("{command} {count}"));
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_overlap_clipping_path_keeps_wrap_within_the_outline_limit() {
+        let count = 10;
+        let past = MAX_TAKEN_WRAP / (4 * count);
+        for (nested, (copies, kept)) in [false, true].into_iter().flat_map(|nested| [(1, true), (past, false)].map(|case| (nested, case))) {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let wrapped = s
+                .edit("Add", |d, sel| {
+                    let triangles = filled(d, count);
+                    let bounds = craft_geom::Rect::new(-1.0, -1.0, 50.0, 5.0);
+                    let rectangle = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(bounds), Default::default());
+                    let mut clip = Node::group(d.alloc_id(), vec![triangles.into(), rectangle.into()]);
+                    clip.extras_mut().clip_intersect = true;
+                    clip.extras_mut().wrap = Some(NEAR);
+                    clip.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "distort.transform".into(),
+                        params: json!({"moveV": 10, "copies": copies}),
+                        visible: true,
+                    });
+                    let wrapped = clip.id.0;
+                    if nested {
+                        let content = filled(d, 1);
+                        clip = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                        clip.set_clips(true);
+                    }
+                    let content = filled(d, 1);
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                    group.set_clips(true);
+                    let id = d.insert(d.default_layer(), 0, group)?;
+                    sel.set([id]);
+                    Ok(wrapped)
+                })
+                .unwrap();
+            let made = run(&mut s, "effect.expandAppearance", json!({}));
+            let clip = node(&s, wrapped);
+            let case = format!("nested={nested}, {copies} copies");
+            assert!(clip.path_data().is_some(), "{case}");
+            assert_eq!(wrap_outline_units(&clip) <= MAX_TAKEN_WRAP, kept, "{case}");
+            assert_eq!(clip.extras().wrap, kept.then_some(NEAR), "{case}");
+            assert_warns(&made, !kept, &case);
+        }
+    }
+
+    /// Expand Appearance puts the stroke of a clipping path in a group around the clip group, and an
+    /// effect of the clip group then gives the clip group in it another id. The clipping path keeps its
+    /// options within the limit, and past it Expand Appearance warns, with that effect or without it.
+    #[test]
+    fn expanded_clipping_path_with_a_stroke_warns_when_its_group_has_an_effect() {
+        let zig_zag = vectorcraft_doc::Effect {
+            id: "distort.zigZag".into(),
+            params: json!({"size": 0.2, "ridges": 3, "points": "corner"}),
+            visible: true,
+        };
+        let shift = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true };
+        for (count, kept) in [(10, true), (2000, false)] {
+            for effects in [vec![], vec![shift.clone()]] {
+                let case = format!("{count} triangles, {} effects", effects.len());
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                s.edit("Add", |d, sel| {
+                    let mut clip = filled(d, count);
+                    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                    clip.appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 0.1).into();
+                    clip.appearance.effects = vec![zig_zag.clone()];
+                    clip.extras_mut().wrap = Some(NEAR);
+                    let content = filled(d, 1);
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                    group.set_clips(true);
+                    group.appearance.effects = effects;
+                    let layer = d.default_layer();
+                    sel.set([d.insert(layer, 0, group)?]);
+                    Ok(())
+                })
+                .unwrap();
+                let made = run(&mut s, "effect.expandAppearance", json!({}));
+                let mut regions = vec![];
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+                    if n.clips() {
+                        regions.extend(n.children().and_then(|c| c.first()).cloned());
+                    }
+                });
+                let [region] = regions.as_slice() else { panic!("{case}: one clip group, got {}", regions.len()) };
+                assert_eq!(wrap_outline_units(region) <= MAX_TAKEN_WRAP, kept, "{case}");
+                assert_eq!(region.extras().wrap, kept.then_some(NEAR), "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// Break Link, Delete Symbol and Expand warn once when the art of both instances is past the
+    /// limit. An instance deleted with its symbol loses no options, so there is no warning for it.
+    #[test]
+    fn symbol_art_past_the_outline_limit_warns_once() {
+        for (command, params, placed) in [
+            ("symbol.breakLink", json!({}), true),
+            ("symbol.delete", json!({"name": "Big"}), true),
+            ("symbol.delete", json!({"name": "Big", "expandInstances": false}), false),
+            ("object.expand", json!({"fill": false, "stroke": false}), true),
+        ] {
+            for (count, kept) in [(10, true), (MAX_TAKEN_WRAP / 4 + 1, false)] {
+                let (mut s, _) = wrapped(|d| {
+                    let art = filled(d, count);
+                    vec![instance_of(d, art), instance(d)]
+                });
+                let made = run(&mut s, command, params.clone());
+                let expected = if placed { vec![kept.then_some(NEAR); 2] } else { vec![] };
+                assert_eq!(top_wraps(&s), expected, "{command} {params} {count}");
+                assert_warns(&made, placed && !kept, &format!("{command} {params} {count}"));
+            }
+        }
+    }
+
+    /// An instance of a new symbol named Big of `art`.
+    fn instance_of(d: &mut Document, art: Node) -> Node {
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Big".into(), dynamic: false, art: std::sync::Arc::new(art) });
+        instance(d)
+    }
+
+    /// An instance of the symbol named Big.
+    fn instance(d: &mut Document) -> Node {
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Big".into(), xf: craft_geom::Affine::IDENTITY })
+    }
+
+    /// Expand Repeat makes art of each copy of an instance with a sampled color, and so does Flatten
+    /// Transparency before it outlines type in the Repeat. Either warns once when the art is past the
+    /// limit, and the copies keep the options within it.
+    #[test]
+    fn repeated_symbol_art_past_the_outline_limit_warns_once() {
+        for command in ["object.repeat.expand", "object.flattenTransparency"] {
+            for (count, kept) in [(10, true), (MAX_TAKEN_WRAP / 4 + 1, false)] {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let text = run(&mut s, "text.create", json!({"x": 0, "y": 590, "text": "a", "size": 12}))["id"].as_u64().unwrap();
+                let repeat = s
+                    .edit("Add", |d, sel| {
+                        let text = d.remove(NodeId(text))?;
+                        let art = filled(d, count);
+                        let mut sampled = instance_of(d, art);
+                        sampled.extras_mut().wrap = Some(NEAR);
+                        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                        sampled.extras_mut().repeater_color = Some(Box::new(black));
+                        let spec = vectorcraft_doc::RepeatSpec::grid(vec![std::sync::Arc::new(sampled), text], 5.0, 5.0);
+                        let layer = d.default_layer();
+                        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                        let id = d.insert(layer, 0, repeat)?;
+                        sel.set([id]);
+                        Ok(id.0)
+                    })
+                    .unwrap();
+                let params = if command == "object.repeat.expand" { json!({}) } else { json!({"ids": [repeat], "textToOutlines": true}) };
+                let made = run(&mut s, command, params);
+                let mut kept_by = 0;
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| kept_by += usize::from(n.extras().wrap == Some(NEAR)));
+                assert_eq!(kept_by, if kept { 9 } else { 0 }, "{command} {count}");
+                assert_warns(&made, !kept, &format!("{command} {count}"));
+            }
+        }
+    }
+
+    /// Create Outlines warns once when the outlines of the type are past the limit.
+    #[test]
+    fn outlined_type_past_the_outline_limit_warns_once() {
+        for (rows, kept) in [(1, true), (75, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let text = json!({"x": 0, "y": 20, "text": format!("{}\n", "word ".repeat(20)).repeat(rows), "size": 12});
+            let ids = [(); 2].map(|()| run(&mut s, "text.create", text.clone())["id"].as_u64().unwrap());
+            s.edit("Wrap", |d, sel| {
+                for id in ids.map(NodeId) {
+                    d.node_mut(id).unwrap().extras_mut().wrap = Some(NEAR);
+                }
+                sel.set(ids.map(NodeId));
+                Ok(())
+            })
+            .unwrap();
+            let made = run(&mut s, "type.createOutlines", json!({}));
+            assert_eq!(top_wraps(&s), [kept.then_some(NEAR); 2], "{rows} rows");
+            assert_warns(&made, !kept, &format!("{rows} rows"));
+        }
+    }
+
+    /// Rasterize with a clipping mask warns when the mask, the outline of art with a Zig Zag effect, is
+    /// past the limit.
+    #[test]
+    fn a_rasterized_clipping_mask_past_the_outline_limit_warns() {
+        for (count, kept) in [(10, true), (2000, false)] {
+            let (mut s, _) = wrapped(|d| {
+                let mut n = filled(d, count);
+                let params = json!({"size": 0.2, "ridges": 3, "points": "corner"});
+                n.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.zigZag".into(), params, visible: true }];
+                vec![n]
+            });
+            let made = run(&mut s, "object.rasterize", json!({"ppi": 72, "clippingMask": true}));
+            assert_eq!(top_wraps(&s), [kept.then_some(NEAR)], "{count}");
+            assert_warns(&made, !kept, &format!("{count}"));
+        }
+    }
+
+    /// Losses count once however they nest, and do not count from a failed run or a copy.
+    #[test]
+    fn losses_count_from_the_runs_that_change_the_document() {
+        let noted = |dropped| {
+            move || {
+                note_dropped(dropped);
+                Ok(())
+            }
+        };
+        let failed = || {
+            note_dropped(true);
+            Err::<(), _>(crate::EngineError::Other("undone".into()))
+        };
+        assert!(!with_dropped(noted(false)).unwrap().1);
+        assert!(with_dropped(noted(true)).unwrap().1);
+        assert!(with_dropped(|| with_dropped(noted(true))).unwrap().1, "the outer run has the loss of the inner one");
+        let after_failure = with_dropped(|| {
+            assert!(with_dropped(failed).is_err());
+            Ok(())
+        });
+        assert!(!after_failure.unwrap().1);
+        assert!(!with_dropped(|| on_copy(noted(true))).unwrap().1);
+
+        let appended = format!("First; {WRAPS_DROPPED}");
+        let prepended = format!("{WRAPS_DROPPED}; First");
+        for (before, after, details) in [
+            (json!({}), WRAPS_DROPPED, vec![WRAPS_DROPPED]),
+            (json!({"warning": "First", "warningDetails": ["First"]}), appended.as_str(), vec!["First", WRAPS_DROPPED]),
+            (json!({"warning": prepended, "warningDetails": [WRAPS_DROPPED, "First"]}), prepended.as_str(), vec![WRAPS_DROPPED, "First"]),
+        ] {
+            let mut reply = before.clone();
+            warn_dropped(&mut reply, false);
+            assert_eq!(reply, before);
+            for _ in 0..2 {
+                warn_dropped(&mut reply, true);
+                assert_eq!(reply, json!({"warning": after, "warningDetails": details}));
+            }
+        }
+    }
+
     /// The covered parts of a flattened wrap object count toward the limit of the outlines that type
-    /// can join. Past it, the result has neither the options nor the covered parts.
+    /// can join. Past it, the result has neither the options nor the covered parts, and the command
+    /// warns.
     #[test]
     fn covered_parts_past_the_outline_limit_leave_a_flattened_wrap_object_without_its_text_wrap() {
         let near_in = TextWrap { offset: -2.0, invert: false };
@@ -657,9 +1190,8 @@ mod tests {
             let flat = node(&s, made["ids"][0].as_u64().unwrap());
             let found: Vec<TextWrap> = wraps(&flat).into_iter().map(|(w, _)| w).collect();
             assert_eq!(found, kept.then_some(wrap).into_iter().collect::<Vec<_>>(), "{wrap:?} {tiles}");
-            let mut unpainted = 0;
-            flat.walk(&mut |n| unpainted += i32::from(n.path_data().is_some() && n.appearance.items.iter().all(|i| i.paint().is_none())));
-            assert_eq!(unpainted, if kept { tiles } else { 0 }, "{wrap:?} {tiles}");
+            assert_eq!(unpainted(&flat), if kept { usize::try_from(tiles).unwrap() } else { 0 }, "{wrap:?} {tiles}");
+            assert_warns(&made, !kept, &format!("{wrap:?} {tiles}"));
         }
     }
 }
