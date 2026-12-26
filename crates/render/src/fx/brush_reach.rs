@@ -137,8 +137,7 @@ struct Measure<'a, 'd> {
 
 impl Measure<'_, '_> {
     fn object(&self, n: &Node) -> Option<Rect> {
-        // A measure of made brush art gives nothing once an estimate stands in for some of it.
-        if self.estimated.is_some_and(Cell::get) {
+        if self.has_estimate() {
             return None;
         }
         if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
@@ -184,6 +183,9 @@ impl Measure<'_, '_> {
                     let b = if has_object_fx(&art) { self.object(&art) } else { self.art(&art) };
                     return b.map(|b| with_own_raster_reach(self.symbols, n, b));
                 }
+            }
+            if self.has_estimate() {
+                return None;
             }
             let previous = self.reach.replace(0.0);
             let drawn = Cell::new(false);
@@ -606,6 +608,11 @@ impl Measure<'_, '_> {
         left > 0
     }
 
+    /// Whether an estimate has replaced some brush art in a measure of made brush art.
+    fn has_estimate(&self) -> bool {
+        self.estimated.is_some_and(Cell::get)
+    }
+
     /// Notes that an estimate stands in for brush art.
     fn estimate(&self) {
         if let Some(estimated) = self.estimated {
@@ -971,6 +978,33 @@ mod tests {
         assert_eq!(made_brush_art_bounds(&symbols, &group, &together), None);
         assert!(alone.get() > 0);
         assert_eq!(together.get(), alone.get());
+    }
+
+    /// A measure of made brush art with an empty budget does not make the steps of a blend, so the count
+    /// of blends inside steps stays as it is.
+    #[test]
+    fn an_empty_placement_budget_skips_nested_blend_steps() {
+        let doc = dots_doc();
+        let symbols = doc.symbol_boxes();
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Dots".into());
+        let key = |id, y| Arc::new(Node::path(NodeId(id), shapes::line(Point::new(0.0, y), Point::new(20.0, y)), look.clone()));
+        let blend = Node::new(
+            NodeId(3),
+            NodeKind::Blend {
+                children: vec![key(1, 0.0), key(2, 20.0)],
+                spec: Box::new(vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() }),
+            },
+        );
+        let estimated = Cell::new(false);
+        let bounds = measured_with(&symbols, &Cell::new(0), Some(&estimated), |m| {
+            m.in_step.set(true);
+            let remaining = m.nested_blends.get();
+            let bounds = m.object(&blend);
+            assert_eq!(m.nested_blends.get(), remaining);
+            bounds
+        });
+        assert!(bounds.is_none() && estimated.get());
     }
 
     /// The effects of a repeat, of a group around it and of an instance of it do not make its nine

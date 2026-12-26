@@ -3055,11 +3055,11 @@ and Pathfinder effects, which the file does not hold. One written as SVG Tiny ha
 and feathers that the file leaves out. An SVG of an artboard keeps the artboard's size.
 `artboard.fitToArt` measures the art on its artboard the same way, except that it measures a brushed stroke by the
 stroke's width. It holds the brush art of the brushed strokes in a blend, envelope or repeat. When an Intertwine group,
-or a group, layer or symbol instance with effects, holds one of those, it holds the brush art of every brushed stroke
-in that object. It leaves more room for that art when the object holds a placed file, or an object with Rasterize, an
-SVG filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one
-measurement makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the
-objects in it. Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
+or a group or symbol instance with effects, holds one of those, it holds the brush art of every brushed stroke in that
+object. It leaves more room for that art when the object holds a placed file, or an object with Rasterize, an SVG
+filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one measurement
+makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
+Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
 inline graphic counts only in a blend, envelope or repeat, or in an Intertwine group or object with effects that holds
 one, and an instance with effects that holds one counts itself. The objects that effects make count as well, those of a
 blend, envelope or repeat twice. A repeat of one path reaches the limit at about 2,000 copies, and at about 1,000 when
