@@ -2590,33 +2590,71 @@ fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
     }
 }
 
-/// A group too large for a PNG, with room to write the symbol art in it once, copies with all of that
-/// art. With a fill of its own, which only a fallback can show and which needs the art a second time, the
-/// copy goes without this format: nothing in the group would say that its fill is missing.
+/// A group with a fill or an effect of its own leaves the format out when its fallback has no room for the
+/// symbol art in it a second time and is too large for a PNG: the members written with it do not show that
+/// fill or effect. A group with neither, or with a fill or stroke that paints nothing, keeps the format, with
+/// all of that art.
 #[test]
-fn a_group_whose_fill_has_no_fallback_leaves_the_format_out() {
+fn a_group_without_a_fallback_keeps_the_format_only_when_its_members_show_it() {
     use super::budget::SymbolBudget;
     use crate::tests_persp_select::images_and_paths;
 
     let mut clip = doubling_symbols(3);
-    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(1e6) };
-    let member = clip.nodes.remove(0);
-    for painted in [false, true] {
-        let mut group = painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![member.clone()]);
-        if !painted {
-            group.appearance.items.clear();
-        }
-        clip.nodes = vec![group];
+    // About 900,000 points wide: a PNG fits 409,600 at most.
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(2e4) };
+    let plain = Node::group(NodeId(9001), vec![Arc::new(clip.nodes.remove(0))]);
+    // A group's fill paints its paths, not its symbol instances.
+    let mut unpainted = plain.clone();
+    unpainted.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let mut painted = unpainted.clone();
+    painted.children_mut().unwrap().push(Arc::new(small_square(9003, 0.0)));
+    let mut hidden = small_square(9003, 0.0);
+    hidden.visible = false;
+    let spaces = text_node(9004, TextObject::point(Point::new(0.0, 60.0), "  ", styled(48.0, Color::BLACK)));
+    unpainted.children_mut().unwrap().extend([Arc::new(hidden), Arc::new(spaces)]);
+    // Nor does it paint what a hidden group holds, such as a Repeat of an instance.
+    let instance = Node::new(NodeId(9005), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::IDENTITY });
+    let repeat = Node::new(NodeId(9006), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(instance)], 3, Some(40.0))));
+    let mut hidden_group = Node::group(NodeId(9007), vec![Arc::new(repeat)]);
+    hidden_group.visible = false;
+    let mut over_hidden_group = plain.clone();
+    over_hidden_group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    over_hidden_group.children_mut().unwrap().push(Arc::new(hidden_group));
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+    let written = |group: &Node, room: u64| {
+        let clip = Clipboard { nodes: vec![group.clone()], ..clip.clone() };
         let mut w = super::write::Writer::new(&clip, usize::MAX);
-        w.symbols = SymbolBudget::with_room(S3_OBJECTS);
+        w.symbols = SymbolBudget::with_room(room);
+        w.payload()
+    };
 
-        let payload = w.payload();
+    // A fill over one square makes two objects, and the group holds no symbol art.
+    let square = path(9002, shapes::rectangle(Rect::new(0.0, 0.0, 1e6, 1e6)), vec![fill(Paint::solid(Color::BLACK))]);
+    let shapes_only = painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![square]);
 
-        assert_eq!(payload.is_none(), painted, "painted {painted}");
-        let Some(payload) = payload else { continue };
+    for (what, group, room) in [("a fill", &painted, S3_OBJECTS), ("an effect", &moved, S3_OBJECTS), ("a fill over a path", &shapes_only, 1)] {
+        assert!(written(group, room).is_none(), "{what} is not shown");
+        let payload = written(group, 10 * S3_OBJECTS).expect("room for the fallback");
+        assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{what}: {:?}", payload.nodes[0].fallback);
+    }
+
+    let mut no_width = plain.clone();
+    no_width.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.0)));
+    let mut no_width_moved = no_width.clone();
+    no_width_moved.appearance.items[0].effects_mut().append(&mut moved.appearance.effects);
+    for (what, group, images_paths) in [
+        ("no paint", &plain, (0, 8)),
+        ("a fill over an instance, a hidden path and spaces", &unpainted, (0, 9)),
+        ("a fill over an instance and a hidden group", &over_hidden_group, (1, 8)),
+        ("a stroke without width", &no_width, (0, 8)),
+        ("one with an effect", &no_width_moved, (0, 8)),
+    ] {
+        let payload = written(group, S3_OBJECTS).expect("the art is complete");
+        assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty(), "{what}");
         let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
         let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-        assert_eq!(images_and_paths(&back.nodes[0]), (0, 8));
+        assert_eq!(images_and_paths(&back.nodes[0]), images_paths, "{what}");
     }
 }
 
@@ -2727,8 +2765,8 @@ fn blend(id: u64, keys: Vec<Node>, spacing: vectorcraft_doc::BlendSpacing) -> No
     Node::new(NodeId(id), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec: Box::new(spec) })
 }
 
-/// Each step of a blend counts what it copies from the key it is nearer to, without the opacity mask of
-/// that key.
+/// Symbol art in a blend counts for its keys and for each step, which counts as the larger of the two keys
+/// it is between.
 #[test]
 fn the_symbol_art_limit_counts_the_steps_of_a_blend() {
     use super::budget::{NoRoom, SymbolBudget};
@@ -2745,19 +2783,21 @@ fn the_symbol_art_limit_counts_the_steps_of_a_blend() {
     // Keys 50 pt apart, with 4 steps between them, and keys twice as far, with 9.
     let near = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 2, 0)], BlendSpacing::Distance(10.0));
     let far = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 3, 0)], BlendSpacing::Distance(10.0));
+    // Seven times as high as `near`, and twice as wide.
+    let large = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::scale(7.0) });
     // An instance of "S0" shows 2 objects.
     for (what, keys, steps, want) in [
         ("equal keys", vec![instance(1, 3), instance(2, 3)], 7, 9 * S3_OBJECTS),
-        ("one step", vec![instance(1, 3), instance(2, 3)], 1, 3 * S3_OBJECTS),
-        // The step halfway is one of the second key's.
-        ("a heavy and a light key", vec![instance(1, 3), instance(2, 0)], 5, 3 * S3_OBJECTS + 4 * 2),
-        ("groups", vec![group(10, vec![instance(1, 3)]), group(11, vec![instance(2, 0)])], 5, 3 * S3_OBJECTS + 4 * 2),
+        ("a heavy and a light key", vec![instance(1, 3), instance(2, 0)], 5, 6 * S3_OBJECTS + 2),
+        ("groups", vec![group(10, vec![instance(1, 3)]), group(11, vec![instance(2, 0)])], 5, 6 * S3_OBJECTS + 2),
         ("three keys", vec![instance(1, 0), instance(2, 0), instance(3, 0)], 4, 11 * 2),
-        ("a masked key", vec![masked, instance(2, 0)], 5, 7 * 2 + 2),
+        ("a masked key", vec![masked, instance(2, 0)], 5, 4 + 2 + 5 * 4),
         ("blends as keys", vec![nested(20), nested(30)], 3, 5 * 4 * 2),
         ("blends with a distance as keys", vec![near(20), near(30)], 3, 5 * 6 * 2),
-        // How many steps the copies between them make depends on their size, so only their keys count.
-        ("such blends of two sizes", vec![near(20), far(30)], 3, (6 + 11 + 3 * 2) * 2),
+        // Copies between them are at most as large as the second one, which makes 9 steps.
+        ("such blends of two sizes", vec![near(20), far(30)], 3, (6 + 4 * 11) * 2),
+        // The copies of the blend grow up to 7 times, which counts as 8 times: 39 steps between its keys.
+        ("such a blend and a larger object", vec![near(20), large], 3, (6 + 1 + 3 * 41) * 2),
         ("keys without symbol art", vec![small_square(1, 0.0), small_square(2, 50.0)], 9, 0),
     ] {
         let n = blend(9000, keys, BlendSpacing::Steps(steps));
@@ -2768,90 +2808,131 @@ fn the_symbol_art_limit_counts_the_steps_of_a_blend() {
     }
 }
 
-/// A blend inside a symbol counts the plain paths its steps draw.
+/// A PNG draws every copy that nested Repeats make and every step of a Blend, also of plain paths, so all of
+/// them count: in the art of an instance and in an object of symbol art that has a PNG of its own. The
+/// objects written hold a Repeat or a Blend once.
 #[test]
-fn the_symbol_art_limit_counts_plain_steps_inside_a_symbol() {
+fn pngs_count_each_copy_and_step_of_plain_paths_in_symbol_art() {
     use super::budget::{NoRoom, SymbolBudget};
-    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, RepeatSpec, Symbol};
 
-    let mut clip = doubling_symbols(0);
-    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 50.0)], BlendSpacing::Steps(9)));
-    let doc = clip.to_document();
-    let n = &clip.nodes[0];
-    // The instance, the blend, two stored paths and nine generated paths.
-    let want = 1 + 1 + 2 + 9;
-    assert_eq!(SymbolBudget::with_room(want).room_for(&doc, n), Ok(want));
-    assert_eq!(SymbolBudget::with_room(want - 1).room_for(&doc, n), Err(NoRoom));
-}
+    // Ten Repeats of three copies, each in the next one: 59,049 squares.
+    let mut repeat = small_square(1, 0.0);
+    for id in 2..12 {
+        let spec = RepeatSpec::radial(vec![Arc::new(repeat)], 3, Some(40.0));
+        assert_eq!(spec.instances(None), 3, "Repeat {id}");
+        repeat = Node::new(NodeId(id), NodeKind::Repeat(spec));
+    }
+    let key = |id: u64, x: f64| {
+        let squares = (0..100_u32).map(|i| Arc::new(small_square(id + 1 + u64::from(i), x + 12.0 * f64::from(i)))).collect();
+        Arc::new(Node::group(NodeId(id), squares))
+    };
+    let keys = vec![key(1000, 0.0), key(2000, 5000.0)];
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() };
+    assert_eq!(blend_steps(&keys, &spec), [1000]);
 
-/// The paths between a plain and a detailed one all have the anchor points of the detailed one.
-#[test]
-fn the_symbol_art_limit_counts_the_heavier_path_in_every_step_inside_a_symbol() {
-    use super::budget::{NoRoom, SymbolBudget};
-    use vectorcraft_doc::BlendSpacing;
+    let blend = Node::new(NodeId(3000), NodeKind::Blend { children: keys, spec: Box::new(spec) });
 
-    let anchors = (0..320)
-        .map(|i| {
-            let angle = f64::from(i) * std::f64::consts::TAU / 320.0;
-            Anchor::corner(Point::new(55.0 + 5.0 * angle.cos(), 5.0 + 5.0 * angle.sin()))
-        })
-        .collect();
-    let detailed = path(2, SubPath::to_geom(&[SubPath::new(anchors, true)]), vec![fill(Paint::solid(Color::BLACK))]);
-    let mut clip = doubling_symbols(0);
-    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), detailed], BlendSpacing::Steps(9)));
-    let doc = clip.to_document();
-    let n = &clip.nodes[0];
-    // The instance, the blend, both keys and nine steps at 11 objects each.
-    let want = 1 + 1 + 1 + 11 + 9 * 11;
-    assert_eq!(SymbolBudget::with_room(want).room_for(&doc, n), Ok(want));
-    assert_eq!(SymbolBudget::with_room(want - 1).room_for(&doc, n), Err(NoRoom));
-}
+    // The boundary of a Repeater counts once: one object, and one more for every 32 of its 960 points.
+    let boundary = path(5001, shapes::polygon(Point::new(5.0, 5.0), 100.0, 960, 0.0), vec![]);
+    let repeater = RepeatSpec::repeater(vec![Arc::new(small_square(5000, 0.0))], Arc::new(boundary));
+    let doc = Clipboard::default().to_document();
+    let copies = repeater.instances(Some(&doc)) as u64;
+    assert!(copies > 16, "{copies} copies");
+    let repeater = Node::new(NodeId(5002), NodeKind::Repeat(repeater));
+    let used = MAX_SYMBOL_NODES - (1 + copies * 2 + 31).max(512);
+    let mut budget = SymbolBudget::with_room(used);
+    budget.spend(used).unwrap();
+    budget.give_back(used);
+    assert_eq!(budget.fallback(&doc, &repeater, true, true), Ok(()));
 
-/// A PNG counts the steps of a blend inside a symbol at the instance's placed scale.
-#[test]
-fn a_picture_of_a_scaled_symbol_counts_the_placed_distance_steps() {
-    use super::budget::{NoRoom, SymbolBudget};
-    use vectorcraft_doc::{BlendSpacing, MAX_SYMBOL_NODES};
-
-    let mut clip = doubling_symbols(0);
-    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(2.5)));
-    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::scale(10.0) };
-    let doc = clip.to_document();
-    let n = &clip.nodes[0];
-    // Retained art counts the instance, the blend and two stored paths.
-    assert_eq!(SymbolBudget::with_room(1 + 1 + 2).room_for(&doc, n), Ok(1 + 1 + 2));
-    // The keys are 200 pt apart. The scale rounds to 2^(13/4), so 200 / 2.5 * 2^(13/4)
-    // rounds to 761 intervals. The PNG also counts the 760 paths between the keys.
-    let want = 1 + 1 + 2 + 760;
-    for (room, result) in [(want, Ok(())), (want - 1, Err(NoRoom))] {
-        let used = MAX_SYMBOL_NODES - room;
-        let mut budget = SymbolBudget::with_room(used);
-        budget.spend(used).unwrap();
-        budget.give_back(used);
-        assert_eq!(budget.fallback(&doc, n, true, false), result, "room for {room} objects");
+    // Each copy of a Repeat is a group of what it repeats, so its PNG draws 3^11 - 2 objects. That of the
+    // Blend draws 1 + 1002 * 101.
+    for (art, held, fit) in [(repeat, 11, 90), (blend, 203, 158)] {
+        let mut clip = Clipboard::default();
+        clip.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(art.clone()), dynamic: false });
+        let instance = Node::new(NodeId(9001), NodeKind::SymbolInstance { symbol: "Plain".into(), xf: Affine::IDENTITY });
+        let doc = clip.to_document();
+        assert_eq!(SymbolBudget::default().room_for(&doc, &instance), Ok(held + 1));
+        for (what, n, inside) in [("an instance", &instance, false), ("an object in symbol art", &art, true)] {
+            let mut budget = SymbolBudget::default();
+            for _ in 0..fit {
+                assert_eq!(budget.fallback(&doc, n, true, inside), Ok(()), "{what}: {:?}", n.id);
+            }
+            assert_eq!(budget.fallback(&doc, n, true, inside), Err(NoRoom), "{what}: {:?}", n.id);
+        }
     }
 }
 
-/// The PNG of a blend counts the art that its steps draw against the room for the images of a copy.
-#[test]
-fn a_picture_of_a_blend_counts_its_steps() {
+/// Assert that a PNG of `n`, which counts at least 512, draws `objects` objects of symbol art.
+fn assert_png_objects(doc: &vectorcraft_doc::Document, n: &Node, inside: bool, objects: u64, what: &str) {
     use super::budget::{NoRoom, SymbolBudget};
-    use vectorcraft_doc::MAX_SYMBOL_NODES;
 
-    let clip = doubling_symbols(3);
-    let keys = vec![clip.nodes[0].clone(), clip.nodes[0].clone()];
-    let (doc, n) = (clip.to_document(), blend(9001, keys, vectorcraft_doc::BlendSpacing::Steps(50)));
-    for (room, want) in [(52 * S3_OBJECTS, Ok(())), (52 * S3_OBJECTS - 1, Err(NoRoom))] {
-        let used = MAX_SYMBOL_NODES - room;
+    for (room, fits) in [(objects, Ok(())), (objects - 1, Err(NoRoom))] {
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - room;
         let mut budget = SymbolBudget::with_room(used);
         budget.spend(used).unwrap();
         budget.give_back(used);
-        assert_eq!(budget.fallback(&doc, &n, true, false), want, "room for {room} objects");
+        assert_eq!(budget.fallback(doc, n, true, inside), fits, "{what}: room for {room} objects");
+    }
+}
+
+/// Each step between two paths counts for the anchor points of both, because its contours take those of
+/// the more detailed contour of each pair.
+#[test]
+fn pngs_count_the_anchor_points_that_paired_contours_give_the_steps_of_a_blend() {
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::blend_expand;
+
+    let key = |id: u64, x: f64, sides: [u32; 2]| {
+        let mut both = shapes::polygon(Point::new(x, 0.0), 10.0, sides[0], 0.0);
+        both.subpaths.extend(shapes::polygon(Point::new(x + 30.0, 0.0), 10.0, sides[1], 0.0).subpaths);
+        path(id, both, vec![fill(Paint::solid(Color::BLACK))])
+    };
+    let art = blend(3, vec![key(1, 0.0, [320, 4]), key(2, 500.0, [4, 320])], BlendSpacing::Steps(60));
+    let NodeKind::Blend { children, spec } = &art.kind else { panic!("a blend") };
+    let drawn = blend_expand(children, spec);
+    assert_eq!(drawn.len(), 62);
+    for step in &drawn[1..61] {
+        let NodeKind::Path { path, .. } = &step.kind else { panic!("a path") };
+        assert!(path.anchor_count() >= 640, "{} anchor points", path.anchor_count());
+    }
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(art);
+    // The instance, the blend, two keys of 324 anchor points and 60 steps of at most 648.
+    assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 1 + 1 + 2 * (1 + 324 / 32) + 60 * (1 + 648 / 32), "an instance");
+}
+
+/// A PNG counts the steps of a blend in a symbol at the size the symbol is placed at, rounded up to a
+/// quarter power of two, so never fewer than it draws.
+#[test]
+fn pngs_count_the_steps_of_a_blend_in_a_scaled_symbol_at_its_placed_size() {
+    use vectorcraft_doc::blend::blend_steps;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    // Keys 200 pt apart. Scaled by 10, which rounds up to 2^3.5, they are 905 times 2.5 pt apart.
+    for (what, xf, spacing, made, counted) in [("scaled", Affine::scale(10.0), 2.5, 799, 904), ("turned", Affine::rotate(0.3), 0.25, 799, 799)] {
+        let keys = [small_square(1, 0.0), small_square(2, 200.0)];
+        let placed = keys.clone().map(|mut key| {
+            key.transform(xf, true);
+            Arc::new(key)
+        });
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(spacing), ..BlendSpec::default() };
+        assert_eq!(blend_steps(&placed, &spec), [made], "{what}");
+
+        let mut clip = doubling_symbols(0);
+        clip.symbols[0].art = Arc::new(blend(3, keys.to_vec(), BlendSpacing::Distance(spacing)));
+        clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf };
+        // With the instance, the blend and its two keys.
+        assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + counted, what);
     }
 }
 
 /// A shown member of an Intertwine group counts once more for each area where it is raised above the
-/// others.
+/// others. In a PNG each raised part is a group of its area and a copy of the member.
 #[test]
 fn the_symbol_art_limit_counts_the_raised_parts_of_intertwined_objects() {
     let clip = doubling_symbols(3);
@@ -2866,6 +2947,14 @@ fn the_symbol_art_limit_counts_the_raised_parts_of_intertwined_objects() {
     let mut budget = super::budget::SymbolBudget::with_room(u64::MAX);
 
     assert_eq!(budget.room_for(&clip.to_document(), &n), Ok(4 * S3_OBJECTS));
+
+    let squares = (0..200).map(|i| {
+        let mut square = small_square(i + 1, 0.0);
+        square.extras_mut().intertwine = Some(Box::new(area(0.0)));
+        Arc::new(square)
+    });
+    let n = Node::new(NodeId(9001), NodeKind::Intertwine { children: squares.collect() });
+    assert_png_objects(&clip.to_document(), &n, true, 1 + 200 * (1 + 3), "raised squares");
 }
 
 /// PNG work excludes disabled masks, while retained symbol art includes them.
@@ -3132,6 +3221,49 @@ fn a_group_with_an_effect_whose_distorted_images_do_not_fit_leaves_the_format_ou
     let enough = source + member + scaled;
     for (limit, fits) in [(enough, true), (enough - 1, false), (source + member, false)] {
         assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} of {enough} bytes");
+    }
+}
+
+/// The same when the distorted images are more than 16, or larger than their pictures may be: a group
+/// with an effect of its own and a Repeat, both too large for a PNG, leave this format out. A group that
+/// loses nothing without its fallback keeps it: a fill of its own paints none of its images.
+#[test]
+fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
+    let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
+    for (what, boxes, fits) in [
+        ("16 images", vec![sized(20.0, 10.0); 16], true),
+        ("17 images", vec![sized(20.0, 10.0); 17], false),
+        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
+        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
+        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
+        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+    ] {
+        let mut clip = group_with_distorted_images(&boxes);
+        let group = &mut clip.nodes[0];
+        let far = path(100, shapes::rectangle(Rect::new(1_000_000.0, 0.0, 1_000_010.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+        group.children_mut().unwrap().push(Arc::new(far));
+        let mut painted = clip.clone();
+        clip.nodes[0].appearance.items.clear();
+        clip.nodes[0].appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+
+        let payload = super::to_objects_with_limit(&clip, usize::MAX);
+        assert_eq!(payload.is_some(), fits, "{what} under an effect");
+        assert!(payload.is_none_or(|p| matches!(p.nodes[0].fallback, Some(Fallback::Nodes(_)))), "{what} under an effect");
+
+        painted.nodes[0].children_mut().unwrap().retain(|c| c.is_distorted_image());
+        let mut away = (*painted.nodes[0].children().unwrap()[0]).clone();
+        away.id = NodeId(101);
+        away.transform(Affine::translate((1_000_000.0, 0.0)), true);
+        painted.nodes[0].children_mut().unwrap().push(Arc::new(away));
+        assert!(super::to_objects_with_limit(&painted, usize::MAX).is_some(), "{what} under a fill that paints none of them");
+    }
+
+    let small = group_with_distorted_images(&[sized(20.0, 10.0)]);
+    let image = small.nodes[0].children().unwrap()[1].clone();
+    for (copies, fits) in [(16, true), (17, false)] {
+        let spec = vectorcraft_doc::RepeatSpec::radial(vec![image.clone()], copies, Some(500_000.0));
+        let clip = Clipboard { nodes: vec![Node::new(NodeId(9001), NodeKind::Repeat(spec))], ..small.clone() };
+        assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), fits, "a Repeat with {copies} copies");
     }
 }
 

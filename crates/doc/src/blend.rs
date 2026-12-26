@@ -7631,19 +7631,34 @@ impl StepCount {
 /// spacing asks for, fewer when they and the steps of the blends nested in them would pass
 /// [`MAX_BLEND_STEPS`] ([`blend_expand`] makes these).
 pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
-    StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
+    blend_steps_at(keys, spec, 1.0)
 }
 
-/// The steps between each pair of keys at a positive placement `scale`, split by which key they
-/// are nearer to. The scale changes the lengths used for spacing without resizing the keys.
-pub fn blend_steps_by_key(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<[usize; 2]> {
-    let rail = Rail::new(keys, spec);
-    let (steps, _) = StepCount { scale: Some(scale), ..StepCount::default() }.blend(keys, spec, rail.as_ref(), |_, _| ());
-    let by_key = |n: usize| {
-        let first = (1..=n).filter(|&j| step_position(spec, rail.is_some(), j, n).0 < 0.5).count();
-        [first, n - first]
+/// [`blend_steps`] of the blend scaled by `scale`, a positive number. The scale changes the lengths
+/// used for spacing without resizing the keys.
+pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<usize> {
+    StepCount { scale: Some(scale), ..StepCount::default() }.blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
+}
+
+/// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
+/// closed contours each gain at most the anchors of the other ([`contours::fits`]), and an open one runs
+/// out and back when it is paired with a closed one ([`out_and_back`]).
+pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
+    let (a, b) = (contours(a), contours(b));
+    let most = |i: usize| match (a.get(i), b.get(i)) {
+        (Some(p), Some(q)) => {
+            let (m, n) = (p.anchors.len(), q.anchors.len());
+            match (p.closed, q.closed) {
+                (true, true) => m.saturating_add(n),
+                (true, false) => m.max(n.saturating_mul(2)),
+                (false, true) => n.max(m.saturating_mul(2)),
+                (false, false) => m.max(n),
+            }
+        }
+        (Some(p), None) | (None, Some(p)) => p.anchors.len(),
+        (None, None) => 0,
     };
-    steps.into_iter().map(by_key).collect()
+    (0..a.len().max(b.len())).map(most).fold(0, usize::saturating_add)
 }
 
 /// The steps a blend makes ([`blend_steps`]), with what counting them prepared, so drawing them

@@ -356,7 +356,8 @@ impl<'a> Writer<'a> {
             own.push(needs::ARROWHEAD_SUBPATH);
         }
         let text = matches!(node.kind, CoKind::Text(_));
-        if mode == Mode::Full && !inner.is_empty() && (n.clips() || !own.is_empty()) {
+        let missing_inner = mode == Mode::Full && !inner.is_empty() && (n.clips() || !own.is_empty());
+        if missing_inner {
             own.extend(inner);
         } else {
             self.missing.extend(inner);
@@ -391,10 +392,13 @@ impl<'a> Writer<'a> {
         }
         if node.fallback.is_some() {
             node.requires = own.into_iter().map(String::from).collect();
-        } else if mode == Mode::Full && !own.is_empty() && !self.clipping && self.draws(&unshown(n)) {
+        } else if mode == Mode::Full && !own.is_empty() && !self.clipping && !self.over_offer_limit() {
             // The format has no requirements without a fallback, so nothing in it would say what the
-            // node lacks.
-            self.missing.extend(own);
+            // node lacks. A group's own fills and strokes show only on members they can paint.
+            let shows = missing_inner || own.iter().any(|f| *f != needs::CONTAINER_PAINT) || may_paint(n);
+            if shows && self.draws(&unshown(n)) {
+                self.missing.extend(own);
+            }
         }
         Some(node)
     }
@@ -415,7 +419,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let knockout = n.knockout == Knockout::On || (knockout && n.knockout == Knockout::Neutral);
-                if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+                if n.appearance.items.iter().any(effects::paints) {
                     own.push(needs::CONTAINER_PAINT);
                 }
                 // It draws the area its members make, not the members.
@@ -1273,6 +1277,24 @@ fn shown_art(symbols: &mut SymbolBudget, doc: &Document, n: &Node, projected: bo
     art.appearance.effects.clear();
     art.extras_mut().mask = None;
     Ok(Some(art))
+}
+
+/// Whether the fills and strokes that `n` has of its own may paint something. Those of a group paint the
+/// shapes of its members, and no symbol instance or image ([`effects::member_shapes`]). A compound shape or
+/// live object that holds an instance counts as a shape: the instance's art is not made here.
+fn may_paint(n: &Node) -> bool {
+    // As `member_shapes` does, leave out what is in a hidden group and what a clip group clips: only its
+    // clipping path is a shape.
+    fn unknown(n: &Node) -> bool {
+        if n.is_compound_shape() || vectorcraft_doc::live::is_live(n) {
+            return holds_instance(n);
+        }
+        !n.clips() && n.children().into_iter().flatten().any(|c| c.visible && unknown(c))
+    }
+    if !n.appearance.items.iter().any(|i| effects::paints(i) && (i.opacity() > 0.0 || !i.effects().is_empty())) {
+        return false;
+    }
+    n.children().is_none() || unknown(n) || !effects::member_shapes(None, n).is_empty()
 }
 
 /// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles
