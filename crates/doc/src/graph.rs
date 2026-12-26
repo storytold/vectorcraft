@@ -1,5 +1,7 @@
 //! Graphs (Illustrator's graph tools): a group whose art is generated from a [`GraphSpec`].
 
+pub mod scale;
+
 use std::collections::HashSet;
 
 use craft_geom::{Affine, Rect, Vec2};

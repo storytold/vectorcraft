@@ -2884,10 +2884,44 @@ fn through_ai(s: &mut Session, version: &str) -> (Session, NodeId) {
     (t, id)
 }
 
-/// Give graph `id` data without negative values: its horizontal axis line is then on the bottom edge of its plot, which an
-/// `.ai` file's graph records need.
-fn set_positive_data(s: &mut Session, id: NodeId) {
-    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6"})).unwrap();
+/// Every type of graph with axes that an `.ai` file holds stays live with its data when a value is below 0, on either
+/// side and with set limits: its horizontal axis line is at the zero of its scale and not on the bottom edge of its plot.
+#[test]
+fn graphs_with_negative_values_stay_live_in_an_ai_file() {
+    let around = json!({"ticks": 4, "axisMin": -4, "axisMax": 8});
+    let below = json!({"ticks": 4, "axisMin": -8, "axisMax": -4});
+    let sides = [json!({"valueAxis": "left"}), json!({"valueAxis": "right"}), json!({"valueAxis": "both"})];
+    let settings: Vec<_> = sides.into_iter().chain([around, below]).map(|p| vec![p]).collect();
+    // The second series on a scale of its own, from 0, beside the first one's, which goes below 0.
+    let two_scales = vec![json!({"seriesIndexes": [1], "valueAxis": "right"}), json!({"valueAxis": "both", "separateScales": true})];
+    for version in ["7", "16"] {
+        for (kind, scales) in [
+            (GraphKind::Column, 2),
+            (GraphKind::StackedColumn, 2),
+            (GraphKind::Line, 2),
+            (GraphKind::Area, 2),
+            // A scatter graph has one scale.
+            (GraphKind::Scatter, 1),
+        ] {
+            for steps in settings.iter().chain((scales == 2).then_some(&two_scales)) {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+                let id = graph(&mut s, kind.id());
+                for step in steps {
+                    let mut params = step.clone();
+                    params["id"] = json!(id.0);
+                    s.execute("graph.setType", &params).unwrap();
+                }
+                let (written, what) = (spec(&s, id), format!("version {version}: {} {steps:?}", kind.id()));
+                assert_eq!(written.rows[2][0], -1.0, "{what}");
+                let (t, id) = through_ai(&mut s, version);
+                let read = spec(&t, id);
+                assert_eq!((read.kind, read.cells()), (kind, written.cells()), "{what}");
+                let axes = |g: &GraphSpec| (g.value_axis, g.separate_scales, g.right_series.clone(), g.ticks, g.axis_min, g.axis_max);
+                assert_eq!(axes(&read), axes(&written), "{what}");
+            }
+        }
+    }
 }
 
 /// Give the first series of graph `id` the paint `paint`, with the changes `f` to the graph.
@@ -2907,7 +2941,6 @@ fn hidden_connecting_lines_keep_their_color_in_an_ai_file_with_gradient_markers(
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
         let id = graph(&mut s, "line");
-        set_positive_data(&mut s, id);
         let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.1, 0.2, 0.8))];
         let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
         let paint = SeriesPaint { fill: Some(ramp), stroke: Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), ..Default::default() };
@@ -2940,7 +2973,6 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
         let id = graph(&mut s, "line");
-        set_positive_data(&mut s, id);
         save_design(&mut s, "Square");
         s.execute("graph.marker", &json!({"id": id.0, "seriesIndexes": [0], "design": "Square"})).unwrap();
         let color = super::default_series_color(0, ColorMode::Rgb);
@@ -2960,7 +2992,6 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
 fn a_fill_under_a_graph_design_is_kept_in_an_ai_file() {
     for version in ["7", "16"] {
         let (mut s, id, ..) = design_art();
-        set_positive_data(&mut s, id);
         let green = SeriesPaint { fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), ..Default::default() };
         paint_first_series(&mut s, id, green, |_| {});
         let (mut t, id) = through_ai(&mut s, version);

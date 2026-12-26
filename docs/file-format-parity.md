@@ -602,8 +602,9 @@ private editing data. VectorCraft:
   settings when every record has the shape and values the version 7 specification's appendix A gives
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
   and 146–158), its table holds at least one number, its art draws the plot's bottom edge and those its value axis is on, the left
-  and bottom edges being enough when it has series on both axes (a pie graph's art draws its wedges instead, as below), no axis line
-  is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot and lie on its edges, and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
+  and bottom edges being enough when it has series on both axes (a pie graph's art draws its wedges instead, as below),
+  and a line across the plot at the zero of the value scale, or on the edge nearest it, standing for the bottom edge when the scale
+  goes below 0, no axis line is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot and lie on its edges, and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
   paint, with the stroke's caps, joins, miter limit and dashes and the overprint of both; Graph Data then edits it. An axis line in a clipping group counts as drawn only when the group's
   clipping path is a rectangle that holds a part of it, or all of its length when it is dashed, and a line on an edge without a value
   axis counts as not drawn only when the group hides all of it that lies along the plot. A series of a line or scatter graph may also have the strokes VectorCraft draws by

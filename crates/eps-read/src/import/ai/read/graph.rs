@@ -5,13 +5,14 @@
 //! drawn art in one group (objects followed by `%_… Go`), then `%_GS`. The drawn art is always
 //! read as it is. The group also keeps the graph's data and settings ([`GraphSpec`]) when every
 //! record has the shape and values appendix A gives and the model holds each setting, the table
-//! has data, the art draws the plot's bottom edge and those of its value axes ([`axis_edges`]) and no line
-//! on a side without one ([`edges_without_axis`]; a pie graph's art draws the wedges of its pies in the
-//! plot instead), and each series' group is tagged, is one of the graph's own groups and paints its paths
-//! with one fill and one stroke, which the graph keeps as the series' paint, with the stroke's weight,
-//! caps, joins, miter limit and dashes and the overprint of both. A line or scatter graph's series may
-//! instead have the line the graph draws by default beside marks without a stroke. A series drawn as the
-//! graph draws it by default has the paint the customizations give it, when they do ([`paints`]).
+//! has data, the art draws the plot's bottom edge, or the line at the zero of its value scale ([`Plot`]),
+//! and the edges of its value axes ([`axis_edges`]) and no line on a side without one
+//! ([`edges_without_axis`]; a pie graph's art draws the wedges of its pies in the plot instead), and each
+//! series' group is tagged, is one of the graph's own groups and paints its paths with one fill and
+//! one stroke, which the graph keeps as the series' paint, with the stroke's weight, caps, joins, miter
+//! limit and dashes and the overprint of both. A line or scatter graph's series may instead have
+//! the line the graph draws by default beside marks without a stroke. A series drawn as the graph draws it
+//! by default has the paint the customizations give it, when they do ([`paints`]).
 //!
 //! The customizations the model holds, each applied by `Gx` and `GX`, are:
 //! - Column and mark designs set for a series or for all of them (`Gl`, `GD`, `Ge`). A design is named
@@ -48,10 +49,10 @@ use super::ops::FilePatterns;
 use super::types::{GRAPH_OPS, GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke,
-    band_outline, cmyk_default, columns_per_series, copies_in_own_paint, default_strokes, design_of, drawn_line_style, drawn_styles, draws_any,
-    draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, series_overprint, square,
-    stroke_shows,
+    CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, Plot, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows,
+    axis_stroke, band_outline, cmyk_default, columns_per_series, copies_in_own_paint, default_strokes, design_of, drawn_line_style, drawn_styles,
+    draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, series_overprint,
+    square, stroke_shows,
 };
 use crate::ai_ops::in_mode;
 
@@ -923,21 +924,23 @@ impl Records {
     }
 }
 
-/// Whether `art` draws the edges `needed` of the plot `plot` as straight stroked lines: the value axes and
-/// the category axis, drawn on the plot's edges.
-fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
+/// Whether `art` draws the edges `needed` of the plot `plot` as straight stroked lines: the value axes, drawn on
+/// the plot's edges, and the category axis, drawn on its bottom edge or at the zero of its scale. A line at that zero in
+/// a series' group, which `series` picks, is not an axis.
+fn draws_axes(art: &Node, (plot, needed): (Plot, Edges), series: &dyn Fn(&Node) -> bool) -> bool {
     let mut drawn = Edges::default();
-    let mut stack = vec![(art, UNCLIPPED)];
-    while let Some((n, window)) = stack.pop() {
+    let mut stack = vec![(art, UNCLIPPED, false)];
+    while let Some((n, window, in_series)) = stack.pop() {
         // Only shown objects draw the axes, those that an opacity mask may hide aside, and a path only with a
         // stroke that a clip group doesn't hide. The whole graph's mask stays with it.
         if !n.visible || n.opacity <= 0.0 || (masked(n) && !std::ptr::eq(n, art)) || drawn.cover(needed) {
             continue;
         }
+        let in_series = in_series || series(n);
         if stroke_shows(n) {
-            drawn = drawn.with(edges_drawn(n, plot).shown(n, plot, window));
+            drawn = drawn.with(edges_drawn(n, plot).axes_of(in_series).shown(n, plot, window));
         }
-        stack.extend(members(n, window));
+        stack.extend(members(n, window).map(|(c, window)| (c, window, in_series)));
     }
     drawn.cover(needed)
 }
@@ -1281,13 +1284,13 @@ impl<'a> Reader<'a> {
             } else {
                 let r = spec.rect;
                 let within = r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE;
-                let edges = axis_edges(&spec, tags.len());
+                let (plot, edges) = (Plot::of(&spec, &spec.cells()), axis_edges(&spec, tags.len()));
                 let series = |n: &Node| tags.contains_key(&n.id);
-                if !within || !draws_axes(art, r, edges) || draws_any(art, r, edges_without_axis(&spec, tags.len()), &series) {
+                if !within || !draws_axes(art, (plot, edges), &series) || draws_any(art, r, edges_without_axis(&spec, tags.len()), &series) {
                     return false;
                 }
                 if axes_painted {
-                    let Some((paint, width)) = axis_stroke(art, (r, edges), &series, &as_drawn) else { return false };
+                    let Some((paint, width)) = axis_stroke(art, (plot, edges), &series, &as_drawn) else { return false };
                     spec.label_styles.axis_rows = Some(axis_rows(paint, width));
                 }
             }
