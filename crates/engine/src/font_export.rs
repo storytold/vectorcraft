@@ -13,7 +13,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
-use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes, TextObject};
 use write_fonts::tables::glyf::SimpleGlyph;
 
 pub const KEY: &str = "vectorcraftFontDesign";
@@ -642,6 +642,7 @@ pub(crate) fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let limit = doc.coord_limit();
     let canvas = Rect::new(-limit, -limit, limit, limit);
     let symbols = doc.symbol_boxes();
+    let mut last_paint = None;
     let sources = outline_sources(
         doc,
         &symbols,
@@ -651,23 +652,35 @@ pub(crate) fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
             }
         },
         |source, strokes| {
+            if !source.bounds.is_finite() {
+                return None;
+            }
+            // The parts of a node arrive together with the same enclosing strokes.
+            if let Some((id, paint)) = last_paint
+                && id == source.node.id
+            {
+                return Some((source.bounds, paint, false));
+            }
             let mut paint = source.node.visual_bounds_with(&symbols);
             for appearance in strokes {
                 paint = craft_geom::union_opt(paint, source.node.painted_by_container(appearance, Some(&symbols)));
             }
-            (source.bounds, paint)
+            let paint = paint.filter(Rect::is_finite);
+            last_paint = Some((source.node.id, paint));
+            Some((source.bounds, paint, true))
         },
     );
-    for (bounds, paint) in sources {
-        if !bounds.is_finite() {
-            continue;
-        }
+    for (bounds, paint, first) in sources.flatten() {
         let center = bounds.center();
         // A line can have a zero-area geometric box and still supply artwork to the glyph.
         let bounds = if bounds.is_zero_area() { bounds.inflate(0.01, 0.01) } else { bounds };
-        obstacles.push(paint.filter(Rect::is_finite).map_or(bounds, |paint| bounds.union(paint)));
+        if first {
+            obstacles.push(paint.map_or(bounds, |paint| bounds.union(paint)));
+        } else if paint.is_none_or(|paint| paint.union(bounds) != paint) {
+            obstacles.push(bounds);
+        }
         // Export uses half-open bounds and a center can round to the right or bottom edge.
-        if !bounds.contains(center) && canvas.contains(center) {
+        if !bounds.contains(center) && canvas.contains(center) && !paint.is_some_and(|paint| paint.contains(center)) {
             obstacles.push(Rect::new(center.x, center.y, center.x.next_up(), center.y.next_up()));
         }
     }
@@ -2292,8 +2305,8 @@ pub(crate) fn outline_path(node: &Node) -> Option<BezPath> {
     node.stroke_path()
 }
 
-fn has_outline_fill(node: &Node) -> bool {
-    node.appearance.items.iter().any(|item| {
+fn has_outline_fill(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|item| {
         let vectorcraft_doc::AppearanceItem::Fill(fill) = item else { return false };
         if !fill.visible || fill.opacity <= 0. || fill.paint.is_none() {
             return false;
@@ -2309,6 +2322,16 @@ fn has_outline_fill(node: &Node) -> bool {
     })
 }
 
+/// Returns whether the appearance has a visible outline fill and whether it draws a fill or stroke.
+fn outline_paint(appearance: &Appearance) -> (bool, bool) {
+    let filled = has_outline_fill(appearance);
+    (filled, filled || appearance.has_drawn_stroke())
+}
+
+fn run_has_paint(style: &vectorcraft_doc::CharStyle) -> bool {
+    outline_paint(&style.appearance()).1
+}
+
 fn has_unsupported_outline_appearance(node: &Node) -> bool {
     node.clips()
         || node.is_compound_shape()
@@ -2322,7 +2345,107 @@ fn has_visible_outline_effects(node: &Node) -> bool {
         || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible))
 }
 
-/// Artwork export can assign to a glyph, including objects that would produce an export error.
+/// Measures the outlines of painted letters, ruby letters, and decoration bars, plus the boxes of images, color glyphs,
+/// and inline graphics. Applies the type's transform and perspective. Bitmap glyphs use their projected image corners
+/// and keep their flat bounds if any corner cannot be projected. The type's own paint adds one box around all letter,
+/// ruby, and bar paths. The boxes measure geometry before stroke expansion.
+fn letter_boxes(node: &Node, text: &TextObject) -> Vec<Rect> {
+    let fonts = vectorcraft_text::FontDb::global();
+    let layout = vectorcraft_text::layout(fonts, text);
+    let run_paint: Vec<_> = text.runs.iter().map(|run| run_has_paint(&run.style)).collect();
+    let painted = |run: usize| run_paint.get(run).or_else(|| run_paint.first()).copied().unwrap_or_else(|| run_has_paint(&text.first_style()));
+    let outline = |path: &BezPath| PathData::from_bezpath(path).transformed(text.xf);
+    let mut paths: Vec<_> = layout.glyphs.iter().chain(&layout.ruby).map(|glyph| (outline(&glyph.outline), painted(glyph.run))).collect();
+    paths.extend(vectorcraft_text::decorations(&layout, fonts, text).iter().map(|(run, bar)| (outline(bar), painted(*run))));
+    let mut boxes: Vec<Rect> = layout.inlines.iter().map(|inline| text.xf.transform_rect_bbox(inline.bounds)).collect();
+    let projection = node.projection();
+    let mut images = Vec::new();
+    for glyph in &layout.glyphs {
+        if let Some(image) = glyph.placed_image_node(text.xf)
+            && let Some(flat) = image.geometric_bounds()
+        {
+            let projected = match projection.and_then(|h| image.image_corners().map(|corners| corners.map(|p| h.apply(p)))) {
+                Some([Some(a), Some(b), Some(c), Some(d)]) => Rect::from_points(a, b).union(Rect::from_points(c, d)),
+                _ => flat,
+            };
+            images.push((flat, projected));
+        }
+        boxes.extend(glyph.placed_colour(text.xf).and_then(|art| art.geometric_bounds()));
+    }
+    if let Some(projection) = projection {
+        // The pieces that Create Outlines cuts the curves into before it projects them.
+        let flat = paths.iter().filter_map(|(path, _)| path.bounds()).chain(boxes.iter().copied()).chain(images.iter().map(|&(flat, _)| flat));
+        let flat = flat.reduce(|a, b| a.union(b));
+        let piece = flat.map_or(1., |flat| (flat.width().max(flat.height()) / 64.).max(0.25));
+        for (path, _) in &mut paths {
+            *path = vectorcraft_doc::live::map_nonlinear(path, piece, |point| projection.apply(point).unwrap_or(point));
+        }
+        for flat in &mut boxes {
+            *flat = projection.map_rect_bbox(*flat).unwrap_or(*flat);
+        }
+    }
+    boxes.extend(images.into_iter().map(|(_, projected)| projected));
+    let own_paint = outline_paint(&node.appearance).1;
+    let mut whole = None;
+    for (path, painted) in paths {
+        if let Some(bounds) = path.bounds() {
+            if painted {
+                boxes.push(bounds);
+            }
+            if own_paint {
+                whole = craft_geom::union_opt(whole, Some(bounds));
+            }
+        }
+    }
+    boxes.extend(whole);
+    boxes
+}
+
+/// The box of the frame or path of the type `node` when it has a fill or stroke, so that Create Outlines keeps it.
+fn painted_frame_bounds(node: &Node) -> Option<Rect> {
+    node.type_path_shape().filter(|frame| outline_paint(&frame.appearance).1).and_then(|frame| frame.geometric_bounds())
+}
+
+/// Measures type before stroke expansion for placement on the baseline. Unpainted letters still give type a box
+/// when it has no painted letters. Blank type without a painted frame has no box.
+pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject) -> Option<Rect> {
+    let letters = if let Some(projection) = node.projection() {
+        letter_boxes(node, text)
+            .into_iter()
+            .reduce(|a, b| a.union(b))
+            .or_else(|| vectorcraft_text::envelope_ink(text, text.xf, Some((projection, Affine::IDENTITY))))
+    } else {
+        vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY)
+    };
+    craft_geom::union_opt(letters, painted_frame_bounds(node))
+}
+
+/// Places painted letters and the painted frame on glyph artboards. Uses one box for flat letters when every run
+/// has paint and no artboard edge crosses their bounds. Type that draws nothing uses the center of its layout box.
+fn type_boxes(doc: &Document, node: &Node, text: &TextObject, layout: Rect) -> Vec<Rect> {
+    let crossed = |letters: Rect| {
+        doc.artboards.iter().any(|board| {
+            let shared = board.rect.intersect(letters);
+            shared != letters && shared.width() > 0. && shared.height() > 0.
+        })
+    };
+    let mut boxes = if node.projection().is_none() && text.runs.iter().all(|run| run_has_paint(&run.style)) {
+        match vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY) {
+            Some(letters) if crossed(letters) => letter_boxes(node, text),
+            letters => letters.into_iter().collect(),
+        }
+    } else {
+        letter_boxes(node, text)
+    };
+    boxes.extend(painted_frame_bounds(node));
+    if boxes.is_empty() {
+        boxes.push(Rect::from_points(layout.center(), layout.center()));
+    }
+    boxes
+}
+
+/// Artwork export can assign to a glyph, including objects that would produce an export error. Type can come several
+/// times, for the parts of it that can belong to different glyphs ([`type_boxes`]).
 pub(crate) fn outline_sources<'a, T>(
     doc: &'a Document,
     symbols: &'a SymbolBoxes<'_>,
@@ -2331,7 +2454,12 @@ pub(crate) fn outline_sources<'a, T>(
 ) -> impl Iterator<Item = T> + 'a {
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, 0)).collect();
     let mut strokes: Vec<&Appearance> = Vec::new();
+    // The other parts of the type that came last.
+    let mut parts: Vec<OutlineSource<'a>> = Vec::new();
     std::iter::from_fn(move || {
+        if let Some(source) = parts.pop() {
+            return Some(map(source, &strokes));
+        }
         while let Some((node, clipped, stroke_depth)) = stack.pop() {
             // Restore the enclosing strokes when the traversal moves to a sibling.
             strokes.truncate(stroke_depth);
@@ -2339,14 +2467,13 @@ pub(crate) fn outline_sources<'a, T>(
                 continue;
             }
             let clipped = clipped || has_unsupported_outline_appearance(node);
-            let filled = has_outline_fill(node);
             if matches!(&node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 visit_container(node);
                 let stroked = node.appearance.has_drawn_stroke();
                 if stroked {
                     strokes.push(&node.appearance);
                 }
-                let unsupported = clipped || filled || stroked;
+                let unsupported = clipped || stroked || has_outline_fill(&node.appearance);
                 stack.extend(node.drawn_children().map(|child| (child, unsupported, strokes.len())));
                 continue;
             }
@@ -2355,10 +2482,16 @@ pub(crate) fn outline_sources<'a, T>(
                 NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => Some(*rule),
                 _ => None,
             };
-            if !clipped && rule.is_some() && !filled && !node.appearance.has_drawn_stroke() {
+            let (filled, painted) = outline_paint(&node.appearance);
+            if !clipped && rule.is_some() && !painted {
                 continue;
             }
-            return Some(map(OutlineSource { bounds, rule, node, clipped, filled }, &strokes));
+            let source = |bounds| OutlineSource { bounds, rule, node, clipped, filled };
+            let NodeKind::Text(text) = &node.kind else { return Some(map(source(bounds), &strokes)) };
+            parts.extend(type_boxes(doc, node, text, bounds).into_iter().map(source));
+            if let Some(part) = parts.pop() {
+                return Some(map(part, &strokes));
+            }
         }
         None
     })

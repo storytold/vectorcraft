@@ -16,8 +16,8 @@ use super::object::{choice, transform_node};
 use super::{CommandSpec, bad, checked_ids_param, cmd, edit, given, has_doc, newdoc, number_or, switch_or, text_param};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 use crate::font_export::{
-    GLYPH_ADVANCE_RANGE, KEY, MAX_ADDED_GLYPH_ARTBOARDS, MAX_MAPPED_GLYPHS, default_baseline, default_margin, glyph_artboard_room, glyph_artboards,
-    glyph_artwork_bounds, glyph_source, new_glyph_artboard, require_saved_artboard_name_mapping, rounded_advance, supported_glyph,
+    GLYPH_ADVANCE_RANGE, KEY, MAX_ADDED_GLYPH_ARTBOARDS, MAX_MAPPED_GLYPHS, default_baseline, default_margin, drawn_type_bounds, glyph_artboard_room,
+    glyph_artboards, glyph_artwork_bounds, glyph_source, new_glyph_artboard, require_saved_artboard_name_mapping, rounded_advance, supported_glyph,
 };
 use crate::{EngineError, Result, Session};
 
@@ -387,17 +387,13 @@ fn holds_loose_art(parent: &Node) -> bool {
 /// The box of what `node` draws, without its strokes. As in font export, hidden objects and guides in a group do not
 /// count. Type is measured by its letters, so that it stands on the baseline once it is converted to paths.
 fn drawn_box(node: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    let geometric = node.geometric_bounds_with(symbols);
     match &node.kind {
         NodeKind::Group { clip: false, .. } => node
             .drawn_children()
             .filter(|child| child.opacity > 0. && !child.is_guide())
             .fold(None, |all, child| craft_geom::union_opt(all, drawn_box(child, symbols))),
-        // Type in perspective keeps its projected box.
-        NodeKind::Text(text) if text.bounds() == geometric => {
-            text.ink().map_or(geometric, |letters| letters.map(|letters| text.xf.transform_rect_bbox(letters)))
-        }
-        _ => geometric,
+        NodeKind::Text(text) => drawn_type_bounds(node, text),
+        _ => node.geometric_bounds_with(symbols),
     }
 }
 

@@ -159,6 +159,19 @@ fn live_type_is_measured_by_its_letters() {
     assert!((letters.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letters:?} on {board:?}");
 }
 
+/// Turned type is measured by the outlines of its letters and not by its turned box.
+#[test]
+fn turned_type_stands_on_the_baseline_after_create_outlines() {
+    let mut s = session(600., 400.);
+    let turned = json!({"x": 100, "y": 200, "text": "O", "size": 100, "rotation": 45});
+    let id = s.execute("text.create", &turned).unwrap()["id"].as_u64().unwrap();
+    let reply = s.execute(ADD, &json!({"characters": "O", "ids": [id]})).unwrap();
+    let (_, board) = placed(&s, &reply, 'O');
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let letters = doc(&s).layers.iter().find_map(|layer| layer.geometric_bounds()).unwrap();
+    assert!((letters.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letters:?} on {board:?}");
+}
+
 #[test]
 fn selected_art_becomes_characters_on_one_baseline() {
     let mut s = session(600., 400.);

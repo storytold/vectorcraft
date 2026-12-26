@@ -1071,6 +1071,7 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
 mod tests {
     use super::*;
     use craft_geom::shapes;
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
     use vectorcraft_doc::{Appearance, Node};
 
     fn glyph_doc(names: &[&str], paths: Vec<PathData>) -> crate::Result<Document> {
@@ -1108,6 +1109,192 @@ mod tests {
 
     fn audit(doc: &Document, auto_space: bool, features: &Features) -> crate::Result<OutlineAudit> {
         outline_audit(doc, "", 800, auto_space, 50, features).map_err(|error| bad("audit", error))
+    }
+
+    /// The drawing with its first artboard as the glyph O at `board`.
+    fn with_board(doc: &Document, board: Rect) -> Document {
+        let mut doc = doc.clone();
+        doc.artboards.truncate(1);
+        doc.artboards[0].name = "O".into();
+        doc.artboards[0].rect = board;
+        doc
+    }
+
+    /// The box of all the art in `doc`.
+    fn art_box(doc: &Document) -> crate::Result<Rect> {
+        doc.layers.iter().filter_map(|layer| layer.geometric_bounds()).reduce(|a, b| a.union(b)).ok_or_else(|| bad("audit", "Expected art."))
+    }
+
+    /// Type reaches as far as its letters do, also turned, in an area and in perspective, so Create Outlines does not
+    /// change whether it is reported as outside its artboard.
+    #[test]
+    fn audit_measures_live_type_by_its_letters() -> crate::Result<()> {
+        let cases = [
+            ("level", json!({"x": 430, "y": 400, "text": "O", "size": 100})),
+            ("turned", json!({"x": 430, "y": 400, "text": "O", "size": 100, "rotation": 45})),
+            ("area", json!({"x": 430, "y": 300, "text": "O", "size": 100, "area": {"width": 300, "height": 200}})),
+            ("perspective", json!({"x": 430, "y": 400, "text": "O", "size": 100})),
+        ];
+        for (case, text) in cases {
+            let mut session = crate::Session::new();
+            session.execute("file.new", &json!({"width": 800, "height": 600}))?;
+            let id = session.execute("text.create", &text)?["id"].clone();
+            if case == "perspective" {
+                session.execute("perspective.grid.preset", &json!({"kind": 2}))?;
+                session.execute("perspective.attach", &json!({"ids": [id], "plane": "right"}))?;
+            }
+            session.execute("select.set", &json!({"ids": [id]}))?;
+            let live = Document::clone(&session.doc()?.doc);
+            session.execute("type.createOutlines", &json!({}))?;
+            let outlined = Document::clone(&session.doc()?.doc);
+            let (layout, letters) = (art_box(&live)?, art_box(&outlined)?);
+            let holds = letters.inflate(1., 1.);
+            assert_ne!(holds.union(layout), holds, "{case}: the layout box {layout:?} reaches past {holds:?}");
+            let cuts = Rect { x1: letters.x1 - 1., ..holds };
+            for (state, doc) in [("live", &live), ("outlined", &outlined)] {
+                let outside =
+                    |board| audit(&with_board(doc, board), false, &Features::default()).map(|found| messages(&found, 'O').contains(&OUTSIDE));
+                assert!(!outside(holds)?, "{case}, {state}: the letters fit {holds:?}");
+                assert!(outside(cuts)?, "{case}, {state}: the letters pass the right edge of {cuts:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The painted frame of area type becomes a path as well, so it counts. A frame without paint does not.
+    #[test]
+    fn audit_measures_the_painted_frame_of_area_type() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(600., 1000.), None);
+        let area = json!({"x": 100, "y": 100, "text": "O", "size": 100, "area": {"width": 300, "height": 200}});
+        session.execute("text.create", &area)?;
+        let plain = Document::clone(&session.doc()?.doc);
+        let id = plain.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?.id;
+        let mut gradient = Gradient::default();
+        for stop in &mut gradient.stops {
+            stop.opacity = 0.;
+        }
+        let transparent = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.);
+        // Holds the letter and the middle of the frame, but not the right part of the frame.
+        let board = Rect::new(50., 50., 350., 350.);
+        for (case, paint, outside) in
+            [("no paint", None, false), ("transparent", Some(transparent), false), ("painted", Some(Appearance::default_art()), true)]
+        {
+            let mut doc = with_board(&plain, board);
+            if let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+                text.type_path_paint = paint.map(Box::new);
+            }
+            let found = audit(&doc, false, &Features::default())?;
+            assert_eq!(messages(&found, 'O').contains(&OUTSIDE), outside, "{case}: {:?}", found.issues);
+        }
+        Ok(())
+    }
+
+    /// Type belongs to the artboard its letters are on, for the check and for the letters of the font. A painted frame
+    /// belongs to the artboard it is centered on, as the path that Create Outlines makes of it does.
+    #[test]
+    fn area_type_belongs_to_the_glyph_its_letters_are_on() -> crate::Result<()> {
+        const CONVERT: &str = "Convert the artwork to paths.";
+        let mut session = crate::Session::new();
+        session.add_document(glyph_doc(&["A", "B"], vec![])?, None);
+        // The middle of the frame is on B, and its letter is on A.
+        let area = json!({"x": 100, "y": 100, "text": "O", "size": 100, "area": {"width": 1140, "height": 200}});
+        session.execute("text.create", &area)?;
+        let mut doc = Document::clone(&session.doc()?.doc);
+        let drawn = |doc: &Document| {
+            let letters = crate::font_letters::letters(doc, "", "").map_err(|error| bad("audit", error))?;
+            crate::Result::Ok(letters.iter().filter(|letter| letter.drawn).map(|letter| letter.character).collect::<String>())
+        };
+        let found = audit(&doc, false, &Features::default())?;
+        assert_eq!(messages(&found, 'A'), [CONVERT]);
+        assert_eq!(messages(&found, 'B'), [NO_OUTLINE]);
+        assert_eq!(drawn(&doc)?, "A");
+
+        let id = doc.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?.id;
+        if let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) {
+            text.type_path_paint = Some(Box::new(Appearance::default_art()));
+        }
+        let found = audit(&doc, false, &Features::default())?;
+        for ch in ['A', 'B'] {
+            assert!(messages(&found, ch).contains(&CONVERT), "{ch}: {:?}", found.issues);
+        }
+        assert_eq!(drawn(&doc)?, "AB");
+        Ok(())
+    }
+
+    /// Letters of one type object on two artboards belong to both glyphs, also when their middle is between the artboards.
+    #[test]
+    fn each_letter_of_live_type_belongs_to_the_glyph_it_is_on() -> crate::Result<()> {
+        let typed = |x: f64| -> crate::Result<Document> {
+            let mut session = crate::Session::new();
+            session.add_document(glyph_doc(&["A", "B"], vec![])?, None);
+            session.execute("text.create", &json!({"x": x, "y": 600, "text": "OO", "size": 400}))?;
+            Ok(Document::clone(&session.doc()?.doc))
+        };
+        let letters = |doc: &Document| match doc.layers[0].children().and_then(|children| children.first()).map(|node| &node.kind) {
+            Some(vectorcraft_doc::NodeKind::Text(text)) => {
+                text.ink().flatten().map(|ink| text.xf.transform_rect_bbox(ink)).ok_or_else(|| bad("audit", "Expected letters."))
+            }
+            _ => Err(bad("audit", "Expected type.")),
+        };
+        // Centered on the gap, which is from 600 to 640.
+        let doc = typed(620. - letters(&typed(0.)?)?.center().x)?;
+        let middle = letters(&doc)?.center();
+        assert!(doc.artboards.iter().all(|board| !board.rect.contains(middle)), "{middle:?} is between the artboards");
+        let found = audit(&doc, false, &Features::default())?;
+        for ch in ['A', 'B'] {
+            assert_eq!(messages(&found, ch), ["Convert the artwork to paths."], "{ch}");
+        }
+        Ok(())
+    }
+
+    /// The painted run contributes the same glyph artwork wherever the artboard edge falls after it.
+    #[test]
+    fn audit_skips_unpainted_letters_when_live_type_crosses_artboards() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(glyph_doc(&["A", "B"], vec![])?, None);
+        session.execute("text.create", &json!({"x": 100, "y": 600, "text": "OO", "size": 400}))?;
+        let mut doc = Document::clone(&session.doc()?.doc);
+        let id = doc.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?.id;
+        let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind) else {
+            return Err(bad("audit", "Expected type."));
+        };
+        let painted = text.first_style();
+        let unpainted = vectorcraft_doc::CharStyle { fill: Paint::None, ..painted.clone() };
+        text.runs = vec![vectorcraft_doc::TextRun::new("O", painted), vectorcraft_doc::TextRun::new("O", unpainted)];
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+        let [left, right] = layout.glyphs.as_slice() else { return Err(bad("audit", "Expected two letters.")) };
+        let left = (text.xf * &left.outline).bounding_box();
+        let right = (text.xf * &right.outline).bounding_box();
+        // Between the letters, through the unpainted letter, and past both letters.
+        for edge in [f64::midpoint(left.x1, right.x0), right.center().x, right.x1 + 10.] {
+            doc.artboards[0].rect.x1 = edge;
+            doc.artboards[1].rect.x0 = edge;
+            let found = audit(&doc, false, &Features::default())?;
+            assert_eq!(messages(&found, 'A'), ["Convert the artwork to paths."]);
+            assert_eq!(messages(&found, 'B'), [NO_OUTLINE]);
+            let symbols = doc.symbol_boxes();
+            let mut sources = outline_sources(&doc, &symbols, |_| {}, |source, _| source.bounds);
+            assert!(sources.next().is_some_and(|bounds| bounds.x1 < right.x0), "artboard edge at {edge}");
+            assert!(sources.next().is_none());
+        }
+        Ok(())
+    }
+
+    /// Blank type still has to go before export, but it has no letters that could be outside.
+    #[test]
+    fn audit_does_not_place_blank_type_outside_its_artboard() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        session.add_document(Document::new(600., 1000.), None);
+        session.execute("text.create", &json!({"x": 100, "y": 100, "text": "   ", "size": 100}))?;
+        let doc = &session.doc()?.doc;
+        let layout = art_box(doc)?;
+        let quarter = layout.height() / 4.;
+        assert!(quarter > 0., "blank type has a line height: {layout:?}");
+        // The layout box passes the top and the bottom edge.
+        let board = Rect::new(layout.x0 - 50., layout.y0 + quarter, layout.x1 + 50., layout.y1 - quarter);
+        assert_eq!(messages(&audit(&with_board(doc, board), false, &Features::default())?, 'O'), ["Convert the artwork to paths."]);
+        Ok(())
     }
 
     #[test]
