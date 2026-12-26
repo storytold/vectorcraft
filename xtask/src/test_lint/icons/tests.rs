@@ -293,7 +293,7 @@ fn a_drawing_without_a_command_row_is_found() {
     let expected = format!("{ICONS_RS}:14: no row of `ICONS` or `SLOT_ICONS` uses `dc-close`");
     let from = r#"("file.close", "dc-close")"#;
     let to = r#"("file.close", "layers")"#;
-    assert_eq!(hits(ICONS_RS, from, to), [expected.clone()]);
+    assert_eq!(hits(ICONS_RS, from, to), std::slice::from_ref(&expected));
     let button = "fn logo(ui: &mut Ui) {\n    IconButton::new(IconId::new(\"dc-close\")).show(ui);\n}\nconst CLASSIC";
     let edits = [(ICONS_RS, from, to), (APP_ICONS, "const CLASSIC", button)];
     assert_eq!(first_sentences(checked(&edits, TEXT_BUTTONS, "<svg>close</svg>")), [expected]);
@@ -382,7 +382,7 @@ fn a_later_button_does_not_give_the_first_button_an_icon() {
     let button = button.icon(IconId::new("search"));
     button.show(ui);"#;
     let expected = format!("{BAR}:2: the button `tl!(\"Edit\")` has no icon");
-    assert_eq!(hits(BAR, from, later), [expected.clone()]);
+    assert_eq!(hits(BAR, from, later), std::slice::from_ref(&expected));
     let compared = later.replacen("button.show(ui);", "let _ = button == other;", 1);
     assert_eq!(hits(BAR, from, &compared), [expected]);
 }
