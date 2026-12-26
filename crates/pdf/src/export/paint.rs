@@ -1,7 +1,9 @@
+use std::borrow::Cow;
+
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::entry::MAX_PDF14_REAL;
-use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
+use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
     Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
@@ -23,13 +25,12 @@ pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) 
     opacity <= 0.0 || g.has_only_transparent_stops()
 }
 
-/// Whether pattern `def`, placed by `at` and drawn under `depth` other patterns, is written as a
-/// PDF tiling pattern. One nested deeper than [`MAX_PATTERN_DEPTH`], with a period or placement
-/// beyond [`super::exporter::MAX_COORD`], or with a placement that flattens the tiles, is written
-/// as its tile instances.
-pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth: u32) -> bool {
+/// Whether pattern `def`, placed by `at`, is written as a PDF tiling pattern. One with a period or
+/// placement beyond [`super::exporter::MAX_COORD`], or with a placement that flattens the tiles, is
+/// written as its tile instances.
+pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine) -> bool {
     let (pw, ph) = def.period();
-    depth < MAX_PATTERN_DEPTH && in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
+    in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
 }
 
 /// Placement `at` of a tiling pattern with period (`w`, `h`), moved by whole periods to near 0 when
@@ -46,10 +47,11 @@ fn near_placement(at: Affine, (w, h): (f64, f64), held: impl Fn(Affine) -> bool)
     if distance(near) < distance(at) && (held(near) || !held(at)) { near } else { at }
 }
 
-/// Can a file that holds fractions only up to [`MAX_PDF14_REAL`] hold `v`? Past it, only a whole
-/// number that an `f32` holds exactly.
+/// Can a file that holds fractions only up to [`MAX_PDF14_REAL`] hold `v`, written as the nearest
+/// `f32`? Past the limit, only a whole number.
 fn held_in_pdf14(v: f64) -> bool {
-    v.abs() <= MAX_PDF14_REAL || f64::from((v as f32) as i32) == v
+    let v = v as f32;
+    f64::from(v.abs()) <= MAX_PDF14_REAL || (v as i32) as f32 == v
 }
 
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
@@ -164,6 +166,34 @@ pub(super) fn may_move_object(def: &vectorcraft_doc::PatternDef, n: &vectorcraft
     ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= most)
 }
 
+/// The most steps [`ink_mixed_stops`] cuts the stretch between two stops into.
+const INK_STEPS: usize = 8;
+/// The most stops [`ink_mixed_stops`] gives a linear or radial gradient that has fewer.
+const MAX_INK_STOPS: usize = 1024;
+
+/// `stops` for a file that mixes them in RGB, where the canvas mixes CMYK stops in their inks:
+/// with stops of the mixed inks between two different CMYK colors, up to [`MAX_INK_STOPS`]
+/// ([`MAX_SWEEP_STOPS`] for a conic gradient) in all.
+fn ink_mixed_stops(stops: Vec<(f32, Color, f32)>, kind: GradientKind) -> Vec<(f32, Color, f32)> {
+    let max = if kind == GradientKind::Conic { MAX_SWEEP_STOPS } else { MAX_INK_STOPS };
+    let steps = (max.saturating_sub(1) / stops.len().saturating_sub(1).max(1)).min(INK_STEPS);
+    let mut out = Vec::with_capacity(stops.len());
+    for (i, &(offset, color, opacity)) in stops.iter().enumerate() {
+        out.push((offset, color, opacity));
+        let Some(&(next, Color::Cmyk { c: c1, m: m1, y: y1, k: k1 }, end)) = stops.get(i + 1) else { continue };
+        let Color::Cmyk { c, m, y, k } = color else { continue };
+        if [c, m, y, k] == [c1, m1, y1, k1] || next <= offset {
+            continue;
+        }
+        for step in 1..steps {
+            let t = step as f32 / steps as f32;
+            let mix = |a: f32, b: f32| a + (b - a) * t;
+            out.push((mix(offset, next), Color::cmyk(mix(c, c1), mix(m, m1), mix(y, y1), mix(k, k1)), mix(opacity, end)));
+        }
+    }
+    out
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -187,11 +217,46 @@ impl Exporter<'_> {
 
     /// Color `c` as [`Self::col`] writes it, before it becomes the PDF writer's color.
     pub(super) fn page_color(&mut self, c: &Color) -> Color {
+        if self.rich_black
+            && let Color::Cmyk { c, m, y, k } = self.ink_color(c)
+            && c <= 0.0
+            && m <= 0.0
+            && y <= 0.0
+            && k >= 1.0
+        {
+            return Color::rgb(0.0, 0.0, 0.0);
+        }
+        self.pixel_color(c)
+    }
+
+    /// Color `c` in the document's inks with [`Exporter::ink_colors`], else as it is.
+    pub(super) fn ink_color(&self, c: &Color) -> Color {
+        if self.ink_colors { self.out.in_inks(c, self.intent) } else { *c }
+    }
+
+    /// Gradient `g`, not a freeform one, as its pixels are drawn: its stops in the document's inks
+    /// ([`Self::ink_color`]), mixed in them. One whose stops are all CMYK stays as it is.
+    fn ink_gradient<'g>(&self, g: &'g vectorcraft_color::GradientPaint) -> Cow<'g, vectorcraft_color::GradientPaint> {
+        if !self.ink_colors || g.gradient.stops.iter().all(|s| matches!(s.color, Color::Cmyk { .. })) {
+            return Cow::Borrowed(g);
+        }
+        let mut g = g.clone();
+        if let Some(mixed) = g.gradient.in_inks(|c| self.ink_color(c).to_cmyk()) {
+            g.gradient = mixed;
+        }
+        for s in &mut g.gradient.stops {
+            s.color = self.ink_color(&s.color);
+        }
+        Cow::Owned(g)
+    }
+
+    /// [`Self::page_color`] for the pixels of an image, which [`Exporter::rich_black`] leaves alone.
+    pub(super) fn pixel_color(&mut self, c: &Color) -> Color {
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         if let (true, true, Color::Rgb { r, g, b }) = (cmyk_doc, self.convert, c) {
             self.rgb_in_cmyk.colours.insert([r.to_bits(), g.to_bits(), b.to_bits()]);
         }
-        let c = self.out.color(c, self.intent, cmyk_doc, self.convert);
+        let c = self.out.color(&self.ink_color(c), self.intent, cmyk_doc, self.convert);
         if let (Color::Rgb { .. }, Some(note)) = (c, &self.out.srgb_note) {
             let note = note.clone();
             self.warn(note);
@@ -214,8 +279,12 @@ impl Exporter<'_> {
 
     /// The ink name of spot swatch `name` ([`Self::colorant_name`]) and its CMYK equivalent at
     /// 100% (a Lab spot color is noted for [`crate::lab_spot`], and one with an RGB alternate for
-    /// [`crate::rgb_spot`]); `None` when `name` isn't a spot color.
+    /// [`crate::rgb_spot`]); `None` when `name` isn't a spot color, and in a plain RGB file
+    /// ([`Exporter::plain_rgb`]).
     pub(super) fn spot_ink(&mut self, name: &str) -> Option<(String, [f32; 4])> {
+        if self.plain_rgb {
+            return None;
+        }
         let doc = self.doc;
         let sw = doc.swatch(name).filter(|s| s.spot)?;
         let color = doc.linked_color(sw.paint.color()?, true);
@@ -257,9 +326,10 @@ impl Exporter<'_> {
     }
 
     /// A solid paint, in the Separation colour space at its tint when it's linked to a spot swatch
-    /// or to Registration (`/All`: every plate).
+    /// or to Registration (`/All`: every plate). A plain RGB file ([`Exporter::plain_rgb`]) has no
+    /// plates: `c` as it shows.
     fn solid(&mut self, c: &Color, link: Option<&str>, tint: f32) -> krilla::color::Color {
-        if link == Some(vectorcraft_color::swatch::REGISTRATION) {
+        if link == Some(vectorcraft_color::swatch::REGISTRATION) && !self.plain_rgb {
             let alt = krilla::color::RegularColor::Cmyk(cmyk::Color::new(255, 255, 255, 255));
             return SepColor::new_f32(tint, SeparationSpace::new(SeparationColorant::AllColorants, alt)).into();
         }
@@ -277,7 +347,7 @@ impl Exporter<'_> {
     /// the points can't share such a space: their colors are then written as they show.
     pub(super) fn mesh_spots(&mut self, m: &vectorcraft_doc::live::GradientMesh) -> Option<Vec<krilla::color::Color>> {
         use vectorcraft_color::{Gradient, GradientStop, swatch::REGISTRATION};
-        if m.points.iter().all(|p| p.swatch.is_none()) {
+        if self.plain_rgb || m.points.iter().all(|p| p.swatch.is_none()) {
             return None;
         }
         // Paper white points print 0% of Registration.
@@ -495,10 +565,23 @@ impl Exporter<'_> {
                 let colored = match spot {
                     Some(v) => v,
                     None => {
-                        let stops = g.gradient.expanded_stops();
+                        // Without spot inks in the file, two of them side by side are drawn as the
+                        // canvas shows them, printed over each other.
+                        let shown = if self.plain_rgb { vectorcraft_doc::inks::shown_gradient(self.doc, &g.gradient) } else { None };
+                        let shown = shown.as_ref().unwrap_or(&g.gradient);
+                        // The canvas masks with the colors on screen, so mask art keeps its stops.
+                        let in_mask = self.image_left_out.is_some();
+                        let black = if in_mask { None } else { shown.with_black_midpoints() };
+                        let mut stops = black.as_ref().unwrap_or(shown).expanded_stops();
+                        if self.ink_colors {
+                            for (_, c, _) in &mut stops {
+                                *c = self.ink_color(c);
+                            }
+                        }
                         // The PDF writer needs every stop in one colour space: stops of mixed
                         // models (midpoints sample in RGB) go through RGB, or stay CMYK in a CMYK
-                        // document, where `col` separates the rest.
+                        // document, where `col` separates the rest and a gray is black ink alone
+                        // when all the others are written in inks.
                         let mixed = stops.windows(2).any(|w| w[0].1.model() != w[1].1.model());
                         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
                         let one = |c: Color| match c {
@@ -506,7 +589,17 @@ impl Exporter<'_> {
                             _ if mixed => c.in_model(vectorcraft_color::cms::Model::Rgb),
                             _ => c,
                         };
-                        stops.into_iter().map(|(o, c, a)| (o, self.col(&one(c)), a)).collect()
+                        let stops = if self.plain_rgb { ink_mixed_stops(stops, g.gradient.kind) } else { stops };
+                        let gray = |c: &Color| matches!(c, Color::Gray { .. });
+                        let in_inks = cmyk_doc
+                            && mixed
+                            && !in_mask
+                            && stops.iter().all(|(_, c, _)| gray(c) || matches!(self.page_color(&one(*c)), Color::Cmyk { .. }));
+                        let mut written = |c: Color| match c {
+                            Color::Gray { k } if in_inks => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
+                            c => self.col(&one(c)),
+                        };
+                        stops.into_iter().map(|(o, c, a)| (o, written(c), a)).collect()
                     }
                 };
                 let mut stops: Vec<Stop> = Vec::new();
@@ -605,7 +698,11 @@ impl Exporter<'_> {
                             GradientKind::Contour => "contour paints without an outline are exported as their average color",
                             _ => "freeform gradients are exported as their average colour",
                         });
-                        Some(self.col(&average_color(&g.gradient)).into())
+                        let mut gradient = g.gradient.clone();
+                        for s in &mut gradient.stops {
+                            s.color = self.ink_color(&s.color);
+                        }
+                        Some(self.col(&average_color(&gradient)).into())
                     }
                 }
             }
@@ -636,7 +733,7 @@ impl Exporter<'_> {
     pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
-        if !writes_tiling(def, at, self.pattern_depth) {
+        if !writes_tiling(def, at) {
             return None;
         }
         let (pw, ph) = def.period();
@@ -658,9 +755,7 @@ impl Exporter<'_> {
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
-        self.pattern_depth += 1;
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
-        self.pattern_depth -= 1;
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
@@ -680,9 +775,9 @@ impl Exporter<'_> {
     /// The spot swatch stop `s` prints: the one it is linked to, when the stop colors something
     /// that draws (`drawn`, [`vectorcraft_color::Gradient::drawn_stops`]) at a tint above 0 or
     /// with process plates ([`vectorcraft_color::GradientStop::plates`]), which print in the same
-    /// DeviceN space.
+    /// DeviceN space. `None` in a plain RGB file ([`Exporter::plain_rgb`]).
     fn printed_spot<'s>(&self, s: &'s vectorcraft_color::GradientStop, drawn: bool) -> Option<&'s str> {
-        s.swatch.as_deref().filter(|n| drawn && (s.tint > 0.0 || s.plates.is_some()) && self.doc.swatch(n).is_some_and(|w| w.spot))
+        s.swatch.as_deref().filter(|n| drawn && !self.plain_rgb && (s.tint > 0.0 || s.plates.is_some()) && self.doc.swatch(n).is_some_and(|w| w.spot))
     }
 
     /// Does stop `s` add no ink to a Separation or DeviceN shading: is it paper white
@@ -888,6 +983,7 @@ impl Exporter<'_> {
         let [a, b, c, d, _, _] = ctm(s).as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.ink_gradient(&shown);
         let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
         if matches!(raster, Ok(None)) {
             return;
@@ -1005,6 +1101,7 @@ impl Exporter<'_> {
     /// are all CMYK and none of which prints a spot swatch ([`Self::prints_spot`]) is a CMYK image,
     /// unless its Perceptual curve has too many stops; any other is an RGB image, with two spot inks
     /// side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// With [`Exporter::ink_colors`] the stops and points are separated into the document's inks.
     pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -1023,7 +1120,18 @@ impl Exporter<'_> {
         let k = (self.doc.raster_effects_ppi / 72.0).min(max / long);
         let along = |len: f64| (len * k).ceil().clamp(1.0, max) as u16;
         let (cols, rows) = (along(w), along(h));
-        let field = freeform.then(|| g.freeform_on(b).model_field(spread_scale(b)));
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.ink_gradient(&shown);
+        // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
+        let own = if self.plain_rgb { Cow::Borrowed(&*shown) } else { self.ink_gradient(g) };
+        // Points placed on each drawing mix the stops as they are, before they are separated.
+        let field = freeform.then(|| {
+            let mut points = g.freeform_on(b).into_owned();
+            for p in &mut points.points {
+                p.color = self.ink_color(&p.color);
+            }
+            points.model_field(spread_scale(b))
+        });
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         if g.gradient.kind == GradientKind::Conic {
             self.warn("conic gradients drawn as pixels (dithered fills, ones mixed around the hue wheel, and Perceptual ones other than spot ink shadings), in a PDF/A file or with more than 97 stops are exported as images");
@@ -1032,7 +1140,7 @@ impl Exporter<'_> {
         } else if !freeform {
             self.warn("linear and radial gradients drawn as pixels are exported as images");
         }
-        let ramp_inks = if freeform || self.prints_spot(&g.gradient) { None } else { g.ink_pixels(b, area, cols, rows, fill) };
+        let ramp_inks = if freeform || self.prints_spot(&g.gradient) { None } else { own.ink_pixels(b, area, cols, rows, fill) };
         let ink_image = |inks, alpha| {
             let convert = if self.convert { self.out.cmyk_pixels() } else { None };
             crate::images::from_inks(inks, alpha, cols.into(), rows.into(), self.interpolate, convert)
@@ -1058,10 +1166,7 @@ impl Exporter<'_> {
             _ => {
                 let rgba: Vec<u8> = match &field {
                     Some(field) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
-                    None => {
-                        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-                        shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect()
-                    }
+                    None => shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)
@@ -1185,17 +1290,19 @@ mod tests {
     }
 
     /// One period nearer than x = 100,000 is -60,000.5, a fraction that PDF 1.4 cannot hold. A
-    /// placement that is one already is moved nearer, as every one is in a file without that limit.
+    /// placement that is one already is moved nearer, as every one is in a file without that limit. A
+    /// fraction too small for the `f32` that is written does not count.
     #[test]
     fn a_placement_pdf_1_4_holds_is_not_moved_to_one_it_cannot_hold() {
         let wide = |x: f64| Affine::translate((x, 0.0)) * Affine::scale_non_uniform(1.5, 1.0);
         let in_pdf14 = |at: Affine| held_in_pdf14(at.translation().x);
-        for (x, near) in [(100_000.0, 100_000.0), (100_000.25, -60_000.25)] {
+        for (x, near) in [(100_000.0, 100_000.0), (100_000.000_1, 100_000.000_1), (100_000.25, -60_000.25)] {
             assert_eq!(near_placement(wide(x), (106_667.0, 20.0), in_pdf14), wide(near), "{x}");
         }
         assert_eq!(near_placement(wide(100_000.0), (106_667.0, 20.0), |_| true), wide(-60_000.5));
-        // Past 2^23 an `f32` holds no fraction, so this number would be rounded, not held.
-        assert!(!held_in_pdf14(100_000_000.3) && held_in_pdf14(100_000_000.0) && held_in_pdf14(-32_000.5));
+        // Past 2^23 an `f32` holds no fraction, so this number is written as a whole one.
+        assert!(held_in_pdf14(100_000_000.3) && held_in_pdf14(32_767.000_1) && held_in_pdf14(-32_000.5));
+        assert!(!held_in_pdf14(-60_000.499_9) && !held_in_pdf14(32_767.25));
     }
 
     /// An object that reaches from the origin to a far tile is drawn about the tile's corner, so the
@@ -1209,6 +1316,31 @@ mod tests {
             let n = Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             let (tile, doc) = (Rect::new(x, 0.0, x + 20.0, 20.0), vectorcraft_doc::Document::new(10.0, 10.0));
             assert_eq!(tile_origin(tile, &n, &doc.symbol_boxes()), Vec2::new(origin, 0.0), "tile at {x}");
+        }
+    }
+
+    #[test]
+    fn stops_between_cmyk_colors_hold_their_mixed_inks() {
+        let (cyan, yellow) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        let out = ink_mixed_stops(vec![(0.0, cyan, 1.0), (0.5, yellow, 0.5), (1.0, yellow, 1.0)], GradientKind::Linear);
+        let offsets: Vec<f32> = out.iter().map(|s| s.0).collect();
+        assert_eq!(offsets, [0.0, 0.0625, 0.125, 0.1875, 0.25, 0.3125, 0.375, 0.4375, 0.5, 1.0], "nothing between two stops of one color");
+        assert_eq!(out[INK_STEPS / 2], (0.25, Color::cmyk(0.5, 0.0, 0.5, 0.0), 0.75));
+        // Colors that aren't both CMYK, and stops at one offset, get none.
+        for stops in [
+            vec![(0.0, cyan, 1.0), (1.0, Color::rgb(1.0, 0.0, 0.0), 1.0)],
+            vec![(0.0, Color::gray(0.2), 1.0), (1.0, yellow, 1.0)],
+            vec![(0.5, cyan, 1.0), (0.5, yellow, 1.0)],
+            vec![(0.0, cyan, 1.0)],
+            vec![],
+        ] {
+            assert_eq!(ink_mixed_stops(stops.clone(), GradientKind::Radial), stops);
+        }
+        // Many stops get fewer in between, or none: a conic gradient has a stop limit.
+        for n in [2, 20, 60, MAX_SWEEP_STOPS] {
+            let many: Vec<_> = (0..n).map(|i| (i as f32 / (n - 1) as f32, if i % 2 == 0 { cyan } else { yellow }, 1.0)).collect();
+            let out = ink_mixed_stops(many, GradientKind::Conic);
+            assert!((n..=MAX_SWEEP_STOPS).contains(&out.len()), "{n}: {}", out.len());
         }
     }
 

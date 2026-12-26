@@ -279,6 +279,42 @@ fn a_run_without_the_first_runs_stroke_resets_it() {
     assert!(svg.contains("stroke-linejoin=\"round\"") && svg.contains("stroke-dasharray=\"3 1\""), "{svg}");
 }
 
+/// The miter limit and weight of a path's stroke and of a text's come in within the ranges the
+/// Stroke panel takes, measured at the scale they are drawn at.
+#[test]
+fn imported_stroke_numbers_are_kept_in_range() {
+    let svg = |limit: &str, width: &str, scale: &str| {
+        let stroke = format!(r#"stroke="black" stroke-width="{width}" stroke-miterlimit="{limit}" transform="scale({scale})""#);
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><path d="M10 10H90V90" fill="none" {stroke}/><text x="20" y="100" {stroke}>Type</text></svg>"#
+        )
+    };
+    let strokes = |limit: &str, width: &str, scale: &str| {
+        let (mut path, mut text) = (None, None);
+        import(&svg(limit, width, scale)).unwrap().walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                text = Some((t.runs[0].style.stroke_miter_limit, t.runs[0].style.stroke_width));
+            } else if let Some(s) = n.appearance.stroke() {
+                path = Some((s.miter_limit, s.width));
+            }
+        });
+        (path.expect("a stroked path"), text.expect("stroked type"))
+    };
+    let max = vectorcraft_doc::MAX_COORD;
+    let (path, text) = strokes("7", "2", "1");
+    assert_eq!((path.0, text.0), (7.0, 7.0));
+    let near = 0.5..=5.0;
+    assert!(near.contains(&path.1) && near.contains(&text.1), "{path:?} {text:?}");
+    for (width, scale) in [("90000000", "1"), ("3900000", "4")] {
+        let (path, text) = strokes("100000", width, scale);
+        assert_eq!((path, text), ((500.0, max), (500.0, max)), "{width} at {scale}");
+    }
+    // Beyond the range before it is scaled down, and within it as drawn.
+    let (path, text) = strokes("100000", "8000000", "0.1");
+    let drawn = 5e5..=1e6;
+    assert!(drawn.contains(&path.1) && drawn.contains(&text.1), "{path:?} {text:?}");
+}
+
 /// Align Stroke on live type: the text stays live (filled, without the stroke) and the aligned
 /// stroke is drawn on the glyph outlines, twice as wide and clipped (inside) or masked (outside),
 /// as aligned strokes on paths are; outlined type carries it on its glyphs.

@@ -105,7 +105,6 @@ fn tiny_stretched_type_keeps_a_pattern_stroke_written_as_tiles() {
 /// and in a group, a knockout group and a symbol. Without the stroke, the type is left out.
 #[test]
 fn type_whose_miter_spike_reaches_the_page_is_written() {
-    use std::sync::Arc;
     use vectorcraft_doc::{Knockout, Symbol};
 
     for mitered in [true, false] {

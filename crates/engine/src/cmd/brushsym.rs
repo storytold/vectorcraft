@@ -33,10 +33,17 @@ pub use symbols::is_symbol_set;
 /// The Symbols panel's current symbol, as `symbol.list` answers it.
 pub use symbols::current_symbol;
 
+/// Whether Reset Symbol Instance changes an instance, and the symbol of the nested symbol instance
+/// selected with Direct Selection.
+pub use variants::{instance_changed, picked_nested_symbol};
+
 mod brushes;
 mod dynamic;
 mod symbolism;
 mod symbols;
+mod variants;
+
+pub(crate) use variants::{derive_variants, drop_unused_variants, refresh_symbol_variants};
 
 pub(crate) use brushes::{apply_brush, frame_marker, referenced_brush_names, stroke_paint};
 use brushes::{
@@ -44,15 +51,17 @@ use brushes::{
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
 };
 pub use brushes::{brush_targets, drawn_brush};
-pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
+pub(super) use brushes::{delete_unused_brushes, used_brush_art};
+pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_paint_part, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
+pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    DEFAULT_SPRAY_DENSITY, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_instances_under, expandable_instances,
-    instance_in_place, natural_size, normalize, place_xf, sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol,
-    stored_natural_size,
+    DEFAULT_SPRAY_DENSITY, InstanceClip, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance,
+    expand_instances_under, expandable_instances, expands_as_drawn, instance_in_place, natural_size, normalize, place_xf,
+    sampled_instance_stays_linked, sampling_makes_art, set_natural_size, set_symbol, store_symbol, stored_natural_size, unreferenced_symbol_name,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -138,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Brush",
             [],
             None,
-            "{name} | {names: [name…]} delete brushes; strokes using them, including type path strokes, become plain strokes",
+            "{name, expandStrokes?: bool (default false), trimInnerStrokeLobes?: bool} | {names: [name…], expandStrokes?, trimInnerStrokeLobes?} delete brushes; strokes using them, including type path strokes, become plain strokes. With expandStrokes: true, the paths, compound paths and compound shapes in the layers and in opacity masks that a visible stroke paints with one of the brushes, hidden and locked ones included, first have their appearance expanded (as effect.expandAppearance does, so their other visible fills and strokes become objects too, and their hidden ones are removed and not counted), in the same undo step; strokes that can't be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes, the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group, Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs, patterns and the art of other brushes) become plain strokes, and trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry) applies to the outlines → {plainStrokes: how many strokes became plain, warning?}; when an object can't be expanded in full, an error, and nothing changes",
             has_doc,
             brush_delete
         ),
@@ -183,7 +192,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Options of Selected Object…",
             [],
             None,
-            "{ids?|id?, params?: {…the fields brush.options takes that a path can set for itself: calligraphic angle (counter-clockwise from level), roundness, size, variation, modes; scatter size, spacing, scatter, rotation (counter-clockwise), modes, rotation_relative_to_path, colorization, hue_jitter, saturation_jitter, brightness_jitter; art width, width_mode, width_max, flip_along, flip_across, overlap, colorization; pattern scale, scale_mode, scale_max, spacing, fit, flip_along, flip_across, colorization (values outside their ranges are clamped; a colorization object changes only the fields it gives; a null item of an array such as size: [40, null] keeps each stroke's own item, else the brush's)}, useWidthProfile?: bool (Art and Pattern strokes only, true requires a profile on every stroke and uses its width points, false restores the brush size source), reset?: bool} set the brush settings of the brushed strokes of the selected paths on those strokes only, leaving the brush and its other strokes as they are (the Brushes panel's Options of Selected Object); params add to each stroke's own settings, a mode params does not set (no modes, or a null item) stays the one each stroke draws with when a changed variation or range would change it, a setting equal to the brush's own value is dropped, and reset: true clears them so the strokes draw the brush again; without params, useWidthProfile or reset nothing changes; one undo step, none when nothing changes. The brushes' own edits (brush.options) still reach the settings a stroke does not set, applying a brush (brush.apply, stroke.setAdvanced or a brush.freehand extend with another brush) or removing it clears them, and a renamed brush keeps them. Refused with nothing painted with a brush selected, for paths painted with brushes of different types, for a bristle brush, for a field the type does not take and for a value of the wrong kind → {ids: the brushed paths, changed: the paths whose settings changed, options: the first stroke's own settings, useWidthProfile: whether its brush uses width points, canUseWidthProfile: whether every selected brush stroke has a profile it can use, canStopUsingWidthProfile: whether any selected stroke uses its profile, mixedWidthProfileSource: whether the selected strokes use different size sources}",
+            "{ids?|id?, params?: {…the fields brush.options takes that a path can set for itself: calligraphic angle (counter-clockwise from level), roundness, size, variation, modes; scatter size, spacing, scatter, rotation (counter-clockwise), modes, rotation_relative_to_path, colorization, hue_jitter, saturation_jitter, brightness_jitter; art width, width_mode, width_max, flip_along, flip_across, overlap, colorization; pattern scale, scale_mode, scale_max, spacing, fit, flip_along, flip_across, colorization (values outside their ranges are clamped; a colorization object changes only the fields it gives; a null item of an array such as size: [40, null] keeps each stroke's own item, else the brush's)}, useWidthProfile?: bool (Art, Pattern and Calligraphic strokes only, true requires a profile on every stroke and uses its width points, false restores the brush size source), reset?: bool} set the brush settings of the brushed strokes of the selected paths on those strokes only, leaving the brush and its other strokes as they are (the Brushes panel's Options of Selected Object); params add to each stroke's own settings, a mode params does not set (no modes, or a null item) stays the one each stroke draws with when a changed variation or range would change it, a setting equal to the brush's own value is dropped, and reset: true clears them so the strokes draw the brush again; without params, useWidthProfile or reset nothing changes; one undo step, none when nothing changes. The brushes' own edits (brush.options) still reach the settings a stroke does not set, applying a brush (brush.apply, stroke.setAdvanced or a brush.freehand extend with another brush) or removing it clears them, and a renamed brush keeps them. Refused with nothing painted with a brush selected, for paths painted with brushes of different types, for a bristle brush, for a field the type does not take and for a value of the wrong kind → {ids: the brushed paths, changed: the paths whose settings changed, options: the first stroke's own settings, useWidthProfile: whether its brush uses width points, canUseWidthProfile: whether every selected brush stroke has a profile it can use, canStopUsingWidthProfile: whether any selected stroke uses its profile, mixedWidthProfileSource: whether the selected strokes use different size sources}",
             has_doc,
             brush_object_options
         ),
@@ -192,7 +201,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Brush Strokes",
             [],
             None,
-            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush; visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace brushed paths, compound paths and compound shapes (in the selection; an object in a compound stands for it, as in brush.apply) with groups of the brush art; a compound shape's art follows the outline of the area its members make, and the shape stays editable in the group when it has a fill or a stroke without a brush, unless each copy of its Transform effect carries the raster effects listed before that effect, or those of the shape's fills and strokes, and a brushed stroke draws brush art: then each copy is a group with those effects, holding its paths (hidden fills and strokes without a brush as hidden paths) and brush art; a brushed stroke that draws brush art on copies that carry no raster effects is refused before any edit when Transform Patterns or Scale Strokes & Effects is on in the Transform effect (hide or delete that effect first); visible Appearance effects on a visible, painted brushed stroke of a compound shape must be turned off or expanded with Expand Appearance first; visible painted brush rows must all be above or all below the other painting rows, preserving that order around one editable compound; interleaved paint is refused before any edit because it would require splitting that compound (hidden and unpainted rows do not affect order); a target naming a missing brush is refused before editing; replacements keep object visibility and composite each stroke row once → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             expand_brush
         ),
@@ -238,7 +247,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Symbol Options…",
             [],
             None,
-            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances, inline graphics in type, and the graphics and Map Art maps on 3D objects and type paths follow the new name, also in the art of symbols, patterns, graph designs, brushes and opacity masks and in graphic styles; the areas of a Repeater's template that an unnamed instance fills by the symbol's name take the new name too, or, when another repeated object has the old name, or another repeated object or area has the new one, they keep their name and the instance takes the old name as its object name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
+            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances, inline graphics in type, and the graphics and Map Art maps on 3D objects and type paths follow the new name, also in the art of symbols, patterns, graph designs, brushes and opacity masks and in graphic styles; the areas of a Repeater's template that an unnamed instance fills by the symbol's name take the new name too, or, when another repeated object has the old name, or another repeated object or area has the new one, they keep their name and the instance takes the old name as its object name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art, replace its nested symbols and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_doc,
             symbol_options
         ),
@@ -247,7 +256,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Symbol Instance",
             [],
             None,
-            "{name?, x?, y?} place an instance so its registration point is at (x, y) (default: artboard centre; name default: current), on top of the current layer, or in Draw Behind directly below the bottommost selected object (at the bottom of the current layer with nothing selected) → {id}",
+            "{name?, x?, y?, parent?: id (a shown, unlocked layer or group: the instance goes on top of its contents, whatever the drawing mode; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph)} place an instance so its registration point is at (x, y) (default: artboard centre; name default: current), on top of the current layer, or in Draw Behind directly below the bottommost selected object (at the bottom of the current layer with nothing selected) → {id}",
             has_doc,
             symbol_place
         ),
@@ -256,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Link to Symbol",
             [],
             None,
-            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box); a hidden or locked instance's art stays hidden or locked and is not selected → {ids}",
+            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids}",
             has_selection,
             symbol_break_link
         ),
@@ -274,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exit Symbol Editing Mode",
             [],
             None,
-            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving without having changed the art adds no undo step and restores the selection from before entry (object.exitIsolation also leaves it) → {name?}",
+            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry; ruler guides changed or reordered while editing stay in the document, and leaving is then an undo step of its own, or part of the step of the undo group or batch it runs in, whose undo takes back everything in it (object.exitIsolation also leaves it) → {name?}",
             has_doc,
             super::symboledit::leave
         ),
@@ -302,7 +311,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Symbol",
             [],
             None,
-            "{name, ids?|id?} swap the symbol of the selected instances (an instance given a different symbol drops its appearance changes; one given its own symbol keeps them; when every instance already shows the symbol, nothing changes and no undo step is recorded) → {ids}",
+            "{name, ids?|id?, path?: [i…] (as symbol.instance.setAppearance)} swap the symbol of the selected instances (an instance given a different symbol drops its appearance changes and nested replacements; one given its own symbol keeps them; when every instance already shows the symbol, nothing changes and no undo step is recorded). With `path`, or without ids, id and path while symbol.instance.selectPart has selected a symbol instance nested in a dynamic symbol instance's art: replace that nested instance by symbol `name`, for these instances only, at the new symbol's own size in the nested instance's place, rotation and scale; each stays linked, so editing the dynamic symbol reshapes it and keeps the replacement, the name of the nested instance's own symbol takes the replacement back, and so does symbol.instance.reset; refused, with nothing changed, for a static symbol, a path that names no symbol instance directly in the symbol's art or its groups, and a symbol that is or holds the dynamic symbol → {ids}",
             has_selection,
             symbol_replace
         ),
@@ -320,7 +329,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Symbol Instance Part",
             [],
             None,
-            "{id, path: [i…] (as symbol.instance.setAppearance)} select one path, compound path or type object of a dynamic symbol instance's art, as a Direct Selection click on it does: the instance is selected alone, and until the selection changes paint.setFill and paint.setStroke (solid, none, gradient or pattern), transparency.set with opacity and/or blend, paint.invert and paint.complement on a solid color (without ids, id or item; type whose characters differ in color is refused) and appearance.copyFrom (the Eyedropper, without ids, reverse or append; options that pick up neither color are refused; a gradient or pattern fill or stroke is taken) change that object for this instance only; attributes.set without ids or id changes the instance's imageMap, url and note; the gradient annotator commands, isolate/knockout on transparency.set, overprint and showCenter on attributes.set, object.group, edit.cut and edit.clear among the commands that change the selected objects without ids are refused; edit.copy copies the instance whole, and selection exports, artboard.fitToSelection, object.liquify, object.isolate, library.add and select.save use the instance (docs/mcp.md); selectPart itself is refused for a static symbol, a path naming no object, a group, image or other kind of object, a hidden, locked or template object or one inside such a group, and a hidden or locked instance → {id, path}",
+            "{id, path: [i…] (as symbol.instance.setAppearance)} select one path, compound path, type object or nested symbol instance of a dynamic symbol instance's art, as a Direct Selection click on it does: the instance is selected alone, and until the selection changes paint.setFill and paint.setStroke (solid, none, gradient or pattern), transparency.set with opacity and/or blend, paint.invert and paint.complement on a solid color (without ids, id or item; type whose characters differ in color is refused) and appearance.copyFrom (the Eyedropper, without ids, reverse or append; options that pick up neither color are refused; a gradient or pattern fill or stroke is taken) change that object for this instance only (a nested symbol instance takes transparency.set alone of these, and symbol.replace replaces it); attributes.set without ids or id changes the instance's imageMap, url and note; the gradient annotator commands, isolate/knockout on transparency.set, overprint and showCenter on attributes.set, object.group, edit.cut and edit.clear among the commands that change the selected objects without ids are refused; edit.copy copies the instance whole, and selection exports, artboard.fitToSelection, object.liquify, object.isolate, library.add and select.save use the instance (docs/mcp.md); selectPart itself is refused for a static symbol, a path naming no object, a group, image or other kind of object, a hidden, locked or template object or one inside such a group, and a hidden or locked instance → {id, path}",
             has_doc,
             symbol_instance_select_part
         ),
@@ -329,7 +338,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Symbol Instance",
             [],
             None,
-            "{ids?|id?} drop the selected dynamic symbol instances' own appearance changes, so they show the symbol's appearance again → {ids: the instances that had changes}",
+            "{ids?|id?} drop the selected dynamic symbol instances' own appearance changes and the replacements of their nested symbols (symbol.replace), so they show the symbol as it is again; without ids or id, refused while an object of an instance's art is selected (symbol.instance.selectPart), as a nested instance still is after symbol.replace → {ids: the instances that had changes}",
             has_selection,
             symbol_instance_reset
         ),
@@ -356,7 +365,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             [],
             None,
-            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt), graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances in the art of a symbol that is used",
+            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), inline graphics in type (text.insertInline), graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt), on a type path's 3D effects and in graphic styles, graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances and graphics in the art of a symbol that is used",
             has_doc,
             symbol_unused
         ),

@@ -239,6 +239,12 @@ fn strip_ruler_guides_leaves_a_layers_art() {
     let mut left = vec![];
     n.walk(&mut |c| left.push(c.id));
     assert_eq!(left, [layer, a, b, sub]);
+    // The art on the layer, as an editing mode stores it, is the same without the layer.
+    let art = d.edit_layer_art(layer).unwrap();
+    assert_eq!(art.iter().map(|n| n.id).collect::<Vec<_>>(), [a, b, sub]);
+    assert!(art[2].children().is_some_and(Vec::is_empty), "the sublayer comes without its guide");
+    assert!(std::sync::Arc::ptr_eq(&art[0], &d.layers[0].children().unwrap()[0]), "an object is not copied");
+    assert!(d.edit_layer_art(a).is_none(), "an object that is not a layer has none");
     // Other nodes hold none and are left as they are.
     let mut p = d.node(a).unwrap().clone();
     p.strip_ruler_guides();
@@ -1085,6 +1091,28 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
     assert_eq!(held(&d, notes), 1, "the document is not changed");
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+    // A hidden template layer without art still loses its appearance and its opacity mask.
+    for masked in [false, true] {
+        let mut hidden = out.clone();
+        let shape = Node::path(hidden.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let layer = hidden.node_mut(notes).unwrap();
+        if masked {
+            layer.extras_mut().mask = Some(Box::new(OpacityMask::new(shape, true)));
+        } else {
+            layer.appearance.effects = out.node(art).unwrap().appearance.effects.clone();
+        }
+        let out = hidden.without_template_sublayers();
+        let bare = out.node(notes).unwrap();
+        assert!(bare.appearance.effects.is_empty() && bare.extras().mask.is_none(), "masked: {masked}");
+    }
+    // The layer with the effect is a template itself.
+    let mut nested = d.clone();
+    if let NodeKind::Layer { template, .. } = &mut nested.node_mut(art).unwrap().kind {
+        *template = true;
+    }
+    let out = nested.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, art), held(&out, plain), held(&out, notes)), (held(&d, art), 2, 0));
+    assert!(out.node(art).unwrap().visible && !out.node(notes).unwrap().visible);
     // Every template layer, with or without an appearance around it.
     let effects = std::mem::take(&mut d.node_mut(art).unwrap().appearance.effects);
     let out = d.without_template_layers().into_owned();
@@ -1451,6 +1479,59 @@ fn art_bounds_without_template_layers_keep_placing_art_out_of_other_instances() 
     }
 }
 
+/// The measuring document places the copies of a repeat by the box with the template art, and
+/// measures an instance alone by the other art, where the symbol's 9-slice guides, which cut the box
+/// with the template art, place it.
+#[test]
+fn measuring_without_template_layers_places_art_as_the_page_does() {
+    for sliced in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |at: f64| {
+            let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+            Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+        };
+        let (near, far) = (square(0.0), square(500.0));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(far);
+        }
+        let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+        art.children_mut().unwrap().extend([near, Arc::new(notes)]);
+        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
+        d.set_symbol_nine_slice("Square", sliced.then(SymbolNineSlice::default));
+        let mut instance = || {
+            let xf = Affine::scale_non_uniform(2.0, 1.0);
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf })
+        };
+        let (alone, source) = (instance(), instance());
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }));
+        let layer = d.layers[0].id;
+        for n in [repeat, alone] {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let boxes = |d: &Document| {
+            let symbols = d.symbol_boxes();
+            d.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds_with(&symbols).unwrap()).collect::<Vec<_>>()
+        };
+        let (measured, page) = (boxes(&d.measuring_without_template_layers()), boxes(&d));
+        let (alone, width) = (measured[0], if sliced { 10.0 } else { 20.0 });
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(alone.x0, 0.0) && near(alone.y0, 0.0), "an instance alone, with guides: {sliced}: {alone:?}");
+        assert!(near(alone.x1, width) && near(alone.y1, 10.0), "an instance alone, with guides: {sliced}: {alone:?}");
+        assert_eq!(page[0], Rect::new(0.0, 0.0, 1020.0, 510.0), "all of the art, with guides: {sliced}");
+        assert_eq!(measured[1], page[1], "a repeat, with guides: {sliced}");
+    }
+}
+
 /// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in
 /// a symbol. A clipping path that paints, also with the paint a symbol instance gives it, other
 /// content, and a fill of the layer around it keep it; a fill of no paint does not.
@@ -1712,6 +1793,50 @@ fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
         // A caller that measures or counts art finds none, not even a guide path.
         let bare = d.without_template_layers();
         assert_eq!(held_in(&bare.symbols[0].art, notes), Some(0), "shape {shape}: every template layer is emptied");
+        // One that writes it finds the box that the guides cut, whether or not an appearance reads the art.
+        for reads in [true, false] {
+            if !reads {
+                d.node_mut(layer).unwrap().appearance = Appearance::default().into();
+            }
+            for doc in [&d, &*d.without_template_sublayers()] {
+                let out = doc.without_template_layers_for_output().into_owned();
+                let mut guides = vec![];
+                crate::swatches::walk_with_masks(&out.symbols[0].art, &mut |n| {
+                    if n.id == notes {
+                        guides.extend(n.children().into_iter().flatten().map(|c| c.is_guide()));
+                    }
+                });
+                assert_eq!(guides, [true], "shape {shape}, read {reads}: a guide path in place of the art");
+                assert_eq!(size(&out), size(&d), "shape {shape}, read {reads}: the box that the guides cut in written art");
+            }
+        }
+    }
+}
+
+/// A blend in the art of a symbol with 9-slice guides that holds only template art is emptied for
+/// written art too: the guide path that keeps its box is not other art.
+#[test]
+fn a_blend_of_template_art_in_sliced_art_is_emptied_for_output() {
+    for other_art in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let (template_art, notes) = group_with_template(&mut d);
+        let mut children = vec![Arc::new(template_art)];
+        if other_art {
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::default());
+            children.push(Arc::new(square));
+        }
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() });
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(blend)]));
+        d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+        d.set_symbol_nine_slice("Art", Some(SymbolNineSlice::default()));
+        let out = d.without_template_layers_for_output();
+        let mut guides = vec![];
+        crate::swatches::walk_with_masks(&out.symbols[0].art, &mut |n| {
+            if n.id == notes {
+                guides.extend(n.children().into_iter().flatten().map(|c| c.is_guide()));
+            }
+        });
+        assert_eq!(guides, [!other_art], "other art: {other_art}");
     }
 }
 
@@ -1782,11 +1907,11 @@ fn an_emptied_template_layer_keeps_the_9_slice_box_of_hidden_and_turned_art() {
 
 /// The template art of a symbol is emptied for the instances that an appearance reads alone. Another
 /// instance that a repeat or blend places by its box is drawn where it was, and those bounds measure
-/// it there.
+/// it there. A Template Repeater finds a changed instance by the symbol its variant is derived from.
 #[test]
 fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
     use vectorcraft_color::{Color, Paint};
-    for holder in ["repeat", "template repeater", "blend"] {
+    for holder in ["repeat", "template repeater", "template repeater of a changed instance", "blend"] {
         for in_symbol in [false, true] {
             let mut d = Document::new(100.0, 100.0);
             let square = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()));
@@ -1799,6 +1924,7 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
             let art = Arc::new(Node::group(d.alloc_id(), art));
             d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
             let source = Arc::new(instance(&mut d, "Art", 0.0));
+            let changed = holder.ends_with("a changed instance");
             let kind = match holder {
                 "repeat" => NodeKind::Repeat(RepeatSpec::radial(vec![source], 3, Some(40.0))),
                 "blend" => {
@@ -1812,7 +1938,8 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                     grid.geometry = repeater::RepeaterGeometry::Template;
                     grid.clipped = false;
                     // The area is named for the symbol, since the source has no name of its own.
-                    let area = repeater_template::TemplateArea { name: "Art".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+                    let name = if changed { "Card" } else { "Art" };
+                    let area = repeater_template::TemplateArea { name: name.into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
                     grid.template = repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
                     NodeKind::Repeat(repeat)
                 }
@@ -1824,6 +1951,12 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                 d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
                 placing = instance(&mut d, "Holder", 0.0);
                 first = "Holder";
+            }
+            if changed {
+                let card = square(&mut d, Rect::new(20.0, 20.0, 30.0, 30.0));
+                d.symbols.push(Symbol { name: "Card".into(), art: card, dynamic: true });
+                d.set_symbol_variant("Art", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+                assert_eq!(d.variant_base("Art"), Some("Card"));
             }
             let mut reading = instance(&mut d, first, 5000.0);
             reading.appearance.set_fill(Paint::solid(Color::BLACK));
@@ -1847,6 +1980,19 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                 found
             };
             assert_eq!(transforms(&out), transforms(&d), "{case}: where the copies go");
+            // Written art without any template layers has its copies and steps in the same places.
+            for doc in [&d, &out] {
+                let written = doc.without_template_layers_for_output();
+                assert_eq!(boxed(&written, placing_id), boxed(&d, placing_id), "{case}: the box in written art");
+                assert_eq!(transforms(&written), transforms(&d), "{case}: where the copies go in written art");
+                let mut guides = vec![];
+                crate::swatches::walk_with_masks(&written.symbols[0].art, &mut |n| {
+                    if n.id == notes {
+                        guides.extend(n.children().into_iter().flatten().map(|c| c.is_guide()));
+                    }
+                });
+                assert_eq!(guides, [true], "{case}: a guide path in place of the template art");
+            }
             let held = |name: &str| held_in(&out.symbols.iter().find(|s| s.name == name).unwrap().art, notes);
             assert_eq!((held("Art"), held("Art read")), (Some(1), Some(0)), "{case}: the template art of the symbol and of its copy");
             let NodeKind::SymbolInstance { symbol, .. } = &out.node(reading_id).unwrap().kind else { panic!("an instance") };

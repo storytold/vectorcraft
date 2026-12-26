@@ -24,8 +24,8 @@ fn undo_steps(app: &VectorcraftApp) -> usize {
 }
 
 /// The bounding box, the box of the panels' fields and the selection's outline box go round the
-/// drawn art, for the key alone, with a plain object, and for the whole blend; with anchors
-/// selected, round those as drawn.
+/// drawn art, for the key alone, with a plain object, for the whole blend, and for the blend and its
+/// key; with anchors selected, round those as drawn, also with the blend selected.
 #[test]
 fn the_boxes_of_a_turned_blend_key_go_round_it_where_it_is_drawn() {
     let (mut app, curve) = canvas_app();
@@ -35,6 +35,7 @@ fn the_boxes_of_a_turned_blend_key_go_round_it_where_it_is_drawn() {
         (vec![bar], DRAWN, "a key alone"),
         (vec![bar, curve], DRAWN.union(plain), "a key and a plain object"),
         (vec![blend], DRAWN.union(Rect::new(40.0, 40.0, 60.0, 60.0)), "the whole blend"),
+        (vec![blend, bar], DRAWN.union(Rect::new(40.0, 40.0, 60.0, 60.0)), "the blend and its key"),
     ] {
         app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
         let bx = app.selection_box().unwrap();
@@ -46,6 +47,10 @@ fn the_boxes_of_a_turned_blend_key_go_round_it_where_it_is_drawn() {
     }
     app.run("select.anchorsMany", json!({"items": [{"id": bar.0, "anchors": [[0, 1], [0, 2]]}], "mode": "set"})).unwrap();
     assert_box(app.selection_box().unwrap().rect, Rect::new(240.0, 280.0, 260.0, 280.0), "the drawn bottom edge");
+    app.run("select.set", json!({"ids": [blend.0]})).unwrap();
+    app.run("select.anchorsMany", json!({"items": [{"id": bar.0, "anchors": [[0, 1], [0, 2]]}], "mode": "add"})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects, [blend, bar]);
+    assert_box(app.selection_box().unwrap().rect, Rect::new(40.0, 40.0, 260.0, 280.0), "the blend and the drawn bottom edge");
 }
 
 /// The middle handle of the drawn bottom edge, dragged down with the Selection tool, stretches the

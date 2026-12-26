@@ -14,13 +14,15 @@
 //!   fallback report for commands that bake the outline;
 //! - [`enlarged_for_writer`]: a stroke shown larger than its own space, outlined at about the size
 //!   it is shown at;
-//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
+//! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke;
+//! - [`stretched`]: lines a file draws under a transform, as strokes or as their outlines.
 
 mod dash;
 mod enlarged;
 mod expand;
 mod gradient;
 mod outline;
+pub mod stretched;
 mod width;
 
 use std::borrow::Cow;
@@ -30,9 +32,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::arrow;
+use crate::segment_length::segment_length;
 use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
-use kurbo::{BezPath, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
@@ -42,15 +45,27 @@ pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_placed};
+pub(crate) use outline::{
+    Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, fill_edges, flattened_starts, flattens_to_a_line, paints_near, probe_on_side,
+    segment_meets_outline,
+};
 pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, contour_region_placed, for_writer, for_writer_placed, is_plain, is_plain_along,
     is_plain_along_placed, outline_region, outline_region_placed, outline_region_untrimmed, placed_width_scale, trimmed_stroke_hit,
     trimmed_stroke_hit_segment, try_outline_region, written_region,
 };
+#[cfg(test)]
+pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES, WINDING_STRETCHES};
+pub(crate) use width::end_cap;
 pub use width::round_cap_support;
 
 /// Export warning when a simpler filled outline keeps a stroke's inner lobes.
 pub const STROKE_OUTLINE_LOBES: &str = "a stroke's trimmed outline was too complex to fill, so its inner lobes may be visible";
+
+/// The widest stroke an importer makes an outline of (document points): from anywhere on the canvas
+/// it covers all of it. The outline's coordinates still resolve the importers' tolerance, a
+/// hundredth of a point; past that, every curve splits into as many pieces as the stroker allows.
+pub const MAX_IMPORT_OUTLINE_WIDTH: f64 = 1e8;
 
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
@@ -66,7 +81,8 @@ thread_local! {
     static SCOPED_TRIM: Cell<Option<bool>> = const { Cell::new(None) };
 
     /// How far the inner side of a turn of a constant-width stroke runs backward before its lobe is
-    /// trimmed on this thread.
+    /// trimmed on this thread. It is [`OUTLINE_TOL`] times how much larger than its own size the
+    /// stroke is outlined, also when nothing is trimmed.
     static LOBE_CUTOFF: Cell<f64> = const { Cell::new(OUTLINE_TOL) };
 
     /// Whether the current fallback scope saw an outline that had to keep its lobes.
@@ -532,7 +548,7 @@ pub(crate) fn line_outline_pieces(line: &BezPath, st: &StrokeLayer, width: f64, 
         let (mut count, mut run) = (0, 0.0);
         for (i, s) in segs.iter().enumerate() {
             count += 1;
-            run += s.arclen(arclen_accuracy);
+            run += segment_length(s, arclen_accuracy);
             let full = (count >= per && run >= width) || (count >= MAX_RUN_SEGMENTS && run >= MIN_SPLIT_WIDTH);
             if full && i + 1 < n {
                 cuts.push(i + 1);
@@ -710,5 +726,7 @@ mod tests_fit;
 mod tests_gradient;
 #[cfg(test)]
 mod tests_reach;
+#[cfg(test)]
+mod tests_stretched;
 #[cfg(test)]
 mod tests_union;

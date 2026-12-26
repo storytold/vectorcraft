@@ -23,6 +23,11 @@ pub(super) fn is_targa(bytes: &[u8]) -> bool {
         && descriptor & 0xc0 == 0
 }
 
+/// Does Targa file `bytes` store black-and-white pixels (image type 3 or 11)? They are read as RGB.
+pub(super) fn is_gray(bytes: &[u8]) -> bool {
+    matches!(bytes.get(2), Some(3 | 11))
+}
+
 /// A Targa file's size, from its header (there is no signature for a size probe to go by).
 pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
     let le = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));

@@ -17,7 +17,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use craft_geom::hit::fill_contains;
 use craft_geom::kurbo::PathEl;
 use craft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
 use craft_pathops::{self as po, BoolOp};
@@ -28,10 +27,13 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use crate::catalog::{EffectInfo, Lengths};
 use crate::util::{flag, num, text};
 
+mod outline;
 mod scattered;
 mod seams;
 mod strokes;
 
+use outline::Boundary;
+pub use outline::{BrushPieces, art_outline};
 pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.
@@ -1720,14 +1722,8 @@ fn screen_dots(
     dots
 }
 
-/// The outline Clip to Art clips the dots of `nodes` to: their clip outline taken together.
-pub fn art_outline(nodes: &[Node]) -> Option<(BezPath, FillRule)> {
-    crate::clip_outline(&Node::group(NodeId(u64::MAX), nodes.iter().cloned().map(Arc::new).collect()))
-}
-
-/// Conservative boundary boxes, including the implicit closing edge of every filled subpath.
-fn outline_segments(bp: &BezPath) -> Vec<Rect> {
-    use craft_geom::kurbo::ParamCurveExtrema;
+/// The boundary of the fill of `bp`, including the implicit closing edge of every filled subpath.
+fn outline_segments(bp: &BezPath) -> Boundary {
     let mut closed = BezPath::new();
     for el in bp.elements() {
         if matches!(el, PathEl::MoveTo(_)) && !closed.is_empty() {
@@ -1738,35 +1734,40 @@ fn outline_segments(bp: &BezPath) -> Vec<Rect> {
     if !closed.is_empty() {
         closed.close_path();
     }
-    closed.segments().map(|seg| seg.bounding_box()).collect()
+    Boundary::new(closed.segments().collect())
 }
 
-/// The bounds of a dot are inside the fill only if they contain a filled point and no
-/// outline boundary can enter them. Corner tests alone miss enclosed holes and concave cuts.
-fn bounds_inside(bp: &BezPath, rule: FillRule, boundary: &[Rect], db: Rect) -> bool {
-    !boundary.iter().any(|b| b.x0 <= db.x1 && b.x1 >= db.x0 && b.y0 <= db.y1 && b.y1 >= db.y0) && fill_contains(bp, rule, db.center())
+/// Whether the bounds `db` of a dot lie wholly inside or wholly outside the fill, and `None` when the
+/// outline's boundary can enter them. Corner tests alone miss enclosed holes and concave cuts.
+fn bounds_inside(rule: FillRule, boundary: &Boundary, db: Rect) -> Option<bool> {
+    (!boundary.touches(db)).then(|| boundary.fill_contains(rule, db.center()))
 }
 
-/// `dots` as one path, clipped to `outline` when given (dots wholly inside it need no clipping).
+/// `dots` as one path, clipped to `outline` when given: dots wholly inside it need no clipping, and
+/// dots wholly outside it are left out.
 fn merged(dots: Vec<PathData>, outline: Option<&(BezPath, FillRule)>) -> PathData {
-    let boundary = outline.map(|(bp, _)| outline_segments(bp));
-    let (mut inside, mut edge) = (vec![], vec![]);
+    let Some((bp, rule)) = outline else {
+        return PathData::new(dots.into_iter().flat_map(|p| p.subpaths).collect());
+    };
+    let boundary = outline_segments(bp);
+    let (mut subs, mut edge) = (vec![], vec![]);
     for dot in dots {
-        let whole = match (outline, dot.control_bounds()) {
-            (Some((bp, rule)), Some(db)) => bounds_inside(bp, *rule, boundary.as_deref().unwrap_or_default(), db),
-            _ => true,
-        };
-        if whole { inside.push(dot) } else { edge.push(dot) }
+        match dot.control_bounds().map_or(Some(true), |db| bounds_inside(*rule, &boundary, db)) {
+            Some(true) => subs.extend(dot.subpaths),
+            Some(false) => {}
+            None => edge.push(dot),
+        }
     }
-    let mut subs: Vec<_> = inside.into_iter().flat_map(|p| p.subpaths).collect();
-    if let Some((bp, rule)) = outline
-        && !edge.is_empty()
-    {
-        let edge = PathData::new(edge.into_iter().flat_map(|p| p.subpaths).collect());
-        let clipped = po::boolean(&edge, FillRule::NonZero, &PathData::from_bezpath(bp), *rule, BoolOp::Intersect);
-        subs.extend(clipped.subpaths);
-    } else {
-        subs.extend(edge.into_iter().flat_map(|p| p.subpaths));
+    if !edge.is_empty() {
+        let area = PathData::from_bezpath(bp).subpaths.into_iter().map(|sp| PathData::new(vec![sp]));
+        let area: Vec<(Option<Rect>, PathData)> = area.map(|path| (path.control_bounds(), path)).collect();
+        subs.extend(outline::clip_dots(&edge, |dots| {
+            // A subpath away from the dots covers none of them.
+            let bounds = dots.control_bounds()?;
+            let near = area.iter().filter(|(b, _)| b.is_some_and(|b| outline::touch(b, bounds)));
+            let near = PathData::new(near.flat_map(|(_, path)| path.subpaths.iter().cloned()).collect());
+            po::try_boolean(dots, FillRule::NonZero, &near, *rule, BoolOp::Intersect, po::DEFAULT_PRECISION).ok()
+        }));
     }
     PathData::new(subs)
 }
@@ -1829,17 +1830,21 @@ pub fn set_art(f: ArtHook) {
 /// The art of `n` with a visible Vector Halftone effect in `d`: the group [`split`] makes, holding
 /// the dot paths ([`dot_nodes`], ids `n`'s). `None` without the effect, while nothing is registered
 /// ([`set_art`]), and when the art has no area or would take too many cells ([`Halftone::plan`]).
+/// The renderer keeps the dots of an object for later, so they are those of the object as it draws,
+/// with all its copies, whatever room there is for copies ([`vectorcraft_doc::live::with_copy_room`]).
 pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
     if !has_halftone(n) {
         return None;
     }
-    ART.get()?(d, n)
+    let art = ART.get()?;
+    vectorcraft_doc::live::without_copy_room(|| art(d, n))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use craft_geom::Shape;
+    use craft_geom::hit::fill_contains;
     use craft_geom::kurbo::{Line, PathSeg};
     use vectorcraft_doc::Effect;
 
@@ -2258,9 +2263,16 @@ mod tests {
     fn halftone_containment_requires_no_boundary_inside_the_dot_bounds() {
         let mut outline = shapes::rectangle(Rect::new(0.0, 0.0, 12.0, 12.0)).to_bezpath();
         let inside = Rect::new(1.0, 1.0, 3.0, 3.0);
-        assert!(bounds_inside(&outline, FillRule::NonZero, &outline_segments(&outline), inside));
-        for b in [Rect::new(-3.0, -3.0, -1.0, -1.0), Rect::new(-1.0, 1.0, 1.0, 3.0), Rect::new(0.0, 1.0, 2.0, 3.0)] {
-            assert!(!bounds_inside(&outline, FillRule::NonZero, &outline_segments(&outline), b), "{b:?}");
+        let place = |outline: &BezPath, rule, b| bounds_inside(rule, &outline_segments(outline), b);
+        for (b, want) in [
+            (inside, Some(true)),
+            (Rect::new(-3.0, -3.0, -1.0, -1.0), Some(false)),
+            (Rect::new(-3.0, 4.0, -1.0, 6.0), Some(false)),
+            (Rect::new(13.0, 4.0, 15.0, 6.0), Some(false)),
+            (Rect::new(-1.0, 1.0, 1.0, 3.0), None),
+            (Rect::new(0.0, 1.0, 2.0, 3.0), None),
+        ] {
+            assert_eq!(place(&outline, FillRule::NonZero, b), want, "{b:?}");
         }
         // An open triangular hole's closing edge crosses the box although its two explicit
         // sides do not. Fill closes it, and containment must include that boundary too.
@@ -2268,11 +2280,25 @@ mod tests {
         outline.line_to((8.0, 0.5));
         outline.line_to((8.0, 8.0));
         let b = Rect::new(3.0, 2.9, 3.1, 3.4);
-        assert!(!bounds_inside(&outline, FillRule::EvenOdd, &outline_segments(&outline), b));
-        let empty = BezPath::new();
-        assert!(!bounds_inside(&empty, FillRule::NonZero, &[], inside));
+        assert_eq!(place(&outline, FillRule::EvenOdd, b), None);
+        assert_eq!(place(&BezPath::new(), FillRule::NonZero, inside), Some(false));
         let curved = shapes::ellipse(Rect::new(0.0, 0.0, 12.0, 12.0)).to_bezpath();
-        assert!(!bounds_inside(&curved, FillRule::NonZero, &outline_segments(&curved), Rect::new(8.0, 8.0, 12.0, 12.0)));
+        assert_eq!(place(&curved, FillRule::NonZero, Rect::new(8.0, 8.0, 12.0, 12.0)), None);
+    }
+
+    /// The dots of an outline of several areas: those inside one stay as they are, those between them
+    /// are left out, and those on an edge are clipped.
+    #[test]
+    fn dots_between_the_areas_of_an_outline_are_left_out() {
+        let mut outline = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)).to_bezpath();
+        outline.extend(shapes::rectangle(Rect::new(60.0, 0.0, 80.0, 20.0)).to_bezpath());
+        let dot = |x: f64| shapes::rectangle(Rect::new(x - 2.0, 8.0, x + 2.0, 12.0));
+        let outline = (outline, FillRule::NonZero);
+        assert_eq!(merged(vec![dot(10.0), dot(40.0), dot(70.0)], Some(&outline)).subpaths, [dot(10.0).subpaths, dot(70.0).subpaths].concat());
+        let clipped = merged(vec![dot(20.0), dot(40.0), dot(60.0)], Some(&outline));
+        for (x, covered) in [(19.0, true), (21.0, false), (40.0, false), (59.0, false), (61.0, true)] {
+            assert_eq!(covers_path(&clipped, (x, 10.0)), covered, "{x}");
+        }
     }
 
     /// A hole inside one cell survives clipping for every shape and either fill rule.

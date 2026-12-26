@@ -65,9 +65,10 @@ pub(crate) fn para_bidi_with<'a>(text: &'a str, direction: Option<ParaDirection>
     })
 }
 
-/// Does the paragraph run right to left ([`para_bidi`])?
-pub(crate) fn is_rtl(bidi: Option<&BidiInfo<'_>>) -> bool {
-    bidi.and_then(|b| b.paragraphs.first()).is_some_and(|p| p.level.is_rtl())
+/// Does the paragraph run right to left ([`para_bidi`])? An empty one, which has no resolution, runs
+/// in its set `direction`.
+pub(crate) fn is_rtl(bidi: Option<&BidiInfo<'_>>, direction: Option<ParaDirection>) -> bool {
+    bidi.and_then(|b| b.paragraphs.first()).map_or(direction == Some(ParaDirection::RightToLeft), |p| p.level.is_rtl())
 }
 
 /// The visual order of a line's `glyphs` (indices into them), whole shaping clusters reordered

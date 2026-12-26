@@ -1694,6 +1694,25 @@ fn type_is_text_or_outlines() {
     }
 }
 
+/// Type written as outlines has the art of its inline graphics.
+#[test]
+fn outlined_type_has_its_inline_graphics() {
+    let hatches = |graphic: bool| {
+        let mut d = doc_with(|d| {
+            let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan", style.clone());
+            if graphic {
+                t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), style));
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let art = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "mark".into(), art: Arc::new(art) });
+        kinds(&export(&d, &opts(&d)).unwrap()).iter().filter(|k| *k == "HATCH").count()
+    };
+    assert_eq!(hatches(true), hatches(false) + 1);
+}
+
 /// A list paragraph's bullet is a TEXT entity of its own where it is drawn, and the paragraph's
 /// text starts after it, at the left indent.
 #[test]
@@ -1868,6 +1887,29 @@ fn images_link_png_or_jpeg_files() {
     let r12 = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
     assert!(entities(&r12).is_empty() && r12.images.is_empty());
     assert!(r12.warnings.iter().any(|w| w.contains("no images")));
+}
+
+/// An image in an embedded RGB profile is written with the colors it shows, in sRGB.
+#[test]
+fn an_image_with_a_profile_is_written_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 255].repeat(4);
+    let img = Image::from_u8(2, 2, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown, numbers);
+    let png = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap();
+    let mut d = doc_with(|d| {
+        let (link, placement) = (None, Default::default());
+        let im = ImageObject { key: "raster-1".into(), width: 2, height: 2, xf: Affine::scale(5.0), link, placement, pixels: None };
+        vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]
+    });
+    d.images.insert("raster-1".into(), ImageBlob::new("image/png", png));
+    let out = export(&d, &opts(&d)).unwrap();
+    assert_eq!(out.images.len(), 1);
+    let written = craft_image_codecs::decode(&out.images[0].bytes).unwrap();
+    assert_eq!((written.to_rgba8(), written.icc), (shown, None));
 }
 
 #[test]
