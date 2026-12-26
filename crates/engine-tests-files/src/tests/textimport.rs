@@ -2291,11 +2291,22 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
         ("a document's own numbers, and section properties cut short", cut(old(0)), "5 6 7", "5", false),
         ("document properties cut short", Word97 { dop: Some(vec![0x15; 495]), ..old(0) }, "1 2 3", "1", true),
         ("a document's own numbers, which need no sections", Word97 { fc_sepx: outside, ..old(0) }, "5 6 7", "5", false),
-        ("a document's own restarts, which need them", Word97 { fc_sepx: outside, ..old(1) }, "5 6 7", "5", true),
+        ("a document's own restarts, which need to know where they start", Word97 { section_cps: vec![5, 0], ..old(1) }, "5 6 7", "5", true),
     ] {
         let warnings = [notes_placed("footnotes", Some(from))].into_iter().chain(warned.then(|| unread.to_string())).collect::<Vec<_>>();
         assert_eq!(numbers_of(&mut s, &doc, 2), (numbers.into(), json!(warnings)), "{case}");
     }
+    // A document's own restarts don't need the sections' properties.
+    let restarts = Word97 { fc_sepx: outside, ..old(1) };
+    assert_eq!(numbers_of(&mut s, &restarts, 2), ("5 6 5".into(), json!([notes_placed("footnotes", None)])));
+    // Neither do its numbers: more than 16 MB of properties, in 513 sections that share one list, refuse
+    // only a document that takes its numbers from them.
+    let properties = [&[0x08, 0xD6, 0xFC, 0x7F][..], &[0; 32_763]].concat();
+    let counts = [vec![0; 512], vec![1]].concat();
+    let shared = |nfib_new| Word97 { sections: vec![Some(properties.clone()); 513], nfib_new, dop: dop(0), ..numbered(0, &counts) };
+    assert_eq!(place_doc(&mut s, &shared(0)).map(|r| r.0.trim_start().to_string()), Ok("5,\n5".into()));
+    let e = place_doc(&mut s, &shared(0x0101)).unwrap_err();
+    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     // Notes marked with text of their own have no numbers to warn about.
     let mut marked = Word97 { fc_sepx: outside, ..new() };
     marked.note_refs[0].iter_mut().for_each(|r| r.1 = 0);
@@ -2711,10 +2722,14 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let e = place_doc(&mut s, &shared(513)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     assert_eq!(place_doc(&mut s, &shared(512)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
-    // The properties aren't read when the list of the headers and footers can't be.
+    // The properties aren't read when the list of the headers and footers can't be, or after ones that
+    // are cut short.
     let unlisted = Word97 { header_cps: vec![], ..shared(513) };
-    let left_out = json!(["the Word document's headers and footers were left out"]);
-    assert_eq!(place_doc(&mut s, &unlisted), Ok(("Main".into(), left_out)));
+    let cut = [vec![Some(vec![0x0A, 0x30])], vec![Some(properties.clone()); 513]].concat();
+    for doc in [unlisted, Word97 { sections: cut, ..shared(514) }] {
+        let left_out = json!(["the Word document's headers and footers were left out"]);
+        assert_eq!(place_doc(&mut s, &doc), Ok(("Main".into(), left_out)));
+    }
 }
 
 #[test]

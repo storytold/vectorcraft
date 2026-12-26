@@ -30,7 +30,19 @@ const MAX_START: u16 = 16_383;
 pub(super) struct Sections {
     /// The CP each one starts at; None when they don't rise, or end before the main text does.
     pub(super) starts: Option<Vec<u32>>,
-    pub(super) list: Vec<Section>,
+    /// Their properties; None when nothing needs them or they can't be read.
+    pub(super) list: Option<Vec<Section>>,
+}
+
+/// What needs the sections' properties.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Needed {
+    /// Nothing: only where the sections start is read.
+    No,
+    /// The headers and footers, which can't be read without all of them.
+    ByHeaders,
+    /// The numbers of the notes, which the properties before a damaged one can still give.
+    ByNotes,
 }
 
 /// The properties of a section.
@@ -88,11 +100,24 @@ pub(super) fn count(table: &[u8], fib: &Fib, cmd: &str) -> Option<usize> {
 }
 
 /// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
-/// `table`; their properties are taken from `prl_left`. None when there is no list of them, it is
-/// damaged, the properties of one lie outside the stream, or there are more than [`MAX_SECTIONS`].
-pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
+/// `table`; their properties, when they are `needed`, are taken from `prl_left`. None when there is no
+/// list of them, it is damaged, or there are more than [`MAX_SECTIONS`].
+pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
     let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
     let Some(n) = count(table, fib, cmd) else { return Ok(None) };
+    // The last CP is at the end of the main text or past it, and starts no section.
+    let cps = (0..=n).map(|i| u32_at(plc, CP * i)).collect::<Option<Vec<_>>>();
+    let mut starts = cps.filter(|cps| cps.is_sorted_by(|a, b| a < b) && cps.last().is_some_and(|end| *end >= fib.ccp_text));
+    if let Some(cps) = &mut starts {
+        cps.pop();
+    }
+    let list = if needed == Needed::No { None } else { properties(wd, plc, n, needed, prl_left, cmd)? };
+    Ok(Some(Sections { starts, list }))
+}
+
+/// The properties of the `n` sections that the PlcfSed `plc` lists. None when those of one lie outside
+/// the stream `wd`, or are cut short and `needed` by the headers alone; the ones after it aren't read.
+fn properties(wd: &[u8], plc: &[u8], n: usize, needed: Needed, prl_left: &mut usize, cmd: &str) -> Result<Option<Vec<Section>>> {
     let mut list = Vec::with_capacity(n);
     for i in 0..n {
         let Some(fc) = u32_at(plc, CP * (n + 1) + SED * i + 2) else { return Ok(None) };
@@ -105,13 +130,11 @@ pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, prl_left: &mut usize,
         let grpprl = u16_at(wd, at).filter(|cb| *cb <= 0x7FFF).and_then(|cb| bytes_at(wd, at + 2, usize::from(cb)));
         let Some(grpprl) = grpprl else { return Ok(None) };
         spend(prl_left, grpprl.len(), cmd)?;
-        list.push(Section::of(grpprl));
+        let section = Section::of(grpprl);
+        if section.cut_short && needed == Needed::ByHeaders {
+            return Ok(None);
+        }
+        list.push(section);
     }
-    // The last CP is at the end of the main text or past it, and starts no section.
-    let cps = (0..=n).map(|i| u32_at(plc, CP * i)).collect::<Option<Vec<_>>>();
-    let mut starts = cps.filter(|cps| cps.is_sorted_by(|a, b| a < b) && cps.last().is_some_and(|end| *end >= fib.ccp_text));
-    if let Some(cps) = &mut starts {
-        cps.pop();
-    }
-    Ok(Some(Sections { starts, list }))
+    Ok(Some(list))
 }

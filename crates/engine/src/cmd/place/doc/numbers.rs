@@ -14,8 +14,8 @@
 //! - These rules are VectorCraft's own, the first three with a warning: numbers in a format
 //!   VectorCraft doesn't have are written 1, 2, 3 or i, ii, iii; numbers that restart on each page
 //!   restart at each section; settings that can't be read are the default ones, and restarts of the
-//!   Dop that need sections that can't be read are left out; and a starting number of 0 in the Dop
-//!   is 1. One of 0 in a section is 0, in digits in every format.
+//!   Dop are left out when the places of the sections can't be read; and a starting number of 0 in the
+//!   Dop is 1. One of 0 in a section is 0, in digits in every format.
 
 use vectorcraft_doc::text::NumberStyle;
 
@@ -120,6 +120,11 @@ fn rules(default: NumberStyle, numbers: impl Iterator<Item = Numbers>) -> Vec<Ru
     numbers.enumerate().map(rule).collect()
 }
 
+/// Do the sections of the document give the numbers of its notes, and not its Dop?
+pub(super) fn by_section(fib: &Fib) -> bool {
+    fib.nfib > DOP_NFIB
+}
+
 /// How a document numbers its notes.
 pub(super) struct Numbering<'a> {
     /// The CPs its sections start at.
@@ -135,7 +140,7 @@ impl<'a> Numbering<'a> {
     /// `sections`, when it has any that can be read.
     pub(super) fn of(table: &[u8], fib: &Fib, sections: Option<&'a Sections>, cmd: &str) -> Self {
         // The Dop's numbers, and whether they can't be read.
-        let (dop, damaged) = if fib.nfib > DOP_NFIB {
+        let (dop, damaged) = if by_section(fib) {
             (None, false)
         } else {
             let numbers = match fib.part(table, DOP, cmd) {
@@ -145,11 +150,21 @@ impl<'a> Numbering<'a> {
             (Some(numbers.unwrap_or(DEFAULTS)), numbers.is_none())
         };
         let [footnotes, endnotes] = STYLES;
-        if let Some((starts, list)) = sections.and_then(|s| Some((s.starts.as_deref()?, &s.list))) {
-            let numbers = || list.iter().map(|s| dop.unwrap_or(s.numbers));
-            let rules = [rules(footnotes, numbers().map(|[n, _]| n)), rules(endnotes, numbers().map(|[_, n]| n))];
-            // The properties a section lost can be the numbers of either kind.
-            let lost = dop.is_none() && list.iter().any(|s| s.cut_short);
+        // Where the sections start and each one's numbers, which only newer documents take from it, and
+        // whether one lost some: the properties it lost can be the numbers of either kind.
+        let known = sections.and_then(|s| {
+            let starts = s.starts.as_deref()?;
+            let (numbers, lost) = match (dop, &s.list) {
+                (Some(numbers), _) => (vec![numbers; starts.len()], false),
+                (None, list) => {
+                    let list = list.as_ref()?;
+                    (list.iter().map(|s| s.numbers).collect(), list.iter().any(|s| s.cut_short))
+                }
+            };
+            Some((starts, numbers, lost))
+        });
+        if let Some((starts, numbers, lost)) = known {
+            let rules = [rules(footnotes, numbers.iter().map(|[n, _]| *n)), rules(endnotes, numbers.iter().map(|[_, n]| *n))];
             return Self { starts, rules, unread: [damaged || lost; 2] };
         }
         // The whole text is one section. The Dop's numbers need the sections only to restart.

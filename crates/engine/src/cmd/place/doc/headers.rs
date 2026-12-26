@@ -59,7 +59,7 @@ pub(super) fn append(
         return Ok(Some(Headers::default()));
     }
     // A property a section lost can be the one that gives its first page its own header and footer.
-    let sections = sections.map(|s| &s.list).filter(|list| list.iter().all(|s| !s.cut_short));
+    let sections = sections.and_then(|s| s.list.as_ref()).filter(|list| list.iter().all(|s| !s.cut_short));
     let Some(sections) = sections else { return Ok(None) };
     let Some(cps) = listed(table, len, sections.len(), fib, cmd) else { return Ok(None) };
     let end = cps.last().copied().unwrap_or_default();
