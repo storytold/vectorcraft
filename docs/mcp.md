@@ -3681,7 +3681,9 @@ name of the file its type was opened from when its family and style don't give t
 family and style, or the name of the face it is drawn in if its family name is non-ASCII. A character that neither
 encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
-names the Japanese settings left out of the text (mojikumi, kinsoku, burasagari, Proportional Metrics). Type with
+names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
+burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written as text, as binding punctuation and
+the repeat character (`Tg`); type written as outlines has no paragraph settings. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
@@ -4052,15 +4054,27 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
   an RGB one that carry the file's profile. The document is
-  not tagged with the image's profile. With `profileChoice` `assign`, which gives the document of an image file an RGB
-  profile, the RGB policy compares an RGB image's profile with the profile assigned, and `convert` converts the image
-  into it. `warnings` say whether the image's RGB or CMYK profile was left out, or which profile its colors were
-  converted into, and the document opens with unsaved changes when its image changed. When Color Settings change while
+  not tagged with the image's profile. The `profileChoice` of `document.open` is about the image of such a file
+  (`file.newFromTemplate` takes none, so a template's images follow the policies): `useEmbedded`, `convert` and
+  `discard` take the place of its model's policy for an image whose profile is not the working space
+  (`useEmbedded` keeps the profile of a CMYK image that is not a TIFF, and a warning says that its inks show through
+  the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
+  usable profile and give an RGB image that profile with its color numbers kept (inks show through the document's
+  CMYK profile, and a shape layer of a PSD or PSB file that comes in as a path keeps the color it was read with). A
+  choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
+  profile when the choice is about a missing one or the reverse, for one read into other colors than its
+  file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
+  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). `warnings` say whether the image's RGB
+  or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
+  changes when its image changed. When Color Settings change while
   the desktop app reads such a file, or a document tagged with a profile, for the user, the policies are applied again
   off the UI thread with the new settings before the document opens, and `file.cancelOpen` drops it. A document whose
-  profile question was answered stays as chosen, and an image whose inks were converted to RGB when it was read (below)
-  keeps those colors.
-  `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
+  profile question was answered stays as chosen, an image file whose question was answered keeps the answer (`convert`
+  goes into the new working space), and a file whose inks were converted to RGB when it was read (below) is decoded
+  again when the working CMYK space or the black point compensation those inks went through changed, or
+  opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
+  bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
+  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -4083,8 +4097,15 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the CMYK profile the file embeds or, without a usable one, the active color settings, whatever
-  `cmykPolicy` is. The images of an RGB PSD or PSB file, its layers included, follow the policies when they carry the
-  file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
+  `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
+  front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
+  embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
+  decoded again, or keeps the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule.
+  The CMYK bitmaps with
+  transparency of a CDR, FreeHand or Affinity drawing, and the 1-bit bitmaps of a CDR drawing that show a CMYK color,
+  are stored as RGB the same way when the drawing is opened, and through the document's settings when it is placed. An
+  Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
+  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
   or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
   image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
@@ -4116,13 +4137,16 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   app's File › Open asks before a document opens when the profile of its color mode is not the working space (use
   the embedded profile, convert the colors to the working space, or discard the profile); with `askMissingOpen` on,
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
-  profile). Each question starts on what the model's policy does, and Cancel leaves the file closed. Files opened
+  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model, and
+  a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
+  Each question starts on what the model's policy does, except that a missing profile starts on assigning the working
+  space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
   while it is open (another working space), OK asks the new question instead of opening. A document that had no
   question when it was read asks too when Color Settings change before it opens so that it has one and the policies
-  would change it. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
+  would change it, and an image file asks when it then has one. `document.open` never asks: `profileChoice` (`useEmbedded`, `convert`, `discard`; `leave`,
   `assignWorking`, `assign` with `assignProfile`) states the answer, else the policy applies. The reply's `profileChoice` names the choice given
-  for the document's question, not what it did: `convert` from a profile that is not available keeps the profile,
+  for the file's question, not what it did: `convert` from a profile that is not available keeps the profile,
   and a warning says the colors were not converted. Copy remembers the profiles the colors showed through (a
   document's assigned profile that was removed since counts as the working space it draws through); pasting them
   into a document with another RGB or CMYK profile keeps their numbers or converts them, as `profileMismatch` on the
@@ -12743,8 +12767,23 @@ an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
 changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". For a symbol instance that
-shows, the message is "Flatten Transparency: the symbol instances make too many objects". The objects the command
-flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+shows, the message is "Flatten Transparency: the symbol instances make too many objects".
+Visible type with inline graphics takes from the same limit, also in objects that the command then keeps, unless it is on
+a perspective plane or only clips. The objects of its graphics and the outlines of its letters both count. When they do
+not fit, the graphics count as instances of their symbols, which take from that limit too, so the command can fail with
+the message for symbol instances.
+When `textToOutlines` then outlines the type of the objects that the command keeps, type with inline graphics also has
+two limits of its own of 16,000,000 objects each: one for visible type, and one for hidden type, type at 0% opacity that
+draws nothing and, in EPS, PDF and print output, type outside the exported area. Except in that output, type that a
+clipping path around it hides by its bounding box takes from the second one too, unless a group or layer around the type
+has a fill or stroke of its own. Each counts the objects of the graphics and the outlines of the letters. Type in a
+clipping path that becomes only a region takes nothing from them. Past either
+limit, graphics become instances of their symbols. Type on a perspective plane that has a shape effect cannot use
+instances. Past the limit for visible type, visible type of that kind makes the command fail without changes: "Flatten
+Transparency: the inline graphics of type make too many objects". Past the other limit, and past either one in EPS, PDF
+and print output, type of that kind stays type, without an error.
+The objects the command
+flattens take from the shared limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
 paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
@@ -12833,7 +12872,11 @@ keeps its default. In `pattern.options` and `object.repeat.options`, omitting a 
 the pattern's or the repeat's current value, with two exceptions. A brick `tileType` in `pattern.options` with
 `brickOffset` omitted sets the offset to 0.5; a brick `gridType` in `object.repeat.options` with `brickOffset` omitted
 keeps each selected brick grid's own offset and gives any other grid 0.5. While `sizeTileToArt` is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
-and `height`, so a new `hSpacing` changes the tile's width. `pattern.options` rejects a supplied `width` or
+and `height`, so a new `hSpacing` changes the tile's width. The size of the art is that of its geometric bounds: paths
+without their strokes, the boxes of type and the frames of images. A symbol instance counts by its symbol's art, also in
+an envelope that draws that art past its own shape. Art too complex to measure that way is measured by the boxes of its
+symbols' art, and when that is too much work as well, an envelope counts by its shape. A side that is shorter than
+0.001 pt with the spacing added is 1 pt. `object.pattern.make` sizes the new tile the same way. `pattern.options` rejects a supplied `width` or
 `height` that is not a positive number, such as `"width": 0`, and changes nothing. With `proportional: true` (the
 Pattern Options panel passes its Constrain Width and Height Proportions link), a `width` changes the height in
 proportion and a `height` given alone changes the width; with both given, the width wins, as in `object.setBounds`.
@@ -13501,8 +13544,9 @@ The list must resolve to at least one paintable object. With `ids` omitted and `
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
 the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
-samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
-The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
+samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
+rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
+the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}
@@ -19093,8 +19137,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
-goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there. Without `at`, with or without `indices`, the first artboard laid out stays where it is, and the grid
+goes right and down from it: left and down with `order` `rightToLeft` in a grid or a row, and up with `bottomToTop`. A `spacing` below minus a column's width or a row's height reverses the step past that column or row, so the artboards past it go the other way. `at` is still the top-left of the cell in the grid's first row and column (with `rightToLeft`, the column where a full row ends; an incomplete row ends before it), which is then not always the top-left of the whole arrangement. With `indices`, the grid can overlap an artboard that is not listed. A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -19106,11 +19150,11 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the first selected artboard stays where it is).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
-artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
-corner and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
+artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the first artboard staying
+where it is without `at` and the rules for locked artboards and art on other artboards are VectorCraft's own. Object › Artboards ›
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
 
@@ -19447,7 +19491,8 @@ and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
-dark pixels before the document's color model and background are applied.
+dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
+uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
 When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
 they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
@@ -19458,6 +19503,18 @@ Transform), for type and
 images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
+On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
+image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
+list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
+listed after its last other geometry effect, such as Offset Path, come after the effects of its fills and strokes, so
+they move that image too, with the reference point they have on the object. The object's geometry effects up to that
+one apply first, to the art the image is made of. A fill or stroke without a moved image takes the object's Transform
+effects before its own. Each image can have up to 1,001 places, and the fills and strokes of one object share the
+4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
+outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
+each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
+has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
+image, a symbol instance, a group or a layer makes its image of the moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
@@ -19720,7 +19777,12 @@ An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same 
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
-are left out.
+are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
+adds no tab, and one that `\clvmrg` merges into the cell above it, which has the same edges, is blank. What such a cell
+holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
+numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
+cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
+cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
@@ -19761,8 +19823,12 @@ are separated by tabs and each row is a paragraph. Of cells merged into one, onl
 What such a cell holds is left out without a warning, its pictures, text boxes, tables and note references included, and
 its paragraphs don't count in lists. A complex field that begins or ends in one still does, so that the text after the
 field is placed. A cell that says it is merged but follows no merged cell, in its row or in the same
-grid columns of the row above, keeps its text. A paragraph in a list, or in a style that puts it in one, takes the
-list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
+grid columns of the row above, keeps its text. A cell deleted with Track Changes gives no text and adds no tab. When it
+is the first of the cells merged into one, the next one in its row gives its own text, and a cell of the row below is
+merged with that one only if it takes the same grid columns, so it can give its own text too. A deleted cell in a later
+row doesn't end the merged cells when all the cells merged across there take the same columns as the ones above them:
+the ones that are left are one blank cell, or none if all are deleted. A paragraph in a list, or in a style that puts it in one,
+takes the list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
 where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
 otherwise, and when the number is from 1 to 999,999,999; every other marker, such as `1)`, `2.1` or `0.`, and one
@@ -19982,6 +20048,18 @@ and those in field instructions counted) or runs of
 placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
+Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left
+adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
+text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
+that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
+them than its table properties define or whose definitions are damaged, of the rows of tables nested more than 64 deep,
+and of the rows after 64 MiB of the paragraph, row and cell marks' properties. When a row's
+definitions start some sets of cells merged across with the `horzMerge` value 1 and others with 2 or 3, they merge no
+cells across, so these keep their text; the cells that they merge down are still blank.
+A deleted cell changes which cells are merged as in a `.docx` document: when it is
+the first of them, the next one in its row gives its own text, and the row below can give its own too, but in a later row
+it doesn't end the merged cells when all the cells merged across there have the same edges as the ones above them. The
+ones that are left are one blank cell, or none if all are deleted.
 `file.place` answers `format: "doc"`.
 
 ## PDF presets
@@ -21921,11 +21999,20 @@ Patterns off, the copies are one solid. One Transform makes at most 64 such soli
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
 an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
-paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
-stroke, a freeform gradient on art that one of these effects moves, on type that any effect reshapes before the 3D
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on.
+A contour gradient and a gradient along or across a stroke follow the outline of the art as the effects before the 3D
+effect leave it, so each copy of a Transform effect with one is a solid of its own, within the same limits. The texture
+shows the gradient as it is drawn on that flat art. On art that a clipping path cuts, they follow the outline of the
+whole art. They are exported in one color when an effect other than a move, a turn or an even scale reshapes art after a
+clipping path cuts it, for a contour gradient on the characters of stretched or sheared type, and when the outline of a
+contour gradient is too complex to draw. The outlines that these gradients follow take at most 262,144 straight lines in
+one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
+counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
+profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
+exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
 stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
-exported in one color, the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
@@ -22900,6 +22987,23 @@ of all of the object. These limits are VectorCraft's own. The box that the membe
 so it can leave less room for text around it and more room for text inside it with Invert Wrap.
 For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
+The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
+to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
+outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
+instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
+the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
+objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
+its text wrap and the instance's is dropped. When a raster effect other than a drop shadow or outer glow (a blur, feather
+or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
+with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
+whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
+a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
+or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
+object and leaves those of the image. These rules are VectorCraft's own.
+
 ### Vertical alignment
 
 `text.areaOptions {verticalAlign: top|center|bottom|justify}` (Area Type Options › Align) places the lines of each
@@ -23589,13 +23693,17 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
-  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
-  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
+  Type tagged with a region reads that region's pack first (`de-AT` reads `de-at`). A word with a letter that its
+  patterns don't have goes on to the pack without the region, which keeps the script of the tag (`sv-FI` reads `sv`
+  next, and `sr-Latn-RS` reads `sr-latn`, not `sr`). In German, Polish, Portuguese, Italian, Croatian, Czech,
+  Indonesian, Turkish, Bulgarian and Russian it goes on to the pack for the language alone, whatever script the tag
+  names (`de-Latn-AT` reads `de` after `de-latn-at`). When no installed pack has its letters, or none has patterns,
+  VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
+  and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
   Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
   no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
-  first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
+  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
   selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
   An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo
