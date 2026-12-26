@@ -177,12 +177,27 @@ fn a_preview_keeps_referenced_dwg_conversions_only_within_its_budget() {
     let path = dir.write("host.dxf", &host("plan.dwg"));
     let bytes = std::fs::read(&path).unwrap();
     let o = vectorcraft_cad::ImportOptions::default();
-    let (all, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), usize::MAX).unwrap();
+    let (all, held, refused) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), usize::MAX).unwrap();
+    assert_eq!(refused, None);
     assert_eq!(held.len(), 1, "a conversion within the budget is kept");
     assert_eq!(all.document.symbols.len(), 1);
-    let (none, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), 0).unwrap();
+    let (none, held, _) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), 0).unwrap();
     assert!(held.is_empty(), "a conversion past the budget isn't kept");
     assert_eq!(none.document.symbols.len(), 1, "the referenced drawing still comes in");
+    // At a scale the canvas can't hold, a preview shows the drawing fitted, with its references.
+    let too_large = vectorcraft_cad::ImportOptions { scale: Some(1e-6), ..o.clone() };
+    let why = dxfimport::import_drawing(&bytes, &too_large, Some(&path)).unwrap_err();
+    let (shown, held, refused) = dxfimport::import_drawing_held_within(&bytes, &too_large, Some(&path), usize::MAX).unwrap();
+    assert_eq!(refused, Some(why), "the preview says why an import refuses the scale");
+    let fitted = dxfimport::import_drawing(&bytes, &vectorcraft_cad::ImportOptions { fit: true, ..o.clone() }, Some(&path)).unwrap();
+    assert_eq!(shown.document.artboards[0].rect, fitted.document.artboards[0].rect);
+    assert_eq!(shown.read_xrefs, fitted.read_xrefs);
+    assert_eq!((shown.document.symbols.len(), held.len()), (1, 1), "the reference comes in and its one conversion is kept");
+
+    let missing = vectorcraft_cad::ImportOptions { layout: Some("Missing".into()), ..o };
+    let why = dxfimport::import_drawing(&bytes, &missing, Some(&path)).unwrap_err();
+    assert!(why.contains("no layout `Missing`"), "{why}");
+    assert_eq!(dxfimport::import_drawing_held_within(&bytes, &missing, Some(&path), usize::MAX).err(), Some(why));
 }
 
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
@@ -209,11 +224,11 @@ fn a_dwg_referenced_twice_is_charged_once_against_the_budget() {
     let path = dir.write("host.dxf", &dxf(&blocks, &entities));
     let bytes = std::fs::read(&path).unwrap();
     let o = vectorcraft_cad::ImportOptions::default();
-    let (_, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), usize::MAX).unwrap();
+    let (_, held, _) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), usize::MAX).unwrap();
     let sizes: Vec<usize> = held.iter().map(vectorcraft_cad::dwg::Held::dxf_len).collect();
     let (big_len, small_len) = (sizes.iter().copied().max().unwrap(), sizes.iter().copied().min().unwrap());
     assert!(big_len > small_len, "{sizes:?}");
-    let (_, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), big_len + small_len).unwrap();
+    let (_, held, _) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), big_len + small_len).unwrap();
     let kept: Vec<usize> = held.iter().map(vectorcraft_cad::dwg::Held::dxf_len).collect();
     assert!(kept.contains(&big_len) && kept.contains(&small_len), "both drawings fit when the shared one is charged once: {kept:?}");
 }
