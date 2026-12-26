@@ -37,7 +37,7 @@ use super::super::textstyles::same_def;
 use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
-use super::super::{EngineError, Result, bad, unique_name};
+use super::super::{EngineError, Result, Session, bad, unique_name};
 use super::Clipboard;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
@@ -424,6 +424,13 @@ pub(super) struct Used {
 type PlateMapping = (BTreeMap<String, String>, BTreeSet<String>);
 
 impl Used {
+    /// The usable composite fonts whose families this art names.
+    fn composite_fonts_from(&self, src: &Document) -> Vec<CompositeFont> {
+        let usable = CompositeFont::usable(&src.composite_fonts);
+        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
+        fonts.iter().filter(|f| self.families.contains(&f.name.to_lowercase())).cloned().collect()
+    }
+
     fn of<'a>(defs: &Defs<'a>, nodes: impl IntoIterator<Item = &'a Node>) -> Self {
         let mut used = Used::default();
         used.follow(defs, nodes.into_iter().map(Source::Node).collect());
@@ -1565,11 +1572,13 @@ impl Imported {
 }
 
 impl Clipboard {
-    /// `nodes` (from `src`) and the resources of `src` they use.
+    /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
+    /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
+    /// `src` keeps the name.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Self::with_used(src, &used, &library, nodes)
+        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named
@@ -1594,9 +1603,6 @@ impl Clipboard {
             (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
             _ => vec![],
         };
-        // Those the document can use, as its type draws in them.
-        let usable = CompositeFont::usable(&src.composite_fonts);
-        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
         let mut frames = std::collections::HashSet::new();
         if !src.text_threads.is_empty() {
             for node in &nodes {
@@ -1620,7 +1626,7 @@ impl Clipboard {
             normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
         }
         Self {
-            composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
+            composite_fonts: used.composite_fonts_from(src),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
             symbol_options: src
@@ -1644,6 +1650,14 @@ impl Clipboard {
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
+        }
+    }
+
+    /// Select the source composite fonts used by the clipboard's current art and resources.
+    pub(crate) fn refresh_composite_fonts_from(&mut self, src: &Document) {
+        if !src.composite_fonts.is_empty() {
+            let used = Used::of(&self.defs(&self.graph_designs), &self.nodes);
+            self.composite_fonts = used.composite_fonts_from(src);
         }
     }
 

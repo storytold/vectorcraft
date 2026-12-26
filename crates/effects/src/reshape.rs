@@ -11698,6 +11698,7 @@ mod row_effect_transfer_tests {
         let (whole, complete) = run();
         assert!(complete);
         let (before, after) = (was.children().unwrap(), whole.children().unwrap());
+        assert_eq!((before.len(), after.len()), (2, 2));
         assert!(before.iter().zip(after).all(|(a, b)| a.kind != b.kind && a.appearance != b.appearance), "the images and their shadows grow");
         let one = placing_work(&before[0]) as u64;
         let limited = |steps: u64| vectorcraft_three_d::within_geometry_work(steps, run);
