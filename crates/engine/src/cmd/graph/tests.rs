@@ -4838,8 +4838,8 @@ fn a_gradient_fitted_to_each_mark_stays_fitted_after_an_edit_on_a_turned_graph()
 }
 
 /// A gradient without a placement given to a mark of a rotated or sheared graph is kept without one, also after a stop
-/// gets another color: drawn again, each mark has it fitted to its own box along the graph's axes, and it runs the same way
-/// on the page. A freeform one keeps no points.
+/// gets another color: drawn again, each mark has it fitted to its own box along the graph's axes, and a linear one runs the
+/// same way on the page. A freeform one keeps no points until one of them is edited.
 #[test]
 fn an_unplaced_gradient_given_to_a_mark_of_a_turned_graph_is_fitted_to_each_mark() {
     use vectorcraft_color::GradientGeom;
@@ -4903,6 +4903,9 @@ fn an_unplaced_gradient_given_to_a_mark_of_a_turned_graph_is_fitted_to_each_mark
         s.execute("stroke.set", &json!({"ids": [mark.id.0], "weight": 6})).unwrap();
         assert_eq!(spec(&s, id).series_paints[0].stroke_width, Some(6.0), "{command}");
         keeps_no_points(&s, "weight changed");
+        s.execute("paint.freeform.setPoint", &json!({"ids": [mark.id.0], "stroke": true, "index": 1, "color": "#00ff00"})).unwrap();
+        let Some(Paint::Gradient(g)) = spec(&s, id).series_paints[0].stroke.clone() else { panic!("{command}: no gradient is kept") };
+        assert!(g.has_freeform_points(), "{command}: an edited point is kept: {g:?}");
     }
 }
 

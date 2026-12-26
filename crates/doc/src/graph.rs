@@ -771,7 +771,8 @@ impl GraphSpec {
         let (sin, cos) = (-self.angle.to_radians()).sin_cos();
         let (slide, drop) = (down.x * cos + down.y * sin, down.y * cos - down.x * sin);
         // An x axis no longer than this has no direction, and [`crate::orient::transformed_angle`] keeps the angle.
-        if along.hypot() > 1e-12 && drop.abs() > 1e-9 * down.hypot() {
+        // A transform with no area flattens the graph also where the rounded angle leaves the y axis a little beside it.
+        if a.determinant() != 0.0 && along.hypot() > 1e-12 && drop.abs() > 1e-9 * down.hypot() {
             let shear = slide / drop;
             self.shear = if shear.abs() <= EPS_SHEAR { 0.0 } else { shear };
         }
@@ -1126,6 +1127,9 @@ mod tests {
         let mut square = GraphSpec::default();
         square.transform_axes(Affine::new([0.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
         assert_eq!((square.angle, square.shear), (0.0, 0.0), "flattened to a line across the axes");
+        // Both axes land on one line, which is too close to the x axis for the angle to turn to it.
+        square.transform_axes(Affine::new([1.0, 1e-8, 1.0, 1e-8, 0.0, 0.0]));
+        assert_eq!(square.shear, 0.0, "flattened to a line along the x axis");
         g.transform_axes(slant.inverse());
         assert_eq!(g.shear, 0.0);
         assert!((g.angle - 0.3_f64.to_degrees()).abs() < 1e-6, "{g:?}");

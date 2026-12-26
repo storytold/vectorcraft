@@ -322,8 +322,8 @@ fn along_axes<'a>(doc: &Document, graph: NodeId, node: &'a Node) -> Cow<'a, Node
 }
 
 /// Take back the placement [`along_axes`] gave `paint` when the mark shows it fitted to its box on the page (`on_page`),
-/// so the series fits it to each mark's own box. `to_frame` ([`to_axes`]) turns its angle, so it runs the same way on the
-/// page when the graph is drawn again.
+/// so the series fits it to each mark's own box. `to_frame` ([`to_axes`]) turns its angle, so a linear one runs the same way
+/// on the page when the graph is drawn again.
 fn keep_fitted(paint: &mut Paint, on_page: &Paint, to_frame: Affine) {
     let (Paint::Gradient(paint), Paint::Gradient(on_page)) = (paint, on_page) else { return };
     // Freeform points of its own are positioned, and move with the mark.
