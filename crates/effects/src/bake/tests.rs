@@ -3361,6 +3361,75 @@ fn a_lower_baked_limit_recovers_a_file_even_when_a_repeat_cannot_fit() {
     assert_eq!(crate::files_shown_unbaked(), before + 1);
 }
 
+/// When the limit refuses art once in every try, the try that leaves out only the Repeater of a file is
+/// kept over the one that leaves out the whole file.
+#[test]
+fn a_file_keeps_the_art_beside_its_repeater_when_neither_fits() {
+    use vectorcraft_doc::live::{Hooks, counting_left_out, expand_deep_hooks, generation_refusals, with_generation_budget};
+    use vectorcraft_doc::placed_document::SourceArt;
+
+    let own = Node::group(NodeId(0), vec![Arc::new(squares(3.0, 1)), Arc::new(grid(squares(5.0, 2)))]);
+    let files = BakedFiles::new("repeater-beside-art", vec![(own, 30)]);
+    let NodeKind::Repeat(repeat) = &files.host.kind else { panic!("expected a Grid Repeat") };
+    let placed = &repeat.repeated()[0].children().unwrap()[0];
+    // The file takes 32 objects baked. As the file has it, it takes at most 10, and its Repeat at
+    // least the 18 squares of its copies.
+    let room = 12;
+    let tried = |limit: Option<usize>| {
+        let _source = limit.map(SourceArt::past);
+        let before = generation_refusals();
+        let expand = || expand_deep_hooks(placed, Hooks { symbols: Some(&files.doc), ..Hooks::default() });
+        let (_, left_out) = with_generation_budget(room, || counting_left_out(expand));
+        (generation_refusals().wrapping_sub(before), left_out)
+    };
+    let (baked, own) = (tried(None), tried(Some(0)));
+    assert_eq!((baked.0, own.0), (1, 1), "each try has one refusal");
+    // The Repeat, the group in it and its two squares.
+    assert_eq!(own.1, 4);
+    assert!(baked.1 > own.1, "the whole file is {} objects", baked.1);
+
+    let before = crate::files_shown_unbaked();
+    let art = with_generation_budget(room, || crate::expand_live_deep(Some(&files.doc), placed));
+    assert_eq!([3.0, 5.0, 20.0].map(|side| paths_as_wide_as(&art, side)), [1, 0, 0]);
+    assert_eq!(crate::files_shown_unbaked(), before + 1);
+}
+
+/// What the limit leaves out of a placed file counts as the file has it, baked or not, with the files
+/// placed in it.
+#[test]
+fn a_placed_file_that_is_left_out_counts_with_the_files_in_it() {
+    use vectorcraft_doc::live::{Hooks, counting_left_out, expand_deep_hooks, with_generation_budget};
+
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    let mut file = Document::new(100.0, 100.0);
+    let nested = placed_in(&mut file, "counted-inner", 950, Affine::IDENTITY, (Document::new(100.0, 100.0), squares(5.0, 3)));
+    // Mounting the outer file reads the inner one again, under this name.
+    let NodeKind::PlacedDocument(p) = &nested.kind else { panic!("a placed document") };
+    let mounted = PlacedDocument { key: "placed:counted-outer/counted-inner".into(), ..(**p).clone() };
+    let read = (Document::new(100.0, 100.0), squares(5.0, 3), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&mounted, file.images["counted-inner"].bytes.clone(), read);
+    let n = placed_in(&mut d, "counted-outer", 701, Affine::IDENTITY, (file, nested));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    let mut doc = d.with_placed_art().into_owned();
+    let left_out = |doc: &Document, n: &Node| {
+        let hooks = Hooks { symbols: Some(doc), ..Hooks::default() };
+        counting_left_out(|| with_generation_budget(0, || expand_deep_hooks(n, hooks))).1
+    };
+    // The placed document, the group of its file, the placed document in it, and there a group with
+    // three squares.
+    assert_eq!(left_out(&doc, &n), 7);
+    let both = Node::group(NodeId(810), vec![Arc::new(n.clone()), Arc::new(n.clone())]);
+    assert_eq!(left_out(&doc, &both), 14, "each copy counts");
+    let square = Node::path(NodeId(811), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let clip = Node::new(NodeId(812), NodeKind::Group { children: vec![Arc::new(n.clone()), Arc::new(square)], clip: true });
+    assert_eq!(left_out(&doc, &clip), 1, "a clipping path is the frame alone");
+    // The Repeat, and in it the clip group, the frame and the square.
+    assert_eq!(left_out(&doc, &grid(clip)), 4, "in an object that is left out too");
+    doc.bake_placed_art("counted-outer", squares(20.0, 50));
+    assert_eq!(left_out(&doc, &n), 7, "baked");
+}
+
 /// A file whose own art makes more objects than its baked art keeps the baked art when that fits,
 /// although the art would not fit with fewer files baked.
 #[test]

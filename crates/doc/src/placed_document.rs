@@ -20,7 +20,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -1450,6 +1450,38 @@ pub fn largest_baked_use<T>(run: impl FnOnce() -> T) -> (T, Option<usize>) {
 
     let _scope = Scope(LARGEST_BAKED_USE.replace(Some(None)));
     (run(), LARGEST_BAKED_USE.get().flatten())
+}
+
+/// How many objects `n`, shown by `doc`, holds: itself, the art of opacity masks, and for each placed
+/// document also what the art of its file holds, as the file has it. In a clipping path (`clipping`: `n`
+/// is one, or in one) a placed document is its frame alone. `files` keeps the counts of the files by
+/// their keys.
+pub(crate) fn held_objects(n: &Node, doc: Option<&Document>, clipping: bool, files: &mut HashMap<String, u64>) -> u64 {
+    /// `names`: what the keys of the placed documents in `n` start with in `doc`.
+    fn held(n: &Node, doc: Option<&Document>, names: &str, clipping: bool, files: &mut HashMap<String, u64>) -> u64 {
+        let mut count = 1u64;
+        if let Some(m) = &n.extras().mask {
+            count = count.saturating_add(held(&m.art, doc, names, false, files));
+        }
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && !clipping
+        {
+            let key = format!("{names}{}", p.key);
+            let in_file = files.get(&key).copied().unwrap_or_else(|| {
+                let shown = PlacedDocument { key, ..(**p).clone() };
+                let made = shown.art_read(doc).0.map_or(0, |read| held(&read.art, doc, &prefix(&shown.key), false, files));
+                files.insert(shown.key, made);
+                made
+            });
+            count = count.saturating_add(in_file);
+        }
+        let clips = n.clips();
+        for (index, c) in n.children().into_iter().flatten().enumerate() {
+            count = count.saturating_add(held(c, doc, names, clipping || (clips && index == 0), files));
+        }
+        count
+    }
+    held(n, doc, "", clipping, files)
 }
 
 /// `p`'s file as read already (else its preview's), without reading it.

@@ -229,10 +229,11 @@ pub(crate) const MAX_BAKED_LIMITS: usize = 8;
 
 /// Expand as is, then try lower limits by dropping the largest baked art used each time.
 /// Stop lowering the limit when no baked art was used. If the last limit still used baked art,
-/// try all source art. Keep the first result that fits without refusals, or the first result if
-/// it used no baked art. Otherwise prefer results that fit, then fewer refusals, then the earliest
-/// attempt. Expand again with the winning limit. Only the kept result spends the budget and reports
-/// warnings. With nothing left in the budget at the start, expand only once.
+/// try all source art. Keep the first result that fits and leaves nothing out, or the first result if
+/// it used no baked art. Otherwise prefer results that fit, then those that leave out fewer objects
+/// ([`live::counting_left_out`]), then the earliest attempt. Expand again with the winning limit.
+/// Only the kept result spends the budget and reports warnings. With nothing left in the budget at
+/// the start, expand only once.
 pub(crate) fn files_that_fit<T>(expand: impl Fn() -> T, fits: impl Fn(&T) -> bool) -> T {
     if live::generation_left() == Some(0) {
         return expand();
@@ -242,10 +243,8 @@ pub(crate) fn files_that_fit<T>(expand: impl Fn() -> T, fits: impl Fn(&T) -> boo
     for i in 0..=MAX_BAKED_LIMITS + 1 {
         let _source = if i > MAX_BAKED_LIMITS { Some(SourceArt::show()) } else { limit.map(SourceArt::past) };
         let attempt = undoing(|| {
-            let refusals = live::generation_refusals();
-            let (art, largest) = largest_baked_use(&expand);
-            let refused = live::generation_refusals().wrapping_sub(refusals);
-            let score = (!fits(&art), refused);
+            let ((art, largest), left_out) = live::counting_left_out(|| largest_baked_use(&expand));
+            let score = (!fits(&art), left_out);
             if score == (false, 0) || (i == 0 && largest.is_none()) { Ok(art) } else { Err((largest, score)) }
         });
         match attempt {
@@ -280,7 +279,7 @@ pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
 
 /// [`expand_live`] for a writer that takes at most `most` objects of the art, with how many it has.
 /// Try less baked art when needed, starting with the largest files. Prefer results within `most`,
-/// then fewer refusals, then the earliest attempt.
+/// then those that leave out fewer objects, then the earliest attempt.
 pub fn expand_live_counted(doc: &Document, n: &Node, most: u64) -> (Vec<Node>, u64) {
     let expand = || {
         let art = with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_live_hooks(n, h));

@@ -13223,7 +13223,8 @@ placed document is left out. In both cases a warning says that the placed artwor
 and every expansion of a Repeat, blend, envelope or placed document into its art, may also make 4,000,000 objects. If the art
 does not fit, the placed files with the most objects once distorted are written with the art as they hold it until the rest fits. When
 eight such tries are not enough, all of them are. When nothing fits, the export writes the try in which the limit leaves
-out the fewest pieces of art, and the earlier one, with more distortion, where that is equal. `warnings` says when a Repeater was written without its distortion.
+out the fewest objects, and the earlier one, with more distortion, where that is equal. A placed document that is left out
+counts with the art its file holds, without the copies that a Repeater or distortion in it makes. `warnings` says when a Repeater was written without its distortion.
 When a file whose art holds a distorted Repeater is placed in another placed file, the distances of effects such as Roughen
 in it do not follow the Transform effects around it. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
