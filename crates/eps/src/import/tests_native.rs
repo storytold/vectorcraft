@@ -2370,10 +2370,10 @@ fn type_in_a_large_canvas_symbol_is_made_at_the_arts_scale() {
 }
 
 /// Type in a symbol that the large canvas scale takes past the coordinates or the longest gutter a
-/// document has leaves the file's layers unread. The same type is read where the data is at its own
-/// size.
+/// document has leaves out the symbol, the symbols that show it and their hidden instances, with
+/// notes. The same type is read where the data is at its own size.
 #[test]
-fn type_in_a_large_canvas_symbol_past_the_ranges_is_not_read() {
+fn a_large_canvas_symbol_with_type_past_the_ranges_leaves_out_its_hidden_instances() {
     let spare = layer("Spare", false, "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
     let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10)) + &spare;
     for (from, to) in [("1 0 0 1 5 12 ]", "1 0 0 1 800000 12 ]"), ("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>")] {
@@ -2382,8 +2382,51 @@ fn type_in_a_large_canvas_symbol_past_the_ranges_is_not_read() {
         assert_ne!(text, plain, "{to}");
         let (d, notes) = crate::ai_alone(&private(&native_with_text(&body, &text))).unwrap();
         assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{to}: {notes:?}");
-        let e = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).err().unwrap_or_default();
-        assert!(e.contains("large canvas scale"), "{to}: {e}");
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).unwrap();
+        assert_eq!(names(&d), ["Back", "Spare"], "{to}: {notes:?}");
+        assert_eq!(symbol_names(&d), ["Dot"], "{to}: {notes:?}");
+        assert_eq!(kinds(&d.layers[1]), Vec::<&str>::new(), "{to}: {notes:?}");
+        assert!(notes.iter().any(|n| n == "symbols that couldn't be read were left out"), "{to}: {notes:?}");
+        assert!(notes.iter().any(|n| n == "hidden layers have art this can't read (symbols), left out of them"), "{to}: {notes:?}");
+    }
+}
+
+/// In an EPS, an instance that shows a large canvas symbol whose type isn't made, because it is past
+/// the ranges or the text document doesn't have its story, comes in as the page's art, on its own and
+/// in a group. A hidden one is left out with a note. Without a page the file isn't read when one shows.
+#[test]
+fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art() {
+    // 10 art units for the page's 100 points. Tag's square is 4 units across, so the instance about
+    // (5, 5) draws in the page's 30 30 70 70.
+    let instance = "/SymbolInstance :\n(Tag) /SymbolRef ,\n1 0 0 -1 5 5 /RTransformMatrix\n;\n9 () XW\n";
+    let back = layer("Back", true, "0 0 1 0 k\n1 1 m\n1.4 1 L\n1.4 1.4 L\n1 1.4 L\nf");
+    let page = format!("{} 0 1 1 0 setcmykcolor 30 30 moveto 70 30 lineto 70 70 lineto 30 70 lineto closepath fill", page_square(10, 10));
+    let file = |defs: &str, layers: &str, text: &str| {
+        native_with_text(&format!("{defs}{layers}"), text)
+            .replace("0 0 100 100", "0 0 10 10")
+            .replace("%AI3_TemplateBox: 50 50 50 50\n", "%AI3_TemplateBox: 5 5 5 5\n%AI24_LargeCanvasScale: 10\n")
+    };
+    let (defs, plain) = (typed_symbol_defs(), symbol_text_document(false));
+    let wide = plain.replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>", 1);
+    let no_story = defs.replacen("\n0 /StoryIndex", "\n9 /StoryIndex", 1);
+    assert!(wide != plain && no_story != defs);
+    for (what, defs, text) in [("past the ranges", &defs, &wide), ("no story", &no_story, &plain)] {
+        for (how, body) in [("alone", instance.to_string()), ("in a group", os1_group(instance))] {
+            let what = format!("{what}, {how}");
+            let art = file(defs, &(back.clone() + &layer("Sign", true, &body) + &layer("Spare", false, instance)), text);
+            let r = import(&eps(&page, &art)).unwrap();
+            let d = &r.document;
+            assert_eq!(names(d), ["Back", "Sign", "Spare"], "{what}: {:?}", r.warnings);
+            assert_eq!(symbol_names(d), ["Dot"], "{what}: {:?}", r.warnings);
+            assert_eq!([1, 2].map(|i| kinds(&d.layers[i])), [vec!["group[1]"], vec![]], "{what}: {:?}", r.warnings);
+            let b = d.layers[1].children().unwrap()[0].visual_bounds().unwrap();
+            assert!([b.x0 - 30.0, b.y0 - 30.0, b.x1 - 70.0, b.y1 - 70.0].iter().map(|v| v.abs()).fold(0.0, f64::max) < 1e-3, "{what}: {b:?}");
+            for note in ["symbols (1): they came in as the page's art", "hidden layers have art this can't read (symbols)"] {
+                assert!(r.warnings.iter().any(|w| w.contains(note)), "{what}: {note}: {:?}", r.warnings);
+            }
+            let e = crate::ai_alone(&private(&art)).err().unwrap_or_default();
+            assert!(e.contains("it has symbols, which VectorCraft doesn't read"), "{what}: {e}");
+        }
     }
 }
 

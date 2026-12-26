@@ -9,8 +9,8 @@ use super::slots::{
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSpace, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type,
-    take_symbol_type, without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSpace, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_aside,
+    symbols_hold_type, take_symbol_type, without_instance_type,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -529,8 +529,8 @@ pub(super) fn build_weighing(
         bbox,
         artboard,
         template,
-        hidden_unread,
-        unread,
+        mut hidden_unread,
+        mut unread,
         unread_elsewhere,
         slot_names,
         slot_frames,
@@ -721,7 +721,8 @@ pub(super) fn build_weighing(
     let mut read = StoryReads::of(texts);
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
+    let aside = symbols_aside(symbol_scale, &envelopes_drawn, typed_blends.own_art(&doc));
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } = take_symbol_type(
         &mut doc,
         &mut read,
         SymbolSpace { frames: &slot_frames, template: center, scale: symbol_scale },
@@ -730,6 +731,7 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    left_out.mark(&mut unread, &mut hidden_unread, &aside)?;
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).

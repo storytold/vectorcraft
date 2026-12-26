@@ -5110,6 +5110,26 @@ mod tests {
         assert!(!blank.clamped_lengths_fit(0, at), "blank area frame");
     }
 
+    /// An area's gutters and first baseline minimum fit up to 10,000 points at the art's scale.
+    #[test]
+    fn area_lengths_fit_up_to_their_limit() {
+        type Set = fn(&mut AreaFrame, f64);
+        let sets: [(&str, Set); 3] = [
+            ("row gutter", |o, v| o.row_gutter = Some(v)),
+            ("column gutter", |o, v| o.column_gutter = Some(v)),
+            ("first baseline", |o, v| o.first_baseline = Some((vectorcraft_doc::FirstBaseline::Fixed, v))),
+        ];
+        let mut s = story("Type\r", &[0.0], &Para::default());
+        for (what, set) in sets {
+            for (length, fits) in [(1000.0, true), (1001.0, false)] {
+                let mut options = AreaFrame::default();
+                set(&mut options, length);
+                s.frames = vec![FrameKind::Area(vec![], options, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])];
+                assert_eq!(s.clamped_lengths_fit(0, Affine::scale(10.0)), fits, "{what} {length}");
+            }
+        }
+    }
+
     /// A layout of glyphs `advances` wide round a circle of radius `radius` (y down), from its left,
     /// outside it (their feet towards its centre) or inside it, the length of the circle between
     /// their centres `fraction` of their advances' mean.
