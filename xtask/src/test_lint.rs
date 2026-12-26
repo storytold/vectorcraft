@@ -171,6 +171,8 @@
 //!   not fit ([`value_skip`]).
 //! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
 //!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
+//!   a mix of two others ([`exact_rounding`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
@@ -277,6 +279,7 @@ mod dropped_frame;
 mod dropped_parse;
 mod effect_params;
 mod empty_maximum;
+mod exact_rounding;
 mod export_date;
 mod fill_presence;
 mod fitted_bounds;
@@ -399,6 +402,7 @@ pub enum Rule {
     RenderOrigin,
     ValueSkip,
     FittedBounds,
+    ExactRounding,
     CacheKey,
     UnlistedParam,
     SessionFonts,
@@ -469,6 +473,7 @@ impl Rule {
         Rule::RenderOrigin,
         Rule::ValueSkip,
         Rule::FittedBounds,
+        Rule::ExactRounding,
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::SessionFonts,
@@ -539,6 +544,7 @@ impl Rule {
             Rule::RenderOrigin => "render-origin",
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
+            Rule::ExactRounding => "exact-rounding",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
@@ -643,6 +649,9 @@ impl Rule {
             }
             Rule::FittedBounds => {
                 "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::ExactRounding => {
+                "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
             }
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
@@ -3217,6 +3226,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(render_origin::hits(&file));
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
+    hits.extend(exact_rounding::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
