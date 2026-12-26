@@ -11,6 +11,7 @@ pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
 mod font_audit;
+pub mod font_auto_kern;
 pub mod font_collection;
 mod font_components;
 mod font_design;
@@ -392,8 +393,9 @@ pub struct Session {
     /// ([`Session::hand_in_checked_plugin`]), the newest last.
     plugin_checked: Vec<cmd::plugin::Checked>,
     /// The run of a filter that calls commands that holds the documents while the web build's
-    /// plug-in worker runs it ([`cmd::plugin::FilterRun::begin_calls`]).
-    plugin_calling: Option<cmd::plugin::Calling>,
+    /// plug-in worker runs it ([`cmd::plugin::FilterRun::begin_calls`]). Boxed, as
+    /// `held_interaction` is.
+    plugin_calling: Option<Box<cmd::plugin::Calling>>,
     /// What a person approved for the next `plugin.install` ([`Session::approve_plugin_install`]);
     /// that install spends it, whatever it does.
     plugin_install_approval: Option<cmd::plugin::InstallApproval>,
@@ -619,8 +621,8 @@ pub struct Session {
     /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).
     settled_warnings: Option<Vec<String>>,
     /// The interaction a command from outside the tool set aside while it runs
-    /// ([`Session::outside_interaction`]).
-    held_interaction: Option<HeldInteraction>,
+    /// ([`Session::outside_interaction`]). Boxed: it is large, and a session can lie on the stack.
+    held_interaction: Option<Box<HeldInteraction>>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
     /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
@@ -757,9 +759,9 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 
 #[cfg(test)]
 use tests::{
-    adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
-    links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
-    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
+    adjust as tests_adjust, colormgmt as tests_colormgmt, large_edits as tests_large_edits, links as tests_links, linkspanel as tests_linkspanel,
+    menucmds as tests_menucmds, outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport,
+    typeclip as tests_typeclip,
 };
 
 mod command_sets;
