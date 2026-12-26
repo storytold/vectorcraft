@@ -17585,8 +17585,9 @@ Presentation Mode or under a dialog either.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. `prefs.set` with either, also to the value it has,
-gives every open document the grid of both. The Preferences window does so only when it changes one of the values,
-so a reset that leaves both at their defaults does not. Until then a VectorCraft document keeps the grid it was saved with.
+gives every open document the grid of both. The Preferences window, `prefs.reset` and `prefs.import` do so only when
+they change one of the values, so a reset of everything or of Guides & Grid leaves the documents' grids alone only when
+both values were already at their defaults. Until then a VectorCraft document keeps the grid it was saved with.
 **Snap Keyboard Nudges to Grid** (`snapKeyboardNudgesToGrid`, off by default) makes plain arrow keys step to
 the next gridline when Snap to Grid is on. Whole artwork uses the Transform panel's reference point,
 and selected anchors use the center of their bounds. An arrow moves only along its indicated axis.
