@@ -15,7 +15,7 @@ use super::{
 use crate::import::ai::envelope::{DashedLook, WarpedLook};
 use crate::import::ai::masked_type::put_looks_in;
 use craft_geom::SubPath;
-use kurbo::Point;
+use kurbo::{Point, Rect};
 use vectorcraft_doc::{Appearance, Knockout, ObjectAttributes, OpacityMask, ShapeMode, TextKind, TextObject, TextWrap, VariableKind};
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
@@ -1154,7 +1154,9 @@ impl<'a> Reader<'a> {
     /// Under the even-odd rule a point is in the clip when it is inside an odd number of the parts. Under the nonzero
     /// winding number rule the letters together wind once, in the direction of PostScript outlines as the first text object
     /// is placed, and each subpath winds once in the direction of its area, or with the letters where that is 0. These
-    /// windings are VectorCraft's own rule: the file has no outlines of the type.
+    /// windings are VectorCraft's own rule: the file has no outlines of the type. Linked type with both
+    /// mirrored and other frames can't clip under this rule where the bounds of the paths together overlap a frame that winds
+    /// against that direction.
     fn type_shape(&mut self, kids: &[Node], clips: &[usize]) -> Option<TypeShape> {
         if kids.iter().any(|k| self.masked_parts.contains_key(&k.id) || (self.looks.contains(&k.id) && paints_apart(k)))
             || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Compound))
@@ -1192,6 +1194,9 @@ impl<'a> Reader<'a> {
             return fits.then_some(if one { TypeShape::United } else { TypeShape::EvenOdd });
         }
         let mirrored = types.first().is_some_and(|n| type_objects(n).first().is_some_and(|t| t.xf.determinant() < 0.0));
+        if self.paths_over_mixed_frames(&types, &paths, mirrored) {
+            return None;
+        }
         let turns: Vec<i32> = subpaths.iter().map(|s| turn_of(s, mirrored)).collect();
         if !turns.contains(&-1) {
             // In one compound path a loop that winds against the letters would cancel another path that is over it.
@@ -1231,6 +1236,21 @@ impl<'a> Reader<'a> {
         let fits = cut_fits(&letters, &areas);
         let [cut, added] = areas;
         fits.then_some(TypeShape::Wound { cut, added })
+    }
+
+    /// Are `paths`, taken together, over a frame of linked type among `types` that winds against `mirrored`, the direction of
+    /// the story's other frames ([`mixed_frames_overlap_paths`])?
+    fn paths_over_mixed_frames(&self, types: &[&Node], paths: &[&Node], mirrored: bool) -> bool {
+        let mut linked = types.iter().filter(|n| self.linked_type_in(n).is_some()).peekable();
+        let [first, rest @ ..] = paths else { return false };
+        if linked.peek().is_none() {
+            return false;
+        }
+        let mut bounds = first.geometric_bounds();
+        for path in rest {
+            bounds = bounds.zip(path.geometric_bounds()).map(|(all, one)| all.union(one));
+        }
+        linked.any(|n| mixed_frames_overlap_paths(n, mirrored, bounds))
     }
 
     /// Is `n` type, or the group of the frames of linked type used as a mask ([`Self::linked_type_group`])? As a member of a
@@ -3731,6 +3751,25 @@ fn type_objects(n: &Node) -> Vec<&TextObject> {
         NodeKind::Group { children, .. } => children.iter().rev().filter_map(|n| type_object(n)).collect(),
         _ => type_object(n).into_iter().collect(),
     }
+}
+
+/// Does linked type `n` have both frame orientations and a frame that winds against `mirrored` and overlaps the
+/// combined path bounds? Missing bounds count as overlap.
+fn mixed_frames_overlap_paths(n: &Node, mirrored: bool, path_bounds: Option<Rect>) -> bool {
+    let mut same = false;
+    let mut opposite_overlaps = false;
+    for frame in n.children().into_iter().flatten() {
+        let Some(text) = type_object(frame) else { continue };
+        if (text.xf.determinant() < 0.0) == mirrored {
+            same = true;
+        } else if !opposite_overlaps {
+            opposite_overlaps = path_bounds.is_none_or(|paths| frame.geometric_bounds().is_none_or(|b| paths.intersect(b).area() > 0.0));
+        }
+        if same && opposite_overlaps {
+            return true;
+        }
+    }
+    false
 }
 
 /// The text objects of `n` ([`type_objects`]), those of linked type each with the part of the story that it has room for.

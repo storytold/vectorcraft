@@ -598,8 +598,8 @@ private editing data. VectorCraft:
   limits, directly in the art of a symbol, a pattern or a brush, in a clipping group in another compound path, with a
   clipping group of several paths, parts or a group of painted paths under one opacity mask, or other art, such as type
   that isn't used as a mask, in it, or in a symbol where several paths cut the letters, and type in linked areas that is painted (modes 4 to 6,
-  or a painted frame), past VectorCraft's limits, or in the art of an opacity mask, a symbol or a
-  pattern. Type in a compound path that doesn't clip with it is beside it, with its paint and the opacity
+  or a painted frame), past VectorCraft's limits, partly in mirrored areas with paths over them under the nonzero rule, or
+  in the art of an opacity mask, a symbol or a pattern. Type in a compound path that doesn't clip with it is beside it, with its paint and the opacity
   masks of the groups it was in. Grouped paths there lose such a mask, with a warning. A `Tr` operand that is not a whole number from 0 to 9 leaves the mode as it was.
   Legacy `.ai` placed EPS files in the version 7 form (`` ` `` … `~` with no `%AI5_BeginPlace`) are read like
   other placed files without a preview: as the page's art in their box. Graphs (`%_Gs` … `%_GS`) come in as their

@@ -10402,6 +10402,30 @@ fn legacy_linked_area_type_in_a_compound_path_clips_with_its_paths() {
     }
 }
 
+/// Under nonzero, a path clips with linked type over the first frame, but warns and clips without type over the frame that
+/// winds against it. Under even-odd, the path clips with linked type in either place.
+#[test]
+fn legacy_linked_area_type_with_mixed_frame_orientations_clips_by_path_overlap() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    let linked = large_linked_type(20).replace("1 0 0 1 60 40 0 Tp", "-1 0 0 1 110 40 0 Tp");
+    for (x, over_mirrored) in [(5.0, false), (65.0, true)] {
+        let path = clip_rect([x, 10.0, x + 20.0, 45.0], true);
+        for rule in [0, 1] {
+            let r = legacy_read(&format!("{rule} XR\nq\n*u\n{linked}{path}*U\n{square}Q\n"));
+            let label = format!("{rule} XR, path at x {x}");
+            let unclips_type = rule == 0 && over_mirrored;
+            if unclips_type {
+                assert!(r.warnings.iter().any(|w| w == MASK_NOT_CLIPPED), "{label}: {:?}", r.warnings);
+            } else {
+                assert!(r.warnings.is_empty(), "{label}: {:?}", r.warnings);
+            }
+            let a = art(&r.doc);
+            let (clip, _) = clip_and_art(&a[0]);
+            assert_eq!(texts_in(clip).len(), if unclips_type { 0 } else { 2 }, "{label}");
+        }
+    }
+}
+
 /// Two linked stories in a compound path are two parts: where their letters lie over each other they clip under the nonzero
 /// winding number rule, and cut each other under the even-odd rule.
 #[test]
