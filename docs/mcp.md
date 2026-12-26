@@ -26698,6 +26698,8 @@ by which the path keeps clipping. A clip group in the envelope keeps its own cli
 documents that it clips gets no clip group of its own.
 Type inside an envelope distorts as its glyph outlines, run by run in each run's paint, on the canvas and in every
 export (SVG, PDF, EPS, EMF/WMF, DXF).
+Type and symbol instances in perspective are drawn on their plane first, and the envelope distorts the result. Those with
+a 3D effect of their own are not: the envelope distorts the solid of their flat art. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of
