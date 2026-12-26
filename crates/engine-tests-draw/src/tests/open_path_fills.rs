@@ -1724,6 +1724,40 @@ fn expand_appearance_leaves_a_path_whose_pattern_cannot_be_placed() {
     assert_eq!((doc(&s).node(bent).unwrap(), undo_steps(&s)), (&before, steps));
 }
 
+/// A plug-in that paints its own pieces does not run on a fill without paint, so a pattern whose tile
+/// holds nothing else draws nothing, and Expand Appearance leaves the path it paints.
+#[test]
+fn expand_appearance_leaves_a_path_painted_by_a_pattern_whose_plug_in_does_not_run() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let plugin = "test.engine.openfill.blank";
+    let manifest = format!(r#"{{"id":"{plugin}","name":"Blank","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+    registry::install_bytes(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+    let mut s = session();
+    let tile = filled(&mut s, "M10 10 L30 10 L30 30 L10 30 Z");
+    fill_effect(&mut s, tile, effect(&format!("plugin.{plugin}"), json!({})));
+    let bent = filled(&mut s, BENT);
+    stroked(&mut s, bent);
+    own_effect(&mut s, bent, offset(5.0));
+    s.edit("t", |d, _| {
+        let mut art = d.node(tile).unwrap().clone();
+        *art.appearance.items[0].paint_mut() = Paint::None;
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Blank", vec![Arc::new(art)]));
+        for i in &mut d.node_mut(bent).unwrap().appearance.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.paint = Paint::Pattern { pattern: "Blank".into(), xf: Affine::IDENTITY };
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    set(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [bent.0]}));
+    let before = doc(&s).node(bent).unwrap().clone();
+    s.execute("effect.expandAppearance", &json!({})).ok();
+    registry::remove(plugin);
+    assert_eq!(doc(&s).node(bent), Some(&before));
+}
+
 /// Object › Expand bakes the effects of a blend's keys with the setting on, as it does without it.
 #[test]
 fn expand_bakes_the_effects_of_closed_blend_keys() {

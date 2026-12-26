@@ -1675,9 +1675,9 @@ fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, c
         let paints = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::paints_output);
         let draws = |i: &AppearanceItem| i.visible() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) && !open_fills::fills_nothing(n, i);
         let mut marked = |c: &'a Node| effects::has_crop_marks(c) || adds_art(d, c, seen);
-        if n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(paints)
-            || n.children().into_iter().flatten().any(|c| c.visible && marked(c))
-        {
+        // A plug-in on a fill or stroke that paints nothing does not run.
+        let rows = n.appearance.items.iter().filter(|i| effects::paints(i)).flat_map(|i| i.effects());
+        if n.appearance.effects.iter().chain(rows).any(paints) || n.children().into_iter().flatten().any(|c| c.visible && marked(c)) {
             return true;
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind

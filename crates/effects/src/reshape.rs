@@ -7417,6 +7417,7 @@ fn copy_leaf(
     let (mut drawn, mut shape) = (leaf.clone(), path.clone());
     let freed = without_empty_subpaths(&mut drawn);
     crate::distort::drop_empty_subpaths(&mut shape);
+    crate::geometry::parts_without_empty(&mut drawn.appearance.items, path);
     let one = drawn.count_with_masks();
     // `budget` counts anchors, so it does not bound the art of a mask on the leaf or on a member of a
     // compound path, or members that are not paths.

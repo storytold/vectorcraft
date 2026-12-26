@@ -731,6 +731,23 @@ pub(crate) fn forget_parts(items: &mut [AppearanceItem]) {
     }
 }
 
+/// The subpaths without anchors are left out of `path`, the path of `items`: each [`Part`] that they
+/// keep finds its subpaths among those that are left ([`places_without_empty`]).
+pub(crate) fn parts_without_empty(items: &mut [AppearanceItem], path: &PathData) {
+    if !has_empty(path) {
+        return;
+    }
+    for i in items {
+        if let AppearanceItem::Fill(f) = i
+            && let Some(part) = &mut f.part
+        {
+            let part = Arc::make_mut(part);
+            part.at = part.at.as_deref().and_then(|at| places_without_empty(at, path)).map(|(at, _)| at);
+            distort::drop_empty_subpaths(&mut part.path);
+        }
+    }
+}
+
 /// The fills and strokes `items` of a path, once effect `id` with params `p`, whose reference box is
 /// `b`, made `next` of the path, which was `whole`: each part they keep has taken the effect too.
 /// The parts together keep to `limit`, or to what they cost already where that is more. `None` when the

@@ -284,6 +284,33 @@ fn the_copies_of_a_path_with_an_empty_subpath_are_told_apart_in_art() {
     assert_eq!(fills(true), want);
 }
 
+/// The same for effects of the object: once its Transform effect made each copy an object, Close Path
+/// leaves no subpath of a copy open, and the fill still finds the closed ones.
+#[test]
+fn the_fill_of_each_copy_of_a_path_with_an_empty_subpath_keeps_to_the_closed_ones() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let fills = |empty: bool| {
+        let mut path = open_and_closed();
+        if empty {
+            path.subpaths.insert(0, SubPath::polyline(&[], false));
+        }
+        let mut n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+        n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+        n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 300, "copies": 1, "strokes": true})), fx("addon.path.close", json!({}))];
+        let mut out = vec![];
+        expand_outlined(None, &n, None).expect("the art of the path").walk(&mut |c| {
+            if c.appearance.items.iter().any(|i| i.is_fill()) {
+                out.extend(crate::reshape::leaf_geometry(c).map(|(path, _)| path));
+            }
+        });
+        out
+    };
+    let want = fills(false);
+    assert_eq!(want.iter().map(|path| path.subpaths.len()).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(fills(true), want);
+}
+
 /// The copies of an effect after one that joins subpaths are charged to the placement limit once, for
 /// the whole path, and not again for the fill of the closed subpaths.
 #[test]
