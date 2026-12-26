@@ -1606,19 +1606,25 @@ impl Imported {
     }
 
     /// [`Self::lay_out_added`] for a paste whose objects are not in `d` yet: the graphs of the added
-    /// symbols are left for [`Self::redraw_added_symbols`], which changes the pasted instances too.
+    /// symbols are left for [`Self::redraw_added_symbols`], which changes the pasted instances too. The
+    /// type in the added tiles is then wrapped there, after that of the symbols.
     pub(crate) fn lay_out_before_objects(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
         self.lay_out(d, wrap, SymbolGraphs::Later);
     }
 
     /// Draw the graphs in the added symbols again with the designs `d` kept, and wrap the type around
-    /// them. `wrap` is the one [`Self::lay_out_before_objects`] took.
+    /// them, then the type in the added tiles. `wrap` is the one [`Self::lay_out_before_objects`] took,
+    /// which wrapped the tiles itself when no added symbol draws with those designs.
     pub(crate) fn redraw_added_symbols(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
         let redrawn = self.symbols_drawn_with(d, &self.kept_designs);
+        if redrawn.is_empty() {
+            return;
+        }
         crate::cmd::graph::redraw_symbols_with_designs(d, &redrawn, &self.kept_designs);
         wrap.resolve(d, |d, art| {
             d.symbols.iter_mut().filter(|s| redrawn.contains(&s.name)).for_each(|s| art(&mut s.art));
         });
+        self.wrap_added_patterns(d, wrap);
         self.warn_kept_shapes(wrap);
     }
 
@@ -1726,6 +1732,8 @@ impl Imported {
         let mut redrawn = self.symbols_drawn_with(d, &names);
         redrawn.retain(|name| !early.contains(name));
         later.retain(|name| !shown.contains(name));
+        // The tiles then wait too, so the wrap work goes to the symbols first.
+        let symbols_wait = graphs == SymbolGraphs::Later && !redrawn.is_empty();
         if graphs == SymbolGraphs::Later {
             later.retain(|name| !redrawn.contains(name));
         } else {
@@ -1736,10 +1744,17 @@ impl Imported {
             d.symbols.iter_mut().filter(|s| later.contains(&s.name)).for_each(|s| art(&mut s.art));
         });
         self.redraw_added_patterns(d);
+        if !symbols_wait {
+            self.wrap_added_patterns(d, wrap);
+        }
+        self.warn_kept_shapes(wrap);
+    }
+
+    /// Wrap the type in the added tiles, once the type in the added symbols is wrapped.
+    fn wrap_added_patterns(&self, d: &mut Document, wrap: &mut AddedWrap) {
         wrap.resolve(d, |d, art| {
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(art);
         });
-        self.warn_kept_shapes(wrap);
     }
 
     /// Redraw graphs in added tiles with the designs whose wrap or retained art changed.

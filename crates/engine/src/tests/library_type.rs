@@ -981,6 +981,36 @@ fn an_added_symbols_type_wraps_around_its_graph_drawn_with_the_documents_design(
     }
 }
 
+/// A paste brings a tile past the wrap limit and a symbol whose graph is drawn again: the type in the
+/// symbol is wrapped first, and only the tile keeps its shapes.
+#[test]
+fn a_pasted_tile_past_the_wrap_limit_leaves_a_redrawn_symbol_wrapped() {
+    let (mut source, mut graph) = bar_graph();
+    Arc::make_mut(&mut graph).extras_mut().wrap = Some(TextWrap::default());
+    let art = Arc::new(Node::group(NodeId(9300), vec![wrapped_art(9200).remove(0), graph]));
+    source.symbols.push(Symbol { name: "Chart".into(), art, dynamic: false });
+    source.patterns.push(PatternDef::new("Heavy", art_past_the_wrap_limit()));
+    let mut appearance = Appearance::default_art();
+    appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Heavy"));
+    let layer = source.layers[0].id;
+    source.insert(Some(layer), 0, Node::path(NodeId(9001), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance)).unwrap();
+    source.insert(Some(layer), 0, (*node(9000, showing(type_object("Chart"), "Chart"))).clone()).unwrap();
+    let mut s = session();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.push(bar_design(2));
+    s.clipboard = Clipboard::from_document(&source);
+    let reply = run(&mut s, "edit.pasteInPlace", json!({}));
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("Text Wrap"))).count(), 1, "{reply}");
+    assert_eq!(text_of(&doc(&s).patterns[0].art[0]).wrap[0].path.bounds().unwrap().width(), STORED);
+    let art = doc(&s).symbols[0].art.children().unwrap();
+    assert_eq!(column_parts(&art[1]), 2);
+    let mut expected = Document::new(200.0, 200.0);
+    expected.layers = vec![Arc::new(Node::group(NodeId(9999), art.to_vec()))];
+    vectorcraft_doc::text::resolve_wrap(None, &mut expected);
+    assert!(!text_of(&art[0]).wrap.is_empty());
+    assert_eq!(text_of(&art[0]).wrap, text_of(&expected.layers[0].children().unwrap()[0]).wrap);
+}
+
 /// Inline graphs reserve label space in the composite fonts imported with the text.
 #[test]
 fn library_inline_graphs_measure_labels_in_the_imported_composite_font() {
