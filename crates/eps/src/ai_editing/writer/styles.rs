@@ -15,9 +15,11 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
+use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, StrokeLayer,
+    TextObject,
 };
 
 use super::copies::{MAX_TRIES, long_text};
@@ -330,8 +332,8 @@ const MAX_LOOK_DEPTH: usize = 32;
 const WARPED_COPIES: usize = 4;
 
 /// The objects and the images that [`Writer::styled_object`] writes in the group of a drawn look of
-/// `n`, an image as baking left it: its copies, each in its clipping path, or the pieces of its Warp.
-/// `None` for art that isn't made of those.
+/// `n`, an image as baking left it: its copies in their clipping path, a compound path of a frame for
+/// each copy of a Transform, or the pieces of its Warp. `None` for art that isn't made of those.
 fn look_size(n: &Node) -> Option<(usize, usize)> {
     match &n.kind {
         NodeKind::Group { children, clip: false } => members_size(children, 0),
@@ -353,8 +355,9 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
         NodeKind::Image(_) if !n.is_distorted_image() => Some((1, 1)),
         NodeKind::Group { children, clip } if depth < MAX_LOOK_DEPTH => {
             let (own, members) = if *clip {
-                let (path, rest) = children.split_first()?;
-                let subpaths: Vec<_> = path.path_data()?.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+                let (clip, rest) = children.split_first()?;
+                let (path, _) = super::clip_path(clip)?;
+                let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
                 (1 + super::clip_object_count(&subpaths, None, None), rest)
             } else {
                 (1, children.as_slice())
@@ -1173,7 +1176,7 @@ impl Writer<'_> {
                 continue;
             }
             let xy = Xy { blend: g.blend, opacity: g.opacity.clamp(0.0, 1.0), isolate: g.isolate, knockout: g.knockout, shape: false };
-            let text = self.style_text(&g.appearance, xy, None).filter(|t| panel_reads(g, t, &mut self.styles.parsed));
+            let text = self.style_text(&g.appearance, xy, None).filter(|t| panel_reads(doc, g, t, &mut self.styles.parsed));
             let Some(text) = text else {
                 self.warn(PANEL_STYLES);
                 continue;
@@ -1233,7 +1236,7 @@ impl Writer<'_> {
             && g.transparency_matches(orig)
             && g.appearance_on(orig).approx_eq(&orig.appearance)
             && !filled_even_odd(orig)
-            && object_reads(orig, text, &mut self.styles.parsed)
+            && object_reads(doc, orig, text, &mut self.styles.parsed)
             && (!compared || draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left))
         {
             return Some(name.clone());
@@ -1266,7 +1269,7 @@ impl Writer<'_> {
         let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
-            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts)))
+            .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts)))
             .filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
         let Some(text) = text else {
             if let Some(mark) = saved.0 {
@@ -2093,14 +2096,50 @@ fn own_style_holds(ap: &Appearance) -> bool {
 
 /// Does the reader read graphic style `g` from style text `text` as it is? It leaves out a graphic
 /// style with a brush on a stroke that paints. `parsed` holds the texts already parsed.
-fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
+fn panel_reads(doc: &Document, g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
     if g.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none())) {
         return false;
     }
     let Some(read) = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None)) else { return false };
     // The opacity within the written number's precision.
     read.transparency.is_some_and(|t| (t.0 - g.opacity).abs() <= 1e-4 && (t.1, t.2, t.3) == (g.blend, g.isolate, g.knockout))
-        && same_appearance(&read.appearance, &g.appearance)
+        && same_appearance(&read.appearance, &in_document_colors(doc, &g.appearance))
+}
+
+/// `ap` with the colors its style text holds in `doc`'s color model ([`ai_ops::in_mode`]): its solid
+/// colors that name no swatch the text names, and the colors of its shadows and glows. An RGB
+/// document's appearance is unchanged. Gradients are left as they are: the reader takes the object's own.
+fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appearance> {
+    if doc.color_mode == ColorMode::Rgb {
+        return Cow::Borrowed(ap);
+    }
+    let mut out = ap.clone();
+    for item in &mut out.items {
+        let paint = match item {
+            AppearanceItem::Fill(f) => &mut f.paint,
+            AppearanceItem::Stroke(s) => &mut s.paint,
+        };
+        if let Paint::Solid { color, swatch, .. } = paint
+            && !swatch.as_deref().is_some_and(|name| name == REGISTRATION || ai_ops::full_color(doc, name).is_some())
+        {
+            *color = ai_ops::in_mode(*color, doc.color_mode);
+        }
+    }
+    let effects = out.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
+    for e in out.effects.iter_mut().chain(effects) {
+        if !matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow") {
+            continue;
+        }
+        let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
+        let color = vectorcraft_effects::color_param(&p, vectorcraft_color::Color::BLACK);
+        if let Value::Object(m) = &mut p
+            && let Ok(color) = serde_json::to_value(ai_ops::in_mode(color, doc.color_mode))
+        {
+            m.insert("color".into(), color);
+            e.params = p;
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
@@ -2113,7 +2152,7 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 /// or compound path keeps its own fill rule, which the reader takes from the object and not from the
 /// style. Type takes any style without Pathfinder effects that has a fill, a stroke or an effect, with
 /// its characters where the style has them. `parsed` holds the texts already parsed.
-fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
+fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
     let own = n.appearance.items.iter().filter(|i| i.is_fill()).map(AppearanceItem::paint).find(|p| matches!(p, Paint::Gradient(_)));
@@ -2121,7 +2160,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     if matches!(n.kind, NodeKind::Text(_)) {
         // The reader leaves the style, and its link, off type when it reads nothing in it.
         let empty = read.appearance.items.is_empty() && read.appearance.effects.is_empty();
-        return !empty && !read.pathfinder && same_appearance(&read.appearance, &n.appearance);
+        return !empty && !read.pathfinder && same_appearance(&read.appearance, &in_document_colors(doc, &n.appearance));
     }
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
@@ -2138,7 +2177,8 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         // A path's contents are nothing: the reader keeps the object's own.
         read.appearance.contents_index = n.appearance.contents_index;
     }
-    let expected = appearance_in_path_coords(&n.appearance, node_closure(n));
+    let colors = in_document_colors(doc, &n.appearance);
+    let expected = appearance_in_path_coords(&colors, node_closure(n));
     same_appearance(&read.appearance, &expected)
 }
 

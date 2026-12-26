@@ -924,6 +924,59 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     assert_eq!(mesh(&app).unwrap().points[4].paint(), Paint::solid(gold.color().unwrap()), "foreign proxy links are removed");
 }
 
+/// A selected mesh that its own Transform draws elsewhere takes a dropped color on its grid.
+#[test]
+fn a_color_dropped_on_the_grid_of_a_mesh_its_own_transform_moves_recolors_it() {
+    let (mut app, _ctx) = app_with_canvas();
+    let id = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.mesh.create", json!({"ids": [id.0], "rows": 2, "columns": 2})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 300}})).unwrap();
+    let center = |app: &VectorcraftApp| {
+        let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("a mesh") };
+        m.points[4].clone()
+    };
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    assert_ne!(center(&app).color, red);
+    let at = center(&app).p;
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(Paint::solid(red))), at, DropOperation::Move).unwrap();
+    assert_eq!(center(&app).color, red);
+}
+
+/// A selected mesh that is the key of a blend, which draws it a quarter turn from where it is stored,
+/// takes a dropped color at the patch drawn under the pointer.
+#[test]
+fn a_color_dropped_on_a_turned_blend_key_recolors_the_patch_drawn_there() {
+    use craft_geom::{PathData, Rect, SubPath, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendOrientation, BlendSpacing, BlendSpec, GradientMesh, Node};
+    let (mut app, _ctx) = app_with_canvas();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let (layer, blend, first, key) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+    let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(40.0 + 120.0 * u, 60.0 + 80.0 * v), &|_, _| Color::WHITE);
+    let square = shapes::rectangle(Rect::new(-210.0, -110.0, -190.0, -90.0));
+    let children = vec![Arc::new(Node::path(first, square, Appearance::default_art())), Arc::new(Node::new(key, NodeKind::Mesh(mesh)))];
+    // The spine comes down to the mesh, so Align to Path turns the mesh about (100, 100).
+    let spine = SubPath::polyline(&[Point::new(-200.0, -100.0), Point::new(100.0, -100.0), Point::new(100.0, 100.0)], false);
+    let spec = BlendSpec {
+        spacing: BlendSpacing::Steps(1),
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(PathData::single(spine)),
+        key_anchors: vec![0, 2],
+        ..Default::default()
+    };
+    doc.insert(Some(layer), usize::MAX, Node::new(blend, NodeKind::Blend { children, spec: Box::new(spec) })).unwrap();
+    // The middle of the first patch is stored at (70, 80), and the second patch at (120, 70).
+    let drawn = vectorcraft_doc::hit::drawn_transform(doc, key) * Point::new(70.0, 80.0);
+    assert!(drawn.distance(Point::new(120.0, 70.0)) < 1e-6, "a quarter turn: {drawn:?}");
+    app.run("select.set", json!({"ids": [key.0]})).unwrap();
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(Paint::solid(red))), drawn, DropOperation::Move).unwrap();
+    let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(key).unwrap().kind else { panic!("a mesh") };
+    let recolored: Vec<usize> = (0..m.points.len()).filter(|i| m.points[*i].color == red).collect();
+    assert_eq!(recolored, [0, 1, 3, 4]);
+}
+
 /// Mesh drops resolve row identity locally and discard proxy links from another document.
 #[test]
 fn mesh_drops_keep_only_the_destination_documents_links() {
