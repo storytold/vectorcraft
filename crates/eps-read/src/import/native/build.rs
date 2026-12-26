@@ -1073,9 +1073,10 @@ pub(super) fn build_weighing(
     Ok((doc, notes))
 }
 
-/// Ready the blends of `doc`'s layers, which are to be drawn `k` times as large once they are built
-/// ([`scale_read_document`]): the live ones that would then make another number of steps are their
-/// drawn steps `drawn` again, with a note, and those that wait for their type are held to the same.
+/// Ready the blends of `doc`'s layers, and unless `own_size` of its symbols, which are to be drawn
+/// `k` times as large once they are built ([`scale_read_document`]): the live ones that would then
+/// make another number of steps are their drawn steps `drawn` again, with a note, and those that wait
+/// for their type are held to the same.
 /// The reader brings a document with symbols within the depth caps before it is compared with the
 /// page, and steps that come back can nest deeper than the key objects they replace and hold
 /// instances those don't, so such a document is brought within them again
@@ -1085,7 +1086,14 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
         return;
     }
     typed.drawn_at(k);
-    if !drawn.put_back(&mut doc.layers, k, own_size) {
+    let mut left = ai::MAX_RESCALED_OBJECTS;
+    let mut layers = std::mem::take(&mut doc.layers);
+    let mut back = drawn.put_back(&mut layers, k, own_size, &mut left, &mut |n| reid_page_art(doc, n));
+    doc.layers = layers;
+    if !own_size {
+        back |= put_back_in_symbols(doc, drawn, k, &mut left);
+    }
+    if !back {
         return;
     }
     doc.drop_lookup_cache();
@@ -1098,6 +1106,15 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
         limited.retain(|n| !notes.contains(n));
         notes.append(&mut limited);
     }
+}
+
+/// The blends of `doc`'s symbols that would make another number of steps `k` times as large are their
+/// steps `drawn` again ([`ai::DrawnSteps::put_back`], laying out at most `left` objects). Is there one?
+pub(crate) fn put_back_in_symbols(doc: &mut Document, drawn: &ai::DrawnSteps, k: f64, left: &mut usize) -> bool {
+    let mut symbols = std::mem::take(&mut doc.symbols);
+    let back = drawn.put_back(symbols.iter_mut().map(|s| &mut s.art), k, false, left, &mut |n| reid_page_art(doc, n));
+    doc.symbols = symbols;
+    back
 }
 
 /// Make the blends of type of `doc` live where they come out as their drawn steps
@@ -3621,9 +3638,8 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
 }
 
 /// [`scale_symbols`] of a document read from a file: a live blend in a symbol that would then make
-/// another number of steps is its steps as they are ([`ai::keep_rescaled_steps`]). Whether one is.
-/// The reader compares a blend's steps at the scale the file declared before the symbol, which isn't
-/// always the one its art is drawn at.
+/// another number of steps is the steps it makes now ([`ai::keep_rescaled_steps`]). Whether one is.
+/// The blends whose drawn steps the reader kept are those steps by then ([`ready_blends`]).
 pub(crate) fn scale_read_symbols(doc: &mut Document, k: f64) -> bool {
     let mut symbols = std::mem::take(&mut doc.symbols);
     let (mut drawn, mut left) = (false, ai::MAX_RESCALED_OBJECTS);

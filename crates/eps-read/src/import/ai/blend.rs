@@ -34,8 +34,8 @@
 //! distance is read in the units the art is read in. Where the art is read at that fraction and drawn
 //! larger once it is read, a blend that would then make another number of steps is its drawn steps
 //! again ([`DrawnSteps`]): VectorCraft counts Smooth Color's steps from the keys' sizes in points
-//! too, so a small blend can make more steps at its own size. In a symbol's definition, whose art is
-//! checked before the layers are read, such a blend is read as its drawn steps to begin with.
+//! too, so a small blend can make more steps at its own size. A blend in a symbol is read live too: its
+//! drawn steps are kept under the ids its art has in the document, and put back in the same way.
 //!
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
@@ -51,7 +51,9 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{Lerp, blend_expand, blend_expand_within, blend_steps, blend_steps_made, depends_on_start, member_pairs_of};
+use vectorcraft_doc::blend::{
+    Lerp, blend_expand, blend_expand_within, blend_key_transforms, blend_steps, blend_steps_made, depends_on_start, member_pairs_of,
+};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, expanded_group_with_children};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, StrokeLayer,
@@ -71,7 +73,8 @@ const MAX_STEPS: usize = 1000;
 /// drawn steps.
 pub const MAX_BLEND_OBJECTS: usize = 5_000;
 
-/// How many objects [`keep_rescaled_steps`] lays out for the symbols of a document.
+/// How many objects one pass over the symbols or layers of a document lays out for the steps blends
+/// make themselves ([`keep_rescaled_steps`], [`DrawnSteps::put_back`]); a blend past it stays live.
 pub(crate) const MAX_RESCALED_OBJECTS: usize = 500_000;
 /// How far (pt) a step laid out here may be from where the file draws it.
 const PLACE_TOLERANCE: f64 = 0.5;
@@ -179,17 +182,68 @@ pub fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
     if k == 1.0 || matches!(spec.spacing, BlendSpacing::Steps(_)) {
         return true;
     }
+    steps_scaled(blend, k) == blend_steps(keys, spec)
+}
+
+/// The steps `blend` makes between each pair of its keys when it is drawn `k` times as large; none
+/// for another kind of object.
+fn steps_scaled(blend: &NodeKind, k: f64) -> Vec<usize> {
     let mut scaled = Node::new(NodeId(0), blend.clone());
     crate::import::scale_art(&mut scaled, k);
-    matches!(&scaled.kind, NodeKind::Blend { children, spec: at } if blend_steps(children, at) == blend_steps(keys, spec))
+    if let NodeKind::Blend { children, spec } = &scaled.kind { blend_steps(children, spec) } else { vec![] }
+}
+
+/// Does `blend` make as many steps between each pair of its keys as `before` makes at its size, both at
+/// its own size and drawn `k` times as large?
+fn makes_steps_of(blend: &NodeKind, before: &NodeKind, k: f64) -> bool {
+    let counts = steps_scaled(before, 1.0);
+    steps_scaled(blend, 1.0) == counts && steps_scaled(blend, k) == counts
+}
+
+/// The objects a blend of `keys` lays out, each with whether it is a key; the steps are copied by
+/// `reid`. `ends`: what the keys have become, placed as the keys are. `None` when it would lay out more
+/// objects than are `left`.
+fn laid_out(
+    keys: &[Arc<Node>],
+    ends: Option<&[Arc<Node>]>,
+    spec: &BlendSpec,
+    left: &mut usize,
+    reid: &mut dyn FnMut(&Node) -> Node,
+) -> Option<Vec<(bool, Arc<Node>)>> {
+    let (laid, counts) = blend_expand_within(keys, spec, left)?;
+    let places = if ends.is_some() { blend_key_transforms(keys, spec) } else { vec![] };
+    let mut laid = laid.into_iter();
+    let mut children = Vec::with_capacity(laid.len());
+    for i in 0..keys.len() {
+        let Some(key) = laid.next() else { break };
+        let end = ends.and_then(|ends| ends.get(i)).map(|end| {
+            let mut end = Node::clone(end);
+            if let Some(place) = places.get(i).filter(|place| **place != kurbo::Affine::IDENTITY) {
+                end.transform(*place, false);
+            }
+            end
+        });
+        children.push((true, Arc::new(end.unwrap_or(key))));
+        let steps = laid.by_ref().take(counts.get(i).copied().unwrap_or(0));
+        children.extend(steps.map(|step| (false, Arc::new(reid(&step)))));
+    }
+    Some(children)
 }
 
 /// Make each live blend in `n` (opacity masks included) that would make another number of steps when
 /// it is drawn `k` times as large ([`same_steps_scaled`]) a group of the steps it makes now, each
-/// copied by `reid`; its keys keep their ids. Whether there is one. A blend that would lay out more
+/// copied by `reid`; its keys keep their ids. So is a blend that would make another number of them once
+/// blends in its keys are their steps. Whether there is one. A blend that would lay out more
 /// objects than are `left` stays live, with all it holds: the steps of blends in keys are blends
 /// again. Only the objects on the way to a blend are copied.
 pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+    fn keep_children(n: &mut Node, k: f64, left: &mut usize, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+        let mut kept = false;
+        for c in n.children_mut().into_iter().flatten() {
+            kept |= keep_rescaled_steps(c, k, left, reid);
+        }
+        kept
+    }
     let mut blends = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| blends |= matches!(c.kind, NodeKind::Blend { .. }));
     if !blends || !(k.is_finite() && k > 0.0) {
@@ -200,28 +254,34 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         kept |= keep_rescaled_steps(&mut mask.art, k, left, reid);
     }
-    if let NodeKind::Blend { children: keys, spec } = &n.kind
-        && !same_steps_scaled(&n.kind, k)
-    {
-        let Some((laid, counts)) = blend_expand_within(keys, spec, left) else { return kept };
-        // The keys' places among the steps.
-        let mut next = 0usize;
-        let places: HashSet<usize> = (0..keys.len())
-            .map(|i| {
-                let at = next;
-                next = at.saturating_add(1).saturating_add(counts.get(i).copied().unwrap_or(0));
-                at
-            })
-            .collect();
-        let step = |(i, s): (usize, Node)| Arc::new(if places.contains(&i) { s } else { reid(&s) });
-        let children = laid.into_iter().enumerate().map(step).collect();
-        n.kind = NodeKind::Group { children, clip: false };
-        kept = true;
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return keep_children(n, k, left, reid) || kept;
     }
-    for c in n.children_mut().into_iter().flatten() {
-        kept |= keep_rescaled_steps(c, k, left, reid);
+    let live = n.kind.clone();
+    let NodeKind::Blend { children: keys, spec } = &live else { return kept };
+    let same = same_steps_scaled(&live, k);
+    if same {
+        if !keep_children(n, k, left, reid) {
+            return kept;
+        }
+        if makes_steps_of(&n.kind, &live, k) {
+            return true;
+        }
     }
-    kept
+    let ends = n.children().filter(|_| same).map(|keys| keys.as_slice());
+    let Some(laid) = laid_out(keys, ends, spec, left, reid) else {
+        n.kind = live;
+        return kept;
+    };
+    let mut children = Vec::with_capacity(laid.len());
+    for (key, mut c) in laid {
+        if !(key && same) {
+            keep_rescaled_steps(&mut c, k, left, reid);
+        }
+        children.push(c);
+    }
+    n.kind = NodeKind::Group { children, clip: false };
+    true
 }
 
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
@@ -431,6 +491,29 @@ impl DrawnSteps {
         }
     }
 
+    /// Are there none?
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Remember `steps` for the live blend `blend`.
+    pub(super) fn insert(&mut self, blend: NodeId, steps: Vec<Arc<Node>>) {
+        self.0.insert(blend, steps);
+    }
+
+    /// The blends with their steps, the last one read first: a blend that is in the steps of another
+    /// was read before it, so it comes after it.
+    pub(super) fn into_last_read_first(self) -> Vec<(NodeId, Vec<Arc<Node>>)> {
+        let mut all: Vec<_> = self.0.into_iter().collect();
+        all.sort_unstable_by_key(|(blend, _)| std::cmp::Reverse(*blend));
+        all
+    }
+
+    /// Forget the steps of the blends that `keep` turns down.
+    pub(super) fn retain(&mut self, keep: impl Fn(&[Arc<Node>]) -> bool) {
+        self.0.retain(|_, steps| keep(steps));
+    }
+
     /// The remembered steps: what is done to the document's objects once they are all read is done to
     /// these too.
     pub(super) fn objects(&self) -> impl Iterator<Item = &Arc<Node>> {
@@ -442,41 +525,112 @@ impl DrawnSteps {
         self.0.values_mut().flatten()
     }
 
+    /// `n`, art of a symbol, with the drawn steps its blends become when it is drawn `k` times as large
+    /// ([`Self::put_back`], with no steps laid out); `None` when none does.
+    pub(super) fn at_scale(&self, n: &Node, k: f64) -> Option<Arc<Node>> {
+        if self.0.is_empty() || k == 1.0 {
+            return None;
+        }
+        let mut art = Arc::new(n.clone());
+        self.put_back([&mut art], k, false, &mut 0, &mut Node::clone).then_some(art)
+    }
+
     /// The blends of `art` that would make another number of steps when it is drawn `k` times as
     /// large ([`same_steps_scaled`]) are their drawn steps again, under their ids; to be called
-    /// before it is drawn so. With `own_size` (data VectorCraft wrote), the art of a mask that doesn't
-    /// move with its object is at its size already, unless it is marked as compact. Is there one? The
-    /// steps are as the file nests them: the caller holds the document to its caps after.
-    pub(crate) fn put_back<'a>(&self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64, own_size: bool) -> bool {
-        // `at`: how many times as large `n` is drawn; `k`: the layers and the masks that scale.
-        fn walk(n: &mut Arc<Node>, steps: &HashMap<NodeId, Vec<Arc<Node>>>, at: f64, (k, own_size): (f64, bool)) -> bool {
-            let n = Arc::make_mut(n);
-            let drawn = steps.get(&n.id).filter(|_| !same_steps_scaled(&n.kind, at));
-            let mut back = drawn.is_some();
-            if let Some(children) = drawn {
-                n.kind = NodeKind::Group { children: children.clone(), clip: false };
-            }
-            if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                let at = match mask.linked {
-                    true => at,
-                    false if own_size && !mask.art.extras().compact_unlinked_mask => 1.0,
-                    false => k,
-                };
-                back |= walk(&mut mask.art, steps, at, (k, own_size));
-            }
-            for c in n.children_mut().into_iter().flatten() {
-                back |= walk(c, steps, at, (k, own_size));
-            }
-            back
-        }
-        if self.0.is_empty() || k == 1.0 {
+    /// before it is drawn so. So is a blend whose count changes with its keys, when a blend among them
+    /// is its steps again. One of those without remembered steps is the steps it makes itself, copied by
+    /// `reid`, with its keys as they are then; where it would lay out more objects than are `left`, it
+    /// stays live, with all it holds. With `own_size` (the layers of data VectorCraft wrote), the art of
+    /// a mask that doesn't move with its object is at its size already, unless it is marked as compact.
+    /// Is there one? The steps are as the file nests them: the caller holds the document to its caps
+    /// after.
+    pub(crate) fn put_back<'a>(
+        &self,
+        art: impl IntoIterator<Item = &'a mut Arc<Node>>,
+        k: f64,
+        own_size: bool,
+        left: &mut usize,
+        reid: &mut dyn FnMut(&Node) -> Node,
+    ) -> bool {
+        if self.0.is_empty() || k == 1.0 || !(k.is_finite() && k > 0.0) {
             return false;
         }
+        let mut put = PutBack { steps: &self.0, k, own_size, left, reid };
         let mut back = false;
         for n in art {
-            back |= walk(n, &self.0, k, (k, own_size));
+            back |= put.walk(n, k);
         }
         back
+    }
+}
+
+/// What [`DrawnSteps::put_back`] puts back, and into what.
+struct PutBack<'a> {
+    steps: &'a HashMap<NodeId, Vec<Arc<Node>>>,
+    /// How many times as large the art, and the masks that scale, are drawn.
+    k: f64,
+    own_size: bool,
+    left: &'a mut usize,
+    reid: &'a mut dyn FnMut(&Node) -> Node,
+}
+
+impl PutBack<'_> {
+    fn walk_children(&mut self, n: &mut Node, at: f64) -> bool {
+        let mut back = false;
+        for c in n.children_mut().into_iter().flatten() {
+            back |= self.walk(c, at);
+        }
+        back
+    }
+
+    /// `at`: how many times as large `n` is drawn.
+    fn walk(&mut self, n: &mut Arc<Node>, at: f64) -> bool {
+        let n = Arc::make_mut(n);
+        let mut back = false;
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            let at = match mask.linked {
+                true => at,
+                false if self.own_size && !mask.art.extras().compact_unlinked_mask => 1.0,
+                false => self.k,
+            };
+            back |= self.walk(&mut mask.art, at);
+        }
+        if !matches!(n.kind, NodeKind::Blend { .. }) {
+            return self.walk_children(n, at) || back;
+        }
+        let live = n.kind.clone();
+        let drawn = self.steps.get(&n.id);
+        if drawn.is_none() || same_steps_scaled(&live, at) {
+            if !self.walk_children(n, at) {
+                return back;
+            }
+            // With its new keys it still makes the steps drawn, between each pair and at both sizes.
+            if makes_steps_of(&n.kind, &live, at) {
+                return true;
+            }
+        }
+        if let Some(drawn) = drawn {
+            n.kind = NodeKind::Group { children: drawn.clone(), clip: false };
+            self.walk_children(n, at);
+            return true;
+        }
+        let laid = match &live {
+            NodeKind::Blend { children: keys, spec } => laid_out(keys, n.children().map(|keys| keys.as_slice()), spec, self.left, self.reid),
+            _ => None,
+        };
+        let Some(laid) = laid else {
+            n.kind = live;
+            return back;
+        };
+        let mut children = Vec::with_capacity(laid.len());
+        for (key, mut c) in laid {
+            if !key {
+                keep_rescaled_steps(&mut c, at, self.left, self.reid);
+            }
+            children.push(c);
+        }
+        n.kind = NodeKind::Group { children, clip: false };
+        true
     }
 }
 
@@ -3188,6 +3342,18 @@ mod tests {
         let (n, kept, left) = run(&nested, limit);
         assert!(kept && matches!(n.kind, NodeKind::Group { .. }), "the outer blend has room");
         assert!(n.count_with_masks() <= limit + nested.count_with_masks(), "{left} left");
+    }
+
+    /// The blends of remembered steps come out in the order of their ids, the last first, so that a blend
+    /// in the steps of another comes after it.
+    #[test]
+    fn remembered_steps_come_out_last_read_first() {
+        let mut steps = DrawnSteps::default();
+        for id in [3, 1, 4, 2] {
+            steps.insert(NodeId(id), vec![]);
+        }
+        let order: Vec<u64> = steps.into_last_read_first().into_iter().map(|(blend, _)| blend.0).collect();
+        assert_eq!(order, [4, 3, 2, 1]);
     }
 
     /// In a blend with type, the outline of every step is compared, however many steps there are and
