@@ -56,7 +56,7 @@ pub const DRAWN: &str = "an envelope VectorCraft couldn't read as a live envelop
 /// text document gives the type nothing, which a note of its own then says).
 pub const TYPE_DRAWN: &str = "type in an envelope comes in as the envelope's drawn art, not as editable type";
 /// The note for warped type that keeps its drawn art, before how many.
-pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
+pub const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
 
 /// The note, before how many, for warped type whose saved look can't take its place: in an opacity mask
 /// where the look would nest past the depth limit, or as a clipping path whose look draws more than the
@@ -936,13 +936,21 @@ fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Opt
     Some((any, solid, inked))
 }
 
+/// The shares of a page, of pixels that differ at all and of those whose neighbors all differ too,
+/// that type under a Warp always has beside live envelopes and images with a Warp or Transforms: a
+/// quarter of what the page check allows, however much the others, compared first, spent of their half
+/// ([`Spent`]). The page check itself leaves the box of such type's look out
+/// ([`super::Structure::restyled`]).
+const TYPE_SHARES: (f64, f64) = (MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
+
 /// The differences from their drawn art that the live envelopes, the warped type and, in opacity masks,
 /// the type with dashes aligned to corners and the objects checked against their drawn looks
 /// ([`WarpedType::masked`]) of one import may add up to on each page the art may be
 /// compared with, as shares of that page drawn as the page check draws it: half of what that check
-/// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), so they never make the file open from its PDF
-/// part instead. Each page has its own share.
-#[derive(Debug, Default)]
+/// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), or up to three quarters where the shares kept
+/// for warped type are taken ([`TYPE_SHARES`]), so they never make the file open from its PDF part
+/// instead. Each page has its own share.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Spent {
     /// Each page with the shares of it spent so far: of pixels that differ at all, and of those
     /// whose neighbors all differ too.
@@ -963,6 +971,131 @@ impl Spent {
             Some(spent) => *spent = (page, any, solid),
             None => self.pages.push((page, any, solid)),
         }
+    }
+
+    /// Leave type under a Warp at least [`TYPE_SHARES`] of every page.
+    fn keep_type_shares(&mut self) {
+        for (_, any, solid) in &mut self.pages {
+            (*any, *solid) = (any.min(MAX_DIFFERENCE / 2.0 - TYPE_SHARES.0), solid.min(MAX_SOLID_DIFFERENCE / 2.0 - TYPE_SHARES.1));
+        }
+    }
+}
+
+/// The comparisons a save makes of type under a Warp with its drawn look: the ones
+/// [`WarpedType::settle_with`] makes when the file is opened, with what the file's envelopes and
+/// images with a Warp or Transforms, which are compared before the type, are expected to leave.
+#[derive(Debug)]
+pub struct WarpedTypeSave {
+    /// The pages the art may be compared with, in the document.
+    pages: Vec<Rect>,
+    /// The type's own shares of those pages, and the comparisons with pages used or kept.
+    spent: Spent,
+    /// `spent` with the type last compared, when it draws alike.
+    tried: Option<Spent>,
+    /// How many more objects may be drawn to compare them, written live or not ([`MAX_CHECKED`]).
+    left: usize,
+    /// How many more objects of type may be written live: the checks that the envelopes and images
+    /// don't take.
+    room: usize,
+    /// How many comparisons with pages were made, for type written live or not
+    /// ([`MAX_PAGE_COMPARISONS`]).
+    compared: usize,
+}
+
+impl WarpedTypeSave {
+    /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
+    /// one page, and an envelope or image with a Warp or Transforms for each of `others`: the box it
+    /// draws in, or `None` for one that may be on any page. For each, a check and a comparison with
+    /// every page it is on are kept. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
+    /// [`WarpedType::settle_with`].
+    pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>]) -> Self {
+        let mut pages: Vec<Rect> = vec![];
+        for page in boxes {
+            let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
+            if !pages.iter().any(same) {
+                pages.push(page);
+            }
+        }
+        let room = MAX_CHECKED.saturating_sub(others.len());
+        let mut spent = Spent::default();
+        // With no room, no type is compared.
+        for &page in pages.iter().filter(|_| room > 0) {
+            let there = others.iter().filter(|b| on_page(b.map_or(page, around), page).is_some()).count();
+            if there > 0 {
+                spent.compared = spent.compared.saturating_add(there);
+                spent.set(page, MAX_DIFFERENCE / 2.0, MAX_SOLID_DIFFERENCE / 2.0);
+            }
+        }
+        spent.keep_type_shares();
+        Self { pages, spent, tried: None, left: MAX_CHECKED, room, compared: 0 }
+    }
+
+    /// The object of type last compared was written live.
+    pub fn written(&mut self) {
+        self.room = self.room.saturating_sub(1);
+        if let Some(spent) = self.tried.take() {
+            self.spent = spent;
+        }
+    }
+
+    /// Does `text`, type of `doc` under a Warp, draw as `look`, its outlines as baking left them,
+    /// without the effects that a drawn look is written without? Both are compared shown and opaque,
+    /// without the opacity mask, which the file writes on the type, and with the pages only when
+    /// `shown`: the type and all that holds it are. The type is drawn as it is read back: a Free
+    /// Distort with the map the reader gives every one, and its dash patterns as they are written. A
+    /// look that paints nothing is not compared. What the comparison spends counts once the type is
+    /// [`Self::written`], and the comparisons made count against [`MAX_PAGE_COMPARISONS`] of their own
+    /// whether it is or not.
+    pub fn opens_live(&mut self, doc: &Document, text: &Node, look: &Node, shown: bool) -> bool {
+        self.tried = None;
+        if self.left == 0 || self.room == 0 {
+            return false;
+        }
+        self.left -= 1;
+        let (mut live, mut drawn) = (text.clone(), look.clone());
+        without_effects(&mut drawn);
+        distort_as_read(&mut live.appearance);
+        write_dashes(&mut live);
+        for n in [&mut live, &mut drawn] {
+            (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
+            }
+        }
+        if !paints(&drawn, 0) {
+            return true;
+        }
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let on: &[Rect] = if shown { &self.pages } else { &[] };
+        let before = self.spent.compared.max(self.compared);
+        let mut spent = Spent { compared: before, ..self.spent.clone() };
+        let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
+        let made = spent.compared.saturating_sub(before);
+        self.compared += made;
+        self.tried = alike.then_some(Spent { compared: self.spent.compared + made, ..spent });
+        alike
+    }
+}
+
+/// Give every Free Distort of `appearance` the map that a style's have once they are read: the file
+/// holds no map version.
+fn distort_as_read(appearance: &mut Appearance) {
+    let own = appearance.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
+    for e in appearance.effects.iter_mut().chain(own).filter(|e| e.id == "distort.freeDistort") {
+        if let Some(params) = e.params.as_object_mut() {
+            params.insert("version".into(), vectorcraft_effects::WARP_NET.into());
+        }
+    }
+}
+
+/// Take the effects off `n`, its fills and strokes and what is in it.
+fn without_effects(n: &mut Node) {
+    if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
+        n.appearance.effects.clear();
+        n.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        without_effects(Arc::make_mut(c));
     }
 }
 
@@ -1421,10 +1554,10 @@ impl WarpedType {
     /// without it, and a look without a mask, on it or in it, takes it with the place. A text object in
     /// `threaded` stays type, since the frames of a thread share one story. A replaced object's box
     /// goes back into the comparisons with the page (out of `restyled`), and only what `doc` shows
-    /// counts against the share of the budget of each page it is on. Text objects in the art of
-    /// opacity masks are settled the same way, in the order they were read among the others and within
-    /// the same budget: those in the masks of `doc`'s layers, and those in the masks of the art kept
-    /// `aside`, which can take its place in `doc` again (each with how deep it would be). There a look
+    /// counts against the share of the budget of each page it is on, of which the type has at least
+    /// [`TYPE_SHARES`]. Text objects in the art of opacity masks are settled the same way, in the order
+    /// they were read among the others and within the same budget: those in the masks of `doc`'s
+    /// layers, and those in the masks of the art kept `aside`, which can take its place in `doc` again (each with how deep it would be). There a look
     /// that would nest past the depth limit, which would take the whole mask out, doesn't take the
     /// type's place, and nowhere does a look take the place of type
     /// that clips its group where it would clip elsewhere than the letters or lose paint there: one
@@ -1444,6 +1577,9 @@ impl WarpedType {
         let non_printing = self.non_printing;
         let Self { looks, checks, spent, pages, masked: waiting, .. } = self;
         let looks = std::mem::take(looks);
+        if !looks.is_empty() {
+            spent.keep_type_shares();
+        }
         let mut shown_ids = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, non_printing, &mut shown_ids));
         let looks: Vec<([NodeId; 2], WarpedLook)> = looks
@@ -1832,7 +1968,7 @@ fn without_group(g: &Node, text: &Node) -> Option<Node> {
 }
 
 /// Does `appearance` have a Warp that shows, on the object or on one of its fills or strokes?
-pub(super) fn warps(appearance: &Appearance) -> bool {
+pub fn warps(appearance: &Appearance) -> bool {
     let warp = |e: &Effect| e.visible && e.id.starts_with("warp.");
     appearance.effects.iter().any(warp) || appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(warp))
 }
@@ -1979,9 +2115,25 @@ pub(super) fn show_members(n: &mut Node) {
 /// Where an object that draws within `reach` is compared with `drawn`: all that both draw. `None`
 /// when either draws nowhere or they reach too far.
 fn compared_region(reach: Option<Rect>, drawn: &Node) -> Option<Rect> {
-    let region = reach?.union(drawn.visual_bounds()?).inflate(2.0, 2.0);
+    let region = around(reach?.union(drawn.visual_bounds()?));
     let sized = region.is_finite() && region.width() > 0.0 && region.height() > 0.0;
     (sized && region.width().max(region.height()) <= 1e6).then_some(region)
+}
+
+/// The region that art drawing in `reach` is compared over: 2 points more on each side.
+fn around(reach: Rect) -> Rect {
+    reach.inflate(2.0, 2.0)
+}
+
+/// What of `region` is on `page`, and the scale it is compared at there, as the page check draws the
+/// page (about 400 pixels along its longer side). `None` when that is less than a pixel, or the page
+/// has no size.
+fn on_page(region: Rect, page: Rect) -> Option<(Rect, f64)> {
+    if !(page.is_finite() && page.width() > 0.0 && page.height() > 0.0) {
+        return None;
+    }
+    let (on, scale) = (region.intersect(page), compare_scale(page));
+    (on.width() * scale >= 1.0 && on.height() * scale >= 1.0).then_some((on, scale))
 }
 
 /// [`warped_alike`], with `live` measured as `reach`.
@@ -2038,19 +2190,14 @@ fn alike_on_pages(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>,
 /// the page.
 fn within_share(x: &Document, y: &Document, region: Rect, pages: &[Rect], spent: &mut Spent, stays: bool) -> bool {
     let mut added = vec![];
-    for &page in pages.iter().filter(|p| p.is_finite() && p.width() > 0.0 && p.height() > 0.0) {
-        // Only what is on the page counts, drawn as the page check draws it (about 400 pixels along
-        // the page's longer side).
-        let on_page = region.intersect(page);
-        let scale = compare_scale(page);
-        if on_page.width() * scale < 1.0 || on_page.height() * scale < 1.0 {
-            continue;
-        }
+    for &page in pages {
+        // Only what is on the page counts.
+        let Some((there, scale)) = on_page(region, page) else { continue };
         if spent.compared >= MAX_PAGE_COMPARISONS {
             return false;
         }
         spent.compared += 1;
-        let Some((any, solid, _)) = differing(x, y, on_page, scale) else { return false };
+        let Some((any, solid, _)) = differing(x, y, there, scale) else { return false };
         if any == 0 {
             continue;
         }
@@ -2092,7 +2239,7 @@ fn paints(n: &Node, depth: usize) -> bool {
 mod tests {
     use super::*;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{CharStyle, Dash, LineJoin, TextObject};
+    use vectorcraft_doc::{CharStyle, Dash, FillLayer, LineJoin, TextObject};
 
     /// An envelope of `content` with Distort Appearance, on a flat one-patch mesh.
     fn envelope_of(content: Vec<Arc<Node>>) -> NodeKind {
@@ -2318,6 +2465,21 @@ mod tests {
         let (faint, other_faint) = (square_node(1, Some(0.02)), square_node(2, Some(0.02)));
         assert!(!alike(&faint, &other_faint));
         assert!(!alike(&none, &square_node(2, Some(1.0))));
+    }
+
+    /// A file holds no map version for a Free Distort, so the reader gives each the newer map. A save
+    /// compares type with that map too, on the object and on its fills and strokes.
+    #[test]
+    fn a_save_draws_every_free_distort_with_the_map_that_is_read() {
+        let distort = |id: &str| Effect { id: id.into(), params: serde_json::json!({"version": 0}), visible: true };
+        let mut fill = FillLayer::new(Paint::None);
+        fill.effects = vec![distort("distort.freeDistort")];
+        let effects = vec![distort("distort.freeDistort"), distort("warp.arc")];
+        let mut appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], effects, ..Default::default() };
+        distort_as_read(&mut appearance);
+        let maps = |effects: &[Effect]| effects.iter().map(|e| vectorcraft_effects::map_version(&e.params)).collect::<Vec<_>>();
+        assert_eq!(maps(&appearance.effects), [vectorcraft_effects::WARP_NET, 0]);
+        assert_eq!(maps(appearance.items[0].effects()), [vectorcraft_effects::WARP_NET]);
     }
 
     /// Each page an object is on takes one of the import's comparisons with pages. With none left,
