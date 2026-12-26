@@ -287,7 +287,7 @@ type Remake<'a> = dyn Fn(&ImageBlob, bool) -> std::result::Result<Option<ImageBl
 /// image can't be decoded, [`TooLarge`] when there isn't enough memory for its inks.
 fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
     if blob.is_cmyk() {
-        if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile) {
+        if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile)? {
             return Ok(Some(shown));
         }
         blob.try_cmyk()?;
@@ -2438,7 +2438,9 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     let opts = vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, skip_templates: true, ..Default::default() };
+    let failed = vectorcraft_render::decode_failures();
     let img = vectorcraft_render::Renderer::new().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
+    super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {
         return Ok(0.0);
@@ -2682,7 +2684,9 @@ fn color_below(
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
     let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let failed = vectorcraft_render::decode_failures();
     let sample = renderer.render_region_sample(&doc, region, BELOW_SCALE, &opts);
+    super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let (img, inks, coverage_px) = (sample.display, sample.inks, sample.black_coverage);
     let px = img.pixels.as_chunks::<4>().0;
     let ink_px = inks.as_deref().map(|i| i.as_chunks::<4>().0);
@@ -3074,7 +3078,9 @@ fn covered(
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
     let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let failed = vectorcraft_render::decode_failures();
     let img = renderer.render_region_with(&doc, region, BELOW_SCALE, &opts);
+    super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
 }
 

@@ -442,6 +442,61 @@ fn an_image_that_cant_be_decoded_is_named_where_it_prints() {
     }
 }
 
+/// Separations are refused when a raster effect or the flattener drew its picture without a CMYK image
+/// for want of memory for its inks: the plates would lack the image. A composite job names it instead,
+/// and an image on a hidden layer stops nothing.
+#[test]
+fn separations_of_a_picture_without_a_cmyk_images_inks_are_refused() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let flattener = json!({"flattenerPreset": "High Resolution"});
+    let jobs = [
+        ("effect", "pdf", "separations", json!({})),
+        ("effect", "postscript", "separations", json!({})),
+        ("effect", "pdf", "inRipSeparations", json!({})),
+        ("effect", "postscript", "inRipSeparations", json!({})),
+        ("flattener", "pdf", "separations", flattener.clone()),
+        ("flattener", "postscript", "separations", flattener),
+    ];
+    for (i, (what, format, mode, advanced)) in (0u8..).zip(jobs) {
+        let mut s = Session::new();
+        // The pictures of an RGB document hold no inks, so the writer needs no memory for theirs.
+        s.execute("file.new", &json!({"width": 100, "height": 80, "colorMode": "rgb"})).unwrap();
+        // Each job draws an image that nothing has decoded.
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [187, 83, 29, 40 + i].repeat(16)).unwrap()).unwrap();
+        let layer = s
+            .edit("Place", |d, _| {
+                d.images.insert("inks".into(), blob);
+                let (id, xf) = (d.alloc_id(), craft_geom::Affine::translate((20.0, 20.0)) * craft_geom::Affine::scale(10.0));
+                let placement = Default::default();
+                let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement, pixels: None };
+                let mut n = vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im)));
+                if what == "effect" {
+                    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.radial".into(), params: json!({"amount": 10}), visible: true });
+                }
+                let layer = d.default_layer();
+                d.insert(layer, usize::MAX, n)?;
+                Ok(layer)
+            })
+            .unwrap()
+            .expect("a new document has a layer");
+        if what == "flattener" {
+            let over = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap();
+            s.execute("object.setProps", &json!({"ids": [over["id"]], "opacity": 50})).unwrap();
+        }
+        let job = |mode: &str| json!({"format": format, "settings": {"output": {"mode": mode}, "advanced": advanced.clone()}});
+        let case = format!("{what}, {format}, {mode}");
+        let refused = with_image_room(1, || s.execute("file.print", &job(mode))).unwrap_err().to_string();
+        assert!(refused.contains("there isn't enough memory for the ink plates of an image"), "{case}: {refused}");
+        let composite = with_image_room(1, || s.execute("file.print", &job("composite"))).unwrap();
+        assert_eq!(undecoded_notes(&composite), 1, "{case}: {composite}");
+        s.execute("layer.setProps", &json!({"id": layer.0, "visible": false})).unwrap();
+        with_image_room(1, || s.execute("file.print", &job(mode))).unwrap_or_else(|e| panic!("{case}, hidden: {e}"));
+        s.execute("layer.setProps", &json!({"id": layer.0, "visible": true})).unwrap();
+        let whole = s.execute("file.print", &job(mode)).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(undecoded_notes(&whole), 0, "{case}: {whole}");
+    }
+}
+
 /// No job draws a hidden object of a pattern's tile, so its damaged image is named only while the
 /// object shows.
 #[test]

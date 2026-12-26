@@ -195,6 +195,173 @@ fn a_bounding_box_placement_measures_art_without_its_template_sublayers() {
     }
 }
 
+/// A file placed without the memory for the inks of a CMYK image in it has no preview, since the
+/// image would be missing from it, and says so. Placed again with the memory it has one.
+#[test]
+fn a_placed_file_has_no_preview_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [188, 0, 91, 23].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let warning = crate::cmd::place::document::NO_PREVIEW_INKS;
+    let placed_now = || {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap();
+        let key = placed(&s, NodeId(r["ids"][0].as_u64().unwrap())).key;
+        (s.doc().unwrap().doc.images[&key].proxy.is_some(), r["warnings"].to_string().contains(warning))
+    };
+    assert_eq!(with_image_room(1, placed_now), (false, true), "(a preview, the warning)");
+    // The document that holds the file without a preview takes one when it is placed again.
+    let place_in = |s: &mut Session| s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap();
+    let mut s = session();
+    let r = with_image_room(1, || place_in(&mut s));
+    let key = placed(&s, NodeId(r["ids"][0].as_u64().unwrap())).key;
+    let has_preview = |s: &Session| s.doc().unwrap().doc.images[&key].proxy.is_some();
+    assert!(!has_preview(&s));
+    place_in(&mut s);
+    assert!(has_preview(&s), "the preview of the later read is kept");
+    assert_eq!(placed_now(), (true, false), "(a preview, the warning)");
+}
+
+/// A read without the memory for a CMYK image's inks leaves the preview the document already holds,
+/// so its warning says that none was made, not that the file has none.
+#[test]
+fn a_read_without_the_memory_for_an_images_inks_keeps_the_preview_there_is() {
+    use crate::cmd::place::document::{NO_PREVIEW_INKS, source, store};
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [183, 0, 96, 31].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let bytes = vectorcraft_format::save_file(&d);
+    let read = || source("card.vectorcraft", &bytes, None, 1, false, Default::default(), "file.place").unwrap();
+    let lacking = with_image_room(1, read);
+    assert!(lacking.blob.proxy.is_none() && lacking.warnings.iter().any(|w| w == NO_PREVIEW_INKS), "{:?}", lacking.warnings);
+    assert!(NO_PREVIEW_INKS.starts_with("no preview of the placed file was made"), "true whether or not the document holds one");
+    let whole = read();
+    let preview = whole.blob.proxy.clone().expect("a preview, with the memory");
+    let mut host = Document::new(100.0, 100.0);
+    store(&mut host, &whole);
+    store(&mut host, &lacking);
+    assert_eq!(host.images[&whole.key].proxy, Some(preview), "the preview stays");
+}
+
+/// Update Links says that a changed file has no preview, when there isn't the memory for the inks of
+/// a CMYK image in it, and opening the document with links updated says it too.
+#[test]
+fn updating_a_placed_file_says_it_has_no_preview_without_the_memory_for_its_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks-update");
+    let src = dir.file("card.vectorcraft");
+    // Another width makes another file size, by which a changed file is told.
+    let write_card = |inks: [u8; 4], width: f64| {
+        let mut d = Document::new(width, 40.0);
+        d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, inks.repeat(16)).unwrap()).unwrap());
+        let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+        let im =
+            vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+    };
+    let warning = format!("card.vectorcraft: {}", crate::cmd::place::document::NO_PREVIEW_INKS);
+    write_card([187, 0, 92, 21], 40.0);
+    let mut s = session();
+    // Its artboard and its art's bounds, each read for itself.
+    place(&mut s, &src);
+    s.execute("file.place", &json!({"path": src, "at": [100, 150], "crop": "bounding"})).unwrap();
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    write_card([186, 0, 93, 200], 400.25);
+    let mut opened = session();
+    opened.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let r = with_image_room(1, || open(&mut opened, &doc_path));
+    assert_eq!(r["warnings"].as_array().unwrap().iter().filter(|w| **w == json!(warning)).count(), 1, "once for both: {r}");
+    let r = with_image_room(1, || s.execute("links.update", &json!({}))).unwrap();
+    assert_eq!(r["warnings"], json!([warning]), "{r}");
+}
+
+/// Placing a document says that a file placed in it has no preview, when the document lost that
+/// file's bytes, so that the file is read again, and there isn't the memory for the inks of a CMYK
+/// image in it.
+#[test]
+fn placing_a_document_says_that_a_file_in_it_has_no_preview() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks-nested");
+    let card = dir.file("card.vectorcraft");
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [185, 0, 94, 27].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    write(&card, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    // A file read without a preview isn't remembered, so it is read again below.
+    let placed_card = with_image_room(1, || place(&mut s, &card));
+    let key = placed(&s, placed_card).key;
+    let mut poster = (*s.doc().unwrap().doc).clone();
+    poster.images.remove(&key);
+    let src = dir.file("poster.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&poster));
+    let warning = format!("card.vectorcraft: {}", crate::cmd::place::document::NO_PREVIEW_INKS);
+    let placed_now = |link: bool| {
+        let r = session().execute("file.place", &json!({"path": src, "at": [200, 150], "link": link})).unwrap();
+        r["warnings"].as_array().is_some_and(|w| w.contains(&json!(warning)))
+    };
+    for link in [true, false] {
+        assert!(with_image_room(1, || placed_now(link)), "link: {link}");
+    }
+    assert!(!placed_now(true), "the file has its preview once there is memory");
+}
+
+/// Updating a placed document, and opening one that places it with links updated, say that a hidden
+/// file placed in it has no preview, by that file's name. The placed document itself has one, and
+/// read again with the memory it brings no warning back.
+#[test]
+fn updating_a_placed_document_says_that_a_file_in_it_has_no_preview() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks-nested-update");
+    let card = dir.file("card.vectorcraft");
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [182, 0, 97, 35].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    write(&card, &vectorcraft_format::save_file(&d));
+    let src = dir.file("poster.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    let mut s = session();
+    place(&mut s, &src);
+    let doc_path = dir.file("host.vectorcraft");
+    save(&mut s, &doc_path);
+    // The poster now also places the card, hidden, without the card's bytes.
+    let mut p = session();
+    let placed_card = with_image_room(1, || place(&mut p, &card));
+    let key = placed(&p, placed_card).key;
+    let mut poster = (*p.doc().unwrap().doc).clone();
+    poster.images.remove(&key);
+    poster.node_mut(placed_card).unwrap().visible = false;
+    let (id, layer) = (poster.alloc_id(), poster.layers[0].id);
+    poster.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(BLUE))).unwrap();
+    write(&src, &vectorcraft_format::save_file(&poster));
+    let warning = format!("card.vectorcraft: {}", crate::cmd::place::document::NO_PREVIEW_INKS);
+    let mut opened = session();
+    opened.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let r = with_image_room(1, || open(&mut opened, &doc_path));
+    assert_eq!(r["updatedLinks"].as_array().map(Vec::len), Some(1), "{r}");
+    let notes: Vec<_> = r["warnings"].as_array().unwrap().iter().filter(|w| w.to_string().contains("no preview")).collect();
+    assert_eq!(notes, [&json!(warning)], "the card's note alone: {r}");
+    let r = with_image_room(1, || s.execute("links.update", &json!({}))).unwrap();
+    assert_eq!(r["warnings"], json!([warning]), "{r}");
+    let r = session().execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap();
+    assert!(!r["warnings"].to_string().contains("no preview"), "the card has its preview once there is memory: {r}");
+}
+
 /// The art an SVG writes for a placed document holds the symbols and patterns that only the brush of
 /// its file uses, and with SVG Tiny 1.2 too.
 #[test]

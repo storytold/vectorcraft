@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print",
             [],
             Some("Cmd+P"),
-            "{preset?: name (as print.setup's: its settings instead of the document's; the saved settings stay), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), path?, format?: pdf (default: a print-ready PDF) | postscript (the default for a .ps path: a PostScript file with DSC comments, %%Pages, a page per sheet with its paper size, marks, separations with their ink and halftone screen, or with inRipSeparations a request that the output device make them, the fixed flatness, negatives), level?: 3|2 (the PostScript language level. It defaults to the settings' graphics.postscript. With a PPD below level 3, it defaults to 2 and refuses an explicit level 3), dataFormat?: ascii|binary (PostScript image data. Defaults to the settings' graphics.dataFormat. Binary output reports when reused Level 2 images stay in ASCII85), flattenerPreset?: \"medium\" (PostScript: the preset that flattens transparency, high, low or a saved preset from flattener.presets.list), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), maxPages?: n (a whole number: the job is composed only when it prints at most n pages, copies counted; with more, nothing is composed or written and the reply is {pages, format}), forPrinter?: bool (the PDF goes to a print queue: a page whose paper is turned to landscape is written upright, the art turned a quarter anticlockwise, as a printer driver turns a landscape job; macOS prints a landscape page as it is, cut off on upright paper; paper wide in Portrait and transverse pages stay as they are), spoolerCopies?: bool (the PDF goes to a print queue that makes the copies: it holds one copy, and the reply adds copies and collate for the queue; pages still counts every copy; an error with a path or PostScript), documentColors?: profile|device|srgb (how a composite PDF of a CMYK document writes its colors when color.profile is empty; default profile: the document's ink numbers, tagged with its CMYK profile, or, when it holds overprints that advanced.overprints keeps, device CMYK with that profile as the output intent; device: the ink numbers as device CMYK, untagged; srgb: every color, spot and Registration colors and printer's marks included, converted to sRGB, with overprints knocking out; no effect on an RGB document, separations or a job with a printer profile; an error with PostScript)} print the document, one page per sheet of paper (per tile, per ink, per copy; with copiesPerSheet, a sheet holds as many copies of an artboard as fit) → {pages, format, path, bytes, warnings, printerOptions? (PDF: the settings' printer driver options, for the print queue)}; no path → {dataBase64, bytes, pages, format, warnings, printerOptions?}. A document with more than 30 bristle brush strokes prints with a warning. Raster effects print at the document's raster effects resolution; a PDF leaves halftone screens and flatness to the output device. A PDF or PostScript print job can stop while reading separated image plates or between output sheets. If the print job observes cancellation before file replacement, the existing output file stays intact.",
+            "{preset?: name (as print.setup's: its settings instead of the document's; the saved settings stay), settings?: {…settings of print.setup} (over the document's or the preset's), includeArtboardFill?: true (each artboard's background color prints behind its art; false leaves it out), path?, format?: pdf (default: a print-ready PDF) | postscript (the default for a .ps path: a PostScript file with DSC comments, %%Pages, a page per sheet with its paper size, marks, separations with their ink and halftone screen, or with inRipSeparations a request that the output device make them, the fixed flatness, negatives), level?: 3|2 (the PostScript language level. It defaults to the settings' graphics.postscript. With a PPD below level 3, it defaults to 2 and refuses an explicit level 3), dataFormat?: ascii|binary (PostScript image data. Defaults to the settings' graphics.dataFormat. Binary output reports when reused Level 2 images stay in ASCII85), flattenerPreset?: \"medium\" (PostScript: the preset that flattens transparency, high, low or a saved preset from flattener.presets.list), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), maxPages?: n (a whole number: the job is composed only when it prints at most n pages, copies counted; with more, nothing is composed or written and the reply is {pages, format}), forPrinter?: bool (the PDF goes to a print queue: a page whose paper is turned to landscape is written upright, the art turned a quarter anticlockwise, as a printer driver turns a landscape job; macOS prints a landscape page as it is, cut off on upright paper; paper wide in Portrait and transverse pages stay as they are), spoolerCopies?: bool (the PDF goes to a print queue that makes the copies: it holds one copy, and the reply adds copies and collate for the queue; pages still counts every copy; an error with a path or PostScript), documentColors?: profile|device|srgb (how a composite PDF of a CMYK document writes its colors when color.profile is empty; default profile: the document's ink numbers, tagged with its CMYK profile, or, when it holds overprints that advanced.overprints keeps, device CMYK with that profile as the output intent; device: the ink numbers as device CMYK, untagged; srgb: every color, spot and Registration colors and printer's marks included, converted to sRGB, with overprints knocking out; no effect on an RGB document, separations or a job with a printer profile; an error with PostScript)} print the document, one page per sheet of paper (per tile, per ink, per copy; with copiesPerSheet, a sheet holds as many copies of an artboard as fit) → {pages, format, path, bytes, warnings, printerOptions? (PDF: the settings' printer driver options, for the print queue)}; no path → {dataBase64, bytes, pages, format, warnings, printerOptions?}. A document with more than 30 bristle brush strokes prints with a warning. Raster effects print at the document's raster effects resolution; a PDF leaves halftone screens and flatness to the output device. A PDF or PostScript print job can stop while reading separated image plates or between output sheets. If the print job observes cancellation before file replacement, the existing output file stays intact. With output.mode separations or inRipSeparations the job is an error when there isn't enough memory for the inks of an image that prints.",
             has_doc,
             print
         ),
@@ -662,10 +662,21 @@ impl LostImages {
     /// for later effects, or one outside `art`'s images. Count losses of objects that print and
     /// pieces that the flattening cannot attribute to an object of `art`.
     fn no_room(&self, art: &Document, printed: &ArtWarnings) -> bool {
-        let first_new_id = art.peek_next_id();
         // An object that lost only unreadable images doesn't need the search through the images.
-        let mut no_room = self.by_object.iter().filter(|(id, lost)| lost.any_no_room() && (printed.objects.contains(id) || id.0 >= first_new_id));
-        no_room.any(|(_, lost)| {
+        self.printed_loss(art, printed, DecodeFailures::any_no_room)
+    }
+
+    /// Whether [`Self::no_room`] holds for a raster effect that lost an image for want of memory for
+    /// its inks or plates.
+    fn no_inks(&self, art: &Document, printed: &ArtWarnings) -> bool {
+        self.printed_loss(art, printed, DecodeFailures::no_memory_for_inks)
+    }
+
+    /// [`Self::no_room`], for the objects whose failures `counts` takes.
+    fn printed_loss(&self, art: &Document, printed: &ArtWarnings, counts: fn(&DecodeFailures) -> bool) -> bool {
+        let first_new_id = art.peek_next_id();
+        let mut lost = self.by_object.iter().filter(|(id, lost)| counts(lost) && (printed.objects.contains(id) || id.0 >= first_new_id));
+        lost.any(|(_, lost)| {
             printed.images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
                 || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
                 || lost.no_room_outside(art.images.values())
@@ -1109,8 +1120,24 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let job_format = if postscript { JobFormat::PostScript(level) } else { JobFormat::Pdf(colors) };
+    let undecoded = vectorcraft_render::decode_failures();
     let prepared = super::printadvanced::prepare_noting(PRINT, doc, &set, &flattener_presets, rich_black, job_format, &mut prepared_notes)?;
     let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
+    // Plates made from a picture that lacks an image would lack its inks, so the job is refused as it is
+    // for an image that the writer reads ([`vectorcraft_pdf::PdfError::NoPlateMemory`]).
+    let separates = set.output.mode != vectorcraft_pdf::OutputMode::Composite;
+    // The flattener draws all of the art, and its note tells of the part that prints.
+    let flattened_loss =
+        Some(DecodeFailures::since(undecoded)).filter(|l| l.no_memory_for_inks() && prepared_losses.iter().any(|w| w == super::rasterfx::UNDECODED));
+    let refuse_without_inks = |printed: &ArtWarnings| {
+        let flattened = flattened_loss
+            .as_ref()
+            .is_some_and(|l| printed.images.iter().any(|image| l.no_room_for(&image.blob)) || l.no_room_outside(warning_art.images.values()));
+        if separates && (flattened || lost.no_inks(warning_art, printed)) {
+            return Err(pdf_error(PRINT, vectorcraft_pdf::PdfError::NoPlateMemory));
+        }
+        Ok(())
+    };
     // The type is read before raster effects and Print as Bitmap turn it into images.
     if !postscript {
         let printed = prepared.as_ref().unwrap_or(doc);
@@ -1123,6 +1150,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let printed_areas = areas(&laid_out);
         let live = !bitmap && flattener.is_none();
         let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live);
+        refuse_without_inks(&found)?;
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
         let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
@@ -1222,6 +1250,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     }
     let areas: Vec<Rect> = areas.into_iter().map(|(area, _)| area).collect();
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, false);
+    refuse_without_inks(&found)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
     warnings.extend(transparency_warning);

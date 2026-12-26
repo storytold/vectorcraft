@@ -37,7 +37,7 @@ use krilla::image::{BitsPerComponent, CustomImage, Image, ImageColorspace};
 
 use vectorcraft_color::cms::{IccProfile, Intent};
 use vectorcraft_doc::ImageBlob;
-use vectorcraft_doc::cmyk::{Inks, jpeg_components};
+use vectorcraft_doc::cmyk::{Inks, TooLarge, jpeg_components};
 pub(crate) use vectorcraft_doc::cmyk::{MAX_ICC, valid_icc};
 use vectorcraft_doc::resample::{Resample, premultiply, resized, unpremultiply};
 
@@ -469,6 +469,14 @@ struct Rule {
 const UNCOMPRESSED: &str = "uncompressed images are not written: images are compressed with ZIP";
 const CMYK_KEPT: &str = "a CMYK image couldn't be decoded: it is written as it is, not resampled or converted";
 const CMYK_RGB: &str = "a CMYK image couldn't be decoded in CMYK: it is written in RGB";
+/// [`CMYK_KEPT`] and [`CMYK_RGB`] when the cause is [`TooLarge`].
+pub(crate) const CMYK_KEPT_NO_MEMORY: &str =
+    "there isn't enough memory for the inks of a CMYK image: it is written as it is, not resampled or converted";
+pub(crate) const CMYK_RGB_NO_MEMORY: &str = "there isn't enough memory for the inks of a CMYK image: it is written in RGB";
+/// The note for a CMYK image with a color mask and an opacity mask, whose shown RGB pixels go through
+/// the Output settings when the cause is [`TooLarge`].
+pub(crate) const CMYK_SHOWN_NO_MEMORY: &str =
+    "there isn't enough memory for the inks of a CMYK image with a color mask: the RGB pixels it shows are used instead";
 pub(crate) const JPEG_TO_ZIP: &str =
     "an image was compressed with ZIP instead of JPEG because its color profile metadata could not be removed from the JPEG data";
 
@@ -526,6 +534,9 @@ pub(crate) struct Recoded {
     /// budget or written with them: the source image, kept as it is, would be in its own colors.
     /// [`Self::budget_refused`] takes precedence in the export's warnings.
     pub unconverted: bool,
+    /// Set when there wasn't enough memory for the inks of a CMYK image that is then left out
+    /// ([`Self::unconverted`]) or written in RGB; not for a JPEG kept as it is, in its inks.
+    pub no_memory: bool,
     /// The source size (pixels) when the memory budget ([`MAX_RECODE_BYTES`]) or a decoder's
     /// allocation limit refused the image, or its compressed JPEG data ran out of room.
     pub budget_refused: Option<(u32, u32)>,
@@ -1660,7 +1671,8 @@ pub(crate) fn darkness_sized(
 /// [`mask_alpha`]) the image is lossless and carries it as its soft mask; `None` then when its
 /// inks can't be read. When its numbers are kept, the image is tagged as `tag` says, and is
 /// untagged without a profile; converted pixels are never tagged with it.
-/// With `convert`, an image whose inks can't be read or written is [`Recoded::unconverted`].
+/// With `convert`, an image whose inks can't be read or written is [`Recoded::unconverted`], and
+/// [`Recoded::no_memory`] too when there isn't enough memory for them.
 pub(crate) fn recode_cmyk(
     blob: &ImageBlob,
     size: (f64, f64),
@@ -1691,11 +1703,13 @@ pub(crate) fn recode_cmyk(
     }
     // Inks that can't be read can't be converted: the image is not to be kept as it is.
     let unconverted = Recoded { unconverted: true, ..Recoded::default() };
-    let Some(inks) = blob.cmyk() else {
-        if convert.is_some() {
-            return unconverted;
-        }
-        return Recoded { warning: Some(if jpeg { CMYK_KEPT } else { CMYK_RGB }), ..Recoded::default() };
+    let inks = match blob.try_cmyk() {
+        Ok(Some(inks)) => inks,
+        Ok(None) if convert.is_some() => return unconverted,
+        Ok(None) => return Recoded { warning: Some(if jpeg { CMYK_KEPT } else { CMYK_RGB }), ..Recoded::default() },
+        Err(TooLarge) if convert.is_some() => return Recoded { no_memory: true, ..unconverted },
+        Err(TooLarge) if jpeg => return Recoded { warning: Some(CMYK_KEPT_NO_MEMORY), ..Recoded::default() },
+        Err(TooLarge) => return Recoded { warning: Some(CMYK_RGB_NO_MEMORY), no_memory: true, ..Recoded::default() },
     };
     let (width, height) = sized(&rule, (inks.width, inks.height), size);
     let (inks, alpha) = match resampled_inks(inks, alpha, &rule, (width, height)) {

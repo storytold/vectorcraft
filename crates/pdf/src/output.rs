@@ -53,6 +53,7 @@ use krilla::image::ImageColorspace;
 use sha2::{Digest, Sha256};
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::{self, Cms, CmykLut, Intent, Model, ProfileKind, ProofLut};
+use vectorcraft_doc::cmyk::{Inks, TooLarge};
 use vectorcraft_doc::{ColorMode, Document};
 
 use crate::patch::{Patch, Xref};
@@ -1095,13 +1096,20 @@ impl CmykImages {
     /// The inks that `blob` prints in, and the warning ([`CMYK_PROFILE_UNUSED`]) when it holds a
     /// profile that can't be used, which keeps its amounts. So does an image that holds the plates
     /// of its file. `None` for an image that holds no ink amounts or whose amounts can't be read
-    /// ([`vectorcraft_doc::ImageBlob::cmyk`]), and for one with transparency.
-    pub fn read(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<(vectorcraft_doc::cmyk::Inks, Option<&'static str>)> {
+    /// ([`vectorcraft_doc::ImageBlob::try_cmyk`]), and for one with transparency; an error when
+    /// there isn't enough memory for the amounts.
+    pub fn read(&self, blob: &vectorcraft_doc::ImageBlob) -> Result<Option<(Inks, Option<&'static str>)>, TooLarge> {
         // A TIFF can name its alpha after other extra samples, which `is_cmyk` doesn't look at.
-        if !blob.is_cmyk() || !matches!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes), Ok(None)) {
-            return None;
+        if !blob.is_cmyk() {
+            return Ok(None);
         }
-        let mut inks = blob.cmyk()?;
+        match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes) {
+            Ok(None) => {}
+            // Its RGB pixels need the memory too.
+            Err(TooLarge::MESSAGE) => return Err(TooLarge),
+            Ok(Some(_)) | Err(_) => return Ok(None),
+        }
+        let Some(mut inks) = blob.try_cmyk()? else { return Ok(None) };
         let own = match crate::images::cmyk_icc(blob) {
             Some(icc) => from_own_profile(&self.own, &self.cms, &self.cms, &icc, self.intent),
             None if crate::images::declares_icc(blob) => Err(CMYK_PROFILE_UNUSED),
@@ -1115,7 +1123,7 @@ impl CmykImages {
         if let Some(pixels) = pixels {
             (inks.data, _) = pixels.convert(&inks.data);
         }
-        Some((inks, own.err()))
+        Ok(Some((inks, own.err())))
     }
 }
 

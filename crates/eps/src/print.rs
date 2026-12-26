@@ -229,8 +229,12 @@ fn sheet(p: &PrintPage, job: &PrintJob, fonts: Option<&RefCell<FontJob>>) -> Res
     let shown = moves.iter().map(|m| shown - *m).reduce(|a, b| a.union(b)).unwrap_or(shown);
     let marks_opts = opts(shown);
     let marks = p.marks.map(|m| Scene::new(p.doc, &marks_opts).on_composite(composite).in_rip(in_rip).with_fonts(fonts).run_node(m));
-    // A canceled read of an image's plates leaves the art unfinished.
+    // A canceled read of an image's plates, or one without the memory for them, leaves the art
+    // unfinished.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    if art.no_plate_memory || marks.as_ref().is_some_and(|m| m.no_plate_memory) {
+        return Err(vectorcraft_pdf::PdfError::NoPlateMemory.to_string());
+    }
     let mut page_fonts = String::new();
     if let Some(f) = fonts.filter(|f| f.borrow().mode != PrintFonts::Complete) {
         let used = used_glyphs(std::iter::once(&art).chain(marks.as_ref()));

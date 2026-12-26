@@ -27,15 +27,23 @@ pub(crate) struct NodeThumb {
     pub node: NodeId,
 }
 
+/// The name of the store of document `uid`'s [`layer_thumbnails`].
+pub(crate) fn layer_store(uid: u64) -> (&'static str, u64) {
+    ("vc-layer-thumbs", uid)
+}
+
 /// The thumbnails of one document's Layers panel, one store for each document: node ids repeat across
 /// documents, and a key shared by two would show one document's picture for the other's row.
 pub(crate) fn layer_thumbnails(ctx: &egui::Context, uid: u64) -> Thumbnails<LayerThumb<RowId>> {
-    Thumbnails::in_context(ctx, ("vc-layer-thumbs", uid), ThumbnailOptions::new())
+    Thumbnails::in_context(ctx, layer_store(uid), ThumbnailOptions::new())
 }
+
+/// The name of the store of the [`link_thumbnails`].
+pub(crate) const LINK_THUMBS: &str = "vc-link-thumbs";
 
 /// The thumbnails of the Links panel's rows, for every document.
 pub(crate) fn link_thumbnails(ctx: &egui::Context) -> Thumbnails<NodeThumb> {
-    Thumbnails::in_context(ctx, "vc-link-thumbs", ThumbnailOptions::new())
+    Thumbnails::in_context(ctx, LINK_THUMBS, ThumbnailOptions::new())
 }
 
 /// Forget every thumbnail of document `uid`'s Layers panel, when it closes.

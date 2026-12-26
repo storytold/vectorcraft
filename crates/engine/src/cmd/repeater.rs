@@ -265,11 +265,19 @@ struct BackdropSampler<'a> {
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
     /// The inputs that changed, and the document before the refresh that follows them.
     inputs: Option<(RenderInputs, &'a Document)>,
+    /// The document before the edit.
+    before: Option<&'a Document>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, inputs: None }
+        Self { source, isolated: None, brushes: None, inputs: None, before: None }
+    }
+
+    /// Whether Repeater `id` had `boundary` before the edit, wherever in the document it was.
+    fn had_boundary(&self, id: NodeId, boundary: &Arc<Node>) -> bool {
+        let was = self.before.and_then(|before| before.stored_node(id)).map(|(node, _)| &node.kind);
+        matches!(was, Some(NodeKind::Repeat(was)) if was.boundary() == Some(boundary))
     }
 
     fn inputs_affect(&mut self, boundary: &Node) -> bool {
@@ -278,11 +286,13 @@ impl<'a> BackdropSampler<'a> {
         inputs_affect_backdrop(inputs, before, self.source, brushes, boundary)
     }
 
-    fn sample(&mut self, boundary: &Node) -> Option<BackdropSample> {
-        let region = boundary.geometric_bounds()?;
+    /// The colors `boundary` shows, or `None` when it has no area. An error when there isn't enough
+    /// memory for the inks of a CMYK image in it.
+    fn sample(&mut self, boundary: &Node) -> Result<Option<BackdropSample>> {
+        let Some(region) = boundary.geometric_bounds() else { return Ok(None) };
         let side = region.width().max(region.height());
         if !(side.is_finite() && region.area().is_finite() && region.area() > 0.0) {
-            return None;
+            return Ok(None);
         }
         let scale = (BACKDROP_SIDE as f64 / side).min(16.0);
         let w = (region.width() * scale).ceil().clamp(1.0, BACKDROP_SIDE as f64) as u16;
@@ -292,7 +302,8 @@ impl<'a> BackdropSampler<'a> {
             Affine::scale_non_uniform(f64::from(w) / region.width(), f64::from(h) / region.height()) * Affine::translate(-region.origin().to_vec2());
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
         let mut layer = Node::layer(NodeId(u64::MAX), "Backdrop", vectorcraft_doc::LayerColor::Preset(0));
-        layer.children_mut()?.push(Arc::new(boundary.clone()));
+        let Some(children) = layer.children_mut() else { return Ok(None) };
+        children.push(Arc::new(boundary.clone()));
         let layers = vec![Arc::new(layer)];
         // The opacity mask of the boundary holds art of its own, whose appearances can read symbol art
         // that nothing else reads.
@@ -305,11 +316,13 @@ impl<'a> BackdropSampler<'a> {
             art.layers = layers;
             art
         };
+        let failed = vectorcraft_render::decode_failures();
         let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(self.source), || {
             vectorcraft_render::Renderer::new().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
         });
+        super::rasterfx::refuse_without_inks(failed)?;
         let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-        BackdropSample::new(w as usize, h as usize, view.inverse(), pixels)
+        Ok(BackdropSample::new(w as usize, h as usize, view.inverse(), pixels))
     }
 }
 
@@ -325,7 +338,8 @@ fn without_read_templates(source: &Document, layers: Vec<Arc<Node>>) -> Document
     filtered.unwrap_or(art)
 }
 
-fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
+/// [`BackdropSampler::sample`] of `boundary` in `doc`.
+pub(crate) fn sample_backdrop(doc: &Document, boundary: &Node) -> Result<Option<BackdropSample>> {
     BackdropSampler::new(doc).sample(boundary)
 }
 
@@ -579,6 +593,7 @@ fn refresh_layer_backdrops(
 ) -> Result<bool> {
     let mut sampler = BackdropSampler::new(doc);
     sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
+    sampler.before = Some(before);
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
@@ -718,6 +733,7 @@ fn refresh_stored_backdrops(
     // All samples in this pass read the same document. Apply the staged results together.
     let mut sampler = BackdropSampler::new(doc);
     sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
+    sampler.before = Some(before);
     let mut roots = Vec::new();
     let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
     for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
@@ -881,7 +897,10 @@ fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &m
     })
 }
 
-/// Rebuild only branches that need a new sample, including artwork stored in opacity masks.
+/// Rebuild only branches that need a new sample, including artwork stored in opacity masks. An edit
+/// of a boundary is refused when there isn't enough memory for the inks of a CMYK image to sample, so
+/// that the copies don't keep the colors of the earlier boundary. A Repeater whose boundary the edit
+/// left as it was keeps its sample then, also when the edit put it elsewhere, as grouping it does.
 fn refreshed_backdrop(
     sampler: &mut BackdropSampler<'_>,
     root: &Arc<Node>,
@@ -917,7 +936,16 @@ fn refreshed_backdrop(
                 || grid.backdrop.sample.is_none()
                 || sampler.inputs_affect(boundary))
         {
-            let sample = sampler.sample(boundary).map(Arc::new);
+            let edited =
+                changes.inputs.is_none() && (boundary_changed || (grid.backdrop.sample.is_none() && old.is_none_or(|node| !Arc::ptr_eq(node, root))));
+            let sample = match sampler.sample(boundary) {
+                Ok(sample) => sample.map(Arc::new),
+                Err(e) if edited && !(old.is_none() && grid.backdrop.sample.is_some() && sampler.had_boundary(root.id, boundary)) => return Err(e),
+                Err(e) => {
+                    log::warn!("a Repeater keeps the colors it sampled before: {e}");
+                    grid.backdrop.sample.clone()
+                }
+            };
             if sample != grid.backdrop.sample {
                 let mut new = (**root).clone();
                 if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut new.kind {
@@ -1228,7 +1256,7 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     apply(p, &mut grid, &proposed, doc, C)?;
     grid.boundary_distortion = boundary_distortion(boundary_node);
     if grid.needs_backdrop() {
-        grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
+        grid.backdrop.sample = sample_backdrop(doc, boundary_node)?.map(Arc::new);
     }
     proposed.kind = RepeatKind::Repeater(Box::new(grid.clone()));
     validate_template_sources(&proposed, doc, C)?;
@@ -1406,8 +1434,11 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind) else { continue };
         let mut g = old.clone();
         apply(p, &mut g, spec, doc, C)?;
-        if g.needs_backdrop() && g.backdrop.sample.is_none() {
-            g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
+        if g.needs_backdrop()
+            && g.backdrop.sample.is_none()
+            && let Some(boundary) = spec.boundary()
+        {
+            g.backdrop.sample = sample_backdrop(doc, boundary)?.map(Arc::new);
         }
         if g.boundary_distortion.is_none() {
             g.boundary_distortion = spec.boundary().and_then(|n| boundary_distortion(n));

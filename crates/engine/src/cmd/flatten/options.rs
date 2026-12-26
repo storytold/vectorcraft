@@ -563,6 +563,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             }
             (ids, vector, rasterized, linked)
         };
+        rasterfx::refuse_without_inks(failed)?;
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);

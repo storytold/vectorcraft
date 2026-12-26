@@ -206,8 +206,9 @@ fn loaded_art(
     if let Some(base) = base
         && let Some(_reading) = Reading::enter(bytes)
     {
-        super::super::links::resolve(&mut l.doc, base, false, false);
+        let links = super::super::links::resolve(&mut l.doc, base, false, false);
         l.clear_resolved_link_warnings();
+        l.warnings.extend(links.warnings);
     }
     vectorcraft_doc::cancel::check()?;
     l.doc.drop_edit_modes();
@@ -469,13 +470,25 @@ fn read_source(
         xf: Affine::IDENTITY,
         placement: PlacementOptions::default(),
     };
+    let failed = vectorcraft_render::decode_failures();
     blob.proxy = preview(&doc, &art, a.frame).map(Arc::new);
+    // A preview without a CMYK image, for want of memory for its inks, isn't kept: it would stand
+    // in for the file. The file isn't remembered then either, so the next read makes its preview.
+    let lacks_inks = vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks();
+    let mut warnings = a.warnings;
+    if lacks_inks {
+        blob.proxy = None;
+        warnings.push(NO_PREVIEW_INKS.into());
+    }
     let (color_mode, editing_data) = (doc.color_mode, a.editing_data);
     // Drawing it needn't read it again.
     vectorcraft_doc::cancel::check()?;
     vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
-    let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
-    if !confined {
+    // A file with a placed file read without a preview isn't remembered either: the warning would
+    // come back with every later read, when there is memory again.
+    let lacks_preview = warnings.iter().any(|w| says_no_preview(w));
+    let s = Source { blob, key, page_box, frame: a.frame, warnings, color_mode, editing_data };
+    if !confined && !lacks_preview {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
         if m.len() >= MEMO_SIZE {
@@ -484,6 +497,16 @@ fn read_source(
         m.push((path.map(str::to_string), s.clone()));
     }
     Ok(s)
+}
+
+/// The warning for a placed file read without making a preview of it ([`read_source`]). The document
+/// may hold one from an earlier read, which it keeps ([`store`]).
+pub(crate) const NO_PREVIEW_INKS: &str = "no preview of the placed file was made: there isn't enough memory for the inks of a CMYK image in it";
+
+/// Whether `warning` is [`NO_PREVIEW_INKS`], of the file read itself or, after its file's name, of a
+/// file placed in it.
+pub(crate) fn says_no_preview(warning: &str) -> bool {
+    warning.strip_suffix(NO_PREVIEW_INKS).is_some_and(|name| name.is_empty() || name.ends_with(": "))
 }
 
 /// The most files remembered.
@@ -545,9 +568,13 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
     }
 }
 
-/// `s` stored in `d` (objects showing the same thing share one blob).
+/// `s` stored in `d` (objects showing the same thing share one blob). A file stored without a
+/// preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has.
 pub(crate) fn store(d: &mut Document, s: &Source) {
-    d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+    let blob = d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+    if blob.proxy.is_none() {
+        blob.proxy.clone_from(&s.blob.proxy);
+    }
 }
 
 /// A new placed document of `d` showing `s` at 100%, where its art lies in the file.

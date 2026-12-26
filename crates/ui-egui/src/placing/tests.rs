@@ -2540,6 +2540,32 @@ fn what_the_user_places_is_read_off_the_ui_thread_and_commands_read_at_once() {
     assert_eq!(names(&app), ["a.tif", "a.tif", "b.bmp", "c.png"]);
 }
 
+/// The Place dialog's OK with several files says in the status bar which thumbnails lack an image,
+/// and keeps every note for its hover. With the memory for the image's inks it says nothing.
+#[test]
+fn a_place_cursor_whose_thumbnails_lack_an_image_says_so() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [184, 0, 95, 29].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im)))).unwrap();
+    let card = vectorcraft_format::save_file(&d);
+    let files = [json!({"path": saved("lacking", "a.vectorcraft", &card)}), json!({"path": saved("lacking", "b.vectorcraft", &card)})];
+    let mut app = app(false);
+    let load = |app: &mut VectorcraftApp| crate::place::confirm(app, files.to_vec(), Default::default()).unwrap();
+    let r = with_image_room(1, || load(&mut app));
+    let notes: Vec<String> =
+        r["files"].as_array().unwrap().iter().map(|f| format!("{}: {}", f["name"].as_str().unwrap(), warnings(f).concat())).collect();
+    assert_eq!(notes.len(), 2, "{r}");
+    assert!(notes[0].starts_with("a.vectorcraft: an image"), "{notes:?}");
+    assert_eq!(app.ui.status, format!("Loaded the place cursor with 2 notes on its thumbnails: {}", notes[0]));
+    assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
+    app.status("");
+    load(&mut app);
+    assert_eq!(app.ui.status, "", "the thumbnails show the image");
+}
+
 /// A click and a drag of the place cursor read their files off the UI thread, and place them as
 /// a click and a drag place them when they are read at once.
 #[test]
