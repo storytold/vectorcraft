@@ -173,12 +173,17 @@
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `exact-rounding`: a comparison without room for rounding of two measured boxes, or of a value with
 //!   a mix of two others ([`exact_rounding`]).
+//! - `unseen-move`: a command that moves an object, when the test then only compares what it reads after
+//!   the command, which also agrees when nothing moves ([`unseen_move`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
+//!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
+//!   workspace.
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -204,6 +209,8 @@
 //! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
 //! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `double-borrow`: a guard of a cell or a lock taken while the test still holds another one of it, so
+//!   the test panics or hangs ([`double_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
 //! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
@@ -276,6 +283,7 @@ mod deep_stack;
 mod default_brush;
 mod default_swatch;
 mod document_date;
+mod double_borrow;
 mod dropped_frame;
 mod dropped_parse;
 mod effect_params;
@@ -316,8 +324,10 @@ mod thread_limit;
 mod timed_gate;
 mod unbounded_wait;
 mod unheld_answer;
+mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unseen_move;
 mod value_skip;
 mod written_id;
 
@@ -404,8 +414,10 @@ pub enum Rule {
     ValueSkip,
     FittedBounds,
     ExactRounding,
+    UnseenMove,
     CacheKey,
     UnlistedParam,
+    UnknownCommand,
     SessionFonts,
     BareRefusal,
     SetCompare,
@@ -419,6 +431,7 @@ pub enum Rule {
     FixedBytes,
     DroppedParse,
     MessageBorrow,
+    DoubleBorrow,
     DroppedFrame,
     HeldWait,
     UnheldAnswer,
@@ -475,8 +488,10 @@ impl Rule {
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::ExactRounding,
+        Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
         Rule::SetCompare,
@@ -490,6 +505,7 @@ impl Rule {
         Rule::FixedBytes,
         Rule::DroppedParse,
         Rule::MessageBorrow,
+        Rule::DoubleBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
         Rule::UnheldAnswer,
@@ -546,8 +562,10 @@ impl Rule {
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::ExactRounding => "exact-rounding",
+            Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
             Rule::SetCompare => "set-compare",
@@ -561,6 +579,7 @@ impl Rule {
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
+            Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
             Rule::UnheldAnswer => "unheld-answer",
@@ -651,6 +670,9 @@ impl Rule {
             Rule::FittedBounds => {
                 "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
             }
+            Rule::UnseenMove => {
+                "also compare with a value that the test reads before the command, such as `let before = bounds(&s, id);` and then the place that it has to have, or with the place in numbers"
+            }
             Rule::ExactRounding => {
                 "leave room for rounding: `outer.inflate(1e-9, 1e-9).contains_rect(inner)`, or assert that the difference is small (1e-9 for `f64` points, 1e-6 for `f32` color channels). Two ways to reach one number differ in the last bits"
             }
@@ -659,6 +681,9 @@ impl Rule {
             }
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
+            Rule::UnknownCommand => {
+                "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
@@ -690,6 +715,9 @@ impl Rule {
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DoubleBorrow => {
+                "bind the guard to a local once and use it for both (`let app = panel.app();` in a block of its own), or bind the first value in a statement before the second one: a guard that no local holds lives to the end of its statement"
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
@@ -900,8 +928,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
     let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
-    let helper_files: Vec<String> =
-        files.iter().filter(|p| crates.contains(&crate_of(p)) || (engine_tests && is_engine_test_helper(p))).cloned().collect();
+    let interface_tests = crates.contains(INTERFACE_TEST_CRATE);
+    let shared = |p: &str| (engine_tests && is_engine_test_helper(p)) || (interface_tests && crate_of(p) == INTERFACE_CRATE);
+    let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p)) || shared(p)).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
@@ -930,7 +959,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let beside = read_all(root, &helper_files)?;
     let sources = read_all(root, &present)?;
     // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
-    let declaring: Vec<String> = files.iter().filter(|p| command_specs::declares(p) || effect_params::declares(p)).cloned().collect();
+    // A test of the app can also run a command of the app.
+    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || p == crate::ui_commands::MIRROR;
+    let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
@@ -2814,7 +2845,8 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
 }
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
-/// `crates/testkit`, and the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]).
+/// `crates/testkit`, the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
+/// interface's test crate and harness ([`INTERFACE_TEST_CRATE`], [`INTERFACE_HARNESS`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let file = parts.next().unwrap_or_default();
@@ -2824,6 +2856,8 @@ fn is_test_file(path: &str) -> bool {
         || parts.any(|d| d == "tests" || d == "benches")
         || path.starts_with("crates/testkit/")
         || path.starts_with(ENGINE_TEST_CRATES)
+        || path.starts_with(INTERFACE_HARNESS)
+        || crate_of(path) == INTERFACE_TEST_CRATE
 }
 
 /// Whether a `cfg` predicate holds only in test builds: `test`, or an `all(…)` with such a
@@ -2896,14 +2930,15 @@ type Def = (String, bool, Vec<String>);
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
 /// An engine test crate also reaches the helpers of the files it includes, and those of
-/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own.
+/// [`ENGINE_TEST_SUPPORT`] that have the name of none of its own; [`INTERFACE_TEST_CRATE`] does the
+/// same with those of [`INTERFACE_HARNESS`].
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
     let sources: HashMap<&str, &str> = files.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
     // Each file's path, its definitions, and the names its own definitions decide.
     let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
         let mut m = mask(src);
-        if path.starts_with(ENGINE_TEST_CRATES) {
+        if path.starts_with(ENGINE_TEST_CRATES) || crate_of(path) == INTERFACE_TEST_CRATE {
             // Scan included helpers at the same brace depth as the include.
             let mut expanded = String::new();
             let mut copied = 0;
@@ -2950,13 +2985,19 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
     testkit.retain(|(name, ..)| name != "wait_until");
     let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
+    let harness: Vec<Def> =
+        by_file.iter().filter(|(path, ..)| path.starts_with(INTERFACE_HARNESS)).flat_map(|(_, own, _)| own.iter().cloned()).collect();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| {
             let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
-            let engine = if krate.starts_with(ENGINE_TEST_CRATES) { &engine[..] } else { &[][..] };
+            let shared = match krate.as_str() {
+                INTERFACE_TEST_CRATE => &harness[..],
+                k if k.starts_with(ENGINE_TEST_CRATES) => &engine[..],
+                _ => &[][..],
+            };
             let names: HashSet<&str> = own.iter().map(|d| d.0.as_str()).collect();
-            let shared = engine.iter().filter(|d| !names.contains(d.0.as_str()));
+            let shared = shared.iter().filter(|d| !names.contains(d.0.as_str()));
             (krate.clone(), checking(HashSet::new(), own.iter().chain(testkit).chain(shared)))
         })
         .collect();
@@ -3066,6 +3107,18 @@ const ENGINE_TEST_SUPPORT: &str = "crates/engine-test-support";
 fn is_engine_test_helper(path: &str) -> bool {
     crate_of(path) == ENGINE_TEST_SUPPORT || path.starts_with("crates/engine/src/tests/support/")
 }
+
+/// The crate that holds only tests of the interface.
+const INTERFACE_TEST_CRATE: &str = "crates/ui-egui-tests";
+
+/// The start of the paths of the harness that the interface's own tests and [`INTERFACE_TEST_CRATE`]
+/// use (`testing.rs` and the files in `testing`).
+const INTERFACE_HARNESS: &str = "crates/ui-egui/src/testing";
+
+/// The crate whose tests are also in [`INTERFACE_TEST_CRATE`], at the same paths. Its files are read
+/// with a change to that crate: they hold the harness, the helpers both `include!`, and the panels
+/// that the tests drive.
+const INTERFACE_CRATE: &str = "crates/ui-egui";
 
 /// The line ranges and target paths of standalone `include!` calls.
 fn included_files(path: &str, src: &str, m: &[u8]) -> Vec<(usize, usize, String)> {
@@ -3240,6 +3293,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(exact_rounding::hits(&file));
+    hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
@@ -3255,6 +3309,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
+    hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
     hits.extend(unheld_answer::hits(&file));
@@ -17746,6 +17801,26 @@ mod tests {
     }
 
     #[test]
+    fn the_interfaces_test_crate_reaches_the_harness_and_the_helpers_it_includes() {
+        let helper = "pub fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\n";
+        let test = "#[test]\nfn t() {\n    same(f(), 1);\n}\n";
+        let path = "crates/ui-egui-tests/src/panels/layers.rs";
+        let including = format!("{test}include!(\"../../../ui-egui/src/tests/support/panels/layers.rs\");\n");
+        let included = "crates/ui-egui/src/tests/support/panels/layers.rs";
+        for (shared, src) in [("crates/ui-egui/src/testing/panel_harness.rs", test), (included, including.as_str())] {
+            assert_eq!(crate_of(shared), INTERFACE_CRATE, "{shared}");
+            let files = [(shared, helper), (path, src), ("crates/y/src/tests.rs", test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+            let ctx = Ctx { helpers: asserting_helpers(&files), ..Ctx::default() };
+            assert_eq!(hits_in(path, src, &ctx), [], "{shared}");
+            assert_eq!(hits_in("crates/y/src/tests.rs", test, &ctx), [(2, "no-assertion")], "{shared} is not a helper of another crate");
+        }
+        // A helper of the interface's other files does not count: the crate cannot call it.
+        let own = [("crates/ui-egui/src/panels/tests.rs", helper), (path, test)].map(|(p, s)| (p.to_owned(), s.to_owned()));
+        let ctx = Ctx { helpers: asserting_helpers(&own), ..Ctx::default() };
+        assert_eq!(hits_in(path, test, &ctx), [(2, "no-assertion")]);
+    }
+
+    #[test]
     fn generic_asserting_calls_count_for_functions_and_methods() {
         for call in ["check_round_trip::<u8>()", "check_round_trip::<A, Vec<B>>(x)", "value.check::<T>()", "value.check :: <Vec<Vec<T>>> ()"] {
             let src = format!("#[test]\nfn t() {{\n    {call};\n}}\n");
@@ -17912,6 +17987,8 @@ mod tests {
             "crates/testkit/src/lib.rs",
             "crates/engine-tests-draw/src/cmd/live/mesh.rs",
             "crates/engine-test-support/src/history.rs",
+            "crates/ui-egui-tests/src/panels/layers.rs",
+            "crates/ui-egui/src/testing/picks.rs",
         ] {
             assert_eq!(hits_in(test_file, shipped, &ctx()), [(2, "sleep")], "{test_file}");
         }

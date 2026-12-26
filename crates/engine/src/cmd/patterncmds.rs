@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::live::{nodes_bounds_alike, nodes_bounds_with};
+pub(crate) use vectorcraft_doc::pattern::add_pattern;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
 use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
@@ -300,12 +301,6 @@ fn unique_pattern_name(d: &Document, base: &str) -> String {
 
 fn next_pattern_name(d: &Document) -> String {
     (1..).map(|i| format!("New Pattern {i}")).find(|n| d.pattern(n).is_none() && !d.swatch_name_taken(n)).unwrap_or_else(|| "New Pattern".to_string())
-}
-
-/// Add pattern `def` and its swatch.
-pub(crate) fn add_pattern(d: &mut Document, def: PatternDef) {
-    d.swatches.push(vectorcraft_color::Swatch { name: def.name.clone(), paint: pattern_paint(&def.name), global: false, spot: false });
-    d.patterns.push(def);
 }
 
 /// The options of a pattern that a caller gives with its art (`document.patch`), as the document
