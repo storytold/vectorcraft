@@ -1981,30 +1981,33 @@ fn lines_around(text: &vectorcraft_doc::TextObject, wrap: Vec<vectorcraft_doc::W
 }
 
 /// Can the wrap object of `shape` reach the lines of `text`, a frame of threaded type with the bounds
-/// `frame`? The lines of all of the thread aren't laid out: they are taken to reach `rise` above the
-/// frame's top (right of its right edge in vertical type), as First Baseline and a small leading can
-/// place them. The frame's inset keeps lines as far from its edges as from the object, so it adds
-/// nothing to the object's offset.
+/// `frame`? Allow `rise` above the frame's top (right of its right edge in vertical type) for line
+/// ascents and upward baseline shifts from negative paragraph spacing. The frame's inset keeps lines
+/// as far from its edges as from the object, so it adds nothing to the object's offset.
 fn reaches_frame(shape: &vectorcraft_doc::WrapShape, text: &vectorcraft_doc::TextObject, frame: Rect, rise: f64) -> bool {
     let lines = if text.vertical { Rect { x1: frame.x1 + rise, ..frame } } else { Rect { y0: frame.y0 - rise, ..frame } };
     let reach = shape.wrap.offset.max(0.0);
     shape.wrap.invert || shape.path.bounds().is_some_and(|b| b.inflate(reach, reach).overlaps(lines))
 }
 
-/// The largest ascent of the lines of the text objects `frames` of `doc`.
-fn tallest_line(doc: &Document, frames: &BTreeSet<NodeId>) -> f64 {
-    let mut tallest = 0.0;
+/// The largest rise from any baseline to the top of its line or a later line in the threaded
+/// stories, laid out as point type to include lines that don't fit in their frames.
+fn largest_rise(doc: &Document, frames: &BTreeSet<NodeId>) -> f64 {
+    let mut rise: f64 = 0.0;
     doc.walk(|n| {
         if let NodeKind::Text(text) = &n.kind
             && frames.contains(&n.id)
         {
-            // As point type, which has the lines that don't fit the frame too.
             let point = vectorcraft_doc::TextObject { kind: vectorcraft_doc::TextKind::Point, ..vectorcraft_doc::TextObject::clone(text) };
             let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &point).lines;
-            tallest = lines.iter().map(|line| line.ascent).fold(tallest, f64::max);
+            let mut max_baseline = f64::NEG_INFINITY;
+            for line in lines {
+                max_baseline = max_baseline.max(line.baseline);
+                rise = rise.max(max_baseline - line.baseline + line.ascent);
+            }
         }
     });
-    tallest
+    rise
 }
 
 /// The unread objects whose replacements lack an object with text wrap options that they held.
@@ -2067,7 +2070,7 @@ impl LostWraps {
         if vectorcraft_doc::text::wrap_work(&before) > MAX_WRAP_WORK {
             return Err("it has too many text objects".into());
         }
-        let tallest = std::cell::LazyCell::new(|| tallest_line(&before, threaded));
+        let rise = std::cell::LazyCell::new(|| largest_rise(&before, threaded));
         let mut wrapped = vec![];
         vectorcraft_doc::text::wrap_sources(&before, |n, around, shapes| {
             let NodeKind::Text(text) = &n.kind else { return };
@@ -2076,7 +2079,7 @@ impl LostWraps {
             let moves_type = if lost.is_empty() {
                 false
             } else if threaded.contains(&n.id) {
-                frame.bounds().is_some_and(|b| lost.iter().any(|(_, shape)| reaches_frame(shape, text, b, *tallest)))
+                frame.bounds().is_some_and(|b| lost.iter().any(|(_, shape)| reaches_frame(shape, text, b, *rise)))
             } else {
                 let left = left.into_iter().map(|(_, shape)| shape.clone()).collect();
                 text.runs.iter().any(|run| !run.text.is_empty()) && lines_around(text, left) != lines_around(text, shapes.clone())
@@ -5586,11 +5589,11 @@ mod candidate_tests {
     fn a_wrap_object_in_an_unread_group_keeps_the_group_where_type_wraps_around_it() {
         use vectorcraft_doc::{AreaOptions, FirstBaseline, Justify, TextObject};
         // `area`: where area type goes into the layer, 0 for below the group and 1 for above it, that
-        // type, and whether its frame is the second one of a thread, whose first is on top of the
-        // layer. `held`: how many area type objects are at the bottom of the group. With more than
+        // type, and the optional first frame of its thread, on top of the layer.
+        // `held`: how many area type objects are at the bottom of the group. With more than
         // one, the wrap object has 10,000 anchors. `change` gets the group's objects, bottom first.
         // The result: is the wrap object still there?
-        let replaced = |area: Option<(usize, TextObject, bool)>, held: usize, change: fn(&mut [Node])| {
+        let replaced = |area: Option<(usize, TextObject, Option<TextObject>)>, held: usize, change: fn(&mut [Node])| {
             let mut doc = Document::new(100.0, 100.0);
             let mut objects = vec![];
             for _ in 0..held {
@@ -5605,11 +5608,12 @@ mod candidate_tests {
             let group = Node::group(doc.alloc_id(), objects.into_iter().map(Arc::new).collect());
             let id = doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
             let mut threaded = BTreeSet::new();
-            if let Some((index, text, second)) = area {
+            if let Some((index, text, first)) = area {
                 let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
                 let text = doc.insert(Some(doc.layers[0].id), index, text).unwrap();
-                if second {
-                    threaded.extend([text, insert_area(&mut doc, 2, Rect::new(0.0, 0.0, 30.0, 30.0))]);
+                if let Some(first) = first {
+                    let first = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(first)));
+                    threaded.extend([text, doc.insert(Some(doc.layers[0].id), 2, first).unwrap()]);
                 }
             }
             let mut page = Document::new(100.0, 100.0);
@@ -5629,18 +5633,18 @@ mod candidate_tests {
         // Words that fit every frame here, and more of them than the frames hold.
         let story = "it is as if we go on ".repeat(20);
         let whole = || area(Rect::new(0.0, 0.0, 100.0, 100.0), &story, AreaOptions::default());
-        let below = || Some((0, whole(), false));
+        let below = || Some((0, whole(), None));
         assert_eq!(replaced(below(), 0, |_| {}), refused, "type below the group");
-        assert_eq!(replaced(Some((1, whole(), false)), 0, |_| {}), Ok(false), "type above the group");
+        assert_eq!(replaced(Some((1, whole(), None)), 0, |_| {}), Ok(false), "type above the group");
         // The frame ends before the object, whose left edge is at 40 and whose offset is 6.
         let frame = Rect::new(0.0, 0.0, 35.0, 100.0);
         let mut right = area(frame, &story, AreaOptions::default());
         right.para.justify = Justify::Right;
-        assert_eq!(replaced(Some((0, right, false)), 0, |_| {}), refused, "type within the offset");
+        assert_eq!(replaced(Some((0, right, None)), 0, |_| {}), refused, "type within the offset");
         let options = AreaOptions { first_baseline: FirstBaseline::Fixed, first_baseline_min: 45.0, ..AreaOptions::default() };
         let short = area(frame, "it", options);
-        assert_eq!(replaced(Some((0, short, false)), 0, |_| {}), Ok(false), "left-aligned type keeps its place");
-        let ending_at = |x: f64, options: AreaOptions| Some((0, area(Rect::new(0.0, 0.0, x, 100.0), &story, options), false));
+        assert_eq!(replaced(Some((0, short, None)), 0, |_| {}), Ok(false), "left-aligned type keeps its place");
+        let ending_at = |x: f64, options: AreaOptions| Some((0, area(Rect::new(0.0, 0.0, x, 100.0), &story, options), None));
         assert_eq!(replaced(ending_at(30.0, AreaOptions::default()), 0, |_| {}), Ok(false), "type the object doesn't reach");
         let inset = AreaOptions { inset: 5.0, ..AreaOptions::default() };
         assert_eq!(replaced(ending_at(30.0, inset), 0, |_| {}), Ok(false), "an inset doesn't bring type nearer");
@@ -5651,24 +5655,28 @@ mod candidate_tests {
         let under = |text: &str, first_baseline: FirstBaseline| {
             area(Rect::new(0.0, 60.0, 100.0, 100.0), text, AreaOptions { first_baseline, ..AreaOptions::default() })
         };
-        assert_eq!(replaced(Some((0, under(&story, FirstBaseline::Ascent), false)), 0, |_| {}), Ok(false), "a first line inside its frame");
-        assert_eq!(replaced(Some((0, under(&story, FirstBaseline::Fixed), false)), 0, |_| {}), refused, "a first line above its frame");
+        assert_eq!(replaced(Some((0, under(&story, FirstBaseline::Ascent), None)), 0, |_| {}), Ok(false), "a first line inside its frame");
+        assert_eq!(replaced(Some((0, under(&story, FirstBaseline::Fixed), None)), 0, |_| {}), refused, "a first line above its frame");
         // The second line's 40-point character is set 1 point below the first baseline.
         let mut tall = under("i\n", FirstBaseline::Ascent);
         tall.runs.push(vectorcraft_doc::TextRun::new("i", vectorcraft_doc::CharStyle { size: 40.0, leading: Some(1.0), ..Default::default() }));
-        assert_eq!(replaced(Some((0, tall, false)), 0, |_| {}), refused, "a second line that starts above its frame");
+        assert_eq!(replaced(Some((0, tall, None)), 0, |_| {}), refused, "a second line that starts above its frame");
         // Vertical type's first column is at the right edge of its frame, 10 points left of the object.
         let columns = |first_baseline: FirstBaseline| {
             let options = AreaOptions { first_baseline, ..AreaOptions::default() };
-            Some((0, TextObject { vertical: true, ..area(Rect::new(0.0, 0.0, 30.0, 100.0), &story, options) }, false))
+            Some((0, TextObject { vertical: true, ..area(Rect::new(0.0, 0.0, 30.0, 100.0), &story, options) }, None))
         };
         assert_eq!(replaced(columns(FirstBaseline::Ascent), 0, |_| {}), Ok(false), "a first column inside its frame");
         assert_eq!(replaced(columns(FirstBaseline::Fixed), 0, |_| {}), refused, "a first column right of its frame");
-        let empty = |second: bool| Some((0, under("", FirstBaseline::Fixed), second));
-        assert_eq!(replaced(empty(false), 0, |_| {}), Ok(false), "a frame without type");
-        assert_eq!(replaced(empty(true), 0, |_| {}), refused, "a frame that type flows into");
-        let far = area(Rect::new(0.0, 80.0, 100.0, 100.0), "", AreaOptions::default());
-        assert_eq!(replaced(Some((0, far, true)), 0, |_| {}), Ok(false), "a frame that type flows into out of reach");
+        let first = |text: &str| area(Rect::new(0.0, 0.0, 30.0, 30.0), text, AreaOptions::default());
+        let empty = |first| Some((0, under("", FirstBaseline::Fixed), first));
+        assert_eq!(replaced(empty(None), 0, |_| {}), Ok(false), "a frame without type");
+        assert_eq!(replaced(empty(Some(first("Wrapped"))), 0, |_| {}), refused, "a frame that type flows into");
+        let far = || area(Rect::new(0.0, 80.0, 100.0, 100.0), "", AreaOptions::default());
+        assert_eq!(replaced(Some((0, far(), Some(first("Wrapped")))), 0, |_| {}), Ok(false), "a frame that type flows into out of reach");
+        let mut spaced = first("Wrapped\nit");
+        spaced.para.space_after = -50.0;
+        assert_eq!(replaced(Some((0, far(), Some(spaced))), 0, |_| {}), refused, "negative paragraph spacing brings type within reach");
         assert_eq!(replaced(None, 1, |_| {}), Ok(false), "type that goes with the group");
         // 250 copies of the wrap object's 10,000 anchors are more than `MAX_WRAP_WORK`.
         assert_eq!(replaced(None, 250, |_| {}), Ok(false), "type that goes with the group isn't counted as wrapped");
