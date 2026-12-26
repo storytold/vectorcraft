@@ -77,7 +77,8 @@ fn inks_at(body: &str, x: f64, y: f64) -> Vec<String> {
     let (mut saved, mut path, mut inks) = (vec![], BezPath::new(), vec![]);
     for line in body.lines() {
         let (args, op) = line.rsplit_once(' ').unwrap_or(("", line));
-        let n: Vec<f64> = args.split_whitespace().filter_map(|v| v.trim_matches(['[', ']']).parse().ok()).collect();
+        let numbers = if matches!(op, "cm" | "m" | "l" | "c") { args } else { "" };
+        let n: Vec<f64> = numbers.split_whitespace().map(|v| v.trim_matches(['[', ']']).parse().unwrap()).collect();
         let point = |i: usize| state.xf * Point::new(n[i], n[i + 1]);
         let rule = if op.ends_with('*') { FillRule::EvenOdd } else { FillRule::NonZero };
         match op {
