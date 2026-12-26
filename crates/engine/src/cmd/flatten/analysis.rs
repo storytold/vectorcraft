@@ -1706,7 +1706,7 @@ pub(crate) fn outlined_text_with_graphics(doc: &Document, n: &Node) -> Option<No
 
 /// [`outlined_text_with_graphics`] with the art of each graphic in a group marked
 /// [`vectorcraft_doc::NodeExtras::inline_art`].
-fn outlined_text_with_marked_graphics(doc: &Document, n: &Node) -> Option<Node> {
+pub(crate) fn outlined_text_with_marked_graphics(doc: &Document, n: &Node) -> Option<Node> {
     match effects::outline_text_with_complete_graphics(doc, n) {
         Some(g) => Some(Node { knockout: Knockout::Off, ..carry(doc, n, g, false) }),
         None => outlined_text_with_instances(doc, n),

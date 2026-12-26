@@ -1811,6 +1811,51 @@ fn inline_graphics_in_core_kinds_count_before_their_art_is_made() {
     }
 }
 
+/// The copies that a Transform effect in an inline graphic makes count against the room of the copy with
+/// the art of each type object, on a perspective plane and off it. Art that does not fit is dropped and
+/// takes no room.
+#[test]
+fn copies_made_by_effects_in_inline_graphics_count_against_one_budget() {
+    use super::budget::SymbolBudget;
+    use super::write::{Mode, Writer, needs};
+
+    const COPIES: u64 = 20;
+    let (mut s, _, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box"})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = path(d.alloc_id().0, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3, "copies": COPIES}), visible: true });
+    d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(group);
+    d.resolve_inline_art();
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    let on_plane = clip.nodes[0].clone();
+    let mut flat = on_plane.clone();
+    flat.extras_mut().perspective = None;
+
+    for (what, n) in [("on a plane", on_plane), ("flat", flat)] {
+        // Whether the type is made with its graphic.
+        let made = |w: &mut Writer<'_>| {
+            if n.projection().is_some() {
+                return w.on_plane(&n).is_some();
+            }
+            let mut lost = vec![];
+            assert!(w.node(&n, false, Mode::Core, &mut lost).is_some(), "{what}");
+            !lost.contains(&needs::INLINE_ART)
+        };
+        let mut w = Writer::new(&clip, usize::MAX);
+        let room = w.symbols.left();
+        assert!(made(&mut w), "{what}");
+        let each = room - w.symbols.left();
+        assert!(each > COPIES, "{what}: {each} objects counted for {COPIES} copies");
+
+        let mut w = Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(3 * each - 1);
+        assert_eq!([made(&mut w), made(&mut w), made(&mut w)], [true, true, false], "{what}");
+        assert_eq!((w.symbols.left(), w.symbols.refusals()), (each - 1, 1), "{what}");
+    }
+}
+
 /// `clip_path` clipping `art`, in a group `id`.
 fn clip_group(id: u64, clip_path: Node, art: Node) -> Node {
     let mut group = Node::group(NodeId(id), vec![Arc::new(clip_path), Arc::new(art)]);

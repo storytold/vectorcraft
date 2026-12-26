@@ -20,9 +20,10 @@ use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, T
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::super::Clipboard;
+use super::budget::NoRoom;
 use super::read::Reader;
 use super::write::{Mode, Writer, invertible, needs};
-use crate::cmd::flatten::{draws_faces, outlined_text, outlined_text_with_graphics, with_three_d_art};
+use crate::cmd::flatten::{draws_faces, outlined_text, outlined_text_with_marked_graphics, with_three_d_art};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
 
 /// Copy: the kind of type object `n` (its type `t`). In [`Mode::Core`] it is drawn with core
@@ -59,8 +60,9 @@ pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], u
 }
 
 /// Type as its outlines, painted as the type is, and on its perspective plane when it has one. Its
-/// inline graphics are their art, which counts in the copy's [`super::budget::SymbolBudget`] before it is
-/// made, and hold the image of a member with a 3D effect in Rendered mode ([`with_three_d_art`]).
+/// inline graphics are their art while the copy has room for it
+/// ([`super::budget::SymbolBudget::graphics`]), and hold the image of a member with a 3D effect in
+/// Rendered mode ([`with_three_d_art`]).
 fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str>) -> CoKind {
     // The outlines group carries the node's transparency, which the node itself keeps: only its
     // members are drawn here.
@@ -74,12 +76,20 @@ fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str
     } else if w.clipping {
         // Inline graphics are no part of a region to clip by.
         outlined_text(&w.doc, n, true)
-    } else if w.symbols.take(&w.doc, n).is_ok() {
-        with_three_d_art(draws_faces(n), || outlined_text_with_graphics(&w.doc, n))
     } else {
-        // The copy has no room for the art of the inline graphics.
-        own.push(needs::INLINE_ART);
-        outlined_text(&w.doc, n, false)
+        let make = || with_three_d_art(draws_faces(n), || outlined_text_with_marked_graphics(&w.doc, n));
+        match w.symbols.graphics(&w.doc, n, make) {
+            Ok(mut art) => {
+                if let Some(art) = &mut art {
+                    vectorcraft_render::effects::unmark_inlines(art);
+                }
+                art
+            }
+            Err(NoRoom) => {
+                own.push(needs::INLINE_ART);
+                outlined_text(&w.doc, n, false)
+            }
+        }
     };
     let Some(outlines) = outlines else {
         own.push(needs::TEXT);

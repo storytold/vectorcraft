@@ -63,7 +63,7 @@ pub(crate) use analysis::{
     separate_clipping_type, shows_faces, with_three_d_art,
 };
 #[cfg(feature = "craft-objects")]
-pub(crate) use analysis::{draws_faces, instance_group, outlined_text, outlined_text_with_graphics};
+pub(crate) use analysis::{draws_faces, instance_group, outlined_text, outlined_text_with_marked_graphics};
 pub(crate) use apply::{
     OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in, flatten_document_noting_undecoded,
     flatten_expanded_noting_in, has_transparent_tile_images, mask_drops_on, placed_art_shows_transparency, raster_scale,

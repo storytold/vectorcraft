@@ -78,6 +78,24 @@ impl SymbolBudget {
         Ok(Some(art))
     }
 
+    /// Type `n` of `doc` as `make` draws it, with the art of its inline graphics in groups marked
+    /// [`vectorcraft_doc::NodeExtras::inline_art`], when there is room for all that the graphics show.
+    /// That is counted before `make` runs ([`Self::take`]). The copies that effects in the graphics make
+    /// are known only from the art, so what it holds beyond that count is counted after. Art that does
+    /// not fit then is dropped.
+    pub(super) fn graphics(&mut self, doc: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, NoRoom> {
+        let before = self.left;
+        self.take(doc, n)?;
+        let taken = before - self.left;
+        let art = make();
+        let more = art.as_ref().map_or(0, |art| graphics_weight(doc, art).saturating_sub(taken));
+        let fits = self.spend(more);
+        if art.is_none() || fits.is_err() {
+            self.give_back(before);
+        }
+        fits.map(|()| art)
+    }
+
     /// The objects that the symbol instances and inline graphics in `n`, an object of `doc`, show, the
     /// instances in that art included, when there is room for all of them. They are not counted yet.
     pub(super) fn room_for(&mut self, doc: &Document, n: &Node) -> Result<u64, NoRoom> {
@@ -180,6 +198,15 @@ pub(super) fn paint_weight(items: usize, shapes: &[(PathData, FillRule)]) -> u64
     let paths = shapes.iter().fold(0_u64, |sum, (path, _)| sum.saturating_add(anchor_objects(path) as u64).saturating_add(1));
     let group = u64::from(!shapes.is_empty());
     paths.saturating_add(group).saturating_mul(items as u64)
+}
+
+/// The [`weight`] of the art of inline graphics in `n`, type of `doc` as drawn: of its groups marked
+/// [`vectorcraft_doc::NodeExtras::inline_art`]. The letters are not counted.
+fn graphics_weight(doc: &Document, n: &Node) -> u64 {
+    if n.extras().inline_art {
+        return weight(doc, n);
+    }
+    n.children().into_iter().flatten().fold(0, |sum, c| sum.saturating_add(graphics_weight(doc, c)))
 }
 
 /// The objects in `n`, art of `doc`, its masks included, with those that long paths, type (one for

@@ -827,8 +827,7 @@ impl<'a> Writer<'a> {
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return self.symbols.instance(&self.doc, n, || on_plane(&self.doc, n)).ok()?;
         }
-        self.symbols.take(&self.doc, n).ok()?;
-        on_plane(&self.doc, n)
+        self.symbols.graphics(&self.doc, n, || on_plane(&self.doc, n)).ok()?
     }
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
