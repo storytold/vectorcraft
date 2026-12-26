@@ -51,8 +51,9 @@ impl Document {
         });
         found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
-    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches that ends at the
-    /// last one looked for. A name the document has no swatch for is left out.
+    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches that ends once
+    /// each has been found; it reads them all when the document holds no swatch of one of the names.
+    /// A name [`Document::swatch`] finds nothing for is left out.
     pub fn swatches_named<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> HashMap<&str, &Swatch> {
         let mut wanted: HashSet<&str> = names.into_iter().collect();
         let mut found: HashMap<&str, &Swatch> = HashMap::new();

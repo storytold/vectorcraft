@@ -337,13 +337,16 @@ fn probe_skipping(
 
 /// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art
 /// (whatever ids the objects of each have) under that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
+/// Of several patterns with one name the first counts, which is the one that name paints with.
 pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Option<String> {
     let def = lib.pattern(name)?;
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
     let copy = |n: &str| {
         n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
-    let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && same_but_ids(&p.art, &def.art)).collect();
+    let mut named = std::collections::HashSet::new();
+    let firsts = d.patterns.iter().filter(|p| copy(&p.name) && named.insert(p.name.as_str()));
+    let mut found: Vec<&PatternDef> = firsts.filter(|p| bare(p) == bare(def) && same_but_ids(&p.art, &def.art)).collect();
     found.sort_by_key(|p| p.name != name);
     found.first().map(|p| p.name.clone())
 }
@@ -679,6 +682,12 @@ mod tests {
         let lib = with_square(3, 5.0);
         assert_eq!(existing_pattern(&with_square(8, 5.0), &lib, "Dots").as_deref(), Some("Dots"));
         assert_eq!(existing_pattern(&with_square(8, 6.0), &lib, "Dots"), None, "another square");
+        // The name paints with the first pattern it has.
+        let mut two = with_square(8, 6.0);
+        two.patterns.extend(lib.patterns.iter().cloned());
+        assert_eq!(existing_pattern(&two, &lib, "Dots"), None, "the second of the name");
+        two.patterns.reverse();
+        assert_eq!(existing_pattern(&two, &lib, "Dots").as_deref(), Some("Dots"), "the first of the name");
     }
 
     fn grit_doc() -> Document {

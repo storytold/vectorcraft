@@ -1668,12 +1668,18 @@ pub(crate) struct Imported {
 
 impl Imported {
     fn placed(&mut self, r: Res, from: &str, p: &Placed) {
+        self.listed(r, from, p);
+        if let Placed::Reused(to) | Placed::Renamed(to) = p {
+            self.relink.renames.entry(r).or_default().insert(from.to_string(), to.clone());
+        }
+    }
+    /// [`Self::placed`] for a resource that no object links to, as an earlier one has its name.
+    fn listed(&mut self, r: Res, from: &str, p: &Placed) {
         if matches!(p, Placed::Added | Placed::Renamed(_)) {
             self.added += 1;
         }
         if let Placed::Reused(to) | Placed::Renamed(to) = p {
             self.renamed.push(json!({"kind": r.id(), "from": from, "to": to}));
-            self.relink.renames.entry(r).or_default().insert(from.to_string(), to.clone());
         }
     }
     /// Lay out the type that came without its layout in the art of the symbols, patterns and graph
@@ -1839,9 +1845,14 @@ impl Clipboard {
         }
     }
 
+    /// The global and spot swatches the objects use.
+    fn used_bases(&self, used: &Used) -> Vec<&Swatch> {
+        self.swatches.iter().filter(|w| is_base(w) && used.has(Res::Swatch, &w.name)).collect()
+    }
+
     /// The used global and spot colours whose name `d` gives another one: (pasted, document).
     pub(super) fn conflicts<'a, 'd>(&'a self, d: &'d Document, used: &Used) -> Vec<(&'a Swatch, &'d Swatch)> {
-        let bases: Vec<&Swatch> = self.swatches.iter().filter(|w| is_base(w) && used.has(Res::Swatch, &w.name)).collect();
+        let bases = self.used_bases(used);
         let ours = d.swatches_named(bases.iter().map(|w| w.name.as_str()));
         bases
             .into_iter()
@@ -2067,12 +2078,13 @@ impl Clipboard {
                     let p = found.unwrap_or_else(|| {
                         let swatch_names = swatch_names.get_or_insert_with(|| taken_names(d));
                         // Its swatch comes along under the same name, which skips the reserved swatch
-                        // names too, except its own name when that is reserved for a swatch of it.
+                        // names too, except its own name when that is reserved for a swatch of it. A
+                        // later pattern of the name is not the one the swatch paints with.
                         let skipped = Cell::new(false);
                         let ours = |w: &Swatch| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == def.name);
                         let name = names.free_name(&def.name, |n| {
                             let used = swatch_names.contains(n);
-                            let held = !used && choices.reserved.get(n).is_some_and(|w| n != def.name || !ours(w));
+                            let held = !used && choices.reserved.get(n).is_some_and(|w| !first || n != def.name || !ours(w));
                             skipped.set(skipped.get() || held);
                             used || held
                         });
@@ -2485,7 +2497,7 @@ impl Clipboard {
     /// Global and spot colours (a name conflict merges or adds as `choices` say), then the tint
     /// swatches of the tints used and the gradient swatches.
     fn import_swatches(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool, out: &mut Imported) {
-        let bases: Vec<&Swatch> = self.swatches.iter().filter(|w| is_base(w) && used.has(Res::Swatch, &w.name)).collect();
+        let bases = self.used_bases(used);
         if bases.is_empty() && !self.swatches.iter().any(|w| used.carries(w)) {
             return;
         }
@@ -2512,6 +2524,19 @@ impl Clipboard {
         let namespace = SwatchNames { plates: plate_names, occupied, orphaned, reserved: &choices.reserved };
         let conflicts: BTreeSet<String> =
             if same_doc { BTreeSet::new() } else { self.conflicts(d, used).into_iter().map(|(w, _)| w.name.clone()).collect() };
+        // What links to a name that several swatches have follows the first of them. The others come in
+        // without taking the name from it.
+        let mut firsts: HashMap<&str, &Swatch> = HashMap::new();
+        for w in self.swatches.iter().filter(|w| used.carries(w)) {
+            firsts.entry(w.name.as_str()).or_insert(w);
+        }
+        let place = |out: &mut Imported, w: &Swatch, p: &Placed| {
+            if firsts.get(w.name.as_str()).is_none_or(|first| std::ptr::eq(*first, w)) {
+                out.placed(Res::Swatch, &w.name, p);
+            } else {
+                out.listed(Res::Swatch, &w.name, p);
+            }
+        };
         for w in &bases {
             let p = if conflicts.contains(&w.name) && choices.of(&w.name) == SwatchChoice::Merge {
                 out.merged += 1;
@@ -2525,7 +2550,7 @@ impl Clipboard {
                 out.reserved_named |= reserved_named;
                 p
             };
-            out.placed(Res::Swatch, &w.name, &p);
+            place(out, w, &p);
         }
         // Linked colours show the document's swatch of their link.
         for w in &bases {
@@ -2540,7 +2565,7 @@ impl Clipboard {
             out.relink.paint(&mut w.paint);
             let (p, reserved_named) = add_swatch(d, &mut index, &w, def, same_doc, &out.relink, &namespace);
             out.reserved_named |= reserved_named;
-            out.placed(Res::Swatch, &def.name, &p);
+            place(out, def, &p);
         }
     }
 
@@ -3204,7 +3229,7 @@ mod tests {
         assert_eq!(names.free_name("None", |n| n == "None"), "None 2");
         assert_eq!(names.free_name("Glow", |n| n == "Glow 4"), "Glow 5");
         names.push("Glow 5");
-        assert_eq!(names.free_name("Glow", |_| false), "Glow 6");
+        assert_eq!(names.free_name("Glow", |n| n == "Glow 4"), "Glow 6");
         assert_eq!(names.first("Glow 5"), Some(8));
     }
 
@@ -3333,14 +3358,20 @@ mod tests {
         Swatch { name: name.into(), paint: Paint::solid(Color::gray(k)), global: true, spot: false }
     }
 
-    /// Pastes `swatches`, all used → what each one's objects link to, in order.
-    fn paste_swatches(d: &mut Document, swatches: Vec<Swatch>, choices: &SwatchChoices, same_doc: bool) -> Vec<String> {
-        let names: Vec<String> = swatches.iter().map(|w| w.name.clone()).collect();
+    /// Pastes `swatches`, all used.
+    fn import_all_swatches(d: &mut Document, swatches: Vec<Swatch>, choices: &SwatchChoices, same_doc: bool) -> Imported {
         let mut used = Used::default();
-        used.names.entry(Res::Swatch).or_default().extend(names.iter().cloned());
+        used.names.entry(Res::Swatch).or_default().extend(swatches.iter().map(|w| w.name.clone()));
         let clip = Clipboard { swatches, ..Clipboard::default() };
         let mut out = Imported::default();
         clip.import_swatches(d, &used, choices, same_doc, &mut out);
+        out
+    }
+
+    /// [`import_all_swatches`] → what each one's objects link to, in order.
+    fn paste_swatches(d: &mut Document, swatches: Vec<Swatch>, choices: &SwatchChoices, same_doc: bool) -> Vec<String> {
+        let names: Vec<String> = swatches.iter().map(|w| w.name.clone()).collect();
+        let out = import_all_swatches(d, swatches, choices, same_doc);
         names.iter().map(|n| out.relink.renamed(Res::Swatch, n)).collect()
     }
 
@@ -3380,6 +3411,57 @@ mod tests {
         // One pass finds the conflicts.
         assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, N);
         assert_eq!(d.swatches.len(), N + N / 2);
+    }
+
+    /// Copied from a document with several swatches of one name, objects keep the first of them.
+    #[test]
+    fn pasted_objects_keep_the_first_of_several_swatches_with_one_name() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let gradient = Swatch { global: false, paint, ..gray("Ink", 0.0) };
+        let (dark, light) = (gray("Ink", 0.2), gray("Ink", 0.8));
+        let named = |w: &Swatch, name: &str| Swatch { name: name.into(), ..w.clone() };
+        let paste = |held: Vec<Swatch>, pasted: [&Swatch; 3]| {
+            let mut d = Document::new(100.0, 100.0);
+            d.swatches = held.into();
+            let out = import_all_swatches(&mut d, pasted.map(Swatch::clone).to_vec(), &SwatchChoices::add_all(), false);
+            assert_eq!(out.added, 3);
+            // Each new name is listed, whether or not objects follow it.
+            let listed: Vec<String> = out.renamed.iter().filter_map(|r| r["to"].as_str().map(String::from)).collect();
+            (out.relink.renamed(Res::Swatch, "Ink"), listed, d.swatches.to_vec())
+        };
+        // Global swatches are placed before gradients, and each gets the next free name.
+        let (link, listed, swatches) = paste(vec![], [&dark, &gradient, &light]);
+        assert_eq!(link, "Ink");
+        assert_eq!(listed, ["Ink 2", "Ink 3"]);
+        assert_eq!(swatches, [dark.clone(), named(&light, "Ink 2"), named(&gradient, "Ink 3")]);
+        let (link, listed, swatches) = paste(vec![gray("Ink", 0.5)], [&dark, &light, &gradient]);
+        assert_eq!(link, "Ink 2");
+        assert_eq!(listed, ["Ink 2", "Ink 3", "Ink 4"]);
+        assert_eq!(swatches, [gray("Ink", 0.5), named(&dark, "Ink 2"), named(&light, "Ink 3"), named(&gradient, "Ink 4")]);
+        // A gradient that comes first is the one the name stands for.
+        let (link, _, swatches) = paste(vec![], [&gradient, &dark, &light]);
+        assert_eq!(link, "Ink 3");
+        assert_eq!(swatches, [dark.clone(), named(&light, "Ink 2"), named(&gradient, "Ink 3")]);
+    }
+
+    /// A name reserved for the swatch of a pattern that is found under another name is not taken by a
+    /// second pattern of that name.
+    #[test]
+    fn a_second_pattern_of_a_name_leaves_the_name_reserved_for_the_first() {
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns = vec![pattern("Dots 2 2", 4.0)];
+        let own = Swatch { name: "Dots 2".into(), paint: pattern_paint("Dots 2"), global: false, spot: false };
+        let choices = SwatchChoices::add_all().reserving(&Arc::new(BTreeMap::from([("Dots 2".to_string(), own)])));
+        let mut used = Used::default();
+        used.names.entry(Res::Pattern).or_default().insert("Dots 2".to_string());
+        let clip = Clipboard { patterns: vec![pattern("Dots 2", 4.0), pattern("Dots 2", 8.0)], ..Clipboard::default() };
+        let out = clip.import_used(&mut d, &used, &choices, false).unwrap();
+        assert_eq!(out.relink.renamed(Res::Pattern, "Dots 2"), "Dots 2 2");
+        assert_eq!(d.patterns, [pattern("Dots 2 2", 4.0), pattern("Dots 2 3", 8.0)]);
+        assert!(d.swatch("Dots 2").is_none() && d.swatch("Dots 2 3").is_some());
+        assert!(out.reserved_named);
     }
 
     /// Only the global and spot swatches the objects use are looked for among the document's, up to
