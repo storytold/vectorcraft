@@ -354,11 +354,12 @@ const CLEAR_END: f32 = 1.0 / 1024.0;
 /// Make gradient `p` of a plate clear between adjacent paper white stops and past a paper white
 /// end stop. For Pad with a paper white stop, omit stops outside the first and last stretches of
 /// positive length, if any, so each end pads with the color of the nearest stretch. For a freeform
-/// gradient, clear the cells whose mixed color and opacity round to no ink.
+/// gradient, clear the cells whose mixed color and opacity round to no ink. A contour gradient is
+/// written as cells too, so a stop of it is paper white when its color rounds to no ink.
 fn clear_paper(p: &mut Paint) {
+    use vectorcraft_color::freeform::is_paper;
     let Paint::Gradient(g) = p else { return };
     if g.gradient.kind == GradientKind::Freeform {
-        use vectorcraft_color::freeform::is_paper;
         let clears = match g.freeform.as_ref().filter(|f| !f.points.is_empty()) {
             Some(f) => f.points.iter().any(|pt| is_paper(&pt.color, pt.opacity)),
             None => g.gradient.stops.iter().any(|s| is_paper(&s.color, s.opacity)),
@@ -368,7 +369,8 @@ fn clear_paper(p: &mut Paint) {
         }
         return;
     }
-    let paper = |color: &Color| is_white(&Paint::solid(*color));
+    let contour = g.gradient.kind == GradientKind::Contour;
+    let paper = |color: &Color| if contour { is_paper(color, 1.0) } else { is_white(&Paint::solid(*color)) };
     // Repeat and Reflect start another run at an end, so an end stop there has nothing past it.
     let spread = g.gradient.is_spread();
     let mut stops = g.gradient.stops.as_slice();
@@ -1029,6 +1031,19 @@ mod tests {
                 for &(at, prints) in places {
                     assert_eq!(plate.gradient.sample(at).1, if prints { 1.0 } else { 0.0 }, "{inks:?} at {at}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_contour_gradient_too_faint_to_print_is_clear_on_a_postscript_plate() {
+        // 0.1% ink rounds to none in the cells of a contour gradient, not in the ramp of a linear one.
+        for (kind, prints) in [(GradientKind::Contour, 0.0), (GradientKind::Linear, 1.0)] {
+            let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient { kind, ..Default::default() });
+            g.gradient.stops = [(0.0, 0.001), (0.5, 0.001), (1.0, 0.6)].map(|(at, k)| GradientStop::new(at, Color::Gray { k })).to_vec();
+            for paint in on_a_plate(Paint::Gradient(Box::new(g.clone()))) {
+                let Paint::Gradient(plate) = &paint else { panic!("a gradient") };
+                assert_eq!([0.2, 0.8].map(|at| plate.gradient.sample(at).1), [prints, 1.0], "{kind:?}");
             }
         }
     }
