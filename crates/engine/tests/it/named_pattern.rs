@@ -5,7 +5,7 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, NodeId};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{Session, check_keys, find_command};
 
 const MATRIX: [f64; 6] = [0.0, 2.0, -2.0, 0.0, 5.0, 7.0];
 
@@ -75,6 +75,10 @@ fn a_live_paint_face_and_edge_take_a_pattern_by_name() {
     let edge = json!({"group": g.0, "point": [300, 250], "width": 3, "pattern": "Dots", "patternMatrix": MATRIX});
     let mut painted = vec![];
     for (cmd, part, params) in [("livePaint.fill", "face", fill), ("livePaint.strokeEdge", "edge", edge)] {
+        let text = find_command(cmd).unwrap().params;
+        check_keys(cmd, text, &params).unwrap_or_else(|e| panic!("the parameter text of {cmd} lists the keys: {e}"));
+        check_keys(cmd, text, &json!({"gradient": {}})).unwrap_or_else(|e| panic!("the parameter text of {cmd} lists a gradient: {e}"));
+
         let steps = undo_len(&s);
         let id = NodeId(run(&mut s, cmd, params.clone())[part].as_u64().unwrap());
         let paint = |s: &Session| if part == "face" { look(s, id).fill_paint() } else { look(s, id).stroke_paint() };
@@ -116,6 +120,7 @@ fn a_bad_pattern_is_refused_with_nothing_changed() {
         (json!({"pattern": "Missing"}), "no pattern `Missing`"),
         (json!({"pattern": "Dots", "color": "#ff0000"}), "give `color` or `pattern`, not both"),
         (json!({"pattern": "Dots", "swatch": "Dots"}), "give `swatch` or `pattern`, not both"),
+        (json!({"pattern": "Dots", "gradient": {"angle": 0}}), "give `gradient` or `pattern`, not both"),
         (json!({"pattern": "Dots", "none": true}), "give `none` or `pattern`, not both"),
         (json!({"pattern": "Dots", "tint": 50}), "`tint`"),
         (json!({"patternMatrix": MATRIX, "color": "#ff0000"}), "`patternMatrix` goes with a `pattern`"),
