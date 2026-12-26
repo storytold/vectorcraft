@@ -5,6 +5,7 @@ use super::{
     Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
 };
 use kurbo::Shape;
+use vectorcraft_doc::source_icc::cmyk_source;
 
 /// Most bytes one filter or image reads.
 const MAX_DATA: usize = 1 << 28;
@@ -1382,11 +1383,16 @@ impl Interp<'_> {
         }))
     }
 
-    /// One pixel's colour in `space` as display RGB.
+    /// One pixel's colour in `space` as display RGB: what a fill in the color shows. The inks of an
+    /// ink's or a palette's color are noted ([`cmyk_source`]), as the image keeps only the RGB.
     fn sample_rgb(&mut self, space: &Space, comps: &[f64]) -> Res<[u8; 3]> {
         let color = match space {
             Space::Gray | Space::Rgb | Space::Cmyk => process(space, comps),
             _ => match self.paint_of(space, comps)? {
+                Paint::Solid { color: Color::Cmyk { c, m, y, k }, .. } => {
+                    let shown = cmyk_source(None).cmyk_to_srgb([c, m, y, k], false);
+                    return Ok(shown.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                }
                 Paint::Solid { color, .. } => Some(color),
                 _ => None,
             },

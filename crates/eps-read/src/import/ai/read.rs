@@ -1156,8 +1156,6 @@ struct Reader<'a> {
     /// See [`Structure::placed_eps`].
     placed_eps: Vec<PlacedEps>,
     unread_elsewhere: Vec<(NodeId, Rect)>,
-    /// CMYK samples converted, by value.
-    cmyk_cache: HashMap<[u8; 4], [u8; 3]>,
     /// A `/ForeignObject`'s `/Data`: its PDF as ASCII85 in comment lines, until the object closes.
     foreign_data: Option<Vec<u8>>,
     /// The page ended: what follows isn't art.
@@ -1564,7 +1562,6 @@ impl<'a> Reader<'a> {
             left_out_shared: types::SharedIn::default(),
             cmyk_black_set: false,
             rgb_black_set: false,
-            cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,
             slot_names: HashMap::new(),
