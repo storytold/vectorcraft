@@ -1439,7 +1439,7 @@ fn a_pattern_squeezed_far_below_a_pixel_is_drawn_as_its_mean_color() {
         for smooth_images in [true, false] {
             let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, ..Default::default() };
             let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
-            for p in img.pixels.chunks_exact(4) {
+            for p in img.pixels.as_chunks::<4>().0 {
                 assert!(p[0] > 250 && (120..136).contains(&p[1]) && (120..136).contains(&p[2]), "{p:?}, {xf:?}, smooth {smooth_images}");
             }
         }
