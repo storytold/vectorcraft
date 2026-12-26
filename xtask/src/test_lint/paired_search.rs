@@ -116,6 +116,8 @@ fn cut_at(m: &[u8], text: &str, around: &Loop) -> Option<(usize, Vec<usize>)> {
         }
         // `let rest = &text[at..];` and `let Some(rest) = text.get(at..) else { … }`.
         let binding = words(m, b"let", from, at).pop().filter(|&binding| at < let_pattern_end(m, binding));
+        // Where the call that `without_same` leaves out is.
+        let mut left_out = (0, 0);
         let value = if let Some(binding) = binding {
             let_value(m, binding, last.as_bytes(), to, &[]).filter(|&(value, _)| !rests(m, value).is_empty())?
         } else {
@@ -124,10 +126,15 @@ fn cut_at(m: &[u8], text: &str, around: &Loop) -> Option<(usize, Vec<usize>)> {
             if without(norm(&m[value.0..value.1]), TRIMS) == text {
                 return None;
             }
-            (without_same(m, value, text), path)
+            let kept = without_same(m, value, text);
+            left_out = (kept.1, value.1);
+            (kept, path)
         };
         let mut pass = Pass { m, around, text, read: vec![] };
-        (!pass.gives_own(value.0, &value.1, STEPS)).then(|| (at, pass.read.into_iter().map(|(from, _)| from).collect()))
+        // The closure in `lines.next().map_or(s, |_| &s[at..])` cuts the text too.
+        let mut slices = rests(m, left_out).into_iter();
+        let cut = slices.any(|of| pass.starts_from_text(of, &[], STEPS, &mut vec![]) && !pass.gives_own(of, &[], STEPS));
+        (cut || !pass.gives_own(value.0, &value.1, STEPS)).then(|| (at, pass.read.into_iter().map(|(from, _)| from).collect()))
     })
 }
 
@@ -140,11 +147,11 @@ fn without_same(m: &[u8], value: Span, text: &str) -> Span {
         kept = whole.trim_ascii_end();
     }
     let end = value.0 + kept.len();
-    let keeps = |&at: &usize| {
-        call_end(m, at) == Some(end) && arguments(m, at).first().is_some_and(|&(from, to)| norm(&m[from..to]).trim_start_matches("||") == text)
+    let keeps = |(at, name, _): &(usize, String, bool)| {
+        call_end(m, *at) == Some(end) && fallback(m, *at, name).is_some_and(|(from, to)| without(norm(&m[from..to]), TRIMS) == text)
     };
-    let calls = calls_at(m, value.0, value.1).into_iter().filter(|(_, name, method)| *method && FALLBACKS.contains(&name.as_str()));
-    calls.map(|(at, ..)| at).find(keeps).map_or(value, |at| (value.0, receiver(m, at).1))
+    let mut calls = calls_at(m, value.0, value.1).into_iter().filter(|(_, name, method)| *method && FALLBACKS.contains(&name.as_str()));
+    calls.find(keeps).map_or(value, |(at, ..)| (value.0, receiver(m, at).1))
 }
 
 /// An expression, and the elements that are taken from the tuple it gives, the outermost first: `pair`
@@ -326,16 +333,19 @@ impl Pass<'_> {
                 let Some(left) = left.filter(|_| !is_field(m, word)) else { continue };
                 let Some(((start, end), value)) = assigned_value(m, (word, end), self.around.close, left) else { continue };
                 // The assignment that holds `at`, one to another local of the name, one in the other
-                // branch of an `if` or of a `match` that no loop inside the pass repeats, and one in a
-                // block that leaves the pass give it nothing.
-                if end > at || binding(word) != binding(at) || exclusive_execution(m, body, &[word], &[at], true) || self.leaves(start, at) {
+                // branch of an `if` or of a `match` that no loop inside the pass repeats, one in a block
+                // that leaves the pass, and one in a closure that has not run give it nothing.
+                if end > at || binding(word) != binding(at) || exclusive_execution(m, body, &[word], &[at], true) {
+                    continue;
+                }
+                if self.leaves(start, at) || self.waits(start, at) {
                     continue;
                 }
                 let number = || is_number(m, value.0) || self.starts_as_number(name, at, &elements);
-                if is_part && (replaced.iter().any(|part| elements.starts_with(part)) || number()) {
-                    continue;
+                if !is_part || !(replaced.iter().any(|part| elements.starts_with(part)) || number()) {
+                    let left = parts_after(&replaced, if is_part { &elements } else { path });
+                    out.extend(remaining(m, value, &left).into_iter().map(Source::Value));
                 }
-                out.push(Source::Value(value));
                 let alone = m[..start].trim_ascii_end().strip_suffix(b"*").unwrap_or(&m[..start]).trim_ascii_end();
                 let block = enclosing_open(m, start).filter(|&open| m[open] == b'{').and_then(|open| matching(m, open));
                 if matches!(alone.last(), Some(b'{' | b'}' | b';')) && block.is_some_and(|close| at < close) {
@@ -346,8 +356,31 @@ impl Pass<'_> {
                 }
             }
         }
-        out.push(self.source(name, at, path));
+        match self.source(name, at, path) {
+            Source::Value(value) => out.extend(remaining(m, value, &parts_after(&replaced, path)).into_iter().map(Source::Value)),
+            source => out.push(source),
+        }
         out
+    }
+
+    /// Whether the statement at `from` is in a closure that a `let` before `at` names, and the pass does
+    /// not name the closure again before `at`: `let update = || { pair.1 = s; };`.
+    fn waits(&self, from: usize, at: usize) -> bool {
+        let m = self.m;
+        words(m, b"let", self.around.open + 1, from).into_iter().any(|binding| {
+            let eq = let_pattern_end(m, binding);
+            let end = statement_end(m, eq);
+            if eq >= from || end <= from || end > at {
+                return false;
+            }
+            let pipe = after_move(m, skip_ws(m, eq + 1));
+            if m[pipe] != b'|' || closure_params_end(m, pipe, from).is_none() {
+                return false;
+            }
+            let pattern = binding + "let".len();
+            let names = pattern_names(&norm_words(&m[pattern..annotation_start(m, pattern, eq)])).collect::<Vec<_>>();
+            names.iter().all(|name| words(m, name.as_bytes(), end, at).is_empty())
+        })
     }
 
     /// Whether the element at `path` of the name `name` at `at` has a number or a `bool` where the name is
@@ -574,6 +607,26 @@ fn element(m: &[u8], mut parts: Vec<Span>, mut path: &[usize]) -> Option<Place> 
     }
 }
 
+/// The elements in `replaced` that are parts of the element at `path`, as they are counted from there.
+fn parts_after(replaced: &[Vec<usize>], path: &[usize]) -> Vec<Vec<usize>> {
+    replaced.iter().filter_map(|part| part.strip_prefix(path)).map(<[usize]>::to_vec).collect()
+}
+
+/// What is left of `value` when later assignments replace its elements in `replaced`: `line` in
+/// `(s, line)` without the element 0. Lengths and other numbers in the tuple are left out too. A value
+/// that is no tuple, such as a name or a call, is kept whole.
+fn remaining(m: &[u8], value: Place, replaced: &[Vec<usize>]) -> Vec<Place> {
+    if replaced.is_empty() {
+        return vec![value];
+    }
+    if replaced.iter().any(Vec::is_empty) {
+        return vec![];
+    }
+    let Some(parts) = tuple(m, value.0).filter(|_| value.1.is_empty()) else { return vec![value] };
+    let parts = parts.into_iter().enumerate().filter(|&(_, part)| !is_number(m, part));
+    parts.flat_map(|(index, part)| remaining(m, (part, vec![]), &parts_after(replaced, &[index]))).collect()
+}
+
 /// The elements that the code in `span`, which follows a name or a tuple, takes from it: 0 and 1 for
 /// `.0.1`. Those in `path` come after them when nothing else follows, as `.trim()` would.
 fn taken(m: &[u8], (mut after, to): Span, path: &[usize]) -> Vec<usize> {
@@ -636,16 +689,7 @@ fn fallbacks(m: &[u8], (from, to): Span, path: &[usize]) -> Vec<Place> {
         if !method || !FALLBACKS.contains(&name.as_str()) || !of_whole(at) {
             continue;
         }
-        let Some(&(start, end)) = arguments(m, at).first() else { continue };
-        let mut start = skip_ws(m, start).min(end);
-        if name.ends_with("_else") {
-            let pipe = if m[start..end].starts_with(b"move") { skip_ws(m, start + "move".len()) } else { start };
-            let Some(close) = closure_params_end(m, pipe, end).filter(|_| m[pipe] == b'|') else { continue };
-            start = skip_ws(m, close + 1).min(end);
-            if m[start..end].starts_with(b"{") || m[start..end].starts_with(b"->") {
-                continue;
-            }
-        }
+        let Some(mut value) = fallback(m, at, &name) else { continue };
         // `line.find('#').map(|at| at + 1).unwrap_or(limit)`, but not a slice of the text up to there.
         let chain = receiver(m, at);
         let place = calls_at(m, chain.0, chain.1).into_iter().any(|(call, name, method)| {
@@ -656,9 +700,9 @@ fn fallbacks(m: &[u8], (from, to): Span, path: &[usize]) -> Vec<Place> {
             continue;
         }
         let mut path = call_end(m, at).map_or(vec![], |after| taken(m, (after, to), path));
-        let mut value = (start, end);
+        let wrapped = [&b"Some("[..], b"Ok("].iter().any(|open| m[value.0..value.1].starts_with(open));
         // The elements that a pattern such as `Some((key, rest))` takes from it are not known here.
-        if let Some(&inner) = arguments(m, start).first().filter(|_| [&b"Some("[..], b"Ok("].iter().any(|open| m[start..end].starts_with(open))) {
+        if let Some(&inner) = arguments(m, value.0).first().filter(|_| wrapped) {
             if tuple(m, inner).is_some() {
                 continue;
             }
@@ -666,11 +710,48 @@ fn fallbacks(m: &[u8], (from, to): Span, path: &[usize]) -> Vec<Place> {
         } else if let Some(place) = tuple(m, value).and_then(|parts| element(m, parts, &path)) {
             (value, path) = place;
         }
+        let value = ungrouped(m, value);
         if !is_constant(m, value) && !is_number(m, value) {
             out.push((value, path));
         }
     }
     out
+}
+
+/// What the call of `name` at `at`, one of the [`FALLBACKS`], gives when there is no other value: its first
+/// argument, or the value of the closure there. `None` for the name of a function and for a closure with
+/// a block.
+fn fallback(m: &[u8], at: usize, name: &str) -> Option<Span> {
+    let (from, to) = ungrouped(m, *arguments(m, at).first()?);
+    if !name.ends_with("_else") {
+        return Some((from, to));
+    }
+    let pipe = after_move(m, from);
+    let close = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|')?;
+    let (from, to) = ungrouped(m, (close + 1, to));
+    (!m[from..to].starts_with(b"{") && !m[from..to].starts_with(b"->")).then_some((from, to))
+}
+
+/// Where the parameters of the closure at `at` start, after its `move`.
+fn after_move(m: &[u8], at: usize) -> usize {
+    if m[at..].starts_with(b"move") { skip_ws(m, at + "move".len()) } else { at }
+}
+
+/// The expression in `span` without a `&` before it and the parentheses around it: `EMPTY` for `(EMPTY)`.
+/// A tuple keeps its parentheses, also one with a single element, such as `(EMPTY,)`.
+fn ungrouped(m: &[u8], (mut from, mut to): Span) -> Span {
+    loop {
+        from = skip_ws(m, from).min(to);
+        to = from + m[from..to].trim_ascii_end().len();
+        if m[from..to].starts_with(b"&") {
+            from += 1;
+            continue;
+        }
+        let inner = matching(m, from).filter(|&close| m[from] == b'(' && close + 1 == to).map(|close| (from + 1, close));
+        let grouped = |&(start, end): &Span| split_args(m, start, end).len() == 1 && !m[start..end].trim_ascii_end().ends_with(b",");
+        let Some(inner) = inner.filter(grouped) else { return (from, to) };
+        (from, to) = inner;
+    }
 }
 
 /// Whether the expression in `span` is `None`, `EMPTY`, `Row::EMPTY`, a list, a text literal or what
@@ -969,6 +1050,13 @@ mod tests {
             "for line in text.lines() {\n    let row = parse(line);\n    let rest = &row.unwrap_or((line, s)).1[1..];\n    let a = rest.find('a').unwrap_or(0);\n    let b = rest.find('b').unwrap_or(0);\n    keep(a.min(b));\n}",
             "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    s = &lines.next().unwrap_or_else(|| s)[a.min(b)..];\n}",
             "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    keep(a.min(b));\n    let mut parts = fresh().unwrap_or(s.split(','));\n    s = parts.next().unwrap_or(\"\");\n}",
+            // The closure for a line that is there cuts the text, and the other value is the same text.
+            "while !s.is_empty() {\n    let a = s.find('a').unwrap_or(s.len() - 1);\n    let b = s.find('b').unwrap_or(s.len() - 1);\n    s = lines.next().map_or(s, |_| &s[a.min(b) + 1..]);\n}",
+            "while !s.is_empty() {\n    let a = s.find('a').unwrap_or(s.len() - 1);\n    let b = s.find('b').unwrap_or(s.len() - 1);\n    s = lines.next().map_or_else(|| s, |_| &s[a.min(b) + 1..]);\n}",
+            // A closure that has run, and the element that no later assignment replaces.
+            "for line in text.lines() {\n    let mut pair = (0, line);\n    let mut update = || { pair.1 = s; };\n    update();\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a').unwrap_or(0);\n    let b = rest.find('b').unwrap_or(0);\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let mut pair = (line, s);\n    pair.0 = line;\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a').unwrap_or(0);\n    let b = rest.find('b').unwrap_or(0);\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let mut pair = (0, (\"\", line));\n    pair.1 = (line, s);\n    pair.1.0 = line;\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a').unwrap_or(0);\n    let b = rest.find('b').unwrap_or(0);\n    keep(a.min(b));\n}",
             // The `break` leaves only the inner loop, and the assignment before it is kept.
             "loop {\n    let a = s.find('a').unwrap_or(0);\n    let b = s.find('b').unwrap_or(0);\n    let mut after = \"\";\n    while more() {\n        after = &s[a.min(b) + 1..];\n        break;\n    }\n    s = after;\n}",
             // So do the `break` of a labeled block and the `return` of a closure.
@@ -1052,6 +1140,23 @@ mod tests {
             "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().unwrap_or(s);\n}",
             "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().unwrap_or(s).trim();\n}",
             "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().map_or(s, str::trim);\n}",
+            "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().unwrap_or_else(move || s);\n}",
+            "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().unwrap_or_else(|_| (s));\n}",
+            "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().unwrap_or(s.trim());\n}",
+            // The closure cuts the other line.
+            "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().map_or(s, |line| &line[1..]);\n}",
+            "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().map_or(s, |s| &s[1..]);\n}",
+            "loop {\n    let a = s.find('a');\n    let b = s.find('b');\n    keep(a.min(b));\n    s = lines.next().map_or(s, |line| strip(line, &marks[1..]));\n}",
+            // A closure that has not run.
+            "for line in text.lines() {\n    let mut pair = (0, line);\n    let _update = || { pair.1 = s; };\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let mut tail = line;\n    let _update = move || tail = s;\n    let rest = &tail[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            // A later assignment replaces the text from before the pass in a tuple.
+            "for line in text.lines() {\n    let mut pair = (0, (\"\", line));\n    pair.1 = (s, line);\n    pair.1.0 = line;\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let mut pair = (s, 0);\n    pair.0 = line;\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let mut pair = (line, 0);\n    pair = (s, s.len());\n    pair.0 = line;\n    let rest = &longest(pair)[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            // A constant in parentheses.
+            "for line in text.lines() {\n    let rest = line.get(1..).unwrap_or((EMPTY));\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
+            "for line in text.lines() {\n    let Some(tail) = line.get(1..).or(Some((EMPTY))) else { continue };\n    let rest = &tail[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",
             // An empty list or a constant in a tuple or a `Some`, a line that was put back, and a place.
             "for line in data.split(LF) {\n    let (_, tail) = line.split_at_checked(4).unwrap_or((s, &[]));\n    let rest = &tail[1..];\n    let a = rest.iter().position(is_a);\n    let b = rest.iter().position(is_b);\n    keep(a.min(b));\n}",
             "for line in text.lines() {\n    let Some(tail) = line.get(1..).or(Some(EMPTY)) else { continue };\n    let rest = &tail[1..];\n    let a = rest.find('a');\n    let b = rest.find('b');\n    keep(a.min(b));\n}",

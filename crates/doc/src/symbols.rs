@@ -2,6 +2,7 @@
 //! the document and measures it once, and an instance's bounds are its art's box placed by the
 //! instance's transform ([`Node::geometric_bounds_with`]).
 
+mod blending;
 mod empty_instances;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -63,6 +64,11 @@ impl ArtChange<'_> {
 
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
+
+/// The most objects, path points and copies of nested repeats that are placed to measure the turned
+/// and flipped copies of one object, or of one symbol's art, by what they draw
+/// ([`SymbolBoxes::charge_placed_copy`]).
+const MAX_PLACED_COPY_WORK: u64 = 1_000_000;
 
 /// Most objects copied and Repeat copies laid out within one query to estimate boxes through nested
 /// 9-slice guides. Past it, an estimate places the box the object has in the art.
@@ -290,6 +296,9 @@ pub struct SymbolBoxes<'a> {
     /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
     /// name ([`Self::outlines_a_layer`]).
     outlined_layers: RefCell<HashMap<String, bool>>,
+    /// Whether blending in the art of each symbol checked so far reaches the art below its
+    /// instances, by symbol name ([`Self::art_blends`]).
+    blending: RefCell<HashMap<String, bool>>,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -309,6 +318,22 @@ pub struct SymbolBoxes<'a> {
     /// Set while the frame of symbol art is measured ([`Self::measuring_frames`]): instances are
     /// then measured by their art's frame, hidden objects included.
     frames: Cell<bool>,
+    /// Set in boxes made by [`Self::with_drawn_envelopes`].
+    drawn_envelopes: bool,
+    /// How much work is left to place and measure copies of repeats that turn or flip their source,
+    /// `None` once it ran out ([`Self::charge_placed_copy`]).
+    copies_left: Cell<Option<u64>>,
+    /// Set when a copy did not fit in the work left ([`Self::charge_shrunk_copy`]).
+    copy_refused: Cell<bool>,
+    /// The reaches [`Self::shrunk_estimate`] has measured, by symbol name.
+    turned_grids: RefCell<HashMap<String, (f64, f64)>>,
+    /// The reaches of shrunk Grids that [`Self::with_shrunk_grids`] has measured, by symbol name and
+    /// the bits of the scale.
+    shrunk_grids: RefCell<HashMap<(String, u64), f64>>,
+    /// The boxes of the art that [`Self::with_shrunk_grids`] has placed, each with the work it took.
+    shrunk_boxes: RefCell<HashMap<Placing, (Option<Rect>, u64)>>,
+    /// The work of placing the art of each symbol there, by symbol name.
+    shrunk_works: RefCell<HashMap<String, u64>>,
     /// The art of each symbol as instances draw it, pruned so far ([`Self::drawn_art`]), by symbol
     /// name.
     drawn: RefCell<HashMap<String, Arc<Node>>>,
@@ -573,12 +598,20 @@ impl Document {
             depths: RefCell::default(),
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
+            blending: RefCell::default(),
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
             brush_art: Cell::new(false),
             art_strokes: Cell::new(true),
             frames: Cell::new(false),
+            drawn_envelopes: false,
+            copies_left: Cell::new(Some(MAX_PLACED_COPY_WORK)),
+            copy_refused: Cell::new(false),
+            turned_grids: RefCell::default(),
+            shrunk_grids: RefCell::default(),
+            shrunk_boxes: RefCell::default(),
+            shrunk_works: RefCell::default(),
             drawn: RefCell::default(),
             shown_groups: RefCell::default(),
             empty_clips: RefCell::default(),
@@ -843,6 +876,17 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
+    /// Makes the geometric boxes measured with these boxes take in an envelope where it draws the
+    /// art of the symbol instances in it ([`crate::live::envelope_drawn_bounds`]), which can be past
+    /// its surface: in symbol art, blends, repeats and other envelopes too. An instance that shrinks
+    /// a Grid below its minimum pitch has a box grown to hold the tiles
+    /// ([`Self::with_shrunk_grids`]). The frames of symbol art ([`Self::art_bounds`]) and the places
+    /// of a repeat's copies stay as they are.
+    pub(crate) fn with_drawn_envelopes(mut self) -> Self {
+        self.drawn_envelopes = true;
+        self
+    }
+
     /// Makes these boxes grow the visual box of each symbol instance whose art holds brushed
     /// strokes by as far as their brush art can paint past it ([`Self::scaled_brush_pad`]). The visual
     /// boxes of the groups, layers and live objects that hold such an instance grow with it.
@@ -875,8 +919,8 @@ impl<'a> SymbolBoxes<'a> {
         let b = cached.unwrap_or_else(|| {
             #[cfg(any(test, feature = "symbol-read-count"))]
             ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
-            let b =
-                self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
+            let measure = |art: &Arc<Node>| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)));
+            let b = self.with_all_copy_work(|| self.measure_art(name, measure)).flatten();
             self.measured.borrow_mut().insert(name.to_string(), b);
             b
         });
@@ -1263,7 +1307,7 @@ impl<'a> SymbolBoxes<'a> {
                     #[cfg(test)]
                     SHOWN_ART_MEASURED.with(|c| c.set(c.get() + 1));
                     let art = Arc::new(Node::group(crate::NodeId(0), groups.into_iter().map(Arc::new).collect()));
-                    self.in_art(|| self.with_frames(false, || art_box(&art, &art, self)))
+                    self.with_all_copy_work(|| self.in_art(|| self.with_frames(false, || art_box(&art, &art, self))))
                 };
                 let shown = match self.groups_shown(art, inst, name) {
                     Some(groups) if groups.is_empty() => None,
@@ -1375,7 +1419,7 @@ impl<'a> SymbolBoxes<'a> {
         if let Some(known) = self.whole_reaches.borrow().get(name) {
             return *known;
         }
-        let measured = self.in_art(|| {
+        let measure = || {
             let outset = crate::live::max_outset_turned(std::slice::from_ref(art), Some(self), true);
             // The paint of nested groups adds up in the visual box.
             let past = art.visual(Some(self)).map_or(0.0, |v| (frame.x0 - v.x0).max(frame.y0 - v.y0).max(v.x1 - frame.x1).max(v.y1 - frame.y1));
@@ -1387,7 +1431,8 @@ impl<'a> SymbolBoxes<'a> {
                 brush: widest_brush(art, self),
                 typed: crate::symbol_overrides::TypeReach::of(art),
             }
-        });
+        };
+        let measured = self.with_all_copy_work(|| self.in_art(measure));
         self.whole_reaches.borrow_mut().insert(name.to_string(), measured);
         measured
     }
@@ -1486,6 +1531,134 @@ impl<'a> SymbolBoxes<'a> {
     /// Whether [`Self::measuring_frames`] runs.
     pub(crate) fn measures_frames(&self) -> bool {
         self.frames.get()
+    }
+
+    /// Whether geometric boxes hold what envelopes draw past their surfaces
+    /// ([`Self::with_drawn_envelopes`]).
+    pub(crate) fn measures_drawn_envelopes(&self) -> bool {
+        self.drawn_envelopes && !self.frames.get()
+    }
+
+    /// `bounds`, the box of an instance of the symbol named `name` placed by `xf`, grown to hold the
+    /// Grid Repeats in the art that `xf` shrinks, whose tiles keep the minimum pitch. Where they could
+    /// do so ([`crate::pattern::shrunk_grid_reach`]), the art is placed and measured, once for each
+    /// linear part of `xf`. Without enough work left for that ([`Self::charge_shrunk_copy`]), the box
+    /// grows by the farthest they can reach. A side past the largest finite number stops there, so the
+    /// box still holds the tiles at finite coordinates.
+    ///
+    /// Limitation: that estimate leaves out how an envelope in the art enlarges the tiles in it.
+    pub(crate) fn with_shrunk_grids(&self, name: &str, xf: Affine, bounds: Rect) -> Rect {
+        if !self.art(name).is_some_and(|art| art.rebuilds_when_scaled) {
+            return bounds;
+        }
+        let [a, b, c, d, x, y] = xf.as_coeffs();
+        let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+        // The guides can shrink the middle of the art whatever the scale of `xf`.
+        let map = self.slice_map(name, linear);
+        let shrinks = if map.is_some() { Some(0.0) } else { crate::pattern::shrinking_scale(xf) };
+        let (Some(least), Some(whole)) = (shrinks, self.symbol_art(name)) else { return bounds };
+        let art = self.drawn_art(name, whole);
+        let key = (name.to_string(), least.to_bits());
+        let known = self.shrunk_grids.borrow().get(&key).copied();
+        let past = known.unwrap_or_else(|| {
+            let past = crate::pattern::shrunk_grid_reach(std::slice::from_ref(&art), least, self);
+            self.shrunk_grids.borrow_mut().insert(key, past);
+            past
+        });
+        if past <= 0.0 {
+            return bounds;
+        }
+        let key = (name.to_string(), [a, b, c, d].map(f64::to_bits));
+        // A box found before takes the work it took then, so what was measured before does not leave
+        // more of it.
+        let known = self.shrunk_boxes.borrow().get(&key).copied().filter(|(_, work)| self.charge_shrunk_copy(*work));
+        let placed = match known {
+            Some((placed, _)) => placed,
+            None => {
+                let known = self.shrunk_works.borrow().get(name).copied();
+                let work = known.unwrap_or_else(|| {
+                    let work = crate::pattern::placed_copy_work(std::slice::from_ref(&art), self);
+                    self.shrunk_works.borrow_mut().insert(name.to_string(), work);
+                    work
+                });
+                let pieces = map.as_ref().map_or(0, |map| map.most_placed_with(whole, self));
+                let before = self.copies_left.get();
+                if pieces > MAX_SYMBOL_NODES || !self.charge_shrunk_copy(work.saturating_add(pieces)) {
+                    let (across, down) = self.shrunk_estimate(name, &art, linear, past);
+                    return with_finite_sides(bounds.inflate(across, down));
+                }
+                // The guides place some objects whole by the cell of their center, hidden members
+                // included.
+                let placed = match map {
+                    Some(map) => {
+                        let placed = map.place_with(whole, self);
+                        pruned_drawn_art(&placed).unwrap_or(placed)
+                    }
+                    None => transformed(&art, linear),
+                };
+                let refused = self.copy_refused.replace(false);
+                let placed = placed.geometric(Some(self));
+                // A box that holds an estimate can be smaller with more work left, so it is not kept.
+                let exact = !self.copy_refused.get();
+                self.copy_refused.set(refused || !exact);
+                let used = before.unwrap_or(0).saturating_sub(self.copies_left.get().unwrap_or(0));
+                if exact && self.shrunk_boxes.borrow().len() < MAX_MEASURED_PLACEMENTS {
+                    self.shrunk_boxes.borrow_mut().insert(key, (placed, used));
+                }
+                placed
+            }
+        };
+        placed.map_or(bounds, |placed| with_finite_sides(bounds.union(placed + Point::new(x, y).to_vec2())))
+    }
+
+    /// How far across and down the drawn art `art` of the symbol named `name` can reach past its box
+    /// placed by `xf`, whose tiles at the minimum pitch reach `past`: also by the Grids that `xf` lays
+    /// out again when it turns, flips or stretches them ([`crate::pattern::most_turned_excess`]).
+    fn shrunk_estimate(&self, name: &str, art: &Arc<Node>, xf: Affine, past: f64) -> (f64, f64) {
+        if crate::pattern::keeps_layout(xf) {
+            return (past, past);
+        }
+        let known = self.turned_grids.borrow().get(name).copied();
+        let (across, down) = known.unwrap_or_else(|| {
+            let excess = crate::pattern::most_turned_excess(std::slice::from_ref(art), self);
+            self.turned_grids.borrow_mut().insert(name.to_string(), excess);
+            excess
+        });
+        let scale = linear(xf).into_iter().fold(1.0, |most: f64, k| most.max(k.abs()));
+        (across * scale + past, down * scale + past)
+    }
+
+    /// Takes `work` from the work [`Self::charge_placed_copy`] takes from, when that much is left.
+    /// Otherwise returns `false` and leaves the rest for other copies.
+    pub(crate) fn charge_shrunk_copy(&self, work: u64) -> bool {
+        let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
+        match left {
+            Some(_) => self.copies_left.set(left),
+            None => self.copy_refused.set(true),
+        }
+        left.is_some()
+    }
+
+    /// Takes `work` from the work left to place copies of repeats for [`Self::with_drawn_envelopes`].
+    /// Returns `false` when too little is left, and always after that.
+    pub(crate) fn charge_placed_copy(&self, work: u64) -> bool {
+        let left = self.copies_left.get().and_then(|left| left.checked_sub(work));
+        self.copies_left.set(left);
+        if left.is_none() {
+            self.copy_refused.set(true);
+        }
+        left.is_some()
+    }
+
+    /// Runs `measure` with all of [`MAX_PLACED_COPY_WORK`], whatever was used before, and leaves the
+    /// work left outside it, and whether some was refused there, as they were.
+    pub(crate) fn with_all_copy_work<R>(&self, measure: impl FnOnce() -> R) -> R {
+        let left = self.copies_left.replace(Some(MAX_PLACED_COPY_WORK));
+        let refused = self.copy_refused.get();
+        let r = measure();
+        self.copies_left.set(left);
+        self.copy_refused.set(refused);
+        r
     }
 
     pub(crate) fn measures_exact_geometry(&self) -> bool {
@@ -2507,6 +2680,16 @@ pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
     geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node, MaskScope::default()))
 }
 
+/// The work of copying `node` alone, without its children: the node, its anchors and the art of its
+/// opacity mask. Live Repeats count as nodes, since a copy does not lay them out.
+pub(crate) fn own_copy_work(node: &Node) -> u64 {
+    fn with_children(node: &Node) -> u64 {
+        node.children().into_iter().flatten().fold(own_copy_work(node), |work, child| work.saturating_add(with_children(child)))
+    }
+    let mask = node.extras().mask.as_ref().map_or(0, |mask| with_children(&mask.art));
+    geometry_work(node).saturating_add(mask).saturating_add(1)
+}
+
 /// The geometry of the masks of `node`, in `outer`, and its descendants that
 /// [`geometric_measurement_cost`] leaves out because they do not move with their objects, masks
 /// inside mask art included.
@@ -2608,6 +2791,12 @@ fn minimum_uniform_scale(node: &Node) -> f64 {
 fn positive_uniform_scale([a, b, c, d]: [f64; 4]) -> Option<f64> {
     // Repeat spacing uses the square root of the determinant.
     (a == d && b == 0.0 && c == 0.0 && a > 0.0 && (a * a).is_normal()).then_some(a)
+}
+
+/// `b` with each side that overflows at the largest finite number, so that it holds everything in `b`
+/// at finite coordinates.
+fn with_finite_sides(b: Rect) -> Rect {
+    Rect::new(b.x0.max(-f64::MAX), b.y0.max(-f64::MAX), b.x1.min(f64::MAX), b.y1.min(f64::MAX))
 }
 
 /// The linear part of `xf`.
@@ -2830,7 +3019,8 @@ fn leaves_frame(art: &Node, symbols: &SymbolBoxes) -> bool {
 fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
     let frame = symbols.measuring_frames(|| art.geometric(Some(symbols))).filter(finite)?;
-    let geometric = shown.geometric(Some(symbols)).filter(finite).unwrap_or(frame);
+    // One object whose box overflows does not take away what the others draw past their frames.
+    let geometric = shown.geometric(Some(symbols)).map_or(frame, with_finite_sides);
     let visual = shown.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
     let reach = crate::live::max_outset_turned(std::slice::from_ref(shown), Some(symbols), true);
     let char_reach = crate::live::max_char_reach(shown, symbols);

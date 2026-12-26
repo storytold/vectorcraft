@@ -11,6 +11,7 @@ pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
 mod font_audit;
+pub mod font_auto_kern;
 pub mod font_collection;
 mod font_components;
 mod font_design;
@@ -774,9 +775,9 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 
 #[cfg(test)]
 use tests::{
-    adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
-    links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
-    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
+    adjust as tests_adjust, colormgmt as tests_colormgmt, large_edits as tests_large_edits, links as tests_links, linkspanel as tests_linkspanel,
+    menucmds as tests_menucmds, outlinestroke as tests_outlinestroke, persp_select as tests_persp_select, textimport as tests_textimport,
+    typeclip as tests_typeclip,
 };
 
 mod command_sets;

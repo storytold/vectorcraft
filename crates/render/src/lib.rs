@@ -132,6 +132,10 @@ type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
 
+/// A container, its [`Node::blends_through_in`], the frame that last asked
+/// ([`Renderer::sweep_blends`]) and, for one that shows symbols, what the answer was found from.
+type KeptBlend = (Arc<Node>, bool, u64, Option<Arc<fx::DocInputs>>);
+
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
 /// (`fractional`) and whether they made its lower-resolution whole-object raster again (`rebuilt`).
@@ -442,9 +446,8 @@ pub struct Renderer {
     /// Copy of the backdrop of the non-isolated group being drawn offscreen, in its context's
     /// pixels: the elements of a non-isolated knockout group composite against it.
     backdrop: Option<Arc<Pixmap>>,
-    /// [`Node::blends_through`] per container, keyed by its address, with the stamp of the frame
-    /// that last asked ([`Self::sweep_blends`]).
-    blends: PtrMap<usize, (Arc<Node>, bool, u64)>,
+    /// [`Node::blends_through_in`] per container, keyed by its address.
+    blends: PtrMap<usize, KeptBlend>,
     /// How many entries of `blends` its sweeps have looked at.
     #[cfg(test)]
     blends_swept: usize,

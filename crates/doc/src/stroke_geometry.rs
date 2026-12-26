@@ -45,10 +45,8 @@ pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_placed};
-#[cfg(test)]
-pub(crate) use outline::PROBE_SPLITS;
 pub(crate) use outline::{
-    Corner, corner_outline_hit, corner_outline_hit_segment, fill_edges, flattened_starts, flattens_to_a_line, paints_near, probe_on_side,
+    Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, fill_edges, flattened_starts, flattens_to_a_line, paints_near, probe_on_side,
     segment_meets_outline,
 };
 pub use outline::{
@@ -56,6 +54,8 @@ pub use outline::{
     is_plain_along_placed, outline_region, outline_region_placed, outline_region_untrimmed, placed_width_scale, trimmed_stroke_hit,
     trimmed_stroke_hit_segment, try_outline_region, written_region,
 };
+#[cfg(test)]
+pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES, WINDING_STRETCHES};
 pub(crate) use width::end_cap;
 pub use width::round_cap_support;
 
