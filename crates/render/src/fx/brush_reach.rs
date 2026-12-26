@@ -60,7 +60,8 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 
 /// The outline, to fill non-zero, of what the first stroke of path or compound path `n` paints along
 /// its geometry with the object's geometry effects: the area of its brush art ([`pieces_outline`]) or,
-/// without a brush or when the art paints nothing, the outline of its line. `None` without a stroke.
+/// without a brush or when the art paints nothing, the outline of its line and arrowheads. `None`
+/// without a stroke.
 pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
     let doc = symbols.document();
     let st = n.appearance.items.iter().find_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None })?;
@@ -72,7 +73,7 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
     });
     let outline = brushed.unwrap_or_else(|| {
         let width = effects::stroke::aligned_width(st, effects::stroke::is_closed(&path));
-        crate::stroke::outline(&effects::stroke::stroke_pieces(&path, st).line, st, width, effects::stroke::OUTLINE_TOL)
+        crate::stroke::painted_outline(&path, st, width, effects::stroke::OUTLINE_TOL)
     });
     Some((outline, FillRule::NonZero))
 }

@@ -1834,6 +1834,34 @@ fn a_moved_brushed_strokes_clipped_image_holds_its_brush_art() {
     assert_eq!(pixel(&drawn, 115, 180)[3], 0, "inside the image padding past the brush art");
 }
 
+/// A stroke's own Rasterize with Create Clipping Mask, Feather and Inner Glow keep its arrowhead, in
+/// place and moved by a Transform effect.
+#[test]
+fn a_clipped_strokes_arrowhead_stays_in_its_image() {
+    let raster = ("rasterize", hard(json!({"background": "transparent", "clippingMask": true})));
+    let feather = ("stylize.feather", json!({"radius": 0.5}));
+    let glow = ("stylize.innerGlow", json!({"color": "#00ff00", "mode": "normal", "opacity": 100, "blur": 1, "source": "edge"}));
+    for effect in [raster, feather, glow] {
+        for moved in [false, true] {
+            let fx = [effect.clone(), ("distort.transform", json!({"moveH": 5}))];
+            let mut d = on_item(doc(shapes::line((10.0, 20.0).into(), (30.0, 20.0).into()), &fx[..1 + usize::from(moved)], 72.0), &[]);
+            let l = d.layers[0].id;
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+            stroke.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+            stroke.arrow_align = vectorcraft_doc::ArrowAlign::Tip;
+            let n = Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]);
+            stroke.effects = n.appearance.items[0].effects().to_vec();
+            n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            let drawn = draw(&d, 10.0, 400);
+            // The head reaches from x 22 to its tip at x 30, 4 pt to either side at its back.
+            let right = if moved { 50 } else { 0 };
+            for y in [180, 200, 220] {
+                assert!(pixel(&drawn, 238 + right, y)[3] > 100, "{} moved {moved}, y {y}: {:?}", effect.0, pixel(&drawn, 238 + right, y));
+            }
+        }
+    }
+}
+
 /// The pixel grid of the image that a stroke's own Rasterize with Create Clipping Mask makes turns with
 /// a Transform effect, in the stroke's list or the object's: inside the turned stroke, whose gradient
 /// shows the pixels, the canvas draws what it does without the clipping mask.

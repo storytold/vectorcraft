@@ -2059,7 +2059,7 @@ impl Renderer {
             let art = self.item_brush_area(f, n, source, item, ig, masks);
             let outline = (rasterize.is_some() || (clips && art.is_none())).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
-                AppearanceItem::Stroke(st) => stroke_silhouette(f, st, ig),
+                AppearanceItem::Stroke(st) => stroke_silhouette(f, st, ig, masks),
             });
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
@@ -2113,7 +2113,7 @@ impl Renderer {
         {
             return Some((outline, false));
         }
-        let outline = Arc::new(stroke_silhouette(f, st, g));
+        let outline = Arc::new(stroke_silhouette(f, st, g, true));
         if let Some(places) = places {
             places.stroke.replace(Some((f.px, outline.clone())));
         }
@@ -2198,12 +2198,16 @@ pub(super) fn cuts_to_outline(fx: &[RasterFx]) -> bool {
     })
 }
 
-/// The outline of the line that plain stroke `st` paints along `path`, to fill non-zero.
-fn stroke_silhouette(f: &Frame, st: &vectorcraft_doc::StrokeLayer, path: &BezPath) -> BezPath {
+/// The outline of the line that plain stroke `st` paints along `path`, to fill non-zero, with its
+/// arrowheads when `heads` asks for them.
+fn stroke_silhouette(f: &Frame, st: &vectorcraft_doc::StrokeLayer, path: &BezPath, heads: bool) -> BezPath {
     #[cfg(test)]
     STROKE_ROW_OUTLINES.set(STROKE_ROW_OUTLINES.get() + 1);
     let st = &*f.stroke(st);
     let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(path));
+    if heads {
+        return crate::stroke::painted_outline(path, st, w, f.px * 0.25);
+    }
     crate::stroke::outline(&effects::stroke::stroke_pieces(path, st).line, st, w, f.px * 0.25)
 }
 

@@ -2,10 +2,23 @@
 //! rims of wide curved strokes as lines centered on their curves.
 
 use crate::effects;
-use crate::kurbo::{Affine, CubicBez, Line, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Point, QuadBez, Vec2};
+use crate::kurbo::{Affine, CubicBez, Line, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Point, QuadBez, Shape, Vec2};
 use craft_geom::BezPath;
 use craft_geom::bez::has_length;
 use vectorcraft_doc::{StrokeAlign, StrokeLayer};
+
+/// The outline, to fill non-zero, of what plain stroke `st` paints along `path` at `width`: its line
+/// ([`outline`]) and its arrowheads, all turned the same way round. Outlines of opposite turns would
+/// leave a hole where they overlap.
+pub(crate) fn painted_outline(path: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
+    let pieces = effects::stroke::stroke_pieces(path, st);
+    let mut all = outline(&pieces.line, st, width, tol);
+    for head in pieces.heads {
+        let opposite = all.area() * head.outline.area() < 0.0;
+        all.extend(if opposite { head.outline.reverse_subpaths() } else { head.outline });
+    }
+    all
+}
 
 /// Vello flattens the two sides of a filled stroke independently at 0.25 device pixels.
 /// For strokes narrower than four times the raster tolerance, fit and preflatten the

@@ -545,6 +545,38 @@ fn a_brushed_strokes_own_clipped_rasterize_exports_all_of_its_brush_art() {
     assert!(off.iter().all(|v| v.abs() < 0.5), "{bounds:?}");
 }
 
+/// The moved image of a stroke's own Rasterize effect with Create Clipping Mask is clipped to the
+/// outline of the stroke with its arrowhead in PDF export.
+#[test]
+fn a_strokes_own_clipped_rasterize_exports_its_arrowhead() {
+    let mut s = session();
+    let id = s.execute("path.create", &json!({"d": "M50 60 L90 60"})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Stroke with a clipped image", |d, _| {
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent", "clippingMask": true});
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(black, 4.0);
+        stroke.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+        stroke.arrow_align = vectorcraft_doc::ArrowAlign::Tip;
+        stroke.effects = vec![effect("rasterize", raster), effect("distort.transform", json!({"moveH": 10}))];
+        d.node_mut(vectorcraft_doc::NodeId(id)).unwrap().appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)];
+        Ok(())
+    })
+    .unwrap();
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    let object = &flat.layers[0].children().unwrap()[0];
+    let image = match &object.kind {
+        NodeKind::Group { children, clip: false } => &children[0],
+        _ => object,
+    };
+    let clip = rasterized(&flat, image).4.expect("a clipping path").to_bezpath();
+    // The head reaches from x 84 to its tip at x 100, 8 pt to either side at its back.
+    for y in [55.0, 60.0, 65.0] {
+        assert!(craft_geom::Shape::contains(&clip, craft_geom::Point::new(87.0, y)), "the head at y {y}");
+    }
+    assert!(!craft_geom::Shape::contains(&clip, craft_geom::Point::new(70.0, 65.0)), "beside the line");
+}
+
 /// Exports keep a fill whose Rasterize image moves apart from the fill under it: a path and a turned
 /// image, each with an id of its own, in a group with the object's id.
 #[test]

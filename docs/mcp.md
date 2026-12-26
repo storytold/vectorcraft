@@ -19515,7 +19515,8 @@ effects before its own. Each image can have up to 1,001 places, and the fills an
 outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
 has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
-`clippingMask` cut its image to the outline of the stroke or of its brush art, and the image moves with that outline.
+`clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
+with that outline.
 After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
 When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
 an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
