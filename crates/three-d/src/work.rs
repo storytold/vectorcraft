@@ -156,8 +156,9 @@ fn overlapping_pairs(boxes: &[Rect]) -> usize {
     ys.sort_by(f64::total_cmp);
     let below = |y: f64| ys.partition_point(|v| *v < y);
     let upto = |y: f64| ys.partition_point(|v| *v <= y);
-    // Left ends before right ends at the same place: boxes that touch overlap.
-    let mut ends: Vec<(f64, bool, &Rect)> = boxes.iter().flat_map(|b| [(b.x0, false, b), (b.x1, true, b)]).collect();
+    // Left ends before right ends at the same place: boxes that touch overlap. Adding 0 makes -0 the
+    // same place as 0.
+    let mut ends: Vec<(f64, bool, &Rect)> = boxes.iter().flat_map(|b| [(b.x0 + 0.0, false, b), (b.x1 + 0.0, true, b)]).collect();
     ends.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let (mut lower, mut upper) = (Counts(vec![0; ys.len() + 1]), Counts(vec![0; ys.len() + 1]));
     let mut pairs = 0usize;
@@ -325,5 +326,10 @@ mod tests {
         let meet = |a: &Rect, b: &Rect| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
         let every: usize = boxes.iter().enumerate().map(|(i, a)| boxes.iter().skip(i + 1).filter(|b| meet(a, b)).count()).sum();
         assert_eq!((overlapping_pairs(&boxes), every), (43, 43));
+        // Boxes that touch at 0, whichever zero each of them ends or starts at.
+        for (end, start) in [(0.0, 0.0), (-0.0, 0.0), (0.0, -0.0)] {
+            let touching = [Rect::new(-5.0, 0.0, end, 10.0), Rect::new(start, 5.0, 5.0, 15.0)];
+            assert_eq!(overlapping_pairs(&touching), 1, "{end:?} and {start:?}");
+        }
     }
 }
