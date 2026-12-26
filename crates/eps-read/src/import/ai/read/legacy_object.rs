@@ -139,7 +139,7 @@ impl Reader<'_> {
     /// paths stay where they clip what is around the object. A lone clipping path is the object
     /// itself too. When more than one node stays in place, a name, mask or transparency after the
     /// object is not kept.
-    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
+    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>, wraps: bool) -> Result<(), String> {
         let hidden = self.obj_hidden;
         let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last_is(n.id));
         if left_out {
@@ -208,6 +208,13 @@ impl Reader<'_> {
         // A group that just ended before one left out can still be a plug-in group's drawn art.
         if !left_out {
             self.look_ended = art.last().filter(|_| art.len() == 1).map(|n| n.id);
+            if wraps && !hidden && !self.gs.hidden {
+                parent.wraps.note(parent.children.len());
+                // Which of several objects wraps isn't known.
+                if art.len() > 1 {
+                    parent.wraps.unplace(parent.children.len());
+                }
+            }
         }
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));

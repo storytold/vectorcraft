@@ -12,6 +12,29 @@ use crate::import::ai::NameEncoding;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
 
+/// The note when a variable binding names a group whose type masks went out of it, all of them or all but the first.
+const SHARED_TYPE_BINDING: &str = "a variable bound to wraparound text doesn't change all the type used as a mask in it";
+
+/// Does this visible object have wrap options and an outline that type can flow around?
+pub(super) fn is_wrap_object(n: &Node) -> bool {
+    n.visible && n.extras().wrap.is_some() && has_wrap_outline(n)
+}
+
+/// Is `n` a wrap object, or a visible group that holds one, such as the group of a linked text object's frames?
+pub(super) fn holds_wrap_object(n: &Node) -> bool {
+    is_wrap_object(n) || (n.visible && matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| holds_wrap_object(c))))
+}
+
+/// Does this object's geometry supply a wrap outline?
+fn has_wrap_outline(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().any(|sp| sp.closed || sp.anchors.len() > 2),
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && has_wrap_outline(c)),
+        NodeKind::Group { clip: true, .. } => vectorcraft_doc::text::wrap_outline_units(n) != 0,
+        _ => n.geometric_bounds().is_some(),
+    }
+}
+
 /// `%AI5_RulerUnits` → [`Unit`] (Illustrator 7 spec table 3; centimeters is 4; pixels is 6 in later files).
 fn ruler_unit(v: u8) -> Option<Unit> {
     Some(match v {
@@ -1317,6 +1340,29 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Record a visible wrap object other than a clipping path.
+    fn note_object_wrap(&mut self) {
+        let Some(f) = self.frames.last_mut() else { return };
+        let Some((object, before)) = f.children.split_last() else { return };
+        if f.clips.last().copied() != Some(before.len()) && is_wrap_object(object) {
+            f.wraps.note(before.len());
+        }
+    }
+
+    /// Set the object's text wrap options and record its outline the first time it gets options.
+    fn object_wrap(&mut self, o: &Obj) -> Result<(), String> {
+        if let Some(wrap) = text_wrap(o, self.large_canvas.unwrap_or(1.0))
+            && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
+        {
+            if n.extras_mut().wrap.replace(wrap).is_none() {
+                self.note_object_wrap();
+            }
+            self.count_linked_frames(|_| 1)?;
+            self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
+        }
+        Ok(())
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1451,13 +1497,7 @@ impl<'a> Reader<'a> {
             }
         }
         // Text wrap: area type below the object in its layer flows around it.
-        if let Some(wrap) = text_wrap(o, self.large_canvas.unwrap_or(1.0))
-            && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
-        {
-            n.extras_mut().wrap = Some(wrap);
-            self.count_linked_frames(|_| 1)?;
-            self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
-        }
+        self.object_wrap(o)?;
         // The object's XML id, which the variable library's bindings name it by. One of an object that
         // leaves the document names nothing, and stays free for another object.
         if let Some(uid) = o.xml_uid()
@@ -2301,6 +2341,14 @@ impl<'a> Reader<'a> {
             .collect();
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
+        if !self.shared_type_stand_ins.is_empty()
+            && bindings
+                .iter()
+                .filter_map(|b| self.xml_ids.get(b.target.as_ref()?).copied().flatten())
+                .any(|id| self.shared_type_stand_ins.contains(&id))
+        {
+            warnings.push(SHARED_TYPE_BINDING.to_string());
+        }
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {
             doc,
@@ -3087,6 +3135,23 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// A visible group holds the wrap objects shown in it, at any depth, as type flows around them there.
+    #[test]
+    fn a_group_holds_the_wrap_objects_shown_in_it() {
+        let group = |n: Node, visible: bool| {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(n)]);
+            group.visible = visible;
+            group
+        };
+        let outline = kurbo::Shape::to_path(&Rect::new(0.0, 0.0, 10.0, 10.0), 0.1);
+        let plain = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&outline), Default::default());
+        let mut wraps = plain.clone();
+        wraps.extras_mut().wrap = Some(TextWrap::default());
+        assert!(!holds_wrap_object(&group(plain, true)));
+        assert!(holds_wrap_object(&wraps) && holds_wrap_object(&group(group(wraps.clone(), true), true)));
+        assert!(!holds_wrap_object(&group(group(wraps, false), true)), "the group in it is hidden");
+    }
 
     /// The names in art are those of its objects and of what their paints are linked to: a swatch, a
     /// gradient, the swatches of its stops, and a pattern, in a mask's art and in what a group holds
