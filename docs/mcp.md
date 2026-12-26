@@ -3860,7 +3860,7 @@ stops are opaque: with a translucent stop it is an image in process colors, with
 gradient with more than 97 stops on its curve, and any conic gradient in a PDF/A file. PDF
 writes tints of one spot ink (and paper white) as a Separation shading in that ink, and spot inks mixed with each other
 or with other colors as a DeviceN shading of the spot and process inks, RGB and Lab stops in their CMYK amounts. A
-PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
+shading that needs more than 32 inks, process inks included, is written without the spot inks, with a warning. A PDF/A export writes no DeviceN shadings, so there such a mix is an image in process colors, and so is one with a stop
 other than paper white that the file writes in RGB or Lab in opacity mask art and in a composite print job. Along or
 across a stroke, the gradient is written as slices of linear gradients, not as an image. The points a slice needs
 between the gradient's stops are process colors. A slice leaves the spot ink out when it has a color other than paper
@@ -13947,7 +13947,8 @@ give it `swatch` (and `tint` %, default 100 or a tint swatch's own) instead of `
 {stops}` or a `gradient` paint's stops. Editing or deleting the swatch then recolours or unlinks the stop, in art and
 in gradient swatches. A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
-colors exports as a DeviceN shading of the spot and process inks. RGB and Lab stops of such a gradient are written in
+colors exports as a DeviceN shading of the spot and process inks. A shading that needs more than 32 inks, process inks
+included, is written without the spot inks, with a warning. RGB and Lab stops of such a gradient are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. So is each slice with such a color of a
