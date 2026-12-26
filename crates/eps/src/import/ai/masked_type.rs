@@ -1,12 +1,14 @@
 //! Objects in the art of opacity masks, which [`vectorcraft_doc::Document::node`] doesn't find: where
-//! they are, and putting other art in their place. [`super::WarpedType`] settles warped type in masks
-//! with these. Mask art that several objects share stays shared.
+//! they are, putting other art in their place, and taking them out. [`super::WarpedType`] settles warped
+//! type in masks, and type with dashes aligned to corners there, with these. Mask art that several
+//! objects share stays shared.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::{MAX_DEPTH, Node, NodeId};
 
+use super::envelope::can_go;
 use super::with_parts;
 
 /// An object in the art of an opacity mask ([`objects_in_masks`]).
@@ -17,8 +19,13 @@ pub(super) struct InMask {
     pub(super) shown: bool,
     /// How deep it is in the document, where art that several objects share is the deepest.
     pub(super) depth: usize,
+    /// The object that holds it and its place among that object's children: `None` for a mask's root.
+    pub(super) place: Option<(NodeId, usize)>,
     /// Whether it is the clipping path of the group around it.
     pub(super) clips: bool,
+    /// Whether it can go, or another object take its place, with what holds it staying what it is
+    /// ([`can_go`]). Another object can take the place of a mask's root.
+    pub(super) can_go: bool,
 }
 
 /// The objects of `wanted` in the art of the opacity masks on `layers` and on the art kept `aside` (each
@@ -53,18 +60,18 @@ impl Find<'_> {
     /// not (`in_mask`).
     fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool) {
         if in_mask && self.wanted.contains(&n.id) {
-            let found = self.found.entry(n.id).or_insert_with(|| InMask { node: n.clone(), shown, depth, clips: false });
+            let root = || InMask { node: n.clone(), shown, depth, place: None, clips: false, can_go: true };
+            let found = self.found.entry(n.id).or_insert_with(root);
             (found.shown, found.depth) = (found.shown || shown, found.depth.max(depth));
         }
         if let Some(mask) = n.extras().mask.as_deref() {
             self.art(&mask.art, shown && !mask.disabled, depth + 1);
         }
-        for c in n.children().into_iter().flatten() {
+        for (at, c) in n.children().into_iter().flatten().enumerate() {
             self.node(c, shown && c.visible, depth + 1, in_mask);
-        }
-        let clip = n.children().and_then(|c| c.first()).filter(|_| in_mask && n.clips());
-        if let Some(found) = clip.and_then(|c| self.found.get_mut(&c.id)) {
-            found.clips = true;
+            if in_mask && let Some(found) = self.found.get_mut(&c.id) {
+                (found.place, found.clips, found.can_go) = (Some((n.id, at)), at == 0 && n.clips(), can_go(n, at));
+            }
         }
     }
 
@@ -81,12 +88,13 @@ impl Find<'_> {
 }
 
 /// Puts `looks` in the place of the objects with their ids in the art of the opacity masks on
-/// `layers` and on the art kept `aside`, the masks on the looks themselves included.
-pub(super) fn replace_in_masks(layers: &mut [Arc<Node>], aside: &mut [(usize, &mut Node)], looks: HashMap<NodeId, Node>) {
-    if looks.is_empty() {
+/// `layers` and on the art kept `aside`, the masks on the looks themselves included, and takes the
+/// objects of `gone`, none of them a mask's root, out of that art.
+pub(super) fn replace_in_masks(layers: &mut [Arc<Node>], aside: &mut [(usize, &mut Node)], looks: HashMap<NodeId, Node>, gone: HashSet<NodeId>) {
+    if looks.is_empty() && gone.is_empty() {
         return;
     }
-    let mut replace = Replace { looks, done: HashMap::new() };
+    let mut replace = Replace { looks, gone, done: HashMap::new() };
     for l in layers {
         if let Some(changed) = replace.node(l, false) {
             *l = Arc::new(changed);
@@ -102,15 +110,17 @@ pub(super) fn replace_in_masks(layers: &mut [Arc<Node>], aside: &mut [(usize, &m
 /// The replacement of [`replace_in_masks`].
 struct Replace {
     looks: HashMap<NodeId, Node>,
+    /// The objects taken out.
+    gone: HashSet<NodeId>,
     /// The mask art passed so far by its address, held so that no other takes it, and what it became
     /// when that is other art.
     done: HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>,
 }
 
 impl Replace {
-    /// `n`, part of a mask's art or not (`in_mask`), with the looks in their places; `None` when it has
-    /// none of them. A look takes no object's place inside itself, where its parts can have the id of
-    /// the object it is the look of.
+    /// `n`, part of a mask's art or not (`in_mask`), with the looks in their places and without the
+    /// objects taken out; `None` when it has none of either. A look takes no object's place inside
+    /// itself, where its parts can have the id of the object it is the look of.
     fn node(&mut self, n: &Node, in_mask: bool) -> Option<Node> {
         let look = if in_mask { self.looks.remove(&n.id) } else { None };
         let changed = self.parts(look.as_ref().unwrap_or(n), in_mask);
@@ -120,20 +130,30 @@ impl Replace {
         Some(placed)
     }
 
-    /// `from` with the looks in the places of objects in it and in its mask; `None` when it has none.
+    /// `from` with the looks in the places of objects in it and in its mask, and without the objects
+    /// taken out of it; `None` when it has none of either.
     fn parts(&mut self, from: &Node, in_mask: bool) -> Option<Node> {
         let mask = from.extras().mask.as_deref().and_then(|m| self.art(&m.art));
-        let mut changed = vec![];
+        let (mut changed, mut fewer) = (vec![], false);
         for (i, c) in from.children().into_iter().flatten().enumerate() {
-            changed.extend(self.node(c, in_mask).map(|c| (i, Arc::new(c))));
+            if in_mask && self.gone.contains(&c.id) {
+                fewer = true;
+            } else {
+                changed.extend(self.node(c, in_mask).map(|c| (i, Arc::new(c))));
+            }
         }
-        if mask.is_none() && changed.is_empty() {
+        if mask.is_none() && changed.is_empty() && !fewer {
             return None;
         }
-        Some(with_parts(from, mask, changed))
+        let mut n = with_parts(from, mask, changed);
+        if let Some(children) = n.children_mut().filter(|_| fewer) {
+            children.retain(|c| !self.gone.contains(&c.id));
+        }
+        Some(n)
     }
 
-    /// Mask art `art` with the looks in their places; `None` when it has none of them.
+    /// Mask art `art` with the looks in their places and without the objects taken out; `None` when it
+    /// has none of either.
     fn art(&mut self, art: &Arc<Node>) -> Option<Arc<Node>> {
         if let Some((_, done)) = self.done.get(&Arc::as_ptr(art)) {
             return done.clone();
@@ -225,7 +245,7 @@ mod tests {
         let mut aside = masked(group(12, vec![]), &outer, false);
         // The look of the outer type has that type's own mask.
         let looks = HashMap::from([(NodeId(1), masked(group(1, vec![]), &inner, false)), (NodeId(2), group(2, vec![]))]);
-        replace_in_masks(&mut layers, &mut [(2, &mut aside)], looks);
+        replace_in_masks(&mut layers, &mut [(2, &mut aside)], looks, HashSet::new());
         let art = |n: &Node| n.extras().mask.as_ref().expect("a mask").art.clone();
         let objects = layers[0].children().expect("a group");
         let changed = art(&objects[0]);

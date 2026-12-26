@@ -3548,10 +3548,143 @@ fn japanese_type_settings_are_warned_as_left_out() {
         ParaStyle { kinsoku_type: KinsokuShoriType::PushInFirst, ..ParaStyle::default() },
         ParaStyle { bunri_kinshi: true, ..ParaStyle::default() },
         ParaStyle { burasagari: Burasagari::Standard, ..ParaStyle::default() },
-        ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() },
     ] {
         assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
     }
+    // `Tg` holds these.
+    for para in
+        [ParaStyle { burasagari: Burasagari::Forced, ..ParaStyle::default() }, ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() }]
+    {
+        assert!(!warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
+    }
+    // A threaded frame is a text object of its own: a repeat mark that starts one has no character
+    // before it to be drawn as.
+    let threaded = |text: &str, continues: bool, on: bool| {
+        warned(&typed_in("Missingmincho", text, |t| {
+            t.first_para_lead = Some('日');
+            t.first_para_continues = continues;
+            t.para.kurikaeshi_moji_shori = on;
+        }))
+    };
+    assert!(threaded("々本", true, true));
+    assert!(!threaded("々本", true, false), "the mark is drawn as it is");
+    assert!(!threaded("々本", false, true), "a paragraph of its own");
+    assert!(!threaded("日々", true, true), "the character before the mark is in the frame");
+}
+
+/// A paragraph's Burasagari and Kurikaeshi Moji Shori.
+type Bound = (vectorcraft_doc::Burasagari, bool);
+
+/// The lines of a file's `Tg` operators, in order.
+fn bind_repeat_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).lines().filter(|l| l.ends_with(" Tg")).map(str::to_string).collect()
+}
+
+/// The settings of each paragraph of each text object of a file.
+fn read_bind_repeat(bytes: &[u8]) -> Vec<Vec<Bound>> {
+    let read = texts(&crate::import(bytes).unwrap().document);
+    read.iter().map(|(_, t)| t.paragraph_styles().iter().map(|p| (p.burasagari, p.kurikaeshi_moji_shori)).collect()).collect()
+}
+
+/// A document of type in a font that isn't installed: point type, area type and type on a path in
+/// turn, one object for each text, with the settings of its paragraphs.
+fn bound_type(objects: &[(&str, &[Bound])]) -> Document {
+    use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject};
+    let mut doc = Document::new(300.0, 300.0);
+    let layer = doc.layers[0].id;
+    for (i, (text, paras)) in objects.iter().enumerate() {
+        let st = CharStyle { font_family: "Missingmincho".into(), ..style(12.0, red()) };
+        let y = 20.0 + 40.0 * i as f64;
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, y), text, st);
+        match i % 3 {
+            1 => {
+                t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 40.0)) };
+                t.xf = Affine::translate((20.0, y));
+            }
+            2 => {
+                let mut line = PathData::new(vec![]);
+                line.subpaths.push(craft_geom::SubPath::polyline(&[(20.0, y).into(), (250.0, y).into()], false));
+                t.kind = TextKind::OnPath { path: line, start: 0.0, end: None };
+                t.xf = Affine::IDENTITY;
+            }
+            _ => {}
+        }
+        let styles = paras.iter().map(|&(burasagari, repeat)| ParaStyle { burasagari, kurikaeshi_moji_shori: repeat, ..ParaStyle::default() });
+        t.set_paragraph_styles(styles.collect());
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    doc
+}
+
+/// Each paragraph's Force burasagari and Kurikaeshi Moji Shori are written as `Tg`'s binding
+/// punctuation (1) and repeat character (2) (§15.3.4), in point type, area type and type on a path,
+/// Latin type included, and read back. The operator lasts into later paragraphs and text objects:
+/// it is written where the value changes, 0 sets it back, and type with neither has none.
+#[test]
+fn binding_punctuation_and_the_repeat_character_are_written_and_read_back() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off};
+    let objects: [(&str, &[Bound]); 6] = [
+        ("日本\n東京", &[(Forced, false), (Off, true)]),
+        ("日本\n東京", &[(Forced, true), (Forced, true)]),
+        ("日本", &[(Off, false)]),
+        ("Latin", &[(Forced, false)]),
+        ("日本\n\n東京", &[(Off, false), (Off, true), (Forced, false)]),
+        ("日本", &[(Off, false)]),
+    ];
+    let out = write(&bound_type(&objects));
+    assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "2 Tg", "3 Tg", "0 Tg", "1 Tg", "0 Tg", "2 Tg", "1 Tg", "0 Tg"]);
+    // With the paragraph's other attributes, before its characters.
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains("0 Ta\n0 0 0 Ti\n1 Tg\n0 Tr\n"), "{text}");
+    let want: Vec<Vec<_>> = objects.iter().map(|(_, paras)| paras.to_vec()).collect();
+    assert_eq!(read_bind_repeat(&out.bytes), want);
+
+    // Type with neither.
+    assert_eq!(bind_repeat_lines(&write(&typed()).bytes), Vec::<String>::new());
+}
+
+/// An empty last paragraph, which has no characters, keeps its own settings, also after another
+/// empty one, and the next text object starts from them. Its alignment, indents and space before
+/// it are kept too.
+#[test]
+fn an_empty_last_paragraph_keeps_its_attributes() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off};
+    use vectorcraft_doc::{Justify, ParaStyle};
+    let objects: [(&str, &[Bound]); 4] = [
+        ("日本\n", &[(Forced, false), (Off, false)]),
+        ("Latin\n", &[(Off, false), (Forced, true)]),
+        ("日本", &[(Forced, true)]),
+        ("日本\n\n", &[(Off, true), (Off, false), (Forced, false)]),
+    ];
+    let out = write(&bound_type(&objects));
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "0 Tg", "3 Tg", "2 Tg", "0 Tg", "1 Tg"]);
+    let want: Vec<Vec<_>> = objects.iter().map(|(_, paras)| paras.to_vec()).collect();
+    assert_eq!(read_bind_repeat(&out.bytes), want);
+
+    let last = ParaStyle { justify: Justify::Center, left_indent: 4.0, space_before: 6.0, ..ParaStyle::default() };
+    let first = ParaStyle { justify: Justify::Right, ..ParaStyle::default() };
+    let doc = typed_in("Missingmincho", "日本\n", |t| t.set_paragraph_styles(vec![first, last]));
+    let read = texts(&crate::import(&write(&doc).bytes).unwrap().document);
+    let kept: Vec<_> = read[0].1.paragraph_styles().iter().map(|p| (p.justify, p.left_indent, p.space_before)).collect();
+    assert_eq!(kept, [(Justify::Right, 0.0, 0.0), (Justify::Center, 4.0, 6.0)]);
+}
+
+/// `Tg` has no value for Regular burasagari: it is written without binding punctuation, not as the
+/// value before it, and with the repeat character of its paragraph. The warning that it is left out
+/// is for Japanese type only.
+#[test]
+fn regular_burasagari_is_written_without_binding_punctuation() {
+    use vectorcraft_doc::Burasagari::{Forced, None as Off, Standard};
+    let out = write(&bound_type(&[("日本\n東京\n大阪", &[(Forced, false), (Standard, false), (Standard, true)])]));
+    assert!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES && w.contains("Regular burasagari")), "{:?}", out.warnings);
+    assert_eq!(bind_repeat_lines(&out.bytes), ["1 Tg", "0 Tg", "2 Tg"]);
+    assert_eq!(read_bind_repeat(&out.bytes), [[(Forced, false), (Off, false), (Off, true)]]);
+
+    let out = write(&bound_type(&[("Latin", &[(Standard, false)])]));
+    assert!(!out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert_eq!(bind_repeat_lines(&out.bytes), Vec::<String>::new());
 }
 
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated

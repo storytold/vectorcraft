@@ -12,9 +12,15 @@
 //! its bytes too ([`long_text`]). A copy of a symbol's art with a path, an image or type past the limit
 //! is left out whole ([`Writer::copy_whole`]). The pieces of a brush and the tiles of a pattern are left
 //! out object by object. The names of the objects in copies have a limit of their own
-//! ([`MAX_COPIED_NAMES`]), past which an object is written without its name. The copies a Transform
-//! effect, a Repeater or a blend makes of an object count as the document's own art, as does the art of
-//! a symbol instance in it where baking gives a copy an id of its own.
+//! ([`MAX_COPIED_NAMES`]), past which an object is written without its name.
+//!
+//! The copies that Transform effects, repeats and blends make count by their anchors, before any art is
+//! written when baking makes them ([`vectorcraft_effects::with_copied_anchor_limit`]) and as the object
+//! is written otherwise ([`Writer::expanded_in_room`]). They count the anchors of the paths copied: a
+//! stroke written as its outline adds none, and each piece of the outline is an object toward the
+//! object limit. Their texts and names count only in a copy of symbol, brush or pattern art. An object
+//! whose own copies don't fit is written without them, or left out with the copy of a symbol's art it
+//! is in.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -23,9 +29,10 @@ use std::sync::Arc;
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
 use vectorcraft_brush::type_size;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::live::EnvelopeKind;
+use vectorcraft_doc::live::{EnvelopeKind, with_copy_room, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
+use vectorcraft_effects::{BakedCopies, written_anchors};
 
 use super::images::placed_folder;
 use super::texts::TextMark;
@@ -76,7 +83,7 @@ thread_local! {
 }
 
 /// [`Writer::max_copied_anchors`] of a new writer.
-pub(super) fn copied_anchor_limit() -> usize {
+pub(in crate::ai_editing) fn copied_anchor_limit() -> usize {
     #[cfg(test)]
     {
         COPIED_ANCHOR_LIMIT.with(std::cell::Cell::get)
@@ -135,6 +142,16 @@ pub(super) struct Shortfall {
     deep: Option<usize>,
     /// How many times its art was written.
     tries: u32,
+    /// Whether its art held too many objects the last time it was written.
+    lacked_objects: bool,
+}
+
+impl Shortfall {
+    /// Whether the definition's art held more objects than there was room for the last time it was
+    /// written. One that has fit its objects since then lacks only the room for its copied anchors.
+    pub(super) fn lacked_objects(&self) -> bool {
+        self.lacked_objects
+    }
 }
 
 /// How many times the art of a definition is written, in all, for others written since it fell short,
@@ -732,6 +749,53 @@ impl Writer<'_> {
         false
     }
 
+    /// The copies that baking made count as copies written. Those it left out are left out here too,
+    /// without taking from what may still be tried: baking has a limit of its own on that.
+    pub(in crate::ai_editing) fn take_baked_copies(&mut self, copies: BakedCopies) {
+        self.copied_anchors = self.copied_anchors.saturating_add(copies.anchors);
+        self.made_anchors = self.made_anchors.saturating_add(copies.anchors);
+        if copies.left_out {
+            self.leave_out(true);
+        }
+    }
+
+    /// What `expand` makes of a live object, of which `art` is the art, and the anchors that the copies
+    /// in it hold, the art of symbol instances aside: the difference to the art it makes without
+    /// copies. When they don't fit, the art is that without copies, and the anchors made for nothing,
+    /// at most, are the error. In a copy of art, whose paths are charged as they are written
+    /// ([`Self::take_art`]), the copies need only stay in the room for what is made.
+    pub(super) fn expanded_in_room<T>(&self, expand: impl Fn() -> T, art: impl Fn(&T) -> &Node) -> (T, Result<usize, usize>) {
+        let room = if self.copied == 0 { self.copied_anchor_room() } else { self.last_room().unwrap_or(usize::MAX) };
+        let room = room.min(self.made_room());
+        let (whole, made) = with_copy_room(room, &expand);
+        if !made.copied && !made.cut {
+            return (whole, Ok(0));
+        }
+        let plain = without_copies(&expand);
+        // One object counts as no more than the limit, as one path does ([`Self::take_art`]).
+        let refused = Err(room.min(self.max_copied_anchors));
+        if made.cut {
+            return (plain, refused);
+        }
+        let own = written_anchors(self.doc, art(&plain), &self.instances, usize::MAX);
+        // One anchor past the room tells that they don't fit.
+        let copies = written_anchors(self.doc, art(&whole), &self.instances, own.saturating_add(room)).saturating_sub(own);
+        if copies > room { (plain, refused) } else { (whole, Ok(copies)) }
+    }
+
+    /// The copies of a live object that is written as `made` tells ([`Self::expanded_in_room`]) are
+    /// charged, unless they are in a copy of art, or are left out with a warning.
+    pub(super) fn take_made_copies(&mut self, made: Result<usize, usize>) {
+        let (Ok(anchors) | Err(anchors)) = made;
+        self.made_anchors = self.made_anchors.saturating_add(anchors);
+        if made.is_err() {
+            self.refused_anchors = self.refused_anchors.saturating_add(anchors);
+            self.leave_out(true);
+        } else if self.copied == 0 {
+            self.copied_anchors = self.copied_anchors.saturating_add(anchors);
+        }
+    }
+
     /// Count `anchors` as made for copies. False, leaving the copies out, when fewer may still be made
     /// ([`Self::made_room`]).
     pub(super) fn take_made(&mut self, anchors: usize) -> bool {
@@ -829,7 +893,7 @@ impl Writer<'_> {
     /// to be defined is less deep now (or its art was already written [`MAX_TRIES`] times). Its art then
     /// counts as left out again, without being written.
     pub(super) fn still_short(&mut self, short: Option<Shortfall>) -> bool {
-        let Some(Shortfall { objects, anchors, defined, deep, tries }) = short else { return false };
+        let Some(Shortfall { objects, anchors, defined, deep, tries, .. }) = short else { return false };
         let objects = objects.is_some_and(|room| self.object_room() <= room);
         let anchors = anchors.is_some_and(|room| self.copied_anchor_room() <= room);
         let changed = self.definition_objects != defined || deep.is_some_and(|deep| self.defining_symbols.len() < deep);
@@ -847,6 +911,7 @@ impl Writer<'_> {
     /// short of, with the room there is for it now. `earlier` is what it fell short of before. The art
     /// that asked for the definition is written without it ([`Self::replaced_since`]).
     pub(super) fn shortfall(&mut self, c: Charges, earlier: Option<Shortfall>) -> Shortfall {
+        self.shortfalls += 1;
         self.replaced_since(c);
         let anchors = self.left_out_anchors - c.left_out_anchors;
         let objects = self.left_out - c.left_out - anchors;
@@ -857,6 +922,34 @@ impl Writer<'_> {
             defined: self.definition_objects,
             deep: (self.depth_refusals != c.depth_refusals).then_some(self.defining_symbols.len()),
             tries: earlier.tries + 1,
+            lacked_objects: objects > 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::Affine;
+
+    use super::*;
+
+    /// A definition that fell short of objects first and then only of the anchors of copies keeps the
+    /// room it lacked for objects, but no longer counts as lacking them.
+    #[test]
+    fn a_definition_lacks_what_its_last_attempt_lacked() {
+        let doc = Document::new(100.0, 100.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let start = w.charges();
+        w.leave_out(false);
+        let first = w.shortfall(start, None);
+        assert!(first.lacked_objects());
+        let start = w.charges();
+        w.leave_out(true);
+        let second = w.shortfall(start, Some(first));
+        assert!(!second.lacked_objects());
+        assert_eq!((second.objects, second.anchors.is_some()), (first.objects, true));
+        let start = w.charges();
+        w.leave_out(false);
+        assert!(w.shortfall(start, Some(second)).lacked_objects());
     }
 }
