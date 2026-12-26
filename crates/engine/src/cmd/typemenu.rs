@@ -2442,9 +2442,16 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
             if hits.is_empty() {
                 continue;
             }
-            // Last match first, so the offsets of earlier ones stay valid.
-            for (a, b) in hits.into_iter().rev() {
-                replace_match(t, a, b, &rep, &styles);
+            if q.find.contains('\n') && !rep.contains('\n') {
+                // The matches join paragraphs, whose characters go straight to the style of the first.
+                let edits: Vec<_> = hits.into_iter().map(|(a, b)| (a, b, rep.as_str())).collect();
+                vectorcraft_text::edit::replace_plain_each(t, &edits, &styles);
+            } else {
+                // Last match first, so the offsets of earlier ones stay valid, and a paragraph after
+                // a break put in takes the style that the one before it had, not the first one's.
+                for (a, b) in hits.into_iter().rev() {
+                    replace_match(t, a, b, &rep, &styles);
+                }
             }
             changed += 1;
             refresh_bounds(t);

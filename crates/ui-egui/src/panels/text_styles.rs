@@ -252,7 +252,11 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
                 return;
             }
             let m = textstyles::char_run_attrs(cur);
-            found.set(keys.iter().any(|k| !same_attr(k, m.get(k), look.get(k)) && !styles.char_style_sets(cur, k)));
+            // The settings of the paragraph style's font mean nothing in another one, and clearing its
+            // overrides leaves them as they are there. [Normal Character Style] brings its font back.
+            let other_font = kind == Kind::Para && ["font_family", "font_style"].iter().any(|k| m.get(*k) != look.get(*k));
+            let skipped = |k: &str| other_font && matches!(k, "fontAxes" | "font_version" | "font_postscript");
+            found.set(keys.iter().any(|k| !same_attr(k, m.get(k), look.get(k)) && !skipped(k) && !styles.char_style_sets(cur, k)));
         });
     }
     // The shared readers still visit the selection. An empty definition has nothing to compare,

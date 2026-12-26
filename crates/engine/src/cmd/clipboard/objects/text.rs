@@ -405,7 +405,7 @@ fn char_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::CharStyleId> {
     let def = clip.char_styles.iter().find(|d| d.name == name)?;
     // A style whose attributes do not read is left out.
     with_attrs(&CharStyle::default(), &def.attrs, "clipboard").ok()?;
-    let style = w.styles.layered(None, Some(name));
+    let style = w.styles.char_look(name);
     // A style has no place on the page; what its paint can't carry its text's fallbacks show.
     let attrs = char_attrs(w, &style, None, false, &mut Vec::new());
     w.payload.char_styles.push(co::CharStyle::new(name, attrs));

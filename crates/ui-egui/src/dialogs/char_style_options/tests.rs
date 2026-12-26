@@ -462,6 +462,46 @@ fn advanced_fields_show_set_values_and_keep_untouched_ones() {
     assert!(!edited_attrs(&d, &o).unwrap().contains_key("language"));
 }
 
+/// An invalid Weight left behind when Stroke becomes None, where the row is inactive, keeps the style's weight. With
+/// another stroke it is refused.
+#[test]
+fn an_invalid_weight_under_no_stroke_keeps_the_styles_weight() {
+    let (mut d, o) = dialog_for(json!({"stroke_width": 2.0}));
+    put(&mut d, "stroke_width", json!("-1"));
+    assert!(edited_attrs(&d, &o).is_err());
+    d.set("stroke", FieldValue::Json(json!({"type": "none"})));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"stroke": {"type": "none"}, "stroke_width": 2.0})));
+}
+
+/// Kerning shows Optical for a style that kerns optically. Optical and Auto typed in it set the mode, and a number
+/// keeps it. The mode goes with a cleared Kerning field or a reset Basic Character Formats.
+#[test]
+fn optical_kerning_follows_the_kerning_field() {
+    let optical = json!({"kerning": null, "opticalKerning": true, "size": 24.0});
+    let (mut d, o) = dialog_for(optical.clone());
+    assert_eq!(text(&d, "kerning"), "Optical");
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(optical.clone()));
+    put(&mut d, "kerning", json!("Auto"));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": null, "opticalKerning": false, "size": 24.0})));
+    put(&mut d, "kerning", json!("20"));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": 20.0, "opticalKerning": true, "size": 24.0})));
+    put(&mut d, "kerning", json!(""));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"size": 24.0})));
+
+    let (mut d, o) = dialog_for(optical);
+    reset(&mut d, &o, "basic");
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({})));
+
+    // A style without the attribute can lie over a Normal style that sets it.
+    for original in [json!({"kerning": 20.0, "opticalKerning": true}), json!({})] {
+        let (mut d, o) = dialog_for(original);
+        put(&mut d, "kerning", json!("Auto"));
+        assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": null, "opticalKerning": false})));
+        put(&mut d, "kerning", json!("optical"));
+        assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": null, "opticalKerning": true})));
+    }
+}
+
 #[test]
 fn character_style_numbers_outside_their_limits_are_errors() {
     for (key, value, message) in [

@@ -507,18 +507,23 @@ fn character_stroke_numbers_are_kept_in_range() {
     assert_eq!(CharStyle::check_whole_numbers(saved.as_object().unwrap()), Ok(()));
 }
 
-/// A character style saved with a null miter limit holds the largest one once its file opens, as
-/// its type does, so the style commands take it. A style's other nulls and limits stay.
+/// A style saved with a null miter limit, a paragraph style's character attributes included, holds
+/// the largest one once its file opens, as its type does, so the style commands take it. A style's
+/// other nulls and limits stay.
 #[test]
 fn a_character_styles_null_miter_limit_becomes_the_largest() {
     use serde_json::{Value, json};
     let mut d = crate::Document::new(100.0, 100.0);
     for attrs in [json!({"stroke_miter_limit": null, "leading": null}), json!({"stroke_miter_limit": 4.0}), json!({"size": 12.0})] {
-        d.char_styles.push(TextStyleDef::new("Inked", attrs.as_object().cloned().unwrap()));
+        let attrs = attrs.as_object().cloned().unwrap();
+        d.para_styles.push(TextStyleDef { char_attrs: attrs.clone(), ..TextStyleDef::new("Inked", Default::default()) });
+        d.char_styles.push(TextStyleDef::new("Inked", attrs));
     }
     d.keep_values_in_range();
-    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| s.attrs.get("stroke_miter_limit").and_then(Value::as_f64)).collect();
+    let limit = |attrs: &serde_json::Map<String, Value>| attrs.get("stroke_miter_limit").and_then(Value::as_f64);
+    let limits: Vec<Option<f64>> = d.char_styles.iter().map(|s| limit(&s.attrs)).collect();
     assert_eq!(limits, [Some(500.0), Some(4.0), None]);
+    assert_eq!(d.para_styles.iter().map(|s| limit(&s.char_attrs)).collect::<Vec<_>>(), limits);
     assert_eq!(d.char_styles[0].attrs.get("leading"), Some(&Value::Null));
     assert_eq!(CharStyle::check_whole_numbers(&d.char_styles[0].attrs), Ok(()));
 }

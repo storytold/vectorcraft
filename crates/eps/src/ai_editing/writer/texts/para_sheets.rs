@@ -34,7 +34,12 @@ impl ParaSheets {
     pub(super) fn of(defs: &[TextStyleDef], scale: impl Fn(&str) -> f64, mut room: impl FnMut(&V) -> bool) -> Self {
         let mut normals = defs.iter().filter(|d| d.name == NORMAL_PARA_STYLE);
         let at = scale(NORMAL_PARA_STYLE);
-        let (normal, _, held) = normals.next().map_or((ParaStyle::default(), Map::new(), true), |d| defined(&ParaStyle::default(), &d.attrs, at));
+        // The sheets hold no character attributes.
+        let sheet = |d: &TextStyleDef, base: &ParaStyle, at: f64| {
+            let (style, set, held) = defined(base, &d.attrs, at);
+            (style, set, held && d.char_attrs.is_empty())
+        };
+        let (normal, _, held) = normals.next().map_or((ParaStyle::default(), Map::new(), true), |d| sheet(d, &ParaStyle::default(), at));
         let whole = attributes(&normal, &[], at);
         // Left-to-right is the key left out.
         let own: Attributes = whole.iter().filter(|(k, v)| *k != RIGHT_TO_LEFT || matches!(v, V::Int(1))).map(copy).collect();
@@ -43,7 +48,7 @@ impl ParaSheets {
         let mut sheets = Sheets::normal(NORMAL_PARA_STYLE, own, whole, !held || normals.next().is_some());
         sheets.add(defs.iter().filter(|d| d.name != NORMAL_PARA_STYLE), |d| {
             let at = scale(&d.name);
-            let (style, set, held) = defined(&normal, &d.attrs, at);
+            let (style, set, held) = sheet(d, &normal, at);
             let own: Attributes = attributes(&style, &[], at).into_iter().filter(|(k, _)| sets(&set, *k)).collect();
             room(&resource(&d.name, &own, ATTRIBUTES, Some(BASED_ON))).then_some((own, held))
         });

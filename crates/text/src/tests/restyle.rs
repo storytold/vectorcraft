@@ -6,7 +6,7 @@ use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{CharStyle, GlyphChoice, ParaStyle, TextRun, TextStyleDef};
 
 use super::point;
-use crate::edit::{ParagraphEdit, replace_plain, replace_text, restyle_paragraphs};
+use crate::edit::{ParagraphEdit, replace_plain, replace_plain_each, replace_text, restyle_paragraphs};
 
 fn sized(size: f64) -> CharStyle {
     CharStyle { size, ..CharStyle::default() }
@@ -70,6 +70,33 @@ fn an_edit_gives_characters_the_style_of_the_paragraph_they_are_in() {
     assert_eq!(replace_plain(&mut t, 3, 4, " ", &styles), 4);
     let looks: Vec<_> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
     assert_eq!(looks, [("one ", plain), ("t", 40.0), ("wo", plain)]);
+}
+
+/// Several edits are at the bytes they have in the text before the first one: an insertion of another
+/// length moves the later ones, a byte inside a character counts from its start, and a range that an
+/// earlier one overlaps takes only what is left.
+#[test]
+fn several_edits_keep_their_places_in_the_text() {
+    let styles = TypeStyles::new(&[], &[], CharStyle::default());
+    let replaced = |edits: &[(usize, usize, &str)]| {
+        let mut t = point("aé\nb\nc", CharStyle::default());
+        replace_plain_each(&mut t, edits, &styles);
+        (t.plain_text(), t.paragraph_count())
+    };
+    assert_eq!(replaced(&[(0, 1, "long"), (3, 4, ""), (5, 6, " ")]), ("longéb c".into(), 1));
+    assert_eq!(replaced(&[(0, 2, ""), (4, 5, "xy")]), ("é\nxy\nc".into(), 3));
+    assert_eq!(replaced(&[(0, 4, "-"), (3, 5, ""), (3, 4, "")]), ("-\nc".into(), 2));
+}
+
+/// Text that several deletions leave empty keeps the look of its first character for the type typed
+/// next, as one deletion of all of it does; made one after the other, they leave the last one's.
+#[test]
+fn deletions_that_empty_the_text_leave_the_look_of_its_first_character() {
+    let styles = TypeStyles::new(&[], &[], CharStyle::default());
+    let mut t = point("abcd", CharStyle::default());
+    t.runs = vec![TextRun::new("ab", sized(10.0)), TextRun::new("cd", sized(20.0))];
+    replace_plain_each(&mut t, &[(0, 2, ""), (2, 4, "")], &styles);
+    assert_eq!(t.runs, [TextRun::new("", sized(10.0))]);
 }
 
 /// Text left empty in another paragraph style keeps the look of that style for the type typed next,

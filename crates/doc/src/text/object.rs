@@ -911,7 +911,7 @@ impl crate::Document {
 
     /// The character dimensions, indents, paragraph spacing and tab stops of the character and
     /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's, and a
-    /// null miter limit of a character style as the number type reads it as.
+    /// null miter limit of a style as the number type reads it as.
     fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.

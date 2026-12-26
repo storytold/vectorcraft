@@ -12455,7 +12455,8 @@ paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbol
 text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
 object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
-length of its text in bytes as `start` to append. It returns `{id, caret}`, the type object and the byte in it where the
+length of its text in bytes as `start` to append. Characters that the edit moves into another paragraph take the character
+attributes (`charAttrs`) of that paragraph's style. It returns `{id, caret}`, the type object and the byte in it where the
 caret goes, after the text put in. In threaded text that can be another frame than the one the text was put into; at the
 boundary of two frames it is the one the text was put into. Text put in at a caret in one frame while the Type tool edits another
 frame of the same threaded text moves the tool's caret with the characters around it, up to the end of the frame it edits. `clear` names other frames whose text goes, as in `text.editRange`. The journal records the
@@ -22915,8 +22916,9 @@ The Type tool and a script's `app.paste()` run `text.paste {id, start?, end?, cl
 of bytes `start` (default 0) to `end` (default the end of the text) of the text of `id`, so without both it replaces
 the whole text, with `clear` as in `text.editRange`, and `swatchConflict` and
 `profileMismatch` as in `edit.paste`. In threaded text, a pasted paragraph also joins the paragraph's part in the frame
-before or after `id`, unless `clear` takes that text out. A recorded step pastes the characters copied last when it
-plays. It is an error when the clipboard holds no characters copied from type.
+before or after `id`, unless `clear` takes that text out. As with `text.editRange`, characters that the paste moves into
+another paragraph take the character attributes (`charAttrs`) of that paragraph's style. A recorded step pastes
+the characters copied last when it plays. It is an error when the clipboard holds no characters copied from type.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
 `ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.
@@ -24884,7 +24886,8 @@ An unknown language is an error. The characters are shaped in it, so the font us
 Runs are saved with the tag, and English: USA, the default, as no language, so files without languages load and save
 as before. New type takes the document's language. Character styles captured from type carry it, and `charStyle.new` /
 `charStyle.setAttrs` take `attrs: {language}` the same way, as `paraStyle.new` and `paraStyle.setAttrs` take
-`charAttrs: {language}`. One undo step.
+`charAttrs: {language}`. The map given to either `setAttrs` replaces the style's whole map, so include the other
+attributes the style is to keep. One undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"language":"Turkish"}}}
@@ -25568,20 +25571,30 @@ A paragraph style can also give its paragraphs' characters attributes: `charAttr
 language, font_family, font_style, fill, …}`), and `paraStyle.list` and `library.get` return it.
 
 - `paraStyle.new` and `paraStyle.redefine` from selected type take the character attributes of the type there. For an
-  attribute that the type's character style sets, they take the value new type in that paragraph style has.
+  attribute that the type's character style sets, they take the value new type in that paragraph style has. A character
+  style that sets `font_family` or `font_style` counts as setting the whole font: both, `fontAxes` and the font's
+  version take that value, also where the type has a font or style of its own. `paraStyle.new` never takes
+  `font_postscript` from the type, and `paraStyle.redefine` takes it only when the style already has that key.
   Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
   Character Style] gives new type, so a later change of that style still reaches the type. Where no style sets
   `charAlign`, new type has the `charAlign` given, else the interface's. `paraStyle.new` given `attrs` or `charAttrs`
-  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out.
+  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out. The one
+  given replaces the style's whole map, as `attrs` of `charStyle.setAttrs` and `charStyle.edit` does: include every
+  attribute the style is to keep, since one left out of the map is no longer set.
+- At an empty last paragraph, `paraStyle.new` and `paraStyle.redefine` take the look of type typed there.
 - A character's look is [Normal Character Style], then the paragraph style's `charAttrs`, then its character style, then
   what is set on the character itself. A named paragraph style takes what it leaves out from the `charAttrs` of [Normal
-  Paragraph Style], which new type gets too.
+  Paragraph Style], which new type gets too. `features` is one attribute: the list of the topmost style that sets it
+  replaces the lists under it, and a feature it does not name is at the font's default, except that a `tracking` below
+  -20 or above 55 turns `liga` and `clig` off unless that list turns one of them on.
 - `paraStyle.apply` and a changed paragraph style give the characters the new values where they had what the
   paragraph's old style gave them; character styles and attributes set on the characters stay. An attribute set on the
   characters to the value that their old style gives counts as the style's and takes the new value. With `clearOverrides`,
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
   styles.
+- An edit of a character or paragraph style, its new name and its deletion also reach the character and paragraph
+  attributes a graph keeps for its labels, so `graph.setData` and `graph.setType` draw the labels with them.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.
@@ -25614,8 +25627,10 @@ dialog exposes `name`, `font_family`, `font_style`, `size`, `leading`, `kerning`
 `position`, `underline`, `strikethrough`, `charAlign`, `h_scale`, `v_scale`, `baseline_shift`, `tcyUpDown`,
 `tcyLeftRight`, `rotation`, `akiLeft`, `akiRight`, `tsume`, `diacriticHorizontal`, `diacriticVertical`, `language`, `fill`, `fill_tint`, `stroke`, `stroke_tint`, `stroke_width`, `overprint_fill`, `overprint_stroke`,
 `ot_figure`, `ot_position`, `ot_liga`, `ot_calt`, `ot_dlig`, `ot_swsh`, `ot_salt`, `ot_titl`, `ot_ordn`, `ot_frac`,
-`ot_sets`, `section` (`general`, `basic`, `advanced`, `color` or `opentype`), and `preview`. An empty field leaves its
-attribute unset. `leading` and `kerning` also accept `Auto` to store an explicit automatic value. A number field
+`ot_sets`, `tab` (the section shown: `general`, `basic`, `advanced`, `color` or `opentype`), and `preview`. An empty field leaves its
+attribute unset. `leading` and `kerning` also accept `Auto` to store an explicit automatic value. `kerning`
+accepts `Optical` too: `Auto` stores `opticalKerning` off, `Optical` stores it on, a number keeps it, and clearing the
+field unsets both. An invalid `stroke_width` left in the inactive Weight row while Stroke is None does not block OK. A number field
 given as text takes the arithmetic of the app's number fields (`"6x2"`, `"10+4"`) and a decimal comma; `size`, `leading`,
 `baseline_shift`, `tcyUpDown`, `tcyLeftRight` and `stroke_width` also read a unit (`"1 in"`), a final `%` is read only
 in `h_scale`, `v_scale`, `tsume`, `fill_tint` and `stroke_tint`, and a final `°` only in `rotation`.
@@ -25655,24 +25670,30 @@ The New Character Style dialog accepts the same character fields and starts with
 captured attributes. Without selected text, it starts with the character defaults for the interface language
 (including `charAlign: "emBoxCenter"` in Japanese); changing a Basic field keeps other seeded attributes.
 The New Paragraph Style dialog has the sections of Paragraph Style Options, filled in from the selected
-paragraph's attributes, or without selected text from the paragraph defaults for the interface language, and OK
-sends the attributes of its sections as `attrs`. Reset Panel in Basic Character
-Formats removes those fields from the definition, Reset Panel in Advanced Character Formats removes its seven, Reset
-Panel in Character Color removes its five attributes and Reset Panel in OpenType Features removes `features`.
+paragraph's attributes and the character attributes of its text, or without selected text from the paragraph defaults
+for the interface language, and OK sends the paragraph attributes as `attrs` and the character attributes as
+`charAttrs`. Reset Panel in Basic Character Formats removes those fields from the definition, Reset Panel in Advanced
+Character Formats removes that section's attributes, Reset Panel in Character Color removes its five attributes and
+Reset Panel in OpenType Features removes `features`.
 `ui.charStyleOptions.resetPanel {}` performs that reset for the section selected in either character-style
 dialog; it is disabled on General.
 
 `ui.paraStyleOptions {name}` opens Paragraph Style Options for an existing named style, [Normal Paragraph Style]
 included, with Style Name disabled for it as for [Normal Character Style] (double-clicking a row of
 the Paragraph Styles panel, or Paragraph Style Options… in its menu, does the same). OK runs
-`paraStyle.edit {name, to, attrs}`, which takes the same arguments as `charStyle.edit` and replaces the style's
-name and attributes in one undo step; the paragraphs that use the style keep their local overrides. OK with no field
+`paraStyle.edit {name, to, attrs, charAttrs}`, which replaces the style's name, paragraph attributes and character
+attributes in one undo step; `charAttrs` is left out when no character attribute changed. The paragraphs that use the
+style keep their local overrides, and so do their characters. OK with no field
 changed records no undo step, and Preview updates the paragraphs while the dialog is open (Cancel restores them).
 The dialog previews and saves changes only in the document where it opened. If another edit is active in
 that document, preview pauses and OK reports an error until that edit ends. Cancel rolls back only the dialog's own preview.
-The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `tabs`, `composition`, `hyphenation`,
-`justification` or `eastAsian`) and `preview`, and these fields:
+The `paraStyleOptions` dialog exposes `name`, `tab` (the section shown: `general`, `charBasic`, `charAdvanced`,
+`basic`, `tabs`, `composition`, `hyphenation`, `justification`, `eastAsian`, `charColor` or `opentype`) and `preview`,
+and these fields:
 
+- Basic Character Formats (`charBasic`), Advanced Character Formats (`charAdvanced`), Character Color (`charColor`) and
+  OpenType Features (`opentype`): the fields, values and limits of the same sections of `charStyleOptions`, `language`
+  included. They hold the style's `charAttrs`.
 - Basic Paragraph Formats: `justify` (`Auto`, `Left`, `Center`, `Right`, `JustifyLeft`, `JustifyCenter`,
   `JustifyRight` or `JustifyAll`), and `left_indent`, `right_indent`, `first_line_indent`, `space_before` and
   `space_after`, typed in the General unit of Preferences or with a unit of their own.
@@ -25697,7 +25718,9 @@ The `paraStyleOptions` dialog exposes `name`, `section` (`general`, `basic`, `ta
 
 A field left as it was keeps the attribute as the style has it, and an empty field leaves its attribute unset; an
 empty Hyphenation or Justification field takes its default while another field of that section is set. Attributes
-the dialog does not show, such as character attributes, stay as they are.
+the dialog does not show stay as they are, with two exceptions: changing the font removes `font_version`,
+`font_postscript` and `fontAxes`, and Reset Panel in OpenType Features removes every feature tag. Reset Panel in Basic
+Character Formats clears the font too, with those three.
 `paraStyle.new`, `paraStyle.setAttrs` and `paraStyle.edit` reject a changed indent, space before or space after outside
 -1296 to 1296 pt, Words Longer Than outside 1 to 25, After First or Before Last outside 1 to 15, Hyphen Limit outside
 0 to 25, Hyphenation Zone outside 0 to 1296 pt, Word Spacing outside 0 to 1000%, Letter Spacing outside -100 to 500%,
@@ -25710,6 +25733,7 @@ Reset Panel removes the section's attributes from the definition: Basic Paragrap
 five distances, Tabs removes `tabs`, Composition removes `composer` and `roman_hanging`, Hyphenation removes `hyphenate` and
 `hyphenation`,
 Justification removes `justification`, and East Asian Composition Settings removes `korean_line_break_anywhere`.
+The character sections remove what they remove in Character Style Options.
 `ui.paraStyleOptions.resetPanel {}` performs that reset for the section
 selected in Paragraph Style Options or New Paragraph Style; it is disabled on General.
 

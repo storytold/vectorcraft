@@ -310,6 +310,37 @@ fn type_that_follows_its_styles_together_marks_no_override() {
     assert!(overridden(&mut app, Kind::Para, "Plain"));
 }
 
+/// The Variable Font settings of a paragraph style that names no font are for the font under it. Type
+/// in another font does not lack them, and Clear Overrides leaves it as it is, so the Paragraph Styles
+/// panel marks no override there. Type in that font without them is marked.
+#[test]
+fn a_paragraph_styles_font_settings_are_no_override_in_another_font() {
+    let (mut app, id, _ctx) = capture_app();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("paraStyle.new", json!({"name": "Lead", "attrs": {}, "charAttrs": {"fontAxes": {"wght": 500}}})).unwrap();
+    let clear = |app: &mut VectorcraftApp, command: &str, name: &str| {
+        app.run(command, json!({"name": name, "id": id.0, "clearOverrides": true})).unwrap();
+    };
+    clear(&mut app, "paraStyle.apply", "Lead");
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    app.run("text.setRangeStyle", json!({"id": id.0, "font": "Emphasis Serif"})).unwrap();
+    assert!(!overridden(&mut app, Kind::Para, "Lead"), "the settings are another font's");
+    clear(&mut app, "paraStyle.apply", "Lead");
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+    // Clearing the overrides of the Normal character style brings its font back, with the settings.
+    assert!(overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    clear(&mut app, "charStyle.apply", textstyles::NORMAL_CHAR);
+    assert!(!overridden(&mut app, Kind::Char, textstyles::NORMAL_CHAR));
+    // Its own font again, but without the settings.
+    let normal = CharStyle::default();
+    for (font, style) in [("Emphasis Serif", "Regular"), (normal.font_family.as_str(), normal.font_style.as_str())] {
+        app.run("text.setRangeStyle", json!({"id": id.0, "font": font, "style": style})).unwrap();
+    }
+    assert!(overridden(&mut app, Kind::Para, "Lead"), "type in the style's font lacks its settings");
+    clear(&mut app, "paraStyle.apply", "Lead");
+    assert!(!overridden(&mut app, Kind::Para, "Lead"));
+}
+
 /// A leading that differs from the style's only in its last bits, as Dynamic Text's Block can leave
 /// it, marks no override on a paragraph style, on the Normal character style over it or on a
 /// character style. A comparison of the exact numbers marks all three.
@@ -340,16 +371,19 @@ fn a_leading_off_by_rounding_marks_no_override() {
     }
 }
 
-/// New Paragraph Style from selected type makes a style that gives the type's character attributes,
-/// which the dialog's rows do not show.
+/// New Paragraph Style from selected type shows the type's character attributes and makes a style that
+/// gives them as the dialog's fields leave them.
 #[test]
 fn a_new_paragraph_style_takes_the_selected_types_character_attributes() {
     let (mut app, id, _ctx) = capture_app();
     select_type_range(&mut app, id, 3, 5);
     act(&mut app, Kind::Para, TextStyleAction::new_style(false, true));
-    confirm_new(&mut app, "Lead");
+    assert_eq!(fields_of(&app, "newTextStyle").unwrap()["size"], json!("34.0"));
+    answer(&mut app, "newTextStyle", &[("name", json!("Lead")), ("tracking", json!("50")), ("h_scale", json!(""))], true);
     let style = app.session.doc().unwrap().doc.para_styles.iter().find(|style| style.name == "Lead").unwrap();
-    assert_eq!(style.char_attrs.get("size").and_then(Value::as_f64), Some(34.0));
+    let given = |key: &str| style.char_attrs.get(key).and_then(Value::as_f64);
+    assert_eq!((given("size"), given("tracking")), (Some(34.0), Some(50.0)));
+    assert!(style.char_attrs.contains_key("v_scale") && !style.char_attrs.contains_key("h_scale"), "a cleared field leaves its attribute out");
 }
 
 /// A document with type that both kinds' style `Body` is applied to, the type selected.
@@ -1006,13 +1040,13 @@ fn new_character_style_without_selection_uses_japanese_defaults() {
     assert_ne!(fields_of(&app, "newTextStyle").unwrap().get("charAlign"), Some(&json!("emBoxCenter")), "Reset Panel drops charAlign");
     answer(&mut app, "newTextStyle", &[], false);
 
-    let defaults = vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, true).attrs;
+    let defaults = vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, true);
     act(&mut app, Kind::Para, TextStyleAction::new_style(false, true));
     let edited = app.dialogs().unwrap().with(|host| host.get_mut::<crate::dialogs::new_text_style::NewTextStyle>().map(|d| d.edited()));
     assert_eq!(edited, Some(Ok(defaults.clone())), "the dialog opens with the paragraph defaults");
     confirm_new(&mut app, "Lead");
     let style = app.session.doc().unwrap().doc.para_styles.iter().find(|style| style.name == "Lead").unwrap();
-    assert_eq!(style.attrs, defaults, "the new style has the paragraph defaults for the interface language");
+    assert_eq!(style.attrs, defaults.attrs, "the new style has the paragraph defaults for the interface language");
 }
 
 /// The panel highlights the style the dialog made once its own `show` pass runs; the other kind's

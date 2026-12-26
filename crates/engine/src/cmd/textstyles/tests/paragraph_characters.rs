@@ -221,6 +221,41 @@ fn split_and_joined_paragraphs_follow_their_paragraph_style() {
     assert_eq!(names, [None, Some("Body".to_string()), Some("Body".to_string())]);
 }
 
+/// Several paragraphs joined by one command go straight to the style of the first: an override in the
+/// last one stays, though a paragraph style between them has the same value. Joined from the last
+/// break back, "Three" would follow Body and end at 12 pt.
+#[test]
+fn an_override_stays_when_one_command_joins_several_paragraphs() {
+    let commands = [("addon.cleanup.removeBreaks", json!({"kind": "paragraph"})), ("edit.findReplace", json!({"find": "\n", "replace": " "}))];
+    for (command, mut p) in commands {
+        let (mut s, id) = session_with_text("One\nTwo\nThree");
+        for (name, size, start, end) in [("Body", 24.0, 4, 7), ("Big", 36.0, 8, 13)] {
+            s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": {"size": size}})).unwrap();
+            s.execute("paraStyle.apply", &json!({"name": name, "id": id, "start": start, "end": end})).unwrap();
+        }
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 8, "end": 13, "size": 24.0})).unwrap();
+        assert_eq!(looks(&s, id), look(&[("One\n", 12.0, 0.0), ("Two\nThree", 24.0, 0.0)]));
+        p["ids"] = json!([id]);
+        s.execute(command, &p).unwrap();
+        assert_eq!(looks(&s, id), look(&[("One Two ", 12.0, 0.0), ("Three", 24.0, 0.0)]), "{command}");
+    }
+}
+
+/// Replace All that puts a break in for each break it takes out gives a paragraph the style of the one
+/// before it. Replaced from the first match on, all three paragraphs would end in Head.
+#[test]
+fn replacing_breaks_with_breaks_keeps_the_first_style_from_spreading() {
+    let (mut s, id) = session_with_text("A\n\nB\n\nC");
+    for (name, start, end) in [("Head", 0, 1), ("Body", 2, 7)] {
+        s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": {"size": 12.0}})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": name, "id": id, "start": start, "end": end})).unwrap();
+    }
+    s.execute("edit.findReplace", &json!({"find": "\n\n", "replace": "\n", "ids": [id]})).unwrap();
+    assert_eq!(looks(&s, id), look(&[("A\nB\nC", 12.0, 0.0)]));
+    let names: Vec<_> = paras(&s, id).into_iter().map(|p| p.style_name.unwrap()).collect();
+    assert_eq!(names, ["Head", "Head", "Body"]);
+}
+
 /// `type.insert` puts text at the start of a paragraph in that paragraph's style, in a font of its
 /// own too, at the Type tool's caret and after a last paragraph break. The text around it stays.
 #[test]
@@ -636,6 +671,31 @@ fn a_paragraph_style_made_from_type_takes_its_character_attributes() {
     assert_eq!(given(&s, "Plain")["size"], 33.0);
     let copy = s.execute("paraStyle.duplicate", &json!({"name": "Plain"})).unwrap()["name"].as_str().unwrap().to_string();
     assert_eq!(given(&s, &copy), given(&s, "Plain"));
+}
+
+/// A paragraph style made or redefined at an empty last paragraph takes the look of type typed there:
+/// not what the style of the paragraph before gives, but an attribute set on the break before it.
+#[test]
+fn a_style_made_in_an_empty_last_paragraph_takes_the_look_of_type_there() {
+    let (mut s, id) = session_with_text("One\nTwo\n");
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 36.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "start": 4, "end": 7})).unwrap();
+    // The break before the empty paragraph is in Body and has a tracking of its own.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 7, "end": 8, "tracking": 70.0})).unwrap();
+    assert_eq!(looks(&s, id), look(&[("One\n", 12.0, 0.0), ("Two", 36.0, 0.0), ("\n", 36.0, 70.0)]));
+    s.execute("paraStyle.new", &json!({"name": "Last", "id": id, "start": 8})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Head", "attrs": {}, "charAttrs": {"size": 50.0}})).unwrap();
+    s.execute("paraStyle.redefine", &json!({"name": "Head", "id": id, "start": 8})).unwrap();
+    // An `end` before `start` leaves `start` where it is.
+    s.execute("paraStyle.new", &json!({"name": "Back", "id": id, "start": 8, "end": 4})).unwrap();
+    for name in ["Last", "Head", "Back"] {
+        let given = given(&s, name);
+        assert_eq!((&given["size"], &given["tracking"]), (&json!(12.0), &json!(70.0)), "{name}");
+    }
+    s.execute("text.editRange", &json!({"id": id, "start": 8, "end": 8, "insert": "Three"})).unwrap();
+    let typed = runs(&s, id).pop().unwrap();
+    assert!(typed.text.ends_with("Three"));
+    assert_eq!((typed.style.size, typed.style.tracking), (12.0, 70.0), "type typed there has the same look");
 }
 
 /// Deleting a paragraph style leaves the look it gave.

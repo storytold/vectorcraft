@@ -3,12 +3,14 @@
 //! OK makes the style with those attributes (`charStyle.new`, `paraStyle.new`).
 //!
 //! The dialog's `target` is the `id`, `start` and `end` of the Type tool's selection (empty for the
-//! selected objects) and the `attrs` that text had when the dialog opened.
+//! selected objects) and the `attrs` that text had when the dialog opened. A new paragraph style's
+//! command also takes the character attributes of the dialog's character sections as `charAttrs`.
 
 use std::sync::Arc;
 
 use craft::ui::patterns::form_dialogs::HostedPropertiesDialog;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::cmd::textstyles::StyleAttrs;
 
 use super::char_style_options::{self, reason, style_dialog};
 use super::para_style_options;
@@ -36,18 +38,21 @@ pub(crate) struct NewTextStyle {
 
 impl NewTextStyle {
     /// The new style's attributes as the dialog's values set them, or why they are refused.
-    pub(crate) fn edited(&self) -> Result<Map<String, Value>, String> {
+    pub(crate) fn edited(&self) -> Result<StyleAttrs, String> {
         match &self.opening {
-            Opening::Char(opening) => char_style_options::edited_attrs(self.inner.fields(), opening),
-            Opening::Para(opening) => para_style_options::edited_attrs(self.inner.fields(), opening),
+            Opening::Char(opening) => Ok(StyleAttrs { attrs: char_style_options::edited_attrs(self.inner.fields(), opening)?, chars: Map::new() }),
+            Opening::Para(opening) => para_style_options::edited_style(self.inner.fields(), opening),
         }
     }
 
-    /// The parameters of `charStyle.new` or `paraStyle.new` for the text the dialog opened on and `attrs`.
-    fn command(&self, attrs: Map<String, Value>) -> Value {
+    /// The parameters of `charStyle.new` or `paraStyle.new` for the text the dialog opened on and `style`.
+    fn command(&self, style: StyleAttrs) -> Value {
         let mut params = self.target.clone();
         params["name"] = json!(self.inner.fields().text("name").unwrap_or_default());
-        params["attrs"] = Value::Object(attrs);
+        params["attrs"] = Value::Object(style.attrs);
+        if self.para {
+            params["charAttrs"] = Value::Object(style.chars);
+        }
         params
     }
 }
@@ -62,19 +67,14 @@ pub fn open(app: &mut VectorcraftApp, para: bool, target: Value) -> Result<Value
     let mut target = if target.is_object() { target } else { json!({}) };
     let selected_attrs = vectorcraft_engine::cmd::textstyles::target_style_attrs(&app.session, &target, para);
     let style = selected_attrs.unwrap_or_else(|| vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, para));
-    let attrs = style.attrs;
-    target["attrs"] = Value::Object(attrs.clone());
-    if para {
-        // The dialog's rows hold paragraph attributes; the style takes the selected type's character
-        // attributes with them.
-        target["charAttrs"] = Value::Object(style.chars);
-    }
+    target["attrs"] = Value::Object(style.attrs.clone());
     let (opening, inner) = if para {
-        let opening = Arc::new(para_style_options::Opening::new("", attrs, app.session.general_unit(), para_style_options::vertical_text(app)));
+        let vertical = para_style_options::vertical_text(app);
+        let opening = Arc::new(para_style_options::Opening::new("", style, doc, app.session.general_unit(), vertical));
         let inner = para_style_options::hosted(KIND, tl!("New Paragraph Style"), &opening, &name);
         (Opening::Para(opening), inner)
     } else {
-        let opening = Arc::new(char_style_options::Opening::new("", attrs, &doc.setup, char_style_options::swatch_choices(doc)));
+        let opening = Arc::new(char_style_options::Opening::new("", style.attrs, &doc.setup, char_style_options::swatch_choices(doc)));
         let inner = char_style_options::hosted(KIND, tl!("New Character Style"), &opening, &name);
         (Opening::Char(opening), inner)
     };

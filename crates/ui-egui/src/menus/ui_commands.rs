@@ -1401,13 +1401,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.paraStyleOptions",
         "Paragraph Style Options",
         "",
-        "{name} open Paragraph Style Options (dialog `paraStyleOptions`, sections General, Basic Paragraph Formats, Composition, Hyphenation and Justification), [Normal Paragraph Style] included with Style Name disabled; OK runs paraStyle.edit with name, to and sparse attrs in one undo step; Cancel restores a live preview",
+        "{name} open Paragraph Style Options (dialog `paraStyleOptions`, sections General, Basic Character Formats, Advanced Character Formats, Basic Paragraph Formats, Tabs, Composition, Hyphenation, Justification, East Asian Composition Settings, Character Color and OpenType Features), [Normal Paragraph Style] included with Style Name disabled; OK runs paraStyle.edit with name, to, sparse attrs and, when a character attribute changed, charAttrs in one undo step; Cancel restores a live preview",
     ),
     (
         "ui.paraStyleOptions.resetPanel",
         "Reset Panel",
         "",
-        "{} clear the settings of the section shown, Basic Paragraph Formats, Composition, Hyphenation or Justification, in the open Paragraph Style Options or New Paragraph Style dialog; available only on those sections",
+        "{} clear the settings of the section shown, character attributes included, in the open Paragraph Style Options or New Paragraph Style dialog; available on every section but General",
     ),
     (
         "ui.newCharStyle",
@@ -1419,7 +1419,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.newParaStyle",
         "New Paragraph Style…",
         "",
-        "{} open New Paragraph Style (dialog `newTextStyle`, field `name`, filled in with the name paraStyle.new {} would give the style), what Alt-clicking the Paragraph Styles panel's New button opens; the dialog also has the sections of Paragraph Style Options, filled in from the paragraph of the Type tool's selection (else the selected type) as it was when the dialog opened; OK runs paraStyle.new with the name and those attrs; Cancel adds no style",
+        "{} open New Paragraph Style (dialog `newTextStyle`, field `name`, filled in with the name paraStyle.new {} would give the style), what Alt-clicking the Paragraph Styles panel's New button opens; the dialog also has the sections of Paragraph Style Options, filled in from the paragraph and characters of the Type tool's selection (else the selected type) as they were when the dialog opened; OK runs paraStyle.new with the name and those attrs and charAttrs; Cancel adds no style",
     ),
     (
         "ui.symbolOptions",

@@ -197,6 +197,13 @@ impl TypeStyles {
         self.char_def(None).map_or_else(|| self.default.clone(), |a| write(&self.default, a))
     }
 
+    /// The look character style `name` gives by itself: `[Normal Character Style]` with its own
+    /// attributes over it, and nothing of a paragraph style.
+    pub fn char_look(&self, name: &str) -> CharStyle {
+        let normal = self.normal();
+        self.char_def(Some(name)).map_or_else(|| normal.clone(), |a| write(&normal, a))
+    }
+
     /// The look new type has without the character attributes of a paragraph style:
     /// `[Normal Character Style]`, in the document's language unless it sets one.
     pub fn new_type(&self) -> CharStyle {

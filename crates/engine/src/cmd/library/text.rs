@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::text::INLINE_CHAR;
+use vectorcraft_doc::text::{INLINE_CHAR, TypeStyles};
 use vectorcraft_doc::{CharStyle, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, TextObject, TextRun};
 use vectorcraft_text::{FontDb, edit};
 
@@ -293,10 +293,13 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
             _ => None,
         });
         let continues = vectorcraft_text::thread::joins_later(later);
+        let styles = TypeStyles::of(d);
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         let near = if a == b { a.saturating_sub(1) } else { a };
         let copied = t.fragment_from_document_at(copied, near);
+        let around = edit::ParagraphEdit::of(t, a, b);
         let at = edit::paste_range(t, a, b, &copied, continues);
+        around.follow(t, at, false, &styles);
         refresh_bounds(t);
         Ok(at)
     })?;
