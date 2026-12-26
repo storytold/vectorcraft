@@ -1539,6 +1539,9 @@ impl<'a> Reader<'a> {
                         self.unreadable(what, false);
                     }
                 }
+                for &note in mask.notes.iter().filter(|_| enabled) {
+                    self.warn_once_shown(note);
+                }
             } else if enabled {
                 self.skip_if(owner_shows);
                 self.unreadable("opacity masks without readable art", false);

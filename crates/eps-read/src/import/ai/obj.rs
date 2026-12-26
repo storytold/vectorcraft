@@ -489,6 +489,8 @@ pub(super) struct Obj {
     pub skipped: usize,
     /// Whether that art lacks something the file has in it.
     pub partly_read: bool,
+    /// The warnings about that art, given once the mask is known to be enabled.
+    pub notes: Vec<&'static str>,
 }
 
 impl Obj {
