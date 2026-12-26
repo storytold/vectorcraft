@@ -1275,8 +1275,11 @@ fn quick_bounds_hold_the_grids_that_a_repeat_turns() {
     use vectorcraft_doc::{RepeatKind, RepeatSpec};
     for (what, in_symbol) in [("grid", false), ("mirror", false), ("radial", false), ("grid", true), ("mirror", true), ("radial", true)] {
         let mut d = doc();
-        // Three 20 pt tiles at 100..160 across.
-        let tile = Arc::new(square(&mut d, 100.0, 100.0, 20.0));
+        // Three 20 pt tiles at 100..160 across. A repeat places an instance by the 20 pt square round
+        // the origin that stands for its symbol, so the art of the symbol has its first tile there and
+        // the instance moves both.
+        let corner = if in_symbol { -10.0 } else { 100.0 };
+        let tile = Arc::new(square(&mut d, corner, corner, 20.0));
         let row = |source: Arc<Node>, columns: u32, flip: bool| {
             let mut spec = RepeatSpec::grid(vec![source], 0.0, 0.0);
             let RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut spec.kind else { panic!("a grid") };
@@ -1284,7 +1287,7 @@ fn quick_bounds_hold_the_grids_that_a_repeat_turns() {
             NodeKind::Repeat(spec)
         };
         let inner = Node::new(d.alloc_id(), row(tile, 3, false));
-        let inner = Arc::new(if in_symbol { instance(&mut d, inner, Affine::IDENTITY) } else { inner });
+        let inner = Arc::new(if in_symbol { instance(&mut d, inner, Affine::translate((110.0, 110.0))) } else { inner });
         let kind = match what {
             "grid" => row(inner, 2, true),
             "mirror" => NodeKind::Repeat(RepeatSpec::mirror(vec![inner], 90.0, 40.0)),
@@ -1295,6 +1298,8 @@ fn quick_bounds_hold_the_grids_that_a_repeat_turns() {
         let pixels = painted(&d).unwrap();
         for symbols in [d.symbol_boxes(), d.symbol_boxes().quick()] {
             let measured = d.node(id).unwrap().visual_bounds_with(&symbols).unwrap();
+            // Pixels are painted only on the 400 pt page.
+            assert!(Rect::new(0.0, 0.0, 400.0, 400.0).contains_rect(measured), "{what}, in a symbol {in_symbol}: {measured:?} is not on the page");
             assert!(near(measured, pixels, 1.0), "{what}, in a symbol {in_symbol}: measured {measured:?}, painted {pixels:?}");
         }
     }

@@ -3562,13 +3562,17 @@ impl RepeatSpec {
             bounds = craft_geom::union_opt(bounds, box_at_origin.map(|b| b + craft_geom::Vec2::new(x, y)));
         };
         if self.individual_grid().is_some() || self.template_layout() {
-            let (source, interrupted) = self.budget_source_bounds(count.geometry());
+            // A Template measures its named sources itself, so the shared source bounds do not apply.
+            let (source, interrupted) = if self.template_layout() { (None, false) } else { self.budget_source_bounds(count.geometry()) };
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
-            if let Some(charge) = charge {
+            // Only a Repeater that places its sources one at a time measures them to center them. A
+            // Template's placements already fit the source each one draws.
+            let centers = self.individual_grid().is_some() && placements.grid_source.is_some() && !placements.kept.is_empty();
+            if let Some(charge) = charge.filter(|_| centers) {
                 charge(self.source_choices_cost())?;
             }
-            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&*layout));
+            let choices = if centers { self.source_choices(placements.grid_source, count.geometry(), Some(&*layout)) } else { None };
             for instance in &placements.kept {
                 let (m, source) = choices.as_ref().map_or((instance.transform, instance.source), |choices| choices.place(instance));
                 add(m, source);
@@ -5783,6 +5787,26 @@ mod tests {
         assert!(near(moved, Rect::new(5.0, 0.0, 85.0, 10.0)) && made > 0, "{moved:?}, {made} copies");
     }
 
+    /// An unnamed instance of a variant fills the Template area named after the variant's base
+    /// symbol. Once the symbol is no variant, no area draws it, and the kept box is not used.
+    #[test]
+    fn quick_drawn_bounds_of_a_template_follow_the_bases_of_symbol_variants() {
+        let mut doc = Document::new(200.0, 200.0);
+        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 10.0), 3, false))));
+        for (name, art) in [("Tile", sq(0.0, 0.0, 10.0)), ("Row", row)] {
+            doc.symbols.push(crate::Symbol { dynamic: false, name: name.into(), art });
+        }
+        doc.set_symbol_variant("Row", Some(&crate::SymbolVariant { of: "Tile".into(), swaps: vec![] }));
+        let instance = Arc::new(Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Row".into(), xf: Affine::IDENTITY }));
+        let mut template = template_of(&instance, 30.0, 10.0);
+        Arc::make_mut(&mut template.source[0]).name = None;
+        let node = Node::new(NodeId(9), NodeKind::Repeat(template));
+        let kept = |doc: &Document| crate::live::geometric_with_drawn_envelopes(&node, &doc.kept_symbol_boxes());
+        assert!(kept(&doc).is_some());
+        doc.set_symbol_variant("Row", None);
+        assert_eq!(kept(&doc), None);
+    }
+
     #[test]
     fn quick_drawn_bounds_do_not_depend_on_what_was_measured_before() {
         let mut doc = Document::new(200.0, 200.0);
@@ -7495,6 +7519,78 @@ mod tests {
         let measured = node.geometric_bounds_with(&limited).unwrap();
         assert!(!limited.geometric_work_limit_hit());
         assert!(measured.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(measured), "{measured:?} {drawn:?}");
+    }
+
+    /// The placed copies of a Template take no work for centering its sources, however dense they are,
+    /// and none for laying out a Repeat in a source that no area names. A Repeater that draws one source in each cell takes work for each of them, and none when it
+    /// places no copies.
+    #[test]
+    fn placed_copies_take_centering_work_only_where_sources_are_centered() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+
+        let mut tile = sq(0.0, 0.0, 10.0);
+        Arc::make_mut(&mut tile).name = Some("Tile".into());
+        let anchors = 200_000_u32;
+        let mut dense = craft_geom::BezPath::new();
+        dense.move_to((0.0, 0.0));
+        for i in 1..anchors {
+            dense.line_to((f64::from(i) * 10.0 / f64::from(anchors), f64::from(i % 2)));
+        }
+        let unnamed = Arc::new(Node::path(NodeId(3), craft_geom::PathData::from_bezpath(&dense), Appearance::default_art()));
+        let mut cycle = RepeatSpec::repeater(vec![tile, unnamed], sq(0.0, 0.0, 30.0));
+        let RepeatKind::Repeater(grid) = &mut cycle.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        grid.source_selection = SourceSelection::Cycle;
+        let mut template = cycle.clone();
+        let RepeatKind::Repeater(grid) = &mut template.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
+
+        let doc = Document::new(100.0, 100.0);
+        let symbols = doc.symbol_boxes();
+        let reach = |art: &[Arc<Node>], m: Affine| {
+            let source = art.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b))?;
+            Some(m.transform_rect_bbox(source))
+        };
+        // Less work than measuring the dense source takes.
+        let allowed = u64::from(anchors / 2);
+        let work = Cell::new(0_u64);
+        let charge = |more: u64| {
+            work.set(work.get().saturating_add(more));
+            (work.get() < allowed).then_some(())
+        };
+
+        // No cell of this far apart Repeater has its center in the thin arms of its boundary.
+        let mut corner = craft_geom::BezPath::new();
+        corner.move_to((0.0, 0.0));
+        for point in [(30.0, 0.0), (30.0, 2.0), (2.0, 2.0), (2.0, 30.0), (0.0, 30.0)] {
+            corner.line_to(point);
+        }
+        corner.close_path();
+        let mut empty = cycle.clone();
+        *empty.source.last_mut().unwrap() = Arc::new(Node::path(NodeId(4), craft_geom::PathData::from_bezpath(&corner), Appearance::default_art()));
+        let RepeatKind::Repeater(grid) = &mut empty.kind else { panic!("a Repeater") };
+        (grid.space_x, grid.space_y) = (100.0, 100.0);
+        assert!(empty.expand(Some(&doc)).is_empty());
+        assert_eq!(empty.copy_reach(&symbols, Some(&charge), reach), None);
+        assert!(work.get() < allowed, "{} work for no copies", work.get());
+
+        // Laying out the 250,000 tiles of a Grid that no area names takes more than the work allowed too.
+        let mut tiles = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut tiles.kind else { panic!("a Grid") };
+        (*rows, *cols) = (500, 500);
+        let mut beside_a_grid = template.clone();
+        beside_a_grid.source[1] = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(tiles)));
+
+        for (what, repeat, centers) in
+            [("a Template", template, false), ("a Template with a Grid", beside_a_grid, false), ("one source in each cell", cycle, true)]
+        {
+            work.set(0);
+            let all = repeat.unclipped_copy_reach(&symbols, reach);
+            assert!(all.is_some(), "{what}");
+            let charged = repeat.copy_reach(&symbols, Some(&charge), reach);
+            assert_eq!(charged, if centers { None } else { all }, "{what}: {} work", work.get());
+        }
     }
 
     #[test]
