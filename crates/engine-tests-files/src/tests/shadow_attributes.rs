@@ -172,3 +172,28 @@ fn expand_appearance_leaves_the_attributes_and_the_slice_on_one_object() {
         assert_eq!(doc.object_slices().len(), 1, "{what}: one slice");
     }
 }
+
+/// A path over the image of its shadow keeps the data that tools read from the path itself, such as its
+/// fold angle, and the rest of the attributes goes to the group alone.
+#[test]
+fn a_path_over_the_image_of_its_shadow_keeps_its_fold_angle() {
+    let angle = ("vc-fold-angle".to_string(), "45".to_string());
+    let (mut s, id) = session(|d| {
+        let mut n = marked(filled(d), "sun");
+        n.edit_attrs(|a| a.data.push(angle.clone()));
+        shadowed(n)
+    });
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    let doc = document(&s);
+    let mut paths = 0;
+    doc.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            paths += 1;
+            let a = n.extras().attrs.as_deref().expect("the path has its angle");
+            assert_eq!(a.data, std::slice::from_ref(&angle));
+            assert!(a.svg_id.is_none() && a.events.is_empty() && a.url.is_empty());
+        }
+    });
+    assert_eq!(paths, 1);
+    assert_eq!(written(&svg(&mut s)), [1; 4]);
+}

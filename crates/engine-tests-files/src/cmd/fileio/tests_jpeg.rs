@@ -148,9 +148,49 @@ fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
     assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
     assert!(!map.contains("poly "), "{map}");
 
-    let map = areas(5.0, Appearance::basic(red, Paint::None, 0.0));
+    // A line has no corner for a miter to reach out of, so this stroke ends 1.5 pt below the artboard.
+    let map = areas(42.0, Appearance::default_art());
     assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
     assert!(!map.contains("rect "), "{map}");
+
+    let map = areas(5.0, Appearance::basic(red.clone(), Paint::None, 0.0));
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    // A stroke at 0% opacity draws nothing.
+    let mut clear = Appearance::basic(red.clone(), red, 8.0);
+    clear.stroke_mut().unwrap().opacity = 0.0;
+    let map = areas(5.0, clear);
+    assert_eq!(map.matches("poly https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+}
+
+/// A line of three anchors outlines no area: with a stroke in the image the area is a rectangle, as it
+/// is for a line of two.
+#[test]
+fn an_image_map_area_covers_a_line_with_an_anchor_in_the_middle() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_doc::{Appearance, ImageMap, Node};
+
+    let mut s = session();
+    s.edit("Insert", |d, _| {
+        let mut path = shapes::line(Point::new(5.0, 5.0), Point::new(15.0, 5.0));
+        let middle = shapes::line(Point::new(10.0, 5.0), Point::new(15.0, 5.0)).subpaths[0].anchors[0].clone();
+        path.subpaths[0].anchors.insert(1, middle);
+        path.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)).subpaths);
+        let mut node = Node::path(d.alloc_id(), path, Appearance::default_art());
+        node.edit_attrs(|attrs| {
+            attrs.url = "https://example.com/path".into();
+            attrs.image_map = ImageMap::Polygon;
+        });
+        d.insert(Some(d.layers[0].id), 0, node).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+    let map = String::from_utf8(b64(&r["linked"][0])).unwrap();
+    assert_eq!(map.matches("rect https://example.com/path ").count(), 1, "{map}");
+    assert!(!map.contains("poly "), "{map}");
 }
 
 /// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
