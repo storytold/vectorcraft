@@ -3150,6 +3150,20 @@ impl RepeatSpec {
         Some(SourceChoices::new(grid, source?, self.individual_boxes(grid, self.fits_symbol_art(), count, symbols)))
     }
 
+    /// The work of fitting the sources that an area of a Template names, which measures them in the
+    /// Template's axes ([`Self::template_sources`]). 0 for the other layouts.
+    fn template_fitting_cost(&self, doc: &Document) -> u64 {
+        let RepeatKind::Repeater(grid) = &self.kind else { return 0 };
+        if !self.template_layout() {
+            return 0;
+        }
+        let names: HashSet<_> = grid.template.as_deref().map(|t| t.areas().iter().map(|area| area.name.as_str()).collect()).unwrap_or_default();
+        self.repeated()
+            .iter()
+            .filter(|node| template_name_in(node, Some(doc)).is_some_and(|name| names.contains(name)))
+            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)))
+    }
+
     /// The work of measuring each source on its own to center its copies ([`Self::individual_boxes`]).
     fn source_choices_cost(&self) -> u64 {
         self.repeated().iter().fold(0_u64, |work, n| work.saturating_add(crate::symbols::geometric_measurement_cost(n, true)))
@@ -3519,21 +3533,13 @@ impl RepeatSpec {
         if !symbols.measures_exact_geometry() {
             return self.template_bounds(symbols, to_frame, pad());
         }
-        // Reserve the work of fitting the sources named by an area, which measures them in the
-        // Template's axes ([`Self::template_sources`]).
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
-        let names: HashSet<_> = grid.template.as_deref().map(|t| t.areas().iter().map(|area| area.name.as_str()).collect()).unwrap_or_default();
-        let fitting = self
-            .repeated()
-            .iter()
-            .filter(|node| template_name_in(node, Some(symbols.document())).is_some_and(|name| names.contains(name)))
-            .fold(0_u64, |work, node| work.saturating_add(crate::symbols::geometric_measurement_cost(node, true)));
         // The kept boxes share the symbol art measured for layout with the other Templates measured
         // on this thread, except in a measurement made apart.
         let layout = symbols.layout_boxes();
         let charge = |work| symbols.charge_repeat_measurement(work);
         let count = NestedCount::with_charge(Some(symbols.document()), Some(&charge)).with_template_symbols(Some(&*layout));
-        if symbols.charge_repeat_measurement(fitting).is_none() {
+        if symbols.charge_repeat_measurement(self.template_fitting_cost(symbols.document())).is_none() {
             return self.interrupted_repeater_bounds(to_frame, pad, &count);
         }
         let Some((sources, instances)) = self.template_copies_in(&count) else {
@@ -3727,7 +3733,7 @@ impl RepeatSpec {
     }
 
     /// [`Self::unclipped_copy_reach`], with the layout charged to the work left in `symbols` when they
-    /// measure exactly. `None` when a Repeater's layout stops for lack of it.
+    /// measure exactly. `None` when the layout stops for lack of it, without measuring the copies.
     pub(crate) fn charged_copy_reach(&self, symbols: &SymbolBoxes<'_>, reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>) -> Option<Rect> {
         let charge = |work| symbols.charge_repeat_measurement(work);
         self.copy_reach(symbols, symbols.measures_exact_geometry().then_some(&charge), reach)
@@ -3744,6 +3750,7 @@ impl RepeatSpec {
         // for layout with the Repeats in the art of nested symbols.
         let layout = symbols.layout_boxes();
         let count = NestedCount::with_charge(Some(symbols.document()), charge).with_template_symbols(Some(&*layout));
+        let ran_out = || charge.is_some() && symbols.geometric_work_limit_hit();
         let mut measured = HashMap::new();
         let mut bounds = None;
         let mut placed_any = false;
@@ -3759,8 +3766,14 @@ impl RepeatSpec {
         if self.individual_grid().is_some() || self.template_layout() {
             // A Template measures its named sources itself, so the shared source bounds do not apply.
             let (source, interrupted) = if self.template_layout() { (None, false) } else { self.budget_source_bounds(count.geometry()) };
+            if let Some(charge) = charge {
+                charge(self.template_fitting_cost(symbols.document()))?;
+            }
             let kept = self.kept(&count, count.nodes(self.repeated()));
             let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
+            if ran_out() {
+                return None;
+            }
             // Only a Repeater that places its sources one at a time measures them to center them. A
             // Template's placements already fit the source each one draws.
             let centers = self.individual_grid().is_some() && placements.grid_source.is_some() && !placements.kept.is_empty();
@@ -3770,7 +3783,7 @@ impl RepeatSpec {
                 Some(charge) => {
                     charge(self.source_choices_cost())?;
                     let choices = symbols.charging_layout(&layout, choose);
-                    if symbols.geometric_work_limit_hit() {
+                    if ran_out() {
                         return None;
                     }
                     choices
@@ -3782,7 +3795,11 @@ impl RepeatSpec {
                 add(m, source);
             }
         } else {
-            for m in self.transforms_in(&count) {
+            let transforms = self.transforms_in(&count);
+            if ran_out() {
+                return None;
+            }
+            for m in transforms {
                 add(m, None);
             }
         }
@@ -8240,6 +8257,36 @@ mod tests {
         let measured = node.geometric_bounds_with(&limited).unwrap();
         assert!(!limited.geometric_work_limit_hit());
         assert!(measured.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(measured), "{measured:?} {drawn:?}");
+    }
+
+    /// Once laying out copies has run out of work, none of them is measured. Fitting the sources that
+    /// the areas of a Template name takes work before the sources are measured.
+    #[test]
+    fn copies_are_not_measured_once_their_layout_runs_out_of_work() {
+        let doc = Document::new(100.0, 100.0);
+        let mut tiles = RepeatSpec::grid(vec![sq(0.0, 0.0, 10.0)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut tiles.kind else { panic!("a Grid") };
+        (*rows, *cols) = (100, 100);
+        let mut dense = craft_geom::BezPath::new();
+        dense.move_to((0.0, 0.0));
+        for i in 1..20_000 {
+            dense.line_to((f64::from(i) / 2000.0, f64::from(i % 2)));
+        }
+        let dense = Arc::new(Node::path(NodeId(3), craft_geom::PathData::from_bezpath(&dense), Appearance::default_art()));
+        for (what, repeat) in [("a Grid", tiles), ("a Template with a dense source", template_of(&dense, 10.0, 10.0))] {
+            let measured = Cell::new(0);
+            let reach = |_: &[Arc<Node>], m: Affine| {
+                measured.set(measured.get() + 1);
+                Some(m.transform_rect_bbox(Rect::new(0.0, 0.0, 10.0, 10.0)))
+            };
+            let symbols = doc.symbol_boxes().with_exact_geometry();
+            assert!(repeat.charged_copy_reach(&symbols, reach).is_some() && measured.get() > 0, "{what}");
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 5000).unwrap();
+            measured.set(0);
+            assert_eq!(repeat.charged_copy_reach(&limited, reach), None, "{what}");
+            assert_eq!(measured.get(), 0, "{what}");
+        }
     }
 
     /// The placed copies of a Template take no work for centering its sources, however dense they are,
