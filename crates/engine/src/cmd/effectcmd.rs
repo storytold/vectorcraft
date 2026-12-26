@@ -3211,9 +3211,35 @@ fn expand_appearance(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
     with_trim_param(s, p, C, |s| {
-        let roots = edit_targets(s, p, C)?;
+        let mut roots = edit_targets(s, p, C)?;
+        let named = ["ids", "id"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+        if !named && s.doc()?.selection.target.is_none() {
+            roots = expansion_targets(s, roots)?;
+        }
         expand_appearance_of(s, roots, linked, select_paint)
     })
+}
+
+/// `targets` of Expand Appearance ([`edit_targets`]), with the selected objects in a compound shape in
+/// place of the shape they stand for when their own appearance expands: the shape stays, and draws the
+/// area of what they become.
+fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
+    let d = &s.doc()?.doc;
+    if !targets.iter().any(|id| d.node(*id).is_some_and(Node::is_compound_shape)) {
+        return Ok(targets);
+    }
+    let selected = super::edit::selected_roots(s)?;
+    let in_shape = |shape: NodeId| -> Vec<NodeId> {
+        let inside = |id: &NodeId| *id != shape && d.ancestry(*id).is_some_and(|up| up.contains(&shape));
+        selected.iter().copied().filter(inside).collect()
+    };
+    let expanded = |shape: NodeId| {
+        let members = in_shape(shape);
+        let expand = !members.is_empty() && members.iter().any(|id| expandable_at(d, *id, &[]));
+        if expand { members } else { vec![shape] }
+    };
+    let shape = |id: &NodeId| d.node(*id).is_some_and(Node::is_compound_shape);
+    Ok(targets.into_iter().flat_map(|id| if shape(&id) { expanded(id) } else { vec![id] }).collect())
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the

@@ -846,6 +846,9 @@ fn brushes_made_from_a_clip_keep_its_marked_clipping_path() {
             Ok(id)
         })
         .unwrap();
+    // An edit of the art and of the clipping path leaves the mark where it is.
+    s.execute("object.move", &json!({"ids": [clip.0], "dx": 5, "dy": 0})).unwrap();
+    s.execute("object.move", &json!({"ids": [clip.0], "dx": -5, "dy": 0})).unwrap();
     let saved = |s: &mut Session, name: &str, key: &str| -> Node {
         serde_json::from_value(s.execute("brush.get", &json!({"name": name})).unwrap()[key].clone()).unwrap()
     };
