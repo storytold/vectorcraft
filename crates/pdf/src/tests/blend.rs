@@ -1012,33 +1012,88 @@ fn elements_with_brushed_strokes_knock_out_a_clipping_path_fill_when_they_paint_
     }
 }
 
-/// The pieces of a half transparent mesh-warped image knock out the fill of the clipping path they are
-/// in under their whole triangles.
-#[test]
-fn the_pieces_of_a_see_through_warped_image_knock_out_a_clipping_path_fill() {
+/// The two pieces of a mesh-warped image of `pixels`, one point a pixel. The triangles clip the pieces,
+/// or mask them when `masked`.
+fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
 
+    let (width, height) = pixels.dimensions();
     let mut png = std::io::Cursor::new(vec![]);
-    image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, 128])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let mut d = Document::new(20.0, 20.0);
-    d.images.insert("blue".into(), ImageBlob::new("image/png", png.into_inner()));
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    d.images.insert("warped".into(), ImageBlob::new("image/png", png.into_inner()));
     let xf = craft_geom::Affine::IDENTITY;
-    let im = ImageObject { key: "blue".into(), width: 20, height: 20, xf, link: None, placement: Default::default(), pixels: None };
+    let im = ImageObject { key: "warped".into(), width, height, xf, link: None, placement: Default::default(), pixels: None };
     let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
-    let warped = vectorcraft_doc::live::mesh_warp_image(&image, &im, &|p| p, 1, false, false);
+    let warped = vectorcraft_doc::live::mesh_warp_image(&image, &im, &|p| p, 1, false, masked);
     let mut pieces: Vec<Node> = warped.children().unwrap().iter().map(|c| Node::clone(c)).collect();
     assert_eq!(pieces.len(), 2);
     for piece in &mut pieces {
         piece.id = d.alloc_id();
-        for c in piece.children_mut().unwrap() {
+        for c in piece.children_mut().into_iter().flatten() {
             std::sync::Arc::make_mut(c).id = d.alloc_id();
         }
     }
+    pieces
+}
+
+/// The pieces of a half transparent mesh-warped image knock out the fill of the clipping path they are
+/// in under their whole triangles.
+#[test]
+fn the_pieces_of_a_see_through_warped_image_knock_out_a_clipping_path_fill() {
+    let mut d = Document::new(20.0, 20.0);
+    let pieces = warped_pieces(&mut d, &image::RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 200, 128])), false);
     let group = filled_clip(&mut d, pieces);
     add(&mut d, group);
     // One point in each piece, away from the diagonal between them.
     for x in [5, 15] {
         assert_drawn(&d, x, [127, 127, 227]);
+    }
+}
+
+/// They do so too when the group has other elements, which they knock out as well when those are below
+/// them: neither the fill nor a green square shows in the clear pixels of the image or through its half
+/// transparent ones.
+#[test]
+fn the_pieces_of_a_see_through_warped_image_knock_out_what_is_below_them_beside_other_elements() {
+    let half_clear = image::RgbaImage::from_fn(10, 20, |x, _| image::Rgba([0, 0, 200, if x < 6 { 0 } else { 128 }]));
+    for (masked, square_below) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut members = vec![];
+        if square_below {
+            members.push(rect(Rect::new(0.0, 0.0, 10.0, 20.0), (0.0, 0.6, 0.0)));
+        }
+        members.extend(warped_pieces(&mut d, &half_clear, masked));
+        members.push(rect(Rect::new(12.0, 6.0, 16.0, 14.0), (0.0, 0.6, 0.0)));
+        for member in &mut members {
+            member.id = d.alloc_id();
+        }
+        let group = filled_clip(&mut d, members);
+        add(&mut d, group);
+        // The clear pixels, the half transparent ones, the square beside the image and the fill.
+        for (x, want) in [(3, [255; 3]), (8, [127, 127, 227]), (13, [0, 153, 0]), (17, [200, 0, 0])] {
+            assert_drawn(&d, x, want);
+        }
+    }
+}
+
+/// A piece whose image is moved off part of the triangle that masks it knocks out a square that only the
+/// triangle reaches.
+#[test]
+fn a_warped_image_piece_knocks_out_what_its_triangle_covers_beside_its_image() {
+    let mut d = Document::new(20.0, 20.0);
+    let square = rect(Rect::new(0.0, 0.0, 3.5, 20.0), (0.0, 0.6, 0.0));
+    let mut members = vec![square];
+    members.extend(warped_pieces(&mut d, &image::RgbaImage::from_pixel(10, 20, image::Rgba([0, 0, 200, 128])), true));
+    for member in &mut members {
+        member.id = d.alloc_id();
+        if let vectorcraft_doc::NodeKind::Image(im) = &mut member.kind {
+            im.xf = craft_geom::Affine::translate((6.0, 0.0)) * im.xf;
+        }
+    }
+    let group = filled_clip(&mut d, members);
+    add(&mut d, group);
+    for (x, want) in [(2, [255; 3]), (8, [127, 127, 227]), (17, [200, 0, 0])] {
+        assert_drawn(&d, x, want);
     }
 }
 

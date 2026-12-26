@@ -544,20 +544,89 @@ fn a_long_fill_that_shows_through_in_a_knockout_group_stays_whole() {
 }
 
 /// The long fill of a clipping path that a translucent object in its knockout clip group knocks out is
-/// drawn through soft masks, one of them of its parts, and in no PDF knockout group.
+/// drawn in parts: in the PDF knockout group when it is opaque, else through soft masks and in no PDF
+/// knockout group.
 #[test]
 fn a_long_clipping_path_fill_that_is_knocked_out_is_drawn_in_parts() {
-    for opacity in [1.0, 0.5] {
-        let mut d = squares(300, 255, |clip, _| clip.appearance = fill(Paint::solid(Color::BLACK), |f| f.opacity = opacity).into());
+    let cases = [
+        ("a color", fill(Paint::solid(Color::BLACK), |_| {}), true),
+        ("a gradient", fill(gradient(1.0), |_| {}), true),
+        ("opacity", fill(Paint::solid(Color::BLACK), |f| f.opacity = 0.5), false),
+        ("a see-through gradient", fill(gradient(0.5), |_| {}), false),
+    ];
+    for (name, appearance, knockout) in cases {
+        let mut d = squares(300, 255, |clip, _| clip.appearance = appearance.into());
         let group = d.layers[0].children().unwrap()[0].id;
         let member = Arc::new(Node { opacity: 0.5, ..tile() });
         let group = d.node_mut(group).unwrap();
         group.knockout = Knockout::On;
         group.children_mut().unwrap()[1] = member;
         let pdf = pdf(&d);
-        assert!(!pdf.replace(' ', "").contains("/Ktrue"), "{opacity}: soft masks");
+        assert_eq!(pdf.replace(' ', "").contains("/Ktrue"), knockout, "{name}");
         let outlines = outlines(&pdf);
-        assert_eq!(outlines.too_long(), 0, "{opacity}: {outlines:?}");
+        assert_eq!(outlines.too_long(), 0, "{name}: {outlines:?}");
+    }
+}
+
+/// An object with a brushed stroke, which no soft mask of a knockout group can hold, leaves the long
+/// opaque fill of the clipping path in the PDF knockout group, without a warning.
+#[test]
+fn a_long_opaque_clipping_path_fill_is_knocked_out_beside_a_brushed_stroke() {
+    let mut d = squares(300, 255, |clip, _| clip.appearance = fill(Paint::solid(Color::BLACK), |_| {}).into());
+    let mut brushed = tile();
+    brushed.id = d.alloc_id();
+    brushed.transform(Affine::translate((300.0, 300.0)), false);
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    st.brush = Some("3 pt. Round".into());
+    brushed.appearance.items.push(AppearanceItem::Stroke(st));
+    let faded = Node { id: d.alloc_id(), opacity: 0.5, ..tile() };
+    let group = d.layers[0].children().unwrap()[0].id;
+    let group = d.node_mut(group).unwrap();
+    group.knockout = Knockout::On;
+    let children = group.children_mut().unwrap();
+    children.truncate(1);
+    children.extend([Arc::new(faded), Arc::new(brushed)]);
+    let settings = serde_json::from_value(json!({"compatibility": "1.7", "compression": {"compressText": false}})).unwrap();
+    let report = export_with_report(&d, &PdfOptions { settings, created: Some(0), ..Default::default() }).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("knockout")), "{:?}", report.warnings);
+    let pdf = String::from_utf8_lossy(&report.bytes);
+    assert_eq!(pdf.replace(' ', "").matches("/Ktrue").count(), 1);
+    let outlines = outlines(&pdf);
+    assert_eq!(outlines.too_long(), 0, "{outlines:?}");
+}
+
+/// Puts the only object of `d`, changed by `change`, in a knockout clip group whose filled clipping path
+/// is a square as large as the document.
+fn in_filled_knockout_clip(d: &mut Document, change: impl FnOnce(&mut Node)) {
+    let layer = d.layers[0].id;
+    let member = d.layers[0].children().unwrap()[0].id;
+    let mut member = Node::clone(&d.remove(member).unwrap());
+    change(&mut member);
+    let mut clip = tile();
+    clip.id = d.alloc_id();
+    clip.transform(Affine::scale(30.0), false);
+    clip.set_clipping_path(true);
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    group.knockout = Knockout::On;
+    d.insert(Some(layer), 0, group).unwrap();
+}
+
+/// A long clipping path in a member needs a mask of its parts, and so does one that a stroke inside its
+/// path is drawn in. Such a member is drawn through soft masks.
+#[test]
+fn a_long_clip_that_knocks_out_a_clipping_path_fill_is_drawn_in_parts() {
+    let mut clipped = squares(300, 255, |_, _| {});
+    in_filled_knockout_clip(&mut clipped, |n| {
+        n.opacity = 0.5;
+        n.children_mut().unwrap()[1] = Arc::new(tile());
+    });
+    let mut inside = painted(grid(300), stroke(0.1, |st| st.align = StrokeAlign::Inside));
+    in_filled_knockout_clip(&mut inside, |n| n.opacity = 0.5);
+    for (name, d) in [("a clip group", clipped), ("a stroke inside", inside)] {
+        let pdf = pdf(&d);
+        assert!(!pdf.replace(' ', "").contains("/Ktrue"), "{name}: soft masks");
+        let clips = clip_outlines(&pdf);
+        assert!(!clips.is_empty() && !clips.iter().any(|l| *l > LONGEST), "{name}: {clips:?}");
     }
 }
 
@@ -572,16 +641,7 @@ fn a_long_stroke_that_knocks_out_a_clipping_path_fill_is_drawn_in_pieces() {
         st.dash = Some(Dash { pattern: vec![1.0, 1.0], offset: 0.0, align_corners: false });
     };
     let mut d = painted(line, stroke(1.0, multiplied));
-    let layer = d.layers[0].id;
-    let member = d.layers[0].children().unwrap()[0].id;
-    let member = d.remove(member).unwrap();
-    let mut clip = tile();
-    clip.id = d.alloc_id();
-    clip.transform(Affine::scale(30.0), false);
-    clip.set_clipping_path(true);
-    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), member], clip: true });
-    group.knockout = Knockout::On;
-    d.insert(Some(layer), 0, group).unwrap();
+    in_filled_knockout_clip(&mut d, |_| {});
     let pdf = pdf(&d);
     assert!(!pdf.replace(' ', "").contains("/Ktrue"), "soft masks");
     assert!(outlines(&pdf).strokes.len() > 1, "{:?}", outlines(&pdf));

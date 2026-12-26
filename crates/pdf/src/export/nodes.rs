@@ -395,13 +395,13 @@ impl Exporter<'_> {
 
     /// Whether the elements of a knockout group (with their boxes) are to be drawn through soft masks:
     /// one above another knocks out by less than the area it paints, or, when the lowest is the fill of
-    /// a clipping path (`over_fill`), a path in them may be written in parts, which a PDF knockout group
-    /// has no masks for ([`Self::masks_parts`]).
+    /// a clipping path (`over_fill`), a path in them may need a mask of its parts, which can't be used in
+    /// a PDF knockout group ([`Self::may_need_parts_mask`]).
     #[inline(never)]
     fn needs_element_masks(&self, s: &Surface, elements: &[(&Node, Measured)], over_fill: bool) -> bool {
         let brushed = |st: &StrokeLayer| over_fill && self.brush_paints_opaque(st);
         !elements.iter().skip(1).all(|(c, _)| shape_is_coverage(c, &brushed))
-            || (over_fill && elements.iter().any(|(c, _)| self.may_need_parts(s, c)))
+            || (over_fill && elements.iter().any(|(c, _)| self.may_need_parts_mask(s, c)))
     }
 
     /// Whether the brush of `st` paints opaquely where it paints, when the paint of `st` is opaque. A
@@ -705,7 +705,8 @@ impl Exporter<'_> {
     ///
     /// The elements above leave P of the masked element, the product of 1 − each knockout shape:
     /// white, then black through an alpha mask of each shape (the element at full object opacity
-    /// without its own mask, unless those define its shape). They are then drawn over it, and
+    /// without its own mask, unless those define its shape, and the whole triangle of a piece of a
+    /// mesh-warped image: [`shape_art`]). They are then drawn over it, and
     /// where they are A opaque together, 1 − A of it shows through them. So the mask is
     /// P ÷ (1 − A), a Color Dodge of P with A ([`Self::cover_of_elements`]), and P itself where
     /// every [`KnockoutShape::level`] is 0. The levels stay below 255 because readers differ on
@@ -727,13 +728,9 @@ impl Exporter<'_> {
         for &element in shapes {
             let (room, nested) = (self.tile_work.left(), self.nested_mask_tiles);
             let KnockoutShape { node: c, measured, .. } = element;
-            let shape = if c.knockout_shape {
-                c.clone()
-            } else {
-                let mut s = c.clone().with_mask(None);
-                s.opacity = 1.0;
-                s
-            };
+            let shape = shape_art(c);
+            // The triangle of a piece of a mesh-warped image has a box of its own.
+            let measured = c.knockout_outline().is_none().then_some(measured);
             let alpha = {
                 let transform = ms.group_transform();
                 let mut ab = ms.stream_builder();
@@ -741,7 +738,9 @@ impl Exporter<'_> {
                 als.push_transform(&transform);
                 let overprint = std::mem::take(&mut self.overprint);
                 let tagging = std::mem::take(&mut self.tagging);
-                self.measured_node(&mut als, &shape, page, false, Some(measured));
+                if let Some(shape) = &shape {
+                    self.measured_node(&mut als, shape, page, false, measured);
+                }
                 self.tagging = tagging;
                 self.overprint = overprint;
                 als.pop();
@@ -2296,9 +2295,10 @@ struct MaskedElements {
 }
 
 /// The elements that the mask of each element of a knockout group (with its box) holds: those above
-/// it whose boxes overlap its own, up to the topmost that does not paint as its knockout shape
-/// ([`paints_as_shape`]) or that can blend with or overprint the elements below it. The elements
-/// over that one leave as much of what is below when they are drawn. The warning to give instead
+/// it whose knockout shapes' boxes ([`shape_box`]) overlap its own, up to the topmost that does not
+/// paint as its knockout shape ([`paints_as_shape`]) or that can blend with or overprint the
+/// elements below it. The elements over that one leave as much of what is below when they are
+/// drawn. The warning to give instead
 /// ([`KNOCKOUT_SHAPES`]) when there are more than [`MAX_MASKED_ELEMENTS`] elements or the masks
 /// would draw more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when an
 /// element that overlaps one below it draws a brushed stroke ([`BrushSearch`]), whose brush art the
@@ -2312,13 +2312,14 @@ fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Re
         c.count_with_masks() - left_out.map_or(0, |m| m.art.count_with_masks())
     };
     let counts: Vec<usize> = elements.iter().map(|(c, _)| count(c)).collect();
+    let shapes: Vec<Option<Rect>> = elements.iter().map(|(c, m)| shape_box(c, m)).collect();
     let (mut searched, mut mixes) = (vec![false; elements.len()], vec![false; elements.len()]);
     let mut objects = 0usize;
     let mut out = Vec::with_capacity(elements.len());
     for (i, (_, below)) in elements.iter().enumerate() {
         let mut above = vec![];
-        for (j, (over_node, over)) in elements.iter().enumerate().skip(i + 1) {
-            if let (Some(a), Some(b)) = (below.bounds, over.bounds)
+        for (j, ((over_node, _), over)) in elements.iter().zip(&shapes).enumerate().skip(i + 1) {
+            if let (Some(a), Some(b)) = (below.bounds, *over)
                 && rects_overlap(a.inflate(1.0, 1.0), b.inflate(1.0, 1.0))
             {
                 // The mask draws a copy of the element without its own opacity mask, unless the
@@ -2705,6 +2706,30 @@ fn one_paint(n: &Node) -> bool {
 /// below it, it leaves as much of them as its shape does.
 fn paints_as_shape(c: &Node) -> bool {
     c.knockout_outline().is_none() && (c.knockout_shape || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled)))
+}
+
+/// The art whose opacity is the knockout shape of element `c` of a knockout group. `None` for a piece of
+/// a mesh-warped image that nothing cuts ([`vectorcraft_effects::knockout_silhouette`]): it knocks out
+/// nothing.
+fn shape_art(c: &Node) -> Option<Node> {
+    if c.knockout_shape {
+        return Some(c.clone());
+    }
+    if c.knockout_outline().is_some() {
+        return vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::WHITE);
+    }
+    let mut shape = c.clone().with_mask(None);
+    shape.opacity = 1.0;
+    Some(shape)
+}
+
+/// The box of the knockout shape of element `c` ([`shape_art`]), which paints in the box of `measured`:
+/// that box, or for a piece of a mesh-warped image the box of its triangle, which its image may not fill.
+fn shape_box(c: &Node, measured: &Measured) -> Option<Rect> {
+    match c.knockout_outline() {
+        Some(outline) if !c.knockout_shape => vectorcraft_effects::clip_outline(outline).map(|(outline, _)| outline.bounding_box()),
+        _ => measured.bounds,
+    }
 }
 
 /// Whether element `c` of a knockout group knocks out all of the area it paints, as an element of

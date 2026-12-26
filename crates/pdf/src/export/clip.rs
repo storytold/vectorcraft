@@ -23,7 +23,8 @@ use super::exporter::{alpha_mask, ctm, rule, to_path, white};
 use super::long_stroke::may_be_long;
 use super::nodes::opaque_paint;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, Surface, krilla,
+    Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, StrokeAlign,
+    Surface, TextObject, krilla,
 };
 
 /// The longest outline of one part, in points across and down the page: 2400 dpi crosses less than
@@ -122,28 +123,6 @@ impl Cut {
     }
 }
 
-/// Whether a visible path, compound path or type object of `art`, or the outline of a stroke on it, may
-/// be longer than one part.
-fn holds_long_path(art: &Node, limits: Limits) -> bool {
-    let long = |path: &BezPath| {
-        let stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && may_be_long(path, st, limits));
-        limits.may_be_passed_by(path) || art.appearance.items.iter().any(stroke)
-    };
-    art.visible
-        && match &art.kind {
-            NodeKind::Path { path, .. } => long(&path.to_bezpath()),
-            NodeKind::Compound { children, .. } => {
-                let mut outline = BezPath::new();
-                for path in children.iter().filter_map(|c| c.path_data()) {
-                    outline.extend(path.to_bezpath());
-                }
-                long(&outline)
-            }
-            NodeKind::Text(_) => vectorcraft_effects::clip_outline(art).is_some_and(|(outline, _)| long(&outline)),
-            _ => art.children().into_iter().flatten().any(|c| holds_long_path(c, limits)),
-        }
-}
-
 impl Exporter<'_> {
     /// Fills `bp` (`path`) with `fill`, in parts when it is longer than some renderers draw on `page`
     /// ([`Self::written_parts`]). `opaque`: the paint is opaque everywhere. A fill that shows what is
@@ -186,10 +165,73 @@ impl Exporter<'_> {
         !self.pdf13 && (!self.flattened || compositing.blends) && !compositing.knocks_out
     }
 
-    /// Whether a path of `art`, or of a group in it, may be too long to write whole on `s`, where art can
-    /// be drawn through a mask of parts.
-    pub(super) fn may_need_parts(&self, s: &Surface, art: &Node) -> bool {
-        self.masks_parts(s) && Limits::on_page(Affine::scale(self.page_unit) * ctm(s)).is_some_and(|limits| holds_long_path(art, limits))
+    /// Whether a path of `art`, or of a group in it, may be too long to write whole on `s` and needs a mask
+    /// of its parts, where art can be drawn through one. A path that is painted part by part needs none
+    /// ([`Self::splits`]).
+    pub(super) fn may_need_parts_mask(&self, s: &Surface, art: &Node) -> bool {
+        self.masks_parts(s) && Limits::on_page(Affine::scale(self.page_unit) * ctm(s)).is_some_and(|limits| self.holds_masked_path(art, limits))
+    }
+
+    /// Whether a visible path, compound path or type object of `art`, the outline of a stroke on it, or the
+    /// clipping path of a clip group in it, may be longer than one part and needs a mask of its parts.
+    fn holds_masked_path(&self, art: &Node, limits: Limits) -> bool {
+        art.visible
+            && match &art.kind {
+                NodeKind::Path { path, .. } => self.masks_path(art, &path.to_bezpath(), limits),
+                NodeKind::Compound { children, .. } => {
+                    let mut outline = BezPath::new();
+                    for path in children.iter().filter_map(|c| c.path_data()) {
+                        outline.extend(path.to_bezpath());
+                    }
+                    self.masks_path(art, &outline, limits)
+                }
+                NodeKind::Text(t) => vectorcraft_effects::clip_outline(art).is_some_and(|(outline, _)| {
+                    self.masks_path(art, &outline, limits) || (limits.may_be_passed_by(&outline) && !(paints_plainly(art) && self.splits_type(t)))
+                }),
+                _ => {
+                    let clip = art.children().and_then(|c| c.first()).filter(|_| art.clips());
+                    let clip = clip.and_then(|c| vectorcraft_effects::clip_outline(c));
+                    clip.is_some_and(|(outline, _)| limits.may_be_passed_by(&outline))
+                        || art.children().into_iter().flatten().any(|c| self.holds_masked_path(c, limits))
+                }
+            }
+    }
+
+    /// Whether a fill or stroke of `n` along `path` may be longer than one part and needs a mask of its
+    /// parts.
+    fn masks_path(&self, n: &Node, path: &BezPath, limits: Limits) -> bool {
+        let (long, plain) = (limits.may_be_passed_by(path), paints_plainly(n));
+        n.appearance.items.iter().filter(|item| item.visible() && !item.paint().is_none()).any(|item| {
+            let long = long || matches!(item, AppearanceItem::Stroke(st) if may_be_long(path, st, limits));
+            long && !(plain && self.splits(item))
+        })
+    }
+
+    /// Whether a long path is painted with `item` part by part in a PDF knockout group too: the paint
+    /// covers itself where parts overlap ([`Self::covers_itself`]), without overprinting, and a stroke is
+    /// drawn in no clipping path.
+    fn splits(&self, item: &AppearanceItem) -> bool {
+        let unclipped = match item {
+            AppearanceItem::Fill(_) => true,
+            AppearanceItem::Stroke(st) => st.align == StrokeAlign::Center && st.path_gradient().is_none(),
+        };
+        unclipped && !item.overprint() && self.covers_itself(item)
+    }
+
+    /// [`Self::splits`] for the characters of `t`, which have no strokes and no inline graphics then.
+    fn splits_type(&self, t: &TextObject) -> bool {
+        t.runs.iter().all(|r| {
+            let c = &r.style;
+            opaque_paint(&c.fill) && !self.area_paint(&c.fill, true) && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
+        })
+    }
+
+    /// Whether `item` drawn over itself shows the same as drawn once: it is an opaque color or gradient,
+    /// without effects, a blend mode or a brush.
+    fn covers_itself(&self, item: &AppearanceItem) -> bool {
+        let brushed = matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some());
+        let plain = item.opacity() >= 1.0 && item.effects().is_empty() && item.blend() == BlendMode::Normal && !brushed;
+        plain && opaque_paint(item.paint()) && !self.area_paint(item.paint(), item.is_fill())
     }
 
     /// Paints `fill` through `mask`, over what `page` shows of `area`.
@@ -322,14 +364,7 @@ impl Exporter<'_> {
             return false;
         }
         match &n.kind {
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.iter().all(|item| {
-                let (blend, brush, fill) = match item {
-                    AppearanceItem::Fill(f) => (f.blend, false, true),
-                    AppearanceItem::Stroke(st) => (st.blend, st.brush.is_some(), false),
-                };
-                let plain = item.opacity() >= 1.0 && item.effects().is_empty() && blend == BlendMode::Normal && !brush;
-                !item.visible() || (plain && opaque_paint(item.paint()) && !self.area_paint(item.paint(), fill))
-            }),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.iter().all(|item| !item.visible() || self.covers_itself(item)),
             NodeKind::Group { children, .. } => !n.isolate && !n.knocks_out(self.knockout) && children.iter().all(|c| self.repeats(c)),
             NodeKind::Image(_) => {
                 let one = std::slice::from_ref(n);
@@ -370,6 +405,11 @@ fn parts_mask(s: &mut Surface, parts: &[WrittenPart], rule: krilla::paint::FillR
         ms.set_fill(Some(Fill { paint: white(), opacity: NormalizedF32::ONE, rule }));
         draw_parts(ms, parts);
     })
+}
+
+/// Whether the fills and strokes of `n` are painted without effects or a blend mode of the object.
+fn paints_plainly(n: &Node) -> bool {
+    n.blend == BlendMode::Normal && n.appearance.effects.is_empty()
 }
 
 /// Whether `n` is drawn, with nothing that changes how what it holds or paints is drawn.
