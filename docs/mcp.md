@@ -2952,9 +2952,42 @@ identify it, and a style that isn't installed whose name says more than a weight
 `embedFonts: true` leaves these warnings out, also for a font whose licence forbids embedding, which gets the licence
 warning. Import reads these names back to the face's family and style. When the face isn't installed, the
 `data-vc-face` attribute that export writes next to the names gives them while the list's first name, weight and slant
-are the ones written and the family is still one of the list's first three names, unless the first name is another
+are the ones written and the family is still one of the list's first four names, unless the first name is another
 installed family's. Export writes the attribute next to the family alone too, when the face has no name to list and
 import would read another installed style of the family from the weight and slant.
+With `embedFonts: true`, two fonts whose first listed names match (in any case) and whose weight, slant and width are
+the same each get a rule. The first one keeps its name. The second one's rule goes by a name made of its family and
+style (and a number when that name is taken), which its type lists before the other names. Another font that draws the
+characters a run's own font lacks goes by the run's names, weight, slant and width, with a `unicode-range` of its
+characters. When two fonts that go by the same ones draw some of the same characters, a warning says that browsers draw
+those characters in one of the fonts.
+Live type says what a viewer would otherwise draw differently from the canvas, when it differs: `font-feature-settings`
+has the capital forms of All Caps (`"case" 1`), and the font's standard ligatures and contextual alternates
+(`liga`, `clig`, `calt`), on or off, where letter spacing would change them; `font-optical-sizing: none` keeps the
+optical size that the canvas draws, with an `opsz` setting in `font-variation-settings` when the font's style has a size
+other than the font's default; `text-decoration-skip-ink: none`
+keeps underlines unbroken; `text-decoration-thickness` and `text-underline-offset` give an underline the thickness and
+distance from the baseline that the canvas draws, as percentages of the font size, and a strikethrough its thickness
+(at least 0.5 px, since browsers can drop a thinner line; type with both has no thickness when the font's two lines
+differ in it; no property gives the height of a strikethrough, and some browsers ignore the distance in SVG text); and `dy` moves
+characters that Character Alignment takes off the baseline. All but `dy` are CSS, which SVG Tiny 1.2 doesn't have, so
+`profile: "tiny12"` leaves them out, with a warning. Import ignores the thickness and distance of lines. It reads
+`font-feature-settings` back as OpenType features, Proportional Metrics and East Asian glyph forms, and as All Caps for
+characters that are all capitals. Type has one setting for `liga` and `clig`, so a `clig` setting without a `liga` one is
+read only for type in an installed font that has no `liga`. Import ignores a `font-feature-settings` or `font-variation-settings` declaration that is not
+valid CSS or is longer than 4,096 bytes, and an earlier valid one applies. A declaration with a `var()` that turns out
+not to be valid once the variable is known still overrides the earlier ones, and the type has the settings it inherits.
+A type property or a color that a `style` attribute sets to `revert-layer` keeps the value that the style sheets or its
+presentation attribute give it.
+`font: inherit`, `unset` or `revert` gives the type the family, size, weight, slant and settings it inherits, and
+`font: initial` gives it size 12, normal weight and slant, no settings and the inherited family.
+Shapes sized in `em` follow it too. For type, a `font` that names such a keyword as a family without quotes
+(`font: 12px inherit`) is ignored.
+Type in an installed font with an optical size axis (`opsz`) opens with the font size in the text's user units, kept
+within the axis, as its `opsz` setting, unless `font-optical-sizing` is `none` or the file sets `opsz` itself. The setting
+is a fixed number: a later change of the font size leaves it as it is.
+An `opsz` setting beside `font-optical-sizing: none` is left out when the installed font has that size by itself, and any
+other `opsz` setting is kept.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge
@@ -3110,7 +3143,9 @@ symbol (named after its `data-name`, else its id) with an instance per `<use>`; 
 symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; other
 filters are listed in `warnings`. Undisplayed objects (`display:none`) come back hidden, nested clip paths intersect,
-and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). `<image>` files (relative links are
+and reflected or repeated gradients (`spreadMethod`) import as gradients that repeat or reflect (see Spread under Examples). When something drawn uses a gradient, pattern or filter
+whose `href` leads into a circle of links it is not part of, the SVG, or an SVG image in it, opens with one link of the circle left out, and a
+warning says so. `<image>` files (relative links are
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
@@ -4277,18 +4312,22 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
-  profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a warning.
-  It keeps the profile too, unless reading the file left it out, as it does for an RGB TIFF, for an image that its
-  EXIF orientation turns and for a PSD or PSB file.
+  profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a
+  warning, except for the one a PSD or PSB file gives when it is read. It keeps the profile too, unless reading the
+  file left it out, as it does for an RGB TIFF, for an image that its EXIF orientation turns and for a PSD or PSB file.
   `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
   16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
   image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
   change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
-  PSD or PSB file is left out without a warning. `links.embed` has none for a linked image whose unusable profile was
-  left out when the document took in its pixels, as it is for an RGB TIFF and for an image that its EXIF orientation
-  turns. They also say when inks converted without the black point compensation asked for, because a profile's black
+  PSD or PSB file is left out when the file is read, with one warning under every policy, for the file opened or placed
+  with its layers or as its merged image; images that keep their inks also keep a well-formed
+  CMYK profile that can't be used because of its size, the size of its lookup tables, its version or its connection
+  space, unless it lists a tag twice or its localized names take more than 1 MiB.
+  `links.embed` gives that warning when it reads the file of an image that shows its
+  saved preview. It has none for a linked image whose unusable profile was left out when the document took in its
+  pixels, as it is for a PSD or PSB file, an RGB TIFF and an image that its EXIF orientation turns. They also say when inks converted without the black point compensation asked for, because a profile's black
   point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup
   tables. The status bar shows the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the
   warnings of the first step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
@@ -20786,7 +20825,13 @@ places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLi
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
 drawing units; `fit: true` instead scales the art to fit `fitTo` (a letter page when opening; when placing, the
 artboard under `at`). `center: false` puts the drawing's origin (fitted art: its bottom-left corner) on the
-artboard's bottom-left corner; `mergeLayers` puts all art on one layer. Each DXF layer holding art becomes a layer
+artboard's bottom-left corner; `mergeLayers` puts all art on one layer, with the art of off and frozen layers as hidden
+objects and that of locked ones as locked objects (`file.place` leaves out the hidden art and unlocks the rest); in an
+opened drawing that layer prints unless all its art is on non-plotting layers. A warning says when shown non-plotting
+art is merged with plotting art and loses that setting. For all of these, the art of a block counts as on the layer of
+its insert (with nested blocks, the outermost insert), whatever layers it is drawn on in the block. With or without
+`mergeLayers`, art in a block that is on an off or frozen layer other than `0` is left out, not hidden, which does
+not apply to the attributes of an insert. Without `mergeLayers`, each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
 hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
@@ -20805,19 +20850,23 @@ own ancestors changes the art they draw), anonymous blocks such as dimensions gr
 meshes and polygon meshes are seen from above, their height dropped: a 3D face or a polyface mesh's face becomes the
 lines of its visible edges (closed when every edge is visible), and a polygon mesh one path of its M and N lines
 (smoothed meshes draw their surface's vertices). Points become the mark the drawing shows them with (`$PDMODE` and
-`$PDSIZE`: a dot, a plus, a cross or a tick, with a circle or a square around it); a mark sized relative to a view is a
+`$PDSIZE`: a dot, a plus, a cross, a tick or nothing, with a circle or a square around it); a mark sized relative to a view is a
 dot in a block, in a paper layout and where the drawing stores no view, with a warning. Leaders and multileaders become
 their lines and arrowheads, multileaders with their text or block; multilines their lines with the cuts in them and
-their style's fill, joints and caps; a helix the path of its spline. A point, leader, multileader or multiline that
-comes in as several objects is a group; once the drawing has 2,000,000 objects, they stay separate, with a warning.
-Points, leaders and multilines past 4,000,000 path points in all are left out, with a warning. Both limits are
-VectorCraft's own. A block shows the text of its constant attributes, and an insert's attribute that repeats one adds
-nothing. Names longer than 1,024 bytes (VectorCraft's own limit) are not looked up: a leader whose arrowhead block is
-missing or has such a name comes in with a filled arrow, a multileader with such a block comes in without it, and a
-multiline whose style is missing or has such a linetype name comes in as plain lines, each with a warning. Indexed colours
+their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
+group. Once the drawing has 2,000,000 objects, the rest are left out and the objects of an entity stay separate, each
+with a warning. Points, leaders and multilines past 4,000,000 path points in all are left out, with a warning, and so is
+any path that would take all the art past 4,000,000 path points. These limits are VectorCraft's own. A block shows the text of
+its constant attributes, and an insert's attribute that repeats one shown there adds nothing. The drawing's `$ATTMODE` says which
+attributes show, in the drawings it references too: 0 none, 1 the ones that are not invisible, 2 all. An attribute of
+an insert or multileader is left out when its layer is off or frozen, unless the insert or multileader is on that layer
+too; one on layer 0 takes the layer of its insert or multileader. Names longer than 1,024 bytes (VectorCraft's own
+limit) are not looked up: a leader whose arrowhead block is missing or has such a name comes in with a filled arrow, a
+multileader with such a block comes in without it, and a multiline whose style is missing or has such a linetype name
+comes in as plain lines, each with a warning. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
-vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+vertices are missing, pattern hatches drawn as their boundaries, fills behind and frames around multiline text, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
 
 External references draw the DXF or DWG drawings they name, where they are inserted. A reference's file is looked
 for at its stored path (a relative one from the folder of the drawing that names it), with `\` read as a folder
@@ -20859,7 +20908,8 @@ Drawing standards files (`.dws`) are read as DWG drawings, and drawing templates
 that a template opens as a new untitled document.
 In the desktop app and `vectorcraft-cli` the conversion runs in a copy of the program started with `--dwg-worker`, so
 a damaged file stops that copy, not the app; it gives up after 30 minutes. Files over 512 MiB, or whose DXF would
-pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`. A drawing
+pass 1 GiB, are refused. What the conversion skips (objects of types it can't read) is listed in `warnings`; the fills and
+frames of multiline attributes, which it also drops, are not. A drawing
 whose version code the converter does not read (R1.0 to R9: `MC0.`, `AC1.`, `AC2.` and `AC1001` to `AC1004`, and any
 code other than `AC1006`, `AC1009`, `AC1012`, `AC1014`, `AC1015`, `AC1018`, `AC1021`, `AC1024`, `AC1027` and `AC1032`)
 answers an error that names its version and says to save it as DXF or as a DWG from R10 to 2018, without converting it.
@@ -20910,7 +20960,9 @@ object whose clipping path holds nothing that clips, such as symbol instances al
 every object in the layers each time the list is read. A `dcsTransparency` that is not true or false is an error.
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
-file is missing stays linked: relink it first); `links.unembed {id, path}` writes an embedded image to a file
+file is missing stays linked: relink it first). When it reads the file of an image that shows its saved preview, the
+`warnings` say what the image leaves out of that file, as those of `file.place` do.
+`links.unembed {id, path}` writes an embedded image to a file
 (another extension converts it) and links to it, and without `path` returns `{name, dataBase64}`. An image from a PSD
 or PSB file written as stored (PNG, or TIFF for a CMYK file), with `path` or `folder`, keeps the clip group of the
 clipping path that file names, and the file written keeps the path: Open, Place, Relink and Update Links read the file
@@ -22764,7 +22816,8 @@ does. These are VectorCraft's own rules:
 
 - A profile that is damaged, not of the file's kind of colors (gray or RGB) or of 10 MiB or more is left out, and the
   file opens as one without a profile. So is one that can't convert to sRGB; for a 32-bit RGB file, this is asked of the
-  profile made for its images, not of the one it embeds.
+  profile made for its images, not of the one it embeds. The reply's `warnings` say once that the profile can't be used,
+  and why, also for a profile of lookup tables alone in a 32-bit RGB file, below.
 - The linear colors of a 32-bit file are stored through sRGB's tone curve. The images of an RGB one carry a profile made
   from that curve and the primaries and media white of the RGB profile it embeds. They carry none, and are read as sRGB,
   when both the primaries and the media white are sRGB's, or when the profile has its colors in lookup tables alone or
@@ -25308,9 +25361,8 @@ axis, and `null` sets it back to the style's setting. The other axes keep their 
 left out, and a value equal to the style's setting is not kept; for a font that isn't installed the values are kept as
 given. Layout, outlines, the substituted-glyph highlight and PDF export use the font instanced at the settings; SVG export
 writes them as `font-variation-settings` (and the `wght` setting as the weight, the `wdth` setting as `font-stretch`) and
-embeds the font instanced there, with a warning when embedded faces of one weight, style and width share characters; SVG
-import reads `font-variation-settings` back. Another font or style (`text.setStyle {font, style}`, `text.setRangeStyle
-{font, style}`, `text.replaceFont`, and a character style applied or redefined with another font unless it sets them)
+embeds the font instanced there; SVG import reads `font-variation-settings` back. Another font or style
+(`text.setStyle {font, style}`, `text.setRangeStyle {font, style}`, `text.replaceFont`, and a character style applied or redefined with another font unless it sets them)
 clears the settings, and Missing Glyph Protection keeps them on the characters that keep their font. They are saved as
 `fontAxes` only when set, and a character style captured from type (`charStyle.new`, `charStyle.redefine`) sets them
 explicitly, `{}` for none. Each command is one undo step.

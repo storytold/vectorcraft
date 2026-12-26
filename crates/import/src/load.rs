@@ -31,8 +31,9 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
-    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), the ink plates of a
+    /// Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]), or the ICC profile of a PSD or
+    /// PSB file that can't be used ([`psdread::samples_profile`], [`psdread::ink_profile_note`]).
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -170,7 +171,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     if psdread::is_psd(bytes) {
-        if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
+        if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
             native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
             let clip = psdread::clipping_path(bytes).and_then(|path| {
                 let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
@@ -181,11 +182,12 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
                 craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
             let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
             img.clip = clip;
+            img.note = note;
             return Ok(img);
         }
-        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
         let mut img = samples_png(img, icc, ppi)?;
-        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
+        img.note = if psdread::is_multichannel(bytes) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {

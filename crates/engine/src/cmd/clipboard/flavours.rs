@@ -859,6 +859,7 @@ impl ImportedImage {
         if img.key != self.image.key {
             links::keep_pixels(&img.blob);
         }
+        let note = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
         let warnings = img.note.into_iter().chain(old_colors).chain(note).collect();
         let own_profile = img.embedded_profile == Some(true);
         let taken = Arc::new(TakenImage { policies, key: img.key, blob: img.blob, own_profile, warnings, inks });
@@ -893,6 +894,7 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
     let kept = inks.as_ref().and_then(|_| fileio::kept_bytes(bytes));
     let (mut img, note) = policies.embedded(image.clone())?;
     img.blob = links::readable_and_kept(img.blob, links::kept_unread(bytes), false).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    let note = note.filter(|note| fileio::keep_policy_note(note, image.note.as_slice()));
     let warnings = image.note.clone().into_iter().chain(note).collect();
     let own_profile = img.embedded_profile == Some(true);
     let read = Arc::new(TakenImage { policies, key: img.key.clone(), blob: img.blob.clone(), own_profile, warnings, inks });

@@ -455,7 +455,9 @@ fn load_into(
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
         let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
-        let mut warnings: Vec<String> = unread.into_iter().chain(img.note.clone()).chain(fileio::size_note(&img.blob.bytes)).collect();
+        // The layers of a PSD or PSB file, read first, give the same note about its profile.
+        let note = img.note.clone().filter(|note| !unread.contains(note));
+        let mut warnings: Vec<String> = unread.into_iter().chain(note).chain(fileio::size_note(&img.blob.bytes)).collect();
         *slices_out = psd_slices(slices_from, natural, &mut warnings);
         let clip = img.clip.clone().map(|(path, _)| path);
         return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None });
@@ -494,7 +496,8 @@ fn load_into(
         let (natural, warnings) = (s.frame, s.warnings.clone());
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
-    let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
+    let drawing = format.id == "dxf" || fileio::reads_as_dwg(format.id);
+    let anchored = drawing && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, mut warnings, format) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
         // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
@@ -551,7 +554,14 @@ fn load_into(
         // default, as Illustrator places one, it is its art's bounds.
         let framed = matches!(format.id, "svg" | "svgz") && crop && p.get("crop").is_some();
         let frame = doc.artboards.first().map(|a| a.rect).filter(|_| framed);
-        (art_of(layer_art(&layers)), frame)
+        let mut nodes = art_of(layer_art(&layers));
+        if drawing {
+            // With merged layers, the objects of a drawing hold the states of its layers. Hidden
+            // layers are left out, and the objects of locked ones arrive unlocked, as without it.
+            nodes.retain(|n| n.visible);
+            nodes.iter_mut().for_each(|n| n.locked = false);
+        }
+        (nodes, frame)
     } else {
         let n = doc.artboards.len();
         let pages = if n == 1 { "page" } else { "pages" };
@@ -1489,7 +1499,8 @@ impl PlaceRead {
         match &mut self.loaded.art {
             Art::Image(img, _) => {
                 let note = if linked {
-                    policies.linked_note(&img.blob).or(policies.choose_shown_profile(img))
+                    let shown = policies.choose_shown_profile(img).filter(|note| fileio::keep_policy_note(note, &self.loaded.warnings));
+                    policies.linked_note(&img.blob).or(shown)
                 } else {
                     let (made, note) = policies.embedded(img.clone())?;
                     if made.key != img.key {
@@ -1497,7 +1508,7 @@ impl PlaceRead {
                     } else {
                         img.embedded_profile = made.embedded_profile;
                     }
-                    note
+                    note.filter(|note| fileio::keep_policy_note(note, &self.loaded.warnings))
                 };
                 self.loaded.warnings.extend(note);
                 let mut blob = img.blob.clone();
@@ -1516,7 +1527,8 @@ impl PlaceRead {
             }
             Art::Dcs(a) => a.img.blob = super::links::readable(a.img.blob.clone(), false, true)?,
             Art::Vector { src, nodes, .. } if matches!(self.loaded.format.id, "psd" | "psb") => {
-                let notes = layers_with_policies(policies, src, nodes, &mut self.before)?;
+                let mut notes = layers_with_policies(policies, src, nodes, &mut self.before)?;
+                notes.retain(|note| fileio::keep_policy_note(note, &self.loaded.warnings));
                 self.loaded.warnings.extend(notes);
             }
             _ => {}

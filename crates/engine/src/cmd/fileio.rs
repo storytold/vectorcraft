@@ -47,7 +47,7 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
-pub(crate) use imagepolicy::{rgb_icc, set_shown_profile, unusable_profile_note};
+pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
 mod legacy_ai;
 mod load;

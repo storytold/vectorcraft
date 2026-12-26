@@ -30,10 +30,18 @@ use vectorcraft_doc::cmyk::{jpeg_with_icc, jpeg_without_icc, tiff_is_rgb, untagg
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, RasterImage, as_png, image_clip, png_with_clip, stored};
+use super::psdread::{NOT_CMYK, NOT_RGB};
 use super::{pcraftread, pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
+
+const UNUSABLE_CMYK_NOTE_PREFIX: &str = "the CMYK profile the image embeds can't be used (";
+
+/// Suppress the unusable CMYK policy note when the PSD reader already warned about the profile.
+pub(crate) fn keep_policy_note(note: &str, warnings: &[String]) -> bool {
+    !note.starts_with(UNUSABLE_CMYK_NOTE_PREFIX) || !warnings.iter().any(|warning| warning.starts_with(psdread::CMYK_PROFILE_NOTE_PREFIX))
+}
 
 /// The converter processes this many pixels at a time.
 const RUN: usize = 4096;
@@ -48,10 +56,6 @@ const CMYK_SAMPLES: usize = 256;
 /// The reasons an image keeps its own colors.
 const NOT_REWRITTEN: &str = "it is too large, or its pixels can't be written again";
 const NO_TRANSFORM: &str = "its profile can't convert with the rendering intent of Color Settings";
-
-/// Why the profile of an RGB or a CMYK image can't be used.
-const NOT_RGB: &str = "it is damaged or isn't a profile of RGB colors";
-const NOT_CMYK: &str = "it is damaged or isn't a profile of CMYK colors";
 
 /// An image written again, or why it keeps its own colors.
 type Remade = std::result::Result<RasterImage, &'static str>;
@@ -429,8 +433,10 @@ impl ImagePolicies {
     /// [`Self::embedded`] gives for them.
     fn recolored(&self, img: RasterImage) -> Result<(RasterImage, Option<String>)> {
         let mut bpc_skipped = false;
-        let unusable =
-            |space: &str, why: &str| format!("the {space} profile the image embeds can't be used ({why}), so its colors were not converted");
+        let unusable = |space: &str, why: &str| {
+            let prefix = if space == "CMYK" { UNUSABLE_CMYK_NOTE_PREFIX } else { "the RGB profile the image embeds can't be used (" };
+            format!("{prefix}{why}), so its colors were not converted")
+        };
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => {
                 let note = self.left_out_note(img.icc_left_out, img.blob.is_cmyk());

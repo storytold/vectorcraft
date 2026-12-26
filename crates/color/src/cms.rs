@@ -182,6 +182,9 @@ pub enum CmsError {
     UnknownProfile(String),
     #[error("invalid ICC profile: {0}")]
     BadProfile(String),
+    /// A sound profile whose lookup tables hold more values than a transform is built from.
+    #[error("invalid ICC profile: its lookup tables are too large")]
+    LargeTables,
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("cannot read profile: {0}")]

@@ -821,7 +821,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
                 let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let g = self.live_art(n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }
@@ -837,6 +837,17 @@ impl<'a> Scene<'a> {
         if !left_out {
             self.note_losses(n, self.points > points, self.cropped > cropped);
         }
+    }
+
+    /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
+    /// paths ([`vectorcraft_effects::expand_painted`]).
+    fn live_art(&mut self, n: &Node) -> Node {
+        let expand = || vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+        let (art, painted) = vectorcraft_effects::expand_painted(self.doc, expand);
+        if !painted {
+            self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+        }
+        art
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
