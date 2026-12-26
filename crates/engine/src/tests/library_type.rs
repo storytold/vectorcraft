@@ -802,12 +802,15 @@ fn clipboard_font_refresh_keeps_one_wrap_warning_until_another_copy() {
     for art in &mut source.layers {
         crate::session::remeasure_tree(art);
     }
-    let mask = Arc::make_mut(&mut source.layers[0]).children_mut().unwrap();
-    let art = &mut Arc::make_mut(&mut mask[0]).extras_mut().mask.as_mut().unwrap().art;
-    let object = Arc::make_mut(art).children_mut().unwrap().last_mut().unwrap();
-    let label = Arc::make_mut(object).children_mut().unwrap().last_mut().unwrap();
-    if let NodeKind::Text(t) = &mut Arc::make_mut(label).kind {
-        t.cached_bounds = Some(Rect::new(0.0, 0.0, 1.0, 1.0));
+    {
+        let masked = Arc::make_mut(&mut source.layers[0]).children_mut().unwrap();
+        let mut extras = Arc::make_mut(&mut masked[0]).extras_mut();
+        let art = &mut extras.mask.as_mut().unwrap().art;
+        let object = Arc::make_mut(art).children_mut().unwrap().last_mut().unwrap();
+        let label = Arc::make_mut(object).children_mut().unwrap().last_mut().unwrap();
+        if let NodeKind::Text(t) = &mut Arc::make_mut(label).kind {
+            t.cached_bounds = Some(Rect::new(0.0, 0.0, 1.0, 1.0));
+        }
     }
     s.clipboard = Clipboard::from_document(&source);
     run(&mut s, "text.rescanFonts", json!({}));
@@ -920,8 +923,8 @@ fn library_inline_graphs_measure_labels_in_the_imported_composite_font() {
     source.composite_fonts = vec![font].into();
     let id = source.layers[0].children().unwrap()[0].id;
     let mut graph = source.remove(id).unwrap();
-    let spec = Arc::make_mut(&mut graph).extras_mut().graph.as_deref_mut().unwrap();
-    spec.label_styles.values = Some(CharStyle { font_family: "Wide graph labels".into(), ..Default::default() });
+    let values = CharStyle { font_family: "Wide graph labels".into(), ..Default::default() };
+    Arc::make_mut(&mut graph).extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(values);
     source.symbols.push(Symbol { name: "Chart".into(), art: graph, dynamic: false });
     source.insert(Some(source.layers[0].id), 0, (*node(9000, showing(type_object("Chart"), "Chart"))).clone()).unwrap();
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&source, false));
