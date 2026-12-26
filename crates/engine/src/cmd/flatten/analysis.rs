@@ -1656,10 +1656,15 @@ pub(super) fn draws_faces(n: &Node) -> bool {
 /// its transparency, opacity mask, text wrap options and raster effects. `faces` is that of
 /// [`with_three_d_art`].
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
+    drawn_in_perspective_with_wrap(d, n, symbol_art, faces).map(|(art, _)| art)
+}
+
+/// [`drawn_in_perspective`], with the wrap handoff's limit result.
+fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<(Node, bool)> {
     with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
         g.set_clipping_path(n.is_clipping_path());
-        g.take_text_wrap(n);
-        g
+        let dropped = g.take_text_wrap(n);
+        (g, dropped)
     })
 }
 
@@ -1694,10 +1699,14 @@ pub(crate) fn outlined_text_with_graphics(doc: &Document, n: &Node) -> Option<No
 /// [`outlined_text_with_graphics`] with the art of each graphic in a group marked
 /// [`vectorcraft_doc::NodeExtras::inline_art`].
 fn outlined_text_with_marked_graphics(doc: &Document, n: &Node) -> Option<Node> {
-    match effects::outline_text_with_complete_graphics(doc, n) {
-        Some(g) => Some(Node { knockout: Knockout::Off, ..carry(doc, n, g, false) }),
-        None => outlined_text_with_instances(doc, n),
-    }
+    outlined_text_with_marked_graphics_and_wrap(doc, n).map(|(art, _)| art)
+}
+
+/// [`outlined_text_with_marked_graphics`], with the wrap handoff's limit result.
+fn outlined_text_with_marked_graphics_and_wrap(doc: &Document, n: &Node) -> Option<(Node, bool)> {
+    let art = effects::outline_text_with_complete_graphics(doc, n).or_else(|| effects::outline_text_with_instances(doc, n))?;
+    let (art, dropped) = carry_with_wrap(doc, n, art, false);
+    Some((Node { knockout: Knockout::Off, ..art }, dropped))
 }
 
 /// [`outlined_text`] with the type's inline graphics as instances of the symbols of `doc`
@@ -1724,11 +1733,15 @@ pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node, faces: bool) -> O
 /// the art of the graphics that a limit of its own has room for. When that art does not fit in
 /// `graphics` either, it spends the rest. Once `graphics` is spent, no more art is built, and that type
 /// ([`needs_graphics_art`]) gives nothing.
-fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: bool) -> Option<Node> {
+fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: bool) -> Option<(Node, bool)> {
     use vectorcraft_doc::live::with_placement_work;
 
     if !holds_graphics(n) {
-        return outlined_text_as_drawn(doc, n, faces);
+        return if n.projection().is_some() {
+            drawn_in_perspective_with_wrap(doc, n, None, faces)
+        } else {
+            with_three_d_art(faces, || outlined_text_with_marked_graphics_and_wrap(doc, n))
+        };
     }
     let on_plane = n.projection().is_some();
     if graphics.get() > 0 {
@@ -1750,20 +1763,25 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: b
         if let Some((Some(mut art), _)) = art {
             effects::unmark_inlines(&mut art);
             if !on_plane {
-                return Some(Node { knockout: Knockout::Off, ..carry(doc, n, art, false) });
+                let (art, dropped) = carry_with_wrap(doc, n, art, false);
+                return Some((Node { knockout: Knockout::Off, ..art }, dropped));
             }
             art.set_clipping_path(n.is_clipping_path());
-            return Some(art);
+            return Some((art, false));
         }
     }
     if needs_graphics_art(n) {
-        let art = if graphics.get() > 0 { drawn_in_perspective(doc, n, None, faces)? } else { return None };
+        let (art, dropped) = if graphics.get() > 0 { drawn_in_perspective_with_wrap(doc, n, None, faces)? } else { return None };
         let left = graphics.get().checked_sub(art.count_with_masks() as u64);
         graphics.set(left.unwrap_or(0));
-        return left.map(|_| art);
+        return left.map(|_| (art, dropped));
     }
-    let art = with_three_d_art(faces, || outlined_text_with_instances(doc, n));
-    if on_plane { drawn_in_perspective(doc, n, Some(&art?), faces) } else { art }
+    let (art, dropped) = with_three_d_art(faces, || {
+        let art = effects::outline_text_with_instances(doc, n)?;
+        let (art, dropped) = carry_with_wrap(doc, n, art, false);
+        Some((Node { knockout: Knockout::Off, ..art }, dropped))
+    })?;
+    if on_plane { drawn_in_perspective_with_wrap(doc, n, Some(&art), faces) } else { Some((art, dropped)) }
 }
 
 /// Type `n` in a clipping path as a path of the region the canvas clips by
@@ -2032,6 +2050,8 @@ impl LiveClipWork {
 
 /// What [`outline_text_in_place`] put in a document for type.
 pub(crate) struct OutlinedInPlace {
+    /// Whether the replacement loses its source's text wrap options to the outline limit.
+    pub wrap_dropped: bool,
     /// The object that stands for the type, or for the live object that held it in a clipping path.
     pub id: NodeId,
     /// The art that paints as the type did.
@@ -2077,22 +2097,34 @@ fn outline_text_as(
 ) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
-    let piece = |d: &mut Document, n: &Node| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces) } else { None };
+    let piece = |d: &mut Document, n: &Node| {
+        if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None }
+    };
     if let Clips::Holder(holder) = clips
         && let Some(out) = separate_in_place(d, holder, &text, &piece, finish)
     {
         return Some(out);
     }
     let region = !matches!(clips, Clips::Nothing);
-    let (outlines, from) = match live {
-        Some(live) => live,
-        None if region => (outlined_clipping_text(d, &text)?, text),
-        None => (outlined_text_within(d, &text, graphics, faces)?, text),
+    let (outlines, from, wrap_dropped) = match live {
+        Some((mut art, from)) => {
+            let dropped = art.take_text_wrap(&from);
+            (art, from, dropped)
+        }
+        None if region => {
+            let mut art = outlined_clipping_text(d, &text)?;
+            let dropped = art.take_text_wrap(&text);
+            (art, text, dropped)
+        }
+        None => {
+            let (art, dropped) = outlined_text_within(d, &text, graphics, faces)?;
+            (art, text, dropped)
+        }
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
     let painted = if region { vec![] } else { vec![outlines.clone()] };
     finish(&mut outlines);
-    let out = OutlinedInPlace { id: outlines.id, painted, moved: None };
+    let out = OutlinedInPlace { wrap_dropped, id: outlines.id, painted, moved: None };
     *d.node_mut(from.id)? = outlines;
     Some(out)
 }
@@ -2225,7 +2257,7 @@ fn separate_in_place(
         clip_all_away(&mut separated, text, frame.as_ref());
     }
     keep_sublayers(&mut separated);
-    let mut out = OutlinedInPlace { id: text.id, painted: vec![], moved: None };
+    let mut out = OutlinedInPlace { wrap_dropped: false, id: text.id, painted: vec![], moved: None };
     outline_parts(d, &mut separated, text, outline, finish, &mut out);
     effects::settle_object_pieces(d, &mut separated, in_clipping_path(d, holder));
     *d.node_mut(holder)? = separated;
@@ -2293,6 +2325,7 @@ fn outline_parts(
                 t.first_para_continues = source.first_para_continues;
             }
             if region {
+                out.wrap_dropped |= piece.take_text_wrap(text);
                 out.id = piece.id;
             } else {
                 piece.set_clipping_path(false);
@@ -2405,7 +2438,12 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 /// effects, which do nothing on `from` and would combine its art, unless its 3D effect builds faces
 /// for them ([`effects::take_group_effects`]). `clipping` tells whether `from`, an object for `doc`,
 /// is in a clipping path there.
-pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> Node {
+pub(crate) fn carry(doc: &Document, from: &Node, to: Node, clipping: bool) -> Node {
+    carry_with_wrap(doc, from, to, clipping).0
+}
+
+/// [`carry`], with the wrap handoff's limit result.
+fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> (Node, bool) {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
     to.opacity = from.opacity;
@@ -2413,9 +2451,9 @@ pub(crate) fn carry(doc: &Document, from: &Node, mut to: Node, clipping: bool) -
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
-    to.take_text_wrap(from);
+    let dropped = to.take_text_wrap(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
-    to
+    (to, dropped)
 }
 
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque
@@ -2954,6 +2992,84 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn costly_wrap_outline(d: &mut Document) -> Node {
+        let square = Arc::new(black_square(d, Rect::new(0.0, 0.0, 4.0, 4.0)));
+        Node::group(d.alloc_id(), vec![square; vectorcraft_doc::text::MAX_TAKEN_WRAP / 5 + 1])
+    }
+
+    #[test]
+    fn perspective_inline_art_without_a_wrap_handoff_does_not_report_a_limit_drop() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, Symbol, TextObject, TextRun};
+
+        for costly in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            let art = if costly { costly_wrap_outline(&mut d) } else { black_square(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0)) };
+            d.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(art), dynamic: false });
+            let mut text = TextObject::point(craft_geom::Point::new(2.0, 15.0), "", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Dot"), CharStyle::default()));
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            text.extras_mut().perspective =
+                Some(Box::new(PerspectiveAttachment { projection: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]), ..Default::default() }));
+            let id = text.id;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, text).unwrap();
+            let out = outline_text_in_place(&mut d, id, &mut LiveClipWork::default(), &|_| {}).unwrap().unwrap();
+            let art = d.node(out.id).unwrap();
+            assert!(art.extras().wrap.is_none());
+            assert_eq!(vectorcraft_doc::text::wrap_outline_units(art) > vectorcraft_doc::text::MAX_TAKEN_WRAP, costly);
+            assert!(!out.wrap_dropped);
+        }
+    }
+
+    #[test]
+    fn outlining_clipping_type_reports_only_the_regions_wrap_loss() {
+        for costly_region in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            let mut text = black_square(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0));
+            text.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            let mut region = if costly_region { costly_wrap_outline(&mut d) } else { text.clone() };
+            region.id = text.id;
+            region.take_text_wrap(&text);
+            let mut paint = costly_wrap_outline(&mut d);
+            paint.id = text.id;
+            let mut separated = Node::group(d.alloc_id(), vec![Arc::new(region), Arc::new(paint)]);
+            separated.set_clips(true);
+            let mut out = OutlinedInPlace { wrap_dropped: false, id: text.id, painted: vec![], moved: None };
+            outline_parts(&mut d, &mut separated, &text, &|_, _| None, &|_| {}, &mut out);
+            assert_eq!(out.wrap_dropped, costly_region);
+            assert!(out.painted.iter().all(|n| n.extras().wrap.is_none()));
+            assert!(
+                out.painted.iter().all(|n| vectorcraft_doc::text::wrap_outline_units(n) > vectorcraft_doc::text::MAX_TAKEN_WRAP),
+                "paint alone exceeds the wrap limit"
+            );
+            assert_eq!(separated.children().unwrap()[0].extras().wrap.is_some(), !costly_region);
+        }
+    }
+
+    #[test]
+    fn outlining_type_in_a_live_clip_reports_the_live_sources_wrap_loss() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        for wrapped_live in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            let text = TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", CharStyle::default());
+            let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            let id = text.id;
+            let mut live = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+            live.extras_mut().wrap = wrapped_live.then(vectorcraft_doc::TextWrap::default);
+            let mut region = costly_wrap_outline(&mut d);
+            region.take_text_wrap(&live);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, live.clone()).unwrap();
+            let out = outline_text_as(&mut d, id, Clips::Part { holder: layer, live: Some(live.id) }, Some((region, live)), &Cell::new(0), &|_| {})
+                .unwrap();
+            assert_eq!(out.wrap_dropped, wrapped_live);
+            assert!(d.node(id).is_none());
+            assert!(d.node(out.id).unwrap().extras().wrap.is_none());
+        }
+    }
 
     #[test]
     fn the_source_of_glass_reaches_as_far_as_it_shifts() {

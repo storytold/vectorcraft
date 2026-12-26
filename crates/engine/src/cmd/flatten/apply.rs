@@ -4162,8 +4162,7 @@ pub(super) struct Applied {
     pub(super) unread: usize,
     /// The paths made of [`Flat::covered`], which are there only for type to run around.
     pub(super) covered: HashSet<NodeId>,
-    /// Whether the pieces of a wrap object, with its covered parts, are too much to keep its options
-    /// ([`pieces_keep`]).
+    /// Whether a limit on work or outlines removes text wrap options from the new art.
     pub(super) wrap_dropped: bool,
 }
 
@@ -4311,7 +4310,7 @@ pub(super) fn apply_with_repeat_placement(
             brushes = vectorcraft_brush::library(d);
         }
         let _fonts = lend_opened_fonts(d, &files);
-        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips)?);
+        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips, applied)?);
     }
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());
@@ -4521,6 +4520,7 @@ fn outline_kept(
     o: &FlattenOptions,
     regions: Option<&[Rect]>,
     live_clips: &mut LiveClipWork,
+    applied: &mut Applied,
 ) -> Result<NodeId> {
     let mut root = k.id;
     let mut replaced = HashSet::new();
@@ -4561,6 +4561,7 @@ fn outline_kept(
                 Err(TooManyLiveObjects) => None,
             };
             if let Some(out) = out {
+                applied.wrap_dropped |= out.wrap_dropped;
                 if leaf && o.strokes_to_outlines {
                     out.painted.iter().for_each(|n| leaves(n, &mut lv));
                 }
@@ -4593,7 +4594,7 @@ fn outline_kept(
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
                 match try_outline_strokes_with_retry(d, brushes, l) {
                     Ok((Some(mut new), _)) => {
-                        new.take_text_wrap(l);
+                        applied.wrap_dropped |= new.take_text_wrap(l);
                         put(d, l.id, new, &mut root)?;
                     }
                     Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),

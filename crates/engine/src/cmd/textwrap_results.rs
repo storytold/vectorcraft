@@ -734,6 +734,43 @@ mod tests {
         }
     }
 
+    /// Stroke outlines keep wrap options within the outline limit and warn once when they grow past it.
+    #[test]
+    fn kept_stroke_outlines_report_dropped_text_wrap() {
+        for (count, wrapped, kept) in [(100, true, true), (4500, true, false), (4500, false, false)] {
+            let (mut s, _) = page();
+            let ids = [(); 2].map(|()| rectangle(&mut s, [0, 100, 100, 100], "#336699", false, None));
+            s.edit("Add Strokes", |d, _| {
+                for id in ids {
+                    let n = d.node_mut(NodeId(id)).unwrap();
+                    let paths = (0..count).map(|i| {
+                        let y = f64::from(i) * 3.0;
+                        craft_geom::SubPath::polyline(&[craft_geom::Point::new(0.0, y), craft_geom::Point::new(100.0, y)], false)
+                    });
+                    *n.path_data_mut().unwrap() = craft_geom::PathData::new(paths.collect());
+                    n.appearance = vectorcraft_doc::Appearance::basic(
+                        vectorcraft_color::Paint::None,
+                        vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                        1.0,
+                    )
+                    .into();
+                    n.extras_mut().wrap = wrapped.then_some(NEAR);
+                }
+                Ok(())
+            })
+            .unwrap();
+            let made = run(&mut s, "object.flattenTransparency", json!({"ids": ids, "strokesToOutlines": true}));
+            assert_warns(&made, wrapped && !kept, &format!("{count} {wrapped}"));
+            let made = made["ids"].as_array().unwrap();
+            assert_eq!(made.len(), ids.len());
+            for id in made {
+                let outlined = node(&s, id.as_u64().unwrap());
+                assert_eq!(outlined.extras().wrap, (wrapped && kept).then_some(NEAR));
+                assert_eq!(wrap_outline_units(&outlined) <= MAX_TAKEN_WRAP, kept);
+            }
+        }
+    }
+
     /// The covered parts of a flattened wrap object count toward the limit of the outlines that type
     /// can join. Past it, the result has neither the options nor the covered parts, and the command
     /// warns.

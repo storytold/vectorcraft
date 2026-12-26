@@ -1765,7 +1765,7 @@ fn art_with_a_large_outline_takes_no_text_wrap() {
     large.extras_mut().wrap = Some(crate::TextWrap::default());
     for (count, from, taken) in [(most, &source, 1), (most + 1, &source, 0), (most + 1, &large, 1)] {
         let mut n = art(count);
-        n.take_text_wrap(from);
+        assert_eq!(n.take_text_wrap(from), taken == 0);
         assert_eq!(text_wraps(&n).len(), taken, "{count} squares");
     }
     // Art copied from its source with the options, whose first and last parts are copies too.
