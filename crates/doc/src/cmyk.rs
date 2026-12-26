@@ -1029,9 +1029,10 @@ fn tiff_chunk_bytes(d: &mut ShownDecoder<'_>, file_len: u64) -> Option<(u16, u64
     Some((compression, d.get_tag_u64_vec(tag).ok()?.into_iter().max()?.min(file_len)))
 }
 
-/// The ICC profile (tag 34675) of the image TIFF `bytes` are shown as, the first that is not a
-/// reduced copy or a mask, up to [`MAX_TIFF_ICC`] bytes whatever the size of the image; `None` for
-/// other images, TIFFs without one and a longer one.
+/// The ICC profile (tag 34675) of the image TIFF `bytes` are shown as (the first with a size that
+/// is not a reduced copy or a mask, or the first directory's when there is none), up to
+/// [`MAX_TIFF_ICC`] bytes whatever the size of the image; `None` for other images, TIFFs without
+/// one and a longer one.
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     let (_, mut d) = tiff(bytes)?;
     tiff_icc(&mut d)

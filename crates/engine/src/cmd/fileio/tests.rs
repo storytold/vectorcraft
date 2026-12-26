@@ -298,23 +298,25 @@ fn a_tiff_after_a_reduced_copy_with_alpha_places_as_the_full_image() {
     assert_eq!(rgba, [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255], "opaque, turned by half");
 }
 
-/// A BigTIFF opens and places the way the orientation of the image it shows turns it, not that of
-/// the reduced copy before it.
+/// A BigTIFF opens and places at the resolution of the image it shows and the way that image's
+/// orientation turns it, not as the reduced copy before it says.
 #[test]
-fn a_bigtiff_places_as_its_orientation_turns_it() {
-    use tiff::encoder::{TiffEncoder, colortype::RGB8};
-    use tiff::tags::Tag;
+fn a_bigtiff_places_at_the_resolution_and_orientation_of_the_image_it_shows() {
+    use tiff::encoder::{Rational, TiffEncoder, colortype::RGB8};
+    use tiff::tags::{ResolutionUnit, Tag};
     let mut out = std::io::Cursor::new(Vec::new());
     let mut enc = TiffEncoder::new_big(&mut out).unwrap();
     let mut copy = enc.new_image::<RGB8>(1, 1).unwrap();
     copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
     copy.encoder().write_tag(Tag::Orientation, 3u16).unwrap();
+    copy.resolution(ResolutionUnit::Inch, Rational { n: 72, d: 1 });
     copy.write_data(&[9, 9, 9]).unwrap();
     let mut full = enc.new_image::<RGB8>(3, 1).unwrap();
     full.encoder().write_tag(Tag::Orientation, 8u16).unwrap();
+    full.resolution(ResolutionUnit::Inch, Rational { n: 300, d: 1 });
     full.write_data(&[255, 0, 0, 0, 255, 0, 0, 0, 255]).unwrap();
     let img = raster_image(&out.into_inner()).unwrap();
-    assert_eq!((img.width, img.height), (1, 3));
+    assert_eq!((img.width, img.height, img.ppi), (1, 3, Some((300.0, 300.0))));
     let rgb = image::load_from_memory(&img.blob.bytes).unwrap().to_rgb8().into_raw();
     assert_eq!(rgb, [0, 0, 255, 0, 255, 0, 255, 0, 0], "a quarter turn counterclockwise");
 }
