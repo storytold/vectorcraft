@@ -19514,8 +19514,10 @@ effects before its own. Each image can have up to 1,001 places, and the fills an
 4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
 outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
-has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
-image, a symbol instance, a group or a layer makes its image of the moved art.
+has more than one fill or stroke that its own Transform effect copies. So is a stroke whose own effects include
+Feather, Inner Glow or Rasterize with `clippingMask`, which cut it to the outline of the stroke or of its brush art. A
+fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the moved
+art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
