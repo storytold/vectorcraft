@@ -263,11 +263,6 @@ impl SourceSettings {
         }
     }
 
-    /// The color spaces the document draws through, whichever document is in front.
-    pub(super) fn color_spaces(&self) -> Arc<vectorcraft_color::cms::Cms> {
-        vectorcraft_color::cms::for_document(self.color_profiles.rgb.as_deref(), self.color_profiles.cmyk.as_deref())
-    }
-
     /// Settings read from another process, within the limits a document's file is held to.
     fn within_limits(mut self) -> Self {
         let around = self.raster_effects.add_around;
@@ -815,6 +810,18 @@ impl Clipboard {
         d
     }
 
+    /// The color spaces the objects' colors showed through when they were copied
+    /// ([`Self::source_profiles`]), whichever document is in front and whatever the working spaces are
+    /// now; without them, those of the profiles assigned to the document the objects came from.
+    pub(super) fn color_spaces(&self) -> Arc<vectorcraft_color::cms::Cms> {
+        let assigned = &self.source_settings.color_profiles;
+        let [rgb, cmyk] = match &self.source_profiles {
+            Some([rgb, cmyk]) => [Some(rgb.as_str()), Some(cmyk.as_str())],
+            None => [assigned.rgb.as_deref(), assigned.cmyk.as_deref()],
+        };
+        vectorcraft_color::cms::for_document(rgb, cmyk)
+    }
+
     /// A document to measure the type of the clipboard in, for [`Self::with_type_of`]: the objects as
     /// the clipboard holds them, with the variants among its symbols linked. The base symbol of one,
     /// when the clipboard leaves it out, is there without art, after the clipboard's symbols.
@@ -954,12 +961,12 @@ impl Clipboard {
         self.svg_of(d)
     }
 
-    /// `d`, the clipboard's document, as SVG, its colors converted through its own profiles.
+    /// `d`, the clipboard's document, as SVG, its colors converted through [`Self::color_spaces`].
     fn svg_of(&self, d: Document) -> Option<String> {
         if !self.has_art() {
             return None;
         }
-        vectorcraft_color::cms::with_active(self.source_settings.color_spaces(), || self.svg_in_active_spaces(d))
+        vectorcraft_color::cms::with_active(self.color_spaces(), || self.svg_in_active_spaces(d))
     }
 
     fn svg_in_active_spaces(&self, mut d: Document) -> Option<String> {

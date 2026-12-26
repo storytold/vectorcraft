@@ -152,8 +152,9 @@ fn a_copied_pdf_has_the_documents_color_mode_and_effect_resolution() {
     assert_eq!((doc.color_mode, doc.raster_effects_ppi), (vectorcraft_doc::ColorMode::Rgb, 72.0));
 }
 
-/// The PNG and SVG of a copy show its colors through the profile assigned to the document it came
-/// from, whichever document is in front while they are made.
+/// The PNG and SVG of a copy show its colors through the profile they showed through in the document
+/// it came from, here a working space, whichever document is in front while they are made and whatever
+/// the working space is then.
 #[test]
 fn a_copys_png_and_svg_show_colors_through_the_documents_own_profile() {
     use vectorcraft_color::cms;
@@ -162,7 +163,10 @@ fn a_copys_png_and_svg_show_colors_through_the_documents_own_profile() {
     run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
     run(&mut s, "paint.setFill", json!({"color": {"c": 0.9, "m": 0.2, "y": 0.1, "k": 0.1}}));
     run(&mut s, "edit.copy", json!({}));
-    s.clipboard.source_settings.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+    // The document has no profile of its own.
+    assert_eq!(s.clipboard.source_settings.color_profiles.cmyk, None);
+    let [_, cmyk] = s.clipboard.source_profiles.as_mut().unwrap();
+    *cmyk = cms::FOGRA51_CMYK.into();
     let made = |front: &str| {
         cms::with_active(cms::for_document(None, Some(front)), || {
             let (png, ..) = s.clipboard.png(1.0).unwrap().unwrap();
@@ -868,7 +872,9 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
         run(&mut e, "edit.copy", json!({}));
         let svg = e.clipboard_svg().unwrap();
         assert_eq!(svg.len() > 1_500_000, !text, "{ppi} ppi: {} bytes of SVG", svg.len());
-        assert_eq!(mimes(&e).contains(&TEXT), text, "{ppi} ppi");
+        let made = mimes(&e);
+        assert_eq!(made.contains(&TEXT), text, "{ppi} ppi");
+        assert_eq!(run(&mut e, "clipboard.flavours", json!({}))["flavours"], json!(made), "{ppi} ppi");
     }
     // Vector art of more than 1 MiB of SVG keeps its text: only embedded images count.
     let rects: String =

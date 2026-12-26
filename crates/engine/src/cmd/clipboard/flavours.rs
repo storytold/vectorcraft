@@ -272,7 +272,17 @@ const COPY_TEXT_IMAGE_BYTES: usize = 1 << 20;
 
 /// Bytes of the images SVG markup `svg` embeds as base64.
 fn embedded_image_bytes(svg: &str) -> usize {
-    svg.split(";base64,").skip(1).map(|t| t.find('"').unwrap_or(t.len()) / 4 * 3).sum()
+    let bytes = |rest: &str| {
+        let data = rest.split('"').next().unwrap_or(rest);
+        // Each `=` at the end stands for a byte that is not there.
+        (data.len() / 4 * 3).saturating_sub(data.len() - data.trim_end_matches('=').len())
+    };
+    svg.split(";base64,").skip(1).map(bytes).sum()
+}
+
+/// Does SVG markup `svg` go out as plain text too?
+fn goes_as_text(svg: &str) -> bool {
+    embedded_image_bytes(svg) <= COPY_TEXT_IMAGE_BYTES
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -476,9 +486,9 @@ impl Clipboard {
         })
     }
 
-    /// `make`, with colors converted through the profiles of the document the objects came from.
+    /// `make`, with colors converted through [`Self::color_spaces`].
     fn in_color_spaces<T>(&self, make: impl FnOnce() -> T) -> T {
-        cms::with_active(self.source_settings.color_spaces(), make)
+        cms::with_active(self.color_spaces(), make)
     }
 
     /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`], its colors
@@ -610,7 +620,7 @@ impl Clipboard {
             made.map_or_else(MadeFlavour::default, |(bytes, notes)| MadeFlavour { data: Some(bytes), notes, changes_look: false })
         };
         match mime {
-            TEXT => text(self.text().or_else(|| svg().filter(|s| embedded_image_bytes(s) <= COPY_TEXT_IMAGE_BYTES))),
+            TEXT => text(self.text().or_else(|| svg().filter(|s| goes_as_text(s)))),
             SVG => text(svg()),
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
             EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map_or_else(MadeFlavour::default, |emf| MadeFlavour {
@@ -646,11 +656,15 @@ impl Session {
     }
 
     /// The MIME types of [`Self::clipboard_flavours`], in its order. Only the EMF is made, when one
-    /// is offered beside a PNG: its place depends on whether it shows the art as it looks.
+    /// is offered beside a PNG, as its place depends on whether it shows the art as it looks, and the
+    /// SVG markup, when it is offered as text, as its images can be too large for that.
     pub fn clipboard_flavour_types(&self) -> Vec<&'static str> {
         let mut types = self.clipboard.flavour_types(self.clipboard_svg_offered(), self.prefs.copy_as_pdf, self.clipboard_metafile);
         if types.contains(&EMF) && types.contains(&PNG) && self.clipboard.flavour_data(EMF, || None).changes_look {
             put_metafile_after_picture(&mut types, |mime| mime);
+        }
+        if types.contains(&TEXT) && self.clipboard.text().is_none() && self.clipboard.svg().is_some_and(|svg| !goes_as_text(&svg)) {
+            types.retain(|mime| *mime != TEXT);
         }
         types
     }
