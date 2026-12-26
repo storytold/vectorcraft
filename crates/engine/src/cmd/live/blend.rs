@@ -896,8 +896,21 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
 /// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
 /// effect into (`bakes`: one of its own, or `around` it) as the group of what it draws, whose open paths
 /// keep fills. A blend that `left` lists stays one, unless an effect around it is baked. `None` when
-/// Don't Fill Open Paths changes none of them.
+/// Don't Fill Open Paths changes none of them. The blends in `n` share one limit on the objects they
+/// make; one that would pass it stays a blend.
 pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes: &dyn Fn(&Effect) -> bool, left: &HashSet<NodeId>) -> Option<Node> {
+    let mut room = live::MAX_GENERATED;
+    bake_blends(d, n, around, (bakes, left), &mut room)
+}
+
+/// [`with_baked_blends`], whose objects are taken from `room`.
+fn bake_blends(
+    d: &mut Document,
+    n: &Node,
+    around: bool,
+    (bakes, left): (&dyn Fn(&Effect) -> bool, &HashSet<NodeId>),
+    room: &mut usize,
+) -> Option<Node> {
     if joins_members(n) || (!around && left.contains(&n.id)) {
         return None;
     }
@@ -908,13 +921,12 @@ pub(crate) fn with_baked_blends(d: &mut Document, n: &Node, around: bool, bakes:
             return None;
         }
         let mut kept = n.clone();
-        let mut room = live::MAX_GENERATED;
-        live::with_generation_budget(room, || expand_blend_tree(&mut drawn, &mut room, Some(&mut kept))).ok()?;
+        live::with_generation_budget(*room, || expand_blend_tree(&mut drawn, room, Some(&mut kept))).ok()?;
         settle_blend_art(&mut drawn, Some(&kept));
         fix_ids(d, &mut drawn);
         return Some(drawn);
     }
-    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| with_baked_blends(d, c, baked, bakes, left)).collect();
+    let made: Vec<Option<Node>> = n.children()?.iter().map(|c| bake_blends(d, c, baked, (bakes, left), room)).collect();
     if made.iter().all(Option::is_none) {
         return None;
     }

@@ -16107,7 +16107,9 @@ fills: closing the path or turning the setting off shows them again. These rules
   setting. The other files hold the art as drawn, without them.
 - The Shape Builder and the Eraser take an open path whose fill the setting hides as a line. The pieces the Eraser leaves
   of it stay open and keep the fill in the document, and so do those of the open subpaths of a path that also has closed
-  ones. An open path that keeps its fill, as in a group with a Pathfinder effect, works as with the setting off.
+  ones. An open path that keeps its fill, as in a group with a Pathfinder effect, works as with the setting off. The
+  shape that the Shape Builder merges is closed, so it draws the fill of the object it takes its look from, one that the
+  setting hides on that object too.
 - Live Paint colors its faces from closed paths only, and Pathfinder operations use the area an open path encloses, with
   the setting on or off.
 - Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it

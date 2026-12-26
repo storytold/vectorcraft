@@ -921,6 +921,16 @@ fn what_stays_open_shows_its_fills_again_when_the_setting_goes_off() {
             INSIDE,
         ),
         (
+            "a path with an Offset Path that moves nothing",
+            |s, _, _| {
+                let id = filled(s, BENT);
+                stroked(s, id);
+                own_effect(s, id, offset(0.0));
+                id
+            },
+            INSIDE,
+        ),
+        (
             "the steps of a blend",
             |s, shift, _| {
                 let ids = ["M10 10 L40 10 L40 40", "M10 60 L40 60 L40 90"].map(|d| filled(s, d));
@@ -1572,17 +1582,25 @@ fn document_info_leaves_out_a_gradient_that_is_not_drawn() {
     }
 }
 
-/// Document Info leaves out the gradient fill of a group whose members are all open paths, and counts
-/// it when one of them is closed.
+/// Document Info leaves out the gradient fill of a group whose members, or the keys of a blend in it,
+/// are all open paths, and counts it when one of them is closed.
 #[test]
 fn document_info_leaves_out_the_fill_of_a_group_of_open_paths() {
-    for (what, member, want) in [("open members", "M10 60 L30 60 L30 80", 0), ("a closed member", "M10 60 L30 60 L30 80 L10 80 Z", 1)] {
+    let (open, closed) = ("M10 60 L30 60 L30 80", "M10 60 L30 60 L30 80 L10 80 Z");
+    let cases =
+        [("open members", open, false, 0),("a closed member", closed, false, 1), ("open keys", open, true, 0), ("a closed key", closed, true, 1)];
+    for (what, member, blend, want) in cases {
         let mut s = session();
         let ids = [BENT, member].map(|d| filled(&mut s, d));
         run(&mut s, "paint.setFill", json!({"ids": [ids[0].0], "gradient": {"kind": "linear"}}));
         let gradient = doc(&s).node(ids[0]).unwrap().appearance.items.iter().find(|i| matches!(i, AppearanceItem::Fill(_))).unwrap().clone();
         run(&mut s, "paint.setFill", json!({"none": true, "ids": [ids[0].0, ids[1].0]}));
-        let group = grouped(&mut s, &ids);
+        let group = if blend {
+            let id = run(&mut s, "object.blend.make", json!({"ids": [ids[0].0, ids[1].0], "steps": 1}))["id"].as_u64().unwrap();
+            grouped(&mut s, &[NodeId(id)])
+        } else {
+            grouped(&mut s, &ids)
+        };
         s.edit("t", |d, _| {
             d.node_mut(group).unwrap().appearance.items.push(gradient);
             Ok(())

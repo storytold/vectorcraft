@@ -1385,13 +1385,8 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
     None
 }
 
-/// [`expandable_except`] of object `id` of `d` where it is: as a clipping path or in one
+/// [`expandable_except`] of object `id` of `drawn` where it is: as a clipping path or in one
 /// ([`clip_expandable`]), or as ordinary art.
-pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
-    expandable_in(&DrawnFills::of(d), id, skip)
-}
-
-/// [`expandable_at`] of an object of `drawn`.
 pub(super) fn expandable_in(drawn: &DrawnFills, id: NodeId, skip: &[NodeId]) -> bool {
     let d = drawn.d;
     d.node(id).is_some_and(|n| match clip_place(d, id) {
@@ -1482,8 +1477,10 @@ fn bakes(e: &Effect) -> bool {
 
 /// Can effect `e` close an open path when Expand Appearance [bakes] it into the path?
 fn can_close(e: &Effect) -> bool {
+    // Offset Path by nothing leaves the path as it is.
+    let still = e.id == "path.offsetPath" && e.params.get("offset").and_then(Value::as_f64) == Some(0.0);
     // Crop Marks adds art around the path.
-    bakes(e) && !open_fills::keeps_ends(&e.id) && e.id != effects::CROP_MARKS
+    bakes(e) && !still && !open_fills::keeps_ends(&e.id) && e.id != effects::CROP_MARKS
 }
 
 /// [`can_close`], without the effects that leave a path of open subpaths open: they only open closed
