@@ -316,7 +316,10 @@ impl Stream<'_> {
             // start.
             let mut dec = GzDecoder::new(self.file);
             let skipped = io::copy(&mut (&mut dec).take(self.at.min(self.left.saturating_add(1))), &mut io::sink()).map_err(damaged)?;
-            self.spend(skipped)?;
+            // The replay also costs the compressed bytes it reads, which blocks that unpack to little
+            // or nothing (empty stored blocks) make far more than the bytes they give: charged too.
+            let read = (self.file.len() - dec.get_ref().len()) as u64;
+            self.spend(skipped.max(read))?;
             if skipped < self.at {
                 return Ok(None);
             }
@@ -397,6 +400,43 @@ mod tests {
         assert!(matches!(capped(16).entries(&[[4000, 1]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(16).entries(&[[0, 17]]), Err(FormatError::TooBig)));
         assert_eq!(Unpacked::new(&file).unwrap().entries(&[[4000, 1]]).unwrap(), vec![Some(Arc::new(vec![tail[4000]]))]);
+    }
+
+    /// Entries that start the stream again each read the compressed bytes before them again, which
+    /// count against the work budget though they unpack to little: a prefix of empty stored blocks
+    /// costs its compressed length on every restart.
+    #[test]
+    fn restarting_the_stream_is_charged_for_the_compressed_bytes_it_reads() {
+        let stored = |data: &[u8], last: bool| {
+            let n = u16::try_from(data.len()).unwrap();
+            let mut block = vec![u8::from(last), n as u8, (n >> 8) as u8, !n as u8, (!n >> 8) as u8];
+            block.extend(data);
+            block
+        };
+        let mut body = b"{}".to_vec();
+        body.extend(crate::BLOB_MAGIC);
+        let tail = [7u8, 8];
+        let mut file = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        // 4000 blocks of no data, 20,000 bytes that unpack to nothing.
+        for _ in 0..4000 {
+            file.extend(stored(&[], false));
+        }
+        file.extend(stored(&body, false));
+        file.extend(stored(&tail, true));
+        let all: Vec<u8> = body.iter().chain(&tail).copied().collect();
+        let mut crc = flate2::Crc::new();
+        crc.update(&all);
+        file.extend(crc.sum().to_le_bytes());
+        file.extend((all.len() as u32).to_le_bytes());
+        let read = |wanted: &[[u64; 2]], work: u64| {
+            let u = Unpacked::new(&file).unwrap();
+            assert!(matches!(u.tail, Tail::Stream { .. }), "read as a stream");
+            u.entries_within(wanted, work)
+        };
+        // An entry inside the one before it starts the stream over.
+        let wanted = [[0, 2], [1, 1]];
+        assert_eq!(read(&wanted, 1 << 20).unwrap(), vec![Some(Arc::new(tail.to_vec())), Some(Arc::new(vec![8]))]);
+        assert!(matches!(read(&wanted, 8000), Err(FormatError::TooBig)));
     }
 
     /// #3587: a compressed file's JSON is capped wherever the cap runs, so a small gzip that
