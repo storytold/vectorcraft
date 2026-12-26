@@ -2042,7 +2042,7 @@ fn artboard_bounds_copied_add_replacement_group_clip_leaves_the_gap_empty() {
 /// The columns, each in the middle of a stretch between the edges of the shapes, where
 /// [`clipping_layer_with`] draws each Pathfinder effect's result: the unpainted clipping path at x 0
 /// to 50 is one of the shapes the operation combines, and does not clip what it leaves.
-const RESULT_COLUMNS: [(&str, &[u32]); 9] = [
+const RESULT_COLUMNS: &[(&str, &[u32])] = &[
     ("pathfinder.add", &[25, 75, 550]),
     ("pathfinder.exclude", &[75, 550]),
     ("pathfinder.minusBack", &[550]),
@@ -2082,7 +2082,7 @@ fn clipping_layers_beside_other_effects(id: &str) -> [(&'static str, Document); 
 /// layer or the layer around it has, on the canvas and in the document that an export writes.
 #[test]
 fn a_clipping_layer_draws_every_pathfinder_piece_with_and_without_other_effects() {
-    for (id, columns) in RESULT_COLUMNS {
+    for &(id, columns) in RESULT_COLUMNS {
         for (case, d) in clipping_layers_beside_other_effects(id) {
             let baked = vectorcraft_effects::bake_document(&d).unwrap();
             for (what, d) in [("canvas", &d), ("export", &baked)] {
