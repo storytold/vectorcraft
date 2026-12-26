@@ -2252,6 +2252,8 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     // can hold their plates.
     let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
     let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots) } else { FlattenedSpots::None };
+    // A canceled job leaves plates of images unread.
+    vectorcraft_doc::cancel::check()?;
     let kept = match &spots {
         FlattenedSpots::Kept(s)
             if !o.process_images

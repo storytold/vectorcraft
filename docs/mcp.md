@@ -12595,7 +12595,8 @@ With `preserveOverprints` (the default), art in a spot ink stays in that ink, as
 describe: a region becomes a tint of the ink's swatch, and a gradient region gets stops in its tints. In a CMYK document,
 a region where one spot ink meets process inks is filled with a gradient of two equal stops, each with the tint and the
 process inks. PDF 1.3, PDF/X-1a, PDF/X-3 and EPS export and printing with a flattener preset also keep the spot inks of
-the image, on plates of their own. The rest is VectorCraft's own rule. Those files and jobs keep the spot inks when they
+the image, on plates of their own, among them the spot plates of a placed DCS file that have a spot swatch of their
+ink's name. The rest is VectorCraft's own rule. Those files and jobs keep the spot inks when they
 discard overprints too, and with `overprints: "simulate"` the colors are process inks. The colors are also process inks,
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
@@ -20848,8 +20849,11 @@ documents every field:
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
   colors. A freeform or contour gradient set to overprint knocks out the process inks
   below it, with a warning. The spot plates of an image, such as a placed DCS file, print in their own inks at Level 3
-  when the document has a spot swatch of the ink's name. Other spot plates, and all of them at Level 2, print in process
-  colors, with a warning. `print.preview` and `file.print` count one page a sheet.
+  when the document has a spot swatch of the ink's name and at most 28 such plates in the image contain ink. Other spot
+  plates, and all of them at Level 2 or when the limit is exceeded, print in process colors. In-RIP output warns of
+  every spot plate it puts in process colors. A composite PostScript page and an EPS file follow the same rule in CMYK
+  and write every spot plate in process colors in RGB. In both color modes, composite PostScript and EPS warn only about
+  plates that have a spot swatch. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that

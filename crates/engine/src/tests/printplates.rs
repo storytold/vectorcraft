@@ -2,10 +2,11 @@
 //! in a spot ink stays on that ink's plate as it does in a PDF's separations. The spot inks of a
 //! composite page that is flattened first, and of the files whose transparency is flattened, too.
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::tests_links::{Folder, save};
@@ -458,6 +459,30 @@ fn flattening_warns_of_spot_art_in_process_inks() {
         let v = run(&mut s, "document.exportEps", json!({"previewFormat": "none", "thumbnails": false}));
         assert_eq!(v["warnings"].to_string().contains(SPOTS_IN_PROCESS), warns, "{blend}: {}", v["warnings"]);
     }
+}
+
+/// A see-through image placed from a DCS file keeps its spot plate where its page is flattened: its
+/// process plates hold none of the spot ink.
+#[test]
+fn a_flattened_page_keeps_the_spot_plate_of_a_translucent_image() {
+    let mut s = session();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let plate = |name: &str, cmyk: [f32; 4]| InkPlate { name: name.into(), cmyk, data: vec![255] };
+    let plates = vec![plate("Cyan", [0.0; 4]), plate("Red Ink", [0.0, 0.9, 0.8, 0.0])];
+    doc.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap());
+    let image = ImageObject {
+        key: "dcs".into(),
+        width: 1,
+        height: 1,
+        xf: Affine::translate((20.0, 20.0)) * Affine::scale(100.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+    node.opacity = 0.5;
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+    check_composite(&mut s, &[((70, 70), &[("Cyan", 50), ("Red Ink", 50)]), ((160, 160), &[])]);
 }
 
 /// A gradient from one spot ink to another of the same color changes on the plates though it looks

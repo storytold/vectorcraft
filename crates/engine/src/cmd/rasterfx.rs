@@ -45,7 +45,7 @@ mod spots;
 pub(super) use inks::InkPixels;
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
-pub(super) use spots::{FlattenedSpots, blends_inks, coverage};
+pub(super) use spots::{FlattenedSpots, blends_inks, coverage, stops_need_color_mix};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(

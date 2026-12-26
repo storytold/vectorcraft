@@ -5,6 +5,10 @@ use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 
 use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 
+/// The warning for an image whose spot plates don't decode or are more than a DeviceN color space
+/// has inks for.
+const PLATES_IN_PROCESS: &str = "the spot plates of an image that can't be read or don't share a DeviceN color space are written in process colors";
+
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
@@ -283,7 +287,12 @@ impl Exporter<'_> {
             return None;
         }
         let out = self.out.clone();
-        let image = blob.separated()?;
+        let Some(image) = blob.separated() else {
+            if blob.spot_plates().iter().any(|(name, _)| self.doc.swatch(name).is_some_and(|w| w.spot)) {
+                self.warn(PLATES_IN_PROCESS);
+            }
+            return None;
+        };
         let mut kept: Vec<(&vectorcraft_doc::separated::InkPlate, Colorant)> = vec![];
         for plate in image.spots().filter(|p| p.data.iter().any(|v| *v > 0)) {
             if let Some((name, full)) = self.spot_ink(&plate.name) {
@@ -303,7 +312,10 @@ impl Exporter<'_> {
         let inks = inks.as_chunks::<4>().0;
         let process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|px| px[i] > 0)).collect();
         let colorants = process.iter().map(|&i| Colorant::Process(Process::ALL[i])).chain(kept.into_iter().map(|(_, ink)| ink));
-        let device_n = DeviceNSpace::new(colorants)?;
+        let Some(device_n) = DeviceNSpace::new(colorants) else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
         let mut color = Vec::with_capacity(tinted_color_len(device_n.colorants().len(), inks.len())?);
         for (i, px) in inks.iter().enumerate() {
             color.extend(process.iter().map(|&ink| px[ink]).chain(spots.iter().map(|plate| plate[i])));

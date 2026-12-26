@@ -6,6 +6,8 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
 
+use crate::cmd::rasterfx::stops_need_color_mix;
+
 use super::analysis::{draws_image, effects_bounds, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, blends_inks, cmyk_planes, composite, effects, node_path,
@@ -144,7 +146,8 @@ impl SpotInks<'_> {
     }
 
     /// [`Self::solid`] of gradient `g`. The inks of its stops mix evenly from stop to stop, or along
-    /// the curve of a Perceptual gradient ([`Gradient::ink_mixes`]).
+    /// the curve of a Perceptual gradient ([`Gradient::ink_mixes`]). Hue segments use linear ink
+    /// ramps when their colors can be represented that way.
     fn gradient(&mut self, g: &Gradient, cmyk: bool) -> Option<Box<FillPlates>> {
         let inks: Vec<Option<usize>> = g.stops.iter().map(|s| s.swatch.as_deref().and_then(|name| self.index(name))).collect();
         let registered = |s: &GradientStop| s.swatch.as_deref() == Some(REGISTRATION);
@@ -161,8 +164,7 @@ impl SpotInks<'_> {
             g
         };
         let curve = if g.method.is_classic() { None } else { g.ink_mixes() };
-        // The colors around the hue wheel between two colors are no mixes of the stops' inks.
-        let by_plate = g.method.is_classic() || curve.is_some() || g.stops.windows(2).all(|w| w[0].color == w[1].color);
+        let by_plate = g.method.is_classic() || curve.is_some() || !g.stops.windows(2).any(|w| stops_need_color_mix(g.method, &w[0], &w[1]));
         // The `planes` of the stops of `g`, mixed as the inks are.
         let ramp = |g: &Gradient, planes: &dyn Fn(&Color) -> [f32; 3]| {
             let Some(curve) = &curve else { return Ramp::new(g, planes) };
@@ -1447,6 +1449,7 @@ mod ramp_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK};
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientMethod, GradientStop};
     use vectorcraft_doc::{Appearance, NodeId};
 
@@ -1514,27 +1517,40 @@ mod tests {
     #[test]
     fn the_spot_ink_of_a_gradient_follows_its_mix() {
         let red = Color::rgb(0.8, 0.0, 0.4);
-        let mut doc = super::super::Document::new(10.0, 10.0);
-        doc.swatches.push(spot_swatch("Ink", red));
         let (placed, converted) = Default::default();
         let ink = |offset, color, tint| GradientStop { swatch: Some("Ink".into()), tint, ..GradientStop::new(offset, color) };
-        let plates = |method, last: GradientStop| {
+        let plates = |method, first, last: GradientStop| {
+            let mut doc = super::super::Document::new(10.0, 10.0);
+            doc.swatches.push(spot_swatch("Ink", first));
             let mut inks = SpotInks { doc: &doc, placed: &placed, converted: &converted, images: false, names: vec![] };
-            let g = Gradient { method, ..Gradient::new(GradientKind::Linear, vec![ink(0.0, red, 1.0), last]) };
+            let g = Gradient { method, ..Gradient::new(GradientKind::Linear, vec![ink(0.0, first, 1.0), last]) };
             inks.gradient(&g, false).unwrap()
         };
         let paper = GradientStop::new(1.0, Color::WHITE);
         // Halfway in lightness, the mix holds 40.6% of the ink.
         for (method, half) in [(GradientMethod::Classic, 0.5), (GradientMethod::Perceptual, 0.406)] {
-            let got = plates(method, paper.clone());
+            let got = plates(method, red, paper.clone());
             assert!(got.by_plate, "{method:?}");
             for (at, want) in [(0.0, 1.0), (0.5, half), (1.0, 0.0)] {
                 assert!((got.tint(0, Some(at)) - want).abs() < 0.02, "{method:?} at {at}: {}", got.tint(0, Some(at)));
             }
         }
-        assert!(!plates(GradientMethod::HueClockwise, paper).by_plate);
+        let hue = GradientMethod::HueClockwise;
+        assert!(!plates(hue, red, paper.clone()).by_plate);
+        assert!(plates(hue, red, GradientStop { offset: 0.0, ..paper.clone() }).by_plate, "a hard stop");
         let clear = GradientStop { opacity: 0.0, ..ink(1.0, red, 1.0) };
-        assert!(plates(GradientMethod::HueClockwise, clear).by_plate, "one color that fades out");
+        assert!(plates(hue, red, clear).by_plate, "one color that fades out");
+
+        let cms = Arc::new(Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+        cms::with_active(cms, || {
+            for black in [Color::BLACK, Color::gray(1.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)] {
+                let got = plates(hue, black, paper.clone());
+                assert!(got.by_plate, "{black:?}");
+                assert!((got.tint(0, Some(0.5)) - 0.5).abs() < 0.02);
+            }
+            let near_gray = Color::rgb(0.501, 0.5, 0.5);
+            assert!(!plates(hue, near_gray, paper).by_plate, "a near-gray still interpolates saturation");
+        });
     }
 
     /// The swatches of two placed files share a plate when they define the same ink.

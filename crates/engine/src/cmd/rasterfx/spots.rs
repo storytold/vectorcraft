@@ -8,7 +8,8 @@ use std::sync::Arc;
 use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Paint, cms};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, cms};
+use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::inks::{spot_color, visit_node_colors};
 use vectorcraft_doc::placed_document::{MAX_PLACED_READS, ReadDocument};
 use vectorcraft_doc::separated::MAX_PLATES;
@@ -31,15 +32,16 @@ pub(in crate::cmd) enum FlattenedSpots {
     /// They print in process inks: the art has raster effects, which keep none by the document's
     /// settings.
     Process(Spots),
-    /// They print in process inks: the art has effects or blending modes that mix the inks, or too
-    /// many inks.
+    /// They print in process inks: the art has effects, blending modes or gradients around the hue
+    /// wheel that mix the inks, an image whose plates can't be read, or too many inks.
     Mixed,
 }
 
 impl FlattenedSpots {
-    /// The spot inks of `art` in `d` but those of `converted`, which print in process inks.
+    /// The spot inks of `art` in `d`, the spot plates of its images included, but those of
+    /// `converted`, which print in process inks.
     pub(in crate::cmd) fn of(d: &Document, art: &Node, converted: &BTreeSet<String>) -> FlattenedSpots {
-        let mut found = Found::default();
+        let mut found = Found { converted: Some(converted), ..Default::default() };
         if !found.visit(d, art, true) {
             // The visit stopped before it saw all of the art.
             return if paints_spots(d, art, converted) { FlattenedSpots::Mixed } else { FlattenedSpots::None };
@@ -53,13 +55,13 @@ impl FlattenedSpots {
         }
         let look = &d.raster_effects;
         let kept = !found.raster_effects || (look.preserve_spot_colors && look.color_model == RasterColorModel::Document);
-        let spots = Spots { inks, symbols: found.symbols, patterns: found.patterns };
+        let spots = Spots { inks, symbols: found.symbols, patterns: found.patterns, image_plates: true };
         if kept { FlattenedSpots::Kept(spots) } else { FlattenedSpots::Process(spots) }
     }
 }
 
 /// Whether `art` of `d`, or a symbol, pattern, brush or placed document it draws, is painted in a
-/// spot ink but those of `converted`.
+/// spot ink but those of `converted`, or shows an image with a plate of one.
 fn paints_spots(d: &Document, art: &Node, converted: &BTreeSet<String>) -> bool {
     // The files placed in the art, and those placed in them.
     let mut files = vec![];
@@ -99,6 +101,7 @@ impl<'a> Drawn<'a> {
                 return true;
             }
             art.walk(&mut |n| {
+                found = found || plate_inks(self.doc, n).0.iter().any(|ink| !converted.contains(ink));
                 self.definitions(n, &mut waiting);
                 if let NodeKind::PlacedDocument(p) = &n.kind
                     && files.len() < MAX_PLACED_READS
@@ -108,6 +111,9 @@ impl<'a> Drawn<'a> {
                     files.push(read);
                 }
             });
+            if found {
+                return true;
+            }
         }
         false
     }
@@ -150,13 +156,15 @@ pub(in crate::cmd) struct Spots {
     /// The symbols and patterns the art shows, by name.
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    /// Whether images print their own spot plates in these inks, or their composite colors.
+    image_plates: bool,
 }
 
 impl Spots {
     /// The spot inks of `art` in `d`, when its raster effect images keep them: with Preserve Spot
-    /// Colors and the document's color model, for art whose raster effects and blending modes treat
-    /// every ink alike ([`keeps_inks`], [`blends_inks`]). `None` for other art and for art without
-    /// spot inks.
+    /// Colors and the document's color model, for art whose raster effects, blending modes and
+    /// gradients treat every ink alike ([`keeps_inks`], [`blends_inks`], [`Found::mixes_hues`]).
+    /// `None` for other art and for art without spot inks.
     pub fn of(d: &Document, art: &Node) -> Option<Spots> {
         let look = &d.raster_effects;
         if !look.preserve_spot_colors || look.color_model != RasterColorModel::Document {
@@ -165,7 +173,7 @@ impl Spots {
         let mut found = Found::default();
         found.visit(d, art, true).then_some(())?;
         let inks: Vec<String> = found.inks.into_iter().collect();
-        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols: found.symbols, patterns: found.patterns })
+        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols: found.symbols, patterns: found.patterns, image_plates: false })
     }
 
     /// How many images the art's raster effects make at most: each ink's, the process colors' and
@@ -194,21 +202,21 @@ impl Spots {
 
     fn recolored(&self, d: &Document, art: &Node, ink: Option<&str>) -> (Document, Node) {
         let (mut out, mut art) = (d.clone(), art.clone());
-        let mut white = BTreeMap::new();
+        let mut images = BTreeMap::new();
         for s in out.symbols.iter_mut().filter(|s| self.symbols.contains(&s.name)) {
-            self.recolor(d, Arc::make_mut(&mut s.art), ink, &mut white);
+            self.recolor(d, Arc::make_mut(&mut s.art), ink, &mut images);
         }
         for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
-            self.recolor(d, Arc::make_mut(n), ink, &mut white);
+            self.recolor(d, Arc::make_mut(n), ink, &mut images);
         }
-        self.recolor(d, &mut art, ink, &mut white);
-        out.images.extend(white);
+        self.recolor(d, &mut art, ink, &mut images);
+        out.images.extend(images);
         (out, art)
     }
 
     /// Recolor `n` and its members as the plate of spot ink `ink`, or in process colors
-    /// (`None`). `white` takes the images a plate shows in white (no ink), by key.
-    fn recolor(&self, d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<String, ImageBlob>) {
+    /// (`None`). `images` takes the images made for them, by key.
+    fn recolor(&self, d: &Document, n: &mut Node, ink: Option<&str>, images: &mut BTreeMap<String, ImageBlob>) {
         let c = cms::active();
         visit_node_colors(n, &mut |color, swatch, tint, plates| {
             let name = swatch.as_deref();
@@ -226,15 +234,53 @@ impl Spots {
             };
             (*swatch, *tint, *plates) = (None, 1.0, None);
         });
-        if ink.is_some() {
-            uncolor(d, n, white);
+        match ink {
+            Some(ink) => uncolor(d, n, Some(ink).filter(|_| self.image_plates), images),
+            None if self.image_plates => self.leave_plates_out(d, n, images),
+            None => {}
         }
+    }
+
+    /// Leave the plates of these spot inks out of the images of `n` and its members. `images` takes
+    /// the images this makes, by key.
+    fn leave_plates_out(&self, d: &Document, n: &mut Node, images: &mut BTreeMap<String, ImageBlob>) {
+        let colorized = colorized(d, n);
+        if let NodeKind::Image(im) = &mut n.kind
+            && !colorized
+            && let Some(source) = d.image_blob(im)
+        {
+            let key = format!("{}\u{0}process", source.content_key());
+            if let Some(process) = images.get(&key).cloned().or_else(|| self.process_image(d, source)) {
+                images.insert(key.clone(), process);
+                im.key = key;
+                im.pixels = None;
+            }
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.leave_plates_out(d, Arc::make_mut(c), images);
+        }
+    }
+
+    /// Image `blob` of `d` in CMYK without its plates of these spot inks. Its other spot plates are in
+    /// process inks ([`Document::plate_equivalent`]). `None` when it has no such plate.
+    fn process_image(&self, d: &Document, blob: &ImageBlob) -> Option<ImageBlob> {
+        let own = |name: &str| self.inks.iter().any(|ink| ink == name);
+        if !blob.spot_plates().iter().any(|(name, _)| own(name)) {
+            return None;
+        }
+        let image = blob.separated()?;
+        let cms = cms::active();
+        let [c, m, y, k] = cms::PROCESS_PLATES.map(|plate| image.coverage_as(plate, &own, &|p| d.plate_equivalent(p, &cms)));
+        let data = c.iter().zip(&m).zip(y.iter().zip(&k)).flat_map(|((c, m), (y, k))| [*c, *m, *y, *k]).collect();
+        Inks::new(image.width, image.height, data)?.into_cmyk_tiff(None, None)
     }
 }
 
-/// What [`Spots::of`] finds in some art.
+/// What [`Spots::of`] and [`FlattenedSpots::of`] find in some art.
 #[derive(Default)]
-struct Found {
+struct Found<'a> {
+    /// The inks that print in process inks, for art that flattening draws. `None` for raster effects.
+    converted: Option<&'a BTreeSet<String>>,
     inks: BTreeSet<String>,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
@@ -242,9 +288,9 @@ struct Found {
     raster_effects: bool,
 }
 
-impl Found {
-    /// Note the spot inks, symbols and patterns of `n` and what it shows. `false` when its raster
-    /// effects can't be made ink by ink. The members of `n` follow it unless it is not the `top`.
+impl Found<'_> {
+    /// Note the spot inks, symbols and patterns of `n` and what it shows. `false` when it can't be
+    /// drawn ink by ink. The members of `n` follow it unless it is not the `top`.
     fn visit(&mut self, d: &Document, n: &Node, top: bool) -> bool {
         if top {
             // Every color of the art, members included.
@@ -268,15 +314,19 @@ impl Found {
                 NodeKind::PlacedDocument(_) => false,
                 NodeKind::Text(t) => {
                     n.type_path_shape().is_none_or(|frame| self.visit(d, &frame, false))
-                        && t.runs.iter().all(|r| self.paint(d, &r.style.fill) && self.paint(d, &r.style.stroke))
+                        && t.runs.iter().all(|r| {
+                            self.paint(d, &r.style.fill)
+                                && self.paint(d, &r.style.stroke)
+                                && r.inline.as_ref().is_none_or(|a| self.symbol(d, &a.symbol))
+                        })
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
                     e.symbol_overrides
                         .iter()
                         .all(|o| o.blend.is_none_or(blends_inks) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
-                        && (!self.symbols.insert(symbol.clone())
-                            || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &root_shown(&s.art), true)))
+                        && self.symbol(d, symbol)
                 }
+                NodeKind::Image(_) => self.image(d, n),
                 _ => true,
             };
         shown && n.children().is_none_or(|ch| ch.iter().all(|c| self.visit(d, c, false)))
@@ -301,18 +351,63 @@ impl Found {
     }
 
     fn paint(&mut self, d: &Document, p: &Paint) -> bool {
-        let Paint::Pattern { pattern, .. } = p else { return true };
-        !self.patterns.insert(pattern.clone())
-            || d.patterns.iter().find(|p| p.name == *pattern).is_none_or(|p| p.art.iter().all(|n| self.visit(d, n, true)))
+        match p {
+            Paint::Gradient(g) => !self.mixes_hues(d, &g.gradient),
+            Paint::Pattern { pattern, .. } => {
+                !self.patterns.insert(pattern.clone())
+                    || d.patterns.iter().find(|p| p.name == *pattern).is_none_or(|p| p.art.iter().all(|n| self.visit(d, n, true)))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether a hue segment touching a kept spot ink or Registration needs a color mix beyond
+    /// the stop inks. Freeform gradients ignore the interpolation method.
+    fn mixes_hues(&self, d: &Document, g: &Gradient) -> bool {
+        let kept = |name: &str| spot_color(d, name).is_some() && self.converted.is_none_or(|converted| !converted.contains(name));
+        let linked = |s: &GradientStop| s.swatch.as_deref().is_some_and(|name| name == REGISTRATION || kept(name));
+        g.method.is_hue()
+            && g.kind != GradientKind::Freeform
+            && g.stops.windows(2).any(|w| w.iter().any(linked) && stops_need_color_mix(g.method, &w[0], &w[1]))
+    }
+
+    /// Note the resources of symbol `name` and what its art shows, as [`Self::visit`] does.
+    fn symbol(&mut self, d: &Document, name: &str) -> bool {
+        !self.symbols.insert(name.to_owned()) || d.symbols.iter().find(|s| s.name == name).is_none_or(|s| self.visit(d, &root_shown(&s.art), true))
+    }
+
+    /// Note the spot inks of image `n`'s own plates for flattening; `false` when they can't be read,
+    /// but for those of inks that are converted. Raster effects draw such an image in its composite
+    /// colors.
+    fn image(&mut self, d: &Document, n: &Node) -> bool {
+        let Some(converted) = self.converted else { return true };
+        let (inks, read) = plate_inks(d, n);
+        let kept: Vec<String> = inks.into_iter().filter(|ink| !converted.contains(ink)).collect();
+        let readable = read || kept.is_empty();
+        self.inks.extend(kept);
+        readable
     }
 }
 
-/// Is opacity mask art `n` free of the document's symbols, patterns and brushes? Plates recolor
-/// those, which would change the mask.
+/// Whether a non-Classic segment needs a color curve when only linear plate interpolation is available.
+/// Hard stops have no interval to mix, and equal colors stay constant. With a hue method,
+/// exact display grays have zero saturation and interpolate linearly in brightness. Colors
+/// with even a small display RGB spread can still interpolate saturation as well.
+pub(in crate::cmd) fn stops_need_color_mix(method: GradientMethod, a: &GradientStop, b: &GradientStop) -> bool {
+    let display_gray = |color: Color| {
+        let [r, g, b] = color.to_rgb();
+        r == g && g == b && (0.0..=1.0).contains(&r)
+    };
+    a.offset != b.offset && a.color != b.color && !(method.is_hue() && display_gray(a.color) && display_gray(b.color))
+}
+
+/// Is opacity mask art `n` free of the document's symbols, those in text included, patterns and
+/// brushes? Plates recolor those, which would change the mask.
 fn plain(n: &Node) -> bool {
     let mut plain = true;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
         plain &= !matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+            && !matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
             && !vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
             && !n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(l) if l.brush.is_some()));
     });
@@ -343,36 +438,65 @@ fn keeps_inks(e: &Effect) -> bool {
         })
 }
 
-/// Make the shadows, glows and images of `n` and its members leave no ink on a spot plate.
-fn uncolor(d: &Document, n: &mut Node, white: &mut BTreeMap<String, ImageBlob>) {
+/// Does image `n` show its colorize paint in place of its own colors?
+fn colorized(d: &Document, n: &Node) -> bool {
+    n.extras().colorize.as_deref().and_then(Paint::color).is_some()
+        && match &n.kind {
+            NodeKind::Image(im) => d.image_blob(im).is_some_and(ImageBlob::takes_colorize),
+            _ => false,
+        }
+}
+
+/// The spot inks of `d` that image `n` prints with its own spot plates, and whether those plates
+/// can be read; every spot ink it has a plate for when they can't, or when the job is canceled. None
+/// for another object.
+fn plate_inks(d: &Document, n: &Node) -> (Vec<String>, bool) {
+    let NodeKind::Image(im) = &n.kind else { return (vec![], true) };
+    let Some(blob) = d.image_blob(im) else { return (vec![], true) };
+    let mut inks: Vec<String> = blob.spot_plates().into_iter().map(|(name, _)| name).filter(|name| spot_color(d, name).is_some()).collect();
+    if inks.is_empty() || colorized(d, n) {
+        return (vec![], true);
+    }
+    let Ok(Some(image)) = blob.separated_cancellable() else { return (inks, false) };
+    inks.retain(|ink| image.spots().any(|p| p.name == *ink && p.data.iter().any(|v| *v > 0)));
+    (inks, true)
+}
+
+/// Make the shadows, glows and images of `n` and its members leave no ink on a spot plate, except for
+/// an image's own plate of `ink`, which is drawn in gray. Only images with that plate in their
+/// headers have their separations decoded. `images` takes the images this makes, by key.
+fn uncolor(d: &Document, n: &mut Node, ink: Option<&str>, images: &mut BTreeMap<String, ImageBlob>) {
     uncolor_appearance(&mut n.appearance);
     if let NodeKind::Text(t) = &mut n.kind
         && let Some(frame) = &mut t.type_path_paint
     {
         uncolor_appearance(frame);
     }
-    let colorized = n.extras().colorize.as_deref().and_then(Paint::color).is_some()
-        && match &n.kind {
-            NodeKind::Image(im) => d.image_blob(im).is_some_and(ImageBlob::takes_colorize),
-            _ => false,
-        };
+    let colorized = colorized(d, n);
     if let NodeKind::Image(im) = &mut n.kind
         && !colorized
     {
         // Match the renderer's source, including pixels carried by the image itself.
         let source = d.image_blob(im);
-        let key = format!("{}\u{0}white", source.map_or_else(|| im.key.clone(), ImageBlob::content_key));
-        let blank = white.get(&key).cloned().or_else(|| source?.map_rgb(|_| [255; 3]));
+        let key = format!("{}\u{0}plate", source.map_or_else(|| im.key.clone(), ImageBlob::content_key));
+        let plate = images.get(&key).cloned().or_else(|| {
+            let source = source?;
+            let own_ink = ink.filter(|&ink| source.spot_plates().iter().any(|(name, _)| name == ink));
+            match own_ink.and_then(|ink| source.separated().map(|image| (ink, image))) {
+                Some((ink, image)) => image.plate_png(ink, &|_| true, &|p| p.cmyk),
+                None => source.map_rgb(|_| [255; 3]),
+            }
+        });
         // One that is white already, or can't be decoded, stays as it is.
-        if let Some(blank) = blank {
-            white.insert(key.clone(), blank);
+        if let Some(plate) = plate {
+            images.insert(key.clone(), plate);
             im.key = key;
             im.pixels = None;
         }
         n.extras_mut().colorize = None;
     }
     for c in n.children_mut().into_iter().flatten() {
-        uncolor(d, Arc::make_mut(c), white);
+        uncolor(d, Arc::make_mut(c), ink, images);
     }
 }
 

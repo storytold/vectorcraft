@@ -610,6 +610,54 @@ fn a_composite_pdf_keeps_the_spot_plates_of_an_image() {
     }
 }
 
+/// An image with more inks than a DeviceN color space holds is written in its composite colors, with
+/// a warning.
+#[test]
+fn a_composite_pdf_warns_of_an_image_with_too_many_spot_plates() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    for (count, kept) in [(32, true), (33, false)] {
+        let name = |i: usize| format!("Ink {i}");
+        let plates = (0..count).map(|i| InkPlate { name: name(i), cmyk: [0.0, 0.6, 1.0, 0.0], data: vec![128, 0] }).collect();
+        let mut d = image_doc(ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap(), 2, 1);
+        let paint = Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0));
+        d.swatches.extend((0..count).map(|i| Swatch { name: name(i), paint: paint.clone(), global: true, spot: true }));
+        let out = export_with_report(&d, &opts(json!({}))).unwrap();
+        assert_eq!(device_n_images(&out.bytes).len(), usize::from(kept), "{count} spot plates");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("share a DeviceN color space")), !kept, "{count} spot plates: {:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_composite_pdf_warns_of_unreadable_image_plates_with_a_spot_swatch() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: vec![128, 0] };
+    let separated = Separated::new(2, 1, vec![plate]).unwrap();
+    let mut blob = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+    let bytes = Arc::make_mut(&mut blob.bytes);
+    // Follow the native-endian TIFF directories to the plate's single strip and damage its Deflate stream.
+    let u16_at = |b: &[u8], at: usize| u16::from_ne_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |b: &[u8], at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let composite = u32_at(bytes, 4);
+    let plate = u32_at(bytes, composite + 2 + 12 * u16_at(bytes, composite));
+    let strip = (0..u16_at(bytes, plate)).map(|i| plate + 2 + 12 * i).find(|&at| u16_at(bytes, at) == 273).unwrap();
+    let offset = u32_at(bytes, strip + 8);
+    bytes[offset..offset + 2].fill(0);
+    assert_eq!(blob.spot_plates(), [(String::from("Ink"), [0.0, 0.6, 1.0, 0.0])]);
+    assert!(blob.separated().is_none());
+    assert_eq!(blob.cmyk().unwrap().data, separated.composite().data);
+
+    let mut d = image_doc(blob, 2, 1);
+    let warns = |d: &Document| {
+        let out = export_with_report(d, &opts(json!({}))).unwrap();
+        out.warnings
+            .iter()
+            .any(|w| w == "the spot plates of an image that can't be read or don't share a DeviceN color space are written in process colors")
+    };
+    assert!(!warns(&d));
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    assert!(warns(&d));
+}
+
 /// An image placed from a DCS file prints each of its plates on its own ink: a spot plate on its
 /// spot ink's plate, or as its process equivalent when spots print as process. Its composite, the
 /// CMYK samples every other reader sees, never prints on a separation.
