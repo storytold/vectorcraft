@@ -2423,7 +2423,18 @@ fn crop_marks_on_an_unpainted_type_frame_leave_the_exported_region_as_it_is() {
     look.effects.push(fx(crate::marks::CROP_MARKS, json!({})));
     text.type_path_paint = Some(Box::new(look));
     let text = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
-    for (what, clip) in [("clip group", clip_group(2, text.clone())), ("plain group", Node::group(NodeId(2), vec![Arc::new(text)]))] {
+    let moved = |mut group: Node| {
+        group.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+        group
+    };
+    let (nested, plain) = (clip_group(2, text.clone()), Node::group(NodeId(2), vec![Arc::new(text)]));
+    let clips = [
+        ("moved clip group", moved(nested.clone())),
+        ("moved plain group", moved(plain.clone())),
+        ("clip group", nested),
+        ("plain group", plain),
+    ];
+    for (what, clip) in clips {
         let canvas = bounds(&clip);
         let mut doc = Document::new(200.0, 200.0);
         let layer = doc.layers[0].id;

@@ -623,6 +623,28 @@ fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node
     Some(art)
 }
 
+/// `n` with the type in it that has a frame only Crop Marks draw without that frame, whose marks add
+/// nothing to a clipping region. `None` when it holds no such type.
+fn without_marked_frames(n: &Node) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        n.type_path_shape().filter(|frame| crate::has_crop_marks(frame) && !frame.appearance.items.iter().any(crate::paints))?;
+        let mut text = n.clone();
+        if let NodeKind::Text(t) = &mut text.kind {
+            t.type_path_paint = None;
+        }
+        return Some(text);
+    }
+    let mut out: Option<Node> = None;
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        if let Some(plain) = without_marked_frames(c)
+            && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = std::sync::Arc::new(plain);
+        }
+    }
+    out
+}
+
 /// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
@@ -761,6 +783,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
         return m;
     }
     let cur = m.as_ref().unwrap_or(n);
+    let unmarked = without_marked_frames(cur);
+    let cur = unmarked.as_ref().unwrap_or(cur);
     // Strokes do not clip: an envelope in it clips by its paths.
     let _paths = crate::reshape::PathShapes::enter();
     // A group's or layer's effects reshape each of its members (a clip group's its clipping
