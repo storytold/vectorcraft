@@ -2927,7 +2927,8 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     }
     #[cfg(test)]
     CLIPS_EVALUATED.with(|c| c.set(c.get() + 1));
-    let region = f(clip).map(Rc::new);
+    // The region is kept, so it is whole also where the room for copies is limited.
+    let region = crate::live::without_copy_room(|| f(clip)).map(Rc::new);
     let elements = region.as_deref().and_then(Option::as_ref).map_or(0, |(bp, _)| bp.elements().len());
     let size = elements.saturating_add(art_size(std::slice::from_ref(clip)));
     if size <= LIVE_KEPT_SIZE {
