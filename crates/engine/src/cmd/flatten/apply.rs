@@ -7,7 +7,7 @@ use vectorcraft_doc::open_fills::OpenFill;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
-use super::super::textwrap_results::{carry_wrap, holds_objects, is_wrap_object, pieces_keep, shared_by_wrap_objects, wrapped_units};
+use super::super::textwrap_results::{carry_wrap, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
 use super::analysis::{
     Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path,
     clips_nothing_shown, clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
@@ -2525,7 +2525,7 @@ pub(crate) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
         d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })).map(|l| l.id).collect();
     let mut changed = 0;
     for id in layers {
-        changed += crate::cmd::expand::expand_transparent_image_patterns(&mut d, id, keys, &colorize)?;
+        changed += on_copy(|| crate::cmd::expand::expand_transparent_image_patterns(&mut d, id, keys, &colorize))?;
     }
     Ok((changed > 0).then_some(d))
 }

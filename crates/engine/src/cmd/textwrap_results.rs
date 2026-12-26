@@ -1,17 +1,73 @@
 //! The text wrap options of art that takes the place of several objects.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
+use super::Result;
 use super::textwrap::WrapRefreshBudget;
 
 /// The warning of a command whose art goes without the text wrap options of its sources because of
-/// a limit on the work of wrapping type around it: [`pieces_keep`] or [`drop_costly_wraps`].
+/// a limit on the work of wrapping type around it: the outline limit of [`Node::take_text_wrap`],
+/// [`pieces_keep`] or [`drop_costly_wraps`].
 pub(super) const WRAPS_DROPPED: &str =
     "Text Wrap: wrapping text around the new art would take too much work, so text wrap options were removed from it";
+
+thread_local! {
+    /// Whether [`note_dropped`] was called with `true` in the running [`with_dropped`].
+    static DROPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Note for [`with_dropped`] that art put in the document goes without its source's text wrap
+/// options when `dropped`, what [`Node::take_text_wrap`] returned for it.
+pub(super) fn note_dropped(dropped: bool) {
+    DROPPED.set(DROPPED.get() || dropped);
+}
+
+/// What `run` returns, and whether it noted a loss of text wrap options ([`note_dropped`]). A loss
+/// also counts for a `with_dropped` around this one. When `run` fails, its edit is undone and its
+/// losses do not count.
+pub(super) fn with_dropped<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    let outer = DROPPED.replace(false);
+    let out = run();
+    let dropped = DROPPED.replace(outer);
+    let out = out?;
+    note_dropped(dropped);
+    Ok((out, dropped))
+}
+
+/// What `run` returns. `run` changes a copy of the document, so the losses it notes
+/// ([`note_dropped`]) do not count.
+pub(super) fn on_copy<T>(run: impl FnOnce() -> T) -> T {
+    let outer = DROPPED.get();
+    let out = run();
+    DROPPED.set(outer);
+    out
+}
+
+/// Append a warning to the joined text and the list of individual warnings.
+pub(super) fn append_warning(reply: &mut Value, warning: &str) {
+    reply["warning"] = match reply["warning"].as_str() {
+        Some(before) if !before.is_empty() => json!(format!("{before}; {warning}")),
+        _ => json!(warning),
+    };
+    if let Some(details) = reply["warningDetails"].as_array_mut() {
+        details.push(json!(warning));
+    } else {
+        reply["warningDetails"] = json!([warning]);
+    }
+}
+
+/// Append [`WRAPS_DROPPED`] to both warning fields when `dropped` and it is absent from `warningDetails`.
+pub(super) fn warn_dropped(reply: &mut Value, dropped: bool) {
+    if dropped && !reply["warningDetails"].as_array().is_some_and(|details| details.iter().any(|detail| detail == WRAPS_DROPPED)) {
+        append_warning(reply, WRAPS_DROPPED);
+    }
+}
 
 /// Whether type looks for wrap objects inside `n`: only groups and layers hold any.
 pub(super) fn holds_objects(n: &Node) -> bool {
@@ -196,7 +252,10 @@ mod tests {
     use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, wrap_outline_units};
     use vectorcraft_doc::{Document, Node, NodeKind, TextWrap};
 
-    use super::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep, shared_by_all, shared_by_wrap_objects, wraps_whole};
+    use super::{
+        WRAPS_DROPPED, drop_costly_wraps, note_dropped, on_copy, pieces_keep, shared_by_all, shared_by_wrap_objects, warn_dropped, with_dropped,
+        wraps_whole,
+    };
     use crate::cmd::textwrap::FitLimit;
     use crate::{NodeId, Session};
 
@@ -767,6 +826,290 @@ mod tests {
                 let outlined = node(&s, id.as_u64().unwrap());
                 assert_eq!(outlined.extras().wrap, (wrapped && kept).then_some(NEAR));
                 assert_eq!(wrap_outline_units(&outlined) <= MAX_TAKEN_WRAP, kept);
+            }
+        }
+    }
+
+    /// One path of `count` triangles 4 pt wide, apart from each other.
+    fn triangles(count: usize) -> craft_geom::PathData {
+        let triangle = |i: usize| {
+            let (x, y) = ((i % 100) as f64 * 5.0, (i / 100) as f64 * 5.0);
+            let corners = [(0.0, 0.0), (4.0, 0.0), (2.0, 4.0)].map(|(dx, dy)| craft_geom::Point::new(x + dx, y + dy));
+            craft_geom::SubPath::polyline(&corners, true)
+        };
+        craft_geom::PathData::new((0..count).map(triangle).collect())
+    }
+
+    /// [`triangles`] filled with black.
+    fn filled(d: &mut Document, count: usize) -> Node {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        Node::path(d.alloc_id(), triangles(count), vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0))
+    }
+
+    /// `count` lines 100 pt long in one path, stroked with black. An outline of it has at least five
+    /// anchors and subpaths for each line, and the lines themselves have none for type to wrap around.
+    fn stroked(d: &mut Document, count: usize) -> Node {
+        let line = |i: usize| {
+            let y = i as f64 * 3.0;
+            craft_geom::SubPath::polyline(&[craft_geom::Point::new(0.0, y), craft_geom::Point::new(100.0, y)], false)
+        };
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, black, 1.0);
+        Node::path(d.alloc_id(), craft_geom::PathData::new((0..count).map(line).collect()), look)
+    }
+
+    /// [`filled`] with four fills, which expand into four paths.
+    fn four_fills(d: &mut Document, count: usize) -> Node {
+        let mut n = filled(d, count);
+        let fill = n.appearance.items[0].clone();
+        n.appearance.items = vec![fill; 4];
+        n
+    }
+
+    /// A new document with the objects `make` gives, each with the options [`NEAR`], and their ids.
+    /// They are selected.
+    fn wrapped(make: impl FnOnce(&mut Document) -> Vec<Node>) -> (Session, Vec<u64>) {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        let ids = s
+            .edit("Add", |d, sel| {
+                let layer = d.default_layer();
+                let mut ids = vec![];
+                for mut n in make(d) {
+                    n.extras_mut().wrap = Some(NEAR);
+                    ids.push(d.insert(layer, 0, n)?);
+                }
+                sel.set(ids.iter().copied());
+                Ok(ids)
+            })
+            .unwrap();
+        (s, ids.iter().map(|id| id.0).collect())
+    }
+
+    /// The options of each object directly in the layer of `s`.
+    fn top_wraps(s: &Session) -> Vec<Option<TextWrap>> {
+        s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.extras().wrap).collect()
+    }
+
+    /// Outline Stroke, Expand, Expand Appearance and Delete Brush with Expand Strokes warn once when
+    /// the outlines of both selected objects are past the limit, and neither has the options.
+    /// Within the limit both keep them, without a warning.
+    #[test]
+    fn expanded_strokes_and_fills_past_the_outline_limit_warn_once() {
+        type Make = fn(&mut Document, usize) -> Node;
+        let oval = "10 pt. Oval";
+        let cases: [(&str, Value, Make, usize); 4] = [
+            ("object.path.outlineStroke", json!({}), stroked, 4500),
+            ("object.expand", json!({"object": false, "fill": false}), stroked, 4500),
+            ("effect.expandAppearance", json!({}), four_fills, 1300),
+            ("brush.delete", json!({"name": oval, "expandStrokes": true}), four_fills, 1300),
+        ];
+        for (command, params, art, past) in cases {
+            for (count, kept) in [(10, true), (past, false)] {
+                let (mut s, ids) = wrapped(|d| [(); 2].map(|()| art(d, count)).into());
+                if command == "brush.delete" {
+                    run(&mut s, "brush.apply", json!({"name": oval, "ids": ids}));
+                }
+                let made = run(&mut s, command, params.clone());
+                assert_eq!(top_wraps(&s), [kept.then_some(NEAR); 2], "{command} {count}");
+                assert_warns(&made, !kept, &format!("{command} {count}"));
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_overlap_clipping_path_keeps_wrap_within_the_outline_limit() {
+        let count = 10;
+        let past = MAX_TAKEN_WRAP / (4 * count);
+        for (nested, (copies, kept)) in [false, true].into_iter().flat_map(|nested| [(1, true), (past, false)].map(|case| (nested, case))) {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let wrapped = s
+                .edit("Add", |d, sel| {
+                    let triangles = filled(d, count);
+                    let bounds = craft_geom::Rect::new(-1.0, -1.0, 50.0, 5.0);
+                    let rectangle = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(bounds), Default::default());
+                    let mut clip = Node::group(d.alloc_id(), vec![triangles.into(), rectangle.into()]);
+                    clip.extras_mut().clip_intersect = true;
+                    clip.extras_mut().wrap = Some(NEAR);
+                    clip.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "distort.transform".into(),
+                        params: json!({"moveV": 10, "copies": copies}),
+                        visible: true,
+                    });
+                    let wrapped = clip.id.0;
+                    if nested {
+                        let content = filled(d, 1);
+                        clip = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                        clip.set_clips(true);
+                    }
+                    let content = filled(d, 1);
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+                    group.set_clips(true);
+                    let id = d.insert(d.default_layer(), 0, group)?;
+                    sel.set([id]);
+                    Ok(wrapped)
+                })
+                .unwrap();
+            let made = run(&mut s, "effect.expandAppearance", json!({}));
+            let clip = node(&s, wrapped);
+            let case = format!("nested={nested}, {copies} copies");
+            assert!(clip.path_data().is_some(), "{case}");
+            assert_eq!(wrap_outline_units(&clip) <= MAX_TAKEN_WRAP, kept, "{case}");
+            assert_eq!(clip.extras().wrap, kept.then_some(NEAR), "{case}");
+            assert_warns(&made, !kept, &case);
+        }
+    }
+
+    /// Break Link, Delete Symbol and Expand warn once when the art of both instances is past the
+    /// limit. An instance deleted with its symbol loses no options, so there is no warning for it.
+    #[test]
+    fn symbol_art_past_the_outline_limit_warns_once() {
+        for (command, params, placed) in [
+            ("symbol.breakLink", json!({}), true),
+            ("symbol.delete", json!({"name": "Big"}), true),
+            ("symbol.delete", json!({"name": "Big", "expandInstances": false}), false),
+            ("object.expand", json!({"fill": false, "stroke": false}), true),
+        ] {
+            for (count, kept) in [(10, true), (MAX_TAKEN_WRAP / 4 + 1, false)] {
+                let (mut s, _) = wrapped(|d| {
+                    let art = filled(d, count);
+                    vec![instance_of(d, art), instance(d)]
+                });
+                let made = run(&mut s, command, params.clone());
+                let expected = if placed { vec![kept.then_some(NEAR); 2] } else { vec![] };
+                assert_eq!(top_wraps(&s), expected, "{command} {params} {count}");
+                assert_warns(&made, placed && !kept, &format!("{command} {params} {count}"));
+            }
+        }
+    }
+
+    /// An instance of a new symbol named Big of `art`.
+    fn instance_of(d: &mut Document, art: Node) -> Node {
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Big".into(), dynamic: false, art: std::sync::Arc::new(art) });
+        instance(d)
+    }
+
+    /// An instance of the symbol named Big.
+    fn instance(d: &mut Document) -> Node {
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Big".into(), xf: craft_geom::Affine::IDENTITY })
+    }
+
+    /// Expand Repeat makes art of each copy of an instance with a sampled color, and so does Flatten
+    /// Transparency before it outlines type in the Repeat. Either warns once when the art is past the
+    /// limit, and the copies keep the options within it.
+    #[test]
+    fn repeated_symbol_art_past_the_outline_limit_warns_once() {
+        for command in ["object.repeat.expand", "object.flattenTransparency"] {
+            for (count, kept) in [(10, true), (MAX_TAKEN_WRAP / 4 + 1, false)] {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let text = run(&mut s, "text.create", json!({"x": 0, "y": 590, "text": "a", "size": 12}))["id"].as_u64().unwrap();
+                let repeat = s
+                    .edit("Add", |d, sel| {
+                        let text = d.remove(NodeId(text))?;
+                        let art = filled(d, count);
+                        let mut sampled = instance_of(d, art);
+                        sampled.extras_mut().wrap = Some(NEAR);
+                        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+                        sampled.extras_mut().repeater_color = Some(Box::new(black));
+                        let spec = vectorcraft_doc::RepeatSpec::grid(vec![std::sync::Arc::new(sampled), text], 5.0, 5.0);
+                        let layer = d.default_layer();
+                        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                        let id = d.insert(layer, 0, repeat)?;
+                        sel.set([id]);
+                        Ok(id.0)
+                    })
+                    .unwrap();
+                let params = if command == "object.repeat.expand" { json!({}) } else { json!({"ids": [repeat], "textToOutlines": true}) };
+                let made = run(&mut s, command, params);
+                let mut kept_by = 0;
+                s.doc().unwrap().doc.layers[0].walk(&mut |n| kept_by += usize::from(n.extras().wrap == Some(NEAR)));
+                assert_eq!(kept_by, if kept { 9 } else { 0 }, "{command} {count}");
+                assert_warns(&made, !kept, &format!("{command} {count}"));
+            }
+        }
+    }
+
+    /// Create Outlines warns once when the outlines of the type are past the limit.
+    #[test]
+    fn outlined_type_past_the_outline_limit_warns_once() {
+        for (rows, kept) in [(1, true), (75, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let text = json!({"x": 0, "y": 20, "text": format!("{}\n", "word ".repeat(20)).repeat(rows), "size": 12});
+            let ids = [(); 2].map(|()| run(&mut s, "text.create", text.clone())["id"].as_u64().unwrap());
+            s.edit("Wrap", |d, sel| {
+                for id in ids.map(NodeId) {
+                    d.node_mut(id).unwrap().extras_mut().wrap = Some(NEAR);
+                }
+                sel.set(ids.map(NodeId));
+                Ok(())
+            })
+            .unwrap();
+            let made = run(&mut s, "type.createOutlines", json!({}));
+            assert_eq!(top_wraps(&s), [kept.then_some(NEAR); 2], "{rows} rows");
+            assert_warns(&made, !kept, &format!("{rows} rows"));
+        }
+    }
+
+    /// Rasterize with a clipping mask warns when the mask, the outline of art with a Zig Zag effect, is
+    /// past the limit.
+    #[test]
+    fn a_rasterized_clipping_mask_past_the_outline_limit_warns() {
+        for (count, kept) in [(10, true), (2000, false)] {
+            let (mut s, _) = wrapped(|d| {
+                let mut n = filled(d, count);
+                let params = json!({"size": 0.2, "ridges": 3, "points": "corner"});
+                n.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.zigZag".into(), params, visible: true }];
+                vec![n]
+            });
+            let made = run(&mut s, "object.rasterize", json!({"ppi": 72, "clippingMask": true}));
+            assert_eq!(top_wraps(&s), [kept.then_some(NEAR)], "{count}");
+            assert_warns(&made, !kept, &format!("{count}"));
+        }
+    }
+
+    /// Losses count once however they nest, and do not count from a failed run or a copy.
+    #[test]
+    fn losses_count_from_the_runs_that_change_the_document() {
+        let noted = |dropped| {
+            move || {
+                note_dropped(dropped);
+                Ok(())
+            }
+        };
+        let failed = || {
+            note_dropped(true);
+            Err::<(), _>(crate::EngineError::Other("undone".into()))
+        };
+        assert!(!with_dropped(noted(false)).unwrap().1);
+        assert!(with_dropped(noted(true)).unwrap().1);
+        assert!(with_dropped(|| with_dropped(noted(true))).unwrap().1, "the outer run has the loss of the inner one");
+        let after_failure = with_dropped(|| {
+            assert!(with_dropped(failed).is_err());
+            Ok(())
+        });
+        assert!(!after_failure.unwrap().1);
+        assert!(!with_dropped(|| on_copy(noted(true))).unwrap().1);
+
+        let appended = format!("First; {WRAPS_DROPPED}");
+        let prepended = format!("{WRAPS_DROPPED}; First");
+        for (before, after, details) in [
+            (json!({}), WRAPS_DROPPED, vec![WRAPS_DROPPED]),
+            (json!({"warning": "First", "warningDetails": ["First"]}), appended.as_str(), vec!["First", WRAPS_DROPPED]),
+            (
+                json!({"warning": prepended, "warningDetails": [WRAPS_DROPPED, "First"]}),
+                prepended.as_str(),
+                vec![WRAPS_DROPPED, "First"],
+            ),
+        ] {
+            let mut reply = before.clone();
+            warn_dropped(&mut reply, false);
+            assert_eq!(reply, before);
+            for _ in 0..2 {
+                warn_dropped(&mut reply, true);
+                assert_eq!(reply, json!({"warning": after, "warningDetails": details}));
             }
         }
     }

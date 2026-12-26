@@ -3,12 +3,14 @@ use std::collections::HashMap;
 use vectorcraft_color::Swatch;
 use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
 use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_outline_units};
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
 
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
     Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
 };
+use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped};
 
 #[cfg(test)]
 thread_local! {
@@ -1893,7 +1895,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     if stop.as_ref().is_some_and(|i| i.is_set()) {
         return Err(EngineError::Cancelled);
     }
-    let id = s.edit(label, |d, sel| {
+    let (id, wrap_dropped) = s.edit(label, |d, sel| {
         let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
         let mut image = if is_trace_group(&src) {
             src.children()
@@ -2008,12 +2010,15 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         // A tracing too large for the text wrap leaves it on the hidden image, for Release to give
         // back and for a smaller tracing of it to take.
         let wrapped = if src.extras().wrap.is_some() { &src } else { &image };
-        g.take_text_wrap(wrapped);
+        // Tracing again a tracing that is already without the options removes none of them.
+        let had_wrap = expand || src.extras().wrap.is_some();
+        let wrap_dropped = g.take_text_wrap(wrapped) && had_wrap;
         if !expand
             && g.extras().wrap.is_none()
             && let Some(hidden) = g.children_mut().and_then(|c| c.first_mut())
         {
-            Arc::make_mut(hidden).take_text_wrap(wrapped);
+            // An image's outline is within the limit.
+            let _ = Arc::make_mut(hidden).take_text_wrap(wrapped);
         }
         // Tracing again keeps the tracing's note, tags and URL, including when expanding.
         // Without expansion, it also keeps the tracing's other object settings.
@@ -2054,8 +2059,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         d.remove(target)?;
         d.insert(par, idx, g)?;
         sel.set([gid]);
-        Ok(gid)
+        Ok((gid, wrap_dropped))
     })?;
+    if wrap_dropped {
+        warnings.push(WRAPS_DROPPED.into());
+    }
     if exceeded_ink_cap && !converted.borrow().is_empty() {
         let mut limit = ink_cap.to_string();
         for at in (1..limit.len()).rev().skip(2).step_by(3) {
@@ -2199,7 +2207,8 @@ pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
             let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
             let mut img = (**n.children().and_then(|c| c.first()).ok_or(EngineError::NoNode(*g))?).clone();
             img.visible = true;
-            img.take_text_wrap(&n);
+            // An image's outline is within the limit.
+            let _ = img.take_text_wrap(&n);
             out.push(img.id);
             released.put(d, *g, vec![img])?;
         }
@@ -2225,14 +2234,19 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, LIVE_PATHFINDER_BY_COLOR));
         }
     }
-    s.edit("Expand Image Trace", |d, sel| {
+    let wrap_dropped = s.edit("Expand Image Trace", |d, sel| {
+        let mut wrap_dropped = false;
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
             n.name = None;
             n.extras_mut().trace = None;
+            let has_wrap = n.extras().wrap.is_some();
             if let Some(ch) = n.children_mut() {
+                let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
                 let source = ch.first().map(|c| c.id);
                 ch.retain(|c| Some(c.id) != source);
+                // Warn when only the source holds wrap options and the traced outline alone exceeds the limit.
+                wrap_dropped |= !has_wrap && source_has_wrap && wrap_outline_units(n) > MAX_TAKEN_WRAP;
             }
             if by_color {
                 let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
@@ -2245,9 +2259,11 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         sel.set(targets.iter().copied());
-        Ok(())
+        Ok(wrap_dropped)
     })?;
-    Ok(json!({ "ids": ids_json(&targets) }))
+    let mut reply = json!({ "ids": ids_json(&targets) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -3040,6 +3056,59 @@ mod cmyk_tests {
         assert!(warnings.iter().all(|w| returned.contains(&json!(w))), "the handed-in trace returns its decode warning: {made}");
         let retraced = s.execute("imageTrace.make", &json!({})).unwrap();
         assert!(warnings.iter().all(|w| retraced["warnings"].as_array().unwrap().contains(&json!(w))), "{retraced}");
+    }
+
+    /// Making or expanding a tracing warns when its outline exceeds the limit and only the source
+    /// image holds the text wrap options.
+    #[test]
+    fn a_tracing_past_the_outline_limit_warns_about_its_text_wrap() {
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+        for past in [false, true] {
+            for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+                let mut s = session(true);
+                let id = place(&mut s, three_inks(), 40, 20);
+                s.edit("Wrap", |d, _| {
+                    d.node_mut(id).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+                    Ok(())
+                })
+                .unwrap();
+                let prepared = prepare(&s, command, &params).unwrap();
+                let mut traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+                if past {
+                    let path = traced.res.paths[0].clone();
+                    let copies = vectorcraft_doc::text::MAX_TAKEN_WRAP / path.path.anchor_count() + 1;
+                    traced.res.paths = vec![path; copies];
+                    traced.res.parents.clear();
+                }
+                traced.hand_in(&mut s);
+                let made = s.execute(command, &params).unwrap();
+                let warned = made["warnings"].as_array().unwrap().iter().filter(|w| *w == WRAPS_DROPPED).count();
+                assert_eq!(warned, usize::from(past), "{command} {past}: {made}");
+                let wrap = |s: &Session| s.doc().unwrap().doc.node(NodeId(made["id"].as_u64().unwrap())).unwrap().extras().wrap;
+                assert_eq!(wrap(&s).is_none(), past, "{command} {past}");
+                if command == "imageTrace.make" {
+                    let expanded = s.execute("imageTrace.expand", &json!({})).unwrap();
+                    assert_eq!(expanded.get("warning").and_then(Value::as_str), past.then_some(WRAPS_DROPPED), "{past}");
+                    assert_eq!(wrap(&s).is_none(), past, "{past}: expanded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_a_small_tracing_with_wrap_on_its_source_does_not_warn() {
+        let mut s = session(true);
+        let source = place(&mut s, three_inks(), 40, 20);
+        let params = json!({"params": {"mode": "color", "palette": "limited", "colors": 3, "method": "overlapping"}});
+        let made = s.execute("imageTrace.make", &params).unwrap();
+        let trace = made["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [source.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(d.node(source).unwrap().extras().wrap.is_some());
+        assert!(d.node(NodeId(trace)).unwrap().extras().wrap.is_none());
+
+        let expanded = s.execute("imageTrace.expand", &json!({"ids": [trace]})).unwrap();
+        assert!(expanded.get("warning").is_none(), "{expanded}");
     }
 
     /// If CMYK inks cannot be read, library matching and expanded paints use decoded RGB keys,

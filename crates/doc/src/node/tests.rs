@@ -1710,17 +1710,17 @@ fn a_replacement_takes_the_text_wrap_of_its_source() {
     let mut path = square(10);
     let mut group = Node::group(NodeId(11), vec![]);
     let mut plain = art();
-    plain.take_text_wrap(&path);
+    assert!(!plain.take_text_wrap(&path));
     assert_eq!(text_wraps(&plain), [(3, own)], "the path has no text wrap");
 
     for n in [&mut path, &mut group] {
         n.extras_mut().wrap = Some(wrap);
     }
     let mut parts = art();
-    parts.take_text_wrap(&path);
+    assert!(!parts.take_text_wrap(&path));
     assert_eq!(text_wraps(&parts), [(1, wrap)]);
     let mut members = art();
-    members.take_text_wrap(&group);
+    assert!(!members.take_text_wrap(&group));
     assert_eq!(text_wraps(&members), [(1, wrap), (3, own)]);
 }
 
@@ -1745,7 +1745,7 @@ fn symbol_art_with_wrap_objects_inside_keeps_them_in_place_of_the_instances() {
     for (part, wrap, expected) in cases {
         let mut art = Node::group(NodeId(1), vec![Arc::new(part)]);
         art.extras_mut().wrap = wrap;
-        art.take_text_wrap(&instance);
+        assert!(!art.take_text_wrap(&instance), "the art has {wrap:?}");
         assert_eq!(text_wraps(&art), expected, "the art has {wrap:?}");
     }
 }
@@ -1780,7 +1780,7 @@ fn art_with_a_large_outline_takes_no_text_wrap() {
         let parts = n.children_mut().unwrap();
         parts[0] = copy.clone();
         parts[count - 1] = copy.clone();
-        n.take_text_wrap(from);
+        assert_eq!(n.take_text_wrap(from), count > most);
         text_wraps(&n).into_iter().map(|(id, _)| id).collect::<Vec<_>>()
     };
     assert_eq!(wrapped(most, &source), [1]);

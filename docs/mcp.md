@@ -22991,7 +22991,13 @@ or inner glow, for example), on the instance or on its active fill or stroke, ma
 with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
 whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
 a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
-hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. When
+one or more objects lose their options to this limit, the result has a warning, once: "Text Wrap: wrapping text around
+the new art would take too much work, so text wrap options were removed from it". `imageTrace.make` and
+`imageTrace.makeAndExpand` list it in `warnings`, and `type.createOutlines`, `object.path.outlineStroke`,
+`object.expand`, `effect.expandAppearance`, `symbol.breakLink`, `symbol.delete`, `object.repeat.expand`,
+`brush.delete`, `object.rasterize`, `imageTrace.expand` and `object.flattenTransparency` have it in `warning` and list
+it apart from their other warnings in `warningDetails`. On an
 Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
 or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
 object and leaves those of the image. These rules are VectorCraft's own.
@@ -23011,8 +23017,7 @@ the shapes, on all of the shapes, or on one of them when it clips to where they 
 options when all of the visible art that it clips has them. The limit of 20,000 above holds for these groups too. The
 groups also have no options when the area type below them is so much that wrapping it would be past the limit of an edit, 2,000,000 anchors, subpaths and
 members copied. The paths without paint are then left out too. When a mosaic, halftone or flattened group has no options
-because of one of these limits, the result has the `warning` "Text Wrap: wrapping text around the new art would take too
-much work, so text wrap options were removed from it", also listed in `warningDetails`.
+because of one of these limits, the result has the same text in `warning`, also listed in `warningDetails`.
 A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
 mosaic or flattened group of several pieces with more than 800 anchors and subpaths. All the groups that one type object
 wraps around share the work of joining their pieces, so next to others a smaller group can count by its bounding box, or

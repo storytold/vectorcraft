@@ -20,6 +20,7 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback,
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
 use super::oncanvas::holding;
+use super::textwrap_results::{note_dropped, warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_or, switch_or, text_param,
@@ -142,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim, or an outline lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: with lost options, the same warnings as separate strings}",
             has_selection,
             outline_stroke
         ),
@@ -2855,7 +2856,8 @@ pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_bru
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it),
-/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]).
+/// which takes the leaf's text wrap options ([`Node::take_text_wrap`]), or notes their loss
+/// ([`note_dropped`]).
 /// Returns the id now standing for `root` and how many leaves changed, or the first error.
 /// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
 pub(crate) fn replace_leaves(
@@ -2869,7 +2871,7 @@ pub(crate) fn replace_leaves(
     let (mut replacement, mut changed) = (root, 0);
     for l in lv {
         let Some(mut new) = f(d, &l)? else { continue };
-        new.take_text_wrap(&l);
+        note_dropped(new.take_text_wrap(&l));
         let nid = new.id;
         let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
@@ -2893,19 +2895,27 @@ fn outline_stroke(s: &mut Session, p: &Value) -> Result<Value> {
 /// Replace the selected strokes with filled outlines using the current trimming setting.
 fn outline_selection(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let ids = s.edit("Outline Stroke", |d, sel| {
+    let (ids, wrap_dropped) = with_dropped(|| outline_roots(s, &roots))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// Replace the strokes of `roots` with filled outlines in one undo step, and select the results.
+fn outline_roots(s: &mut Session, roots: &[NodeId]) -> Result<Vec<NodeId>> {
+    s.edit("Outline Stroke", |d, sel| {
         let before = d.clone();
         // Outlining the strokes in a graph does not move or scale its plot at the next redraw.
-        let graphs = super::graph::graphs_holding(d, &roots);
+        let graphs = super::graph::graphs_holding(d, roots);
         // A dimension selected with the art it measures keeps its own lines: it is out of the
         // document while the art is outlined.
-        let lifted = super::dimension::lift(d, &roots);
+        let lifted = super::dimension::lift(d, roots);
         let kept = !lifted.is_empty();
-        let ended = super::dimension::end_links(d, &roots);
+        let ended = super::dimension::end_links(d, roots);
         let brushes = vectorcraft_brush::library(d);
         let mut new_sel = vec![];
         let mut changed = 0;
-        for root in &roots {
+        for root in roots {
             let (id, n) = outline_strokes_under(d, &brushes, *root)?;
             new_sel.push(id);
             changed += n;
@@ -2919,8 +2929,7 @@ fn outline_selection(s: &mut Session) -> Result<Value> {
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());
         Ok(new_sel)
-    })?;
-    Ok(ids_json(&ids))
+    })
 }
 
 // ---------- Simplify / Add Anchor Points ----------

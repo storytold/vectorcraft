@@ -799,7 +799,7 @@ impl Scratch {
         // strokes, effects, pattern tiles and unlinked masks of the symbol's art go along.
         let effect_scale = effects::effect_reach(self.placed_xf);
         let in_file = art_in_file(n, self.placed_xf, effect_scale);
-        let mut group = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n), faces)?;
+        let (mut group, _) = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n), faces)?;
         // What the instance's own mask draws is counted with the art around the instance.
         let mut own_mask = if self.in_placed { group.extras_mut().mask.take() } else { None };
         let mut count = group.count_with_masks() as u64;
@@ -1562,22 +1562,27 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
 pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
+    instance_group_with_wrap(d, n).map(|(art, _)| art)
+}
+
+/// [`instance_group`], and whether the outline limit drops the text wrap options of `n`.
+fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(d, n, g, false))
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry_with_wrap(d, n, g, false))
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
 /// ([`drawn_in_perspective`]). Groups in the art that the effects of `n` evaluate give the image of
 /// a member with a 3D effect in Rendered mode, as on the canvas, or its shaded faces with `faces`
-/// ([`draws_faces`]).
-pub(crate) fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Option<Node> {
+/// ([`draws_faces`]). Also whether the outline limit drops the text wrap options of `n`.
+pub(crate) fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     if n.projection().is_none() {
-        return with_three_d_art(faces, || instance_group(d, n));
+        return with_three_d_art(faces, || instance_group_with_wrap(d, n));
     }
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| drawn_in_perspective(d, n, Some(&a), faces))
+    art.and_then(|a| drawn_in_perspective_with_wrap(d, n, Some(&a), faces))
 }
 
 /// Run `f`, which evaluates groups: a member with a 3D effect in Rendered mode gives its image
@@ -1767,7 +1772,8 @@ fn outlined_text_within(doc: &Document, n: &Node, graphics: &Cell<u64>, faces: b
                 return Some((Node { knockout: Knockout::Off, ..art }, dropped));
             }
             art.set_clipping_path(n.is_clipping_path());
-            return Some((art, false));
+            let dropped = art.take_text_wrap(n);
+            return Some((art, dropped));
         }
     }
     if needs_graphics_art(n) {
@@ -2443,7 +2449,7 @@ pub(crate) fn carry(doc: &Document, from: &Node, to: Node, clipping: bool) -> No
 }
 
 /// [`carry`], with the wrap handoff's limit result.
-fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> (Node, bool) {
+pub(crate) fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool) -> (Node, bool) {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
     to.opacity = from.opacity;
@@ -2999,7 +3005,7 @@ mod tests {
     }
 
     #[test]
-    fn perspective_inline_art_without_a_wrap_handoff_does_not_report_a_limit_drop() {
+    fn perspective_type_with_inline_art_keeps_its_wrap_or_reports_the_limit_drop() {
         use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, Symbol, TextObject, TextRun};
 
         for costly in [false, true] {
@@ -3017,9 +3023,9 @@ mod tests {
             d.insert(Some(layer), 0, text).unwrap();
             let out = outline_text_in_place(&mut d, id, &mut LiveClipWork::default(), &|_| {}).unwrap().unwrap();
             let art = d.node(out.id).unwrap();
-            assert!(art.extras().wrap.is_none());
+            assert_eq!(art.extras().wrap, (!costly).then(vectorcraft_doc::TextWrap::default));
             assert_eq!(vectorcraft_doc::text::wrap_outline_units(art) > vectorcraft_doc::text::MAX_TAKEN_WRAP, costly);
-            assert!(!out.wrap_dropped);
+            assert_eq!(out.wrap_dropped, costly);
         }
     }
 
@@ -3031,7 +3037,7 @@ mod tests {
             text.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
             let mut region = if costly_region { costly_wrap_outline(&mut d) } else { text.clone() };
             region.id = text.id;
-            region.take_text_wrap(&text);
+            assert_eq!(region.take_text_wrap(&text), costly_region);
             let mut paint = costly_wrap_outline(&mut d);
             paint.id = text.id;
             let mut separated = Node::group(d.alloc_id(), vec![Arc::new(region), Arc::new(paint)]);
@@ -3061,7 +3067,7 @@ mod tests {
             let mut live = Node::group(d.alloc_id(), vec![Arc::new(text)]);
             live.extras_mut().wrap = wrapped_live.then(vectorcraft_doc::TextWrap::default);
             let mut region = costly_wrap_outline(&mut d);
-            region.take_text_wrap(&live);
+            assert_eq!(region.take_text_wrap(&live), wrapped_live);
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, live.clone()).unwrap();
             let out = outline_text_as(&mut d, id, Clips::Part { holder: layer, live: Some(live.id) }, Some((region, live)), &Cell::new(0), &|_| {})

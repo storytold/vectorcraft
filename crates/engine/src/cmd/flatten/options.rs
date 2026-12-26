@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use vectorcraft_doc::Selection;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use vectorcraft_doc::pattern::uses_pattern;
@@ -7,7 +8,7 @@ use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
-use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps};
+use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, with_dropped};
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
@@ -533,7 +534,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
     let mut applied = Applied::default();
-    let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
+    let flatten = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
@@ -569,7 +570,9 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         crate::cmd::threads::leave_threads(d, &threaded);
         applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
         Ok(out)
-    })?;
+    };
+    let ((ids, vector, rasterized, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Flatten Transparency", flatten))?;
+    applied.wrap_dropped |= wrap_dropped;
     *unread = applied.unread;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {

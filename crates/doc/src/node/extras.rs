@@ -513,6 +513,7 @@ impl Node {
     /// object whose outline is over [`crate::text::MAX_TAKEN_WRAP`] and larger than that of `from` has none,
     /// not even options it held already, and its parts lose their copies in the same way. Nothing
     /// changes when `from` has no text wrap. Returns whether the outline limit drops the options.
+    #[must_use = "a command warns when the outline limit drops the options"]
     pub fn take_text_wrap(&mut self, from: &Node) -> bool {
         if from.extras().wrap.is_none() {
             return false;
