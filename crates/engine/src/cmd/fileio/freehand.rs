@@ -43,10 +43,6 @@ struct Builder {
     images: HashMap<usize, (Arc<Vec<u8>>, StoreResult)>,
     /// What is left of [`IMAGE_BYTES`].
     image_bytes: u64,
-    /// Placed images left out so far.
-    images_lost: usize,
-    /// Linked images placed so far.
-    images_linked: usize,
     /// What every linked image shows until its file is read, and the hash of it.
     placeholder: Option<(Arc<Vec<u8>>, String)>,
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
@@ -71,17 +67,7 @@ struct Stored {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self {
-            doc,
-            warnings: Vec::new(),
-            layer: 0,
-            images: HashMap::new(),
-            image_bytes: IMAGE_BYTES,
-            images_lost: 0,
-            images_linked: 0,
-            placeholder: None,
-            arrows: HashMap::new(),
-        }
+        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, placeholder: None, arrows: HashMap::new() }
     }
 
     fn warn(&mut self, w: &str) {
@@ -151,14 +137,13 @@ impl Builder {
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: false })))
             }
             Item::ClipGroup { clip, children } => {
-                let (lost, linked) = (self.images_lost, self.images_linked);
                 let art: Vec<_> = children.iter().filter_map(|k| self.item(k)).collect();
-                if self.images_lost > lost && art.iter().all(|n| draws_nothing(n)) {
-                    // The shape shows its own paint in place of the image it lost.
-                    return Some(self.path_node(clip, false, true));
+                if art.is_empty() {
+                    // Nothing is left to clip. The shape opens as a plain path with its own paint.
+                    return Some(self.path_node(clip, false));
                 }
-                // The file of a linked image can be missing, so the shape keeps its own fill under it.
-                let mut nodes = vec![self.path_node(clip, true, self.images_linked > linked)];
+                // A clipping path paints its fill under the art it clips and its stroke over it.
+                let mut nodes = vec![self.path_node(clip, true)];
                 nodes.extend(art);
                 Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: nodes, clip: true })))
             }
@@ -172,7 +157,7 @@ impl Builder {
                 Some(Arc::new(blend))
             }
             Item::Compound(path) => Some(self.compound(path)),
-            Item::Path(path) => Some(self.path_node(path, false, true)),
+            Item::Path(path) => Some(self.path_node(path, false)),
             Item::Text(text) => self.text(text),
             Item::Image(image) => self.image(image),
         }
@@ -180,12 +165,7 @@ impl Builder {
 
     /// A placed image, embedded or linked as in the drawing, or a warning that says why it was left out.
     fn image(&mut self, image: &fh::Image) -> Option<Arc<Node>> {
-        let node = self.image_node(image);
-        node.map_err(|why| {
-            self.images_lost += 1;
-            self.warn(why);
-        })
-        .ok()
+        self.image_node(image).inspect_err(|why| self.warn(why)).ok()
     }
 
     fn image_node(&mut self, image: &fh::Image) -> std::result::Result<Arc<Node>, &'static str> {
@@ -251,7 +231,6 @@ impl Builder {
         // The file is looked for beside the drawing too.
         let link = Some(LinkInfo { relative: Some(file.name.clone()), ..LinkInfo::new(path) });
         let object = ImageObject { key, width: MISSING_SIDE, height: MISSING_SIDE, xf, link, placement: Default::default(), pixels: None };
-        self.images_linked += 1;
         Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
     }
 
@@ -306,13 +285,13 @@ impl Builder {
         Ok(Stored { key: r.key, width: r.width, height: r.height, turn: stored_turn(file), gray: is_gray(file) })
     }
 
-    fn path_node(&mut self, path: &FhPath, clipping: bool, painted: bool) -> Arc<Node> {
+    /// `path` with its paint, as the clipping path of a clip group when `clipping` is set.
+    fn path_node(&mut self, path: &FhPath, clipping: bool) -> Arc<Node> {
         let rule = if path.even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
         let data = path_data(path);
-        let mut n = Node::new(self.doc.alloc_id(), NodeKind::Path { path: data.clone(), rule, live: None, clipping, guide: false });
-        if painted {
-            n.appearance = self.appearance(path, data.bounds()).into();
-        }
+        let bounds = data.bounds();
+        let mut n = Node::new(self.doc.alloc_id(), NodeKind::Path { path: data, rule, live: None, clipping, guide: false });
+        n.appearance = self.appearance(path, bounds).into();
         Arc::new(n)
     }
 
@@ -464,15 +443,6 @@ fn in_drawing_area(place: Affine) -> bool {
 
 fn not_black(c: Rgba) -> bool {
     c.r > 0.0 || c.g > 0.0 || c.b > 0.0
-}
-
-/// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
-fn draws_nothing(n: &Node) -> bool {
-    match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.is_empty(),
-        NodeKind::Group { children, .. } | NodeKind::Blend { children, .. } => children.iter().all(|n| draws_nothing(n)),
-        _ => false,
-    }
 }
 
 /// From a unit square of the picture as [`raster_image`] turns it (a photo's orientation tag) to
@@ -784,10 +754,7 @@ mod tests {
     #[test]
     fn a_shape_keeps_its_fill_when_the_image_inside_it_is_left_out() {
         let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
-        // The path beside the image has no paint, so it does not count as art.
-        let unpainted = FhPath { fill: Fill::None, ..square(red) };
-        let art = |file: &[u8]| Item::Group(vec![Item::Image(placed(file)), Item::Path(unpainted.clone())]);
-        let filled = |file: &[u8]| Item::ClipGroup { clip: square(red), children: vec![art(file)] };
+        let filled = |file: &[u8]| Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(file))] };
         let mut builder = Builder::new(Document::new(100.0, 80.0));
 
         let node = builder.item(&filled(b"not an image file")).unwrap();
@@ -798,9 +765,86 @@ mod tests {
 
         let node = builder.item(&filled(&png([0, 0, 255]))).unwrap();
         let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
-        let [shape, _] = children.as_slice() else { panic!("{children:?}") };
-        assert!(shape.appearance.items.is_empty(), "the image takes the place of the fill");
+        let [shape, image] = children.as_slice() else { panic!("{children:?}") };
+        assert!(matches!(image.kind, NodeKind::Image(_)), "{:?}", image.kind);
+        assert!(matches!(shape.kind, NodeKind::Path { clipping: true, .. }), "{:?}", shape.kind);
+        let [AppearanceItem::Fill(fill)] = shape.appearance.items.as_slice() else { panic!("{:?}", shape.appearance) };
+        assert_eq!(fill.paint, Paint::solid(color(red)), "the shape keeps its fill under the image");
         assert_eq!(builder.warnings.len(), 1);
+    }
+
+    /// A red square with a hole, filled by the even-odd rule and with a blue stroke 2 pt wide.
+    fn framed() -> FhPath {
+        let mut path = square(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
+        let line = |x: f64, y: f64| [[x, y]; 3];
+        path.subpaths.push(fh::Subpath { start: [10.0, 10.0], cubics: vec![line(40.0, 10.0), line(40.0, 40.0), line(10.0, 40.0)], closed: true });
+        path.even_odd = true;
+        let blue = Rgba { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        path.stroke = Some(Stroke { color: blue, width: 2.0, dash: Vec::new(), start_arrow: None, end_arrow: None });
+        path
+    }
+
+    /// `node` is the path of [`framed`], with its paint, and clips when `clips` is set.
+    fn assert_framed(node: &Node, clips: bool) {
+        let NodeKind::Path { path, rule: FillRule::EvenOdd, clipping, .. } = &node.kind else { panic!("{:?}", node.kind) };
+        assert_eq!((path.subpaths.len(), *clipping), (2, clips));
+        let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance) };
+        assert_eq!(fill.paint, Paint::solid(color(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })));
+        assert_eq!((&stroke.paint, stroke.width), (&Paint::solid(color(Rgba { r: 0.0, g: 0.0, b: 1.0, a: 1.0 })), 2.0));
+    }
+
+    #[test]
+    fn a_shape_with_art_inside_keeps_its_own_fill_and_stroke() {
+        let green = Rgba { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&Item::ClipGroup { clip: framed(), children: vec![Item::Path(square(green))] }).unwrap();
+        let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+        let [shape, art] = children.as_slice() else { panic!("{children:?}") };
+        assert_framed(shape, true);
+        let [AppearanceItem::Fill(fill)] = art.appearance.items.as_slice() else { panic!("{:?}", art.appearance) };
+        assert_eq!(fill.paint, Paint::solid(color(green)));
+
+        // A shape without paint of its own only clips.
+        let unpainted = FhPath { fill: Fill::None, ..square(green) };
+        let node = builder.item(&Item::ClipGroup { clip: unpainted, children: vec![Item::Path(square(green))] }).unwrap();
+        let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+        assert!(children[0].appearance.items.is_empty(), "{:?}", children[0].appearance);
+        assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+    }
+
+    #[test]
+    fn a_shape_with_nothing_inside_it_opens_as_a_plain_shape_with_its_paint() {
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let node = builder.item(&Item::ClipGroup { clip: framed(), children: Vec::new() }).unwrap();
+        assert_framed(&node, false);
+    }
+
+    #[test]
+    fn objects_beside_a_lost_image_stay_inside_the_shape() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let unpainted = FhPath { fill: Fill::None, ..square(red) };
+        let stroke = Stroke { color: red, width: 0.0, dash: Vec::new(), start_arrow: None, end_arrow: None };
+        let stroked = FhPath { stroke: Some(stroke), ..unpainted.clone() };
+        let blend = Item::Blend { ends: Box::new([Item::Path(unpainted.clone()), Item::Path(unpainted.clone())]), steps: 2 };
+        for object in [Item::Path(unpainted), Item::Path(stroked), blend, Item::Group(Vec::new())] {
+            let item = Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), object.clone()] };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.item(&item).unwrap();
+            let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
+            let [shape, art] = children.as_slice() else { panic!("{children:?}") };
+            assert!(matches!(shape.kind, NodeKind::Path { clipping: true, .. }), "{:?}", shape.kind);
+            let [AppearanceItem::Fill(fill)] = shape.appearance.items.as_slice() else { panic!("{:?}", shape.appearance) };
+            assert_eq!(fill.paint, Paint::solid(color(red)));
+            match (object, &art.kind) {
+                (Item::Path(path), NodeKind::Path { clipping: false, .. }) => {
+                    let strokes = art.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(_))).count();
+                    assert_eq!(strokes, usize::from(path.stroke.is_some()));
+                }
+                (Item::Blend { .. }, NodeKind::Blend { children, .. }) => assert_eq!(children.len(), 2, "{children:?}"),
+                (Item::Group(_), NodeKind::Group { children, clip: false }) => assert!(children.is_empty(), "{children:?}"),
+                (object, kind) => panic!("unexpected node for {object:?}: {kind:?}"),
+            }
+        }
     }
 
     #[test]
@@ -809,7 +853,7 @@ mod tests {
         let square = || square(red);
         /// How many blends and how many painted compound paths `n` holds.
         fn held(n: &Node) -> [usize; 2] {
-            let own = [matches!(n.kind, NodeKind::Blend { .. }), matches!(n.kind, NodeKind::Compound { .. }) && !draws_nothing(n)];
+            let own = [matches!(n.kind, NodeKind::Blend { .. }), matches!(n.kind, NodeKind::Compound { .. }) && !n.appearance.items.is_empty()];
             n.children().into_iter().flatten().map(|n| held(n)).fold(own.map(usize::from), |a, b| [a[0] + b[0], a[1] + b[1]])
         }
         // Under `above` groups, a blend of two compound paths that are in `inside` groups each. With
@@ -836,21 +880,6 @@ mod tests {
             // One level more has room for the compound paths, but not for the blend around them.
             assert_eq!(open(fits + 1, inside), ([0, 2], true, false), "{inside}");
         }
-    }
-
-    #[test]
-    fn an_unpainted_blend_beside_a_lost_image_leaves_the_shapes_fill() {
-        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
-        let filled = |fill: Fill| {
-            let end = || Item::Path(FhPath { fill: fill.clone(), ..square(red) });
-            let blend = Item::Blend { ends: Box::new([end(), end()]), steps: 2 };
-            Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), blend] }
-        };
-        let mut builder = Builder::new(Document::new(100.0, 80.0));
-        let node = builder.item(&filled(Fill::None)).unwrap();
-        assert!(matches!(node.kind, NodeKind::Path { .. }), "{:?}", node.kind);
-        let node = builder.item(&filled(Fill::Solid(red))).unwrap();
-        assert!(matches!(node.kind, NodeKind::Group { clip: true, .. }), "{:?}", node.kind);
     }
 
     #[test]

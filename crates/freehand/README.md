@@ -12,7 +12,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Pages (`VMpObj` on the document `pages` list), or the trailer page size when no page is stored | artboards, keeping their relative positions |
 | Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
 | Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
-| Clip groups whose first child is a path or compound path | clip groups |
+| Clip groups whose first child is a path or compound path | clip groups. The shape keeps its own fill under the art inside it and its own stroke over that art. A shape with nothing left inside opens as a path or compound path with its paint |
 | Composite paths | compound paths (even-odd when a child says so). The paths of a composite path inside another join the outer compound path |
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
@@ -36,16 +36,16 @@ Files with text effects (`TextEffs`) are refused, because the size of that recor
 A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
 Placed images are left out when the drawing neither holds nor names their file, when they have no size, or when
-the file in the drawing is damaged or in a format VectorCraft does not read. A shape filled with such an image shows
-its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
-fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
+the file in the drawing is damaged or in a format VectorCraft does not read. A shape with such an image inside shows
+its own fill and stroke. Placed Flash movies (`SwfImport`) are left out. Tile fills are left
+unfilled. Pattern fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial, with the
 color of the outline on the outside and the color of the middle at the center. Tapered gradients
-without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
-fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
-When the referenced art is missing or empty, the shape stays and one warning is recorded. A
-zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
+without a stop list become linear. A content fill (the `contents` property, a drawing pasted
+inside a shape) becomes a clip group: the shape clips that drawing and keeps its own fill under it
+and its own stroke over it. When the referenced art is missing or empty, the shape stays and a
+warning is recorded. A zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
 when it has more than two objects, when its objects are not made of the same paths, compound paths
 and groups in the same order, when a compound path has more subpaths in one object than in the
 other, when an object holds text, an image or a blend, when its first or last step is not spaced
@@ -177,6 +177,14 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
   images open, but the place of the pictures was not checked.
+* **Paint of clipping shapes.** The first child of a `ClipGroup` has a style of its own. In version 8,
+  9, 10 and MX drawings with a fill or a stroke there, the art inside leaves gaps that only that
+  fill covers. The preview picture stored in a version 8 drawing shows both the fill and the whole
+  stroke. No drawing with a `contents` property was available to check. That the fill stays there
+  too comes from a public tutorial for FreeHand MX
+  (<https://www.adobe.com/support/freehand/learning/fhmx_tutorial02/fhmx_tutorial0211.html>), where
+  the art pasted inside a shape is its Contents property, listed beside its fill. The order of
+  that list is not read: the fill always goes under the art and the stroke over it.
 * **Linked images.** The reference gives the sizes in the `FileDescriptor` record and does not say what its
   text holds. Read from stored records, it is the name of a platform and the full path, each ended by a zero. The first id is the file name in Unicode. The path is used only when it is
   plain ASCII and ends in that name, because its code page is not stored.
