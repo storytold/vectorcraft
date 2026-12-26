@@ -3,7 +3,8 @@
 //! A pattern paint is drawn as a repeating image: the tiling's rectangular super-tile
 //! ([`PatternDef::period`]) is rasterized at the device scale it is painted at, rounded up to a
 //! power of two and capped ([`raster_scale`]), and used as an image paint with `Extend::Repeat`,
-//! with the paint transform mapping pixels → pattern space → document. Tiles are cached per
+//! with the paint transform mapping pixels → pattern space → document. A tile that is squeezed too
+//! far below a pixel to be repeated is averaged down first ([`repeat`]). Tiles are cached per
 //! pattern name, raster scale, undecoded-image mark setting and ink plane (see [`crate::ink`]) within
 //! [`lru::PATTERN_BUDGET`]. A tile is used while the pattern's definition is the one it was
 //! rasterized from (art `Arc` identity, tile, tile type, overlap): the pattern's "revision", and,
@@ -27,7 +28,7 @@ use craft_geom::{Affine, Point, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, Overlap, PatternDef, StandIn, TileType};
 use vectorcraft_doc::{ColorMode, Document, Node};
-use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
+use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
@@ -38,6 +39,8 @@ use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 use crate::renderer::FramePixels;
 use crate::{Frame, RenderOptions, Rendered, Renderer};
+
+mod repeat;
 
 /// Largest super-tile raster side (pixels).
 const MAX_TILE_PX: f64 = 2048.0;
@@ -129,6 +132,9 @@ struct TileEntry {
     art: Vec<Arc<Node>>,
     /// `None` for art that shows only itself.
     deps: Option<Deps>,
+    /// The placed files that the tile shows without having them read
+    /// ([`crate::placed_document::with_unread`]): it is drawn again once one is read.
+    unread: crate::placed_document::Unread,
     /// The color settings the tile was drawn through, held weakly as [`Deps`] holds its values.
     cms: Weak<Cms>,
     params: (Rect, TileType, Overlap),
@@ -613,6 +619,9 @@ fn rasterize_as<T>(
     r.check_plugins(doc);
     r.check_symbols(doc);
     let symbols = doc.symbol_boxes().quick();
+    for a in &def.art {
+        crate::placed_document::read_reshaped_files(&symbols, a);
+    }
     // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
     // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.restore_contours(ContourCounts::default());
@@ -782,10 +791,9 @@ fn set_stand_in(ctx: &mut RenderContext, def: &PatternDef, f: &Frame) -> bool {
     true
 }
 
-/// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
-/// frame `f` paints it. `r`, which paints with it, is charged for the tile's contour fallbacks and
-/// band pixels. `false`, with no paint set, when it paints nothing: a pattern without art or placed
-/// by a transform without an inverse, or a missing one on a separation's plate
+/// Set a pattern paint on `ctx` for frame `f`. Record the tile's contour fallbacks, band pixels, and
+/// whether fitting it can depend on the frame size. Return `false` for empty art, a placement that
+/// has no inverse on its own or in the frame, or a missing pattern on a separation's plate
 /// ([`set_placeholder`]).
 pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, r: &mut Renderer) -> bool {
     let (doc, ink) = (f.doc, f.ink);
@@ -841,6 +849,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
             && e.nesting.serves(depth)
             && e.deps.as_ref().is_none_or(|d| d.current(doc))
+            && !crate::placed_document::any_read(&e.unread)
             && !e.failed.has_more_room()
     };
     // The band pixels of a kept tile, whether or not the pass has room for them.
@@ -879,6 +888,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 .map(|e| (e, live.map_or_else(|| e.band_pixels.clone(), |live| e.band_pixels.standing_for(&live))))
                 .filter(|(e, band_pixels)| if e.band_work_fallback { charged.holds(band_pixels) } else { charged.admits(band_pixels) })
                 .map(|(e, band_pixels)| {
+                    // A tile that shows this one shows its files.
+                    crate::placed_document::note_all_unread(&e.unread);
                     (
                         e.pixmap.clone(),
                         e.sx,
@@ -977,12 +988,15 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             });
             let charged =
                 rasterize_bands.then(|| other.as_ref().map_or_else(|| r.band_pixels.clone(), |other| r.band_pixels.tile_start(tile_id, other)));
-            let (((pm, image_left_out, editor_marks, contours, band_pixels, repeats), nesting), lobe_fallback) = with_lobe_fallback(|| {
-                with_nesting(|| {
-                    note_levels(1);
-                    with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged))
-                })
-            });
+            let ((((pm, image_left_out, editor_marks, contours, band_pixels, repeats), nesting), lobe_fallback), unread) =
+                crate::placed_document::with_unread(|| {
+                    with_lobe_fallback(|| {
+                        with_nesting(|| {
+                            note_levels(1);
+                            with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged))
+                        })
+                    })
+                });
             keep_marks(editor_marks);
             r.stats.add_contours(contours);
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
@@ -1011,11 +1025,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     *has_fallbacks = true;
                 }
                 let tiles = &mut c.tiles[ink.index()];
-                let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + w as usize * h as usize * 4);
+                let listed: usize = unread.keys().map(|key| size_of::<(String, bool)>() + key.len()).sum();
+                let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + listed + w as usize * h as usize * 4);
                 let entry = TileEntry {
                     brush_plate: f.brush_plate.cloned(),
                     art: def.art.clone(),
                     deps,
+                    unread,
                     cms: Arc::downgrade(&cms),
                     params,
                     sx,
@@ -1040,7 +1056,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         }
     };
     let xf = near_placement(*ctx.transform(), xf, (pw, ph), (sx, sy));
-    set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images);
+    let Some(sized_by_frame) = set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images) else { return false };
+    r.stats.view_sized += usize::from(sized_by_frame);
     true
 }
 
@@ -1060,14 +1077,17 @@ fn near_placement(view: Affine, xf: Affine, (w, h): (f64, f64), (sx, sy): (f64, 
     if near.is_finite() { near } else { xf }
 }
 
-/// Set tile `pm`, `sx` × `sy` pixels a pattern unit, repeating as `ctx`'s paint, with paint
-/// transform `xf`.
-fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, (sx, sy): (f64, f64), smooth_images: bool) {
+/// Set tile `pm` as `ctx`'s repeating paint at `scale` pixels per pattern unit with transform `xf`.
+/// Return whether fitting the tile can depend on frame size, or `None` if the placement has no inverse in the frame.
+fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, scale: (f64, f64), smooth_images: bool) -> Option<bool> {
+    let repeat::Fitted { pixmap, xf, x_extend, y_extend, sized_by_frame } =
+        repeat::fit(*ctx.transform(), pm, xf, scale, (ctx.width(), ctx.height()))?;
     // With image smoothing off the tile is drawn with hard pixel edges, as its images were.
     let quality = if smooth_images { ImageQuality::Medium } else { ImageQuality::Low };
-    let sampler = ImageSampler { x_extend: Extend::Repeat, y_extend: Extend::Repeat, quality, alpha: 1.0 };
-    ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
-    ctx.set_paint_transform(xf * Affine::scale_non_uniform(1.0 / sx, 1.0 / sy));
+    let sampler = ImageSampler { x_extend, y_extend, quality, alpha: 1.0 };
+    ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pixmap), sampler });
+    ctx.set_paint_transform(xf);
+    Some(sized_by_frame)
 }
 
 /// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`². In a

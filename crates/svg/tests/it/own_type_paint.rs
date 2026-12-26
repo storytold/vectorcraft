@@ -237,14 +237,33 @@ fn an_own_fill_stays_on_outlines_in_svg_tiny() {
     }
 }
 
+/// Puts `t` round a rectangle from `start`, a share of its length.
+fn round(t: &mut TextObject, start: f64) {
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(60.0, 60.0, 240.0, 160.0)), start, end: None };
+}
+
+/// Type that runs on past the start of its closed path is outlined, so the file has no text for its
+/// own fill: the fill is on the outlines alone. The same type that stays on the path is text.
+#[test]
+fn an_own_fill_over_the_start_of_a_closed_path_is_on_outlines_alone() {
+    for (start, live) in [(0.1, true), (0.95, false)] {
+        let mut t = unpainted("Own", 0.0);
+        t.runs[0].style.size = 30.0;
+        round(&mut t, start);
+        let d = page(t, vec![AppearanceItem::Fill(fill(1.0))]);
+        let svg = export(&d, &whole_page());
+        assert_eq!((svg.contains("<text "), svg.contains("<textPath")), (live, live), "{start}: {svg}");
+        assert_eq!(svg.matches("#ff0000").count(), 1, "{start}: {svg}");
+        assert_eq!(svg.contains("aria-label=\"Own\""), !live, "{start}: {svg}");
+        opens_alike(&svg, &d);
+    }
+}
+
 /// Type that a reader would space, place or decorate differently keeps its own fill on the
 /// outlines. The same type without the setting is written as text with that fill.
 #[test]
 fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
-    let circle = |t: &mut TextObject, start: f64| {
-        t.xf = Affine::IDENTITY;
-        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(60.0, 60.0, 240.0, 160.0)), start, end: None };
-    };
     let open = |t: &mut TextObject, length: f64, start: f64| {
         let mut line = BezPath::new();
         line.move_to((20.0, 100.0));
@@ -276,15 +295,14 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         t.para.composer = composer;
     };
     type Change<'a> = &'a dyn Fn(&mut TextObject);
-    let cases: [(&str, bool, bool, Change); 26] = [
+    let cases: [(&str, bool, bool, Change); _] = [
         ("as it is", false, true, &|_| {}),
         ("fewer tspans", true, true, &|_| {}),
         ("fewer tspans, justified", true, false, &|t| t.para.justify = Justify::JustifyLeft),
         ("optical kerning", false, false, &|t| t.runs[0].style.optical_kerning = true),
         ("turned characters", false, false, &|t| t.runs[0].style.rotation = 10.0),
         ("whole-point advances", false, false, &|t| t.fractional_widths = false),
-        ("on a closed path", false, true, &|t| circle(t, 0.1)),
-        ("over the start of a closed path", false, false, &|t| circle(t, 0.95)),
+        ("on a closed path", false, true, &|t| round(t, 0.1)),
         ("underlined", false, false, &|t| t.runs[0].style.underline = true),
         ("struck through", false, false, &|t| t.runs[0].style.strikethrough = true),
         ("in a missing font", false, false, &|t| t.runs[0].style.font_family = "No Such Family".into()),

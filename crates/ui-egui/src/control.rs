@@ -145,12 +145,21 @@ fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
+/// The hosted dialogs open on `host` as a reply lists them (`ui.inspect`, `ui.dialog.set`), without the whole paths of
+/// files the request may not see.
+fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> Value {
+    let mut open = craft::automation::dialogs::inspect(host);
+    crate::dialogs::javascript_files::show_selected(app, &mut open);
+    crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    open
+}
+
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
 /// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
-fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
+fn set_dialog(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
     let id = id.value().to_string();
-    let open = craft::automation::dialogs::inspect(host);
+    let open = shown_dialogs(app, host);
     open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
 }
 
@@ -186,8 +195,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         }
         leave_out_unreadable_paths(fields);
     }
-    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
-    crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| shown_dialogs(app, host)));
     crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
@@ -1221,7 +1229,8 @@ fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
 
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
+/// paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1241,6 +1250,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     }
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
+        vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1809,10 +1819,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
                 // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
-                // read.
+                // read, and Save for Web a background the request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                        .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
                     return Some(err(reason));
                 }
@@ -1860,10 +1871,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     (Some(Ok(_)), Some(answer)) => {
                         if answer == "ui.dialog.confirm"
                             && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                         {
                             return Some(err(reason));
                         }
-                        let dialog = set_dialog(host, &params);
+                        let dialog = set_dialog(app, host, &params);
                         if answer == "ui.dialog.confirm"
                             && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
                         {
@@ -1887,7 +1899,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                         }
                     }
                     // A set answers with the dialog it set, `{id, parent, key, fields}`, as production did.
-                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(host, &params))),
+                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(app, host, &params))),
                     (set, _) => set.map(wrap),
                 }
             });

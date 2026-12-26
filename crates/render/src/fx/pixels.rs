@@ -1169,6 +1169,12 @@ impl Renderer {
             || (library.is_some() && self.brushes.has_placed_documents())
         {
             effects::plugin_revision().hash(&mut h);
+            // A pattern tile that showed a placed file's saved preview is drawn again once the file is
+            // read. Each draw of a tile makes its own rasters, so that it finds the files they show.
+            crate::placed_document::tile_draw().hash(&mut h);
+            if hashed.patterns && !f.doc.patterns.is_empty() {
+                vectorcraft_doc::placed_document::reads_revision().hash(&mut h);
+            }
         }
         if hashed.text {
             let o = f.opts;

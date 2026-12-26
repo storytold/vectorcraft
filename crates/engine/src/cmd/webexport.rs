@@ -6,7 +6,7 @@
 //! turns pixels into a file with the settings (palette reduction and the colour table's edits, web
 //! snap, lossy, JPEG quality, metadata); [`decode`] reads a file back for the dialog's preview, so
 //! what the preview shows and the size it reports are what Save writes. Slices are cut from the one
-//! rendering, each optimised on its own.
+//! rendering, each optimised on its own. The page and the file names follow [`OutputSettings`].
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
-use vectorcraft_doc::{CellAlign, CellVAlign, DocMetadata, Document, Node, NodeId, NodeKind, SliceKind};
+use vectorcraft_doc::{DocMetadata, Document, Node, NodeId, SliceKind};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
@@ -25,7 +25,15 @@ use vectorcraft_render::encode::web::{self, ColorSort};
 use vectorcraft_render::encode::{gif, jpeg, png};
 
 use super::fileinfo::{JPEG_PACKET_TOO_LONG, fits_jpeg, xmp_packet};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has_doc, str_param, switch_or, text_param, unique_name_from};
+use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_or, has_doc, str_param, switch_or, text_param};
+
+mod output;
+
+pub use output::{
+    BACKGROUND_TYPES, HtmlCase, Indent, LineEndings, OutputSettings, PageEncoding, PageView, SlicePositions, background_hidden,
+    leave_out_hidden_backgrounds,
+};
+use output::{Names, Page};
 
 const C: &str = "document.exportForWeb";
 
@@ -36,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save for Web",
             [],
             None,
-            "{path?, preset?: a webExport.presets name (its settings, then these keys), format?: gif (default)|jpg|png8|png24, reduction?: perceptual|selective (default)|adaptive|web|blackWhite|gray (gif/png8, as the next five), colors?: 128 (2–256), dither?: none|diffusion (default)|pattern|noise, ditherAmount?: 100, webSnap?: 0 (0–100 %: colours that close to a web-safe one become it), lossy?: 0 (0–100, gif), colorTable?: {locked?: [\"#rrggbb\"…] (kept when reducing), transparent?: [\"#rrggbb\"…] (become transparent; with dither, the pixels nearest them take and pass on no dither error), webShift?: [\"#rrggbb\"…] (become web-safe), sort?: none|hue|luminance|popularity, deleted?: [\"#rrggbb\"…] (taken out of the table: their pixels take the nearest color left, and at least one color stays), customPalette?: [\"#rrggbb\"…] (a fixed palette used instead of the reduction's, at most `colors` entries, its transparent colors taking one slot together (the transparent pixels' slot when there are any), its shifted and then its locked colors kept first; a new reduction without colorTable clears it and deleted), shifted?: {\"#source\": \"#rrggbb\"…} (each source color is written as the color given, wherever it is in the image; kept when reducing as a locked color is, before the locked ones, while one palette slot is left for the reduction; at most 256; a source the table does not hold shifts nothing; a color shifted to itself is removed; a shifted color is not web-shifted, and a transparent one stays transparent; GIF lossy moves no pixel into or out of a shifted color)} (colours as the preview's colors[].source; #rrggbbaa and #rgba are refused here and in matte), transparency?: true (gif/png8/png24), transparencyDither?: none (default: pixels under half opacity become transparent)|diffusion|pattern|noise (gif/png8 with transparency: partly transparent pixels become transparent or keep their color in a dither, about as many keeping it as their opacity says with pattern, noise or diffusion at amount 100; fully transparent and opaque pixels do not change), transparencyDitherAmount?: 100 (0–100: the diffusion dither's strength, a lower amount closer to none, 0 as none), matte?: white (default)|black|none|\"#rrggbb\" (what edges blend into; jpg and opaque png24: the background), interlaced?: false (gif/png8/png24), quality?: 60 (jpg: 0–100), progressive?: false (jpg), optimized?: true (jpg), embedProfile?: false (jpg: sRGB profile), width?: px | height?: px | percent?: 100 (the image size, proportional; width wins over height, height over percent), antiAlias?: none|art (default)|type, clipToArtboard?: true (the artboard; false: the art and the slices), artboard?: 0 (0-based), includeArtboardFill?: true (with clipToArtboard, the artboard's background color is drawn behind its art, transparent areas included; false leaves it out), richBlack?: bool (pure CMYK black is drawn as RGB black; uses the blackOutput preference when omitted, and is not one of the settings webExport.settings and presets keep), convertToSrgb?: true (PNG files say they are sRGB), metadata?: none|copyright (default)|contact|all (File Info written as PNG text, a GIF comment, or a JPEG comment and XMP packet), slices?: all (default)|selected|none (one image per slice: images/<slice name>.<ext>), output?: images (default)|html (an HTML page placing the image or slices, <stem>.html), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written; not one of the settings)} → {path, files: [path…], bytes (total), width, height, warnings: [] or [a note that an image couldn't be decoded and is missing from the image]}; no path → {files: [{name, dataBase64}], bytes, width, height, warnings} (names such as page.html, images/page_01.gif). A single image without HTML is written at path itself",
+            "{path?, preset?: a webExport.presets name (its settings, then these keys), format?: gif (default)|jpg|png8|png24, reduction?: perceptual|selective (default)|adaptive|web|blackWhite|gray (gif/png8, as the next five), colors?: 128 (2–256), dither?: none|diffusion (default)|pattern|noise, ditherAmount?: 100, webSnap?: 0 (0–100 %: colours that close to a web-safe one become it), lossy?: 0 (0–100, gif), colorTable?: {locked?: [\"#rrggbb\"…] (kept when reducing), transparent?: [\"#rrggbb\"…] (become transparent; with dither, the pixels nearest them take and pass on no dither error), webShift?: [\"#rrggbb\"…] (become web-safe), sort?: none|hue|luminance|popularity, deleted?: [\"#rrggbb\"…] (taken out of the table: their pixels take the nearest color left, and at least one color stays), customPalette?: [\"#rrggbb\"…] (a fixed palette used instead of the reduction's, at most `colors` entries, its transparent colors taking one slot together (the transparent pixels' slot when there are any), its shifted and then its locked colors kept first; a new reduction without colorTable clears it and deleted), shifted?: {\"#source\": \"#rrggbb\"…} (each source color is written as the color given, wherever it is in the image; kept when reducing as a locked color is, before the locked ones, while one palette slot is left for the reduction; at most 256; a source the table does not hold shifts nothing; a color shifted to itself is removed; a shifted color is not web-shifted, and a transparent one stays transparent; GIF lossy moves no pixel into or out of a shifted color)} (colours as the preview's colors[].source; #rrggbbaa and #rgba are refused here and in matte), transparency?: true (gif/png8/png24), transparencyDither?: none (default: pixels under half opacity become transparent)|diffusion|pattern|noise (gif/png8 with transparency: partly transparent pixels become transparent or keep their color in a dither, about as many keeping it as their opacity says with pattern, noise or diffusion at amount 100; fully transparent and opaque pixels do not change), transparencyDitherAmount?: 100 (0–100: the diffusion dither's strength, a lower amount closer to none, 0 as none), matte?: white (default)|black|none|\"#rrggbb\" (what edges blend into; jpg and opaque png24: the background), interlaced?: false (gif/png8/png24), quality?: 60 (jpg: 0–100), progressive?: false (jpg), optimized?: true (jpg), embedProfile?: false (jpg: sRGB profile), width?: px | height?: px | percent?: 100 (the image size, proportional; width wins over height, height over percent), antiAlias?: none|art (default)|type, clipToArtboard?: true (the artboard; false: the art and the slices), artboard?: 0 (0-based), includeArtboardFill?: true (with clipToArtboard, the artboard's background color is drawn behind its art, transparent areas included; false leaves it out), richBlack?: bool (pure CMYK black is drawn as RGB black; uses the blackOutput preference when omitted, and is not one of the settings webExport.settings and presets keep), convertToSrgb?: true (PNG files say they are sRGB), metadata?: none|copyright (default)|contact|all (File Info written as PNG text, a GIF comment, or a JPEG comment and XMP packet), slices?: all (default)|selected|none (one image per slice: images/<slice name>.<ext>), output?: images (default)|html (an HTML page placing the image or slices, <stem>.html), outputSettings?: {xhtml?: false (XHTML 1.0 Transitional: lowercase, quoted and closed tags, an alt on every image), tagCase?: lower (default)|upper, attributeCase?: lower (default)|upper, indent?: none (default)|tab|spaces2|spaces4|spaces8, lineEndings?: lf (default)|crlf|cr, encoding?: utf8 (default)|latin1 (other characters become numeric references), comments?: false (mark where the exported image starts and ends), alwaysAlt?: true (an empty alt on images without alternative text), alwaysQuote?: true (false quotes only the attribute values that need it), zeroMargins?: true (no body margins), positions?: inline (default)|id|class (where the CSS that places the slices is), sliceName?: \"\" (a name pattern for the slices without a name of their own; empty: <document>_<number>), fileName?: \"\" (a name pattern for the slice images and the image beside a page; empty: the slice's name, or the page's), imagesFolder?: \"images\" (one folder name; empty: beside the page), pageView?: image (default)|background (the page repeats the whole image as its background, without slices), backgroundImage?: \"\" (a file or URL repeated behind the image or slices), copyBackground?: true (copy that file, at most 64 MB, into the images folder; false refers to it where it is), backgroundColor?: none (default)|matte|white|black|\"#rrggbb\"} (sliceName, fileName and imagesFolder also name sliced images without a page; the rest is for the page. The patterns take the tokens of document.exportForScreens' name: <document>, <name>, <index>, ####, <format>, YYYYMMDD…; <scale> and <suffix> are empty), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written; not one of the settings)} → {path, files: [path…], bytes (total), width, height, warnings: [] or [a note that an image couldn't be decoded and is missing from the image]}; no path → {files: [{name, dataBase64}], bytes, width, height, warnings} (names such as page.html, images/page_01.gif). A single image without HTML, or a page without images, is written at path itself",
             has_doc,
             export
         ),
@@ -468,6 +476,8 @@ pub struct WebSettings {
     pub metadata: WebMetadata,
     pub slices: SliceScope,
     pub output: WebOutput,
+    /// How the page is written, and the names and the folder of the files beside it.
+    pub output_settings: OutputSettings,
 }
 
 impl Default for WebSettings {
@@ -501,18 +511,26 @@ impl Default for WebSettings {
             metadata: WebMetadata::Copyright,
             slices: SliceScope::All,
             output: WebOutput::Images,
+            output_settings: OutputSettings::default(),
         }
     }
 }
 
 impl WebSettings {
-    /// `self` with the settings keys of `p` (other keys are ignored: params carry `path`, `kbps`…).
+    /// Whether an export saves one image without looking at the slices: with No Slices, and for a page that repeats the
+    /// image as its background.
+    pub fn without_slices(&self) -> bool {
+        self.slices == SliceScope::None || (self.output == WebOutput::Html && self.output_settings.page_view == PageView::Background)
+    }
+
+    /// `self` with the settings keys of `p` (other keys are ignored: params carry `path`, `kbps`…). `outputSettings`
+    /// changes only the keys it holds.
     pub fn merged(&self, p: &Value) -> std::result::Result<Self, String> {
         let mut v = serde_json::to_value(self).map_err(|e| e.to_string())?;
         if let (Some(obj), Some(over)) = (v.as_object_mut(), p.as_object()) {
             for (k, val) in over {
                 if let Some(slot) = obj.get_mut(k) {
-                    *slot = val.clone();
+                    *slot = if k == "outputSettings" { OutputSettings::overlay(slot, val)? } else { val.clone() };
                 }
             }
         }
@@ -544,6 +562,7 @@ impl WebSettings {
             return Err("width and height are at least 1 pixel".into());
         }
         self.matte_rgb()?;
+        self.output_settings.check()?;
         let table = &mut self.color_table;
         for (list, what) in
             [(&table.locked, "locked"), (&table.transparent, "transparent"), (&table.web_shift, "webShift"), (&table.custom_palette, "customPalette")]
@@ -573,6 +592,13 @@ impl WebSettings {
     /// The JSON the commands return (and presets store).
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// [`Self::to_json`] as the request being served may see it: a background file outside its read roots is left out.
+    fn shown_json(&self) -> Value {
+        let mut shown = self.clone();
+        shown.output_settings.leave_out_unreadable_background();
+        shown.to_json()
     }
 }
 
@@ -655,7 +681,7 @@ fn region(doc: &Document, drawn: &Document, s: &WebSettings) -> std::result::Res
         doc.artboards.get(i).map(|a| a.rect).ok_or_else(|| format!("no artboard {i} (0-based; the document has {})", doc.artboards.len()))?
     } else {
         // The auto slices of `doc` can reach template art, which the image leaves out.
-        let slices = if s.slices == SliceScope::None {
+        let slices = if s.without_slices() {
             vec![]
         } else {
             drawn.slice_layout().into_iter().chain(doc.slice_layout().into_iter().filter(|a| a.id.is_some())).collect()
@@ -1120,16 +1146,18 @@ struct Cell<'a> {
 }
 
 /// The slices of `doc` as laid out ([`vectorcraft_render::encode::slice_layout`]) for [`cells`]; none
-/// when `s` saves one image. Taken before [`render`], whose drawing can read placed files that change
-/// the layout: the image's region and `slice.list` are measured without them.
+/// when `s` saves one image ([`WebSettings::without_slices`]). Taken before [`render`], whose
+/// drawing can read placed files that change the layout: the image's region and `slice.list` are
+/// measured without them.
 fn areas(doc: &Document, s: &WebSettings) -> Vec<SliceArea> {
-    if s.slices == SliceScope::None { vec![] } else { vectorcraft_render::encode::slice_layout(doc) }
+    if s.without_slices() { vec![] } else { vectorcraft_render::encode::slice_layout(doc) }
 }
 
 /// The slices of `doc` that get cells (`selected`: the selected slice ids for
-/// [`SliceScope::Selected`]), in pixels of `r`. Empty when the document has none (or `s` says none).
+/// [`SliceScope::Selected`]), in pixels of `r`. Empty when the document has none, `s` says none, or
+/// the page shows the whole image as its background.
 fn cells<'a>(areas: &'a [SliceArea], selected: &[NodeId], s: &WebSettings, r: &WebRender) -> std::result::Result<Vec<Cell<'a>>, String> {
-    if s.slices == SliceScope::None {
+    if s.without_slices() {
         return Ok(vec![]);
     }
     let edge = |v: f64, o: f64, max: u32| ((v - o) * r.scale).round().clamp(0.0, f64::from(max)) as u32;
@@ -1164,13 +1192,15 @@ fn crop(r: &WebRender, [x0, y0, x1, y1]: [u32; 4]) -> Vec<u8> {
 
 /// What an export writes, by name relative to its folder.
 pub struct WebFile {
+    /// The whole image, rather than a slice's, the page or a background.
+    pub whole: bool,
     pub name: String,
     pub bytes: Vec<u8>,
 }
 
 /// The files of an export ([`export_files`]).
 pub struct WebFiles {
-    /// The page, when there is one, then the images.
+    /// The page, when there is one, then the images, a copied background file last.
     pub files: Vec<WebFile>,
     /// The size of the whole image.
     pub size: (u32, u32),
@@ -1178,124 +1208,67 @@ pub struct WebFiles {
     pub shown: Vec<Rect>,
 }
 
-/// The images folder of HTML and sliced output.
-const IMAGES: &str = "images";
-
 /// The files of an export of `doc` named after `stem`: one image (`<stem>.<ext>`), or one per
-/// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image in
-/// `images/`). The page comes first. `rich_black` is [`render`]'s.
-pub fn export_files(doc: &Document, selected: &[NodeId], s: &WebSettings, rich_black: bool, stem: &str) -> std::result::Result<WebFiles, String> {
+/// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image and
+/// a copied background file in `images/`). [`WebSettings::output_settings`] gives the image names
+/// (`when` is the date and time their patterns write) and the folder. The page comes first.
+/// `rich_black` is [`render`]'s.
+pub fn export_files(
+    doc: &Document,
+    selected: &[NodeId],
+    s: &WebSettings,
+    rich_black: bool,
+    stem: &str,
+    when: [i64; 6],
+) -> std::result::Result<WebFiles, String> {
+    let html = s.output == WebOutput::Html;
+    if html && s.output_settings.images_folder.to_lowercase() == format!("{stem}.html").to_lowercase() {
+        return Err(format!("outputSettings.imagesFolder `{}` is the page's own name", s.output_settings.images_folder));
+    }
+    // Read first: a background file that cannot be used stops the export before the drawing.
+    let background = if html { s.output_settings.read_background().map_err(|e| e.to_string())? } else { None };
     let areas = areas(doc, s);
     let r = render(doc, s, rich_black)?;
     let cells = cells(&areas, selected, s, &r)?;
-    let ext = s.format.ext();
-    let html = s.output == WebOutput::Html;
+    let mut names = Names::new(doc, s, when);
     let mut images = vec![];
     let mut written = vec![];
     // (cell, image file name) for the page.
     let mut placed: Vec<(Option<&Cell>, Option<String>)> = vec![];
     if cells.is_empty() {
-        let name = if html { format!("{IMAGES}/{stem}.{ext}") } else { format!("{stem}.{ext}") };
-        images.push(WebFile { name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
+        let name = if html { names.image(stem) } else { format!("{stem}.{}", s.format.ext()) };
+        images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
         written.push(r.region);
         placed.push((None, Some(name)));
     } else {
-        let mut taken = HashSet::new();
-        // Per base, where the suffix search resumes, so many slices of one name don't each count up from 2.
-        let mut next = std::collections::HashMap::new();
         for c in &cells {
-            let kind = c.area.id.and_then(|id| doc.slice_options(id)).map(|o| o.kind).unwrap_or_default();
-            if kind != SliceKind::Image {
+            let options = c.area.id.and_then(|id| doc.slice_options(id)).cloned().unwrap_or_default();
+            if options.kind != SliceKind::Image {
+                if html && options.kind == SliceKind::NoImage {
+                    s.output_settings.check_html(&options.text)?;
+                }
                 placed.push((Some(c), None));
                 continue;
             }
-            let base: String = doc.slice_name(c.area).chars().map(|ch| if ch.is_alphanumeric() || "-_.".contains(ch) { ch } else { '-' }).collect();
-            // A slice named after a Windows device (`aux`, `NUL`…) gets a `-` after the device name.
-            let file = |base: &str| super::fileio::safe_file_name(&format!("{base}.{ext}"));
-            let base = unique_name_from(&base, &mut next, |n| taken.contains(&file(n).to_lowercase()));
-            taken.insert(file(&base).to_lowercase());
-            let name = format!("{IMAGES}/{}", file(&base));
+            let name = names.slice(doc, c);
             let [x0, y0, x1, y1] = c.px;
-            images.push(WebFile { name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
             written.push(c.area.rect.intersect(r.region));
             placed.push((Some(c), Some(name)));
         }
     }
     let mut files = vec![];
     if html {
-        files.push(WebFile { name: format!("{stem}.html"), bytes: page(doc, stem, (r.width, r.height), &placed, s).into_bytes() });
+        let copied = background.map(|(name, bytes)| {
+            let name = names.background(&name);
+            images.push(WebFile { whole: false, name: name.clone(), bytes });
+            name
+        });
+        let page = Page { stem, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
+        files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s) });
     }
     files.extend(images);
     Ok(WebFiles { files, size: (r.width, r.height), shown: written })
-}
-
-/// The HTML page placing the image or the slices (absolutely positioned, so overlapping slices
-/// stack as laid out).
-fn page(doc: &Document, stem: &str, (w, h): (u32, u32), placed: &[(Option<&Cell>, Option<String>)], s: &WebSettings) -> String {
-    use super::fileio::imagemap::attr;
-    use std::fmt::Write as _;
-    let id = attr(stem);
-    let mut out = String::new();
-    let _ = writeln!(out, "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{id}</title>");
-    let _ = writeln!(out, "<style>\nbody {{ margin: 0; }}\n.slices {{ position: relative; width: {w}px; height: {h}px; }}");
-    let _ = writeln!(
-        out,
-        ".slices > * {{ position: absolute; display: block; overflow: hidden; }}\n.slices img {{ display: block; border: 0; }}\n</style>"
-    );
-    let _ = writeln!(out, "</head>\n<body>\n<div class=\"slices\" id=\"{id}\">");
-    let matte = s.matte_rgb().ok().flatten().map(hex).unwrap_or_default();
-    for (cell, image) in placed {
-        let [x0, y0, x1, y1] = cell.map_or([0, 0, w, h], |c| c.px);
-        let (cw, ch) = (x1 - x0, y1 - y0);
-        let pos = format!("left: {x0}px; top: {y0}px; width: {cw}px; height: {ch}px;");
-        let o = cell.and_then(|c| c.area.id).and_then(|i| doc.slice_options(i)).cloned().unwrap_or_default();
-        match image {
-            Some(src) => {
-                let img = format!("<img src=\"{}\" width=\"{cw}\" height=\"{ch}\" alt=\"{}\">", attr(src), attr(&o.alt));
-                if o.url.is_empty() {
-                    let _ = writeln!(out, "<div style=\"{pos}\">{img}</div>");
-                } else {
-                    let target = if o.target.is_empty() { String::new() } else { format!(" target=\"{}\"", attr(&o.target)) };
-                    let title = if o.message.is_empty() { String::new() } else { format!(" title=\"{}\"", attr(&o.message)) };
-                    let _ = writeln!(out, "<a href=\"{}\"{target}{title} style=\"{pos}\">{img}</a>", attr(&o.url));
-                }
-            }
-            None => {
-                let bg = match o.background.as_str() {
-                    "" => String::new(),
-                    "matte" if !matte.is_empty() => format!(" background: {matte};"),
-                    c if c.starts_with('#') => format!(" background: {};", attr(c)),
-                    _ => String::new(),
-                };
-                let justify = match o.h_align {
-                    CellAlign::Center => "center",
-                    CellAlign::Right => "flex-end",
-                    _ => "flex-start",
-                };
-                let align = match o.v_align {
-                    CellVAlign::Middle => "center",
-                    CellVAlign::Bottom => "flex-end",
-                    CellVAlign::Baseline => "baseline",
-                    _ => "flex-start",
-                };
-                // No Image: the cell's text as it is (HTML allowed); HTML Text: the type's text.
-                let text = match o.kind {
-                    SliceKind::HtmlText => cell
-                        .and_then(|c| c.area.id)
-                        .and_then(|i| doc.node(i))
-                        .and_then(|n| match &n.kind {
-                            NodeKind::Text(t) => Some(t.plain_text().split(['\n', '\r', '\u{2029}']).map(attr).collect::<Vec<_>>().join("<br>")),
-                            _ => None,
-                        })
-                        .unwrap_or_default(),
-                    _ => o.text.clone(),
-                };
-                let _ = writeln!(out, "<div style=\"{pos}{bg} display: flex; justify-content: {justify}; align-items: {align};\">{text}</div>");
-            }
-        }
-    }
-    out.push_str("</div>\n</body>\n</html>\n");
-    out
 }
 
 // ---------- commands ----------
@@ -1328,6 +1301,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let rich = rich_black(s, p, C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;
     s.note_journal("richBlack", json!(rich));
+    let when = super::fileio::screen_naming_time(s).map_or([1970, 1, 1, 0, 0, 0], vectorcraft_doc::metadata::civil);
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
@@ -1337,21 +1311,28 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
+    // Siblings keep the path's own separators.
+    let dir = path.map(super::fileio::folder_of);
+    if settings.output == WebOutput::Html {
+        settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
+    }
     let uncut_before = uncut_strokes();
     let (WebFiles { files, size: (width, height), shown }, mut warnings) =
-        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem)).map_err(|e| bad(C, e))?;
+        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
-    let Some(path) = path else {
+    let (Some(path), Some(dir)) = (path, dir) else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
         return Ok(json!({ "files": rows, "bytes": total, "width": width, "height": height, "warnings": warnings }));
     };
-    // Siblings keep the path's own separators.
-    let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
-    // A lone image goes where it was asked to.
-    let targets: Vec<String> =
-        files.iter().map(|f| if files.len() == 1 && !f.name.contains('/') { path.to_string() } else { format!("{dir}{}", f.name) }).collect();
+    // The whole image without a page and a page without images go where they were asked to; a lone slice's image keeps the
+    // name its settings give.
+    let whole = files.len() == 1 && files.first().is_some_and(|f| f.whole || settings.output == WebOutput::Html);
+    let targets: Vec<String> = if whole { vec![path.to_string()] } else { files.iter().map(|f| format!("{dir}{}", f.name)).collect() };
+    if settings.output == WebOutput::Html {
+        settings.output_settings.keep_background(dir, &targets).map_err(|e| bad(C, e))?;
+    }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
@@ -1366,8 +1347,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
-    if files.iter().any(|f| f.name.contains('/')) {
-        super::fileio::create_dir(&format!("{dir}{IMAGES}"))?;
+    if let Some((folder, _)) = files.iter().find_map(|f| f.name.split_once('/')) {
+        super::fileio::create_dir(&format!("{dir}{folder}"))?;
     }
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
@@ -1641,7 +1622,7 @@ fn load_color_table(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "colors": t.colors.iter().map(|c| hex(*c)).collect::<Vec<_>>(),
         "transparentIndex": t.transparent,
-        "settings": loaded.to_json(),
+        "settings": loaded.shown_json(),
     }))
 }
 
@@ -1935,7 +1916,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     warnings.extend(long_packet_warning(doc, &fit.settings));
     Ok(json!({
         "targetBytes": target, "achieved": fit.achieved, "bytes": fit.bytes, "format": fit.settings.format.id(),
-        "settings": fit.settings.to_json(), "trials": fit.trials, "images": files.len(), "warnings": warnings,
+        "settings": fit.settings.shown_json(), "trials": fit.trials, "images": files.len(), "warnings": warnings,
     }))
 }
 
@@ -1943,10 +1924,11 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     const S: &str = "webExport.settings";
     let base = if bool_or(p, "reset", false) { WebSettings::default() } else { s.last_web_settings() };
     let next = s.web_settings_over(&base, p).map_err(|e| bad(S, e))?;
+    next.output_settings.check_kept(p).map_err(|e| bad(S, e))?;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         s.prefs.web_export_settings = Some(next.clone());
     }
-    Ok(json!({ "settings": next.to_json() }))
+    Ok(json!({ "settings": next.shown_json() }))
 }
 
 fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1954,7 +1936,7 @@ fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
         .into_iter()
         .map(|p| (p, true))
         .chain(s.prefs.web_export_presets.iter().cloned().map(|p| (p, false)))
-        .map(|(p, builtin)| json!({ "name": p.name, "builtIn": builtin, "settings": p.settings.to_json() }));
+        .map(|(p, builtin)| json!({ "name": p.name, "builtIn": builtin, "settings": p.settings.shown_json() }));
     Ok(json!({ "presets": rows.collect::<Vec<_>>() }))
 }
 
@@ -1971,7 +1953,9 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(Value::Object(inner)) = keys.remove("settings") {
         keys.extend(inner);
     }
-    let settings = s.web_settings_over(&base, &Value::Object(keys)).map_err(|e| bad(S, e))?;
+    let keys = Value::Object(keys);
+    let settings = s.web_settings_over(&base, &keys).map_err(|e| bad(S, e))?;
+    settings.output_settings.check_kept(&keys).map_err(|e| bad(S, e))?;
     let name = match str_param(p, "newName").map(str::trim) {
         Some("") => return Err(bad(S, "`newName` is empty")),
         Some(n) if is_builtin(n) || saved_index(&s.prefs.web_export_presets, n).is_some_and(|i| Some(i) != at) => {
@@ -1985,7 +1969,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(slot) => *slot = preset,
         None => s.prefs.web_export_presets.push(preset),
     }
-    Ok(json!({ "name": name, "settings": settings.to_json(), "created": at.is_none() }))
+    Ok(json!({ "name": name, "settings": settings.shown_json(), "created": at.is_none() }))
 }
 
 fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {

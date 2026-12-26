@@ -2,7 +2,7 @@
 //! that wraps to the room the panel has. Docked along the bottom of the window (`window.panel.dock {panel:
 //! "swatchStrip", anchor: "canvas", placement: {"Edge": "Bottom"}}`, or a drop on the bottom edge) the chips run
 //! across in one line; in a dock column or a narrow floating window they wrap down the column, and scroll when they
-//! do not fit.
+//! do not fit. A dock column or floating window with no other panel in it narrows to one chip ([`least_size`]).
 //!
 //! A click on a chip, or Space or Enter on the focused chip, sets the fill (`paint.setFill`); a right-click, an
 //! Alt-click, Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action
@@ -13,12 +13,18 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use craft::behavior::{IconId, Proposal};
 use craft::theme::Srgba;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::overlay::offer_context_menu;
 use craft::ui::contract::{Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::display::Icon;
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
-use egui::{Event, PointerButton, Rect, Ui};
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::StyleCx;
+use egui::{Event, PointerButton, Rect, Ui, Vec2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::Document;
@@ -26,9 +32,20 @@ use vectorcraft_doc::Document;
 use super::color::indicator_color;
 use super::srgba;
 use crate::VectorcraftApp;
+use crate::panel_docking::PANEL_MIN_WIDTH;
 
 /// The panel's id, as `window.panel` takes it.
 pub const ID: &str = "swatchStrip";
+
+/// The panel's icon: in the icon column, and in its message while no document is open.
+pub const ICON: &str = "swatch-book";
+
+/// The least size of the panel's body: one chip with the panel's padding around it, and beside the chip the scroll bar.
+/// A chip is as high and wide as a control, which grows with the line height of the interface font.
+pub fn least_size(style: &StyleCx<'_>) -> Vec2 {
+    let chip = style.control().height + 2.0 * style.tokens.space.pad.regular;
+    vec2(chip + style.tokens.size.handle.sm, chip)
+}
 
 /// One chip: its name, the color it shows (`None`: the None chip) and the paint params a pick sends.
 struct Chip {
@@ -120,10 +137,32 @@ fn display(app: &VectorcraftApp) -> Option<Rc<StripDisplay>> {
     }))
 }
 
+/// What the strip shows while no document is open: the message, or the panel's icon where the panel is narrower than
+/// the other panels' minimum or too short for the message. The icon's name and tooltip say what the message says.
+fn no_document(ui: &mut Ui) {
+    let (title, body) = (tl!("No document"), tl!("Open a document to see its swatches."));
+    let room = ui.available_size();
+    let padding = 2.0 * Env::of(ui).tokens.tokens().space.pad.regular;
+    // Half a point of slack for a size rounded to whole pixels: a flyout is made as tall as the message measures.
+    let fits = room.x + padding + 0.5 >= PANEL_MIN_WIDTH && {
+        let message = Stack::new().id_salt("strip-message").measure_in(ui, Proposal::Width(room.x), |ui, _| {
+            super::empty_state(ui, ICON, title, body);
+        });
+        message.y <= room.y + 0.5
+    };
+    if fits {
+        super::empty_state(ui, ICON, title, body);
+    } else {
+        Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
+            Icon::new(IconSpec::svg(IconId::new(ICON))).label(title).tooltip(body).show(ui);
+        });
+    }
+}
+
 /// The panel's body.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(display) = display(app) else {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
+        no_document(ui);
         return;
     };
     let StripDisplay { chips, keys } = display.as_ref();
@@ -135,7 +174,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Where each chip shows (clipped to the scroll area), for placing the frame's right-button events.
     // A sizing pass draws the chips first; the drawing pass after it writes over its rects.
     let mut hits: Vec<Option<Rect>> = vec![None; chips.len()];
-    Stack::new().id_salt(ID).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
+    // The scroll area's edge fade is nearly as long as a chip is high, so it would tint every chip of a one-row strip.
+    Stack::new().id_salt(ID).fill().scroll(Scroll::vertical().unfaded()).show(ui, |ui, _| {
         Row::new().fill_width().wrap(true).show(ui, |ui, _| {
             for (at, (chip, key)) in chips.iter().zip(keys).enumerate() {
                 let swatch = match chip.color {
@@ -206,19 +246,7 @@ mod tests {
     use crate::VectorcraftApp;
     use crate::tests::panel_harness::Panel;
 
-    /// A document with three global color swatches (art painted with one stays linked to it) and a gradient swatch,
-    /// and one selected rectangle.
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        for (name, color) in [("Strip Red", "#cc2222"), ("Strip Green", "#22aa44"), ("Strip Blue", "#2244cc")] {
-            app.run("swatch.new", json!({"name": name, "color": color, "global": true})).unwrap();
-        }
-        let ramp = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#000"}, {"offset": 1, "color": "#fff"}]});
-        app.run("swatch.new", json!({"name": "Strip Ramp", "gradient": ramp})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
-        app
-    }
+    include!("../tests/support/panels/swatch_strip/tests.rs");
 
     /// The fill and stroke the Fill and Stroke proxies show: the selected rectangle's.
     fn paints(panel: &Panel) -> (Paint, Paint) {
@@ -475,45 +503,6 @@ mod tests {
         assert!(paints(&panel).0.is_none(), "a click on None takes the fill off");
         panel.secondary_click("None");
         assert!(paints(&panel).1.is_none(), "a right-click on None takes the stroke off");
-    }
-
-    #[test]
-    fn only_color_swatches_get_chips() {
-        let panel = Panel::new(app(), show);
-        assert!(panel.shows("Strip Red"), "a color swatch has a chip");
-        assert!(!panel.shows("Strip Ramp"), "a gradient swatch has none");
-    }
-
-    #[test]
-    fn two_swatches_with_one_name_keep_a_chip_each() {
-        let mut app = app();
-        let st = app.session.doc_mut().expect("a document");
-        let green = std::sync::Arc::make_mut(&mut st.doc).swatch_mut("Strip Green").expect("the green swatch");
-        green.name = "Strip Red".to_owned();
-        let panel = Panel::new(app, show);
-        assert_eq!(panel.count_named("Strip Red"), 2, "each of the two swatches named Strip Red has a control of its own");
-    }
-
-    #[test]
-    fn the_chips_run_along_a_wide_strip_and_wrap_down_a_narrow_one() {
-        let mut panel = Panel::new(app(), show);
-        let names = ["None", "Strip Red", "Strip Green", "Strip Blue"];
-
-        panel.room(vec2(4000.0, 200.0)).frame();
-        panel.frame();
-        let rects: Vec<_> = names.iter().map(|n| panel.rect(n)).collect();
-        for pair in rects.windows(2) {
-            assert!((pair[0].center().y - pair[1].center().y).abs() < 1.0, "the chips share one line: {pair:?}");
-            assert!(pair[0].right() <= pair[1].left(), "each chip lies after the one before it without overlapping: {pair:?}");
-        }
-
-        let one_chip = rects[0].width();
-        panel.room(vec2(one_chip * 2.5, 2000.0)).frame();
-        panel.frame();
-        let first = panel.rect("None");
-        let last = panel.rect("Strip Blue");
-        assert!(last.top() >= first.bottom(), "in a narrow column a later chip wraps below the first: {first:?} {last:?}");
-        assert!(last.right() <= one_chip * 2.5 + 0.5, "the chips stay inside the column: {last:?}");
     }
 
     /// Whether `node` holds panel `panel`.

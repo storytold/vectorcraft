@@ -3,21 +3,10 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
-/// Tall enough for the whole Basic toolbar, the whole drawer and the whole Add Tool… menu.
-const SCREEN: egui::Vec2 = vec2(1000.0, 5000.0);
-/// The rail's Edit Toolbar button, by its access name.
-const EDIT: &str = "Edit Toolbar"; // PLAN: assumed `RailWords::edit_toolbar` in English
+include!("../tests/support/edit_toolbar/tests.rs");
+
 /// The + button of a toolbar made with New Toolbar.
 const ADD: &str = "Add Tool…";
-
-/// What a frame drew, by access name: (name, bounds).
-type Nodes = Vec<(String, Rect)>;
-
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app
-}
 
 fn slots(app: &VectorcraftApp) -> Vec<Vec<&'static str>> {
     crate::toolbar::slots(app).into_iter().map(|(_, s)| s).collect()
@@ -28,74 +17,14 @@ fn slot_of(app: &VectorcraftApp, tool: &str) -> Option<usize> {
     slots(app).iter().position(|s| s.contains(&tool))
 }
 
-fn ctx() -> egui::Context {
-    let ctx = crate::testing::ui_context();
-    ctx.enable_accesskit();
-    ctx
-}
-
-/// One whole app frame at `time`; returns the named nodes it drew.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, events: Vec<Event>) -> Nodes {
-    let input = RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
-    let out = crate::testing::app_frame(app, ctx, input);
-    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
-    nodes
-        .into_iter()
-        .filter_map(|(_, n)| {
-            let b = n.bounds()?;
-            Some((n.label()?.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
-        })
-        .collect()
-}
-
-/// Two frames, so a drawer or menu opened by the first has its size and is drawn.
-fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> Nodes {
-    frame(app, ctx, time, vec![]);
-    frame(app, ctx, time + 0.05, vec![])
-}
-
-/// The bounds of the nodes called `name`, top first.
-fn named(nodes: &Nodes, name: &str) -> Vec<Rect> {
-    let mut at: Vec<Rect> = nodes.iter().filter(|(n, _)| n.trim() == name).map(|(_, r)| *r).collect();
-    at.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
-    at
-}
-
 /// The first node called `name`.
 fn one(nodes: &Nodes, name: &str) -> Rect {
     named(nodes, name).first().copied().unwrap_or_else(|| panic!("no `{name}` drawn"))
 }
 
-/// The first node called `name` that lies inside `within`.
-fn inside(nodes: &Nodes, name: &str, within: Rect) -> Rect {
-    named(nodes, name).into_iter().find(|r| within.contains(r.center())).unwrap_or_else(|| panic!("no `{name}` inside {within:?}"))
-}
-
-/// The open drawer: the Edit Toolbar node that holds its cells, larger than the ••• buttons of that name.
-fn drawer(nodes: &Nodes) -> Rect {
-    named(nodes, EDIT).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the drawer is open")
-}
-
-/// The rail's Edit Toolbar button while the drawer is open: the node of that name outside the drawer, whose title has
-/// the name too. Its size does not tell it apart: scrolled out of view, the button keeps a node with no width or height.
-fn rail_button(nodes: &Nodes) -> Rect {
-    let open = drawer(nodes);
-    named(nodes, EDIT).into_iter().find(|r| !open.contains(r.center())).expect("the rail's Edit Toolbar button")
-}
-
 /// The toolbar button of `tool`: the rail names a tool by its label (its shortcut is in its tip).
 fn button_name(tool: &str) -> String {
     tl!(tool_info(tool).unwrap().label).to_string()
-}
-
-fn button(pos: Pos2, pressed: bool) -> Event {
-    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
-}
-
-fn click(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, at: Pos2) -> Nodes {
-    frame(app, ctx, time, vec![Event::PointerMoved(at), button(at, true)]);
-    frame(app, ctx, time + 0.05, vec![button(at, false)]);
-    settle(app, ctx, time + 0.1)
 }
 
 /// A press at `from` dragged to `to` in steps, one frame each, then released there.
@@ -127,148 +56,6 @@ fn the_drawer_frames_every_flyout_group_once() {
     assert_eq!(under("rectangle"), Some("Shapes"));
     assert_eq!(under("objectsOnPath"), Some("Modify"), "framed with the Blend tool");
     assert_eq!(heading("objectsOnPath"), "Modify", "though not in the Basic toolbar");
-}
-
-/// The Show section's controls (#1736): each shows (true), hides (false) or toggles, saved with
-/// the preferences; an unknown control is an error naming them.
-#[test]
-fn toolbar_show_turns_the_controls_under_the_tools_on_and_off() {
-    let mut app = app();
-    let all_on = json!({"fillStroke": true, "coloring": true, "drawMode": true, "screenMode": true});
-    assert_eq!(app.run("toolbar.show", json!({})).unwrap(), all_on);
-    assert_eq!(app.run("toolbar.show", json!({"control": "coloring"})).unwrap()["coloring"], json!(false));
-    assert_eq!(app.run("toolbar.show", json!({"control": "screenMode", "on": false})).unwrap()["screenMode"], json!(false));
-    assert!(!app.ui.toolbar_show.coloring && !app.ui.toolbar_show.screen_mode && app.ui.toolbar_show.fill_stroke);
-    let err = app.run("toolbar.show", json!({"control": "swatches"})).unwrap_err();
-    assert!(err.contains("swatches") && err.contains("fillStroke"), "{err}");
-    // Saved with the preferences; older preferences show them all.
-    let saved = serde_json::to_value(&app.ui).unwrap();
-    assert_eq!(serde_json::from_value::<crate::state::UiState>(saved).unwrap().toolbar_show, app.ui.toolbar_show);
-    let mut old = serde_json::to_value(&app.ui).unwrap();
-    old.as_object_mut().unwrap().remove("toolbar_show");
-    assert_eq!(serde_json::from_value::<crate::state::UiState>(old).unwrap().toolbar_show, crate::state::ToolbarShow::default());
-}
-
-/// The drawer's Show toggles are labeled: they sit in a field named "Show" whose label comes before them.
-#[test]
-fn the_drawer_labels_its_show_toggles() {
-    let mut app = app();
-    let ctx = ctx();
-    settle(&mut app, &ctx, 0.0);
-    app.run("window.editToolbar", json!({"open": true})).unwrap();
-    let nodes = settle(&mut app, &ctx, 1.0);
-    let open = drawer(&nodes);
-    let first = inside(&nodes, "Fill and Stroke Controls", open);
-    let label = named(&nodes, "Show").into_iter().chain(named(&nodes, "Show:")).find(|r| open.contains(r.center())).unwrap_or_else(|| {
-        panic!("the drawer shows a Show label: {:?}", nodes.iter().filter(|(_, r)| open.contains(r.center())).collect::<Vec<_>>())
-    });
-    assert!(label.expand(0.5).contains_rect(first), "the Show field {label:?} holds the toggles {first:?}");
-    assert!(label.left() < first.left(), "the Show label in {label:?} comes before the toggles {first:?}");
-}
-
-/// One whole app frame at `time` in a window of `size`; returns the named nodes it drew.
-fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, time: f64, events: Vec<Event>) -> Nodes {
-    let input = RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
-    let out = crate::testing::app_frame(app, ctx, input);
-    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
-    nodes
-        .into_iter()
-        .filter_map(|(_, n)| {
-            let b = n.bounds()?;
-            Some((n.label()?.to_string(), Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
-        })
-        .collect()
-}
-
-/// The drawer, opened with `window.editToolbar` in a window of `size`, after it settles; returns the last frame's
-/// nodes and the time of the next frame.
-fn open_drawer(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2) -> (Nodes, f64) {
-    frame_in(app, ctx, size, 0.0, vec![]);
-    app.run("window.editToolbar", json!({"open": true})).unwrap();
-    let mut time = 1.0;
-    let mut nodes = Vec::new();
-    for _ in 0..3 {
-        nodes = frame_in(app, ctx, size, time, vec![]);
-        time += 0.05;
-    }
-    assert!(app.ui.tools_drawer, "premise: the drawer is open");
-    (nodes, time)
-}
-
-/// Clicking the drawer's Draw Mode Controls toggle again and again leaves the drawer open, in one and two columns
-/// and in a window short enough that the Tools panel scrolls. The toggle adds or removes a whole row under the
-/// tools, above the Edit Toolbar button the drawer opened from.
-#[test]
-fn toggling_draw_mode_controls_keeps_the_drawer_open() {
-    let label = "Draw Mode Controls";
-    for double in [false, true] {
-        for size in [SCREEN, vec2(1000.0, 420.0)] {
-            let mut app = app();
-            let ctx = ctx();
-            app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
-            let (mut nodes, mut time) = open_drawer(&mut app, &ctx, size);
-            for n in 0..4 {
-                let at = inside(&nodes, label, drawer(&nodes)).center();
-                let before = rail_button(&nodes);
-                frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), button(at, true)]);
-                frame_in(&mut app, &ctx, size, time + 0.05, vec![button(at, false)]);
-                for k in 2..5 {
-                    nodes = frame_in(&mut app, &ctx, size, time + 0.05 * f64::from(k), vec![]);
-                }
-                time += 0.5;
-                assert_eq!(app.ui.toolbar_show.draw_mode, n % 2 == 1, "click {} on {label} should toggle the row", n + 1);
-                assert!(app.ui.tools_drawer, "click {} on {label} closed the drawer (two columns {double}, window {size:?})", n + 1);
-                // The tall window shows the whole rail; the short one clips the button's bounds to the rail's view.
-                if size == SCREEN {
-                    let after = rail_button(&nodes);
-                    assert!(
-                        (after.center().y - before.center().y).abs() > 1.0,
-                        "click {} on {label} should move the Edit Toolbar button: {before:?} to {after:?} (two columns {double})",
-                        n + 1
-                    );
-                }
-            }
-            assert!(app.ui.toolbar_show.draw_mode, "four clicks on {label} leave it on (two columns {double}, window {size:?})");
-        }
-    }
-}
-
-/// Scrolling the Tools panel a few points at a time, from its foot up, leaves the drawer open while the Edit Toolbar
-/// button passes out of the rail's view.
-#[test]
-fn scrolling_the_tools_panel_keeps_the_drawer_open() {
-    let size = vec2(1000.0, 420.0);
-    let wheel = |dy: f32| Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(0.0, dy),
-        modifiers: Default::default(),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-    };
-    let mut app = app();
-    let ctx = ctx();
-    let (nodes, mut time) = open_drawer(&mut app, &ctx, size);
-    let at = pos2(rail_button(&nodes).center().x, size.y / 2.0);
-    frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(-5000.0)]);
-    for _ in 0..4 {
-        time += 0.05;
-        frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
-    }
-    assert!(app.ui.tools_drawer, "premise: scrolled to the foot, the drawer is open");
-    let mut nodes = frame_in(&mut app, &ctx, size, time + 0.01, vec![]);
-    let foot = rail_button(&nodes);
-    assert!(foot.is_positive(), "premise: scrolled to the foot, the rail shows its Edit Toolbar button: {foot:?}");
-    for step in 0..30 {
-        time += 0.05;
-        frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at), wheel(2.0)]);
-        for _ in 0..3 {
-            time += 0.05;
-            nodes = frame_in(&mut app, &ctx, size, time, vec![Event::PointerMoved(at)]);
-        }
-        assert!(app.ui.tools_drawer, "a scroll up by {} points closed the drawer", 2 * (step + 1));
-    }
-    let gone = rail_button(&nodes);
-    assert!(!gone.is_positive(), "the scroll took the rail's Edit Toolbar button out of view: {foot:?}, then {gone:?}");
 }
 
 #[test]
@@ -849,25 +636,6 @@ fn the_drawer_menu_names_basic_and_advanced_and_checks_the_layout_shown() {
     }
 }
 
-/// `window.toolbarAdvanced` is checked by its `advanced` param against the Tools panel's layout, by
-/// the layout alone without one (Window › Toolbars › Advanced), and never with a param the command
-/// rejects.
-#[test]
-fn the_advanced_item_is_checked_by_its_layout_param() {
-    let mut app = app();
-    for advanced in [false, true] {
-        app.run("window.toolbarAdvanced", json!({ "advanced": advanced })).unwrap();
-        let checked = |p: Value| crate::menus::checked(&app, "window.toolbarAdvanced", &p);
-        assert_eq!(checked(json!({})), Some(advanced), "no param follows the layout");
-        assert_eq!(checked(json!({ "advanced": null })), Some(advanced), "null is no param");
-        assert_eq!(checked(json!({ "advanced": advanced })), Some(true), "the layout shown");
-        assert_eq!(checked(json!({ "advanced": !advanced })), Some(false), "the other layout");
-        assert_eq!(checked(json!({ "advanced": "true" })), Some(false), "a param the command rejects");
-        assert!(app.run("window.toolbarAdvanced", json!({ "advanced": "true" })).is_err());
-        assert_eq!(app.ui.toolbar_advanced, advanced, "a rejected param leaves the layout");
-    }
-}
-
 /// A toolbar edited and saved before the Trim at Crossings Tool joined the Scissors group keeps
 /// its saved layout: the tool stays in the drawer until Reset Toolbar or a drag adds it.
 #[test]
@@ -1334,33 +1102,6 @@ fn command_buttons_are_added_moved_and_removed_by_their_commands() {
     assert_eq!(crate::custom_toolbars::find(&app.ui, &copy).unwrap().commands.len(), 2, "the copy keeps its own");
 }
 
-/// What a frame drew inside the toolbar called Mine, by access name: (name, bounds, dimmed).
-fn on_mine(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> Vec<(String, Rect, bool)> {
-    frame(app, ctx, time, vec![]);
-    let input = RawInput { time: Some(time + 0.05), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
-    let out = crate::testing::app_frame(app, ctx, input);
-    let nodes: Vec<(String, Rect, bool)> = out
-        .platform_output
-        .accesskit_update
-        .map(|u| u.nodes)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(_, n)| {
-            let b = n.bounds()?;
-            let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
-            Some((n.label()?.to_string(), rect, n.is_disabled()))
-        })
-        .collect();
-    let bar = nodes.iter().filter(|(n, ..)| n == "Mine").map(|(_, r, _)| *r).max_by(|a, b| a.area().total_cmp(&b.area()));
-    let Some(bar) = bar else { return vec![] };
-    nodes.into_iter().filter(|(n, r, _)| n != "Mine" && bar.contains(r.center())).collect()
-}
-
-/// The button inside the toolbar called Mine whose name is `name`: its bounds and whether it is dimmed.
-fn mine_button(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, name: &str) -> Option<(Rect, bool)> {
-    on_mine(app, ctx, time).into_iter().find(|(n, ..)| n.trim() == name).map(|(_, r, off)| (r, off))
-}
-
 /// Whether the button inside the toolbar called Mine whose name is `name` is pressed, by the toggled or selected state
 /// it reports, as a whole app frame at `time` draws it; the names of the toolbar's nodes when no such button is drawn
 /// or it reports neither state.
@@ -1407,33 +1148,6 @@ fn a_show_or_hide_button_is_pressed_while_its_view_shows() {
     assert_eq!(mine_pressed(&mut app, &ctx, 2.0, renamed), Ok(false), "a renamed button is not pressed while they are hidden");
     app.run("view.rulers", json!({})).unwrap();
     assert_eq!(mine_pressed(&mut app, &ctx, 3.0, renamed), Ok(true), "a renamed button is pressed while they show");
-}
-
-/// A command button shows its command's label, without the ellipsis, and a click runs what the
-/// command's menu item runs. While that item would be dimmed, the button is dimmed too and a click
-/// runs nothing.
-#[test]
-fn a_command_button_runs_its_command_and_is_dimmed_while_it_cannot() {
-    let mut app = VectorcraftApp::new(vectorcraft_testkit::fixtures::Fixture::Multi.session(), Default::default());
-    let ctx = ctx();
-    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
-    for c in ["object.group", "object.path.cleanUp"] {
-        app.run("toolbar.addCommand", json!({"command": c, "toolbar": "Mine"})).unwrap();
-    }
-    let undo = |app: &VectorcraftApp| app.session.active().map_or(0, |d| d.history.undo.len());
-    app.run("select.set", json!({"ids": []})).unwrap();
-    let (at, off) = mine_button(&mut app, &ctx, 0.0, "Group").expect("the button shows Group");
-    assert!(off, "dimmed with nothing selected");
-    let before = undo(&app);
-    click(&mut app, &ctx, 1.0, at.center());
-    assert_eq!(undo(&app), before, "a dimmed button runs nothing");
-    app.run("select.all", json!({})).unwrap();
-    let (at, off) = mine_button(&mut app, &ctx, 2.0, "Group").expect("the button shows Group");
-    assert!(!off, "not dimmed with objects selected");
-    click(&mut app, &ctx, 3.0, at.center());
-    assert!(undo(&app) > before, "Group ran");
-    assert!(mine_button(&mut app, &ctx, 4.0, "Clean Up").is_some(), "the button shows Clean Up");
-    assert!(mine_button(&mut app, &ctx, 4.5, "Clean Up…").is_none(), "without the ellipsis");
 }
 
 /// Command buttons are kept with the preferences, and a toolbar saved before toolbars held commands

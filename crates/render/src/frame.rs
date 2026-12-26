@@ -248,10 +248,10 @@ pub struct FrameStats {
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
     /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, contour gradients
     /// with larger cells because the view shows more than one picture holds or takes too long to
-    /// sample, and every filter
-    /// layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen in a
-    /// group or an effect's raster. A part of the frame rendered on its own can draw that art with
-    /// other pixels than the whole frame does.
+    /// sample, patterns squeezed so far that a large frame draws their tiles averaged down, and every
+    /// filter layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen
+    /// in a group or an effect's raster. A part of the frame rendered on its own can draw that art
+    /// with other pixels than the whole frame does.
     pub view_sized: usize,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
