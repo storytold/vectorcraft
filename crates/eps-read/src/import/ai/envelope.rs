@@ -208,6 +208,8 @@ thread_local! {
     /// How many objects [`MAX_DASH_CHECKS`] counts have been drawn on this thread to check them
     /// against their looks.
     pub(crate) static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The raster effects resolution of the latest drawn-look comparison on this thread.
+    pub(super) static LAST_COMPARISON_PPI: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 /// The most rows or columns of a mesh read (Make with Mesh's own limit).
 const MAX_GRID: u32 = 50;
@@ -762,15 +764,18 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
     Some(NodeKind::Envelope { content, kind: Box::new(kind), fidelity, editing, options, frame: Box::default() })
 }
 
-/// What the import's documents hold that art refers to: the patterns and image blobs.
+/// Document settings and assets used to compare art.
 pub(super) struct Shared<'a> {
     pub(super) patterns: &'a [PatternDef],
     pub(super) images: &'a BTreeMap<String, ImageBlob>,
+    /// The document's raster effects resolution in pixels per inch.
+    pub(super) ppi: f64,
 }
 
 /// A document of `node` alone, on a layer with id `layer`, with the patterns and images it shows.
 fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
     let mut doc = Document::new(1.0, 1.0);
+    doc.raster_effects_ppi = shared.ppi;
     let mut l = Node::layer(layer, "", LayerColor::Preset(0));
     if let Some(c) = l.children_mut() {
         c.push(Arc::new(node.clone()));
@@ -797,13 +802,13 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 /// object's other paints, over it or under it, don't hide widths or dashes unlike the look's. A group
 /// with drawn looks put back in it is weighed against those looks the same way
 /// (`read::member_looks`): then they are what `with` has and `without` doesn't paint, under the
-/// group's effects, and `least` is infinite.
+/// group's effects, and `least` is infinite. A path drawn with brush pieces beside other paint uses
+/// the same comparison, with and without the brush pieces under the same mask.
 pub(super) struct WeighedStroke {
-    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
-    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
-    /// opacity, so that one too faint for its edges to be compared doesn't show.
+    /// The object, shown, with the paint being weighed. For a stroke built by [`Self::new`], only
+    /// reshaping effects count, and the stroke is at half opacity and has no arrowheads.
     pub(super) with: Node,
-    /// The same with this stroke at no opacity.
+    /// The same with the weighed paint removed or at zero opacity.
     pub(super) without: Node,
     /// The shortest length of the stroke that must show: its width where it is widest and, when its
     /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
@@ -1259,7 +1264,7 @@ impl WarpedType {
             i += 1;
             let mut envelope = art.clone();
             (envelope.id, envelope.kind) = (id, kind);
-            let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+            let shared = Shared { patterns: &doc.patterns, images: &doc.images, ppi: doc.raster_effects_ppi };
             let mut live_one = envelope.clone();
             (live_one.visible, live_one.opacity) = (true, 1.0);
             if drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent) {
@@ -1407,7 +1412,7 @@ impl WarpedType {
         } else {
             look
         };
-        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images, ppi: doc.raster_effects_ppi };
         warped_alike(&live, &drawn, Some(&stroke), layer, &shared, if counts { &self.pages } else { &[] }, &mut self.spent)
     }
 
@@ -1476,7 +1481,7 @@ impl WarpedType {
             if *checks > 0 {
                 *checks -= 1;
                 let layer = doc.alloc_id();
-                let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+                let shared = Shared { patterns: &doc.patterns, images: &doc.images, ppi: doc.raster_effects_ppi };
                 let (mut shown, mut plain) = (whole.clone(), look.clone());
                 // The mask would be on either, so what it covers is compared too.
                 if mask.is_some() {
@@ -1541,7 +1546,7 @@ impl WarpedType {
         let mut found = objects_in_masks(&doc.layers, aside, &masked.keys().copied().collect(), self.non_printing);
         let compared = compared_in_masks(&doc.layers, &masked, self.non_printing);
         let layer = doc.alloc_id();
-        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images, ppi: doc.raster_effects_ppi };
         let mut looks = HashMap::new();
         // The images with such effects as their drawn looks show them, each with its opacity mask where the look
         // takes that too.
@@ -1908,7 +1913,7 @@ pub fn last_copy_shows(object: &Node, doc: &Document) -> bool {
     if !paints(&without_transforms(&live), 0) {
         return true;
     }
-    let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+    let shared = Shared { patterns: &doc.patterns, images: &doc.images, ppi: doc.raster_effects_ppi };
     // No object has this id: it only holds the object on a layer.
     let layer = NodeId(u64::MAX);
     let Some(fewer) = with_one_copy_fewer(&live) else { return false };
@@ -2008,6 +2013,8 @@ fn alike_within(
         return false;
     }
     let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
+    #[cfg(test)]
+    LAST_COMPARISON_PPI.set(Some(x.raster_effects_ppi));
     let Some((any, solid, inked)) = differing(&x, &y, region, scale) else { return false };
     let inked = weighed.map_or(inked, |w| w.shown(layer, shared, region, scale));
     if inked == 0 {
@@ -2029,7 +2036,10 @@ fn alike_on_pages(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>,
         return true;
     }
     let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
-    within_share(&alone(live, layer, shared), &alone(drawn, layer, shared), region, pages, spent, stays)
+    let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
+    #[cfg(test)]
+    LAST_COMPARISON_PPI.set(Some(x.raster_effects_ppi));
+    within_share(&x, &y, region, pages, spent, stays)
 }
 
 /// Do `x` and `y`, which draw in `region`, differ on each of `pages` they are on within what `spent`
@@ -2068,6 +2078,33 @@ fn within_share(x: &Document, y: &Document, region: Rect, pages: &[Rect], spent:
     true
 }
 
+/// Would [`warped_alike`] hold for `drawn`, of solid paints, against a look that draws the same, on
+/// `layer`, a layer id no other node has? It has no paint, or it inks a pixel, drawn as the comparison
+/// draws it, twice as strongly as the comparison needs, as a look's numbers are rounded.
+/// When the brushes are weighed, [`weighed_compares`] also checks their contribution.
+pub(super) fn compares(drawn: &Node, layer: NodeId) -> bool {
+    if !paints(drawn, 0) {
+        return true;
+    }
+    let Some(region) = drawn.visual_bounds().map(|b| b.inflate(2.0, 2.0)) else { return false };
+    if !region.is_finite() || region.width().max(region.height()) > 1e6 {
+        return false;
+    }
+    let images = BTreeMap::new();
+    let doc = alone(drawn, layer, &Shared { patterns: &[], images: &images, ppi: 72.0 });
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let pixels = vectorcraft_render::Renderer::new().render_region_with(&doc, region, compare_scale(region), &opts).pixels;
+    pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 16)
+}
+
+/// Does the weighed paint change any pixels where the reader compares the group with its look?
+pub(super) fn weighed_compares(weighed: &WeighedStroke, layer: NodeId) -> bool {
+    let drawn = &weighed.with;
+    let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 72.0 };
+    compared_region(effects_reach(drawn, layer, &shared), drawn)
+        .is_some_and(|region| weighed.shown(layer, &shared, region, compare_scale(region)) > 0)
+}
+
 /// Does `n`, shown, paint anything: a fill or stroke of its own or of its type with a paint, an
 /// effect, or an object of another kind than a path, type or container (an image, a mesh, a symbol
 /// instance…)? Hidden objects paint nothing. Past `depth` 64 it is taken to paint.
@@ -2093,6 +2130,13 @@ mod tests {
     use super::*;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{CharStyle, Dash, LineJoin, TextObject};
+
+    #[test]
+    fn comparison_document_uses_the_shared_raster_effects_resolution() {
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 300.0 };
+        let node = square_node(1, Some(1.0));
+        assert_eq!(alone(&node, NodeId(2), &shared).raster_effects_ppi, 300.0);
+    }
 
     /// An envelope of `content` with Distort Appearance, on a flat one-patch mesh.
     fn envelope_of(content: Vec<Arc<Node>>) -> NodeKind {
@@ -2272,7 +2316,7 @@ mod tests {
     /// doesn't draw still keeps the object from drawing as the look.
     #[test]
     fn a_faint_missing_copy_is_seen() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 72.0 };
         let with = |copies: u64, params: &serde_json::Value| {
             let mut n = square_node(1, Some(1.0));
             let mut params = params.clone();
@@ -2311,7 +2355,7 @@ mod tests {
     /// 8 or less) aren't taken as alike, nor is one with paint against one without.
     #[test]
     fn art_with_no_paint_draws_alike_and_faint_art_is_still_compared() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 72.0 };
         let alike = |a: &Node, b: &Node| drawn_alike(a, b, NodeId(999), &shared, &[], &mut Spent::default());
         let (none, other_none) = (square_node(1, None), square_node(2, None));
         assert!(alike(&none, &other_none));
@@ -2324,7 +2368,7 @@ mod tests {
     /// art on a page keeps its drawn art, and art on no page needs none.
     #[test]
     fn comparisons_with_pages_stop_at_their_limit() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), ppi: 72.0 };
         let (live, drawn) = (square_node(1, Some(1.0)), square_node(2, Some(1.0)));
         let (page, other) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 0.0, 60.0, 60.0));
         let mut spent = Spent { compared: MAX_PAGE_COMPARISONS - 2, ..Default::default() };
@@ -2632,6 +2676,7 @@ mod tests {
     fn objects_in_masks_that_show_share_the_page() {
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
         let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 144.0;
         let mut warped = WarpedType { pages: vec![page], ..Default::default() };
         let layer = doc.layers[0].id;
         for case in ["hidden", "disabled", "shown", "shown", "shown"] {
@@ -2646,7 +2691,9 @@ mod tests {
         let (live, look) = square_and_look(&mut doc, 2.0);
         warped.masked.insert(live.id, look);
         let mut aside = masked_square(&mut doc, &Arc::new(live));
+        LAST_COMPARISON_PPI.set(None);
         assert_eq!(warped.settle_masked(&mut doc, &mut [(2, &mut aside)]), 1);
+        assert_eq!(LAST_COMPARISON_PPI.get(), Some(doc.raster_effects_ppi));
         let live = |n: &Node| matches!(mask_of(n).kind, NodeKind::Path { .. });
         let objects: Vec<bool> = doc.layers[0].children().unwrap().iter().map(|n| live(n)).collect();
         assert_eq!((objects, live(&aside)), (vec![true, true, true, true, false], true));

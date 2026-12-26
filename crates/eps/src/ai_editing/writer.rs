@@ -40,7 +40,7 @@ mod variables;
 pub(super) use blends::BLENDS;
 pub(super) use blends::unbaked_blends;
 #[cfg(test)]
-pub(super) use brushes::BRUSHES;
+pub(super) use brushes::{BRUSH_EFFECTS, BRUSHES};
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,

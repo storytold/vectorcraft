@@ -204,7 +204,9 @@ pub(crate) use on_path::on_path_measured;
 pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_whole, read_parsed_style, read_style_list,
+};
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
@@ -473,6 +475,7 @@ impl<'a> Reader<'a> {
     fn make_no_checks(&mut self) {
         (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
         (self.look_comparisons, self.member_looks.left, self.type_cut_work) = (0, 0, 0);
+        self.brush_checks = super::brush::ChecksLeft::NONE;
     }
 
     /// The structure the reader `new` gives reads, the declared large canvas scale applied when
@@ -832,6 +835,8 @@ struct BrushesKept {
     read: (usize, usize),
     /// Which of [`Reader::brush_drafts`] are kept as brushes.
     kept: Vec<bool>,
+    /// Which of them an object has opened with: these stay kept, whatever is read after.
+    taken: Vec<std::cell::Cell<bool>>,
     /// What is worked out about the sections of [`Reader::brush_art`] that brushes use, by name, each
     /// once ([`super::brush::note_art`]): a section that replaces another takes the other's out.
     art: HashMap<String, super::brush::BrushArt>,
@@ -1022,6 +1027,8 @@ struct Reader<'a> {
     /// How many more objects whose strokes have dashes aligned to corners or one centered width
     /// array this import may draw to check ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// What this import may still spend checking paths drawn with their brushes.
+    brush_checks: super::brush::ChecksLeft,
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
@@ -1510,6 +1517,7 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            brush_checks: super::brush::ChecksLeft::all(),
             look_comparisons: super::brush::max_look_comparisons(),
             type_cut_work: containers::MAX_TYPE_CUT_WORK,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),

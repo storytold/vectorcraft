@@ -50,7 +50,7 @@ pub use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
-pub use brush::{PAINTED_VISITS, use_test_look_comparisons};
+pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 #[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub use envelope::DRAWN as ENVELOPE_DRAWN;
@@ -83,7 +83,7 @@ pub(crate) use read::with_image_limits;
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list, symbol_art_member,
+    parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_whole, read_parsed_style, read_style_list, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
