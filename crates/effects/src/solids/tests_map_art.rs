@@ -642,6 +642,41 @@ fn each_mapped_surface_is_a_mesh_of_its_own() {
     assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
 }
 
+/// The box in the art and the [`crate::MeshPaint::far_edges`] of a wall.
+type WallEdges = ([i32; 4], (bool, bool));
+
+/// A mapped wall tells on which side of its line of the art the art lies: on an outer edge, on the edge
+/// of a hole, without the caps, and with the solid turned.
+#[test]
+fn a_mapped_wall_tells_on_which_side_of_it_the_art_lies() {
+    let expected: [WallEdges; 8] = [
+        ([0, 0, 0, 100], (false, false)),
+        ([0, 0, 100, 0], (false, false)),
+        ([0, 100, 100, 100], (false, true)),
+        ([30, 30, 30, 70], (true, false)),
+        ([30, 30, 70, 30], (false, true)),
+        ([30, 70, 70, 70], (false, false)),
+        ([70, 30, 70, 70], (false, false)),
+        ([100, 0, 100, 100], (true, false)),
+    ];
+    let ring = craft_geom::BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z").unwrap();
+    let pattern = Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY };
+    let all: Vec<usize> = (1..=10).collect();
+    for (cap, turn) in [(true, 0), (false, 0), (false, 25)] {
+        let mut n = object(CLASSIC_EXTRUDE, json!({"cap": cap, "rotationX": turn, "rotationY": -turn, "mapArt": corners_on(&all)}));
+        *n.path_data_mut().unwrap() = PathData::from_bezpath(&ring);
+        n.appearance.set_fill(pattern.clone());
+        let mut walls: Vec<WallEdges> = vec![];
+        for m in meshes(&n).iter().filter(|m| m.graphics.as_ref().is_some_and(|g| g.unrolled)) {
+            let paint = m.paint.as_ref().unwrap();
+            let b = paint.art_bounds().unwrap();
+            walls.push(([b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i32), paint.far_edges));
+        }
+        walls.sort_unstable();
+        assert_eq!(walls, expected, "caps {cap}, turned {turn}");
+    }
+}
+
 /// How far, at most, the triangles of the mapped surfaces in `meshes` hold their middles from where the
 /// canvas places the same point of the surface: by the maps of the cells of `facets`.
 fn strays(meshes: &[crate::SolidMesh], facets: &[Facet]) -> f64 {

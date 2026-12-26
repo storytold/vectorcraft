@@ -23,7 +23,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_render::effects::{MappedFacets, MeshGraphics, MeshPaint, SolidMesh, opaque_paint};
+use vectorcraft_render::effects::{MappedFacets, MeshGraphics, MeshPaint, opaque_paint};
 use vectorcraft_render::{Rendered, Renderer};
 
 use super::{MARGIN, TextureBudget, TracedPixels, ground_paint, nearest_covered, paint_frame, traced_pixels};
@@ -42,8 +42,6 @@ pub(super) const MAX_STEPS: u64 = 1 << 26;
 /// export writes them ([`MappedFacets`]).
 pub(super) struct Layout<'a> {
     paint: &'a MeshPaint,
-    /// Is the side made of the right edge of the art, and is it made of the bottom one ([`far_edges`])?
-    edges: (bool, bool),
     on: Cow<'a, [Point]>,
     art: Cow<'a, [Point]>,
     triangles: Cow<'a, [[u32; 3]]>,
@@ -59,12 +57,11 @@ struct Flat {
 
 impl<'a> Layout<'a> {
     /// The layout of `paint` on the side that `g` unrolls: on `facets`, its facets divided under Map Art,
-    /// or on its `triangles`. The side is one of `parts`, the meshes of one 3D asset.
-    pub fn of((g, paint): (&'a MeshGraphics, &'a MeshPaint), triangles: &'a [[u32; 3]], facets: Option<MappedFacets>, parts: &[SolidMesh]) -> Self {
-        let edges = far_edges(paint, &parts.iter().filter_map(|p| p.paint.as_ref()).collect::<Vec<_>>());
+    /// or on its `triangles`.
+    pub fn of((g, paint): (&'a MeshGraphics, &'a MeshPaint), triangles: &'a [[u32; 3]], facets: Option<MappedFacets>) -> Self {
         match facets {
-            Some((triangles, on, art)) => Self { paint, edges, on: on.into(), art: art.into(), triangles: triangles.into() },
-            None => Self { paint, edges, on: (&g.art).into(), art: (&paint.art).into(), triangles: triangles.into() },
+            Some((triangles, on, art)) => Self { paint, on: on.into(), art: art.into(), triangles: triangles.into() },
+            None => Self { paint, on: (&g.art).into(), art: (&paint.art).into(), triangles: triangles.into() },
         }
     }
 
@@ -77,14 +74,19 @@ impl<'a> Layout<'a> {
     /// Take from `budget` what [`Self::pixels`] takes for a picture of `w` × `h` pixels over `frame` at
     /// `scale` pixels a point: the lines of the outline a gradient follows, the pixels of the flat paint
     /// and of the side, and the steps between them. False past its limits, and when the paint has no
-    /// picture; `budget` holds which of the two it was.
+    /// picture; `budget` holds which of the two it was, and nothing is taken then.
     pub fn take(&self, budget: &mut TextureBudget, (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> bool {
         let Some(flat) = self.flat(scale, w.max(h)) else {
             budget.averaged = true;
             return false;
         };
         let pixels = u64::from(w) * u64::from(h) + u64::from(flat.size.0) * u64::from(flat.size.1);
-        self.paint.traced.as_ref().is_none_or(|art| budget.trace(art, flat.scale)) && budget.lay(self.steps((frame, scale)), pixels)
+        let lines = budget.lines;
+        let taken = self.paint.traced.as_ref().is_none_or(|art| budget.trace(art, flat.scale)) && budget.lay(self.steps((frame, scale)), pixels);
+        if !taken {
+            budget.lines = lines;
+        }
+        taken
     }
 
     /// The paint in the pixels of the side's picture, `w` × `h` pixels over `frame` at `scale` pixels a
@@ -101,9 +103,10 @@ impl<'a> Layout<'a> {
         let frame = paint_frame(self.paint)?;
         let scale = (FLAT_SCALE * scale).min(f64::from(most) / frame.width().max(frame.height()));
         let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, most);
-        // A wall made of the right or the bottom edge of the art takes a pixel inside the art.
+        // A wall made of one line of the art takes the pixel on the art's side of it: the one before the
+        // line where the art lies to the left of it or above it.
         let past = |edge: bool| if edge { -1.0 / scale } else { 0.0 };
-        let inward = Vec2::new(past(self.edges.0), past(self.edges.1));
+        let inward = Vec2::new(past(self.paint.far_edges.0), past(self.paint.far_edges.1));
         Some(Flat { frame: frame + inward, scale, size: (fit(frame.width()), fit(frame.height())) })
     }
 
@@ -166,28 +169,6 @@ impl<'a> Layout<'a> {
             |pixels: &[[u8; 4]]| Rendered { width, height: h + 2 * MARGIN, pixels: nearest.iter().flat_map(|k| pixels[*k as usize]).collect() };
         Some(TracedPixels { shown: spread(&shown), opaque: opaque.map(|(_, pixels)| spread(&pixels)) })
     }
-}
-
-/// Is `paint` on a wall made of the right edge of some art, and is it on one made of a bottom edge?
-/// Such a wall shows one line of the art, where the art of one of `paints`, the paints of the meshes of
-/// an asset, ends and that of none begins.
-fn far_edges(paint: &MeshPaint, paints: &[&MeshPaint]) -> (bool, bool) {
-    /// How far apart two points of one edge may lie, in points.
-    const NEAR: f64 = 1e-6;
-    let own = paint.art_bounds().unwrap_or_default();
-    let (right, bottom) = (own.width() < NEAR, own.height() < NEAR);
-    if !right && !bottom {
-        return (false, false);
-    }
-    let same = |p: &&&MeshPaint| p.paint == paint.paint && p.fit == paint.fit && p.traced == paint.traced;
-    let art: Vec<Rect> = paints.iter().filter(same).filter_map(|p| p.art_bounds()).collect();
-    let holds = |(from, to): (f64, f64), (low, high): (f64, f64)| from <= low + NEAR && to >= high - NEAR;
-    let beside_x = |b: &&Rect| b.width() > NEAR && holds((b.y0, b.y1), (own.y0, own.y1));
-    let beside_y = |b: &&Rect| b.height() > NEAR && holds((b.x0, b.x1), (own.x0, own.x1));
-    let meets = |a: f64, b: f64| (a - b).abs() < NEAR;
-    let x = right && art.iter().filter(beside_x).any(|b| meets(b.x1, own.x1)) && !art.iter().filter(beside_x).any(|b| meets(b.x0, own.x0));
-    let y = bottom && art.iter().filter(beside_y).any(|b| meets(b.y1, own.y1)) && !art.iter().filter(beside_y).any(|b| meets(b.y0, own.y0));
-    (x, y)
 }
 
 /// `paint` as it lies on the flat art, over `flat` at `scale` pixels a point, with the margins of

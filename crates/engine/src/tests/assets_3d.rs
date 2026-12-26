@@ -152,8 +152,8 @@ fn the_gradient_under_a_sides_graphics_lies_as_it_does_without_them() {
         for (kind, gradient) in [("across", &across), ("steep", &steep), ("faded", &faded), ("radial", &radial), ("contour", &contour)] {
             fill_with_gradient(&mut s, asset, gradient.clone());
             let found = compared(&s, asset);
-            // The steep gradient changes by 13 levels a point.
-            let most = if kind == "steep" { 40 } else { 24 };
+            // The steep and the contour gradient change by 13 levels a point.
+            let most = if ["steep", "contour"].contains(&kind) { 40 } else { 24 };
             assert!(found.places >= 28 && found.most <= most, "{what} {kind}: {found:?}");
             // The graphic shows, and under a gradient across the art more than one color does.
             assert!(kind == "faded" || found.graphic > 50, "{what} {kind}: {found:?}");
@@ -186,6 +186,28 @@ fn the_pattern_under_a_sides_graphics_keeps_its_bars_and_gaps() {
     assert!(is_red(graphic), "{graphic:?}");
     let reply = run(&mut s, "assets.export3D", json!({"textureSize": 128}));
     assert!(reply["warnings"].is_null(), "{}", reply["warnings"]);
+}
+
+/// A wall with Map Art shows the pattern inside the edge it is made of, on a solid without caps too: a
+/// bar ends at the left wall, at 100 pt, and one starts at the right wall, at 200 pt, and both walls
+/// show the gap between the bars around the symbol.
+#[test]
+fn a_mapped_wall_of_a_hollow_solid_shows_the_pattern_inside_its_edge() {
+    let walls: Vec<Value> = (1..=4).map(|k| json!({"surface": k, "symbol": "Mark"})).collect();
+    let (mut s, asset) = classic("usda", json!({"cap": false, "mapArt": walls}));
+    fill_with_bars(&mut s, asset);
+    let parts = meshes_of(&s, asset);
+    let (budget, reads) = (&mut TextureBudget::default(), &mut crate::cmd::fileio::TextureReads::default());
+    let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
+    let bounds: Vec<_> = parts.iter().map(|p| p.paint.as_ref().unwrap().art_bounds().unwrap()).collect();
+    for x in [100.0, 200.0] {
+        let wall = bounds.iter().position(|b| (b.x0 - x).abs() < 1e-6 && (b.x1 - x).abs() < 1e-6).unwrap();
+        let picture = made[wall].as_ref().unwrap().png.to_vec();
+        // The wall is 100 × 40 pt.
+        assert_eq!(size_of(&picture), (128, 52));
+        let (corner, symbol) = (pixel(&picture, 2, 2), pixel(&picture, 64, 26));
+        assert!(corner[3] < 40 && is_red(symbol), "{x}: {corner:?} {symbol:?}");
+    }
 }
 
 /// The paint under a side's graphics counts toward the limits of gradients and patterns: past the

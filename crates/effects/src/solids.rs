@@ -3810,7 +3810,7 @@ fn meshes_for(
             // With Invisible Geometry a wall shows its mapped art alone, on no paint.
             let bare = maps.as_ref().is_some_and(|m| m.bare) && part.graphics.as_ref().is_some_and(|g| g.unrolled);
             let shown = surface.is_none() && !bare;
-            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), opacity, || art_of(&part.mesh, bounds)) } else { None };
+            let paint = if shown { MeshPaint::of(item, shape, traced.as_ref(), opacity, &part.mesh, |mesh| art_of(mesh, bounds)) } else { None };
             let averaged = shown && paint.is_none() && is_picture(item.paint());
             // On an end the picture draws the paint itself, with the opacity of its own stops.
             if let Some(g) = part.graphics.as_mut().filter(|g| g.map.is_some() && !g.unrolled && paint.is_some()) {

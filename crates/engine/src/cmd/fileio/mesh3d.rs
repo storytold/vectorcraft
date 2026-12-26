@@ -634,7 +634,7 @@ pub(crate) fn textures<'a>(
         let mut left = spare;
         let on_map = g.filter(|g| mapped(g).is_some());
         let facets = on_map.and_then(|g| vectorcraft_render::effects::mapped_facets(part, paint.map_or(&g.art, |p| &p.art), &mut left));
-        let mut layout = g.zip(paint).filter(|(g, _)| g.unrolled).map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets, parts));
+        let mut layout = g.zip(paint).filter(|(g, _)| g.unrolled).map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets));
         budget.averaged |= part.averaged;
         let frame = match (g, paint) {
             (Some(g), _) => texture_frame(g),

@@ -11,7 +11,7 @@ fn ramp(plain: bool, opacity: f32, art: Vec<Point>) -> MeshPaint {
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0, red), stop(1.0, end)]));
     let fit = Rect::new(0.0, 0.0, 100.0, 100.0);
     g.pin(fit);
-    MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, art, opacity: 1.0, object: 1.0 }
+    MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, art, opacity: 1.0, object: 1.0, far_edges: (false, false) }
 }
 
 /// The corners of a `w` × `h` rectangle at the origin, clockwise from its top left.
@@ -21,7 +21,7 @@ fn corners(w: f64, h: f64) -> Vec<Point> {
 
 /// `paint` on `triangles`, whose corners lie at `on`.
 fn layout<'a>(on: &'a [Point], paint: &'a MeshPaint, triangles: &'a [[u32; 3]]) -> Layout<'a> {
-    Layout { paint, edges: (false, false), on: on.into(), art: (&paint.art).into(), triangles: triangles.into() }
+    Layout { paint, on: on.into(), art: (&paint.art).into(), triangles: triangles.into() }
 }
 
 /// The pixels of `layout` on a side of `side` points, in a picture 128 pixels long.
@@ -36,7 +36,8 @@ fn pixels(layout: &Layout, side: (f64, f64), budget: &mut TextureBudget) -> Opti
 }
 
 /// Each triangle over the whole side counts the pixels it covers. More of them than one export may
-/// take are refused before anything is drawn, and the budget tells that a picture was left out.
+/// take are refused before anything is drawn, and the budget tells that a picture was left out. The
+/// lines of the outline that a refused gradient follows are not counted either.
 #[test]
 fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
     let on = corners(100.0, 100.0);
@@ -48,11 +49,15 @@ fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
     // The picture and the flat paint, each of 128 × 128 pixels, and a step for each pixel at least.
     assert_eq!((budget.painted.0, budget.plain, budget.averaged), (2 * 128 * 128, false, false));
     assert!((128 * 128..2 * 128 * 128).contains(&budget.steps), "{}", budget.steps);
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let outline = Node::path(NodeId(0), square, Appearance::basic(paint.paint.clone(), Paint::None, 0.0));
+    let paint = MeshPaint { traced: Some(Arc::new(outline)), ..paint };
     let many = both.repeat(1 << 13);
     let mut budget = TextureBudget::default();
     let laid = pixels(&layout(&on, &paint, &many), (100.0, 100.0), &mut budget);
     assert!(laid.is_none());
-    assert_eq!((budget.painted.0, budget.steps, budget.plain, budget.averaged), (0, 0, true, false));
+    assert_eq!((budget.painted.0, budget.steps, budget.lines), (0, 0, 0));
+    assert!(budget.plain && !budget.averaged);
 }
 
 /// A side thinner than a pixel of its picture shows its gradient from end to end.
@@ -86,21 +91,18 @@ fn a_wall_at_the_edge_of_the_art_takes_no_paint_past_it() {
 }
 
 /// The pixel that a wall made of one edge of the art shows lies inside the art, on whichever edge the
-/// wall is, and beside other art in the same paint too. The walls are those of a 100 × 80 pt solid.
+/// wall is. The walls are those of a 100 × 80 pt solid.
 #[test]
 fn a_thin_wall_takes_the_pixel_on_the_inner_side_of_its_edge() {
     let on = corners(1.0, 1.0);
-    let cap = ramp(true, 1.0, corners(100.0, 80.0));
-    let away = ramp(true, 1.0, corners(100.0, 80.0).into_iter().map(|p| p + Vec2::new(150.0, 0.0)).collect());
-    for (from, to, start) in [
-        ((0.0, 0.0), (0.0, 80.0), (0.0, 0.0)),
-        ((100.0, 0.0), (100.0, 80.0), (99.0, 0.0)),
-        ((0.0, 0.0), (100.0, 0.0), (0.0, 0.0)),
-        ((0.0, 80.0), (100.0, 80.0), (0.0, 79.0)),
+    for (from, to, far_edges, start) in [
+        ((0.0, 0.0), (0.0, 80.0), (false, false), (0.0, 0.0)),
+        ((100.0, 0.0), (100.0, 80.0), (true, false), (99.0, 0.0)),
+        ((0.0, 0.0), (100.0, 0.0), (false, false), (0.0, 0.0)),
+        ((0.0, 80.0), (100.0, 80.0), (false, true), (0.0, 79.0)),
     ] {
-        let wall = ramp(true, 1.0, vec![Point::new(from.0, from.1), Point::new(to.0, to.1)]);
-        let layout = Layout { edges: far_edges(&wall, &[&cap, &wall, &away]), ..layout(&on, &wall, &[]) };
-        let flat = layout.flat(0.5, 1000).unwrap();
+        let wall = MeshPaint { far_edges, ..ramp(true, 1.0, vec![Point::new(from.0, from.1), Point::new(to.0, to.1)]) };
+        let flat = layout(&on, &wall, &[]).flat(0.5, 1000).unwrap();
         assert_eq!((flat.frame.x0, flat.frame.y0, flat.scale), (start.0, start.1, 1.0), "{from:?} {to:?}");
     }
 }
@@ -123,7 +125,7 @@ fn no_seam_shows_between_triangles() {
 }
 
 /// A corner without a place, and a triangle without an area, draw nothing; the others keep their
-/// pixels. With no triangle left there is no picture, and the budget tells that the side is one color.
+/// pixels. With no triangle left there is no picture, though the budget had room for it.
 #[test]
 fn triangles_without_a_place_or_an_area_are_left_out() {
     let (mut on, mut art) = (corners(100.0, 100.0), corners(100.0, 100.0));
@@ -133,10 +135,10 @@ fn triangles_without_a_place_or_an_area_are_left_out() {
     let shown = |triangles: &[[u32; 3]]| {
         let mut budget = TextureBudget::default();
         let laid = pixels(&layout(&on, &paint, triangles), (100.0, 100.0), &mut budget);
-        (laid.map(|laid| laid.shown.pixel(MARGIN, MARGIN + 64)), budget.averaged)
+        assert!(!budget.plain && !budget.averaged && budget.painted.0 > 0, "{budget:?}");
+        laid.map(|laid| laid.shown.pixel(MARGIN, MARGIN + 64))
     };
-    let (both, averaged) = shown(&[[0, 1, 2], [0, 2, 3], [0, 0, 1], [0, 1, 9]]);
-    let left = both.unwrap();
-    assert!(left[0] > 245 && left[2] < 10 && !averaged, "{left:?}");
-    assert_eq!(shown(&[[0, 0, 1], [0, 1, 9], [0, 1, 4]]), (None, true));
+    let left = shown(&[[0, 1, 2], [0, 2, 3], [0, 0, 1], [0, 1, 9]]).unwrap();
+    assert!(left[0] > 245 && left[2] < 10, "{left:?}");
+    assert_eq!(shown(&[[0, 0, 1], [0, 1, 9], [0, 1, 4]]), None);
 }
