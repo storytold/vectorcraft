@@ -333,6 +333,74 @@ fn a_circle_through_the_own_file_is_cut() {
     assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
 }
 
+/// The first drawn group shows both rectangles, and the second group leaves out its link back.
+#[test]
+fn a_circle_through_definitions_is_cut_in_drawing_order() {
+    let group = |id: &str, width: u32, to: &str| format!(r#"<g id="{id}"><rect width="{width}" height="8"/><use href="{to}"/></g>"#);
+    let drawing = r##"<use href="#a"/><use href="#b"/>"##;
+    let groups = |file: &str| group("b", 16, &format!("{file}#a")) + &group("a", 8, &format!("{file}#b"));
+    let text = svg(&format!("<defs>{}</defs>{drawing}", groups("own.svg")));
+    let opened = open(&text, &[("own.svg", text.clone())]);
+    assert_eq!(widths(&opened.doc), [8, 16, 16]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+
+    let defs = r##"<defs><g id="b"><use href="other.svg#b"/></g><g id="a"><use href="other.svg#a"/></g></defs>"##;
+    let other = svg(&format!("<defs>{}</defs>", groups("other.svg")));
+    let opened = open(&svg(&format!("{defs}{drawing}")), &[("other.svg", other)]);
+    assert_eq!(widths(&opened.doc), [8, 16, 16]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// Another file links back to the SVG's own art, to the group with the link to it or to one around that. The link
+/// back is left out. When the other file's art is drawn first, it shows the SVG's group, whose link is the one
+/// that leads back.
+#[test]
+fn a_circle_through_another_file_and_the_own_one_is_cut() {
+    let a = format!(r##"<g id="a">{}<use href="two.svg#b"/></g>"##, rect(8));
+    let around = format!(r##"<g id="around">{a}</g>"##);
+    let after = format!(r##"<use href="two.svg#b"/>{a}"##);
+    let hidden = format!(r##"<defs>{a}</defs><use href="two.svg#b"/>"##);
+    let cases = [(&a, "a", vec![8, 16]), (&around, "around", vec![8, 16]), (&after, "a", vec![16, 8, 8]), (&hidden, "a", vec![16, 8])];
+    for (body, back, expected) in cases {
+        let text = svg(body);
+        let two = svg(&format!(r##"<g id="b">{}<use href="main.svg#{back}"/></g>"##, rect(16)));
+        let opened = open(&text, &[("main.svg", text.clone()), ("two.svg", two)]);
+        assert_eq!(widths(&opened.doc), expected, "{body}");
+        assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT], "{body}");
+        assert_eq!(opened.asked, ["art/two.svg", "art/main.svg"], "{body}");
+    }
+}
+
+/// Art in the SVG's `<defs>` that only another file shows brings in its own links, also at the last of the four
+/// files. From there a link to a fifth file is left out, and one within the SVG is followed.
+#[test]
+fn other_files_show_the_own_art_with_its_links() {
+    let link = |id: &str, width: u32, to: &str| format!(r##"<g id="{id}">{}<use href="{to}"/></g>"##, rect(width));
+    let hidden = |to: &str| format!("<defs>{}</defs>", link("hidden", 8, to));
+    let files = |text: &str| {
+        [
+            ("main.svg", text.to_string()),
+            ("1.svg", svg(&link("a", 1, "2.svg#a"))),
+            ("2.svg", svg(&link("a", 2, "3.svg#a"))),
+            ("3.svg", svg(&link("a", 3, "main.svg#hidden"))),
+            ("leaf.svg", svg(&rect(24))),
+        ]
+    };
+    let text = svg(&format!(r##"{}<use href="3.svg#a"/>"##, hidden("leaf.svg#r")));
+    let opened = open(&text, &files(&text));
+    assert_eq!(widths(&opened.doc), [3, 8, 24]);
+    assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+
+    let leaf = r#"<defs><rect id="leaf" width="4" height="8"/></defs>"#;
+    for (to, shown, count) in [("leaf.svg#r", vec![1, 2, 3, 8], 1), ("main.svg#leaf", vec![1, 2, 3, 8, 4], 0)] {
+        let text = svg(&format!(r##"{leaf}{}<use href="1.svg#a"/>"##, hidden(to)));
+        let opened = open(&text, &files(&text));
+        assert_eq!(widths(&opened.doc), shown, "{to}");
+        assert_eq!(left_out(&opened.warnings), vec![ONE_LEFT_OUT; count], "{to}");
+        assert_eq!(opened.asked, ["art/1.svg", "art/2.svg", "art/3.svg", "art/main.svg"], "{to}");
+    }
+}
+
 /// usvg reads nothing in a `<foreignObject>` and draws no marker inside itself, so a way back through either is
 /// no circle.
 #[test]
@@ -474,7 +542,7 @@ fn art_that_cannot_be_read_is_left_out_with_a_warning() {
     let patterns = pattern("p", "q") + &pattern("q", "s") + &pattern("s", "p");
     let ring = format!(r##"{patterns}<rect id="a" width="9" height="9" fill="url(#p)"/>"##);
     let good = svg(r#"<rect id="a" width="9" height="9"/>"#);
-    let files = [("good.svg", good), ("ring.svg", svg(&ring)),("broken.svg", "<svg><g id='a'></svg>".into())];
+    let files = [("good.svg", good), ("ring.svg", svg(&ring)), ("broken.svg", "<svg><g id='a'></svg>".into())];
     let cases = [
         ("missing.svg#a", 1),
         ("good.svg#b", 1),
@@ -522,7 +590,7 @@ fn only_shown_uses_read_files() {
     let rect = svg(r#"<rect id="a" width="9" height="9"/>"#);
     let sheet = svg(r##"<use id="a" href="nested.svg#a"/>"##);
     let opened = open(&text, &[("direct.svg", rect.clone()), ("sheet.svg", sheet), ("nested.svg", rect)]);
-    assert_eq!(opened.asked, ["art/sheet.svg", "art/direct.svg", "art/nested.svg"]);
+    assert_eq!(opened.asked, ["art/direct.svg", "art/sheet.svg", "art/nested.svg"]);
     assert_eq!(paints(&opened.doc).len(), 2);
     assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
 }
