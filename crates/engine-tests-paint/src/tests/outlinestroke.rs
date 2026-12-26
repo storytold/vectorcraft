@@ -429,8 +429,19 @@ fn expand_appearance_skips_a_hidden_envelope_in_a_blurred_group() {
     })
     .unwrap();
     s.execute("effect.apply", &json!({"ids": [group], "effect": "blur.gaussian", "item": null, "params": {"radius": 3}})).unwrap();
+    let before = render(&s);
 
-    s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+    let out = s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+
+    assert_eq!(out["ids"], json!([group]));
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(NodeId(group)).unwrap().kind, NodeKind::Image(_)), "the blurred group is an image");
+    assert!(doc.node(NodeId(envelope)).is_none(), "the hidden envelope is gone");
+    // The image shows the rectangle as the canvas did, and nothing where the envelope is.
+    let after = render(&s);
+    assert_eq!(after.pixel(5, 5), [255; 4]);
+    assert_ne!(after.pixel(120, 120), [255; 4]);
+    assert_eq!(after.pixel(120, 120), before.pixel(120, 120));
 }
 
 #[test]
@@ -672,9 +683,21 @@ fn expand_keeps_the_failing_pattern_and_expands_the_fill_above_it() {
 #[test]
 fn flatten_transparency_skips_outline_failure_at_zero_object_opacity() {
     let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+    let error = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap_err();
+    assert_eq!(error.to_string(), "Outline Stroke: the stroke is too complex to outline", "at 50%");
     s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
 
     s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+
+    assert_flattened_to_nothing(&s, id);
+}
+
+/// Flattening took the object `id`, which showed nothing, out of the document of `s`, and the page
+/// still shows nothing.
+fn assert_flattened_to_nothing(s: &Session, id: NodeId) {
+    assert!(s.doc().unwrap().doc.node(id).is_none(), "the object was flattened");
+    assert!(render(s).pixels == vec![255; 400 * 300 * 4], "the page stays white");
 }
 
 /// A 0% opacity group hides a knockout group inside it, so the failure inside is ignored.
@@ -684,9 +707,14 @@ fn flatten_transparency_skips_outline_failure_in_a_knockout_group_inside_a_zero_
     let knockout = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("transparency.set", &json!({"ids": [knockout], "knockout": "on"})).unwrap();
     let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-    s.execute("transparency.set", &json!({"ids": [outer], "opacity": 0, "knockout": "off"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [outer], "opacity": 50, "knockout": "off"})).unwrap();
+    let error = s.execute("object.flattenTransparency", &json!({"ids": [outer]})).unwrap_err();
+    assert_eq!(error.to_string(), "Outline Stroke: the stroke is too complex to outline", "at 50%");
+    s.execute("transparency.set", &json!({"ids": [outer], "opacity": 0})).unwrap();
 
     s.execute("object.flattenTransparency", &json!({"ids": [outer]})).unwrap();
+
+    assert_flattened_to_nothing(&s, NodeId(outer));
 }
 
 #[test]
