@@ -1598,8 +1598,13 @@ fn unwritable_art_in_unclipped_masks_omits_masked_objects() {
     // A clear element of a knockout group knocks out what is below it.
     let mut hole = rect_node(far, Color::BLACK);
     hole.opacity = 0.0;
-    let mut knockout = Node::group(NodeId(0), vec![Arc::new(near), Arc::new(hole)]);
+    let mut knockout = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(hole)]);
     knockout.knockout = vectorcraft_doc::Knockout::On;
+    // So may one with a clear fill, which has an opacity mask of its own here.
+    let mut clear_fill = nested.clone();
+    clear_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+    let mut masked_knockout = Node::group(NodeId(0), vec![Arc::new(near), Arc::new(clear_fill)]);
+    masked_knockout.knockout = vectorcraft_doc::Knockout::On;
     // The lowest element that shows counts.
     let mut knockout_clip = clipped.clone();
     knockout_clip.knockout = vectorcraft_doc::Knockout::On;
@@ -1618,6 +1623,7 @@ fn unwritable_art_in_unclipped_masks_omits_masked_objects() {
         ("stroke of a clipping path", stroked_clip, &real),
         ("nested mask", nested, &real),
         ("clear path in a knockout group", knockout, &real),
+        ("nested mask of a clear fill in a knockout group", masked_knockout, &real),
         ("type", far_type(|_| {}), &real),
         ("outlined type", far_type(|_| {}), &outlined),
         ("type with a fill of its own", own_fill, &real),
@@ -1661,7 +1667,14 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
     let mut soft_knockout = Node::group(NodeId(0), vec![Arc::new(lowest), Arc::new(translucent)]);
     soft_knockout.knockout = vectorcraft_doc::Knockout::On;
     // The object in this clear group has an opacity mask of its own that can't be written.
-    let masked = near.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(rect_node(far, Color::BLACK), false))));
+    let masked = near.clone().with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(rect_node(far, Color::BLACK), false))));
+    // This rectangle with a clear fill and this group of one have such a mask too.
+    let mut masked_clear_fill = masked.clone();
+    masked_clear_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+    let mut masked_clear_members = Node::group(NodeId(0), vec![Arc::new(clear.clone())]);
+    masked_clear_members.extras_mut().mask = masked.extras().mask.clone();
+    let mut masked_lowest = Node::group(NodeId(0), vec![Arc::new(masked_clear_fill.clone()), Arc::new(near.clone())]);
+    masked_lowest.knockout = vectorcraft_doc::Knockout::On;
     let mut clear_masked = Node::group(NodeId(0), vec![Arc::new(masked)]);
     clear_masked.opacity = 0.0;
     // The clipping path ends left of the art in it.
@@ -1711,6 +1724,9 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
         ("lowest element of a knockout group", knockout),
         ("lowest element of a knockout group below a translucent one", soft_knockout),
         ("nested mask in a clear group", clear_masked),
+        ("nested mask of a clear fill", masked_clear_fill),
+        ("nested mask of a group of clear fills", masked_clear_members),
+        ("nested mask of the lowest element of a knockout group, with a clear fill", masked_lowest),
         ("clipping path with nothing in it", clipped_away),
         ("clipping path of clear art", clear_member),
         ("clipping path of the clear lowest element of a knockout group", clear_element),
@@ -1728,15 +1744,16 @@ fn unwritable_mask_art_that_shows_nothing_keeps_masked_objects() {
 #[test]
 fn unwritable_mask_art_of_clear_objects_is_not_reported() {
     let far = rect_node(Rect::new(-1e10, 0.0, 90.0, 90.0), Color::BLACK);
-    for (opacity, reported) in [(1.0, true), (0.0, false)] {
+    for (opacity, fill, reported) in [(1.0, 1.0, true), (0.0, 1.0, false), (1.0, 0.0, false)] {
         let mut d = doc(100.0, 100.0);
         let mut masked = rect_node(Rect::new(10.0, 10.0, 50.0, 30.0), Color::BLACK);
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(far.clone(), false)));
         masked.opacity = opacity;
+        masked.appearance.fill_mut().unwrap().opacity = fill;
         add(&mut d, masked);
         let report = export_with_report(&d, &PdfOptions::uncompressed()).expect("export");
         let noted = report.warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away"));
-        assert_eq!(noted, reported, "at {opacity}: {:?}", report.warnings);
+        assert_eq!(noted, reported, "at {opacity} with a fill at {fill}: {:?}", report.warnings);
     }
 }
 
@@ -1835,6 +1852,18 @@ fn unwritable_pattern_fills_in_masks_count_where_their_tile_art_shows() {
     far_end.appearance = far_gradient(1.0).appearance;
     let spanning = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(corner.clone()), Arc::new(end)]);
     let far_ended = Node::group(NodeId(0), vec![Arc::new(near.clone()), Arc::new(far_end)]);
+    // Type over the whole width of the tile. Only its first three characters have a fill, or only the
+    // one between the ends of the tile.
+    let far_type = |far_run: usize| {
+        let far_paint = far_gradient(1.0).appearance.fill_mut().unwrap().paint.clone();
+        let runs = ["HHH", "H", "HHH"].into_iter().enumerate().map(|(i, text)| {
+            let fill = if i == far_run { far_paint.clone() } else { Paint::None };
+            vectorcraft_doc::TextRun { text: text.into(), style: CharStyle { size: 30.0, fill, ..CharStyle::default() }, inline: None }
+        });
+        let mut t = TextObject::point(Point::new(0.0, 25.0), "", CharStyle::default());
+        t.runs = runs.collect();
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
     // The fill of a square over the whole tile with a pattern of the far art.
     let mut inner = rect_node(small, Color::BLACK);
     inner.appearance.set_fill(Paint::Pattern { pattern: "Corner".into(), xf: Affine::IDENTITY });
@@ -1849,6 +1878,8 @@ fn unwritable_pattern_fills_in_masks_count_where_their_tile_art_shows() {
         ("edge of two tiles without the far art", small, vec![corner.clone()], 50.0, square(40.0, 60.0), false),
         ("edge of two tiles without the far art of a group", small, vec![spanning], 50.0, square(40.0, 60.0), false),
         ("edge of two tiles with the far art of a group", small, vec![far_ended], 50.0, square(40.0, 60.0), true),
+        ("edge of two tiles without the far character of type", small, vec![far_type(1)], 50.0, square(40.0, 60.0), false),
+        ("edge of two tiles with the far characters of type", small, vec![far_type(0)], 50.0, square(40.0, 60.0), true),
         ("edge of two tiles without the far art of a pattern in them", small, vec![inner.clone()], 50.0, square(40.0, 60.0), false),
         ("part of the tile with the far art of a pattern in it", small, vec![inner], 0.0, square(50.0, 90.0), true),
         ("moved tile with the far art", small, vec![corner.clone()], 50.0, square(10.0, 30.0), true),

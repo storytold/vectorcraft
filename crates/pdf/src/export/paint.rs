@@ -3,9 +3,7 @@ use std::borrow::Cow;
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::entry::MAX_PDF14_REAL;
-use super::exporter::{
-    MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, UNWRITABLE_MASK_ART, blend, color, ctm, in_range, norm, q, rects_share_area, to_path, writable, xf,
-};
+use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, UNWRITABLE_MASK_ART, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, Path, RadialGradient, Rect, SepColor,
@@ -579,22 +577,22 @@ impl Exporter<'_> {
     /// Note that art painting in `painted` is not written, as a coordinate of it is past
     /// [`super::exporter::MAX_COORD`]. In opacity mask art, the mask then can't be drawn whole.
     /// Elsewhere, and where `shown` (what the page shows, `None` for art that is clear) shows none of
-    /// it, nothing is noted. Art that only touches the edge of `shown` shows nothing.
+    /// it, nothing is noted. Art that only touches the edge of `shown` shows nothing, and neither does
+    /// art between the parts of a pattern tile that show ([`Self::shown_parts`]). Both boxes are in the
+    /// drawing space of `s`.
     #[inline(never)]
-    pub(super) fn past_limits(&mut self, painted: Rect, shown: Option<Rect>) {
-        if let Some(incomplete) = &mut self.image_left_out
-            && shown.is_some_and(|page| rects_share_area(painted, page))
-        {
-            *incomplete = true;
+    pub(super) fn past_limits(&mut self, s: &Surface, painted: Rect, shown: Option<Rect>) {
+        if self.image_left_out.is_some() && shown.is_some_and(|page| !self.shown_parts(s, painted.intersect(page)).is_empty()) {
+            self.image_left_out = Some(true);
             self.warn(UNWRITABLE_MASK_ART);
         }
     }
 
     /// [`Self::past_limits`] for paint `p` over `painted`, which [`Self::paint`] gave no paint for.
     #[inline(never)]
-    pub(super) fn paint_past_limits(&mut self, p: &Paint, painted: Rect, shown: Option<Rect>) {
+    pub(super) fn paint_past_limits(&mut self, s: &Surface, p: &Paint, painted: Rect, shown: Option<Rect>) {
         if self.paint_shows(p, 1.0) {
-            self.past_limits(painted, shown);
+            self.past_limits(s, painted, shown);
         }
     }
 
@@ -604,7 +602,7 @@ impl Exporter<'_> {
     pub(super) fn outline_past_limits(&mut self, s: &Surface, bp: &BezPath, reach: f64, shown: Option<Rect>) {
         let b = bp.control_box();
         if self.image_left_out.is_some() && !bp.elements().is_empty() && !writable(s, Affine::IDENTITY, b) {
-            self.past_limits(b.inflate(reach, reach), shown);
+            self.past_limits(s, b.inflate(reach, reach), shown);
         }
     }
 

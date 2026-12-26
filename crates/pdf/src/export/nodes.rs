@@ -325,7 +325,7 @@ impl Exporter<'_> {
             return;
         }
         // The lowest element has nothing below it to knock out: a clear one shows nothing.
-        let clear_lowest = |i: usize, c: &Node| i == 0 && c.opacity <= 0.0;
+        let clear_lowest = elements.first().is_some_and(|(c, _)| self.shows_nothing(c));
         let several = elements.len() > 1;
         // A PDF knockout group (`/K`) knocks out by the area each element paints. Where an element
         // above another knocks out by less (its opacity or mask defines its knockout shape, or it
@@ -344,7 +344,7 @@ impl Exporter<'_> {
                 if let Some(mask) = mask {
                     s.push_mask(mask);
                 }
-                self.with_unseen(clear_lowest(i, c), |ex| ex.measured_node(s, c, page, false, Some(m)));
+                self.with_unseen(i == 0 && clear_lowest, |ex| ex.measured_node(s, c, page, false, Some(m)));
                 if masked {
                     s.pop();
                 }
@@ -368,7 +368,7 @@ impl Exporter<'_> {
                 let all = constant_mask(s, page, 1.0);
                 s.push_mask(all);
             }
-            self.with_unseen(clear_lowest(i, c), |ex| ex.measured_node(s, c, page, false, Some(m)));
+            self.with_unseen(i == 0 && clear_lowest, |ex| ex.measured_node(s, c, page, false, Some(m)));
             if unit {
                 s.pop();
             }
@@ -760,7 +760,7 @@ impl Exporter<'_> {
         }
         let reaches = |n: &Node| self.painted_box(n).is_some_and(|b| !self.shown_parts(s, b.intersect(clip).intersect(page)).is_empty());
         if self.any_drawn(rest, self.knockout, &reaches) {
-            self.past_limits(clip, Some(page));
+            self.past_limits(s, clip, Some(page));
         }
         true
     }
@@ -799,14 +799,21 @@ impl Exporter<'_> {
         }
     }
 
+    /// Whether `n` shows nothing where it has nothing below it to knock out: it is clear, or it has an
+    /// opacity mask and nothing in it is drawn ([`Self::draws_something`]). Without a mask, what can't
+    /// be written of such art isn't noted anyway. Hidden art counts as shown, and so do PDF layers,
+    /// which a reader can turn on.
+    #[inline(never)]
+    fn shows_nothing(&self, n: &Node) -> bool {
+        n.opacity <= 0.0
+            || (n.extras().mask.as_deref().is_some_and(|m| !m.disabled)
+                && n.visible
+                && !(self.layers && matches!(n.kind, NodeKind::Layer { .. }))
+                && !self.draws_something(n, self.knockout))
+    }
+
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
-        // Clear art shows nothing, whether or not all of it is written. In a knockout group it still
-        // knocks out what is below it.
-        if n.opacity <= 0.0 && !self.knockout && !self.unseen_art {
-            self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));
-            return;
-        }
         if self.layers
             && self.in_layer != address(n)
             && let NodeKind::Layer { printable, .. } = n.kind
@@ -835,6 +842,12 @@ impl Exporter<'_> {
                 return;
             }
             _ => {}
+        }
+        // Art that shows nothing changes nothing, whether or not all of it is written. In a knockout
+        // group it can still knock out what is below it.
+        if !self.knockout && !self.unseen_art && self.shows_nothing(n) {
+            self.with_unseen(true, |ex| ex.measured_node(s, n, page, force, measured));
+            return;
         }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
         // Whether this container's children knock each other out (a knockout group is written as a
@@ -908,7 +921,7 @@ impl Exporter<'_> {
     /// What shows of the box `b`, in the drawing space of `s`: all of it, or where it is in the
     /// [`Exporter::tile_parts`]. Parts without an area are left out.
     #[inline(never)]
-    fn shown_parts(&self, s: &Surface, b: Rect) -> Vec<Rect> {
+    pub(super) fn shown_parts(&self, s: &Surface, b: Rect) -> Vec<Rect> {
         let to_tile = crate::surface::affine(s.page_transform());
         let mut parts = if self.tile_parts.is_empty() || to_tile.determinant().abs() <= 0.0 {
             vec![b]
@@ -1177,7 +1190,7 @@ impl Exporter<'_> {
                     && self.draws_something(&art, self.knockout)
                     && let Some(b) = self.painted_box(&art)
                 {
-                    self.past_limits(transform.transform_rect_bbox(b), Some(page));
+                    self.past_limits(s, transform.transform_rect_bbox(b), Some(page));
                 }
             } else {
                 let local_page = transform.inverse().transform_rect_bbox(page);
@@ -1325,7 +1338,7 @@ impl Exporter<'_> {
                             return;
                         }
                         let Some(paint) = ex.paint(s, &fl.paint, bounds) else {
-                            ex.paint_past_limits(&fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
+                            ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
                             return;
                         };
                         let bl = fl.blend != BlendMode::Normal;
@@ -1363,7 +1376,7 @@ impl Exporter<'_> {
             && n.appearance.items.iter().any(|i| self.item_shows(i))
             && let Some(painted) = self.painted_box(n)
         {
-            self.past_limits(painted, Some(page));
+            self.past_limits(s, painted, Some(page));
         }
     }
 
@@ -1561,7 +1574,7 @@ impl Exporter<'_> {
         let (p, opacity) = (found.paint, opacity * found.opacity);
         self.overprinting(s, found.overprint, &p, |ex, s| {
             let Some(paint) = ex.paint(s, &p, area) else {
-                ex.paint_past_limits(&p, area, (opacity > 0.0).then_some(page));
+                ex.paint_past_limits(s, &p, area, (opacity > 0.0).then_some(page));
                 return;
             };
             if mode != BlendMode::Normal {
@@ -1647,7 +1660,7 @@ impl Exporter<'_> {
 
     /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
     /// space of `n`. `None` when it reaches none of them. What is in `n` between those parts does not
-    /// show ([`Self::in_tile_gap`]).
+    /// show ([`Self::in_tile_gap`], [`Self::past_limits`]).
     #[inline(never)]
     fn tile_page(&self, n: &Node, placed: Affine, shown: &[Rect]) -> Option<Rect> {
         let to_art = placed.inverse();
@@ -1861,12 +1874,12 @@ impl Exporter<'_> {
         let reach = w.reach(st, bp.control_box());
         let shown = self.paint_shows(&st.paint, st.opacity).then_some(page);
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else {
-            self.paint_past_limits(&st.paint, reach, shown);
+            self.paint_past_limits(s, &st.paint, reach, shown);
             return;
         };
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, reach.inflate(1.0, 1.0)) {
-            self.past_limits(reach, shown);
+            self.past_limits(s, reach, shown);
             return;
         }
         let mut pushes = 0;
@@ -1942,7 +1955,7 @@ impl Exporter<'_> {
                             let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
                             self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
                         } else {
-                            self.paint_past_limits(slice, b, shown);
+                            self.paint_past_limits(s, slice, b, shown);
                         }
                     }
                     s.set_fill(None);

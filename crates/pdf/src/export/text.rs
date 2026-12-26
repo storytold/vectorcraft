@@ -166,7 +166,7 @@ impl Exporter<'_> {
                     if let Some(paint) = ex.paint(s, fill, layout.bounds) {
                         ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
                     } else {
-                        ex.paint_past_limits(fill, outlines.bounding_box(), shown);
+                        ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
                     }
                 }
                 s.pop();
@@ -401,7 +401,7 @@ impl Exporter<'_> {
                             return;
                         }
                         let Some(paint) = ex.paint(s, &fl.paint, tb) else {
-                            ex.paint_past_limits(&fl.paint, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
+                            ex.paint_past_limits(s, &fl.paint, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
                             return;
                         };
                         let bl = fl.blend != BlendMode::Normal;
@@ -475,7 +475,7 @@ impl Exporter<'_> {
         let mut marker: Option<(usize, Vec<Option<std::ops::Range<usize>>>)> = None;
         // The glyphs of `line`, for a line left out of text that stands in for outlines.
         let mut in_line: Vec<usize> = vec![];
-        let left_out = |ex: &mut Self, rest: &mut BezPath, (drawn, written): (bool, bool), glyphs: &mut Vec<usize>| {
+        let left_out = |ex: &mut Self, s: &Surface, rest: &mut BezPath, (drawn, written): (bool, bool), glyphs: &mut Vec<usize>| {
             if !written && let Tagging::Inside(tag) = &mut ex.tagging {
                 tag.written = false;
             }
@@ -485,7 +485,7 @@ impl Exporter<'_> {
                     rest.extend(g.outline.iter());
                 }
             } else if !written {
-                ex.glyphs_past_limits(line, fill, shown);
+                ex.glyphs_past_limits(s, line, fill, shown);
             }
             glyphs.clear();
         };
@@ -579,7 +579,7 @@ impl Exporter<'_> {
                     if let Some(l) = line.take() {
                         let text = text_of(&l);
                         let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-                        left_out(self, &mut rest, drawn, &mut in_line);
+                        left_out(self, s, &mut rest, drawn, &mut in_line);
                     }
                     line = Some(GlyphLine { face: g.font_id, font, size, frame, layout_line: g.line, glyphs: vec![], marker: marker_at });
                     Point::ORIGIN
@@ -596,13 +596,13 @@ impl Exporter<'_> {
                 && let Some(l) = line.take()
             {
                 let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-                left_out(self, &mut rest, drawn, &mut in_line);
+                left_out(self, s, &mut rest, drawn, &mut in_line);
             }
         }
         if let Some(l) = line {
             let text = text_of(&l);
             let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
-            left_out(self, &mut rest, drawn, &mut in_line);
+            left_out(self, s, &mut rest, drawn, &mut in_line);
         }
         (rest, unwritten)
     }
@@ -611,7 +611,7 @@ impl Exporter<'_> {
     /// ([`Self::past_limits`]): their outlines where `fill` shows, and colour glyphs whatever it is.
     /// SVG glyphs are drawn apart from the text.
     #[inline(never)]
-    fn glyphs_past_limits<'g>(&mut self, glyphs: impl Iterator<Item = &'g PositionedGlyph>, fill: &Paint, shown: Option<Rect>) {
+    fn glyphs_past_limits<'g>(&mut self, s: &Surface, glyphs: impl Iterator<Item = &'g PositionedGlyph>, fill: &Paint, shown: Option<Rect>) {
         if self.image_left_out.is_none() {
             return;
         }
@@ -620,7 +620,7 @@ impl Exporter<'_> {
             let art = g.colour.as_ref().and_then(|art| art.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
             let outline = (!g.outline.elements().is_empty() && self.paint_shows(fill, 1.0)).then(|| g.outline.control_box());
             for ink in [image, art, outline].into_iter().flatten() {
-                self.past_limits(ink, shown);
+                self.past_limits(s, ink, shown);
             }
         }
     }
@@ -630,7 +630,7 @@ impl Exporter<'_> {
     fn glyph_image(&mut self, s: &mut Surface, g: &vectorcraft_text::PositionedGlyph, shown: Option<Rect>) {
         let Some((image, to_text)) = g.placed_image() else { return };
         if !writable(s, to_text, image.rect()) {
-            self.past_limits(to_text.transform_rect_bbox(image.rect()), shown);
+            self.past_limits(s, to_text.transform_rect_bbox(image.rect()), shown);
             return;
         }
         let cache = ImageKey::glyph(image.blob.content_key());
