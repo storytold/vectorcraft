@@ -3,6 +3,7 @@
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html>
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
@@ -202,7 +203,8 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
     let mut doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the text can't be read: {e}")))?;
-    measure_all(&mut doc);
+    let mut rewrapped_designs = BTreeSet::new();
+    let read_warnings = measure_all(&mut doc, Some(&mut rewrapped_designs));
     let mut t = only_text(Clipboard::from_document(&doc).nodes).ok_or_else(damaged)?;
     if t.runs.iter().all(|r| r.text.is_empty()) {
         return Err(damaged());
@@ -216,6 +218,8 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
         measure(&doc, &mut t);
     }
     let mut kept = Clipboard::gather(&doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
+    kept.rewrapped_designs = rewrapped_designs;
+    kept.read_warnings = read_warnings;
     kept.unformatted = plain;
     let mut r = if place == "inline" {
         place_inline(s, p, &kept)?
@@ -283,9 +287,10 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     let frames = super::super::panelcmds::story_frames(s, id);
     let story_start: usize = frames.iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
     let elsewhere = if a == b && clear.is_empty() { editing_elsewhere(s, id, &frames) } else { None };
-    let at = s.edit(INLINE_LABEL, |d, _| {
-        let mut imported = kept.import_into(d, &choices, false)?;
+    let (at, warnings) = s.edit(INLINE_LABEL, |d, _| {
+        let mut imported = kept.try_import_into(d, &choices, false)?;
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+        imported.lay_out_added(d, &mut super::super::textwrap::AddedWrap::new());
         let mut node = kept.nodes.first().cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
         imported.apply(&mut node, d);
         let NodeKind::Text(text) = &node.kind else { return Err(bad(C, "the library item is damaged")) };
@@ -307,7 +312,13 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         let copied = t.fragment_from_document_at(copied, near);
         let at = edit::paste_range(t, a, b, &copied, continues);
         refresh_bounds(t);
-        Ok(at)
+        let mut warnings = Vec::new();
+        for warning in kept.read_warnings.iter().cloned().chain(imported.warnings) {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        Ok((at, warnings))
     })?;
     if let Some(editing) = elsewhere {
         keep_editing_place(s, id, editing, &frames, (story_start + a, at.saturating_sub(a)));
@@ -321,7 +332,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         // A replay selects the frame the caret went to.
         super::super::panelcmds::keep_changed_selection(s, id, at.saturating_sub(1), 1, false)?;
     }
-    Ok(json!({ "id": frame.0, "caret": local }))
+    let mut out = json!({ "id": frame.0, "caret": local });
+    super::Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 /// The frame the Type tool edits, its anchor and its caret, when that is another of the `frames` of the story of `id`.
@@ -394,11 +407,11 @@ fn only_text(nodes: Vec<Node>) -> Option<TextObject> {
 }
 
 /// Measure all the type of `d`, the document of a library item, in the fonts `d` holds: a file does
-/// not keep its measurements.
-pub(super) fn measure_all(d: &mut Document) {
+/// not keep its measurements. Return warnings and optionally record designs whose wrap changed.
+pub(super) fn measure_all(d: &mut Document, rewrapped_designs: Option<&mut BTreeSet<String>>) -> Vec<String> {
     let fonts = d.composite_fonts.clone();
     let _fonts = FontDb::global().lend_document_composite_fonts(&fonts);
-    Session::refresh_text_bounds(d);
+    Session::measure_and_wrap_text(d, false, rewrapped_designs)
 }
 
 /// Lay out `t`, type of `d`, in the composite fonts `d` holds.

@@ -96,15 +96,18 @@ pub(super) fn set_marker(s: &mut Session, p: &Value) -> Result<Value> {
     if cost > MARKER_BUDGET {
         return Err(bad(C, "the design is too big to draw at every data point of this graph"));
     }
-    s.edit("Graph Marker", |d, sel| {
-        if let Some((lib, name)) = &library {
-            bring_in_for(d, lib, name, id, &mut spec)?;
-        }
+    let warnings = s.edit("Graph Marker", |d, sel| {
+        let warnings = match &library {
+            Some((lib, name)) => bring_in_for(d, lib, name, id, &mut spec)?,
+            None => vec![],
+        };
         regenerate(d, id, spec)?;
         if !reselect.is_empty() {
             reselect_series(d, sel, id, &reselect);
         }
-        Ok(())
+        Ok(warnings)
     })?;
-    Ok(json!({ "id": id.0 }))
+    let mut out = json!({ "id": id.0 });
+    crate::cmd::clipboard::resources::Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
