@@ -1,8 +1,12 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
-    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, Node,
-    NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, Vec2, coarse,
+    FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST, MAX_NODES, NEAR_CMAP,
+    Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP,
+    Unsure, Vec2, coarse,
 };
+
+/// The maximum number of clips whose character uncertainty is tracked.
+const MAX_UNSURE_CLIPS: usize = 4096;
 
 /// A colour space.
 #[derive(Clone, Debug)]
@@ -118,6 +122,8 @@ pub(crate) struct GState {
     pub dash_offset: f64,
     /// The current path, in document space.
     pub path: BezPath,
+    /// Which of the characters whose outlines are in the current path may differ from the file's.
+    pub path_unsure: Unsure,
     pub cur: Option<Point>,
     pub start: Option<Point>,
     pub clips: Vec<Arc<Clip>>,
@@ -153,6 +159,7 @@ impl Default for GState {
             dash: Rc::from([]),
             dash_offset: 0.0,
             path: BezPath::new(),
+            path_unsure: Unsure::default(),
             cur: None,
             start: None,
             clips: vec![],
@@ -205,6 +212,8 @@ pub(super) struct LastClip {
     /// How many clips were in force with it, and the innermost one.
     depth: usize,
     clip: Option<Arc<Clip>>,
+    /// Which of the characters whose outlines are in the path may differ from the file's.
+    unsure: Unsure,
 }
 
 impl LastClip {
@@ -235,6 +244,8 @@ pub(crate) struct Out {
     pub frame: Rect,
     /// Clip and group ids are given in the order they open, so a chain of both sorts by id.
     next_clip: u32,
+    /// The clips made of the outlines of characters that may differ from the file's, by id.
+    unsure_clips: HashMap<u32, Unsure>,
     /// The groups open (outermost first), and how many more opened past [`MAX_NEST`] (their art
     /// goes in the innermost group kept).
     pub(super) groups: Vec<Arc<Clip>>,
@@ -476,6 +487,7 @@ impl Out {
             page,
             frame,
             next_clip: 0,
+            unsure_clips: HashMap::new(),
             groups: vec![],
             too_deep: 0,
             elements: 0,
@@ -618,6 +630,34 @@ impl Out {
         }
     }
 
+    /// Warn that characters in the document may differ from the file's, as `unsure` says.
+    pub fn warn_unsure(&mut self, unsure: Unsure) {
+        if unsure.near {
+            self.warn(NEAR_CMAP);
+        }
+        if unsure.unmapped {
+            self.warn(UNMAPPED_CMAP);
+        }
+    }
+
+    /// Clip `c` is made of the outlines of characters that may differ from the file's, as `unsure`
+    /// says. Art drawn in it warns ([`Self::push`]). Once the map reaches its limit, warn
+    /// immediately instead of tracking the clip.
+    pub(super) fn unsure_clip(&mut self, c: &Clip, unsure: Unsure) {
+        if unsure != Unsure::default() {
+            if self.unsure_clips.len() >= MAX_UNSURE_CLIPS {
+                self.warn_unsure(unsure);
+            } else {
+                self.unsure_clips.insert(c.id, unsure);
+            }
+        }
+    }
+
+    /// Which of the characters whose outlines clip `c` is made of may differ from the file's.
+    pub(super) fn unsure_of(&self, c: &Clip) -> Unsure {
+        self.unsure_clips.get(&c.id).copied().unwrap_or_default()
+    }
+
     /// Open a group: what is drawn until it ends ([`Self::end_group`]) goes in it.
     pub fn begin_group(&mut self) {
         if self.groups.len() >= MAX_NEST {
@@ -670,6 +710,10 @@ impl Out {
         }
         node.id = self.doc.alloc_id();
         let id = node.id;
+        if !self.unsure_clips.is_empty() {
+            let each: Vec<Unsure> = chain.iter().map(|c| self.unsure_of(c)).collect();
+            self.warn_unsure(Unsure::together(&each));
+        }
         self.drawn.push((chain, node));
         Some(id)
     }
@@ -748,21 +792,32 @@ impl Out {
     /// drawn between? The writer holds an open path that is not painted this way
     /// ([`crate::ps::push_unpainted`]): it is one when the graphics state is restored
     /// ([`Self::unpainted`]) with nothing drawn in the clips. `saves` and `clips`: how many graphics
-    /// states are saved and the clips in force, among which the last clip must still be.
-    pub(super) fn repeats_clip(&mut self, path: &BezPath, rule: FillRule, saves: usize, clips: &[Arc<Clip>]) -> bool {
+    /// states are saved and the clips in force, among which the last clip must still be. `unsure`: of
+    /// the characters whose outlines are in the path.
+    pub(super) fn repeats_clip(&mut self, path: &BezPath, rule: FillRule, saves: usize, clips: &[Arc<Clip>], unsure: Unsure) -> bool {
         let drawn = self.drawn.len();
         self.repeated = None;
-        if let Some(last) = self.last_clip.take()
+        if let Some(mut last) = self.last_clip.take()
             && last.drawn == drawn
             && last.rule == rule
             && last.path == *path
             && last.in_force(saves, clips)
         {
+            last.unsure.include(unsure);
+            if let Some(clip) = &last.clip
+                && unsure != Unsure::default()
+            {
+                if let Some(tracked) = self.unsure_clips.get_mut(&clip.id) {
+                    tracked.include(unsure);
+                } else {
+                    self.unsure_clip(clip, unsure);
+                }
+            }
             self.repeated = Some(last);
             return true;
         }
         if PathData::from_bezpath(path).subpaths.iter().any(|sp| !sp.closed) {
-            self.last_clip = Some(LastClip { path: path.clone(), rule, drawn, saves, depth: 0, clip: None });
+            self.last_clip = Some(LastClip { path: path.clone(), rule, drawn, saves, depth: 0, clip: None, unsure });
         }
         false
     }
@@ -788,6 +843,7 @@ impl Out {
             return None;
         }
         last.in_force(saves, clips).then(|| {
+            self.warn_unsure(last.unsure);
             let kind = NodeKind::Path { path: PathData::from_bezpath(&last.path), rule: last.rule, live: None, clipping: false, guide: false };
             Node::new(NodeId(0), kind)
         })

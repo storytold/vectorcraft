@@ -12,7 +12,7 @@ use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
-use super::cid::{Base, Known};
+use super::cid::{Base, Known, Unsure};
 use super::graphics::MAX_APART;
 use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, ps_err};
@@ -1546,6 +1546,8 @@ struct Mapped {
     vertical: bool,
     /// The value of the character's code in the shown string (what `kshow` gives its procedure).
     value: u32,
+    /// Whether the character may differ from the file's.
+    unsure: Unsure,
 }
 
 impl Mapped {
@@ -1566,12 +1568,32 @@ impl Mapped {
 }
 
 /// Type in a CIDFont only named ([`Interp::named_cid_type`]): its codes with their characters, the
-/// font it is set in, whether it runs down a column, and which of its codes move the point one em.
+/// font it is set in, whether it runs down a column, which of its codes move the point one em, and
+/// whether the characters of each code may differ from the file's.
 struct NamedCid {
     codes: Decoded,
     font: DictRef,
     vertical: bool,
     ems: Ems,
+    unsure: Vec<Unsure>,
+}
+
+impl NamedCid {
+    /// Combine uncertainty for all codes when the text has a non-whitespace character, because
+    /// the text object keeps its spaces too. Otherwise, combine uncertainty only for codes that
+    /// stand for no character, because whitespace alone adds no text object.
+    fn drawn_unsure(&self) -> Unsure {
+        if self.codes.text.chars().any(|c| !c.is_whitespace()) {
+            return Unsure::together(&self.unsure);
+        }
+        let mut unsure = Unsure::default();
+        for (&(_, n), &code_unsure) in self.codes.codes.iter().zip(&self.unsure) {
+            if n == 0 {
+                unsure.include(code_unsure);
+            }
+        }
+        unsure
+    }
 }
 
 /// The codes of type in a CIDFont only named that move the point one em, the default displacement
@@ -1651,10 +1673,12 @@ fn missing_cid_text(glyphs: &[Mapped]) -> Option<NamedCid> {
     font.insert(Key::name("FDepVector"), Obj::array(vec![Obj::Dict(descendant.clone())]));
     let ems = if g.vertical { Ems::All } else { Ems::Blank };
     let mut codes = Decoded::default();
+    let mut unsure = Vec::with_capacity(glyphs.len());
     for g in glyphs {
         codes.push(g.value, g.text.iter().flat_map(|(_, t)| t.chars()));
+        unsure.push(g.unsure);
     }
-    Some(NamedCid { codes, font: DictRef::new(font), vertical: g.vertical, ems })
+    Some(NamedCid { codes, font: DictRef::new(font), vertical: g.vertical, ems, unsure })
 }
 
 /// Font `f`'s `FontType`.
@@ -1777,7 +1801,18 @@ impl Interp<'_> {
                 && font_type(&d.borrow()) != Some(0.0)
             {
                 let value = u32::from(pick) * 256 + u32::from(code);
-                out.push(Mapped { font: d.clone(), pick, code, name: None, cid: None, text: None, outer, vertical: false, value });
+                out.push(Mapped {
+                    font: d.clone(),
+                    pick,
+                    code,
+                    name: None,
+                    cid: None,
+                    text: None,
+                    outer,
+                    vertical: false,
+                    value,
+                    unsure: Unsure::default(),
+                });
             }
         }
         Ok(Some(out))
@@ -1802,9 +1837,6 @@ impl Interp<'_> {
         let (mut chars, work) = map.decode(s, self.ops_left().saturating_mul(64));
         // Each code is compared with the CMap's ranges and mappings until one matches.
         self.spend((s.len() as u64).saturating_add(work / 64))?;
-        if chars.iter().any(|c| c.known == Known::Not) {
-            self.out.warn(UNMAPPED_CMAP);
-        }
         for c in &mut chars {
             if let Some(Base::Name(name)) = &c.base {
                 self.spend_encoding(name)?;
@@ -1840,18 +1872,21 @@ impl Interp<'_> {
             }
         };
         let mut glyphs = Vec::with_capacity(chars.len());
-        let mut warn_near = false;
+        let mut all_unsure = Unsure { near: false, unmapped: chars.iter().any(|c| c.known == Known::Not) };
         let notdef_name: Rc<str> = Rc::from(".notdef");
         for c in chars {
+            // Set below, once the font its text is in is known.
+            let unsure = Unsure::default();
             let glyph = match (fonts.get(c.font), c.base) {
                 // A base font's code, or its glyph name (at the code its encoding gives it, if any).
                 (Some(Obj::Dict(d)), Some(Base::Code(code))) => {
-                    Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, text: None, outer, vertical, value: c.value })
+                    Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, text: None, outer, vertical, value: c.value, unsure })
                 }
                 (Some(Obj::Dict(d)), Some(Base::Name(name))) => {
                     let code = encoded(&d.borrow(), &name);
                     let name = code.is_none().then_some(name);
-                    Some(Mapped { font: d.clone(), pick: 0, code: code.unwrap_or(0), name, cid: None, text: None, outer, vertical, value: c.value })
+                    let code = code.unwrap_or(0);
+                    Some(Mapped { font: d.clone(), pick: 0, code, name, cid: None, text: None, outer, vertical, value: c.value, unsure })
                 }
                 // A code without a character mapping in a base font takes its `.notdef` glyph.
                 (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => Some(Mapped {
@@ -1864,6 +1899,7 @@ impl Interp<'_> {
                     outer,
                     vertical,
                     value: c.value,
+                    unsure,
                 }),
                 (Some(Obj::Dict(d)), None) => {
                     let notdef = c.notdef.and_then(|(number, cid)| Some((cid_descendant(fonts.get(number)?)?.clone(), cid)));
@@ -1882,6 +1918,7 @@ impl Interp<'_> {
                         outer,
                         vertical,
                         value: c.value,
+                        unsure,
                     })
                 }
                 _ => None,
@@ -1890,12 +1927,11 @@ impl Interp<'_> {
             self.resolve_cid_notdef(&mut g, c.notdef.and_then(|(number, _)| fonts.get(number)), &notdef_name)?;
             // Text from a notdef descendant still needs the stand-in warning.
             let own_unicode = c.unicode.is_some() && matches!(&g.text, Some((None, _)));
-            warn_near |= c.known == Known::Nearly && !own_unicode;
+            g.unsure = Unsure { near: c.known == Known::Nearly && !own_unicode, unmapped: c.known == Known::Not };
+            all_unsure.include(g.unsure);
             glyphs.push(g);
         }
-        if warn_near {
-            self.out.warn(NEAR_CMAP);
-        }
+        self.note_read(all_unsure);
         Ok(glyphs)
     }
 
@@ -1947,15 +1983,16 @@ impl Interp<'_> {
                 (super::predefined_cmap::unread_codes(&cmap, s), false)
             }
         };
-        // Control codes are the same characters in the stand-in.
-        if read && s.iter().any(|b| !b.is_ascii_control()) && super::predefined_cmap::read_by_near(&cmap) {
-            self.out.warn(NEAR_CMAP);
-        }
+        let near = read && super::predefined_cmap::read_by_near(&cmap);
         let Some(mut named) = self.named_cid_font()? else { return Ok(None) };
         let mut chars = decoded.text.chars();
         for &(code, n) in &decoded.codes {
             named.codes.push(code, chars.by_ref().take(n).filter(|c| !c.is_control()));
+            // Control codes are the same characters in the stand-in.
+            let control = u8::try_from(code).is_ok_and(|b| b.is_ascii_control());
+            named.unsure.push(Unsure { near: near && !control, unmapped: false });
         }
+        self.note_read(Unsure::together(&named.unsure));
         if !read {
             named.ems = Ems::All;
         }
@@ -2008,6 +2045,26 @@ impl Interp<'_> {
         Ok(missing_cid_text(&glyphs))
     }
 
+    /// Characters that `unsure` says may differ from the file's were read, to be shown, measured or
+    /// added to a path. The note stays only when the document has none of them
+    /// ([`drop_unshown_note`]).
+    fn note_read(&mut self, unsure: Unsure) {
+        if unsure != Unsure::default() {
+            self.out.warn(UNSHOWN_CMAP);
+        }
+    }
+
+    /// Characters that `unsure` says may differ from the file's are drawn as `draw` says. Those that
+    /// are painted are in the document. The outlines of those added to the current path are there
+    /// once the path is painted or used ([`super::graphics::GState::path_unsure`]).
+    fn note_drawn(&mut self, unsure: Unsure, draw: Draw) {
+        match draw {
+            Draw::Fill if self.paints() => self.out.warn_unsure(unsure),
+            Draw::Path => self.g.path_unsure.include(unsure),
+            Draw::Fill | Draw::No => {}
+        }
+    }
+
     /// The font [`Self::named_cid_type`] sets type in, with no codes yet, when the current font is
     /// a CID-keyed font over a predefined CMap the file doesn't define.
     fn named_cid_font(&mut self) -> Res<Option<NamedCid>> {
@@ -2021,7 +2078,7 @@ impl Interp<'_> {
         let mut named = copied(&font.borrow());
         named.insert(Key::name("FontName"), name);
         let ems = if vertical { Ems::All } else { Ems::None };
-        Ok(Some(NamedCid { codes: Decoded::default(), font: DictRef::new(named), vertical, ems }))
+        Ok(Some(NamedCid { codes: Decoded::default(), font: DictRef::new(named), vertical, ems, unsure: vec![] }))
     }
 
     /// The type of the code a running `cshow` procedure was given ([`Self::named_cshow`]), with
@@ -2033,13 +2090,15 @@ impl Interp<'_> {
             return None;
         }
         let mut codes = Decoded::default();
+        let mut unsure = vec![];
         if code {
             let mut chars = given.codes.text.chars();
             for &(value, n) in &given.codes.codes {
                 codes.push(value, chars.by_ref().take(n));
             }
+            unsure.clone_from(&given.unsure);
         }
-        Some(NamedCid { codes, font: given.font.clone(), vertical: given.vertical, ems: given.ems })
+        Some(NamedCid { codes, font: given.font.clone(), vertical: given.vertical, ems: given.ems, unsure })
     }
 
     /// The CMap's name, the composite font, the CIDFont's name and the writing mode of
@@ -2103,6 +2162,9 @@ impl Interp<'_> {
         let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, draw);
         self.kshow_font = before;
         self.g.font = saved;
+        if r.is_ok() {
+            self.note_drawn(named.drawn_unsure(), draw);
+        }
         r
     }
 
@@ -2122,8 +2184,9 @@ impl Interp<'_> {
             _ => named.font.clone(),
         };
         let mut chars = named.codes.text.chars();
-        for &(code, n) in &named.codes.codes {
-            let mut one = NamedCid { codes: Decoded::default(), font: named.font.clone(), vertical: named.vertical, ems: named.ems };
+        for (i, &(code, n)) in named.codes.codes.iter().enumerate() {
+            let unsure = named.unsure.get(i).copied().into_iter().collect();
+            let mut one = NamedCid { codes: Decoded::default(), font: named.font.clone(), vertical: named.vertical, ems: named.ems, unsure };
             one.codes.push(code, chars.by_ref().take(n));
             let v = self.named_cid_width(&one, &one.codes)?;
             self.push(Obj::Int(i64::from(code & 0xff)))?;
@@ -2297,6 +2360,7 @@ impl Interp<'_> {
             self.show_named_cid(&named, &Spacing::Plain, paint)?;
             return Ok(self.user_point()? - at);
         }
+        self.note_drawn(g.unsure, paint);
         if let Some((cid, notdef)) = &g.cid {
             return self.cid_glyph_at(g, *cid, notdef.as_ref(), at, paint).map(|(width, _)| width);
         }
@@ -2810,11 +2874,26 @@ const SHOWN_BYTES: usize = 128;
 /// The warning for type in a predefined CMap whose mappings VectorCraft doesn't have.
 pub(super) const UNREAD_CMAP: &str = "type in a CMap that couldn't be read was left out";
 
-/// The warning when a stand-in for a predefined CMap may change a character or its glyph form.
+/// The warning when a stand-in for a predefined CMap may change a character in the document or its
+/// glyph form.
 pub(super) const NEAR_CMAP: &str = "type in a CMap that VectorCraft doesn't have may show other characters, or other forms of them";
 
-/// The warning for codes of a predefined CMap whose CIDs VectorCraft doesn't have, shown as the notdef glyph.
+/// The warning for codes of a predefined CMap whose CIDs VectorCraft doesn't have, shown in the
+/// document as the notdef glyph.
 pub(super) const UNMAPPED_CMAP: &str = "characters in a CMap that VectorCraft doesn't have are shown as missing glyphs";
+
+/// The warning in place of [`NEAR_CMAP`] and [`UNMAPPED_CMAP`] for a file whose characters read that
+/// way are not in the document: they are only measured, say, which can move what the file draws.
+pub(super) const UNSHOWN_CMAP: &str =
+    "type that isn't shown is in a CMap that VectorCraft doesn't have: what the file places by the size of that type may lie in other places";
+
+/// Take [`UNSHOWN_CMAP`] out of the warnings of a program that was run when another of them says that
+/// the document has characters that may differ from the file's.
+pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
+    if warnings.iter().any(|w| w == NEAR_CMAP || w == UNMAPPED_CMAP) {
+        warnings.retain(|w| w != UNSHOWN_CMAP);
+    }
+}
 
 /// The warning for a TrueType font in the file past [`super::type42::MAX_TABLES`].
 pub(super) const TOO_MANY_TABLES: &str =

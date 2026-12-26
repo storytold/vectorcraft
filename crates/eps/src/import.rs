@@ -420,6 +420,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     it.release();
     let fault = it.fault.take();
     let mut out = it.out;
+    text::drop_unshown_note(&mut out.warnings);
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
