@@ -533,6 +533,17 @@ fn paint_stack(n: &Node) -> bool {
     own || fills > 1 || strokes > 1
 }
 
+/// How many objects `orig` counts as without its look: type its stubs, `live` art one.
+fn own_objects(orig: &Node, typed: Option<&StyledType>, live: Option<&LiveArt>) -> usize {
+    match &orig.kind {
+        NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
+        NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
+        NodeKind::Group { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => 1,
+        _ if live.is_some() => 1,
+        _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
+    }
+}
+
 /// Is `n` a stack ([`paint_stack`]) with a gradient fill?
 fn graded_stack(n: &Node) -> bool {
     paint_stack(n) && n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
@@ -2168,13 +2179,7 @@ impl Writer<'_> {
     /// A linked image with other effects than a Warp alone is itself bound to its image variables, as a
     /// placed file ([`Self::image`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, live: Option<&LiveArt>) -> Styling {
-        let own = match &orig.kind {
-            NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
-            NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
-            NodeKind::Group { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => 1,
-            _ if live.is_some() => 1,
-            _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
-        };
+        let own = own_objects(orig, typed, live);
         // An instance's entries ([`Self::styled_instance`]) go in the object's own dictionary; the
         // instance in its look, or written without a style, prepares them again for its own.
         let instance = is_instance(orig);
@@ -2206,13 +2211,7 @@ impl Writer<'_> {
         let took_room = self.defined_symbols.len() != defined;
         let Some(copies_left) = copies_left else { return Styling::NoCopies };
         let mut start = twice.then(|| self.style_start());
-        let copied = if let NodeKind::Image(im) = &orig.kind {
-            let im = self.doc.shown_image(orig, im);
-            let placed = self.image_placed(&im);
-            self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
-        } else {
-            false
-        };
+        let copied = self.object_image_written(orig);
         let charges = self.charges();
         // The object itself is no part of the copy that baking made of an instance for its look.
         let around = self.around_look(n, orig);

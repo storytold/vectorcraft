@@ -13,7 +13,7 @@ use vectorcraft_color::cms::{self, IccProfile, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb};
-use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
+use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
 use super::copies::link_text;
@@ -816,6 +816,14 @@ impl Writer<'_> {
         let read = Samples::of(blob).map(Arc::new);
         self.read_samples.keep(blob, read.clone());
         read
+    }
+
+    /// Is `n` an image whose data is written already ([`Self::image_written`])?
+    pub(super) fn object_image_written(&self, n: &Node) -> bool {
+        let NodeKind::Image(im) = &n.kind else { return false };
+        let im = self.doc.shown_image(n, im);
+        let placed = self.image_placed(&im);
+        self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
     }
 
     /// Whether the image whose data is `data` is written already: whole ([`Writer::whole_images`]),
