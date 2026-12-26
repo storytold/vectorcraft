@@ -5,15 +5,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
 use vectorcraft_render::DecodeFailures;
 
-use super::{ShadowCache, Which};
+use super::{ShadowCache, Stored, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
-    pub png_compression: PngCompression,
+    pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
     /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
     pub spot_plates: BTreeSet<String>,
@@ -106,7 +105,8 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         Self {
             which,
-            png_compression: PngCompression::default(),
+            // SVG has no CMYK images.
+            stored: Stored { inks: which == Which::All, ..Default::default() },
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
@@ -304,7 +304,7 @@ mod tests {
             let before = vectorcraft_render::decode_failures();
             super::super::render(
                 &mut doc,
-                vec![source.clone()],
+                source.clone(),
                 craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
                 1.0,
                 vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },

@@ -321,7 +321,7 @@ fn lerp_freeform(a: &Freeform, b: &Freeform, t: f64, tc: f32) -> Option<Freeform
         opacity: lerp_f32(x.opacity, y.opacity, tc),
         spread: lerp_f32(x.spread, y.spread, tc),
     });
-    Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode })
+    Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode, clears_paper: near.clears_paper })
 }
 
 /// Unplaced gradient angle `a` (degrees) turned toward `b` by `t`, the shorter way round.
@@ -1093,6 +1093,26 @@ fn fill_source(f: &crate::appearance::FillLayer) -> &Paint {
     f.plate_source.as_deref().unwrap_or(&f.paint)
 }
 
+/// Set a symbol step's retained stain from the keys' paints before separation.
+fn lerp_step_plate_stain(n: &mut Node, a: &Node, b: &Node, tc: f64) {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        // A key without a fill does not mix, so the step has the other key's fill.
+        let stain = match (a.extras().plate_stain.as_deref(), b.extras().plate_stain.as_deref()) {
+            (Some(x), Some(y)) => Some(lerp_paint(x, y, tc as f32)),
+            (x, y) => x.or(y).cloned(),
+        };
+        if n.extras().plate_stain.as_deref() != stain.as_ref() {
+            n.extras_mut().plate_stain = stain.map(Box::new);
+        }
+    }
+}
+
+/// Blend the source paints of two fills when both kept their paint before separation.
+fn lerp_fill_source(a: &crate::FillLayer, b: &crate::FillLayer, t: f32, boxes: Option<&StepBoxes>) -> Option<Box<Paint>> {
+    let (a, b) = (a.plate_source.as_deref()?, b.plate_source.as_deref()?);
+    Some(Box::new(lerp_paint_on(a, b, t, boxes)))
+}
+
 /// The paint an appearance item was given ([`fill_source`], [`source_paint`]).
 fn item_source(i: &AppearanceItem) -> &Paint {
     match i {
@@ -1104,6 +1124,28 @@ fn item_source(i: &AppearanceItem) -> &Paint {
 /// The paint of `ap`'s top stroke as [`source_paint`] reads it, or no paint without a stroke.
 fn top_stroke_source(ap: &Appearance) -> Paint {
     ap.stroke().map_or(Paint::None, |s| source_paint(s).clone())
+}
+
+/// The rows of the strokes of `a` that the steps between keys with appearances `a` and `b` give width
+/// from the stroke of `b` that they pair them with ([`lerp_appearance`]): the one in the same row of
+/// matching stacks, else the top stroke of `b` for the top stroke of `a`. A hidden stroke gives its
+/// width too. Nothing comes from a stroke without a paint, unless the stroke of `a` has a pattern and the
+/// stacks match: the steps hide or grow a color or gradient that has no paint to blend with, and stacks
+/// that differ blend the width of such a stroke as 0 ([`Appearance::stroke_width`]).
+pub fn rows_taking_width(a: &Appearance, b: &Appearance) -> Vec<usize> {
+    let takes =
+        |own: &StrokeLayer, other: &StrokeLayer| other.width > 0.0 && painted_against_none(source_paint(own), source_paint(other), 0.5).is_none();
+    if appearance_stacks_match(a, b) {
+        let rows = a.items.iter().zip(&b.items).enumerate();
+        return rows
+            .filter_map(|(row, items)| match items {
+                (AppearanceItem::Stroke(own), AppearanceItem::Stroke(other)) if takes(own, other) => Some(row),
+                _ => None,
+            })
+            .collect();
+    }
+    let top = a.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_)));
+    top.filter(|_| b.stroke_width() > 0.0 && a.stroke().zip(b.stroke()).is_some_and(|(own, other)| takes(own, other))).into_iter().collect()
 }
 
 /// The paint of `ap`'s top fill as [`fill_source`] reads it, or no paint without a fill.
@@ -1676,22 +1718,7 @@ fn lerp_appearance_prepared(
             let prep = profiles.get(idx).and_then(|p| p.as_ref());
             match (it, x, y) {
                 (AppearanceItem::Fill(o), AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => {
-                    match painted_against_none(fill_source(x), fill_source(y), t) {
-                        Some(side) => {
-                            *o = (if side == Side::A { x } else { y }).clone();
-                            move_paint(&mut o.paint, boxes, side);
-                            if let Some(source) = o.plate_source.as_deref_mut() {
-                                move_paint(source, boxes, side);
-                            }
-                        }
-                        None => {
-                            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
-                            o.opacity = lerp_f32(x.opacity, y.opacity, tf);
-                            if let Some(source) = o.plate_source.as_deref_mut() {
-                                move_paint(source, boxes, near);
-                            }
-                        }
-                    }
+                    lerp_matching_fill(o, x, y, t, boxes, near);
                 }
                 (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => {
                     match painted_against_none(source_paint(x), source_paint(y), t) {
@@ -1718,7 +1745,6 @@ fn lerp_appearance_prepared(
     if let Some(boxes) = boxes {
         out.refit_gradients(boxes.key(near), boxes.step);
     }
-    let (fa, fb) = (a.fill_paint(), b.fill_paint());
     match painted_against_none(&top_fill_source(a), &top_fill_source(b), t) {
         Some(side) => {
             let painted = if side == Side::A { a } else { b };
@@ -1743,14 +1769,7 @@ fn lerp_appearance_prepared(
                 }
             }
         }
-        None if !(fa.is_none() && fb.is_none()) => {
-            out.set_fill(lerp_paint_on(&fa, &fb, tf, boxes));
-            // The top fills' opacities change as in stacks that match.
-            if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
-                f.opacity = lerp_f32(x.opacity, y.opacity, tf);
-            }
-        }
-        None => {}
+        None => lerp_unmatched_fill(&mut out, a, b, tf, boxes),
     }
     let profile = profiles.first().and_then(|p| p.as_ref());
     let top_interpolated = lerp_unmatched_stroke(&mut out, (a, b), t, closure, profile, boxes, fractions);
@@ -1764,6 +1783,46 @@ fn lerp_appearance_prepared(
         }
     }
     out
+}
+
+/// Blend a matching fill row, including the paint it kept before separation.
+fn lerp_matching_fill(o: &mut crate::FillLayer, x: &crate::FillLayer, y: &crate::FillLayer, t: f64, boxes: Option<&StepBoxes>, near: Side) {
+    let tf = t as f32;
+    match painted_against_none(fill_source(x), fill_source(y), t) {
+        Some(side) => {
+            *o = (if side == Side::A { x } else { y }).clone();
+            move_paint(&mut o.paint, boxes, side);
+            if let Some(source) = o.plate_source.as_deref_mut() {
+                move_paint(source, boxes, side);
+            }
+        }
+        None => {
+            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
+            o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+            if let Some(source) = lerp_fill_source(x, y, tf, boxes) {
+                o.plate_source = Some(source);
+            } else if let Some(source) = o.plate_source.as_deref_mut() {
+                move_paint(source, boxes, near);
+            }
+        }
+    }
+}
+
+/// Blend the top fills of unmatched stacks, keeping an undrawn fill's source for generated art.
+fn lerp_unmatched_fill(out: &mut Appearance, a: &Appearance, b: &Appearance, t: f32, boxes: Option<&StepBoxes>) {
+    let (fa, fb) = (a.fill_paint(), b.fill_paint());
+    let drawn = !(fa.is_none() && fb.is_none());
+    if drawn {
+        out.set_fill(lerp_paint_on(&fa, &fb, t, boxes));
+    }
+    if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
+        if drawn {
+            f.opacity = lerp_f32(x.opacity, y.opacity, t);
+        }
+        if let Some(source) = lerp_fill_source(x, y, t, boxes) {
+            f.plate_source = Some(source);
+        }
+    }
 }
 
 /// Blend the top strokes of unmatched stacks. Return whether the top row's pen samples were interpolated.
@@ -1843,7 +1902,7 @@ fn blend_retains_interpolated_brush_plate_paint() {
     b.stroke_mut().unwrap().plate_source = Some(Box::new(magenta.clone()));
     b.set_fill(Paint::solid(Color::BLACK));
     assert_eq!(source_at(&a, &b), expected, "the top stroke blends even when the stacks differ");
-    let ordinary = make(magenta, None);
+    let ordinary = make(magenta.clone(), None);
     assert!(source_at(&ordinary, &ordinary).is_none());
     // Against a key with no stroke, a front key's stroke is copied with its plate source, and a
     // back key's stroke is not drawn.
@@ -1851,6 +1910,24 @@ fn blend_retains_interpolated_brush_plate_paint() {
     assert_eq!(source_at(&unpaired, &a).as_ref(), Some(&cyan));
     let hidden = lerp_appearance(&a, &unpaired, 0.25);
     assert!(hidden.stroke_paint().is_none() && hidden.stroke().is_some_and(|s| s.plate_source.is_none()));
+
+    let (mut a, mut b) = (a, b);
+    a.set_fill(Paint::None);
+    a.fill_mut().unwrap().plate_source = Some(Box::new(cyan.clone()));
+    b.set_fill(Paint::None);
+    b.fill_mut().unwrap().plate_source = Some(Box::new(magenta));
+    let source_at = |a: &Appearance, b: &Appearance| lerp_appearance(a, b, 0.25).fill().unwrap().plate_source.as_deref().cloned();
+    assert_eq!(source_at(&a, &b), expected);
+    b.items.insert(0, AppearanceItem::Fill(crate::FillLayer::new(Paint::None)));
+    assert_eq!(source_at(&a, &b), expected, "the top fill blends even when the stacks differ");
+
+    b.set_fill(Paint::solid(Color::BLACK));
+    b.fill_mut().unwrap().plate_source = None;
+    assert_eq!(source_at(&a, &b).as_ref(), Some(&cyan), "unmatched stacks keep the near fill's source");
+    assert!(source_at(&b, &a).is_none());
+    b.items.remove(0);
+    assert_eq!(source_at(&a, &b).as_ref(), Some(&cyan), "matching stacks keep the near fill's source");
+    assert!(source_at(&b, &a).is_none());
 }
 
 // =====================================================================================
@@ -4589,6 +4666,7 @@ fn extras_weight(e: &NodeExtras) -> usize {
         e.colorize.as_deref().map_or(0, paint_weight),
         e.repeater_color.as_deref().map_or(0, paint_weight),
         e.plate_override_strokes.as_deref().map_or(0, |s| s.iter().flatten().map(paint_weight).fold(s.len(), usize::saturating_add)),
+        e.plate_override_fills.as_deref().map_or(0, |s| s.iter().flatten().map(paint_weight).fold(s.len(), usize::saturating_add)),
         e.plate_stain.as_deref().map_or(0, paint_weight),
         e.plate_repeater_color.as_deref().map_or(0, paint_weight),
         e.color_mask.as_deref().map_or(0, |m| m.key.len().saturating_add(m.from.len()).saturating_add(m.colors.len())),
@@ -5629,6 +5707,14 @@ impl Lerp {
         if side == Side::A { &self.a } else { &self.b }
     }
 
+    /// Mark clip group `step` as the copy of a raised member ([`crate::NodeExtras::raised_copy`])
+    /// when both keys are such copies.
+    fn mark_raised(&self, step: &mut Node) {
+        if step.clips() && self.a.extras().raised_copy && self.b.extras().raised_copy {
+            step.extras_mut().raised_copy = true;
+        }
+    }
+
     /// The object of [`Self::at_eased`], with its ids 0 or, with `keep_ids`, with the ids of the
     /// objects of the keys it is made from: of the nearer one where two are paired.
     fn step(&self, t: f64, tc: f64, keep_ids: bool) -> Node {
@@ -5639,7 +5725,9 @@ impl Lerp {
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let children = children.iter().map(|c| Arc::new(c.step(t, tc, keep_ids))).collect();
-                Node::new(NodeId(0), NodeKind::Group { children, clip: *clip })
+                let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
+                self.mark_raised(&mut g);
+                g
             }
             Shape::Mesh => {
                 let mut n = base.clone();
@@ -5786,6 +5874,7 @@ impl Lerp {
         self.place_stroke_edges(&mut appearance, tc, &n);
         crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
+        lerp_step_plate_stain(&mut n, a, b, tc);
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         let key = self.settings_key(t, tc);
@@ -6097,9 +6186,14 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             }
             None => {
                 r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
-                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
-                    move_paint(source, boxes.as_ref(), near);
-                }
+                lerp_run_source(
+                    &mut r.style.fill_plate_source,
+                    sx.fill_plate_source.as_deref(),
+                    sy.fill_plate_source.as_deref(),
+                    tf,
+                    boxes.as_ref(),
+                    near,
+                );
             }
         }
         match painted_against_none(
@@ -6133,9 +6227,14 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
                 r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
-                if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
-                    move_paint(source, boxes.as_ref(), near);
-                }
+                lerp_run_source(
+                    &mut r.style.stroke_plate_source,
+                    sx.stroke_plate_source.as_deref(),
+                    sy.stroke_plate_source.as_deref(),
+                    tf,
+                    boxes.as_ref(),
+                    near,
+                );
             }
         }
         let size = lerp_f64(sx.size, sy.size, t);
@@ -6147,6 +6246,15 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         o.cached_baselines.clear();
         o.cached_ink = None;
         o.cached_fit = None;
+    }
+}
+
+/// Blend two retained run paints, or move the copied paint with its run.
+fn lerp_run_source(out: &mut Option<Box<Paint>>, a: Option<&Paint>, b: Option<&Paint>, t: f32, boxes: Option<&StepBoxes>, near: Side) {
+    if let (Some(a), Some(b)) = (a, b) {
+        *out = Some(Box::new(lerp_paint_on(a, b, t, boxes)));
+    } else if let Some(source) = out.as_deref_mut() {
+        move_paint(source, boxes, near);
     }
 }
 
@@ -8239,6 +8347,12 @@ pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, each: impl 
     blend_steps_from_undrawn(keys, spec, |n| !n.visible, |_| false, each);
 }
 
+/// Whether `shows` holds for a step of [`blend_steps_from_hidden`]. No step after the first such one is
+/// made.
+pub fn any_blend_step_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, shows: impl FnMut(Node) -> bool) -> bool {
+    any_blend_step_from_undrawn(keys, spec, |n| !n.visible, |_| false, shows)
+}
+
 /// [`blend_steps_from_hidden`] for the pairs of keys that hold an object `undrawn` picks, such as one
 /// at 0% opacity: its steps draw above 0% next to a key that is not. A pair without one that holds an
 /// object `drawn` picks gives only the first and the last step for each combination of its keys, with
@@ -8251,6 +8365,21 @@ pub fn blend_steps_from_undrawn(
     drawn: impl Fn(&Node) -> bool,
     mut each: impl FnMut(Node),
 ) {
+    any_blend_step_from_undrawn(keys, spec, undrawn, drawn, |step| {
+        each(step);
+        false
+    });
+}
+
+/// Whether `shows` holds for a step of [`blend_steps_from_undrawn`]. No step after the first such one
+/// is made.
+pub fn any_blend_step_from_undrawn(
+    keys: &[Arc<Node>],
+    spec: &BlendSpec,
+    undrawn: impl Fn(&Node) -> bool,
+    drawn: impl Fn(&Node) -> bool,
+    mut shows: impl FnMut(Node) -> bool,
+) -> bool {
     /// What a key holds.
     #[derive(Default)]
     struct Holds {
@@ -8272,10 +8401,11 @@ pub fn blend_steps_from_undrawn(
         })
         .collect();
     if keys.len() < 2 || !holds.iter().any(|h| h.undrawn || h.drawn) {
-        return;
+        return false;
     }
     let CountedBlend { rail, steps, mut pairs } = CountedBlend::new(keys, spec);
     let stored = stored_matches(keys, spec);
+    let pair_count = steps.iter().take(keys.len() - 1).filter(|&&n| n > 0).count().max(1);
     for (i, (pair, holds)) in keys.windows(2).zip(holds.windows(2)).enumerate() {
         let n = steps.get(i).copied().unwrap_or(0);
         let [a, b] = pair else { continue };
@@ -8284,7 +8414,8 @@ pub fn blend_steps_from_undrawn(
             continue;
         }
         let every = undrawn && holds.iter().any(|h| h.flows);
-        let mut lerp = pairs.remove(&i);
+        let mut prepared = pairs.remove(&i);
+        let mut lerp = None;
         // The keys that step `j` copies from; `None` past the ends.
         let sides = |j: usize| {
             (1..=n).contains(&j).then(|| {
@@ -8294,15 +8425,24 @@ pub fn blend_steps_from_undrawn(
         };
         for j in 1..=n {
             if crate::cancel::is_cancelled() {
-                return;
+                return false;
             }
             if every || sides(j) != sides(j - 1) || sides(j) != sides(j + 1) {
                 let (t, tc) = step_position(spec, rail.is_some(), j, n);
-                let lerp = lerp.get_or_insert_with(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
-                each(lerp.step(t, tc, true));
+                let lerp = lerp.get_or_insert_with(|| {
+                    let mut lerp = prepared.take().unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                    // The options that change what the steps paint, as the blend draws them.
+                    lerp.set_rings(spec.rings, RING_WORK / pair_count, RING_HULL_WORK / pair_count / n);
+                    lerp.set_stroke_edges(spec.stroke_edges && !single_strokes());
+                    lerp
+                });
+                if shows(lerp.step(t, tc, true)) {
+                    return true;
+                }
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -8353,6 +8493,26 @@ mod tests {
         }
     }
 
+    /// The steps from hidden keys paint what the blend draws with the ring option on: the stroke of a
+    /// hidden back key shows in front of a filled key, with its blend mode.
+    #[test]
+    fn steps_from_hidden_keys_paint_the_rings_of_the_blend() {
+        let key = |id, size, look: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look);
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        stroke.stroke_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        let mut back = key(1, 100.0, stroke);
+        back.visible = false;
+        let front = key(2, 20.0, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let keys = [Arc::new(back), Arc::new(front)];
+        let looks = |steps: Vec<Node>| steps.into_iter().map(|s| s.appearance).collect::<Vec<_>>();
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), rings: true, ..Default::default() };
+        let shown = looks(steps_from_hidden(&keys, &spec));
+        assert_eq!(shown.len(), 3);
+        let multiplies = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && i.blend() == vectorcraft_color::BlendMode::Multiply;
+        assert!(shown[0].items.iter().any(multiplies), "the step nearer the hidden key paints its stroke");
+        assert_eq!(shown, looks(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
+    }
+
     /// Hidden area type gives every step: a frame that grows taller and narrower can fit a run only
     /// in the steps between the first and the last.
     #[test]
@@ -8371,6 +8531,15 @@ mod tests {
         let shown = frames(steps_from_hidden(&keys, &spec));
         assert_eq!(shown.len(), 9);
         assert_eq!(shown, frames(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
+        // A search ends at the step it looks for.
+        for (stop, found) in [(3, true), (10, false)] {
+            let mut made = 0;
+            let any = any_blend_step_from_hidden(&keys, &spec, |_| {
+                made += 1;
+                made == stop
+            });
+            assert_eq!((any, made), (found, stop.min(9)));
+        }
     }
 
     /// Shrink Text to Fit draws each step's type at the size its own frame needs, so a step between
@@ -10463,6 +10632,27 @@ mod tests {
             assert_eq!(sources(&empty, &cleared, t), (Some(red.clone()), Some(blue.clone())), "the front key supplies both at {t}");
             assert_eq!(sources(&cleared, &empty, t), (Some(red.clone()), None), "the back key's stroke is hidden at {t}");
         }
+    }
+
+    #[test]
+    fn text_steps_mix_paired_plate_sources() {
+        let ink = |k| Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k));
+        let key = |k| {
+            let style = crate::CharStyle {
+                fill_plate_source: Some(Box::new(ink(k))),
+                stroke_plate_source: Some(Box::new(ink(k))),
+                stroke_width: 1.0,
+                ..Default::default()
+            };
+            Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Hi", style))))
+        };
+        let (a, b) = (key(0.2), key(1.0));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.5);
+        let NodeKind::Text(text) = &step.kind else { panic!("a text step") };
+        let style = &text.runs[0].style;
+        let mixed = lerp_paint(&ink(0.2), &ink(1.0), 0.5);
+        assert_eq!(style.fill_plate_source.as_deref(), Some(&mixed));
+        assert_eq!(style.stroke_plate_source.as_deref(), Some(&mixed));
     }
 
     /// A step that draws the front key's stroke against a back key with no stroke paint puts the
@@ -17384,6 +17574,26 @@ mod tests {
         let outer = blend_of(inner(0.0), inner(500.0), BlendSpacing::Steps(200));
         let (keys, spec) = blend_parts(&outer).unwrap();
         assert_eq!(blend_steps(keys, spec), vec![99]);
+    }
+
+    /// A step between two stained instances keeps the stain between theirs for the brushed strokes of
+    /// its symbol, also when the plate shows one gray for both.
+    #[test]
+    fn a_step_between_stained_instances_mixes_the_stains_a_plate_replaced() {
+        let (cyan, magenta) = (Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+        let key = |stain: Option<&Paint>| {
+            let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+            if let Some(stain) = stain {
+                n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+                n.extras_mut().plate_stain = Some(Box::new(stain.clone()));
+            }
+            n
+        };
+        let stain = |a: Option<&Paint>, b: Option<&Paint>, t: f64| lerp_node(&key(a), &key(b), t).extras().plate_stain.as_deref().cloned();
+        let between = Paint::solid(Color::cmyk(0.75, 0.25, 0.0, 0.0));
+        assert_eq!(stain(Some(&cyan), Some(&magenta), 0.25), Some(between));
+        assert_eq!(stain(None, Some(&magenta), 0.25), Some(magenta));
+        assert_eq!(stain(None, None, 0.25), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
+use crate::node_checks::HeldThreeD;
 use crate::pattern::with_nesting;
 use crate::view_items::ViewItems;
 
@@ -1187,7 +1188,7 @@ impl Renderer {
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
-        let symbols = if whole_color { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
+        let (symbols, three_d) = self.group_art_symbols(f, a, cache, separations.is_some(), whole_color);
         let mut art = self.fx_art(symbols, a, cache);
         // The dots of Vector Halftone and the crop marks around the whole object are drawn as they
         // are, in the object's own inks, so the visible plates map them here. The marks that copies
@@ -1198,10 +1199,11 @@ impl Renderer {
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
             // Outlined type generates its glyph colors from the source inks. Separate the
-            // resulting art once, with the generated colors and the original paints together.
+            // resulting art once, with the generated colors and the original paints together. Art
+            // with 3D shading was made from the source inks already.
             let type_rows = draws_type_rows(a);
             let instance = matches!(a.kind, NodeKind::SymbolInstance { .. });
-            let source = f.unseparated.filter(|_| type_rows || instance).and_then(|symbols| {
+            let source = f.unseparated.filter(|_| !three_d && (type_rows || instance)).and_then(|symbols| {
                 let source = f.unseparated_node(a.id)?;
                 let original = if type_rows { crate::renderer::type_with_source_paints(a, source)? } else { source.clone() };
                 Some((symbols, original))
@@ -1220,6 +1222,7 @@ impl Renderer {
                     let original = self.make_fx_art_with_inks(symbols, &Arc::new(source), type_rows);
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
+                None if three_d => self.separate_group_three_d(f, symbols, a, &art),
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
@@ -1241,6 +1244,34 @@ impl Renderer {
             }
         }
         art
+    }
+
+    /// Choose the source colors for effects that separate their generated art.
+    fn group_art_symbols<'a>(
+        &mut self,
+        f: &Frame<'a>,
+        a: &Arc<Node>,
+        cache: bool,
+        separates: bool,
+        whole_color: bool,
+    ) -> (&'a SymbolBoxes<'a>, bool) {
+        if whole_color {
+            (f.bitmap_source.unwrap_or(f.symbols), false)
+        } else if separates && self.separates_art(f, a, cache) {
+            (f.unseparated.unwrap_or(f.symbols), true)
+        } else {
+            (f.symbols, false)
+        }
+    }
+
+    /// Separate the shading of generated 3D art with the document's inks.
+    fn separate_group_three_d(&mut self, f: &Frame, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>) -> Arc<Node> {
+        let placed = crate::placed_document::shown_resources(symbols, a);
+        let doc = placed.as_deref().unwrap_or(f.doc);
+        let discard_white = vectorcraft_doc::overprint::DiscardWhite::of(doc);
+        let inputs = (std::ptr::eq(doc, f.doc) && HeldThreeD::of(art).reads_definitions()).then(|| self.doc_inputs(doc));
+        let definitions = inputs.as_ref().map(|inputs| inputs.three_d(doc));
+        crate::proof::generated_three_d(doc, &discard_white, f.opts, art, true, definitions)
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With

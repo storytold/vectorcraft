@@ -8938,6 +8938,11 @@ values that are drawn. The exception is a blend whose keys have such an effect a
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
+In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members in
+their stacking order, and the parts drawn over others add no shape. `object.expand` keeps that: each such part becomes a
+clip group that adds no shape there. It is drawn only where the operation leaves the members as they are, as Trap does.
+Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip group like any other.
+
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
 placed in a group that is a member becomes part of that member and is drawn with it. An object that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused, as
@@ -12991,6 +12996,25 @@ A region whose composited colors do not change along the gradient becomes a flat
 An object that lies wholly under one opaque solid or gradient fill of the group does not divide the art over it. That
 fill must be 100% opaque, in Normal blend mode and without overprint, as must the groups around it that do not also
 hold the object. An object that only several fills together cover still divides them.
+With `preserveOverprints` (the default), art in a spot ink stays in that ink, as
+[the flattener options](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/transparency-flattener-options.html)
+describe: a region becomes a tint of the ink's swatch, and a gradient region gets stops in its tints. In a CMYK document,
+a region where one spot ink meets process inks is filled with a gradient of two equal stops, each with the tint and the
+process inks. PDF 1.3, PDF/X-1a, PDF/X-3 and EPS export and printing with a flattener preset also keep the spot inks of
+the image, on plates of their own, among them the spot plates of a placed DCS file that have a spot swatch of their
+ink's name. The rest is VectorCraft's own rule. Those files and jobs keep the spot inks when they
+discard overprints too, and with `overprints: "simulate"` the colors are process inks. The colors are also process inks,
+with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
+PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
+gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
+with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, and those with
+raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
+document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
+raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
+of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
+the image has a color profile of its own, is written with its opacity mask as its alpha (a mask that is not inverted and
+is a grayscale image on the same pixels), can't be read, holds more inks than a DeviceN color space, or takes more than
+2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
@@ -14288,7 +14312,7 @@ passes on, becomes its art and image the same way, and so do the instances in th
 Before, an instance whose fill or stroke had only a shadow or glow stayed an instance over the image, and a raster
 effect on an instance in the art stayed live.
 One Expand Appearance makes at most 1,024 images of raster effects, holding 256 megapixels in all (VectorCraft's own
-limits). An object or symbol instance whose image would go past them stays as it is, with its effects and the objects
+limits). In a CMYK document, the opacity mask of a see-through image counts as an image too. An object or symbol instance whose image would go past them stays as it is, with its effects and the objects
 in it. When some objects expand, the result includes a `warning` and `rasterLeft`, the number of objects left
 because of the raster limit. If stroke complexity also leaves objects unexpanded, the result includes both
 warnings. When nothing expands, the command fails with the stroke message if both reasons apply, or with
@@ -14460,6 +14484,28 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
+Three kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
+One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The second is a layer with an
+effect that only reshapes its art, such as Transform. The third is a layer whose own visible fills or strokes lose an
+overprint because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
+`preserveOverprints` is off. When both are given, `overprints` decides.
+Overlapping objects in such a layer form a set. If the layer has a clipping mask, an effect, or a gradient or
+pattern in a fill or stroke of its own, all its art forms one set.
+A locked object is in the set of the objects it overlaps. When all the art of the layer forms one set, a locked object
+is in it also when it overlaps nothing. When a set is flattened, its locked objects are flattened too, and
+`expandedPatterns`, `outlinedStrokes` and `outlinedText` can list them. A set in which every object is locked is not
+counted.
+A set counts as one object in `transparentObjects` and `allAffected` when an object in the set has transparency.
+It also counts as one object in `allAffected` when a see-through object from another layer overlaps it.
+A set uses the layer's `id`. An object that is alone in its set keeps its own `id`, unless the layer has a clipping mask
+or the options change overprints of a fill or stroke of the layer's own. The `id` of a layer can occur
+more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
+only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
+the options also change overprints of its own. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
+with the layer's `id`, also when the set holds one object. When the layer has an effect that only reshapes its art, the
+bounds of a set are where the canvas draws it. An object listed by itself inside a layer, group or set with an effect
+has the bounds it has without that effect. The art of a top layer at 0% opacity is not counted, because EPS export
+and print output do not flatten it. A PDF 1.3, PDF/X-1a or PDF/X-3 export can still flatten the art below such a layer.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
 for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
@@ -21464,7 +21510,13 @@ path is type or paints a brush stroke. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
-says "gradients or meshes that meet transparency are written as images: see the flattener preset". EPS
+says "gradients or meshes that meet transparency are written as images: see the flattener preset". In a CMYK document,
+the images hold the art's process ink amounts, and a spot ink in an image prints in process colors. When the art of an
+image within an exported page is scattered over too many separate pixels, or the image can't be made in CMYK, it is
+made in RGB, and a warning says "transparent art is too detailed for a CMYK image…". CMYK PostScript and EPS files hold
+the colors of that image converted back to CMYK. `file.print` gives the same
+warning for the images on its sheets. With `antiAlias` off, as in `high`, raster effects such as Feather and shadows
+still fade in EPS files and print jobs. EPS
 Options' Custom… button sets every `flattener` option.
 `previewFormat` adds a TIFF preview behind a binary header (`tiffColor` (default), transparent unless
 `transparentPreview: false`, or 1-bit `tiffBw`; `none` writes plain PostScript),
@@ -21504,12 +21556,13 @@ See [Production Preflight](production-preflight.md) for the panel and coverage l
 File → Print lays the job out as a print-ready PDF, in which each page is a sheet of the chosen paper. The desktop app
 sends the PDF to the system's print service, and the web build opens the browser's print dialog on it. With PDF File
 picked as the printer, File → Print saves the PDF instead (see Printing). Headless, `file.print {settings?, path?, format?}`
-returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?}`
-describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
+returns `{pages, format, path | dataBase64, bytes, warnings}`. The reply from `print.preview {settings?, format?,
+flattenerPreset?}` describes the layout without writing a file. It contains `{pages (copies included), sheets: [{artboard, tile?, ink?, width,
 height, orientation, scale}] (one copy, in order), tiles: [{artboard, columns, rows, printed, tiles}] (document
 space), inks: [{name, spot, print, frequency, angle}] (the plates), documentInks: [{name, spot, print, frequency,
 angle, convertToProcess?}] (every ink of the document, the spot inks printing as process included), warnings,
 settings, layout: {settings, imageable}}`. Set `format` to `postscript` for PostScript setting notes. The default is `pdf`.
+`flattenerPreset` names the preset of a PostScript job as in `file.print`, and the warnings follow it.
 The preview's `layout.settings` records the resolved paper settings,
 and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
@@ -21582,14 +21635,28 @@ documents every field:
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
   colors. A freeform or contour gradient set to overprint knocks out the process inks
-  below it, with a warning. A placed DCS file is one image in the process inks and the spot inks of its plates (a DeviceN
+  below it, with a warning. An image with spot plates, such as a placed DCS file, is one image in the process inks and the spot inks of its plates (a DeviceN
   color space, section 4.8.4), so each plate prints on its own ink. A spot plate whose ink is converted, or that the
   document has no spot swatch of, prints in process colors, without a warning. When at least one plate has a spot swatch
   whose ink is not converted, every spot plate of the image prints in process colors, with a warning, in these cases: at
-  Level 2, which has no DeviceN spaces; when more than 28 of its plates have such a swatch; when the image is too large
-  for the page in its spot inks but fits it in process colors; and when such a swatch is named `[Registration]`.
-  When the plates can't be read, the file's composite prints in process colors if it can be read, with the same warning
-  when a plate name that can still be read has such a swatch. `print.preview` and `file.print` count one page a sheet.
+  Level 2, which has no DeviceN spaces; when more than 28 of its plates contain ink and have such a swatch; when the
+  image is too large for the page in its spot inks but fits it in process colors; and when such a swatch is named
+  `[Registration]`. When the plates can't be read, the file's composite prints in process colors if it can be read, with
+  the same warning when a plate name that can still be read has such a swatch. A composite PostScript page and an EPS
+  file follow the same rule in CMYK and write every spot plate in process colors in RGB. In both color modes, composite
+  PostScript and EPS warn only about plates that have a spot swatch. `print.preview` and `file.print` count one page a
+  sheet.
+  The art of placed VectorCraft files prints as the document's own art does, also that of files placed in them: on the
+  plates of its own inks in separations, and with `overprintBlack` and `settings.advanced.overprints` applied. On an
+  In-RIP page its process colors print in CMYK, and its spot colors keep their spot inks unless `spotsToProcess` or the
+  ink's `convertToProcess` converts them. Where the document and a placed file have different swatches of the same
+  name, the document's swatch decides whether a color of the file that is linked to that name prints in a spot ink, in
+  separations too. If the document's swatch is a process color, the file's spot color has no spot ink and prints the
+  color stored in the file in process inks, whatever the two conversion settings say. Art of the file that the job
+  flattens for transparency loses the link to such a swatch and prints in process inks. The files do not change, and an
+  opacity mask that places one keeps its colors on a plate. With `simulate` for `settings.advanced.overprints`, opacity
+  masks draw without overprints: the symbols, patterns and placed files in them keep their blending modes, also where
+  the other art uses the same ones.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
@@ -21639,11 +21706,12 @@ image that prints can't be decoded or isn't in the document. `file.print` also s
 prints left an image out because there was no memory to decode it. It doesn't say it of a JPEG whose data the
 PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
 doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
-pattern tiles, without working out which images the flattener draws. The warnings of `file.print` and `print.preview`
-list what the job leaves out of the document or prints differently first (art outside the imageable area or type in a
-fallback font). Only the PostScript writer reports when it flattens transparency. Notes on settings follow. They
-describe an option not applied or applied another way, including halftone screens, fixed flatness, and copies per
-sheet that don't fit. Each kind keeps the order it is given in.
+pattern tiles, without working out which images the flattener draws. For PostScript separations with a preset
+that preserves overprints, it leaves out the overprinting colorized images that put no ink on the plates printed.
+The warnings of `file.print` and `print.preview` list what the job leaves out of the document or prints differently
+first (art outside the imageable area or type in a fallback font). Only the PostScript writer reports
+when it flattens transparency. Notes on settings follow. They describe an option not applied or applied another way,
+including halftone screens, fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -21665,6 +21733,10 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning. An image
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
+
+PostScript separations (`output.mode: "separations"`) make the plate of each ink first and flatten each plate by itself,
+so see-through spot art stays on the plate of its ink. A preset with `preserveOverprints: false` drops the overprints of
+the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
 
 PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels

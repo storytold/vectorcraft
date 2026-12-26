@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
+use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::live::{DepthOutliner, Hooks, TileArt};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
@@ -963,9 +964,13 @@ impl PathShapes {
     }
 
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
-    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own.
-    fn for_members_of(n: &Node) -> Option<Self> {
-        (crate::group::has_pathfinder(n) || crate::group::has_own_paint(n)).then(Self::enter)
+    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. In a compound shape
+    /// or a group with a Pathfinder effect, the copies of the raised members of an Intertwine are
+    /// marked: they add no shapes to the operation, and are still drawn with the members where the
+    /// operation leaves them as they are.
+    fn for_members_of(n: &Node) -> Option<(Self, Option<MarkRaised>)> {
+        let pathfinder = crate::group::has_pathfinder(n);
+        (pathfinder || crate::group::has_own_paint(n)).then(|| (Self::enter(), pathfinder.then(MarkRaised::enter)))
     }
 
     pub(crate) fn on() -> bool {
@@ -2781,8 +2786,8 @@ pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbo
 /// `n` with each visible Intertwine group in it, at any depth of its groups and layers, as the plain
 /// group of the art it draws with its own effects ([`art_with_own_effects`]). One in a clipping path
 /// stays, and so does one in a compound shape or a group with a Pathfinder effect, whose operation
-/// it is no operand of, and one whose art does not fit in `left` objects, from which the art of the
-/// others is taken. `None` when none is replaced.
+/// takes its members as shapes, and one whose art does not fit in `left` objects, from which the art
+/// of the others is taken. `None` when none is replaced.
 fn intertwines_as_groups(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node> {
     if matches!(n.kind, NodeKind::Intertwine { .. }) {
         let Some(art) = crate::live::expand_live_charged(doc, n, left) else {
@@ -4198,9 +4203,7 @@ fn copied_count(n: &Node) -> u64 {
 pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
-    if art.extras().shape_mode != n.extras().shape_mode {
-        art.extras_mut().shape_mode = n.extras().shape_mode;
-    }
+    art.take_shape_mode(n);
     art
 }
 
@@ -4702,7 +4705,8 @@ pub(crate) fn clip_bounds(doc: Option<&Document>, n: &Node) -> Option<Rect> {
 /// Replace type anywhere inside `n` by its outlines, with its inline graphics when `doc` is
 /// given ([`as_art`]). Type in a clip group's clipping path (all of `n` when `clipping` is set) becomes
 /// its outlines with its visibility and effects ([`clipping_text_outline`]), and its fills and
-/// strokes become art of their own ([`paint_type_clip`]). The swatches and patterns that
+/// strokes become art of their own ([`paint_type_clip`]). The outlines of type in a compound shape
+/// keep its shape mode. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
     if !clipping {
@@ -4718,7 +4722,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
             _ => None,
         };
         let (raised, tiers) = (c.extras().intertwine.clone(), c.extras().intertwine_tiers.clone());
-        if let Some(o) = art {
+        if let Some(mut o) = art {
+            o.take_shape_mode(c);
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
@@ -10205,17 +10210,16 @@ fn rebase_leaves(n: &mut Node, before: &mut std::vec::IntoIter<Option<Rect>>) {
 /// mapped with them.
 pub(crate) fn follow_boxes(ap: &mut Appearance, from: Rect, to: Rect) {
     for i in &mut ap.items {
-        match i {
-            AppearanceItem::Fill(f) => {
-                if let vectorcraft_doc::color::Paint::Gradient(g) = &mut f.paint {
-                    g.transform(box_map(from, to));
-                }
-            }
+        let (paint, source, map) = match i {
+            AppearanceItem::Fill(f) => (&mut f.paint, &mut f.plate_source, box_map(from, to)),
             AppearanceItem::Stroke(s) => {
                 let m = box_map(s.paint_bounds(from), s.paint_bounds(to));
-                if let vectorcraft_doc::color::Paint::Gradient(g) = &mut s.paint {
-                    g.transform(m);
-                }
+                (&mut s.paint, &mut s.plate_source, m)
+            }
+        };
+        for paint in std::iter::once(paint).chain(source.as_deref_mut()) {
+            if let vectorcraft_doc::color::Paint::Gradient(g) = paint {
+                g.transform(map);
             }
         }
     }
@@ -13286,6 +13290,29 @@ mod row_effect_transfer_tests {
                 }
             });
             assert_eq!(rows, expected, "{what}: the fill, then the outlined stroke");
+        }
+    }
+
+    /// Kept gradients move with the fill or stroke that carries them.
+    #[test]
+    fn kept_gradients_follow_their_paint_boxes() {
+        use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+
+        let from = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.geom = Some(GradientGeom::fit(GradientKind::Linear, from, 0.0));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::Gradient(Box::new(gradient.clone())), 0.0);
+        stroke.plate_source = Some(Box::new(Paint::Gradient(Box::new(gradient.clone()))));
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.plate_source = Some(Box::new(Paint::Gradient(Box::new(gradient))));
+        let mut ap = Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], ..Default::default() };
+        follow_boxes(&mut ap, from, Rect::new(100.0, 0.0, 120.0, 10.0));
+        let stroke = ap.stroke().unwrap();
+        let fill = ap.fill().unwrap();
+        for paint in [&stroke.paint, stroke.plate_source.as_deref().unwrap(), fill.plate_source.as_deref().unwrap()] {
+            let Paint::Gradient(g) = paint else { panic!("the paint stays a gradient") };
+            let geom = g.geom.unwrap();
+            assert!((geom.start.x - 100.0).abs() < 1e-6 && (geom.end.x - 120.0).abs() < 1e-6, "{geom:?}");
         }
     }
 

@@ -161,6 +161,9 @@ pub(crate) struct PlacedEntry {
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
     /// function that made it.
     pub(crate) slice: Option<PlacedSlice>,
+    /// The stain of the instance before the visible plates changed it, which brushed strokes in the
+    /// art keep: two stains can look the same on a plate.
+    pub(crate) plate_stain: Option<Paint>,
 }
 
 /// What symbol art kept by [`Renderer::sliced_art`] was placed with.

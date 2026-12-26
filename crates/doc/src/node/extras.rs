@@ -282,7 +282,12 @@ pub struct NodeExtras {
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
-    /// The source stain when this instance's colors have been separated for a print plate.
+    /// The source fill paints of this instance's overrides, in the same order, while drawing
+    /// a separation plate, for the color glyphs in its art.
+    pub plate_override_fills: Option<Box<[Option<vectorcraft_color::Paint>]>>,
+    /// The source stain for Separations Preview. When it matches the instance's fill, a full stain
+    /// keeps its swatch on visible solid paints. On another key of a blend this holds the source
+    /// fill, which mixes into the stain of its steps.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
     /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
     /// print plate. Brush evaluation separates it for the sampled brush strokes.
@@ -348,6 +353,11 @@ pub struct NodeExtras {
     /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
     /// mark.
     pub symbol_art: bool,
+    /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
+    /// shapes to a compound shape or a live Pathfinder effect around it. Art expanded under
+    /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
+    /// leaves in a compound shape or in a group with a Pathfinder effect.
+    pub raised_copy: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
     /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
     /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
@@ -453,6 +463,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     art_stroke_scale: None,
     repeater_color: None,
     plate_override_strokes: None,
+    plate_override_fills: None,
     plate_stain: None,
     plate_repeater_color: None,
     mounted_stroke_path: None,
@@ -472,6 +483,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clipping: false,
     repeater_copies: false,
     symbol_art: false,
+    raised_copy: false,
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,

@@ -709,8 +709,8 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
                     let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
                     p.art_read(Some(self.doc)).0.is_some_and(|read| {
                         let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
-                        // Baked art names the resources that the document holds.
-                        let (art, within) = match self.doc.baked_placed_art(&p.key) {
+                        // Art made for the document, by baking too, names the resources that it holds.
+                        let (art, within) = match self.doc.baked_placed_art(&p.key).or_else(|| read.replaced_art()) {
                             Some(art) => (&**art, None),
                             None => (&*read.art, Some((&p, &*read.doc))),
                         };
@@ -1711,7 +1711,7 @@ impl PlacedFiles {
         // The symbols of the files are among those of the document.
         let distorted = |art: &Node| holds(art, &is_distorted_repeater);
         let (mut drawn, mut others) = (vec![], vec![]);
-        if d.mounted_files().any(|read| distorted(&read.art)) || d.symbols.iter().any(|s| distorted(&s.art)) {
+        if d.mounted_files().any(|read| distorted(read.shown_art())) || d.symbols.iter().any(|s| distorted(&s.art)) {
             let keys: HashSet<String> = shown_files(d, false, masks).into_iter().map(|(key, _)| key).collect();
             // A file has one baked art for all its places, so the levels are those of all of them.
             (drawn, others) = shown_files(d, true, true).into_iter().partition(|(key, _)| keys.contains(key));
@@ -3940,7 +3940,15 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
-    crate::drawing_three_d_members(false, || bake_node(doc, n))
+    crate::drawing_three_d_members(false, || bake_whole(doc, n))
+}
+
+/// [`bake_node`] for a whole object of a document, whose art keeps no marks of evaluation on the
+/// copies of raised members ([`crate::settle_raised_copies`]).
+fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
+    let mut art = bake_node(d, n)?;
+    crate::settle_raised_copies(&mut art);
+    Some(art)
 }
 
 /// [`bake_art`] for one of many pieces of art whose distorted Repeaters share what they may
@@ -4156,14 +4164,21 @@ fn bake_with(doc: &Document, placing: Option<(bool, u64, LayersOf<'_>)>, files: 
     let mut bake_layer = |l: &Arc<Node>| {
         enter_layer(l);
         if !faces.contains(&true) {
-            return bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
+            return bake_whole(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
         }
         let mut layer = l.clone();
-        for (c, faces) in Arc::make_mut(&mut layer).children_mut().into_iter().flatten().zip(faces) {
+        let whole = Arc::make_mut(&mut layer);
+        let mut changed = false;
+        for (c, faces) in whole.children_mut().into_iter().flatten().zip(faces) {
             FACES.set(*faces);
             if let Some(baked) = crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c))) {
                 *c = Arc::new(baked);
+                changed = true;
             }
+        }
+        // As in `bake_whole`.
+        if changed {
+            crate::settle_raised_copies(whole);
         }
         layer
     };

@@ -1173,9 +1173,10 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
         if let Some(path) = &mut text.type_path_paint {
             colorize_items(&mut path.items);
         }
-        for run in &mut text.runs {
-            colorize(&mut run.style.fill, &mut run.style.fill_source_inks);
-            colorize(&mut run.style.stroke, &mut run.style.stroke_source_inks);
+        for style in text.runs.iter_mut().map(|run| &mut run.style) {
+            color_repeat_run_sources(style, plate);
+            colorize(&mut style.fill, &mut style.fill_source_inks);
+            colorize(&mut style.stroke, &mut style.stroke_source_inks);
         }
     }
     if let NodeKind::Mesh(mesh) = &mut node.kind {
@@ -1191,6 +1192,17 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
     } else if let Some(children) = node.children_mut() {
         for child in children {
             color_repeat_copy_for_plate(Arc::make_mut(child), color, plate);
+        }
+    }
+}
+
+/// Replace retained run paints for the channels that the repeat copy paints.
+fn color_repeat_run_sources(style: &mut crate::CharStyle, plate: &Paint) {
+    for (paint, source) in [(&style.fill, &mut style.fill_plate_source), (&style.stroke, &mut style.stroke_plate_source)] {
+        if !paint.is_none()
+            && let Some(source) = source.as_deref_mut()
+        {
+            *source = plate.clone();
         }
     }
 }

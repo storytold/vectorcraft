@@ -484,14 +484,48 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
 
 #[test]
 fn separations_preview_uses_the_placed_documents_separated_art() {
-    let d = doc_with("separations-black-plate", b"black-plate");
+    let linked = doc_with("separations-black-plate", b"black-plate");
+    // A document prepared for output holds the art of its placed files itself.
+    let mut prepared = linked.with_placed_art().into_owned();
+    prepared.change_placed_art(prepared.used_placed_art(), |_, _| {});
+    assert_eq!(prepared.replaced_placed_art().len(), 1);
+    for (d, how) in [(linked, "linked"), (prepared, "prepared")] {
+        let mut renderer = Renderer::new();
+        let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+        let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
+        assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4], "{how}");
+        opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
+        let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+        assert!(r < 100 && g < 100 && b < 100, "{how}: the art marks the Black plate: {r}, {g}, {b}");
+    }
+}
+
+/// Art given in place of that of a file placed in another placed file is drawn and measured there.
+#[test]
+fn replaced_art_of_a_nested_file_draws_in_the_file_around_it() {
+    let _serial = serial();
+    let d = doc_with("nested-replaced", b"nested-extent");
+    let mut prepared = d.with_placed_art().into_owned();
+    let nested = format!("{}nested-replaced/inner-extent", vectorcraft_doc::placed_document::RESOURCE_PREFIX);
+    assert!(prepared.prepared_placement(&nested));
+    // The nested file's own art reaches 40 pt down, and this 45 pt: 100 pt down the document.
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 45.0)), red);
+    let before = prepared.clone();
+    prepared.set_placed_art(&nested, Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])));
+
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
     let mut renderer = Renderer::new();
-    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
-    let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
-    assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4]);
-    opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
-    let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
-    assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
+    let drawn = renderer.render(&prepared, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(80, 80), [255, 0, 0, 255], "the art given");
+    assert_eq!(renderer.changed(&before, &prepared, &opts), Changed::Everything);
+    assert_eq!(renderer.changed(&prepared, &prepared.clone(), &opts), Changed::Nothing);
+    let top = &prepared.layers[0].children().unwrap()[0];
+    let symbols = prepared.symbol_boxes();
+    for budget in [0, 3] {
+        let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, top, budget).unwrap();
+        assert!(bounds.y1 > 99.0, "budget {budget}: {bounds:?}");
+    }
 }
 
 /// The four process plates.
@@ -780,6 +814,56 @@ fn an_images_spot_plate_in_a_placed_file_shows_on_its_own_plate() {
         assert!(r < 20 && g < 20 && b < 20, "{what}: the document's cyan: {r}, {g}, {b}");
         assert_eq!(on_plates(&mut renderer, &process, &["Magenta"]), [255; 3], "{what}: not the red the image gives");
     }
+}
+
+/// Separations Preview keeps the inputs read while drawing a placed file's 3D art and clears
+/// their document addresses.
+#[test]
+fn separations_preview_clears_placed_document_input_addresses() {
+    let key = "separations-placed-input-addresses";
+    let d = doc_with(key, b"extrude-low placed input addresses");
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into(), "Magenta".into()]), ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let drawn = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(renderer.placed_proof_art.contains_key(key), "the placed file is read and prepared for exact drawing");
+    assert!(drawn.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != [255; 4]), "the placed file's art draws");
+
+    // Only the placed file's Extrude reads document inputs.
+    let mut inputs = renderer.doc_inputs.iter().flatten().peekable();
+    assert!(inputs.peek().is_some(), "the placed file's inputs are kept");
+    assert!(inputs.all(|((_, address), _)| *address == 0), "the placed file's input addresses are cleared");
+}
+
+/// Separations Preview separates the 3D art of a placed document that the art of a colorized brush
+/// shows.
+#[test]
+fn separations_preview_separates_the_3d_art_of_a_placed_document_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "separations-brush-extrude";
+    let mut d = Document::new(100.0, 100.0);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.9, 0.8, 0.0));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Red Ink".into(), paint, global: true, spot: true });
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"extrude-low separations brush".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((-20.0, -10.0)));
+    let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::Tints, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Cards".into());
+    let n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let inked = |plates: &[&str]| {
+        let separations = Some(plates.iter().map(|p| p.to_string()).collect());
+        let proof = proof::ProofSetup { separations, ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+        let img = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        (0..100 * 100).filter(|i| img.pixel(i % 100, i / 100)[0] < 250).count()
+    };
+    assert!(inked(&["Cyan", "Magenta"]) > 100, "the file's art is drawn");
+    assert_eq!(inked(&["Red Ink"]), 0, "the unused ink is blank");
 }
 
 /// Two vector placements of one document filter its effect at their own device pixel phases.

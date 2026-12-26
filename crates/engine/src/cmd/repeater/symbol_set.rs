@@ -94,6 +94,7 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
     let spec = read(d, id, CONVERT)?;
     let mut repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     repeater.knockout = vectorcraft_doc::live::group_knockout(&repeater, crate::cmd::live::in_knockout_group(d, id));
+    let _marks = super::super::intertwine::marks_around(d, id);
     // The copies of an inner Repeater keep the colors it samples, but an instance colors all its art.
     if spec.samples_colors() && spec.drawn_art(Some(d)).iter().any(|source| holds_sampling(source)) {
         return Err(EngineError::Other(format!(

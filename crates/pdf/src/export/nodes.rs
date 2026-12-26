@@ -626,7 +626,7 @@ impl Exporter<'_> {
         let placed = match &n.kind {
             NodeKind::PlacedDocument(p) if self.painted_box(n).is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page)) => {
                 let baked = self.doc.baked_placed_count(&p.key);
-                self.doc.mounted_placement(p).map_or(0, |read| baked.unwrap_or_else(|| read.art.count()).saturating_add(1))
+                self.doc.mounted_placement(p).map_or(0, |read| baked.unwrap_or_else(|| read.shown_art().count()).saturating_add(1))
             }
             _ => 0,
         };
@@ -1495,7 +1495,7 @@ impl Exporter<'_> {
                 self.mask_art_left_out |= self.in_knockout_mask;
                 self.warn(EXCEEDED);
             }
-            if !charge_generated(1) || !charge_generated(baked.unwrap_or_else(|| read.art.count())) {
+            if !charge_generated(1) || !charge_generated(baked.unwrap_or_else(|| read.shown_art().count())) {
                 self.mask_art_left_out |= self.in_knockout_mask;
                 self.warn(EXCEEDED);
                 return;

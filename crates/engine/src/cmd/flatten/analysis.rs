@@ -331,13 +331,16 @@ impl ImageAlpha {
         }
     }
 
-    /// [`Self::extend`] for the images in `art` with pixels of their own, except the color glyphs of
-    /// type in it.
+    /// [`Self::extend`] for the visible images in `art` with pixels of their own, except the color
+    /// glyphs of type in it.
     fn extend_made(&mut self, art: &Node, o: &mut FlattenOptions, classify: &mut dyn FnMut(&ImageBlob) -> bool) {
         let Some(keys) = &mut o.no_transparency else { return };
         // Each object with whether it is a piece of outlined type. An inline graphic is not.
         let mut pending = vec![(art, false)];
         while let Some((n, in_type)) = pending.pop() {
+            if !n.visible {
+                continue;
+            }
             let in_type = (in_type || n.extras().type_outlines) && !n.extras().inline_art;
             if let NodeKind::Image(im) = &n.kind
                 && !in_type
@@ -410,10 +413,8 @@ impl Scratch {
 
     /// Classify the images in `art` that hold their own pixels, as the 3D effects in it make them:
     /// the document has no entry for these.
-    fn note_made_images(&mut self, art: Option<&Node>) {
-        if let Some(art) = art {
-            self.alpha.extend_made(art, &mut self.o, &mut see_through);
-        }
+    fn note_made_images(&mut self, art: &Node) {
+        self.alpha.extend_made(art, &mut self.o, &mut see_through);
     }
 
     /// Prepare art for inspection or raster coverage with shared resources and expansion budget.
@@ -484,11 +485,14 @@ impl Scratch {
 
     /// [`Self::plain_in`] for `root` of `source`, with the opacity, knockout, effects and paint of the
     /// groups and layers around it that isolation leaves out, and with their effects' use of 3D art
-    /// ([`Faces`]).
+    /// ([`Faces`]). `n` is baked, with the 3D art those groups and layers ask for
+    /// ([`effects::bake_isolated_document`]). They do not reshape what is still live in it, such as a
+    /// symbol instance without geometry effects, so that draws its 3D art as on its own.
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
         self.faces = Faces::around(source, root);
+        let _marks = crate::cmd::intertwine::marks_around(source, root);
         let ancestry = source.ancestry(root).unwrap_or_default();
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
         self.in_shapes = around.clone().fold(source.page_knockout, |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
@@ -522,6 +526,9 @@ impl Scratch {
         self.depth -= 1;
         if let Some(symbol) = symbol {
             self.symbols.remove(symbol);
+        }
+        if self.depth == 0 {
+            self.note_made_images(&plain);
         }
         plain
     }
@@ -588,7 +595,7 @@ impl Scratch {
     /// applied. The work counts toward the budget that symbol instances share. `None`
     /// past it.
     fn live_art(&mut self, placed: &Node, output: Option<OutlineOutput<'_>>) -> Option<(Node, BTreeSet<NodeId>)> {
-        use vectorcraft_doc::live::{Hooks, expanded_group_charged, generation_refusals};
+        use vectorcraft_doc::live::{expanded_group_charged, generation_refusals};
 
         let xf = self.placed_xf;
         let effect_scale = effects::effect_reach(xf);
@@ -607,6 +614,7 @@ impl Scratch {
             if generation_refusals() != before {
                 return None;
             }
+            effects::settle_raised_copies(&mut art);
             if sc.in_placed {
                 let place = |art: &mut Node| {
                     if moved {
@@ -634,17 +642,7 @@ impl Scratch {
         let doc = &self.doc;
         let mut left = usize::try_from(self.symbol_nodes_left).unwrap_or(usize::MAX);
         if self.clipping {
-            let hooks = Hooks {
-                outline: effects::text_outliner(),
-                symbols: Some(doc),
-                clipping: true,
-                appearance: Some(&effects::bake_clip_appearance),
-                clip_appearance: Some(&effects::bake_clip_appearance),
-                visible_appearance_only: true,
-                without_masks: true,
-                ..Default::default()
-            };
-            let art = expanded_group_charged(n, hooks, &mut left);
+            let art = expanded_group_charged(n, effects::clip_region_hooks(Some(doc)), &mut left);
             self.symbol_nodes_left = left as u64;
             return art.and_then(|(art, _)| finish(self, art, BTreeSet::new()));
         }
@@ -852,7 +850,6 @@ impl Scratch {
             }
             group.extras_mut().mask = own_mask;
         }
-        self.note_made_images(Some(&group));
         Some(group)
     }
 
@@ -1075,9 +1072,7 @@ impl Scratch {
     /// the limit on symbol art. Past it, they are instances of their symbols.
     fn outlined_type(&mut self, n: &Node, faces: bool) -> Option<Node> {
         if !holds_graphics(n) || n.projection().is_some() {
-            let art = outlined_text_as_drawn(&self.doc, n, faces);
-            self.note_made_images(art.as_ref());
-            return art;
+            return outlined_text_as_drawn(&self.doc, n, faces);
         }
         let left = self.symbol_nodes_left;
         let art = (left > 0).then(|| with_three_d_art(faces, || outlined_text_with_marked_graphics(&self.doc, n))).flatten();
@@ -1086,7 +1081,7 @@ impl Scratch {
         };
         self.symbol_nodes_left -= count;
         // The marks tell the images of the graphics from the color glyphs of the type.
-        self.note_made_images(Some(&art));
+        self.note_made_images(&art);
         effects::unmark_inlines(&mut art);
         Some(art)
     }
@@ -1208,6 +1203,8 @@ impl Scratch {
             // clipping path itself or paints in the region.
             let region_used = !clips_nothing || ch.iter().any(|c| c.visible);
             let mut unused_refused = false;
+            // The art made for a member stays marked for the operation, which takes its shapes later.
+            let _marks = effects::holds_pathfinder(&m).then(vectorcraft_doc::intertwine::MarkRaised::enter);
             let mut children: Vec<Arc<Node>> = ch
                 .iter()
                 .enumerate()
@@ -1398,7 +1395,10 @@ impl Scratch {
                     .iter()
                     .map(|a| {
                         let baked = if self.preparing { None } else { effects::bake_art(&mut self.doc, a) };
-                        Arc::new(self.plain(baked.as_ref().unwrap_or(a)))
+                        let tile = self.plain(baked.as_ref().unwrap_or(a));
+                        // The fills of the placed art look for see-through images in the tiles.
+                        self.note_made_images(&tile);
+                        Arc::new(tile)
                     })
                     .collect();
                 if std::mem::take(&mut self.symbols_refused) && self.shows_instance(&art) {
@@ -1597,7 +1597,10 @@ pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry_with_wrap(d, n, g, false))
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|mut g| {
+        effects::settle_raised_copies(&mut g);
+        carry_with_wrap(d, n, g, false)
+    })
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
@@ -1721,6 +1724,7 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces
 /// [`drawn_in_perspective`], with the wrap handoff's limit result.
 fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<(Node, bool)> {
     with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
+        effects::settle_raised_copies(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         let dropped = g.take_text_wrap(n);
         (g, dropped)
@@ -2198,6 +2202,7 @@ fn outline_text_as(
     finish: &dyn Fn(&mut Node),
 ) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let _marks = crate::cmd::intertwine::marks_around(d, id);
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
     let piece = |d: &mut Document, n: &Node| {
         if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces).map(|(art, _)| art) } else { None }
@@ -2559,9 +2564,51 @@ pub(crate) fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clippin
 }
 
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque
-/// everywhere).
+/// everywhere), those of the visible images in its art that hold their own pixels included. The root of
+/// a symbol's art and of an enabled opacity mask is drawn when it is hidden too, and a disabled mask is
+/// not drawn. The color glyphs of outlined type are left out.
 pub(crate) fn see_through_images(doc: &Document) -> BTreeSet<String> {
-    doc.images.iter().filter(|(_, b)| see_through(b)).map(|(k, _)| k.clone()).collect()
+    let mut keys: BTreeSet<String> = doc.images.iter().filter(|(_, b)| see_through(b)).map(|(k, _)| k.clone()).collect();
+    let mut checked = BTreeSet::new();
+    // The images that are pieces of outlined type, the inline graphics in it left out. A group is
+    // visited before the objects in it.
+    let mut glyphs: HashSet<*const Node> = HashSet::new();
+    let drawn =
+        |n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool| mask.map_or(n.visible || symbol_root, |mask| !mask.disabled);
+    doc.visit_stored_where(drawn, |n, _| {
+        if n.extras().type_outlines {
+            let mut pieces = vec![n];
+            while let Some(piece) = pieces.pop() {
+                if piece.extras().inline_art {
+                    continue;
+                }
+                if matches!(piece.kind, NodeKind::Image(_)) {
+                    glyphs.insert(std::ptr::from_ref(piece));
+                }
+                pieces.extend(piece.children().into_iter().flatten().map(|c| c.as_ref()));
+            }
+        }
+        if let NodeKind::Image(im) = &n.kind
+            && !glyphs.contains(&std::ptr::from_ref(n))
+            && let Some(blob) = &im.pixels
+            && checked.insert(im.key.clone())
+            && see_through(blob)
+        {
+            keys.insert(im.key.clone());
+        }
+    });
+    keys
+}
+
+/// Whether `art` shows an image with see-through pixels of its own, as a 3D effect in Rendered mode
+/// makes, where `o` counts see-through pixels as transparency.
+pub(super) fn shows_see_through_pixels(art: &Node, o: &FlattenOptions) -> bool {
+    if o.no_transparency.is_none() {
+        return false;
+    }
+    let mut found = FlattenOptions { no_transparency: Some(BTreeSet::new()), ..Default::default() };
+    ImageAlpha::default().extend_made(art, &mut found, &mut see_through);
+    found.no_transparency.is_some_and(|keys| !keys.is_empty())
 }
 
 /// Whether image `b` has see-through pixels.
@@ -3590,6 +3637,44 @@ mod tests {
             }
         }
         assert_eq!(sc.prepared_placements.len(), 1);
+    }
+
+    /// A pattern fill of a placed document whose tile holds a 3D object in Rendered mode gives its
+    /// tiles, for the see-through pixels of their images, where the file has no transparency. With
+    /// shaded faces in the tile, or without that option, the pattern fill stays.
+    #[test]
+    fn a_placed_pattern_tile_counts_the_see_through_pixels_of_a_rendered_3d_object() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, PatternDef, pattern::pattern_paint};
+
+        fn holds_pattern(n: &Node) -> bool {
+            n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. }))
+                || n.children().into_iter().flatten().any(|c| holds_pattern(c))
+        }
+        let dir = Folder::new("flatten-placed-rendered-tile");
+        for (rendered, option, counts) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let what = format!("rendered {rendered}, option {option}");
+            let mut source = Document::new(100.0, 50.0);
+            let tile = group_with_solid(&mut source, Rect::new(0.0, 0.0, 50.0, 50.0), rendered);
+            source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+            let shape = Node::path(source.alloc_id(), shape, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+            source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+            let path = dir.file(&format!("source-{rendered}-{option}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+            let mut s = session();
+            let id = place(&mut s, &path);
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let n = d.node(id).unwrap().clone();
+            let mut sc = Scratch::new(d, FlattenOptions { no_transparency: option.then(BTreeSet::new), ..Default::default() });
+
+            let plain = sc.plain(&n);
+
+            assert_eq!(holds_pattern(&plain), !counts, "{what}");
+            let keys = sc.o.no_transparency.unwrap_or_default();
+            assert_eq!(draws_image(&plain, &keys), counts, "{what}");
+        }
     }
 
     /// The opacity mask on a placed document keeps its links to the swatches of the document that
@@ -5352,7 +5437,11 @@ mod tests {
                 d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: effect.into(), params, visible: true });
             }
 
-            let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, id, None);
+            let faces = effects::has_paths_only_effects_around(&d, &root);
+            let baked = effects::bake_isolated_document(&isolated_doc(&d, vec![root]), &[faces]).unwrap();
+            let root = baked.layers[0].children().unwrap()[0].clone();
+
+            let plain = Scratch::new(baked, Default::default()).plain_root(&root, &d, id, None);
 
             let (images, paths) = images_and_paths(&plain);
             assert_eq!((images, paths > 0), (usize::from(image), !image), "{what}, {layer_effect:?}");
@@ -5469,6 +5558,33 @@ mod tests {
             let (images, paths) = images_and_paths(&plain);
             assert_eq!((images > 0, paths > 0), (!offset, offset), "Offset Path on the repeat: {offset}");
         }
+    }
+
+    /// A symbol instance without effects of its own stays whole under a layer whose effects leave
+    /// images as they are, so its art, here an instance with a Transform, keeps the image of a 3D
+    /// object in Rendered mode, as the raster draws it.
+    #[test]
+    fn a_plain_symbol_instance_keeps_its_image_under_the_effects_of_its_layer() {
+        use serde_json::json;
+        use vectorcraft_doc::Symbol;
+
+        let mut d = Document::new(200.0, 200.0);
+        let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+        d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+        let mut moved = instance(&mut d, "Solid");
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        let outer = Node::group(d.alloc_id(), vec![Arc::new(moved)]);
+        d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+        let root = instance(&mut d, "Outer");
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, root.clone()).unwrap();
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+        d.node_mut(layer).unwrap().appearance.effects.push(offset);
+        assert!(!effects::needs_bake(&root), "the instance stays live");
+
+        let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, root.id, None);
+
+        assert_eq!(images_and_paths(&plain), (1, 0));
     }
 
     /// Type on a perspective plane and off it holds the image of an inline graphic's member in Rendered
@@ -6967,7 +7083,8 @@ mod tests {
     }
 
     /// Images that hold their own pixels are classified once each, those of an inline graphic in
-    /// outlined type included. The color glyphs of that type are left out.
+    /// outlined type included. The color glyphs of that type and hidden images are left out, and none
+    /// is classified where see-through pixels do not count.
     #[test]
     fn image_alpha_leaves_out_the_color_glyphs_of_outlined_type() {
         let image = |id, key: &str| {
@@ -6980,7 +7097,10 @@ mod tests {
         inline.extras_mut().inline_art = true;
         let mut outlines = Node::group(NodeId(3), vec![image(4, "glyph"), Arc::new(inline)]);
         outlines.extras_mut().type_outlines = true;
-        let art = Node::group(NodeId(5), vec![Arc::new(outlines), image(6, "solid")]);
+        let mut hidden = Node::group(NodeId(7), vec![image(8, "hidden")]);
+        hidden.visible = false;
+        let art = Node::group(NodeId(5), vec![Arc::new(outlines), image(6, "solid"), Arc::new(hidden)]);
+        ImageAlpha::default().extend_made(&art, &mut FlattenOptions::default(), &mut |_| panic!("no pixels are looked at without the option"));
         let mut o = FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
         let (mut alpha, mut calls) = (ImageAlpha::default(), 0);
 
@@ -6993,6 +7113,54 @@ mod tests {
 
         assert_eq!(o.no_transparency, Some(BTreeSet::from(["inline".to_string(), "solid".to_string()])));
         assert_eq!(calls, 2);
+    }
+
+    /// The images with see-through pixels of their own count wherever the document stores them, by
+    /// their keys. Opaque and hidden ones and the color glyphs of outlined type do not. A hidden root
+    /// of a symbol's art or of an opacity mask counts, but not in a disabled mask.
+    #[test]
+    fn see_through_images_counts_images_that_hold_their_own_pixels() {
+        let image = |id, key: &str, alpha: u8| {
+            let mut bytes = std::io::Cursor::new(vec![]);
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, alpha])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let pixels = Some(Arc::new(ImageBlob::png(bytes.into_inner())));
+            let (link, placement) = (None, Default::default());
+            let image = vectorcraft_doc::ImageObject { key: key.into(), width: 2, height: 2, xf: Affine::IDENTITY, link, placement, pixels };
+            Node::new(NodeId(id), NodeKind::Image(Box::new(image)))
+        };
+        let mut d = Document::new(10.0, 10.0);
+        let hidden_image = |id, key: &str| {
+            let mut hidden = image(id, key, 0);
+            hidden.visible = false;
+            hidden
+        };
+        let masked = |id, art: Node, disabled: bool| {
+            let mut masked = image(id, "masked", 255);
+            let mask = vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(art, true) };
+            masked.extras_mut().mask = Some(Box::new(mask));
+            masked
+        };
+        let layer = d.layers[0].id;
+        let mut inline = Node::group(NodeId(29), vec![Arc::new(image(30, "inline", 0))]);
+        inline.extras_mut().inline_art = true;
+        let mut outlines = Node::group(NodeId(27), vec![Arc::new(image(28, "glyph", 0)), Arc::new(inline)]);
+        outlines.extras_mut().type_outlines = true;
+        let masks = [
+            masked(20, image(21, "mask", 0), false),
+            masked(31, hidden_image(32, "hidden mask root"), false),
+            masked(33, image(34, "disabled mask", 0), true),
+        ];
+        for n in [image(22, "root", 128), hidden_image(26, "hidden"), outlines].into_iter().chain(masks) {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let in_group = Node::group(NodeId(36), vec![Arc::new(hidden_image(37, "hidden in a symbol"))]);
+        for (name, art) in [("Art", image(23, "symbol", 0)), ("Hidden", hidden_image(35, "hidden symbol root")), ("Group", in_group)] {
+            d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(image(24, "tile", 0)), Arc::new(image(25, "opaque", 255))]));
+
+        let counted = ["hidden mask root", "hidden symbol root", "inline", "mask", "root", "symbol", "tile"];
+        assert_eq!(see_through_images(&d), BTreeSet::from(counted.map(String::from)));
     }
 
     /// What [`overlapping`] gives, comparing every pair.

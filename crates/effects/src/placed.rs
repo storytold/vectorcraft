@@ -62,8 +62,9 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
 pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let resized = resized(file);
     let around = Later::around(file);
-    let corrected = around != Later::NONE && follows_around(file.source());
-    if !(holds_instance(file.source()) || resized && holds_sized_effect(file.source()) || corrected) {
+    let art = file.source();
+    let corrected = around != Later::NONE && follows_around(art);
+    if !(holds_instance(art) || resized && holds_sized_effect(art) || corrected) {
         return None;
     }
     // The file's art is evaluated in the file's coordinates, so its symbols keep their own origin.
@@ -106,7 +107,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
     let around = Later::around(file);
     let resized = resized(file) || around != Later::NONE;
-    let sized = resized && holds_sized_effect(file.source()) || around != Later::NONE && follows_around(file.source());
+    let shown = file.source();
+    let sized = resized && holds_sized_effect(shown) || around != Later::NONE && follows_around(shown);
     let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(doc, file, resized)));
     let placed = placed.filter(|(_, symbols)| !symbols.is_empty());
     if !sized && placed.is_none() {
@@ -132,13 +134,13 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
-/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. `doc` holds
-/// the symbols of baked art under those names.
+/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art. Art that
+/// `doc` shows in place of the file's ([`FileArt::made`]) names the symbols of `doc`.
 fn placed_symbols(doc: &Document, file: &FileArt<'_>, resized: bool) -> HashSet<String> {
-    if let Some(art) = file.baked {
+    if let Some(art) = file.made() {
         return symbols_to_place(doc, art, resized, file.changes_slices()).into_iter().map(str::to_owned).collect();
     }
-    let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
+    let prefix = file.resource_prefix();
     let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
     symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
 }

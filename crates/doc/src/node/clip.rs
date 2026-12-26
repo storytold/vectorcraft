@@ -206,7 +206,8 @@ impl Node {
     }
 
     /// One pass of [`Self::with_placed_frames`], over the members that add to the region alone when
-    /// `region_only` is set.
+    /// `region_only` is set. In an object that takes its members as shapes, the copies of the raised
+    /// members of an Intertwine are marked ([`crate::intertwine::MarkRaised`]).
     pub(crate) fn placed_frames_pass(&self, text: Outliner, region_only: bool) -> Option<Node> {
         if let Some(frame) = self.placed_frame() {
             return Some(frame);
@@ -221,6 +222,7 @@ impl Node {
         let source = self.extras().shaper.is_some();
         // A clip group clips by its first child, shown or hidden.
         let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
+        let _marks = crate::intertwine::takes_shapes(self).then(crate::intertwine::MarkRaised::enter);
         let mut out: Option<Node> = None;
         for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
             if region_only && !shapes(i, c) {
@@ -519,6 +521,7 @@ impl Node {
             let AppearanceItem::Stroke(s) = &mut n.appearance.items[i] else { continue };
             if keep {
                 s.visible = false;
+                s.plate_source = None;
                 s.effects.clear();
             } else {
                 n.appearance.remove_item(i);
@@ -535,6 +538,7 @@ impl Node {
                     r.style.stroke_width = 0.0;
                 }
                 r.style.stroke = vectorcraft_color::Paint::None;
+                r.style.stroke_plate_source = None;
             }
         }
         if weights {
@@ -556,6 +560,7 @@ impl Node {
             t.type_path_paint = None;
             for r in &mut t.runs {
                 r.style.fill = vectorcraft_color::Paint::None;
+                r.style.fill_plate_source = None;
             }
         }
         n

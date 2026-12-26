@@ -15,8 +15,8 @@ use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
-    SymbolBoxes, TextObject, TextRun,
+    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    TextRun,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeStrokes, type_beside_text};
@@ -63,6 +63,8 @@ const SPREAD_CAPPED: &str =
 const IMAGE_GRADIENTS_KNOCK_OUT: &str =
     "overprinting freeform and contour gradients knock out the process inks below them when the output device separates the page";
 const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
+/// [`DCS_SPOTS`] for a page that no output device separates.
+const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
@@ -446,9 +448,9 @@ pub(crate) struct Scene<'a> {
     plate: bool,
     /// The output device separates the page into inks ([`Self::in_rip`]).
     in_rip: bool,
-    /// That page's CMYK images are separated again ([`Self::separating_cmyk_images`]).
+    /// CMYK images are separated again ([`Self::separating_cmyk_images`]).
     separates_cmyk_images: bool,
-    /// The ink amounts of that page's CMYK images, made for the first one.
+    /// The ink amounts of the CMYK images ([`Self::cmyk_samples`]), made for the first one.
     cmyk_images: OnceCell<CmykImages>,
     /// The job was canceled while the plates of an image were read: nothing more is drawn, and
     /// [`crate::print::print`] discards the page.
@@ -1906,8 +1908,20 @@ impl<'a> Scene<'a> {
     /// whose Separation space has an RGB alternate, else CMYK, with each spot ink's CMYK
     /// equivalent. `None` when a spot ink has no Separation space, two colorants share a name, a
     /// spot ink's colorant has the name of a process ink, `All` or `None`, or there are more than
-    /// [`MAX_DEVICE_N`] colorants.
+    /// [`MAX_DEVICE_N`] colorants. The CMYK alternate adds the inks up; [`Self::image_inks_space`]
+    /// prints them over one another.
     fn device_n_space(&mut self, process: &[usize], names: &[String]) -> Option<GradientSpace> {
+        self.device_n_space_of(process, names, false)
+    }
+
+    /// [`Self::device_n_space`] of the process inks and spot inks `names` for the plates of an image,
+    /// whose CMYK alternate prints the inks over one another, as the image's composite does
+    /// ([`Separated::composite`]).
+    fn image_inks_space(&mut self, names: &[String]) -> Option<GradientSpace> {
+        self.device_n_space_of(&[0, 1, 2, 3], names, true)
+    }
+
+    fn device_n_space_of(&mut self, process: &[usize], names: &[String], over: bool) -> Option<GradientSpace> {
         if process.len() + names.len() > MAX_DEVICE_N {
             return None;
         }
@@ -1950,12 +1964,17 @@ impl<'a> Scene<'a> {
             }
             def.push_str(" 4 -1 roll pop}]");
         } else {
-            // Each CMYK ink is the sum of the components times their amounts of it.
+            // Each CMYK ink is the sum of the components times their amounts of it, or what is left of
+            // the paper once each component covers its part.
             let _ = write!(def, "] /DeviceCMYK {{{n} array astore");
             for j in 0..4 {
-                def.push_str(" 0");
+                def.push_str(if over { " 1" } else { " 0" });
                 for (i, w) in weights.iter().enumerate().filter(|(_, w)| w[j] > 0.0) {
-                    let _ = write!(def, " {} index {i} get {} mul add", j + 1, ps::num(f64::from(w[j])));
+                    let add = if over { "1 exch sub mul" } else { "add" };
+                    let _ = write!(def, " {} index {i} get {} mul {add}", j + 1, ps::num(f64::from(w[j])));
+                }
+                if over {
+                    def.push_str(" 1 exch sub");
                 }
             }
             def.push_str(" 5 -1 roll pop}]");
@@ -2739,15 +2758,26 @@ impl<'a> Scene<'a> {
                 {
                     self.encodes += 1;
                 }
-                let Ok(plates) = blob.filter(|_| self.in_rip).map_or(Ok(None), ImageBlob::separated_cancellable) else {
+                let spotted = blob.is_some_and(|b| self.has_spot_ink(b));
+                // A plain page writes the plates apart only where it can keep a spot ink.
+                let apart = |_: &&ImageBlob| self.in_rip || (self.cmyk && self.o.level == Level::Three && spotted);
+                let Ok(plates) = blob.filter(apart).map_or(Ok(None), ImageBlob::separated_cancellable) else {
                     self.canceled = true;
                     return;
                 };
-                if self.in_rip && plates.is_none() && blob.is_some_and(|b| self.has_spot_ink(b)) {
-                    self.warn(DCS_SPOTS);
+                let spot_code = plates.as_ref().and_then(|p| self.encode_spot_plates(p));
+                let lost_spots = match &plates {
+                    // An image that is too large is left out, with a warning of its own.
+                    Some(plates) => spot_code.is_none() && !too_large(plates) && plates.spots().any(|p| self.prints_spot(p)),
+                    None => spotted,
+                };
+                if lost_spots {
+                    self.warn(if self.in_rip { DCS_SPOTS } else { IMAGE_SPOTS });
                 }
-                let inks = if plates.is_none() { blob.and_then(|b| self.cmyk_samples(b)) } else { None };
+                let plates = plates.filter(|_| self.in_rip && spot_code.is_none());
+                let inks = if plates.is_none() && spot_code.is_none() { blob.and_then(|b| self.cmyk_samples(b)) } else { None };
                 let code = match (plates, inks) {
+                    _ if spot_code.is_some() => spot_code,
                     (Some(plates), _) => self.encode_plates(&plates),
                     (None, Some((samples, w, h))) => self.encode_inks(&samples, w, h),
                     (None, None) => self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height())),
@@ -2771,11 +2801,12 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// CMYK image `blob` on a page that the output device separates, as the pixels of
-    /// [`Self::encode_inks`] with their width and height. `None` on other pages, and for images that
-    /// hold no ink amounts or are too large, which [`Self::decode_image`] reads or reports.
+    /// CMYK image `blob` in CMYK output, as the pixels of [`Self::encode_inks`] with their width and
+    /// height: as screen colors, its inks would be separated again, black into all four. `None` in
+    /// RGB output, and for images that hold no ink amounts or are too large, which
+    /// [`Self::decode_image`] reads or reports.
     fn cmyk_samples(&mut self, blob: &ImageBlob) -> Option<(Vec<u8>, u32, u32)> {
-        let (w, h) = if self.in_rip { blob.header_size()? } else { return None };
+        let (w, h) = if self.cmyk { blob.header_size()? } else { return None };
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return None;
         }
@@ -2788,75 +2819,72 @@ impl<'a> Scene<'a> {
         Some((samples, inks.width, inks.height))
     }
 
-    /// Whether placed DCS file `blob` lists a plate for a spot swatch of the document. When its
-    /// plates can't be read, its composite prints that ink in process colors.
+    /// Whether image `blob` lists a plate for a spot swatch of the document. When its plates can't be
+    /// read, its composite prints that ink in process colors.
     fn has_spot_ink(&self, blob: &ImageBlob) -> bool {
         blob.spot_plates().iter().any(|(name, _)| vectorcraft_doc::inks::spot_color(self.doc, name).is_some())
     }
 
-    /// The plates of a placed DCS file as one image: its process plates as they are, and each spot
-    /// plate whose ink is a spot swatch of the document on that ink, in a DeviceN space of the four
-    /// process inks and those spot inks. The other spot plates (the job converts the ink, or the
-    /// document has no spot swatch of it) are laid over the process plates in process colors, the
-    /// document's swatch of the ink's name when it has one. So are all of them, with a warning, when
-    /// there is no such space ([`Self::plates_space`]) or the page has no room for that many samples;
-    /// the image is then in CMYK.
+    /// Whether spot plate `plate` of an image has ink, of a spot swatch of the document.
+    fn prints_spot(&self, plate: &InkPlate) -> bool {
+        vectorcraft_doc::inks::spot_color(self.doc, &plate.name).is_some() && plate.data.iter().any(|v| *v > 0)
+    }
+
+    /// The plates of a separated image, such as a placed DCS file, as one image: its process plates
+    /// as they are, and each spot plate with ink of a spot swatch of the document on that ink, in a
+    /// DeviceN space of the four process inks and those spot inks. The other spot plates (the job
+    /// converts the ink, or the document has no spot swatch of it) are laid over the process plates
+    /// in process colors. `None` without such a plate, when there is no such space
+    /// ([`Self::plates_space`]) and when the page has no room for that many samples; all the spot
+    /// plates are then in process colors.
+    fn encode_spot_plates(&mut self, plates: &Separated) -> Option<ImageCode> {
+        let spots: Vec<&InkPlate> = plates.spots().filter(|p| self.prints_spot(p)).collect();
+        let GradientSpace::Inks(space, n) = self.plates_space(plates, &spots)? else { return None };
+        let process = self.process_plates(plates, &|name| spots.iter().any(|p| p.name == name));
+        // The inks of a pixel together, in the order the space names them.
+        let mut samples = vec![0; process[0].len() * n];
+        for (i, ink) in process.iter().chain(spots.iter().map(|p| &p.data)).enumerate() {
+            samples.iter_mut().skip(i).step_by(n).zip(ink).for_each(|(sample, v)| *sample = *v);
+        }
+        let code = self.samples_code(&space, n, (plates.width, plates.height), &samples, None);
+        // With room for what a placement writes around it ([`Self::image`]).
+        (self.size().saturating_add(code.inline_len).saturating_add(128) <= self.max_body).then_some(code)
+    }
+
+    /// The plates of a separated image as one CMYK image: its process plates as they are, over them
+    /// its spot plates in process colors, the document's swatch of the ink's name when it has one.
     fn encode_plates(&mut self, plates: &Separated) -> Option<ImageCode> {
-        if u64::from(plates.width) * u64::from(plates.height) > MAX_IMAGE_PIXELS {
+        if too_large(plates) {
             self.warn(LARGE_IMAGE);
             return None;
         }
-        let (doc, cms) = (self.doc, self.cms.clone());
-        let intent = cms.settings().intent;
-        let equivalent = |p: &InkPlate| match doc.swatch(&p.name).and_then(|w| Some((w.paint.color()?, w.spot))) {
-            Some((c, spot)) => {
-                // The document's conversion separates a CMYK color again without Preserve Numbers.
-                let fill = Paint::solid(doc.linked_color(c, spot));
-                let mut swatch = Node::path(NodeId(0), PathData::default(), Appearance::basic(fill, Paint::None, 0.0));
-                if let Some(plate) = &doc.brush_plate {
-                    plate.convert(&mut swatch);
-                }
-                swatch.appearance.fill_paint().color().map_or(p.cmyk, |c| cms.to_cmyk(&c, intent).map(unit))
-            }
-            None => p.cmyk,
-        };
-        let spots: Vec<&InkPlate> = plates.spots().filter(|p| vectorcraft_doc::inks::spot_color(doc, &p.name).is_some()).collect();
-        if let Some(GradientSpace::Inks(space, n)) = self.plates_space(plates, &spots) {
-            let own = |name: &str| spots.iter().any(|p| p.name == name);
-            let process = PROCESS_PLATES.map(|plate| plates.coverage_as(plate, &own, &equivalent));
-            // The inks of a pixel together, in the order the space names them.
-            let mut samples = vec![0; process[0].len() * n];
-            for (i, ink) in process.iter().chain(spots.iter().map(|p| &p.data)).enumerate() {
-                samples.iter_mut().skip(i).step_by(n).zip(ink).for_each(|(sample, v)| *sample = *v);
-            }
-            let code = self.samples_code(&space, n, (plates.width, plates.height), &samples, None);
-            // With room for what a placement writes around it ([`Self::image`]).
-            if self.size().saturating_add(code.inline_len).saturating_add(128) <= self.max_body {
-                return Some(code);
-            }
-        }
-        if !spots.is_empty() {
-            self.warn(DCS_SPOTS);
-        }
-        let [c, m, y, k] = PROCESS_PLATES.map(|plate| plates.coverage_as(plate, &|_| false, &equivalent));
+        let [c, m, y, k] = self.process_plates(plates, &|_| false);
         let samples: Vec<u8> = c.iter().zip(&m).zip(y.iter().zip(&k)).flat_map(|((c, m), (y, k))| [*c, *m, *y, *k, 255]).collect();
         self.encode_inks(&samples, plates.width, plates.height)
     }
 
     /// The DeviceN space of the process inks and the inks of `spots`, spot plates of `plates`, each
-    /// the ink of a spot swatch. `None` without any, at Level 2, which has no DeviceN spaces, when
-    /// the inks can't share one ([`Self::device_n_space`]), when a swatch has Registration's name,
-    /// whose colorant `All` no such space may name, and when they hold more samples than an image of
-    /// plates may ([`Separated::fits`]).
+    /// the ink of a spot swatch. `None` without any, in RGB, at Level 2, which has no DeviceN spaces,
+    /// when the inks can't share one ([`Self::image_inks_space`]), when a swatch has Registration's
+    /// name, whose colorant `All` no such space may name, for an image that is too large, and when
+    /// they hold more samples than an image of plates may ([`Separated::fits`]).
     fn plates_space(&mut self, plates: &Separated, spots: &[&InkPlate]) -> Option<GradientSpace> {
-        if spots.is_empty() || self.o.level == Level::Two || !Separated::fits(plates.width, plates.height, PROCESS_PLATES.len() + spots.len()) {
+        if spots.is_empty() || !self.cmyk || self.o.level == Level::Two || too_large(plates) {
+            return None;
+        }
+        if !Separated::fits(plates.width, plates.height, PROCESS_PLATES.len() + spots.len()) {
             return None;
         }
         if spots.iter().any(|p| p.name == vectorcraft_color::swatch::REGISTRATION) {
             return None;
         }
         let names: Vec<String> = spots.iter().map(|p| p.name.clone()).collect();
-        self.device_n_space(&[0, 1, 2, 3], &names)
+        self.image_inks_space(&names)
+    }
+
+    /// The four process plates of `plates`, with the spot plates that `own` leaves out in them.
+    fn process_plates(&self, plates: &Separated, own: &dyn Fn(&str) -> bool) -> [Vec<u8>; 4] {
+        PROCESS_PLATES.map(|plate| plates.coverage_as(plate, own, &|p| self.doc.plate_equivalent(p, &self.cms)))
     }
 
     /// Keep `code` for the placements that draw it: its index in `codes`.
@@ -3315,6 +3343,11 @@ impl<'a> Scene<'a> {
         }
         image_code(prelude, dict, filter, "image", encoded)
     }
+}
+
+/// Whether the image of `plates` has more pixels than one written may ([`MAX_IMAGE_PIXELS`]).
+fn too_large(plates: &Separated) -> bool {
+    u64::from(plates.width) * u64::from(plates.height) > MAX_IMAGE_PIXELS
 }
 
 /// How much of its color each pixel of colorized image `blob` shows, with the width and the

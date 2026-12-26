@@ -15,6 +15,22 @@ impl Document {
         im.pixels.as_deref().or_else(|| self.images.get(&im.key))
     }
 
+    /// The process inks (C, M, Y, K, 0..1) spot plate `plate` of an image prints as in `cms`'s
+    /// working CMYK when it has no plate of its own: those of the swatch of its ink, as
+    /// [`Self::brush_plate`] converts it, or without one the equivalent its file gives.
+    pub fn plate_equivalent(&self, plate: &crate::separated::InkPlate, cms: &vectorcraft_color::cms::Cms) -> [f32; 4] {
+        use vectorcraft_color::Paint;
+        let Some((color, spot)) = self.swatch(&plate.name).and_then(|w| Some((w.paint.color()?, w.spot))) else { return plate.cmyk };
+        // The document's conversion separates a CMYK color again without Preserve Numbers.
+        let fill = Paint::solid(self.linked_color(color, spot));
+        let mut swatch = Node::path(crate::NodeId(0), Default::default(), Appearance::basic(fill, Paint::None, 0.0));
+        if let Some(convert) = &self.brush_plate {
+            convert.convert(&mut swatch);
+        }
+        let inks = swatch.appearance.fill_paint().color().map_or(plate.cmyk, |c| cms.to_cmyk(&c, cms.settings().intent));
+        inks.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+    }
+
     /// Take the pixels the images in `n` (its opacity masks' art included) hold themselves (art
     /// made outside a document) into [`Self::images`]: under the image's key, or a free one when
     /// the key shows other pixels.

@@ -644,7 +644,7 @@ impl Resolver<'_> {
                 };
                 // Counted before the art or the resources of the file are copied. The files placed
                 // in it are placed documents in that art, counted in turn.
-                if self.work.saturating_add(read.art.count_with_masks()) > MAX_WORK {
+                if self.work.saturating_add(read.shown_art().count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
                 let outer = self.file.replace(p.link.name().to_string());

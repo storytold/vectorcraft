@@ -1,3 +1,7 @@
+use std::collections::{BTreeSet, HashMap};
+
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+
 use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, brush_fx, effects};
 
 /// Most pixels from the origin that a shape handed to the rasterizer may reach, or a stroke be
@@ -210,6 +214,163 @@ pub(crate) fn holds_type_path_three_d(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` have a visible 3D effect of its own, on the object or on one of its fills and strokes?
+pub(crate) fn has_three_d(n: &Node) -> bool {
+    effects::has_revolve(n) || effects::has_solid(n)
+}
+
+/// Is `n` type that draws a type path with a visible 3D effect, on the path or on one of its fills
+/// and strokes ([`has_three_d`])? Reads the effects without building the path. Type in perspective
+/// draws no type path.
+pub(crate) fn type_path_has_three_d(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let three_d = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && effects::is_three_d(&e.id));
+    n.extras().perspective.is_none()
+        && t.type_path_appearance().is_some_and(|a| three_d(&a.effects) || a.items.iter().any(|i| i.visible() && three_d(i.effects())))
+}
+
+/// Is `n` drawn through art made from it and from the objects in it: art its effects make, or its
+/// evaluation as a live object or by a Pathfinder effect, or a symbol's art that its paints change?
+pub(crate) fn drawn_through_art(n: &Node) -> bool {
+    crate::fx::has_object_fx(n) || vectorcraft_doc::live::is_drawn_live(n) || effects::has_pathfinder(n) || repaints_symbol(n)
+}
+
+/// Is `n` a symbol instance whose own paints, or the color a Repeater samples for it, change its
+/// symbol's art?
+pub(crate) fn repaints_symbol(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::repaints(n))
+}
+
+/// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]).
+#[derive(Default)]
+pub(crate) struct HeldThreeD {
+    /// Whether the object, an object in it, or the type path of type in it has a 3D effect.
+    effect: bool,
+    /// The names of the symbols that instances and inline graphics in it show.
+    symbols: Vec<String>,
+    /// The names of the patterns that the objects in it paint with.
+    patterns: Vec<String>,
+    /// Whether an envelope in it makes the tiles of pattern fills part of its art (Distort Pattern
+    /// Fills).
+    bends_tiles: bool,
+}
+
+impl HeldThreeD {
+    pub(crate) fn of(n: &Node) -> Self {
+        let mut held = Self::default();
+        n.walk(&mut |c| {
+            held.effect |= has_three_d(c) || type_path_has_three_d(c);
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => held.symbols.push(symbol.clone()),
+                NodeKind::Text(t) => held.symbols.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.clone()))),
+                NodeKind::Envelope { options, .. } => held.bends_tiles |= options.patterns(),
+                _ => {}
+            }
+            held.patterns.extend(node_paints(c).chain(override_paints(c)).filter_map(|p| match p {
+                vectorcraft_color::Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        held
+    }
+
+    /// About how many bytes this takes.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.symbols.iter().chain(&self.patterns).map(|s| size_of::<String>() + s.len()).sum::<usize>()
+    }
+
+    /// Whether the document's symbols and patterns tell if an object in the art is drawn through 3D
+    /// art.
+    pub(crate) fn reads_definitions(&self) -> bool {
+        !self.symbols.is_empty() || (self.bends_tiles && !self.patterns.is_empty())
+    }
+
+    /// Whether the art holds a 3D effect, when that does not depend on the document's symbols and
+    /// patterns; `None` when [`ThreeDDefinitions::held_by`] tells.
+    pub(crate) fn alone(&self) -> Option<bool> {
+        if self.effect {
+            return Some(true);
+        }
+        (!self.reads_definitions()).then_some(false)
+    }
+}
+
+/// The symbols and patterns of a document whose art holds a 3D effect, by name.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ThreeDDefinitions {
+    /// The symbols whose art holds one, in it or in the symbols it shows.
+    symbols: BTreeSet<String>,
+    /// The patterns whose tiles hold one, in them, in the symbols they show or in the patterns they
+    /// paint with.
+    patterns: BTreeSet<String>,
+    /// The symbols that paint with one of `patterns`, in their art or in the symbols it shows.
+    painting: BTreeSet<String>,
+}
+
+impl ThreeDDefinitions {
+    pub(crate) fn of(doc: &Document) -> Self {
+        // Drawing uses the first symbol or pattern of each name.
+        let (mut seen_symbols, mut seen_patterns) = (BTreeSet::new(), BTreeSet::new());
+        let symbols = doc.symbols.iter().filter(|s| seen_symbols.insert(s.name.as_str())).map(|s| (true, s.name.as_str(), HeldThreeD::of(&s.art)));
+        let patterns = doc
+            .patterns
+            .iter()
+            .filter(|p| seen_patterns.insert(p.name.as_str()))
+            .flat_map(|p| p.art.iter().map(move |a| (false, p.name.as_str(), HeldThreeD::of(a))));
+        let arts: Vec<(bool, &str, HeldThreeD)> = symbols.chain(patterns).collect();
+        // The places in `arts` of the art that shows each symbol, and of the art that paints with each pattern.
+        let (mut shown_in, mut painted_in) = (HashMap::<&str, Vec<usize>>::new(), HashMap::<&str, Vec<usize>>::new());
+        for (i, (_, _, held)) in arts.iter().enumerate() {
+            for (names, places) in [(&held.symbols, &mut shown_in), (&held.patterns, &mut painted_in)] {
+                for name in names {
+                    let places = places.entry(name).or_default();
+                    if places.last() != Some(&i) {
+                        places.push(i);
+                    }
+                }
+            }
+        }
+        let mut found = Self::default();
+        // Art found to hold a 3D effect or, when the flag is set, to paint with a pattern that holds
+        // one. What shows or paints with it is found next.
+        let mut next: Vec<(usize, bool)> = arts.iter().enumerate().filter(|(_, (_, _, held))| held.effect).map(|(i, _)| (i, false)).collect();
+        while let Some((i, paints)) = next.pop() {
+            let (is_symbol, name, held) = &arts[i];
+            if paints && (!is_symbol || held.bends_tiles) {
+                next.push((i, false));
+            }
+            let (names, users) = match (is_symbol, paints) {
+                (true, false) => (&mut found.symbols, &shown_in),
+                (true, true) => (&mut found.painting, &shown_in),
+                (false, false) => (&mut found.patterns, &painted_in),
+                // Pushed above as a pattern that holds one.
+                (false, true) => continue,
+            };
+            if names.insert((*name).to_string()) {
+                next.extend(users.get(name).into_iter().flatten().map(|user| (*user, paints || !is_symbol)));
+            }
+        }
+        found
+    }
+
+    /// Whether the art of the symbol named `name` holds a 3D effect.
+    pub(crate) fn symbol(&self, name: &str) -> bool {
+        self.symbols.contains(name)
+    }
+
+    /// Whether the art made from an object that holds `held` holds a 3D effect: one of its own, of a
+    /// symbol it shows, or of a pattern tile when an envelope in it makes tiles part of its art.
+    pub(crate) fn held_by(&self, held: &HeldThreeD) -> bool {
+        held.effect || held.symbols.iter().any(|s| self.symbols.contains(s)) || (held.bends_tiles && self.painted_in(held))
+    }
+
+    /// Whether `held` paints with a pattern whose tiles hold a 3D effect, in it or in the symbols it
+    /// shows.
+    fn painted_in(&self, held: &HeldThreeD) -> bool {
+        held.patterns.iter().any(|p| self.patterns.contains(p)) || held.symbols.iter().any(|s| self.painting.contains(s))
+    }
+}
+
 /// The type path `n` draws behind its characters, as a path ([`Node::type_path_shape`]), when
 /// `n` is type whose type path has effects; `None` otherwise, without building its geometry.
 fn type_path_with_effects(n: &Node) -> Option<Node> {
@@ -311,6 +472,53 @@ mod tests {
         assert!(!holds_type_path_three_d(&area(false, false)));
         assert!(!holds_type_path_three_d(&area(true, true)));
         assert!(!measures_three_d(&area(true, false)), "the type object itself has no 3D effect");
+    }
+
+    /// A 3D effect counts through the symbols that show it and the patterns that paint with it, in
+    /// whatever order the document holds them. A symbol that paints with such a pattern holds none
+    /// unless an envelope in it bends the tiles.
+    #[test]
+    fn a_3d_effect_is_found_through_symbols_and_patterns() {
+        use vectorcraft_doc::live::EnvelopeOptions;
+        use vectorcraft_doc::{Appearance, Effect, EnvelopeKind, NodeId, Symbol};
+
+        let square = |paint: Paint| {
+            let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(NodeId(1), path, Appearance::basic(paint, Paint::None, 0.0))
+        };
+        let shows = |name: &str| Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let mut solid = square(Paint::solid(Color::BLACK));
+        solid.appearance.effects.push(Effect { id: effects::REVOLVE.into(), params: serde_json::json!({}), visible: true });
+        let tiled = square(Paint::Pattern { pattern: "Tiles".into(), xf: Affine::IDENTITY });
+        let bent = NodeKind::Envelope {
+            content: vec![Arc::new(shows("Tiled"))],
+            kind: Box::new(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![], handles: vec![] }),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let arts = [
+            ("Bent", Node::new(NodeId(4), bent)),
+            ("First", shows("Second")),
+            ("Second", shows("Solid")),
+            ("Solid", solid.clone()),
+            ("Painted", shows("Tiled")),
+            ("Tiled", tiled),
+            ("Plain", square(Paint::solid(Color::BLACK))),
+            ("Plain", solid),
+            ("Around", Node::group(NodeId(3), vec![Arc::new(shows("Around")), Arc::new(shows("Plain"))])),
+        ];
+        for (name, art) in arts {
+            doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        doc.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Tiles", vec![Arc::new(shows("First"))]));
+        let found = ThreeDDefinitions::of(&doc);
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(found.symbols, names(&["Bent", "First", "Second", "Solid"]));
+        assert_eq!(found.patterns, names(&["Tiles"]));
+        assert_eq!(found.painting, names(&["Bent", "Painted", "Tiled"]));
     }
 
     /// Type, effects and blend modes keep an object a plain leaf. An inline graphic, a pattern, a
