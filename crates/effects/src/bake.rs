@@ -858,6 +858,10 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool, adjus
     let inside = IN_REPEATER.get();
     let mut bake = |room: Option<usize>| {
         let mut expanded = crate::expanded_live_group(Some(d), n);
+        // This check rejects expansions with missing blend steps.
+        if vectorcraft_doc::live::copies_left_out() {
+            return Err(RepeaterRefused);
+        }
         let steps = expanded.children_mut().map(std::mem::take).unwrap_or_default();
         if steps.is_empty() {
             return Ok(None);

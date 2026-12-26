@@ -3177,6 +3177,30 @@ fn discarded_blend_steps_leave_copy_room_for_the_keys() {
     assert!(copies.anchors > 0 && !copies.left_out, "{copies:?}");
 }
 
+#[test]
+fn blend_steps_that_exceed_the_copy_limit_leave_baked_keys() {
+    let children = vec![Arc::new(wide(blue_square(820, 10.0))), Arc::new(wide(blue_square(830, 250.0)))];
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(5), ..Default::default() };
+    let d = doc_with(Node::new(NodeId(810), NodeKind::Blend { children, spec: Box::new(spec) }));
+
+    let before = blend_steps_left_out();
+    let (out, _) = with_copied_anchor_limit(0, || bake(&d, None).unwrap());
+    let NodeKind::Blend { children: keys, .. } = &out.node(NodeId(810)).unwrap().kind else { panic!("a live blend") };
+    assert_eq!(keys.len(), 2);
+    for key in keys {
+        assert!(key.appearance.effects.is_empty());
+        assert!(key.geometric_bounds().unwrap().width() > 20.0);
+    }
+    assert_eq!(blend_steps_left_out() - before, 1);
+
+    let before = blend_steps_left_out();
+    let (out, _) = with_copied_anchor_limit(usize::MAX, || bake(&d, None).unwrap());
+    let NodeKind::Blend { children: keys, .. } = &out.node(NodeId(810)).unwrap().kind else { panic!("a baked blend") };
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].children().unwrap().len(), 7);
+    assert_eq!(blend_steps_left_out(), before);
+}
+
 /// The ids of the blends baked key by key are held up to a limit, and their count goes on past it.
 #[test]
 fn the_ids_of_lost_blends_are_held_up_to_a_limit() {
