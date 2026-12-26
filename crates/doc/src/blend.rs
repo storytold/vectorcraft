@@ -8000,7 +8000,7 @@ pub fn blend_steps_from_undrawn(
 
 /// Whether `shows` holds for a step of [`blend_steps_from_undrawn`]. No step after the first such one
 /// is made.
-fn any_blend_step_from_undrawn(
+pub fn any_blend_step_from_undrawn(
     keys: &[Arc<Node>],
     spec: &BlendSpec,
     undrawn: impl Fn(&Node) -> bool,
@@ -8032,6 +8032,7 @@ fn any_blend_step_from_undrawn(
     }
     let CountedBlend { rail, steps, mut pairs } = CountedBlend::new(keys, spec);
     let stored = stored_matches(keys, spec);
+    let pair_count = steps.iter().take(keys.len() - 1).filter(|&&n| n > 0).count().max(1);
     for (i, (pair, holds)) in keys.windows(2).zip(holds.windows(2)).enumerate() {
         let n = steps.get(i).copied().unwrap_or(0);
         let [a, b] = pair else { continue };
@@ -8040,7 +8041,8 @@ fn any_blend_step_from_undrawn(
             continue;
         }
         let every = undrawn && holds.iter().any(|h| h.flows);
-        let mut lerp = pairs.remove(&i);
+        let mut prepared = pairs.remove(&i);
+        let mut lerp = None;
         // The keys that step `j` copies from; `None` past the ends.
         let sides = |j: usize| {
             (1..=n).contains(&j).then(|| {
@@ -8054,7 +8056,13 @@ fn any_blend_step_from_undrawn(
             }
             if every || sides(j) != sides(j - 1) || sides(j) != sides(j + 1) {
                 let (t, tc) = step_position(spec, rail.is_some(), j, n);
-                let lerp = lerp.get_or_insert_with(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                let lerp = lerp.get_or_insert_with(|| {
+                    let mut lerp = prepared.take().unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                    // The options that change what the steps paint, as the blend draws them.
+                    lerp.set_rings(spec.rings, RING_WORK / pair_count, RING_HULL_WORK / pair_count / n);
+                    lerp.set_stroke_edges(spec.stroke_edges && !single_strokes());
+                    lerp
+                });
                 if shows(lerp.step(t, tc, true)) {
                     return true;
                 }
@@ -8110,6 +8118,26 @@ mod tests {
             ids.dedup();
             assert_eq!(ids, if n == 1 { vec![(3, 4)] } else { vec![(1, 2), (3, 4)] }, "{n} steps");
         }
+    }
+
+    /// The steps from hidden keys paint what the blend draws with the ring option on: the stroke of a
+    /// hidden back key shows in front of a filled key, with its blend mode.
+    #[test]
+    fn steps_from_hidden_keys_paint_the_rings_of_the_blend() {
+        let key = |id, size, look: Appearance| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look);
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        stroke.stroke_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+        let mut back = key(1, 100.0, stroke);
+        back.visible = false;
+        let front = key(2, 20.0, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let keys = [Arc::new(back), Arc::new(front)];
+        let looks = |steps: Vec<Node>| steps.into_iter().map(|s| s.appearance).collect::<Vec<_>>();
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), rings: true, ..Default::default() };
+        let shown = looks(steps_from_hidden(&keys, &spec));
+        assert_eq!(shown.len(), 3);
+        let multiplies = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && i.blend() == vectorcraft_color::BlendMode::Multiply;
+        assert!(shown[0].items.iter().any(multiplies), "the step nearer the hidden key paints its stroke");
+        assert_eq!(shown, looks(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
     }
 
     /// Hidden area type gives every step: a frame that grows taller and narrower can fit a run only

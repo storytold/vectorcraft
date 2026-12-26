@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
@@ -774,9 +775,15 @@ fn run_bounds_seen() {}
 /// Whether `n` paints something in a blend mode other than Normal over the art below it, its
 /// shadows and outer glows included. Guides and groups or layers that contain only guides paint
 /// nothing on their own. The fills and strokes of a group or layer count as those of an object do.
-/// A stroke without width counts if it has a visible effect or can gain width in a blend step. Blend
-/// steps can use the blend modes of hidden keys and guide paths.
+/// A stroke without width counts if it has a visible effect or can gain width in a blend step. The steps
+/// that a blend makes from hidden keys and guide paths count with the blend modes they draw with. True
+/// too when the steps hold more than [`MAX_STEP_NODES`] objects.
 fn reads_backdrop(n: &Node) -> bool {
+    reads_backdrop_within(n, &Cell::new(MAX_STEP_NODES))
+}
+
+/// [`reads_backdrop`] for steps of at most `left` objects.
+fn reads_backdrop_within(n: &Node, left: &Cell<usize>) -> bool {
     if !n.visible || n.is_guide() {
         return false;
     }
@@ -795,7 +802,7 @@ fn reads_backdrop(n: &Node) -> bool {
         || blends(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
         || (!n.isolate && paint_blends());
-    (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, reads_backdrop))
+    (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, |c| reads_backdrop_within(c, left), left))
 }
 
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
@@ -3730,8 +3737,8 @@ pub(super) fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool
 /// ([`draws_other_art`]) can do so unseen. The see-through pixels of an image show the objects below
 /// it in a knockout group too, so an image alone does not count, but a piece of a warped image removes
 /// what is below all of its outline ([`Node::knockout_outline`]). Guides, and groups and layers that
-/// hold only guides, do not count, but the keys of a blend do when they are hidden or guides: its
-/// steps draw with their opacity and blend modes. Strokes without width count if they have a
+/// hold only guides, do not count, but the steps that a blend makes from hidden keys and guides do:
+/// they draw with the opacity and blend modes of the keys. Strokes without width count if they have a
 /// visible effect or can gain width in a blend step. The fills and strokes of the layer itself count
 /// as art in it.
 fn setting_changes_art(n: &Node) -> bool {
@@ -3742,8 +3749,9 @@ fn setting_changes_art(n: &Node) -> bool {
     let mut art = Node::group(n.id, n.children().cloned().unwrap_or_default());
     art.appearance = n.appearance.clone();
     art.appearance.effects.clear();
-    let holds = |counts: &dyn Fn(&Node) -> bool| any_shown(&art, &|m| counts(m) && holds_visible_objects(m));
-    (n.isolate && (reads_backdrop(&art) || holds(&draws_other_art)))
+    let left = Cell::new(MAX_STEP_NODES);
+    let holds = |counts: &dyn Fn(&Node) -> bool| any_shown(&art, &|m| counts(m) && holds_visible_objects(m), &left);
+    (n.isolate && (reads_backdrop_within(&art, &left) || holds(&draws_other_art)))
         || (n.knockout == Knockout::On
             && holds(&|m| without_empty_strokes(m).shows_own_transparency() || m.knockout_outline().is_some() || draws_other_art(m)))
 }
@@ -3782,43 +3790,56 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
     draws(n, counts, &mut left)
 }
 
-/// Most objects that [`hidden_keys_draw`] looks at in the steps of blends.
+/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`] and [`setting_changes_art`] look at in the
+/// steps of blends.
 const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
-/// skips hidden objects and guides except where a blend uses them in its steps.
-fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool {
-    n.visible && !n.is_guide() && (counts(n) || (!matches!(n.kind, NodeKind::Compound { .. }) && any_drawn_member(n, |c| any_shown(c, counts))))
+/// skips hidden objects and guides except where a step of a blend draws them. True too when the steps
+/// hold more than `left` objects ([`any_drawn_member`]).
+fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
+    n.visible
+        && !n.is_guide()
+        && (counts(n) || (!matches!(n.kind, NodeKind::Compound { .. }) && any_drawn_member(n, |c| any_shown(c, counts, left), left)))
 }
 
-/// Checks whether `counts` holds for a member, using step visibility and possible stroke widths for blend keys.
-fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool) -> bool {
+/// Whether `counts` holds for a member of `n`. The keys of a blend count with the stroke widths that they
+/// can gain in a step ([`key_with_gained_widths`]), and the hidden objects and guides in them as the
+/// steps draw them. True too when the steps hold more than `left` objects.
+fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
     fn has_stroke_width(key: &Node) -> bool {
         // Matched rows can borrow width from a hidden stroke or, for a pattern, an unpainted stroke.
         key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.width > 0.0))
             || matches!(&key.kind, NodeKind::Group { children, .. } if children.iter().any(|child| has_stroke_width(child)))
     }
 
-    let mut members = n.children().into_iter().flatten();
-    let blend = matches!(n.kind, NodeKind::Blend { .. });
-    let can_gain_width = blend && members.clone().any(|key| has_stroke_width(key));
-    members.any(|member| match blend.then(|| blend_key_as_drawn(member, can_gain_width)).flatten() {
-        Some(step_key) => counts(&step_key),
-        None => counts(member),
-    })
+    let NodeKind::Blend { children: keys, spec } = &n.kind else {
+        return n.children().into_iter().flatten().any(|member| counts(member));
+    };
+    let can_gain_width = keys.iter().any(|key| has_stroke_width(key));
+    keys.iter().any(|key| match can_gain_width.then(|| key_with_gained_widths(key)).flatten() {
+        Some(wider) => counts(&wider),
+        None => counts(key),
+    }) || vectorcraft_doc::blend::any_blend_step_from_undrawn(
+        keys,
+        spec,
+        |m| !m.visible || m.is_guide(),
+        |_| false,
+        |step| {
+            let count = step.count_with_masks();
+            let fits = count <= left.get();
+            left.set(left.get().saturating_sub(count));
+            !fits || counts(&step)
+        },
+    )
 }
 
-/// Copies a key and its group members as needed to show hidden objects, guides, and strokes that can gain width.
-fn blend_key_as_drawn(key: &Node, can_gain_width: bool) -> Option<Node> {
-    let mut copy = (!key.visible || matches!(key.kind, NodeKind::Path { guide: true, .. })).then(|| key.clone());
-    if let Some(copy) = &mut copy {
-        copy.visible = true;
-        if let NodeKind::Path { guide, .. } = &mut copy.kind {
-            *guide = false;
-        }
-    }
+/// A copy of a key of a blend in which each painted stroke without width, also in the members of a
+/// group, has one, as it can in a step. `None` when the key has no such stroke.
+fn key_with_gained_widths(key: &Node) -> Option<Node> {
+    let mut copy = None;
     let gains_width = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0 && s.visible && !s.paint.is_none());
-    if can_gain_width && key.appearance.items.iter().any(gains_width) {
+    if key.appearance.items.iter().any(gains_width) {
         let copy = copy.get_or_insert_with(|| key.clone());
         for item in &mut copy.appearance.items {
             if gains_width(item)
@@ -3830,10 +3851,10 @@ fn blend_key_as_drawn(key: &Node, can_gain_width: bool) -> Option<Node> {
     }
     if let NodeKind::Group { children, .. } = &key.kind {
         for (index, child) in children.iter().enumerate() {
-            if let Some(step_child) = blend_key_as_drawn(child, can_gain_width)
+            if let Some(wider) = key_with_gained_widths(child)
                 && let NodeKind::Group { children, .. } = &mut copy.get_or_insert_with(|| key.clone()).kind
             {
-                children[index] = Arc::new(step_child);
+                children[index] = Arc::new(wider);
             }
         }
     }
@@ -3861,8 +3882,15 @@ pub(super) fn holds_visible_objects(n: &Node) -> bool {
         n.children().is_none_or(|members| members.iter().any(|c| has_object(c)))
     }
 
-    let makes_art = |m: &Node| !matches!(m.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. });
-    any_shown(n, &|m| makes_art(m) && has_object(m))
+    if !n.visible || n.is_guide() {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
+            children.iter().any(|c| holds_visible_objects(c))
+        }
+        _ => has_object(n),
+    }
 }
 
 pub(super) fn clear_transparency(n: &mut Node) {
@@ -5149,6 +5177,45 @@ mod tests {
         assert!(o.draws_see_through_image(&blend(vec![hidden.clone(), hidden.clone()])));
         assert!(!o.draws_see_through_image(&blend(vec![hidden.clone()])));
         assert!(!o.draws_see_through_image(&Node::group(NodeId(2), vec![hidden.clone(), hidden])));
+    }
+
+    /// The blend mode of a hidden key counts for the settings of a layer when the step of a blend copies
+    /// that key, and not when the step copies the other key: the key in a group, or in a blend that is
+    /// itself a key, counts the same way. A step between a group and a group that clips copies the nearer
+    /// key, and the one in the middle copies the second.
+    #[test]
+    fn a_layers_settings_count_with_the_hidden_blend_key_that_a_step_draws() {
+        let square = |id| {
+            Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            )
+        };
+        let mut multiply = square(2);
+        multiply.blend = BlendMode::Multiply;
+        let mut hidden = Node::group(NodeId(1), vec![Arc::new(multiply)]);
+        hidden.visible = false;
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(square(4)), Arc::new(square(5))]);
+        clip.set_clips(true);
+        let (hidden, clip) = (Arc::new(hidden), Arc::new(clip));
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = |id, children| Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+        for (keys, want) in [([hidden.clone(), clip.clone()], false), ([clip, hidden], true)] {
+            let inner = blend(6, keys.to_vec());
+            let mut key = Node::group(NodeId(7), vec![Arc::new(inner.clone())]);
+            key.visible = false;
+            let key = Arc::new(key);
+            for (what, art) in [("a blend", inner), ("a blend in a hidden key", blend(8, vec![key.clone(), key]))] {
+                assert_eq!(reads_backdrop(&art), want, "{what} over the art below it");
+                let mut layer = Node::layer(NodeId(9), "Art", vectorcraft_doc::LayerColor::Preset(0));
+                layer.children_mut().unwrap().push(Arc::new(art));
+                layer.isolate = true;
+                assert_eq!(setting_changes_art(&layer), want, "{what} with Isolate Blending");
+                (layer.isolate, layer.knockout) = (false, Knockout::On);
+                assert_eq!(setting_changes_art(&layer), want, "{what} with Knockout Group");
+            }
+        }
     }
 
     /// A see-through member of a hidden key counts when the step of a blend copies that key, and not when

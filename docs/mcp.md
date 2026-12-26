@@ -13968,7 +13968,8 @@ one object, and each layer with transparency of its own as one object, as a PDF 
 Three kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
 One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The second is a layer with an
 effect that only reshapes its art, such as Transform. The third is a layer whose own visible fills or strokes lose an
-overprint because `overprints` is `discard` or `simulate`, or `preserveOverprints` is off.
+overprint because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
+`preserveOverprints` is off. When both are given, `overprints` decides.
 Overlapping objects in such a layer form a set. If the layer has a clipping mask, an effect, or a gradient or
 pattern in a fill or stroke of its own, all its art forms one set.
 A locked object is in the set of the objects it overlaps. When all the art of the layer forms one set, a locked object
