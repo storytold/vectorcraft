@@ -839,6 +839,7 @@ impl<'a> Writer<'a> {
     fn expanded(&mut self, n: &Node) -> Option<Vec<Node>> {
         self.count_fallback(n, false)?;
         let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
+        let placed = holds_placed_document(n);
         let mut doc = self.doc.clone();
         let mut top = 0;
         n.walk(&mut |c| top = top.max(c.id.0));
@@ -872,7 +873,7 @@ impl<'a> Writer<'a> {
             }
             let st = s.doc().ok()?;
             let mut nodes: Vec<Node> = st.doc.layers.first()?.children()?.iter().map(|c| (**c).clone()).collect();
-            if shows || !self.showing.is_empty() {
+            if shows || placed || !self.showing.is_empty() {
                 // The instances that Expand leaves count when their art is made.
                 let objects = nodes.iter().fold(0_u64, |sum, n| sum.saturating_add(weight(&st.doc, n)));
                 self.symbols.spend(objects.saturating_sub(own)).ok()?;
@@ -887,6 +888,11 @@ impl<'a> Writer<'a> {
                     draw_instances(n, &st.doc, &mut Vec::new(), &mut self.symbols).ok()?;
                 }
                 if distorted_images(n) > 0 {
+                    // An image out of a placed document can use symbols, swatches and patterns of that
+                    // document, which the clipboard it would be drawn with lacks.
+                    if placed {
+                        return None;
+                    }
                     hold_pixels(n, &st.doc);
                 }
             }
@@ -939,7 +945,7 @@ impl<'a> Writer<'a> {
     /// path stays. Returns `None` when the core cannot carry the rest of `art`, `art` holds more than
     /// [`MAX_DISTORTED_IMAGES`] of them, one cannot be drawn at that scale, or together they have more
     /// pixels than the largest PNG of one object or more bytes than the payload has room for.
-    fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64) -> Option<()> {
+    pub(super) fn draw_distorted_images(&mut self, art: &mut [Node], unit: f64) -> Option<()> {
         let count = art.iter().map(distorted_images).sum::<usize>();
         if count == 0 || count > MAX_DISTORTED_IMAGES {
             return (count == 0).then_some(());
@@ -954,7 +960,7 @@ impl<'a> Writer<'a> {
         let mut rest = art.to_vec();
         for n in &mut rest {
             each_distorted_image(n, &mut |n| {
-                let b = self.drawn_bounds(&unshown(n))?;
+                let b = vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &unshown(n)).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
                 pixels -= b.area() * scale * scale;
                 if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
                     return None;
@@ -966,12 +972,17 @@ impl<'a> Writer<'a> {
         }
         let stored = self.stored_image_bytes.checked_add(self.core_image_bytes(&rest)?)?;
         let mut bytes = self.offer_limit.checked_sub(stored)?;
+        let mut keys = std::collections::HashSet::with_capacity(count);
         let mut draw = |n: &mut Node| {
             let (png, (width, height), xf) = self.picture(unshown(n), bounds.pop_front()?, scale)?;
-            bytes = bytes.checked_sub(png.len())?;
             let blob = ImageBlob::png(png);
-            let (key, held) = (blob.content_key(), Some(Arc::new(blob)));
-            let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: held };
+            let key = blob.content_key();
+            if keys.insert(key.clone())
+                && !self.payload.assets.iter().any(|(_, asset)| asset.mime == "image/png" && asset.bytes[..] == blob.bytes[..])
+            {
+                bytes = bytes.checked_sub(blob.bytes.len())?;
+            }
+            let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: Some(Arc::new(blob)) };
             let mut drawn = Node::new(n.id, NodeKind::Image(Box::new(image)));
             drawn.name = n.name.take();
             (drawn.visible, drawn.locked, drawn.opacity, drawn.blend) = (n.visible, n.locked, n.opacity, n.blend);
@@ -1041,6 +1052,13 @@ fn each_distorted_image(n: &mut Node, f: &mut impl FnMut(&mut Node) -> Option<()
 /// Whether `n` is a symbol instance or holds one. Clipping paths and masks are left out.
 fn holds_instance(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_instance(c))
+}
+
+/// Whether `n` or any of its descendants, including mask art, is a placed document.
+fn holds_placed_document(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::PlacedDocument(_))
+        || n.extras().mask.as_ref().is_some_and(|mask| holds_placed_document(&mask.art))
+        || n.children().into_iter().flatten().any(|c| holds_placed_document(c))
 }
 
 /// Replace each symbol instance in `n`, and in the art of those, with a group of the art it shows

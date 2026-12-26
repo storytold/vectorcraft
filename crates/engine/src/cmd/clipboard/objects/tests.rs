@@ -1582,25 +1582,95 @@ fn distorted_images_too_large_to_draw_paste_as_one_image_of_their_group() {
     }
 }
 
-/// Distorted images paste as images of their own while the clipboard has room for the bytes of each,
-/// and with one byte less their group pastes as one image.
+/// Distorted images paste separately when their unique files fit. One byte less makes the group
+/// paste as one image.
 #[test]
 fn distorted_images_with_too_many_bytes_paste_as_one_image_of_their_group() {
     use crate::tests_persp_select::images_and_paths;
 
-    let clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0); 2]);
+    let mut clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0); 2]);
+    let group = &mut clip.nodes[0];
+    let cover = path(4, shapes::rectangle(Rect::new(-1.0, -1.0, 101.0, 81.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    group.children_mut().unwrap().push(Arc::new(cover));
+    group.appearance.items.clear();
+    // The group fallback draws the images at a different size from their individual fallbacks.
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
     let sizes: Vec<usize> = to_objects(&clip).assets.iter().map(|(_, asset)| asset.bytes.len()).collect();
-    // The two images look the same, so the payload stores one file of their pixels and one of how
-    // they are drawn, before it draws them for the group.
-    let [source, drawn] = sizes[..] else { panic!("two files: {sizes:?}") };
-    let enough = source + drawn + 2 * drawn;
+    let [source, member, scaled] = sizes[..] else { panic!("three files: {sizes:?}") };
+    let enough = source + member + scaled;
     for (limit, own) in [(enough, true), (enough - 1, false)] {
         let payload = super::to_objects_with_limit(&clip, limit).unwrap();
         let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
         let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(back.nodes.len(), 1);
         let (images, paths) = images_and_paths(&back.nodes[0]);
         assert_eq!((images, paths > 0), (if own { 2 } else { 1 }, own), "{limit} bytes: {paths} paths");
     }
+}
+
+/// A group fallback can reuse the distorted image files already written for its members.
+#[test]
+fn distorted_images_reuse_files_already_in_the_payload() {
+    let clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0); 2]);
+    let payload = to_objects(&clip);
+    assert_eq!(payload.assets.len(), 2);
+    let limit = payload.assets.iter().map(|(_, asset)| asset.bytes.len()).sum();
+    let exact = super::to_objects_with_limit(&clip, limit).unwrap();
+    assert_eq!(exact.nodes.len(), 1);
+    assert!(matches!(exact.nodes[0].fallback, Some(Fallback::Nodes(_))));
+}
+
+/// The clipboard with `doc`, saved as a file and placed, and the folder of that file, which has to last
+/// as long as the clipboard is read.
+fn copy_placed_document(name: &str, doc: &vectorcraft_doc::Document) -> (crate::tests_links::Folder, Clipboard) {
+    use crate::tests_links::{Folder, place, session, write};
+
+    let dir = Folder::new(name);
+    let file = dir.file(&format!("{name}.vectorcraft"));
+    write(&file, &vectorcraft_format::save_file(doc));
+    let mut s = session();
+    let id = place(&mut s, &file);
+    let doc = &s.doc().unwrap().doc;
+    let clip = Clipboard::gather(doc, vec![doc.node(id).unwrap().clone()]);
+    (dir, clip)
+}
+
+/// What Object › Expand makes of a placed document counts against the room of the copy, also when it
+/// leaves no symbol instance.
+#[test]
+fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
+    let (_dir, clip) = copy_placed_document("clipboard-placed-symbol-budget", &doubling_symbols(0).to_document());
+    let group = Node::group(NodeId(9001), vec![Arc::new(clip.nodes[0].clone())]);
+
+    let mut writer = super::write::Writer::new(&clip, usize::MAX);
+    assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Nodes(_))));
+    writer.symbols = super::budget::SymbolBudget::with_room(0);
+    assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Image { .. })));
+}
+
+/// A placed document with a distorted image pastes as one picture, which its own symbols, here in the
+/// opacity mask of that image, are drawn in.
+#[test]
+fn a_placed_documents_distorted_image_pastes_as_one_picture_of_the_document() {
+    let mut source = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0)]);
+    let group = source.nodes.pop().unwrap();
+    let mut img = (**group.children().unwrap().last().unwrap()).clone();
+    let mut doc = source.to_document();
+    let art = path(20, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)), vec![fill(Paint::solid(Color::WHITE))]);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Mask art".into(), art: Arc::new(art), dynamic: false });
+    let mask = Node::new(NodeId(21), NodeKind::SymbolInstance { symbol: "Mask art".into(), xf: Affine::IDENTITY });
+    img.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    img.id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), 0, img).unwrap();
+    let (_dir, clip) = copy_placed_document("clipboard-placed-distorted-image", &doc);
+
+    let payload = to_objects(&clip);
+    assert_eq!(payload.nodes.len(), 1);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })));
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert!(matches!(back.nodes[0].kind, NodeKind::Image(_)));
+    assert_images_show(&back, "a placed image masked by its document's symbol");
 }
 
 /// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
@@ -2077,6 +2147,28 @@ fn the_picture_an_object_pastes_as_holds_its_brush_art() {
     }
 }
 
+/// The image that stands for a warped image reaches as far as the brush art of a piece's clipping path.
+#[test]
+fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
+    let (mut doc, stroke) = nib(20.0, 1.0);
+    let clip = group_with_distorted_images(&[Rect::new(280.0, 280.0, 420.0, 420.0)]);
+    doc.images = clip.images;
+    let image = clip.nodes[0].children().unwrap().last().unwrap().clone();
+    let mut piece = clipped_by_stroked_square(stroke);
+    piece.extras_mut().warp_piece = true;
+    piece.children_mut().unwrap()[1] = image;
+    let warped = Node::group(NodeId(4), vec![Arc::new(piece)]);
+    let clip = Clipboard::gather(&doc, vec![warped.clone()]);
+
+    let mut writer = super::write::Writer::new(&clip, usize::MAX);
+    let mut art = [warped];
+    assert_eq!(writer.draw_distorted_images(&mut art, 1.0), Some(()));
+    assert!(matches!(art[0].kind, NodeKind::Image(_)));
+    // A 20 pt nib paints 10 pt past the square, whose sides the 1 pt stroke covers half a point past.
+    let bounds = art[0].geometric_bounds().unwrap();
+    assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{bounds:?}");
+}
+
 /// Brush art too large for a picture of all of it leaves the picture the size of the strokes.
 #[test]
 fn an_object_with_brush_art_too_large_for_a_picture_pastes_at_the_size_of_its_strokes() {
@@ -2426,6 +2518,34 @@ fn the_symbol_art_limit_counts_what_each_object_shows() {
     other.symbols[3].art = other.symbols[0].art.clone();
     budget.forget_symbols();
     assert_eq!(budget.room_for(&other, &clip.nodes[0]), Ok(2));
+}
+
+/// The copies of a Repeater are counted as the document lays them out, with the size of the art of
+/// the symbols in it.
+#[test]
+fn the_symbol_art_limit_counts_repeater_placements_with_document_bounds() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(path(1, line((0.0, 0.0), (10.0, 0.0)), vec![]));
+    let doc = clip.to_document();
+    let mut source = clip.nodes.pop().unwrap();
+    source.name = Some("Tile".into());
+    let bounds = Rect::new(-4.0, -4.0, 4.0, 4.0);
+    let boundary = Arc::new(path(2, shapes::rectangle(bounds), vec![]));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], boundary);
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    (grid.geometry, grid.clipped) = (RepeaterGeometry::Template, false);
+    grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+    // The template fits the placeholder square. The symbol's line has no height to fit.
+    let count = spec.instances(Some(&doc));
+    assert_eq!((count, spec.instances(None)), (0, 1));
+    let mut budget = super::budget::SymbolBudget::with_room(2);
+    assert_eq!(budget.room_for(&doc, &source), Ok(2));
+    let repeat = Node::new(NodeId(9002), NodeKind::Repeat(spec));
+    assert_eq!(budget.room_for(&doc, &repeat), Ok(count as u64 * 2));
 }
 
 /// Finding out what images an object adds leaves the payload as it is, and counts each file that

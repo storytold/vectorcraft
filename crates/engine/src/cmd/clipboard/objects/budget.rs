@@ -153,7 +153,7 @@ impl SymbolBudget {
                     all = all.saturating_add(self.art(doc, &graphic.symbol)).saturating_add(1);
                 }
             }
-            NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(None) as u64),
+            NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(Some(doc)) as u64),
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref() {
