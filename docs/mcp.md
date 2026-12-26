@@ -13959,6 +13959,10 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
 template sublayers out of its `counts`, its `regions` and their bounds. It counts each sublayer directly in a layer as
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
+In a layer at the top of the document whose Isolate Blending or Knockout Group can change how its art looks, the
+objects that overlap count as one object, with the `id` of the layer. All its art counts as one object when it has a
+clipping mask. An object that overlaps no other there keeps its own `id`. The art of a top layer at 0% opacity is not
+counted.
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
 for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template

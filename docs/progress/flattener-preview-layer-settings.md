@@ -1,0 +1,1 @@
+Flattener Preview counts the overlapping objects of a top layer whose Isolate Blending or Knockout Group can change how its art looks as one object, together with the art below that they reach, as a file without transparency flattens them. It leaves out the art of a top layer at 0% opacity.

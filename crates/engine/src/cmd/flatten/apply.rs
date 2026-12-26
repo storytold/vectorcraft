@@ -17,7 +17,7 @@ use super::compose::{
 };
 use super::files::{Files, Holds};
 use super::options::FlattenOptions;
-use super::report::flattenable;
+use super::report::{LayerGroup, flattenable};
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, Effect, EngineError, FillLayer, FillRule, ImageBlob,
@@ -46,15 +46,44 @@ impl Plan {
     /// order: such a layer paints nothing, and the outline and overprint options `o` change the
     /// objects in it one by one. A sublayer that holds the art of a clipping layer
     /// ([`FlattenOptions::clip_layer_groups`]) stays one object.
-    pub(super) fn with_art_of_kept_layers(mut self, d: &Document, o: &FlattenOptions) -> Self {
+    pub(super) fn with_art_of_kept_layers(self, d: &Document, o: &FlattenOptions) -> Self {
         let layer = |id: &NodeId| d.node(*id).filter(|n| n.is_layer() && !o.clip_layer_groups.contains(id));
         let art: Vec<NodeId> = self.kept.iter().filter_map(layer).flat_map(|n| n.layer_art(true)).collect();
-        self.kept.retain(|id| layer(id).is_none());
-        self.work.retain(|k| layer(&k.id).is_none());
+        self.with_art_for_kept(d, o, &|id| layer(id).is_some(), flattenable(d, art).roots)
+    }
+
+    /// Puts the objects of each of `groups` of `d` that flattening keeps in the place of the group, as
+    /// [`Self::with_art_of_kept_layers`] does the art of a layer. A group stays one object when `o` can
+    /// change more than those objects: its clipping path, or overprints of its own fills and strokes.
+    pub(super) fn with_objects_of_kept_groups(mut self, d: &Document, o: &FlattenOptions, groups: &HashMap<NodeId, LayerGroup>) -> Self {
+        let whole = |id: &NodeId| d.node(*id).is_some_and(|g| g.clips() || (!o.preserve_overprints && overprints(g)));
+        let gone: HashSet<NodeId> = self.kept.iter().copied().filter(|id| groups.contains_key(id) && !whole(id)).collect();
+        // The kept groups with transparency hold see-through objects that paint nothing, or images that
+        // Preserve Overprints keeps.
+        let (shown, mut transparent): (Vec<_>, Vec<_>) = self.transparent.iter().copied().partition(|id| gone.contains(id));
+        let shows = |id: &NodeId| d.node(*id).is_some_and(|n| baked_art_shows_transparency(d, n, o));
+        transparent.extend(shown.iter().filter_map(|id| groups.get(id)).flat_map(|g| &g.objects).copied().filter(shows));
+        transparent.sort_by_cached_key(|id| d.index_path(*id));
+        self.transparent = transparent;
+        let art = self.kept.iter().filter(|id| gone.contains(id)).filter_map(|id| groups.get(id)).flat_map(|g| g.objects.iter().copied()).collect();
+        self.with_art_for_kept(d, o, &|id| gone.contains(id), art)
+    }
+
+    /// Puts `art` of `d` in the place of the kept objects that `replaced` accepts.
+    fn with_art_for_kept(mut self, d: &Document, o: &FlattenOptions, replaced: &dyn Fn(&NodeId) -> bool, art: Vec<NodeId>) -> Self {
+        // Only the planner finds the images that Preserve Overprints keeps, for the objects it was given.
+        let opaque = self.work.iter().filter(|k| replaced(&k.id)).flat_map(|k| &k.opaque);
+        let key = |id: &NodeId| match &d.node(*id)?.kind {
+            NodeKind::Image(im) => Some((*id, im.key.clone())),
+            _ => None,
+        };
+        let overprinting_colorize = opaque.filter_map(key).collect();
+        self.kept.retain(|id| !replaced(id));
+        self.work.retain(|k| !replaced(&k.id));
         if !art.is_empty() {
-            let art = flattenable(d, art).roots;
+            let o = FlattenOptions { overprinting_colorize, ..o.clone() };
             let mut files = Files::new();
-            self.work.extend(art.iter().map(|id| Kept::of(d, *id, o, &mut files)));
+            self.work.extend(art.iter().map(|id| Kept::of(d, *id, &o, &mut files)));
             self.kept.extend(art);
             self.kept.sort_by_cached_key(|id| d.index_path(*id));
             self.work.sort_by_cached_key(|k| d.index_path(k.id));
@@ -3547,9 +3576,7 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
             if l.opacity <= 0.0 {
                 continue;
             }
-            // Knockout Group that does not change the art of the layer is turned off: art that is
-            // flattened over a knockout group is drawn without the art of that group.
-            if l.knockout == Knockout::On && !setting_changes_art(l) {
+            if knocks_out_nothing(l) {
                 Arc::make_mut(l).knockout = Knockout::Off;
             }
         }
@@ -3559,13 +3586,19 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     changed
 }
 
+/// Whether Knockout Group of layer `n` is on and does not change its art. A flattening turns it off: art
+/// that is flattened over a knockout group is drawn without the art of that group.
+pub(super) fn knocks_out_nothing(n: &Node) -> bool {
+    n.knockout == Knockout::On && !setting_changes_art(n)
+}
+
 /// Whether the look of layer `n` moves into a group that is flattened as one object. In a file
 /// without transparency ([`FlattenOptions::no_transparency`]) it does for any look that isn't the
 /// default. Otherwise it does for a layer at the top of the document (`top`) that draws and shows
 /// transparency of its own, has effects, or whose Isolate Blending or Knockout Group can change
 /// how its art looks ([`setting_changes_art`]): the objects flattened are those directly in such
 /// layers, so a sublayer is flattened with its own look already.
-fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
+pub(super) fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
     if o.no_transparency.is_some() {
         return !n.has_default_transparency() || n.shows_own_transparency();
     }
@@ -3701,9 +3734,6 @@ fn painted_apart(d: &Document, n: &Node, o: &FlattenOptions, art: Vec<Arc<Node>>
 /// the document.
 fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup, top: bool) -> bool {
     let mut changed = false;
-    let is_layer = n.is_layer();
-    let clips = n.clips();
-
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if c.is_layer() {
@@ -3711,6 +3741,14 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
             }
         }
     }
+    changed | normalize_own_transparency(d, n, o, brushes, top)
+}
+
+/// [`normalize_node_transparency`] of `n` alone: the layers in it stay as they are.
+pub(super) fn normalize_own_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup, top: bool) -> bool {
+    let mut changed = false;
+    let is_layer = n.is_layer();
+    let clips = n.clips();
 
     // The clipping path of a layer is not among the objects flattened, so paint of it that can need
     // flattening, such as a pattern or a see-through stroke, moves into a group with the art it clips.
