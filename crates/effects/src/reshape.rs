@@ -3599,7 +3599,7 @@ impl<'a> TypeCount<'a> {
             return all;
         }
         let steps = self.copies_of(n, || vectorcraft_doc::blend::blend_steps_by_key(keys, spec).into_flattened());
-        steps.chunks_exact(2).zip(keys.windows(2)).fold(all, |all, (steps, pair)| match (steps, pair) {
+        steps.as_chunks::<2>().0.iter().zip(keys.windows(2)).fold(all, |all, (steps, pair)| match (steps, pair) {
             (&[near_a, near_b], [a, b]) if (near_a, near_b) != (0, 0) => {
                 let [from_a, from_b] = typed_in_step(a, b, &held);
                 all.plus(from_a.times(near_a)).plus(from_b.times(near_b))
