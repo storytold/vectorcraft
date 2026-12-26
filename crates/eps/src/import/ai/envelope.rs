@@ -2160,28 +2160,28 @@ pub(super) fn copied_alike(
 /// that paints nothing has no copy that must. It is drawn with its dash patterns as they are written,
 /// as the import draws it and as [`CopyChecks::after_written`] counts it, and what a hidden object
 /// holds shows as the import shows it ([`super::read::show_look_members`]). What geometry effects make
-/// to draw it is taken from `work`, and with less left than that its last copy counts as not showing.
-pub(crate) fn last_copy_shows(object: &Node, doc: &Document, work: &mut EffectWork) -> bool {
+/// to draw it is taken from `work`: `None` with less left than that.
+pub(crate) fn last_copy_shows(object: &Node, doc: &Document, work: &mut EffectWork) -> Option<bool> {
     let mut live = object.clone();
     write_dashes(&mut live);
     super::read::show_look_members(&mut live, &HashMap::new(), &std::collections::HashSet::new());
     (live.visible, live.opacity, live.blend) = (true, 1.0, BlendMode::Normal);
     if !paints(&without_transforms(&live), 0) {
-        return true;
+        return Some(true);
     }
     let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[] };
     // No object has this id: it only holds the object on a layer.
     let layer = NodeId(u64::MAX);
-    let Some(fewer) = with_one_copy_fewer(&live) else { return false };
+    let Some(fewer) = with_one_copy_fewer(&live) else { return Some(false) };
     let mut spent = Spent::with_work(*work);
     let fits = spent.pays(&live, &fewer, shared.patterns);
     *work = spent.work;
     if !fits {
-        return false;
+        return None;
     }
-    let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return false };
+    let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return Some(false) };
     let [live, fewer] = [&live, &fewer].map(|n| alone(n, layer, &shared));
-    differing(&live, &fewer, region, compare_scale(region)).is_some_and(|(added, ..)| added > 0)
+    Some(differing(&live, &fewer, region, compare_scale(region)).is_some_and(|(added, ..)| added > 0))
 }
 
 /// Give the strokes of `n`, and of everything in it, their dash patterns as they are written
@@ -2615,8 +2615,8 @@ mod tests {
             let shows = last_copy_shows(&live, &doc, &mut work);
             (shows, work.anchors())
         };
-        assert_eq!(saved(all + fewer), (true, 0));
-        assert!(!saved(all + fewer - 1).0);
+        assert_eq!(saved(all + fewer), (Some(true), 0));
+        assert_eq!(saved(all + fewer - 1).0, None);
     }
 
     /// The effects in the tiles that the objects compared paint with are taken from what is left for

@@ -56,13 +56,13 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
+#[cfg(test)]
+pub(super) use styles::{
+    COPY_WORK, OUTLINE_WORK, OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
+};
 pub(super) use styles::{
     LARGE_CANVAS_STYLES, StyledMap, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_warp, style_links, styled_definitions, styled_objects,
     unstyled_warps, warped_patterns,
-};
-#[cfg(test)]
-pub(super) use styles::{
-    OUTLINE_WORK, OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance,
 };
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
 pub(super) use variables::marked_objects;
