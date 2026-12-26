@@ -3683,7 +3683,12 @@ encoding has (髙, ～) makes its text object outlines, and vertical type and ty
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
 names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
 burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written as text, as binding punctuation and
-the repeat character (`Tg`); type written as outlines has no paragraph settings. Type with
+the repeat character (`Tg`); type written as outlines has no paragraph settings. Type written as text also keeps each
+paragraph's word and letter spacing, Roman Hanging Punctuation, hyphenation (on or off, After First, Before Last and
+Hyphen Limit) and tab stops, and the language of its characters when it is US or UK English, French, German, Spanish,
+Dutch, Italian, Swedish, Norwegian, Finnish, Danish or Hungarian. `warnings` names what is left out of these: tab
+leaders, a decimal tab's own character, glyph scaling, single word justification, the other hyphenation options, other
+languages and values out of range. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate

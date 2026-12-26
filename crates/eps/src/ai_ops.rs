@@ -1,13 +1,29 @@
 //! Operators the legacy `.ai` writer ([`crate::legacy_ai`]) and the editing data writer
 //! ([`crate::ai_editing`]) both write: path points, guides and line style (Adobe Illustrator File
-//! Format Specification, version 7.0, §5.3, §5.4 and §6), and the colors they write in place of
-//! the paint they can't hold.
+//! Format Specification, version 7.0, §5.3, §5.4 and §6), the colors they write in place of
+//! the paint they can't hold, and the word spacing they write type with.
+
+use std::borrow::Cow;
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 use vectorcraft_color::{Color, Gradient};
-use vectorcraft_doc::{LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
+use vectorcraft_doc::{LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer, TextKind, TextObject};
 
 use crate::ps;
+
+/// Type `t` with the word spacing its layout sets it in as its paragraphs' own, which is Dynamic
+/// Text's word gap for area type with Block on ([`TextObject::layout_justification`]); `t` itself
+/// otherwise. Neither writer's format has the setting.
+pub(crate) fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
+    if !t.dynamic_text || !matches!(t.kind, TextKind::Area { .. }) {
+        return Cow::Borrowed(t);
+    }
+    let mut spaced = t.clone();
+    for p in spaced.para_styles_mut() {
+        p.justification = t.layout_justification(p);
+    }
+    Cow::Owned(spaced)
+}
 
 /// One subpath's points, taken into art space by `xf`: `m`, then a line or curve to each point
 /// (lower case: the point is smooth, upper case: a corner, §5.3.2), and for a closed one the

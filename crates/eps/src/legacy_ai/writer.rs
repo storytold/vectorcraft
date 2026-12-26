@@ -1,6 +1,6 @@
 use super::encoding::{
-    Ink, SpotColor, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese, invertible,
-    latin_string, lost_attributes, near_color, plain_line, rotated, segment_point, shown_text, unit, writable,
+    Ink, ParaSettings, SpotColor, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text, in_japanese,
+    invertible, language_id, latin_string, lost_attributes, near_color, para_settings, plain_line, rotated, segment_point, shown_text, unit, writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
@@ -140,6 +140,10 @@ pub(super) struct Writer<'a> {
     roman: bool,
     /// The operand of the last `Tg` ([`bind_repeat`]), 0 before one (it lasts into later text objects).
     bound: u8,
+    /// The paragraph settings the last operators set (they last into later text objects).
+    settings: ParaSettings,
+    /// The operand of the last `XL` ([`language_id`]), 0 before one (it lasts into later text objects).
+    language: usize,
     /// Inside a Kumi block `1 TY` began (Tate-chu-yoko in horizontal type).
     kumi: bool,
     /// The outlines of the clipping groups the art being written is in, in art space.
@@ -197,6 +201,8 @@ impl<'a> Writer<'a> {
             fonts: vec![],
             roman: false,
             bound: 0,
+            settings: ParaSettings::default(),
+            language: 0,
             kumi: false,
             clips: vec![],
             last_image: None,
@@ -1170,9 +1176,11 @@ impl<'a> Writer<'a> {
     /// Shrink Text to Fit or Dynamic Text scales is written in the styles it draws in, fitted at
     /// the sizes the Character panel shows; then a run whose font size measures a height other
     /// than the em box is written at the em size it is drawn at
-    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]). Area type with Block on is written with
+    /// the word spacing it is drawn with ([`ai_ops::block_spaced`]).
     /// `paint_path` permits inline frame paint only when the node has a drawable type path.
     fn text_object(&mut self, t: &TextObject, paint_path: bool) {
+        let t = &*ai_ops::block_spaced(t);
         if lost_attributes(t) {
             self.warn(TYPE_ATTRIBUTES);
         }
@@ -1222,6 +1230,8 @@ impl<'a> Writer<'a> {
         self.line("TP");
         let mut para = 0usize;
         let mut para_start = true;
+        // The attributes of the paragraph written last: paragraphs may share them.
+        let mut last: Option<&ParaStyle> = None;
         // No character of the current paragraph has been written.
         let mut line_start = true;
         for run in &t.runs {
@@ -1235,7 +1245,8 @@ impl<'a> Writer<'a> {
                     continue;
                 }
                 if para_start {
-                    self.paragraph(t.para_at(para));
+                    let p = t.para_at(para);
+                    self.paragraph(p, last.replace(p));
                     para_start = false;
                 }
                 self.char_style(&run.style, t.para_at(para), &font, run_japanese);
@@ -1294,7 +1305,7 @@ impl<'a> Writer<'a> {
             && let Some(run) = t.runs.iter().rfind(|r| !r.text.is_empty())
         {
             let p = t.para_at(para);
-            self.paragraph(p);
+            self.paragraph(p, last);
             self.char_style(&run.style, p, &font_of(&run.style), in_japanese(&shown_text(run)));
         }
         if self.kumi {
@@ -1321,8 +1332,10 @@ impl<'a> Writer<'a> {
     }
 
     /// A paragraph's attributes: alignment `Ta` and indents `Ti` (first line's, left, right); then
-    /// `Tg` ([`bind_repeat`]) where binding punctuation or the repeat character changes.
-    fn paragraph(&mut self, p: &ParaStyle) {
+    /// `Tg` ([`bind_repeat`]) where binding punctuation or the repeat character changes, and the
+    /// operators of the other settings that change ([`Self::lasting_settings`]). `last`: the attributes
+    /// of the paragraph before it in its text object, the same reference when the two share them.
+    fn paragraph(&mut self, p: &ParaStyle, last: Option<&ParaStyle>) {
         let align = match p.justify {
             Justify::Auto if p.direction == Some(ParaDirection::RightToLeft) => 2,
             Justify::Auto | Justify::Left => 0,
@@ -1339,6 +1352,40 @@ impl<'a> Writer<'a> {
             self.bound = bound;
             let _ = writeln!(self.body, "{bound} Tg");
         }
+        if last.is_none_or(|last| !std::ptr::eq(last, p)) {
+            self.lasting_settings(p);
+        }
+    }
+
+    /// The operators of paragraph `p`'s settings ([`para_settings`]) that differ from the last ones
+    /// written: `TC`, `TW`, `Tq`, `Th` and a tab definition, `36 n Xb`, `0 0 type position Xe` for each
+    /// of its `n` stops and `XB`. One without stops brings the default stops back.
+    fn lasting_settings(&mut self, p: &ParaStyle) {
+        let (new, _) = para_settings(p);
+        let (s, old) = (&mut self.body, &self.settings);
+        if new.letter_spacing != old.letter_spacing {
+            ps::push_nums(s, &new.letter_spacing);
+            s.push_str("TC\n");
+        }
+        if new.word_spacing != old.word_spacing {
+            ps::push_nums(s, &new.word_spacing);
+            s.push_str("TW\n");
+        }
+        if new.roman_hanging != old.roman_hanging {
+            s.push_str(if new.roman_hanging { "1 Tq\n" } else { "0 Tq\n" });
+        }
+        if new.hyphenation != old.hyphenation {
+            let [on, limited, first, last, most] = new.hyphenation;
+            let _ = writeln!(s, "{on} {limited} {first} {last} {most} Th");
+        }
+        if new.tabs != old.tabs {
+            let _ = writeln!(s, "36 {} Xb", new.tabs.len());
+            for (kind, position) in &new.tabs {
+                let _ = writeln!(s, "0 0 {kind} {} Xe", ps::num(*position));
+            }
+            s.push_str("XB\n");
+        }
+        self.settings = new;
     }
 
     /// The font `font` of style `st` ([`font_of`]) with its size, ascent and descent, `Tf`: in its
@@ -1358,9 +1405,10 @@ impl<'a> Writer<'a> {
     }
 
     /// A run's character attributes and paint style: `Tr`, its fill and stroke, `Tf`, `Ts`, `Tz`,
-    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `Tv` and `TY`
-    /// where Standard Vertical Roman Alignment or Tate-chu-yoko changes. `japanese`: the font
-    /// `font` ([`font_of`]) is set in its Japanese form.
+    /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `Tv`, `TY` and
+    /// `XL` where Standard Vertical Roman Alignment, Tate-chu-yoko or the language changes (a language
+    /// without a number is written as the default one). `japanese`: the font `font` ([`font_of`]) is
+    /// set in its Japanese form.
     fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool) {
         let fill = !st.fill.is_none();
         let stroke = st.has_stroke();
@@ -1399,6 +1447,11 @@ impl<'a> Writer<'a> {
         if st.tate_chu_yoko != self.kumi {
             self.kumi = st.tate_chu_yoko;
             self.line(if self.kumi { "1 TY" } else { "0 TY" });
+        }
+        let language = language_id(st.language.as_deref()).unwrap_or(0);
+        if language != self.language {
+            self.language = language;
+            let _ = writeln!(self.body, "%_ {language} XL");
         }
     }
 

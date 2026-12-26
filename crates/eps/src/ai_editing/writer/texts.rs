@@ -31,7 +31,8 @@ use vectorcraft_doc::{
     TabStop, TextKind, TextObject, TextRun, VerticalAlign,
 };
 
-use crate::{ai_ops, ps};
+use crate::ai_ops::{self, block_spaced};
+use crate::ps;
 
 mod char_sheets;
 mod para_sheets;
@@ -393,20 +394,6 @@ fn within_reader(t: &TextObject, scale: f64) -> bool {
 fn stored_paras(t: &TextObject) -> &[ParaStyle] {
     let n = t.paras.len().min(t.paragraph_count());
     t.paras.get(..n).filter(|p| !p.is_empty()).unwrap_or(std::slice::from_ref(&t.para))
-}
-
-/// Type `t` with the word spacing its layout sets it in as its paragraphs' own, which is Dynamic
-/// Text's word gap for area type with Block on ([`TextObject::layout_justification`]); `t` itself
-/// otherwise. The text document has no key for the setting.
-fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
-    if !t.dynamic_text || !matches!(t.kind, TextKind::Area { .. }) {
-        return Cow::Borrowed(t);
-    }
-    let mut spaced = t.clone();
-    for p in spaced.para_styles_mut() {
-        p.justification = t.layout_justification(p);
-    }
-    Cow::Owned(spaced)
 }
 
 /// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room

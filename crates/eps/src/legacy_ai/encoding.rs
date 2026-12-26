@@ -4,7 +4,9 @@ use super::{
     JAPANESE, LeadingModel, Paint, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code,
     latin, ps, stroke, with_selectors,
 };
-use vectorcraft_doc::{Burasagari, LineCap, StrokeAlign};
+use crate::import::{HYPHENATION_LANGUAGES, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
+use vectorcraft_doc::{Burasagari, HyphenationOptions, JustificationOptions, Justify, LineCap, SingleWordJustify, StrokeAlign, TabAlign, TabStop};
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
 /// (`colorSpec colorStyle midPoint rampPoint %_Bs`, each with its midpoint to the next stop), `BD`,
@@ -187,10 +189,10 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
             || s.glyph_form != GlyphForm::default()
             || s.glyph_alternate.is_some()
             || !s.font_axes.is_empty()
+            || language_id(s.language.as_deref()).is_none()
     };
-    let para_lost = |p: &ParaStyle| p.space_after != 0.0 || !p.tabs.is_empty() || p.list.is_some() || p.leading_model != LeadingModel::default();
     t.runs.iter().any(|r| run_lost(&r.style))
-        || t.paragraph_styles().iter().any(para_lost)
+        || lost_paragraph_attributes(t)
         || (t.runs.iter().any(|r| in_japanese(&shown_text(r))) && lost_japanese_attributes(t))
         || t.optical_margin
         || t.system_layout
@@ -203,6 +205,117 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
                 || end_bracket(t)
                 || t.kind.starts_before_path()))
         || several_paths(&t.kind)
+}
+
+/// Has a paragraph of type `t` attributes a text object can't hold: space after it, a list, a leading
+/// model, a setting [`para_settings`] leaves out, or, in type with tab characters, a distance between
+/// its default tab stops other than a half inch?
+fn lost_paragraph_attributes(t: &TextObject) -> bool {
+    let tabbed = t.runs.iter().any(|r| r.text.contains('\t'));
+    // Each stored style once: every paragraph has `para` where there are none of their own.
+    let styles = if t.paras.is_empty() { std::slice::from_ref(&t.para) } else { t.paras.as_slice() };
+    styles.iter().any(|p| {
+        p.space_after != 0.0
+            || p.list.is_some()
+            || p.leading_model != LeadingModel::default()
+            || para_settings(p).1
+            || (tabbed && p.tab_interval() != DEFAULT_TAB_INTERVAL)
+    })
+}
+
+/// The settings of a paragraph whose operators last into later paragraphs and text objects, with the
+/// numbers as they are written.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ParaSettings {
+    /// The minimum, desired and maximum letter spacing (`TC`, §15.4.7.1), in percent of a space's width.
+    pub letter_spacing: [f64; 3],
+    /// The minimum, desired and maximum word spacing (`TW`, §15.4.7.1), in percent of a space's width.
+    pub word_spacing: [f64; 3],
+    /// Roman Hanging Punctuation (`Tq`, §15.3.2).
+    pub roman_hanging: bool,
+    /// The operands of `Th` (§22.6): whether words are hyphenated, whether the hyphens in a row are
+    /// limited, the fewest letters before and after a hyphen, and the most hyphens in a row.
+    pub hyphenation: [u32; 5],
+    /// The tab stops (§22.6): the type (1 left, 2 center, 3 right, 4 decimal) and position of each.
+    pub tabs: Vec<(u8, f64)>,
+}
+
+impl Default for ParaSettings {
+    fn default() -> Self {
+        para_settings(&ParaStyle::default()).0
+    }
+}
+
+/// The settings of paragraph `p` that the file holds, and whether it leaves any of them out. A value
+/// outside the range the reader reads (three spacings out of order included) is written as its
+/// default. Glyph Scaling, Single Word Justification, leader characters, a decimal tab's own character
+/// and the other hyphenation options have no operands. Tab stops out of order are written sorted, as
+/// the reader keeps them, and draw differently: the layout takes the first stop in the list past the
+/// text before a tab. Hyphenation options are left out only of a
+/// paragraph that is hyphenated, and Single Word Justification only of a justified one: elsewhere
+/// they change nothing.
+pub(super) fn para_settings(p: &ParaStyle) -> (ParaSettings, bool) {
+    let (j, h) = (&p.justification, &p.hyphenation);
+    let (default_j, default_h) = (JustificationOptions::default(), HyphenationOptions::default());
+    let spacing = |v: [f64; 3], (lo, hi): (f64, f64)| [lo, v[0], v[1], v[2], hi].is_sorted().then(|| v.map(ps::written));
+    let letters = |v: u32| (1..=15).contains(&v).then_some(v);
+    let letter_spacing = spacing(j.letter_spacing, JustificationOptions::LETTER_SPACING);
+    let word_spacing = spacing(j.word_spacing, JustificationOptions::WORD_SPACING);
+    let (first, last) = (letters(h.after_first), letters(h.before_last));
+    let limit = (h.hyphen_limit <= 25).then_some(h.hyphen_limit);
+    let tabs = tab_stops(&p.tabs);
+    let justified = matches!(p.justify, Justify::JustifyLeft | Justify::JustifyCenter | Justify::JustifyRight | Justify::JustifyAll);
+    let options_lost = h.words_longer_than != default_h.words_longer_than || h.zone != default_h.zone || h.capitalized != default_h.capitalized;
+    let lost = letter_spacing.is_none()
+        || word_spacing.is_none()
+        || j.glyph_scaling != default_j.glyph_scaling
+        || (justified && j.single_word != SingleWordJustify::default())
+        || (p.hyphenate && (first.is_none() || last.is_none() || limit.is_none() || options_lost))
+        || tabs.len() < p.tabs.len()
+        || !p.tabs.is_sorted_by(|a, b| a.position <= b.position)
+        || p.tabs.iter().any(|t| !t.leader.is_empty() || (t.align == TabAlign::Decimal && t.align_on != '.'));
+    let limit = limit.unwrap_or(default_h.hyphen_limit);
+    let settings = ParaSettings {
+        letter_spacing: letter_spacing.unwrap_or(default_j.letter_spacing),
+        word_spacing: word_spacing.unwrap_or(default_j.word_spacing),
+        roman_hanging: p.roman_hanging,
+        hyphenation: [
+            u32::from(p.hyphenate),
+            u32::from(limit > 0),
+            first.unwrap_or(default_h.after_first),
+            last.unwrap_or(default_h.before_last),
+            limit,
+        ],
+        tabs,
+    };
+    (settings, lost)
+}
+
+/// Tab stops `tabs` as the reader reads their definition: those at a position it reads, sorted, one at
+/// a place, at most [`MAX_LEGACY_TABS`].
+fn tab_stops(tabs: &[TabStop]) -> Vec<(u8, f64)> {
+    let kind = |align| match align {
+        TabAlign::Left => 1,
+        TabAlign::Center => 2,
+        TabAlign::Right => 3,
+        TabAlign::Decimal => 4,
+    };
+    let read = tabs.iter().filter(|t| (0.0..=MAX_LEGACY_TAB_POSITION).contains(&t.position));
+    let mut stops: Vec<(u8, f64)> = read.map(|t| (kind(t.align), ps::written(t.position))).collect();
+    stops.sort_by(|a, b| a.1.total_cmp(&b.1));
+    stops.dedup_by(|a, b| a.1 == b.1);
+    stops.truncate(MAX_LEGACY_TABS);
+    stops
+}
+
+/// The operand of `XL` (§13, §22.6) for the language `tag` of characters, the inverse of the reader's
+/// mapping: 0 for the default language and U.S. English. `None` for a language without a number.
+pub(super) fn language_id(tag: Option<&str>) -> Option<usize> {
+    match tag {
+        None => Some(0),
+        Some(tag) if tag.eq_ignore_ascii_case("en-US") => Some(0),
+        Some(tag) => HYPHENATION_LANGUAGES.iter().position(|l| l.eq_ignore_ascii_case(tag)).map(|i| i + 1),
+    }
 }
 
 /// Has type `t` settings that change only Japanese type and that the file is written without:
