@@ -1,6 +1,5 @@
 //! The program's art and swatches (see [`super`] for the form).
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;

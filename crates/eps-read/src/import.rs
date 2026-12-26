@@ -128,7 +128,7 @@ pub use ai::{
     pathfinder_removes_unpainted, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, texts_in, transform_copies,
     turn_brush_art_over, type_as_read, type_paint_limit, warp_number, wrapped_around,
 };
-pub(crate) use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
+pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{PAINTED_VISITS, use_test_look_comparisons};

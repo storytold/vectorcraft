@@ -1854,7 +1854,7 @@ fn only_a_style_of_one_gradient_paint_holds_a_gradient_for_type() {
         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n1 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
         /FillStyle : 0 O\n1 0 0 0 k\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
     let gradient = |body: &str| {
-        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default());
+        let styles = art_styles_in(format!("/KnownStyle :\n(S) /Name ,\n{body} /Def ;\n").as_bytes(), &mut Names::default(), DEFAULT_PPI);
         styles.get("S").and_then(|s| s.simple_gradient.clone())
     };
     let linear = "Bb\n2 (Rainbow) 0 0 0 100 1 0 0 1 0 0 1 Bg\n100 0 0 100 0 0 Xm\n0 BB";

@@ -40,24 +40,24 @@ use crate::latin;
 /// Most characters of type read in one file.
 const MAX_CHARS: usize = 1 << 22;
 /// Largest type size and indent read (points).
-pub(crate) const MAX_SIZE: f64 = 1e4;
+pub const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
 const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
 /// PostScript name has up to 127. Longer names of re-encoded fonts stay apart ([`font_alias`]).
 const MAX_FONT_NAME: usize = 256;
 /// Most tab stops read in one tab definition.
-pub(crate) const MAX_TABS: usize = 1024;
+pub const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (points), as `text.tabs.set` takes it.
-pub(crate) const MAX_TAB_POSITION: f64 = 100_000.0;
+pub const MAX_TAB_POSITION: f64 = 100_000.0;
 /// The language tags of the hyphenation languages 1 to 11 of `XL` (§22.6), in order; 0 is U.S.
 /// English, the default language.
-pub(crate) const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
+pub const HYPHENATION_LANGUAGES: [&str; 11] = ["en-GB", "fr", "de", "es", "nl", "it", "sv", "nb", "fi", "da", "hu"];
 /// Most tab stops copied in one text object into its runs of paragraphs with the same attributes
 /// while it is read, and again, counted apart, into each of its paragraphs when it has more than one
 /// run and into the frames of its linked areas after the first. The runs, paragraphs and frames past
 /// it take the default stops, with a warning.
-pub(crate) const MAX_STORY_TABS: usize = 1 << 20;
+pub const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_STORY_TABS`] leaves tab stops out.
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.

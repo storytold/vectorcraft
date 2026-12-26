@@ -4059,7 +4059,7 @@ mod tests {
         let texts = Texts {
             char_sheets: vec![read(sheet.as_bytes()).unwrap()],
             char_style_names: vec![Some("Dotted".to_string())],
-            ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), tiny)]))
+            ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(tiny))]))
         };
         for (scale, has_fill) in [(1.0, true), (10.0, false)] {
             let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0);

@@ -274,7 +274,7 @@ pub(super) enum LinkKey {
 
 /// A gradient of type as a key: equal to another with the same stops, place and swatch.
 #[derive(Clone, Debug, PartialEq)]
-struct GradientLink(Box<GradientPaint>);
+pub(super) struct GradientLink(Box<GradientPaint>);
 
 impl Eq for GradientLink {}
 
