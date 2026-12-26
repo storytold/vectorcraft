@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use craft_geom::PathData;
 use vectorcraft_doc::color::{GradientKind, Paint};
@@ -218,6 +219,24 @@ impl Spent {
     }
 }
 
+/// `n` with an empty group for each of its members, at any depth of layers, groups and compound paths, that
+/// takes the place of a symbol instance with an id in `instances`: the others keep their places, such as
+/// that of a clipping path. `None` when it has no such member.
+fn without_replaced(n: &Node, instances: &HashSet<NodeId>) -> Option<Node> {
+    if instances.is_empty() || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }) {
+        return None;
+    }
+    let mut out: Option<Node> = None;
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        let left = if replaces_instance(c, instances) { Some(Node::group(c.id, vec![])) } else { without_replaced(c, instances) };
+        let Some(left) = left else { continue };
+        if let Some(place) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i)) {
+            *place = Arc::new(left);
+        }
+    }
+    out
+}
+
 /// The anchors that `n`, art of `doc`, holds after a writer evaluates the live objects left in it,
 /// such as those in its opacity masks: a placed document holds none before. The text of its type and the
 /// lines of its gradients count as anchors ([`own_anchors`]). A gradient mesh stays one. Each fill and
@@ -261,16 +280,22 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         let whole = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || art.is_compound_shape();
         let mut shapes = usize::from(whole && (!matches!(art.kind, NodeKind::Text(_)) || shape > 0));
         let group_paint = has_plain_group_paint(art);
+        let separated = art.clip_paint_bounds();
         for (i, c) in art.children().into_iter().flatten().enumerate() {
-            // A clip group's shape is that of its clipping path, its first member.
-            let shown = !clips || i == 0;
+            // A clip group's shape is that of its clipping path, its first member. Paint separated from
+            // a clipping path is no part of the group's shape.
+            let shown = if clips { i == 0 } else { separated.is_none_or(|bounds| !bounds.excludes_node(c)) };
             let before = *total;
             let (member, members) = add(doc, c, instances, most, total, (painted || group_paint) && shown);
-            *total = before.max(total.saturating_sub(unpainted_lines(art, c)));
+            // The art in place of an instance counted its mask alone.
+            if !replaces_instance(c, instances) {
+                *total = before.max(total.saturating_sub(unpainted_lines(art, c)));
+            }
             if shown {
                 shape = shape.saturating_add(member);
                 if !whole {
-                    shapes = shapes.saturating_add(members);
+                    // The members of a clipping path clip as one region.
+                    shapes = shapes.saturating_add(if clips { members.min(1) } else { members });
                 }
             }
         }
@@ -280,8 +305,11 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             let mut geometry = None;
             for row in art.appearance.items.iter().filter(|i| paints(i)) {
                 let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
-                    let (bounds, members) = geometry.get_or_insert_with(|| without_copies(|| (clip_bounds(art), member_shapes(Some(doc), art))));
-                    members.iter().fold(0usize, |sum, (path, _)| {
+                    let (bounds, members) = geometry.get_or_insert_with(|| {
+                        let counted = without_replaced(art, instances);
+                        without_copies(|| (clip_bounds(art), member_shapes(Some(doc), counted.as_ref().unwrap_or(art))))
+                    });
+                    members.iter().filter(|(path, _)| path.anchor_count() > 0).fold(0usize, |sum, (path, _)| {
                         let place = path_gradient_boxes(row, &path.to_bezpath(), *bounds);
                         sum.saturating_add(gradient_lines(row.paint(), Some(place)))
                     })

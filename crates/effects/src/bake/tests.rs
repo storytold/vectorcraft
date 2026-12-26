@@ -4042,6 +4042,63 @@ fn a_groups_own_paint_counts_only_the_shapes_it_paints() {
     }
 }
 
+/// A linear gradient of 12 black stops, which counts 10 lines.
+fn twelve_stops() -> Paint {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+}
+
+/// A group's own gradient paints a clipping path made of two squares as one region, and paint separated
+/// from a clipping path not at all.
+#[test]
+fn a_groups_own_gradient_counts_the_regions_it_paints() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()));
+    let clipping = |id, clip| Arc::new(Node::new(NodeId(id), NodeKind::Group { children: vec![clip], clip: true }));
+    let filled = |members| {
+        let mut group = Node::group(NodeId(70), members);
+        group.appearance = Appearance::basic(twelve_stops(), Paint::None, 0.0).into();
+        group
+    };
+    let written = |n: &Node| crate::written_anchors(&doc_with(n.clone()), n, &HashSet::new(), usize::MAX);
+    let apart = Node::path(NodeId(74), shapes::rectangle(Rect::new(10.0, 0.0, 15.0, 5.0)), Appearance::default_art());
+    let two = Arc::new(Node::group(NodeId(72), vec![square(73), Arc::new(apart)]));
+    // GUARDS: the lines counted once for each square of the clipping path.
+    assert_eq!(written(&filled(vec![clipping(71, two)])), 8 + 8 + 10);
+    let mut separated = filled(vec![clipping(71, square(72)), square(73)]);
+    separated.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: NodeId(71), paint: vec![NodeId(73)] }));
+    // GUARDS: the separated square counted as a shape that the group paints.
+    assert_eq!(written(&separated), 8 + 4 + 10);
+}
+
+/// Art in place of a symbol instance adds no lines to a group's repeating gradient, and in a compound
+/// path its opacity mask still counts.
+#[test]
+fn art_in_place_of_an_instance_leaves_the_other_counts_alone() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop};
+    let instances = HashSet::from([NodeId(72)]);
+    let rectangle = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 4.0)), Appearance::default_art()));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let ramp = Gradient { spread: GradientSpread::Repeat, repeats: 4, ..Gradient::new(GradientKind::Linear, stops) };
+    // The second rectangle, which two runs cross, lies alone in the group or in a group of its own.
+    for nested in [false, true] {
+        let second = rectangle(72, 8.0, 16.0);
+        let second = if nested { Arc::new(Node::group(NodeId(73), vec![second])) } else { second };
+        let mut group = Node::group(NodeId(70), vec![rectangle(71, 0.0, 4.0), second]);
+        group.appearance = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(ramp.clone()))), Paint::None, 0.0).into();
+        // GUARDS: the lines of the runs over the second rectangle were counted.
+        assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &instances, usize::MAX), 4 + 4, "nested {nested}");
+    }
+
+    let mask = Node::path(NodeId(75), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    let mut member = masked_square(72, mask, false);
+    member.appearance = Appearance::basic(twelve_stops(), Paint::None, 0.0).into();
+    let compound = Node::new(NodeId(74), NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() });
+    // GUARDS: the 10 lines of the member, which weren't counted, were taken off its mask's 4 anchors.
+    assert_eq!(crate::written_anchors(&doc_with(compound.clone()), &compound, &instances, usize::MAX), 4);
+    assert_eq!(vectorcraft_doc::live::drawn_anchors(&compound, &instances), 4);
+}
+
 /// An object baked both with and without its copies takes the room for the symbols placed in its mask
 /// once, for the form that is kept.
 #[test]

@@ -195,7 +195,11 @@ pub fn drawn_anchors(n: &Node, instances: &HashSet<NodeId>) -> usize {
     if replaces_instance(n, instances) {
         return mask;
     }
-    let members = n.children().into_iter().flatten().map(|c| drawn_anchors(c, instances).saturating_sub(unpainted_lines(n, c)));
+    let members = n.children().into_iter().flatten().map(|c| {
+        // The art in place of an instance counts its mask alone.
+        let unpainted = if replaces_instance(c, instances) { 0 } else { unpainted_lines(n, c) };
+        drawn_anchors(c, instances).saturating_sub(unpainted)
+    });
     members.fold(own_anchors(n).saturating_add(mask), usize::saturating_add)
 }
 
