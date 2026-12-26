@@ -1333,7 +1333,7 @@ mod tests {
     fn a_pick_opens_the_dialog_its_menu_item_opens() {
         type Opened = fn(&VectorcraftApp) -> bool;
         let any: Opened = |app| app.any_dialog_open();
-        let expected: [(&str, Opened); 8] = [
+        let expected: [(&str, Opened); _] = [
             ("object.path.cleanUp", any),
             ("object.mesh.create", any),
             ("type.smartPunctuation", |app| {

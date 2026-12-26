@@ -1063,7 +1063,7 @@ mod tests {
 
     /// What screen readers read of the status bar over a new document with the pointer at 7, 5 and the timings 1.5 ms,
     /// 4.2 ms and 60 fps, as the bar read with the readouts drawn inside it.
-    const BAR_READ_OUT: [&str; 25] = [
+    const BAR_READ_OUT: &[&str] = &[
         "0 Some(Node(Status)) Status Bar",
         "1 Some(Node(Group)) ",
         "2 Some(Node(SpinButton)) Zoom",
