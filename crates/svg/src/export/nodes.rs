@@ -2451,8 +2451,8 @@ impl Writer<'_> {
         self.line("</g>");
     }
 
-    /// The opacity of each knockout element. Pieces of an opaque mesh-warped image cover what
-    /// they knock out and need no mask. Pieces with unknown image alpha keep their knockout opacity.
+    /// The opacity of each knockout element. Mesh-warped image pieces that can show what is below
+    /// them keep their knockout opacity. Pieces that cover their whole knockout shape need no mask.
     fn knockout_opacities(&self, elements: &[&Node]) -> Vec<Option<f32>> {
         let pieces: Vec<&Node> = elements.iter().copied().filter(|c| c.knockout_outline().is_some()).collect();
         let unread = if pieces.is_empty() { None } else { vectorcraft_effects::unread_warp_pieces(self.doc, &pieces) };

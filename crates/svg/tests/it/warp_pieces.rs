@@ -342,6 +342,21 @@ fn warp_pieces_of_an_unread_image_knock_out_the_fill_of_their_clipping_path() {
     }
 }
 
+/// An opaque image's pieces need a knockout mask for the fill when their triangle masks are translucent.
+#[test]
+fn warp_pieces_with_translucent_mask_art_knock_out_the_fill_of_their_clipping_path() {
+    for (opacity, masks) in [(1.0, 0), (0.5, 1)] {
+        let mut d = warped_pixels(&|p| p, true, [255, 0, 0, 255], |_| {});
+        clip_warp_pieces(&mut d, true, |piece| {
+            let mut extras = piece.extras_mut();
+            let mask = extras.mask.as_mut().unwrap();
+            std::sync::Arc::make_mut(&mut mask.art).opacity = opacity;
+        });
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(masks_around_the_fill(&svg), masks, "mask art opacity {opacity}: {svg}");
+    }
+}
+
 /// Exports a knockout clip group with unread warp pieces below opaque warp pieces, and returns
 /// the SVG and the number of unread pieces. With `beside`, a blue square is in the group too.
 fn export_unread_and_opaque_warp_pieces(beside: bool) -> (String, usize) {

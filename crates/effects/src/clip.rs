@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use craft_geom::{BezPath, FillRule, PathData};
-use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::node::ClipHooks;
-use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
@@ -983,26 +983,46 @@ impl PieceAlpha<'_> {
     }
 }
 
-/// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
-/// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
-/// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
-/// pixels of its image (looked up in `doc`) are. Each distinct
-/// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
-/// and PDF writers draw them one over another without masks.
+/// Whether any mesh-warped image piece can show what is below it because of its opacity, its
+/// image's opacity or pixels, a color mask, or a colorize paint. Each distinct image in `doc` is
+/// scanned once.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
     warp_pieces_translucent_under(doc, pieces, None)
 }
 
-/// [`warp_pieces_translucent`], with the pieces of image `under.key` drawn through alpha `under`:
-/// an alpha with a less than opaque pixel makes them translucent.
+/// [`warp_pieces_translucent`], also counting pieces of image `under.key` that can show what is
+/// below them through a less than opaque pixel in `under`.
 pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> bool {
     warp_piece_reads(doc, pieces, under, false).any(|unread| unread.is_none())
 }
 
-/// Which warp pieces have unknown image alpha, in piece order. `None` when a piece is translucent.
-/// A JPEG with stored bytes has known opacity without decoding its pixels.
+/// Which warp pieces may show what is below them because their image alpha is unknown or their
+/// opacity mask fails to paint an opaque white triangle. `None` when any piece is translucent by
+/// [`warp_pieces_translucent`]'s criteria. JPEG bytes can establish opacity without decoding.
 pub fn unread_warp_pieces(doc: &Document, pieces: &[&Node]) -> Option<Vec<bool>> {
-    warp_piece_reads(doc, pieces, None, true).collect()
+    warp_piece_reads(doc, pieces, None, true)
+        .zip(pieces)
+        .map(|(unread, piece)| {
+            unread.map(|unread| unread || piece.extras().mask.as_deref().is_some_and(|mask| !mask.disabled && !opaque_warp_mask_art(&mask.art)))
+        })
+        .collect()
+}
+
+/// Whether the mask art is a plain triangle filled with opaque white.
+fn opaque_warp_mask_art(art: &Node) -> bool {
+    let NodeKind::Path { path, live: None, clipping: false, guide: false, .. } = &art.kind else { return false };
+    let [triangle] = path.subpaths.as_slice() else { return false };
+    let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = art.appearance.items.as_slice() else { return false };
+    triangle.closed
+        && triangle.anchors.len() == 3
+        && triangle.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)
+        && art.visible
+        && art.opacity == 1.0
+        && art.blend == BlendMode::Normal
+        && art.extras == Default::default()
+        && art.appearance.effects.is_empty()
+        && *fill == FillLayer::new(Paint::solid(Color::WHITE))
+        && *stroke == StrokeLayer::new(Paint::None, 0.0)
 }
 
 /// For each piece, `None` means translucent and `Some` says whether the image alpha is unknown.
@@ -1035,7 +1055,7 @@ fn warp_piece_reads<'a>(
             match blob.known_transparency() {
                 Some(true) => None,
                 Some(false) => Some(false),
-                None => Some(!jpeg),
+                None => Some(true),
             }
         })
     })
