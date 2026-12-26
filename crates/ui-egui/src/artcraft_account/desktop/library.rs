@@ -761,16 +761,29 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, page: Option<Result<Librar
     }
     let trouble = match page {
         Some(Ok(page)) => {
+            let mut other = false;
             if shelf.of.as_ref() != Some(&page.account.id)
                 && let Some(who) = Who::new(page.account.id.clone(), &page.account.username)
             {
                 // The service says whose session it is.
+                other = shelf.of.is_some();
                 shelf.of = Some(who.id.clone());
                 if let Some(opened) = &mut shelf.opened {
                     opened.id.clone_from(&who.id);
                 }
                 runtime.shown = Some(who.id);
                 runtime.account = Some(Account::SignedIn(SignedIn::new(who.name, Balance::Unknown(None))));
+            }
+            if other {
+                // Reuse the first page of All Pictures when switching accounts.
+                let reuse_page = first && matches!(shelf.view.shown, LibraryShown::AllPictures);
+                shelf.clear();
+                if reuse_page {
+                    shelf.add(page, true);
+                } else {
+                    runtime.first_page(ctx);
+                }
+                return runtime.read_folders(ctx);
             }
             return shelf.add(page, first);
         }

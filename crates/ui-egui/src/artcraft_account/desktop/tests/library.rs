@@ -502,6 +502,29 @@ fn another_account_replaces_everything_that_was_on_its_way() {
 }
 
 #[test]
+fn refresh_forgets_the_previous_accounts_folders_and_download() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    let old = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    let before = rig.undo_steps();
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})));
+    rig.service.always(NOORS, numbered(&[entry(&rig.service, "Field")], 0, 1));
+    rig.service.always(FOLDERS, folders(&["Meadow"]));
+    rig.click("Refresh");
+    rig.see("@noor's pictures");
+    rig.see("Field");
+    assert!(!rig.says("Lake 1") && !rig.says("Downloading..."));
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.open_show_menu();
+    assert!(rig.says("Meadow") && !rig.says("Foxes"));
+    let _ = old.send(Some((200, png(100, 60))));
+    rig.settle();
+    assert_eq!(rig.undo_steps(), before);
+}
+
+#[test]
 fn an_ended_session_shows_no_pictures() {
     let mut rig = Rig::library(1);
     rig.service.always(CHECK, ok(json!({"success": true, "logged_in": false})));
