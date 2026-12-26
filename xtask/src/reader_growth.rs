@@ -3,13 +3,16 @@
 //! The engine's `reader_growth` test holds a table of files made of repeated parts, for each reader
 //! (`crates/engine/tests/reader_growth/cases.rs`). This command builds it in release mode and reads
 //! each file with a number of parts and with four times as many, raising the number until the
-//! larger file takes [`ENOUGH_MS`]. Each read runs in a process of its own, which is stopped after
-//! [`STOP`]. The time of a size is the best of [`RUNS`] reads; it is the time the process spent on
-//! the processor, so other programs on the machine change it little. A case fails when
+//! larger file takes [`ENOUGH_MS`] or the next one would be larger than [`MOST_BYTES`]. Each read
+//! runs in a process of its own, which makes the file first and has [`SET_UP`] for that, and is
+//! stopped [`STOP`] after the read starts. The time of a size is the best of [`RUNS`] reads; it is
+//! the time the process spent on the processor, so other programs on the machine change it little. A
+//! case fails when
 //!
 //! - the larger file takes more than [`MOST_GROWTH`] times as long, what a file of one part takes
 //!   left out: in proportion is 4, a square 16;
-//! - a read is stopped or its process ends without a result;
+//! - a read is stopped, its file isn't made in time or its process ends without a result;
+//! - reads of the same file end differently: one is refused and another isn't, or for another reason;
 //! - the larger file's reader asks for more than [`MOST_GROWTH`] times the memory in all, counted
 //!   the same way, or holds more at once for each byte of the file than the case allows;
 //! - the file of one part or the smallest file isn't read, so the case measures nothing;
@@ -20,15 +23,16 @@
 //!
 //! A reader may refuse the larger file at the limit its case names, or read the start of it. The time
 //! it takes to do that is compared the same way, and so are the sizes read on the way there. Cases run
-//! side by side, and one that fails runs again by itself before it counts. Times depend on the
-//! machine, so this isn't part of `cargo xtask ci`; `.github/workflows/reader-growth.yml` runs it on
+//! side by side, and one that fails runs again by itself before it counts; when it passes then, the
+//! table says why it failed before. Times depend on the machine, so this isn't part of `cargo xtask ci`; `.github/workflows/reader-growth.yml` runs it on
 //! a schedule.
 
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -41,16 +45,24 @@ const MOST_GROWTH: f64 = 8.0;
 const FLOOR_MS: f64 = 100.0;
 /// The time of the larger file at which the number of parts isn't raised any more.
 const ENOUGH_MS: f64 = 1000.0;
-/// The largest file the number of parts is raised for.
+/// The largest file that is read. One that would be larger isn't made ([`Pair::next_bytes`]).
 const MOST_BYTES: u64 = 64 << 20;
+/// The error of a file that is larger than [`MOST_BYTES`] once it is made, which no reader is given.
+const TOO_LARGE: &str = "it is larger than any file that is read";
 /// How many reads give a size's time.
 const RUNS: usize = 3;
-/// How long one process may run.
+/// How long one read of a file may take.
 const STOP: Duration = Duration::from_secs(60);
+/// How long a process may take before its read: it makes the file, and reads one of two parts.
+const SET_UP: Duration = Duration::from_secs(300);
+/// How long a process that has closed its output may take to end.
+const LEAVE: Duration = Duration::from_secs(10);
 /// The most cases run at once.
 const MOST_AT_ONCE: usize = 16;
 /// What the test writes before its JSON.
 const ROW_PREFIX: &str = "reader-growth-row ";
+/// What the test writes when only the read is left.
+const READY: &str = "reader-growth-ready";
 const BUILD: [&str; 8] = ["test", "-p", "vectorcraft-engine", "--release", "--test", "reader_growth", "--no-run", "--message-format=json"];
 
 /// A row of the test's table.
@@ -70,7 +82,7 @@ impl Case {
     /// Whether no larger pair is read after `pair`.
     fn ends_at(&self, pair: &Pair) -> bool {
         let Pair { parts, large, .. } = pair;
-        large.ms >= ENOUGH_MS || parts * 16 > self.most || large.bytes > MOST_BYTES || large.error.is_some()
+        large.ms >= ENOUGH_MS || parts * 16 > self.most || pair.next_bytes() > MOST_BYTES || large.error.is_some()
     }
 }
 
@@ -99,6 +111,13 @@ struct Pair {
 }
 
 impl Pair {
+    /// The size of the next file, with four times the parts of the larger one: each part adds what
+    /// it added between these two. Numbers with more digits make the file itself a little larger.
+    fn next_bytes(&self) -> u64 {
+        let added = self.large.bytes.saturating_sub(self.small.bytes);
+        self.large.bytes.saturating_add(added.saturating_mul(4))
+    }
+
     fn growth(&self) -> f64 {
         // The rest of the smaller file's time counts for a tenth of it at least: a time that is
         // all steady cost says nothing about growth.
@@ -160,17 +179,20 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         return Err(format!("unknown option `{option}`: cargo xtask reader-growth [<words in a case's name>]"));
     }
     let exe = build()?;
-    let cases = cases(&row(&exe, &[])?.ok_or("the list of cases took too long")?)?;
+    let cases = cases(&row(&exe, &[]).map_err(|e| format!("the list of cases: {e}"))?)?;
     let cases = chosen(cases, &args.join(" "))?;
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let first = side_by_side(&cases, (cores / 2).clamp(1, MOST_AT_ONCE), &|case| check(case, &mut |parts| read(&exe, case, parts)));
     let mut failed = 0;
     println!("{:<46} {:>9} {:>10} {:>10} {:>8} {:>8}", "reader and file", "parts", "ms", "ms at 4×", "growth", "memory");
     for (case, result) in cases.iter().zip(first) {
-        let result = result.or_else(|_| check(case, &mut |parts| read(&exe, case, parts)));
+        let (result, before) = match result {
+            Ok(p) => (Ok(p), String::new()),
+            Err(why) => (check(case, &mut |parts| read(&exe, case, parts)), format!("  failed beside other cases: {why}")),
+        };
         match result {
             Ok(p) => println!(
-                "{:<46} {:>9} {:>10.1} {:>10.1} {:>7.1}× {:>7.1}×{}",
+                "{:<46} {:>9} {:>10.1} {:>10.1} {:>7.1}× {:>7.1}×{}{before}",
                 case.name,
                 p.parts,
                 p.small.ms,
@@ -211,8 +233,15 @@ fn check(case: &Case, read: &mut dyn FnMut(u64) -> Result<Read, String>) -> Resu
     if let Some(e) = &small.error {
         return Err(format!("the smallest file isn't read: {e}"));
     }
+    let mut last = None;
     loop {
-        let mut pair = Pair { parts, once: once.clone(), small, large: read(parts * 4)? };
+        let large = read(parts * 4)?;
+        if large.error.as_deref() == Some(TOO_LARGE) {
+            // The file came out larger than reckoned: the pair before it is the last.
+            let pair = settle(last.ok_or("the second file is larger than any that is read")?, read)?;
+            return pair.problem(case).map_or(Ok(pair), Err);
+        }
+        let mut pair = Pair { parts, once: once.clone(), small, large };
         // A pair on the way that fails is read again too: a reader that stops at a limit of its own
         // would hide it at the next size.
         if case.ends_at(&pair) || pair.problem(case).is_some() {
@@ -225,15 +254,22 @@ fn check(case: &Case, read: &mut dyn FnMut(u64) -> Result<Read, String>) -> Resu
                 return Ok(pair);
             }
         }
-        (parts, small) = (parts * 4, pair.large);
+        (parts, small) = (parts * 4, pair.large.clone());
+        last = Some(pair);
     }
 }
 
-/// `first`, a read of the file with `parts` parts, with the best time of [`RUNS`] reads.
+/// `first`, a read of the file with `parts` parts, with the best time of [`RUNS`] reads. They must
+/// all be read, or all be refused for one reason: a refusal's time isn't a read's.
 fn best(parts: u64, first: Read, read: &mut dyn FnMut(u64) -> Result<Read, String>) -> Result<Read, String> {
     let mut best = first;
     for _ in 1..RUNS {
-        best.ms = best.ms.min(read(parts)?.ms);
+        let again = read(parts)?;
+        if again.error != best.error {
+            let ended = |r: &Read| r.error.as_ref().map_or("was read".into(), |e| format!("was refused ({e})"));
+            return Err(format!("the file of {} bytes {} once and {} another time", best.bytes, ended(&best), ended(&again)));
+        }
+        best.ms = best.ms.min(again.ms);
     }
     Ok(best)
 }
@@ -301,17 +337,25 @@ fn cases(list: &Value) -> Result<Vec<Case>, String> {
 
 /// Reads the file of `case` with `parts` parts in a process of its own.
 fn read(exe: &Path, case: &Case, parts: u64) -> Result<Read, String> {
-    let count = parts.to_string();
-    let env = [("VECTORCRAFT_READER_GROWTH_CASE", case.name.as_str()), ("VECTORCRAFT_READER_GROWTH_PARTS", &count)];
-    let v = row(exe, &env)?.ok_or_else(|| format!("stopped after {} seconds with {parts} parts", STOP.as_secs()))?;
+    let (count, most) = (parts.to_string(), MOST_BYTES.to_string());
+    let env = [
+        ("VECTORCRAFT_READER_GROWTH_CASE", case.name.as_str()),
+        ("VECTORCRAFT_READER_GROWTH_PARTS", &count),
+        ("VECTORCRAFT_READER_GROWTH_MOST_BYTES", &most),
+    ];
+    let v = row(exe, &env).map_err(|e| format!("with {parts} parts: {e}"))?;
+    if let Some(bytes) = v["tooLarge"].as_u64() {
+        return Ok(Read { ms: 0.0, bytes, peak: 0, total: 0, error: Some(TOO_LARGE.into()) });
+    }
     let (Some(ms), Some(bytes), Some(peak), Some(total)) = (v["ms"].as_f64(), v["bytes"].as_u64(), v["peak"].as_u64(), v["total"].as_u64()) else {
         return Err(format!("not a result: {v}"));
     };
     Ok(Read { ms, bytes, peak, total, error: v["error"].as_str().map(str::to_owned) })
 }
 
-/// Runs the test's `row` with `env` and gives its JSON; `None` when it was stopped after [`STOP`].
-fn row(exe: &Path, env: &[(&str, &str)]) -> Result<Option<Value>, String> {
+/// Runs the test's `row` with `env` and gives its JSON. It is stopped once that is written, or when
+/// it takes longer than [`SET_UP`] or [`STOP`].
+fn row(exe: &Path, env: &[(&str, &str)]) -> Result<Value, String> {
     let mut child = Command::new(exe)
         .args(["row", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .env_remove("VECTORCRAFT_READER_GROWTH_CASE")
@@ -322,33 +366,60 @@ fn row(exe: &Path, env: &[(&str, &str)]) -> Result<Option<Value>, String> {
         .spawn()
         .map_err(|e| format!("start {}: {e}", exe.display()))?;
     let pipe = child.stdout.take();
+    let (send, lines) = channel();
     let output = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut text);
-        }
-        String::from_utf8_lossy(&text).into_owned()
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait().map_err(|e| format!("wait for the reading process: {e}"))? {
-            Some(status) => break Some(status),
-            None if start.elapsed() < STOP => std::thread::sleep(Duration::from_millis(5)),
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+        for line in pipe.into_iter().flat_map(|pipe| BufReader::new(pipe).split(b'\n')).map_while(Result::ok) {
+            if send.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                break;
             }
         }
-    };
-    let text = output.join().unwrap_or_default();
-    let Some(status) = status else { return Ok(None) };
-    result(&text).map(Some).ok_or_else(|| format!("the reading process ended without a result ({status})"))
+    });
+    let written = watch(&lines, SET_UP, STOP);
+    // One that has closed its output is on its way out: its own status says why.
+    let left = if matches!(written, Ok(None)) { LEAVE } else { Duration::ZERO };
+    let status = end(&mut child, left).map_err(|e| format!("wait for the reading process: {e}"))?;
+    let _ = output.join();
+    written?.ok_or_else(|| format!("the reading process ended without a result ({status})"))
 }
 
-/// The JSON after [`ROW_PREFIX`]: the test harness can write on the same line before it.
-fn result(text: &str) -> Option<Value> {
-    text.lines().find_map(|l| l.split_once(ROW_PREFIX)).and_then(|(_, json)| serde_json::from_str(json).ok())
+/// Waits until `child` has ended, and stops it when it hasn't after `left`.
+fn end(child: &mut Child, left: Duration) -> std::io::Result<ExitStatus> {
+    let start = Instant::now();
+    while start.elapsed() < left {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    child.wait()
+}
+
+/// The result among the `lines` a process writes, `None` when it ends without one. It has `set_up`
+/// until it writes [`READY`], and from then on `stop`.
+fn watch(lines: &Receiver<String>, set_up: Duration, stop: Duration) -> Result<Option<Value>, String> {
+    let (mut start, mut reading) = (Instant::now(), false);
+    loop {
+        let most = if reading { stop } else { set_up };
+        // No time left is a timeout even when another line has come.
+        let left = most.saturating_sub(start.elapsed());
+        match if left.is_zero() { Err(RecvTimeoutError::Timeout) } else { lines.recv_timeout(left) } {
+            Ok(line) if line.contains(READY) => (start, reading) = (Instant::now(), true),
+            Ok(line) => {
+                if let Some(v) = result(&line) {
+                    return Ok(Some(v));
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) if reading => return Err(format!("the read was stopped after {} seconds", stop.as_secs())),
+            Err(RecvTimeoutError::Timeout) => return Err(format!("nothing was ready to read after {} seconds", set_up.as_secs())),
+        }
+    }
+}
+
+/// The JSON after [`ROW_PREFIX`] in `line`: the test harness can write on the same line before it.
+fn result(line: &str) -> Option<Value> {
+    line.split_once(ROW_PREFIX).and_then(|(_, json)| serde_json::from_str(json).ok())
 }
 
 #[cfg(test)]
@@ -507,6 +578,68 @@ mod tests {
     }
 
     #[test]
+    fn a_file_past_the_largest_size_is_not_read() {
+        // A file is 1000 bytes and 100 more for each part.
+        let mut largest = 0;
+        let mut quick = |parts: u64| {
+            let bytes = 1000 + parts * 100;
+            largest = largest.max(bytes);
+            reader(|_| 0.1, 1)(parts).map(|r| Read { bytes, ..r })
+        };
+        let p = check(&case(), &mut quick).unwrap();
+        assert_eq!(p.large.bytes, largest);
+        assert!(largest <= MOST_BYTES, "{largest}");
+        // The next file is past it, by the size it has.
+        assert_eq!(p.next_bytes(), 1000 + p.parts * 16 * 100);
+        assert!(p.next_bytes() > MOST_BYTES);
+    }
+
+    #[test]
+    fn the_pair_before_a_file_that_came_out_too_large_counts() {
+        // 640 parts would make 64,000 bytes, but the file made of them isn't read.
+        let too_large = || Ok(Read { ms: 0.0, bytes: MOST_BYTES + 1, peak: 0, total: 0, error: Some(TOO_LARGE.into()) });
+        let up_to = |most: u64| move |parts: u64| if parts > most { too_large() } else { reader(|n| n, 1)(parts) };
+        let p = check(&case(), &mut up_to(160)).unwrap();
+        assert_eq!((p.parts, p.large.bytes, p.note().as_str()), (40, 16_000, ""));
+        assert_eq!(check(&case(), &mut up_to(10)).unwrap_err(), "the second file is larger than any that is read");
+        assert_eq!(check(&case(), &mut up_to(1)).unwrap_err(), format!("the smallest file isn't read: {TOO_LARGE}"));
+        // That pair is read again too: 40 parts take 16 ms, but their first read takes 90, which
+        // hides the square.
+        let mut reads = 0;
+        let mut slow_once = |parts: u64| {
+            reads += usize::from(parts == 40);
+            let slow = parts == 40 && reads == 1;
+            if parts > 160 { too_large() } else { reader(|n| if slow { 90.0 } else { n * n / 100.0 }, 1)(parts) }
+        };
+        let e = check(&case(), &mut slow_once).unwrap_err();
+        assert!(e.contains("4000 bytes took 16 ms and 16000 bytes 256 ms, 16.0 times as long"), "{e}");
+    }
+
+    /// A process that goes on after it has closed its output is stopped.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_does_not_end_is_stopped() {
+        use std::os::unix::process::ExitStatusExt as _;
+        // `cat` goes on until its input ends.
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let status = end(&mut child, Duration::ZERO).unwrap();
+        assert_eq!(status.signal(), Some(9), "{status}");
+    }
+
+    #[test]
+    fn reads_of_one_file_that_end_differently_fail() {
+        // The file of 160 parts takes long enough to end the sizes, and its third read is refused.
+        let mut reads = 0;
+        let mut once_refused = |parts: u64| {
+            reads += usize::from(parts == 160);
+            let error = (parts == 160 && reads == 3).then(|| "too many parts".into());
+            reader(|n| n * 10.0, 1)(parts).map(|r| Read { error, ..r })
+        };
+        let e = check(&case(), &mut once_refused).unwrap_err();
+        assert_eq!(e, "the file of 16000 bytes was read once and was refused (too many parts) another time");
+    }
+
+    #[test]
     fn cases_without_two_sizes_are_refused() {
         let list = |most: u64| serde_json::json!([{"name": "svg: paths", "start": 10, "most": most, "memory": 50}]);
         assert_eq!(cases(&list(40)).unwrap(), [Case { most: 40, limit: None, ..case() }]);
@@ -529,9 +662,32 @@ mod tests {
         assert_eq!(side_by_side(&items, 4, &|i| i * 2), items.iter().map(|i| i * 2).collect::<Vec<_>>());
     }
 
+    /// What [`watch`] gives for a process that has written `lines` and goes on, or has `ended`.
+    fn watched(lines: &[&str], ended: bool, set_up: Duration, stop: Duration) -> Result<Option<Value>, String> {
+        let (send, receive) = channel();
+        lines.iter().for_each(|l| send.send((*l).to_owned()).unwrap());
+        let open = (!ended).then_some(send);
+        let written = watch(&receive, set_up, stop);
+        drop(open);
+        written
+    }
+
     #[test]
     fn a_result_after_the_harness_text_is_found() {
-        assert_eq!(result("running 1 test\ntest row ... reader-growth-row {\"ms\":2}\nok").unwrap()["ms"], 2);
-        assert_eq!(result("running 1 test\n"), None);
+        let lines = ["running 1 test", "test row ... reader-growth-ready", "reader-growth-row {\"ms\":2}", "ok"];
+        assert_eq!(watched(&lines, false, SET_UP, STOP).unwrap().unwrap()["ms"], 2);
+        // The list of cases comes without a read.
+        assert_eq!(watched(&["test row ... reader-growth-row []"], false, SET_UP, STOP), Ok(Some(serde_json::json!([]))));
+        assert_eq!(watched(&lines[..2], true, SET_UP, STOP), Ok(None));
+    }
+
+    #[test]
+    fn making_the_file_and_reading_it_have_a_time_limit_each() {
+        let none = Duration::ZERO;
+        let e = watched(&["running 1 test"], false, none, STOP).unwrap_err();
+        assert_eq!(e, "nothing was ready to read after 0 seconds");
+        // A result that comes too late doesn't count.
+        let e = watched(&["test row ... reader-growth-ready", "reader-growth-row {\"ms\":2}"], false, SET_UP, none).unwrap_err();
+        assert_eq!(e, "the read was stopped after 0 seconds");
     }
 }

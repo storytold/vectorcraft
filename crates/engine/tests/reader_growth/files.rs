@@ -74,9 +74,10 @@ pub fn svgz_paths(n: usize) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-/// One SVG filter of `n` primitives.
-pub fn svg_filter(n: usize) -> Vec<u8> {
-    svg(&format!("<filter id=\"f\">{}</filter>", list(n, |i| format!("<feOffset dx=\"{}\" dy=\"1\"/>", i % 9))))
+/// `n` SVG filters, each of 64 primitives, the most one has.
+pub fn svg_filters(n: usize) -> Vec<u8> {
+    let primitives = list(64, |i| format!("<feOffset dx=\"{}\" dy=\"1\"/>", i % 9));
+    svg(&list(n, |i| format!("<filter id=\"f{i}\">{primitives}</filter>")))
 }
 
 // ---------- VectorCraft documents and the files it exports ----------

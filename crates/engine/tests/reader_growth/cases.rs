@@ -75,12 +75,19 @@ impl Reader {
                 let mut params: Value = serde_json::from_str(params).unwrap();
                 params["dataBase64"] = vectorcraft_format::base64_encode(&bytes).into();
                 Box::new(move || match s.execute(command, &params) {
+                    Ok(v) if left_out(&v) => Err(format!("{command} left parts of the file out")),
                     Ok(v) => Ok(Output::Result(s, v)),
                     Err(e) => Err(e.to_string()),
                 })
             }
         }
     }
+}
+
+/// Whether a command's `result` says that it read only some of the file: a count of parts `skipped`,
+/// or a list `truncated` at a limit.
+fn left_out(result: &Value) -> bool {
+    result["skipped"].as_u64().is_some_and(|n| n > 0) || result["truncated"] == true
 }
 
 type File = fn(usize) -> Vec<u8>;
@@ -95,6 +102,7 @@ const fn run(name: &'static str, command: (&'static str, &'static str), file: Fi
 
 const PLACE: &str = "file.place";
 const SWATCHES: &str = "swatch.library.load";
+pub const SVG_FILTERS: Reader = Reader::Command("svgFilter.import", "{}");
 
 /// The words of the errors at the readers' own limits.
 const SVG_LIMIT: &str = "the SVG expands to more than";
@@ -187,7 +195,8 @@ pub static CASES: &[Case] = &[
     run("acb: colors", (SWATCHES, r#"{"name": "a.acb"}"#), files::acb_colors, (500, 32_000), 60),
     run("brush library: brushes", ("brush.loadLibrary", r#"{"name": "a.vectorcraft"}"#), files::native_brushes, SMALL, 120),
     run("graphic style library: styles", ("graphicStyle.loadLibrary", r#"{"name": "a.vectorcraft"}"#), files::native_styles, SMALL, 60),
-    run("svg filters: primitives", ("svgFilter.import", "{}"), files::svg_filter, LONG, 60),
+    // A document holds 64 filters.
+    Case { name: "svg filters: filters", reader: SVG_FILTERS, file: files::svg_filters, start: 16, most: 64, memory: 60, limit: None },
     run("shortcut set: entries", ("shortcutSet.read", "{}"), files::shortcut_entries, (300, 19_200), 120),
     run("action set: steps", ("actionSet.read", "{}"), files::action_steps, (500, 32_000), 60),
     run("data sets: rows", ("dataset.import", "{}"), files::data_set_rows, (250, 1000), 60),

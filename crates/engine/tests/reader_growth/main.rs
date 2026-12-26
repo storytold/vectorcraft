@@ -9,82 +9,32 @@
 //! large.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-// A counting allocator forwards to the system one.
-#![allow(unsafe_code)]
 
 #[path = "../support/affinity_docs.rs"]
 mod affinity_docs;
 mod cases;
+mod counting;
 mod files;
 #[path = "../../../affinity/tests/support/text_fixture.rs"]
 mod text_fixture;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use cases::{CASES, Case, Output};
+use cases::{CASES, Case, Output, SVG_FILTERS};
+use counting::Counts;
 use serde_json::json;
-
-/// The bytes in use, the most in use at once, and all that were ever asked for.
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static TOTAL: AtomicUsize = AtomicUsize::new(0);
-
-struct Counting;
-
-fn grew(n: usize) {
-    PEAK.fetch_max(LIVE.fetch_add(n, Relaxed) + n, Relaxed);
-    TOTAL.fetch_add(n, Relaxed);
-}
-
-// SAFETY: every call is forwarded to the system allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        grew(l.size());
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        grew(l.size());
-        unsafe { System.alloc_zeroed(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size(), Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        LIVE.fetch_sub(l.size(), Relaxed);
-        grew(new);
-        unsafe { System.realloc(p, l, new) }
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
 
 /// The time the process has spent on the processor, all its threads together. Other programs that
 /// keep the machine busy hardly change it, unlike the time on the clock.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn processor_time() -> Duration {
-    #[repr(C)]
-    struct Timespec {
-        seconds: i64,
-        nanoseconds: i64,
-    }
-    unsafe extern "C" {
-        fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
-    }
-    const CLOCK_PROCESS_CPUTIME_ID: i32 = if cfg!(target_os = "macos") { 12 } else { 2 };
-    let mut t = Timespec { seconds: 0, nanoseconds: 0 };
-    // SAFETY: the call writes one `timespec`, which is two 64-bit numbers on these systems.
-    let failed = unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &raw mut t) };
-    assert_eq!(failed, 0, "the process has a clock");
-    Duration::new(t.seconds as u64, t.nanoseconds as u32)
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
 /// The time on the clock, where the process's own isn't asked for.
-#[cfg(not(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn processor_time() -> Duration {
     static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
     START.elapsed()
@@ -112,12 +62,11 @@ struct Read<T = Output> {
 
 /// Runs `read` of a file of `file_bytes`.
 fn measure<T>(file_bytes: usize, read: impl FnOnce() -> Result<T, String>) -> Read<T> {
-    let (live, total) = (LIVE.load(Relaxed), TOTAL.load(Relaxed));
-    PEAK.store(live, Relaxed);
+    let counts = Counts::start();
     let start = processor_time();
     let output = read();
     let ms = (processor_time() - start).as_secs_f64() * 1000.0;
-    Read { output, file_bytes, ms, peak: PEAK.load(Relaxed) - live, total: TOTAL.load(Relaxed) - total }
+    Read { output, file_bytes, ms, peak: counts.peak(), total: counts.total() }
 }
 
 /// Reads the file of `case` with `parts` parts.
@@ -144,12 +93,23 @@ fn row() {
     };
     // test-lint: allow env-gate-unset cargo xtask reader-growth sets it for each read it starts
     let parts = std::env::var("VECTORCRAFT_READER_GROWTH_PARTS").unwrap().parse().unwrap();
+    // test-lint: allow env-gate-unset cargo xtask reader-growth sets it for each read it starts
+    let most: usize = std::env::var("VECTORCRAFT_READER_GROWTH_MOST_BYTES").unwrap().parse().unwrap();
     let case = CASES.iter().find(|c| c.name == name).unwrap();
     set_up();
+    let bytes = (case.file)(parts);
+    let file_bytes = bytes.len();
+    if file_bytes > most {
+        println!("reader-growth-row {}", json!({"tooLarge": file_bytes}));
+        return;
+    }
     // What the process makes once (tables, fonts, the thread pool) isn't part of a read. No size
     // compared has two parts, so nothing kept from this file serves the next one.
     drop(read(case, 2));
-    let r = read(case, parts);
+    let reader = case.reader.prepare(bytes);
+    // The time limit of the read counts from this line.
+    println!("reader-growth-ready");
+    let r = measure(file_bytes, reader);
     let line = json!({"ms": r.ms, "bytes": r.file_bytes, "peak": r.peak, "total": r.total, "error": r.output.err()});
     println!("reader-growth-row {line}");
 }
@@ -185,6 +145,17 @@ fn readers_allocate_in_proportion_to_the_file() {
     set_up();
     let failed: Vec<String> = CASES.iter().filter_map(|c| problem(c).map(|why| format!("{}: {why}", c.name))).collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A command that takes a file and leaves parts of it out hasn't read them, so its time and memory
+/// say nothing about them: it counts as a refusal.
+#[test]
+fn a_file_whose_parts_a_command_leaves_out_counts_as_refused() {
+    let _one = measuring();
+    // A document holds 64 SVG filters.
+    let import = |filters: usize| SVG_FILTERS.prepare(files::svg_filters(filters))().err();
+    assert_eq!(import(64), None);
+    assert_eq!(import(65).as_deref(), Some("svgFilter.import left parts of the file out"));
 }
 
 /// The counts show a reader that copies all it has read for each part.
