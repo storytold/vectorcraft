@@ -1043,10 +1043,11 @@ impl<'a> Reader<'a> {
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
         // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
-        // It isn't the last that waits when its opacity mask holds others.
-        let awaits_type = self.typed_envelopes.iter().any(|e| e.drawn == object.id);
+        // It isn't the last that waits when its opacity mask holds others, and one whose type isn't laid
+        // out doesn't wait: its text slots tell.
+        let of_type = slots > 0 || self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
-        let reads = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || awaits_type && !st.reads_on_envelopes());
+        let reads = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || of_type &&!st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
         let put_back = self.styles.get(&style).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let object = put_back.as_ref().map_or(object, |p| &p.group);
