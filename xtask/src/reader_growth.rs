@@ -64,7 +64,9 @@ const MOST_AT_ONCE: usize = 16;
 const ROW_PREFIX: &str = "reader-growth-row ";
 /// What the test writes when only the read is left.
 const READY: &str = "reader-growth-ready";
-const BUILD: [&str; 8] = ["test", "-p", "vectorcraft-engine", "--release", "--test", "reader_growth", "--no-run", "--message-format=json"];
+/// Cargo names the test program in JSON and writes the compiler's errors as text.
+const BUILD: [&str; 8] =
+    ["test", "-p", "vectorcraft-engine", "--release", "--test", "reader_growth", "--no-run", "--message-format=json-render-diagnostics"];
 
 /// A row of the test's table.
 #[derive(Clone, Debug, PartialEq)]

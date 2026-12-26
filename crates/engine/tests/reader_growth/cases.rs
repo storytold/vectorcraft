@@ -68,7 +68,11 @@ impl Reader {
     /// measured.
     pub fn prepare(self, bytes: Vec<u8>) -> Box<dyn FnOnce() -> Result<Output, String>> {
         match self {
-            Self::Open(name) => Box::new(move || fileio::load(name, &bytes).map(|l| Output::Document(Box::new(l.doc))).map_err(|e| e.to_string())),
+            Self::Open(name) => Box::new(move || match fileio::load(name, &bytes) {
+                Ok(l) if stands_in(&l) => Err(format!("{name} opened from another part of the file: {}", l.warnings.join("; "))),
+                Ok(l) => Ok(Output::Document(Box::new(l.doc))),
+                Err(e) => Err(e.to_string()),
+            }),
             Self::Command(command, params) => {
                 let mut s = Box::new(Session::new());
                 s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
@@ -82,6 +86,13 @@ impl Reader {
             }
         }
     }
+}
+
+/// Whether the file opened as what it carries beside the parts a case repeats: a preview, the PDF
+/// page of a `.ai` instead of its editing data, or the merged image of a PSD file instead of its
+/// layers.
+fn stands_in(l: &fileio::Loaded) -> bool {
+    l.preview_only || l.eps_preview || (l.format.id == "ai" && !l.editing_data) || l.warnings.iter().any(|w| w.contains("opened as its merged image"))
 }
 
 /// Whether a command's `result` says that it read only some of the file: a count of parts `skipped`,
@@ -188,6 +199,7 @@ pub static CASES: &[Case] = &[
     run("rtf: runs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_runs, SMALL, 400).refused(RTF_LIMIT),
     run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60).refused(DOCX_LIMIT),
     run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60).refused(DOCX_LIMIT),
+    // The reader keeps the first 4096 styles and still parses the rest, which the larger files measure.
     run("docx: styles", (PLACE, r#"{"name": "a.docx"}"#), files::docx_styles, LONG, 60),
     run("ase: colors", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_colors, SMALL, 60).refused(ASE_LIMIT),
     run("ase: groups", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_groups, SMALL, 60).refused(ASE_LIMIT),

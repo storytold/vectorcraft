@@ -21,7 +21,7 @@ mod text_fixture;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use cases::{CASES, Case, Output, SVG_FILTERS};
+use cases::{CASES, Case, Output, Reader, SVG_FILTERS};
 use counting::Counts;
 use serde_json::json;
 
@@ -156,6 +156,16 @@ fn a_file_whose_parts_a_command_leaves_out_counts_as_refused() {
     let import = |filters: usize| SVG_FILTERS.prepare(files::svg_filters(filters))().err();
     assert_eq!(import(64), None);
     assert_eq!(import(65).as_deref(), Some("svgFilter.import left parts of the file out"));
+}
+
+/// A file that opens as its PDF page says nothing about the reader of its editing data.
+#[test]
+fn an_ai_file_that_opens_as_its_page_counts_as_refused() {
+    let _one = measuring();
+    let open = |file: Vec<u8>| Reader::Open("a.ai").prepare(file)().err();
+    assert_eq!(open(files::ai_paths(3)), None);
+    let refused = open(files::pdf_paths(3)).unwrap();
+    assert!(refused.starts_with("a.ai opened from another part of the file"), "{refused}");
 }
 
 /// The counts show a reader that copies all it has read for each part.
