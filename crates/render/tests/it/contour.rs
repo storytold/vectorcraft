@@ -393,6 +393,49 @@ fn effect_raster_cache_keeps_contour_fallback_status() {
     assert_eq!(r.stats.contour_fallbacks, fallback, "the reused effect raster reports its source fallback again");
 }
 
+/// A square of 200 points whose contour gradient runs to its middle, with the effect `effect`.
+fn wide_ramp(effect: &str, params: serde_json::Value) -> Document {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = GradientPaint {
+        contour: Some(ContourGradient { distance: 100.0, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+    };
+    let mut doc = DocBuilder::new(240.0, 240.0);
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 220.0, 220.0));
+    doc.path(square, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0), |node| {
+        node.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+    });
+    doc.build()
+}
+
+/// Every draw of a kept effect raster counts the contour gradient that was drawn in it at a lower
+/// resolution. A gradient sampled at the view's own resolution is not counted.
+#[test]
+fn a_kept_effect_raster_counts_its_contour_drawn_at_a_lower_resolution() {
+    use vectorcraft_render::{Renderer, contour_reductions, with_contour_work_limit};
+
+    for (effect, params) in [
+        ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72})),
+        ("blur.gaussian", serde_json::json!({"radius": 3.0})),
+        ("stylize.dropShadow", serde_json::json!({"x": 4, "y": 3, "blur": 2, "opacity": 80})),
+    ] {
+        let doc = wide_ramp(effect, params);
+        let draw = |r: &mut Renderer| {
+            let before = contour_reductions();
+            r.render(&doc, 240, 240, Affine::IDENTITY, &Default::default());
+            assert_eq!(r.stats.contour_fallbacks, 0, "{effect}: the gradient is drawn");
+            (r.stats.contour_reduced, contour_reductions() != before)
+        };
+        let mut r = Renderer::new();
+        let (first, counted) = with_contour_work_limit(1 << 14, || draw(&mut r));
+        assert!(first > 0 && counted, "{effect}: sampling the gradient takes too much work");
+        // Outside the limit a gradient that is drawn again is not reduced: the count is the raster's.
+        let (kept, counted) = draw(&mut r);
+        assert!(kept > 0 && counted, "{effect}: the reused raster counts its gradient again");
+        assert_eq!(draw(&mut Renderer::new()), (0, false), "{effect}: a new renderer draws the gradient at the view's resolution");
+    }
+}
+
 fn contour_type(text: &str, paint: Paint, object: bool, aa: vectorcraft_doc::text::TypeAntiAlias) -> Document {
     use vectorcraft_doc::{CharStyle, Node, NodeKind, TextObject};
     let mut doc = Document::new(160.0, 140.0);

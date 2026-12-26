@@ -305,14 +305,14 @@ pub(super) enum KeptImage {
     /// content that failed to decode while it was made: each draw of the image from here counts
     /// them again ([`crate::paint::DecodeFailures::count_again`]).
     /// The remaining values record omitted images, the pattern tiles drawn, a stroke lobe fallback,
-    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
+    /// contour gradients and band fallbacks, including whether they depend on the frame's allowance.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, Nesting, bool, crate::contour::ContourCounts, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space. The remaining values record decode failures, omitted images, the pattern
-    /// tiles drawn, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether
+    /// tiles drawn, a stroke lobe fallback, contour gradients and band fallbacks, including whether
     /// they depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
+    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, Nesting, bool, crate::contour::ContourCounts, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -358,7 +358,8 @@ pub(crate) struct ShadowEntry {
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,
-    pub(super) contour_fallbacks: usize,
+    /// The contour gradients in the silhouette, as [`PixelEntry::contours`].
+    pub(super) contours: crate::contour::ContourCounts,
     pub(crate) stamp: u64,
 }
 

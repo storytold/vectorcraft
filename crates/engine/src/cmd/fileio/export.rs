@@ -565,7 +565,8 @@ pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
 /// into one image, with one work allowance), `check` is given the art over
 /// [`with_overlapping_art`]'s areas instead (the whole document if that list is empty), and its
-/// prepared images are checked over `regions`.
+/// prepared images are checked over `regions`. The notes of [`contour_warnings_over`] follow, when
+/// `prepare` drew a contour gradient that calls for one.
 /// Writers that prepare the raster effects of more art than they write use it to warn only about
 /// the art they write.
 pub(super) fn with_band_warning_over<R>(
@@ -575,18 +576,49 @@ pub(super) fn with_band_warning_over<R>(
     hidden: HiddenArtwork,
     prepare: impl FnOnce() -> R,
     shared: impl FnOnce(&R) -> Option<f64>,
-    check: impl FnOnce(&Document) -> Option<Document>,
-) -> (R, Option<&'static str>) {
+    check: impl Fn(&Document) -> Option<Document>,
+) -> (R, Vec<&'static str>) {
+    use crate::cmd::rasterfx::{RASTERIZE_BAND_FALLBACK, contour_counts, contour_warnings};
+
+    let contours = contour_counts();
     let (out, drew) = vectorcraft_render::without_rasterize_band_fallbacks(|| {
         let before = vectorcraft_render::rasterize_band_fallbacks();
         let out = prepare();
         (out, vectorcraft_render::rasterize_band_fallbacks() != before)
     });
-    let written_drew = drew && {
+    let drew_contours = contour_warnings(contours).next().is_some();
+    let mut warnings = vec![];
+    if drew {
         let prepare_regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
-        band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), check)
-    };
-    (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
+        if band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), &check) {
+            warnings.push(RASTERIZE_BAND_FALLBACK);
+        }
+    }
+    // Each contour gradient has a work allowance of its own, whatever the art that overlaps it.
+    if drew_contours {
+        warnings.extend(contour_warnings_over(written, regions, hidden, check));
+    }
+    (out, warnings)
+}
+
+/// The notes for the contour gradients that `prepare` draws into images with their first stop or at a
+/// lower resolution ([`contour_warnings`](crate::cmd::rasterfx::contour_warnings)). `prepare` gets the
+/// art of `doc` that reaches any of `regions` (all of it when there is none), with only the symbols
+/// and patterns that art uses. A clipping group or a symbol instance that is kept whole can give the
+/// note for a part of it outside the regions. The warnings of the writers cover the gradients they
+/// write themselves.
+pub(crate) fn contour_warnings_over(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    prepare: impl FnOnce(&Document) -> Option<Document>,
+) -> Vec<&'static str> {
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    let before = crate::cmd::rasterfx::contour_counts();
+    vectorcraft_render::without_rasterize_band_fallbacks(|| without_lobe_fallback(|| prepare(artwork)));
+    crate::cmd::rasterfx::contour_warnings(before).collect()
 }
 
 /// `regions` followed by one box per region, grown until the art reaching that region and its

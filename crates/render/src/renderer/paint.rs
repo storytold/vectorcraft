@@ -502,7 +502,7 @@ impl Renderer {
                 let mut fallback = st.clone();
                 fallback.paint = vectorcraft_color::Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
                 fallback.opacity *= stop.opacity;
-                self.stats.contour_fallbacks += 1;
+                self.stats.add_contours(crate::contour::ContourCounts::FALLBACK);
                 self.draw_stroke(ctx, f, xf, bp, rule, &fallback, chars, bounds);
             }
             return true;

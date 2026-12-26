@@ -1403,15 +1403,17 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
-/// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the
+/// Collect warnings for missing images, Rasterize resolution, contour gradients, and stroke lobes. The caller adds the
 /// one for halftone strokes, which depends on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = super::rasterfx::contour_counts();
     let (result, fallback) = with_lobe_fallback(render);
     let warnings = super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(super::rasterfx::contour_warnings(contours))
         .chain(fallback.then_some(STROKE_OUTLINE_LOBES))
         .collect();
     Ok((result?, warnings))

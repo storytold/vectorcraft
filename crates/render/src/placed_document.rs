@@ -40,6 +40,7 @@ use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
+use crate::contour::ContourCounts;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
 use crate::{Frame, RenderOptions, Renderer};
@@ -84,6 +85,8 @@ struct Inputs {
     trim: Option<u64>,
     /// Scaled from the preview because the file could not be read.
     unread: bool,
+    /// The contour gradients in the pixels that were not drawn at their resolution.
+    contours: ContourCounts,
 }
 
 impl Inputs {
@@ -265,7 +268,8 @@ impl Bitmaps {
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
     /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
-    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
+    /// Return the bitmap with its zoom step and contour counts.
+    fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64, ContourCounts)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
         let candidates = self
@@ -283,21 +287,21 @@ impl Bitmaps {
         let b = self.map.get_mut(&selected)?;
         self.clock += 1;
         b.used = self.clock;
-        Some((b.pm.clone(), b.step))
+        Some((b.pm.clone(), b.step, b.inputs.contours))
     }
 
-    /// The bitmap to display and whether to read its file again. Keep the exact read result
-    /// current in the cache even when an older render supplies the pixels.
-    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool)> {
+    /// The bitmap to display, whether to read its file again, and the displayed bitmap's contour
+    /// counts. Keep the exact read result current even when an older render supplies the pixels.
+    fn for_display(&mut self, key: &BitmapKey) -> Option<(Arc<Pixmap>, bool, ContourCounts)> {
         let (exact, inputs) = self.get(key)?;
-        let pm = if inputs.unread
-            && let Some((rendered, _)) = self.nearest(key, true)
+        let (pm, contours) = if inputs.unread
+            && let Some((rendered, _, contours)) = self.nearest(key, true)
         {
-            rendered
+            (rendered, contours)
         } else {
-            exact
+            (exact, inputs.contours)
         };
-        Some((pm, !inputs.current()))
+        Some((pm, !inputs.current(), contours))
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
@@ -555,13 +559,15 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
+    let before = ContourCounts::on_thread();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
+    let contours = ContourCounts::on_thread().since(before);
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false, contours }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -1125,24 +1131,24 @@ impl Renderer {
             // The clock when this frame first drew a placed document's bitmap.
             let keep = *self.placed_frame.get_or_insert(b.clock);
             let found = b.for_display(&key);
-            let nearest = if found.is_none() { b.nearest(&key, false) } else { None };
+            let nearest = if found.is_none() { b.nearest(&key, false).map(|(pm, _, contours)| (pm, contours)) } else { None };
             (found, nearest, keep)
         };
         // A bitmap drawn with older inputs is made again and shown until the new one is ready.
         let (found, stale) = match found {
-            Some((pm, stale)) => (Some(pm), stale),
+            Some((pm, stale, contours)) => (Some((pm, contours)), stale),
             None => (None, false),
         };
         let shown = match found {
             Some(pm) if !stale => Some(pm),
             // It can't be made: the one made before, another step's, or the placeholder.
-            _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|n| n.0)),
+            _ if lock(&FAILED).contains(&key) => found.or(nearest),
             _ => {
                 schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: SCOPE_CAPTURE.get().map(|capture| capture()), cms });
                 // Made here and now (no threads), or meanwhile the one made before or another step's.
                 let mut b = lock(&BITMAPS);
-                let made_now = b.for_display(&key).filter(|(_, stale)| !stale).map(|(pm, _)| pm);
-                made_now.or(found).or(nearest.map(|n| n.0))
+                let made_now = b.for_display(&key).filter(|(_, stale, _)| !stale).map(|(pm, _, contours)| (pm, contours));
+                made_now.or(found).or(nearest)
             }
         };
         // A draft of a file first read by the job just scheduled draws it exactly once that read
@@ -1153,12 +1159,13 @@ impl Renderer {
         }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {
-            Some(pm) => {
+            Some((pm, contours)) => {
                 let (sx, sy) = (p.width / pm.width().max(1) as f64, p.height / pm.height().max(1) as f64);
                 // With image smoothing off a bitmap (or a saved preview standing in for the file)
                 // keeps hard pixel edges when it is scaled.
                 let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
                 let sampler = peniko::ImageSampler { quality, ..Default::default() };
+                self.stats.add_contours(contours);
                 ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
                 ctx.set_transform(m);
                 ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));
@@ -1246,7 +1253,7 @@ mod tests {
             let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, true, true), 0, trim);
             let current = key("linked", 1.0, true);
             let other = key("linked", 2.0, !exact_preview);
-            let inputs = Inputs { trim: Some(trim_key()), ..Inputs::default() };
+            let inputs = Inputs { trim: Some(trim_key()), contours: ContourCounts::FALLBACK, ..Inputs::default() };
             let limits = (800, 1600);
             assert!(b.insert(other.clone(), (Pixmap::new(10, 10), inputs), 2.0, 0, limits));
             if exact_preview {
@@ -1258,15 +1265,21 @@ mod tests {
             }
             let frame = b.clock;
             let render = b.map[&other].pm.clone();
-            let displayed = if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _)| (pm, false)) };
-            assert!(Arc::ptr_eq(&displayed.unwrap().0, &render));
+            let displayed =
+                if exact_preview { b.for_display(&current) } else { b.nearest(&current, false).map(|(pm, _, contours)| (pm, false, contours)) };
+            let (pm, _, contours) = displayed.unwrap();
+            assert!(Arc::ptr_eq(&pm, &render));
             assert!(b.insert(key("new", 1.0, true), (Pixmap::new(10, 10), inputs), 1.0, frame, limits));
             assert!(b.map.get(&other).is_some_and(|b| Arc::ptr_eq(&b.pm, &render)), "the displayed render survives eviction");
             if exact_preview {
                 assert!(b.map.get(&current).is_some_and(|b| b.inputs.unread), "the completed read attempt survives eviction");
-                let (shown, stale) = b.for_display(&current).unwrap();
+                let (shown, stale, contours) = b.for_display(&current).unwrap();
                 assert!(!stale && Arc::ptr_eq(&shown, &render), "the next frame can use the same render without another read");
+                assert_eq!(contours, inputs.contours);
             }
+            assert!(b.insert(other.clone(), (Pixmap::new(10, 10), Inputs::default()), 2.0, frame, limits));
+            assert!(!Arc::ptr_eq(&b.map[&other].pm, &pm));
+            assert_eq!(contours, inputs.contours, "the displayed bitmap keeps its counts after replacement");
         }
     }
 
@@ -1298,14 +1311,15 @@ mod tests {
         assert!(Arc::ptr_eq(&preview, &b.for_display(&preview_only).unwrap().0));
 
         with_trim_inner_lobes(true, || {
-            let fresh = Inputs { trim: Some(trim_key()), ..Inputs::default() };
+            let fresh = Inputs { trim: Some(trim_key()), contours: ContourCounts::FALLBACK, ..Inputs::default() };
             assert!(b.insert(key(4.0, true), (Pixmap::new(40, 40), fresh), 4.0, 0, limits));
             let matching = b.get(&key(4.0, true)).unwrap().0;
             assert!(Arc::ptr_eq(&matching, &b.for_display(&current).unwrap().0));
 
             assert!(b.insert(current.clone(), (Pixmap::new(10, 10), fresh), 1.0, 0, limits));
-            let (shown, stale) = b.for_display(&current).unwrap();
+            let (shown, stale, contours) = b.for_display(&current).unwrap();
             assert!(!stale);
+            assert_eq!(contours, fresh.contours);
             assert!(Arc::ptr_eq(&shown, &b.get(&current).unwrap().0));
             assert!(!Arc::ptr_eq(&shown, &matching));
         });

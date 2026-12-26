@@ -2363,6 +2363,32 @@ fn transformed_plates_keep_the_composites_step_counts() {
     }
 }
 
+/// Dropping a plain port frame makes a path transformed and back equal to the path it was. A frame that is not plain,
+/// or that a turned box does not stand for, stays.
+#[test]
+fn a_plain_port_frame_is_dropped_and_any_other_stays() {
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+    let mut scaled = path.clone();
+    scaled.transform(Affine::scale_non_uniform(2.0, 1.0), false);
+    let frame = scaled.extras().port_frame;
+    assert!(frame.is_some(), "the scale gives the path a frame");
+    scaled.drop_plain_port_frame();
+    assert_eq!(scaled.extras().port_frame, frame, "a scaled frame stays");
+    scaled.transform(Affine::scale_non_uniform(0.5, 1.0), false);
+    scaled.drop_plain_port_frame();
+    assert_eq!(scaled, path);
+
+    let mut reset = path.clone();
+    reset.transform(Affine::rotate(0.5), false);
+    reset.bbox_angle = 0.0;
+    reset.transform(Affine::rotate(-0.5), false);
+    assert_ne!(reset.bbox_angle, 0.0, "a box reset while the path was turned turns with it");
+    let frame = reset.extras().port_frame;
+    assert!(frame.is_some(), "the frame says where the path's sides are");
+    reset.drop_plain_port_frame();
+    assert_eq!(reset.extras().port_frame, frame, "a plain frame under a turned box stays");
+}
+
 /// A copy of a node is equal to it until any one field changes, and copies that share their
 /// children are compared without reading the children.
 #[test]

@@ -132,8 +132,9 @@ impl VectorcraftApp {
             clipboard,
             services,
             host,
-            canvas: CanvasCache {
+            canvas: Box::new(CanvasCache {
                 contour_fallback: false,
+                contour_reduced: false,
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
@@ -255,7 +256,7 @@ impl VectorcraftApp {
                 doc_info: None,
                 map_surfaces: None,
                 palette: None,
-            },
+            }),
             display_profile: Default::default(),
             perf: Perf::default(),
             spans: Default::default(),

@@ -634,6 +634,9 @@ impl Renderer {
         if first.view_sized == 0 && pass.view_sized > 0 {
             self.stats.view_sized = 1;
         }
+        if first.contour_reduced == 0 && pass.contour_reduced > 0 {
+            self.stats.contour_reduced = 1;
+        }
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and
@@ -1146,6 +1149,7 @@ impl Renderer {
             return pixels;
         }
         // All ink and coverage passes share one frame lifetime in `node_pass`.
+        crate::contour::begin_frame();
         let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None }, display);
         if inks {
             return pixels;

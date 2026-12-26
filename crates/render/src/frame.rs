@@ -200,7 +200,8 @@ pub(crate) struct TypeEdgeEntry {
     /// The pattern tiles in these pixels.
     pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
-    pub(crate) contour_fallbacks: usize,
+    /// The contour gradients that each reuse of these pixels counts again.
+    pub(crate) contours: crate::contour::ContourCounts,
     /// How many Rasterize band fallbacks each reuse of these pixels reports.
     pub(crate) rasterize_band_fallbacks: u64,
     /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
@@ -222,6 +223,10 @@ pub struct FrameStats {
     /// Contour gradients drawn with their first stop when rasterization could not proceed.
     /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,
+    /// Contour gradients drawn at a lower resolution than the view's to fit the cell or work limit.
+    /// Thin parts may be missing. A frame that draws them from a kept raster counts them too.
+    /// A draft ([`Self::drafted`]) does not add to this count.
+    pub contour_reduced: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
     /// and placed documents measure with symbol boxes of their own, which are not counted.
@@ -230,7 +235,8 @@ pub struct FrameStats {
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
     /// drew at a drag's lower resolution ([`Self::previewed`]) or as a draft ([`Self::drafted`]).
     pub moved: usize,
-    /// The large contour gradients the frame sampled with fewer cells than the view has pixels
+    /// The contour gradients the frame sampled with fewer cells during an interaction, or drew
+    /// with their first stop when sampling exceeded the draft work limit
     /// ([`RenderOptions::interacting`]). [`Self::moved`] counts them too, so no raster made over
     /// one is kept for a still frame.
     pub drafted: usize,
@@ -257,7 +263,8 @@ pub struct FrameStats {
     /// counted.
     pub type_edges: usize,
     /// The art of 3D effects (Revolve, Extrude & Bevel, Inflate, Rotate) this renderer made for the
-    /// objects it draws or measures itself (`Renderer::bounds_of`) since its last frame
+    /// objects it draws or measures itself (`Renderer::bounds_of`), and for the members of the groups
+    /// and layers it evaluated, whose effects reshape that art, since its last frame
     /// began: none it found kept, and none made by measures without a renderer (the free bounds
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.

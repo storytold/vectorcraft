@@ -1217,7 +1217,8 @@ pub(crate) struct PixelEntry {
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
-    pub(super) contour_fallbacks: usize,
+    /// The contour gradients in the content, which each draw of this raster counts again.
+    pub(super) contours: crate::contour::ContourCounts,
     pub(crate) stamp: u64,
 }
 

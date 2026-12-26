@@ -61,7 +61,7 @@ pub(crate) const FREEFORM_BUDGET: usize = 32 << 20;
 pub(crate) const DITHER_BUDGET: usize = 64 << 20;
 /// Contour gradient pictures, per thread (`contour::art`): a picture is at most 4096² pixels, 64 MiB.
 /// The budget is a 32nd of the installed memory, within what two and four of the largest pictures
-/// take with their fields. All documents share it, and a picture goes when newer ones need its room.
+/// take with their fields. All documents share it, and pictures from earlier frames make room.
 pub(crate) fn contour_budget() -> usize {
     let share = crate::installed_memory().map_or(0, |memory| memory / 32);
     usize::try_from(share).unwrap_or(usize::MAX).clamp(160 << 20, 288 << 20)

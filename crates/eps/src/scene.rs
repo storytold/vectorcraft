@@ -2481,8 +2481,9 @@ impl<'a> Scene<'a> {
 
     /// Draw contour gradient `g` on `path` as an image of at most `max_side` cells a side. When it is
     /// not drawn, the caller takes back what was written. The error then holds the most cells a side
-    /// that a coarser image may have, or `None` when no image can be drawn. `finest` is the image of
-    /// the first attempt: a later one that loses a part of it is not drawn.
+    /// that a coarser image may have, or `None` when no image can be drawn. The first attempt draws an
+    /// image without the limit of `max_side` when that limit loses a part of the paint, and leaves its
+    /// finest image in `finest`: a later attempt that loses a part of it is not drawn.
     fn contour_image(
         &mut self,
         g: &GradientPaint,
@@ -2497,8 +2498,8 @@ impl<'a> Scene<'a> {
         }
         let scale = self.doc.raster_effects_ppi / 72.0 * max_stretch(self.placed);
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-        let sampled = |channels: &dyn Fn(&Color) -> [f32; 3]| {
-            ContourRaster::within(&shown, path, rule == FillRule::EvenOdd, scale, true, max_side, channels).map_err(|_| None::<f64>)
+        let sampled = |side: f64, channels: &dyn Fn(&Color) -> [f32; 3]| {
+            ContourRaster::within(&shown, path, rule == FillRule::EvenOdd, scale, true, side, channels).map_err(|_| None::<f64>)
         };
         // On a page that the output device separates, the samples are inks: cyan, magenta and
         // yellow here, black in a raster of its own.
@@ -2508,29 +2509,54 @@ impl<'a> Scene<'a> {
             let [c, m, y, _] = inks(c);
             [c, m, y]
         };
-        let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
+        let (in_rip, inked_only) = (self.in_rip, self.plate && overprint);
+        // The cells without ink are clear before images are compared, so ink that falls between
+        // larger cells counts as lost.
+        let picture = |side: f64| {
+            let mut raster = sampled(side, if in_rip { &cmy } else { &Color::to_rgb })?;
+            if let Some(raster) = raster.as_mut().filter(|_| inked_only) {
+                for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
+                    let alpha = u16::from(*a);
+                    let clear = |v| (255 - u16::from(v)) * alpha < 128;
+                    if clear(*r) && clear(*g) && clear(*b) {
+                        *a = 0;
+                    }
+                }
+            }
+            Ok::<_, Option<f64>>(raster)
+        };
+        let is_clear = |raster: &ContourRaster| raster.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+        let mut side = max_side;
+        let Some(mut raster) = picture(side)? else {
             return Ok(());
         };
+        if let Some(finest) = finest.as_ref() {
+            if !raster.keeps_parts_of(finest, 1) {
+                return Err(None);
+            }
+        } else if raster.is_reduced && side < ContourRaster::MAX_SIDE {
+            // The page's limit can make the cells of the first image larger. When they step over a
+            // part of the paint, or over all of it, the image without that limit is drawn.
+            let cells = |raster: &ContourRaster| u32::from(raster.width) * u32::from(raster.height);
+            match picture(ContourRaster::MAX_SIDE) {
+                Ok(Some(full)) if cells(&full) > cells(&raster) => {
+                    if is_clear(&raster) || !raster.keeps_parts_of(&full, 1) {
+                        (raster, side) = (full, ContourRaster::MAX_SIDE);
+                    } else {
+                        *finest = Some(full);
+                    }
+                }
+                // Nothing tells whether the clear image missed the paint.
+                Err(error) if is_clear(&raster) => return Err(error),
+                _ => {}
+            }
+        }
         if raster.is_reduced {
             self.warn(ContourRaster::REDUCED_WARNING);
         }
         let coarser = raster.coarser_side();
-        if self.plate && overprint {
-            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(*a);
-                let clear = |v| (255 - u16::from(v)) * alpha < 128;
-                if clear(*r) && clear(*g) && clear(*b) {
-                    *a = 0;
-                }
-            }
-        }
-        // Compared after the cells without ink are clear, so ink that falls between larger cells
-        // counts as lost.
-        if finest.as_ref().is_some_and(|finest| !raster.keeps_parts_of(finest, 1)) {
-            return Err(None);
-        }
         // A fully clear image is a successful render with no placement.
-        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+        if is_clear(&raster) {
             return Ok(());
         }
         let b = raster.bounds;
@@ -2540,7 +2566,7 @@ impl<'a> Scene<'a> {
         }
         let (width, height) = (raster.width.into(), raster.height.into());
         let image = if self.in_rip {
-            let black = sampled(&|c| [inks(c)[3]; 3])?.ok_or(None::<f64>)?;
+            let black = sampled(side, &|c| [inks(c)[3]; 3])?.ok_or(None::<f64>)?;
             let cells = raster.rgba.as_chunks::<4>().0.iter().zip(black.rgba.as_chunks::<4>().0);
             let samples: Vec<u8> = cells.flat_map(|([c, m, y, a], [k, ..])| [*c, *m, *y, *k, *a]).collect();
             self.encode_inks(&samples, width, height)

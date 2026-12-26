@@ -1096,11 +1096,13 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let contours = super::rasterfx::contour_counts();
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();
     let (flat, notes) = super::rasterfx::flatten_raster_effects_noting(warning_art);
     let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = [contours, super::rasterfx::contour_counts()];
     let doc = flat.as_ref().unwrap_or(warning_art);
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
@@ -1140,6 +1142,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
+        note_printed_contours(warning_art, &printed_areas, contours, bitmap, &mut warnings);
         super::rasterfx::note_group_effects(effects_left_out, &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1223,6 +1226,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(transparency_warning);
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
+    note_printed_contours(warning_art, &areas, contours, bitmap, &mut warnings);
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1277,11 +1281,36 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
     if areas.is_empty() {
         return None;
     }
-    // Vector pages write objects within 1 pt of their area.
-    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
     let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
-        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown);
+        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown_areas(areas, bitmap));
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
+}
+
+/// The areas whose objects print: vector pages write objects within 1 pt of theirs.
+fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
+    if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) }
+}
+
+/// Add to `warnings` those for contour gradients that a print job draws into images with their first
+/// stop or at a lower resolution. As with [`printed_band_warning`], the gradients drawn while the
+/// raster effects of all of `art` are prepared, from the first of `counts` to the second, count
+/// only when the art over the printed `areas` draws them too.
+fn note_printed_contours(art: &Document, areas: &[Rect], counts: [(usize, usize); 2], bitmap: bool, warnings: &mut Vec<String>) {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return;
+    }
+    let [before, prepared] = counts;
+    let mut found: Vec<_> = super::rasterfx::contour_warnings(prepared).collect();
+    if prepared != before {
+        let hidden = super::fileio::HiddenArtwork::Omitted;
+        found.extend(super::fileio::contour_warnings_over(art, &shown_areas(areas, bitmap), hidden, super::rasterfx::flatten_raster_effects));
+    }
+    for warning in found {
+        if !warnings.iter().any(|w| w == warning) {
+            warnings.push(warning.to_owned());
+        }
+    }
 }
 
 #[cfg(test)]
