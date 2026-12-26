@@ -1419,6 +1419,16 @@ fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<Gradient
     Ok(GradientEditSetup { for_tool, replay_params, item, stroke, replay_targets })
 }
 
+/// How the gradient lies on a stroke (the panel's Stroke buttons), when `p` gives it.
+fn stroke_mode_param(p: &Value, stroke: bool, cmd: &str) -> Result<Option<StrokeGradientMode>> {
+    let Some(mode) = str_param(p, "strokeMode") else { return Ok(None) };
+    if !stroke {
+        return Err(bad(cmd, "`strokeMode` applies to strokes (stroke: true)"));
+    }
+    let parsed = StrokeGradientMode::parse(mode).ok_or_else(|| bad(cmd, format!("strokeMode must be within|along|across, got {mode}")))?;
+    Ok(Some(parsed))
+}
+
 /// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
 /// new paint to it. A stop-only edit leaves rows without a gradient unchanged.
 fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1450,12 +1460,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`aspect` needs objects to place the gradient on: give ids or select objects"));
     }
     let ids = super::appearance::drop_design_art_rows(s, ids, item, !stroke, C)?;
-    // How the gradient lies on a stroke (the panel's Stroke buttons).
-    let mode = match str_param(p, "strokeMode") {
-        None => None,
-        Some(_) if !stroke => return Err(bad(C, "`strokeMode` applies to strokes (stroke: true)")),
-        Some(m) => Some(StrokeGradientMode::parse(m).ok_or_else(|| bad(C, format!("strokeMode must be within|along|across, got {m}")))?),
-    };
+    let mode = stroke_mode_param(p, stroke, C)?;
     if p.get("dither").and_then(Value::as_bool).is_some() && stroke {
         return Err(bad(C, "`dither` applies to gradient fills (stroke: false)"));
     }
