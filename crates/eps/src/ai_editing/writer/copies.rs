@@ -571,9 +571,11 @@ impl Writer<'_> {
     /// copy of symbol, brush or pattern art counts its name toward [`MAX_COPIED_NAMES`], in art that is
     /// taken out again too, because its id is kept. Elsewhere, a definition included, a name is written
     /// as often as objects of the document have it ([`Self::own_names`]) and counts after that: the
-    /// copies that effects, repeats and blends make have the names of the document's objects. An object
-    /// whose name doesn't fit is written without it, with a warning, and doesn't count as left out.
-    /// A synthetic layer's name is resolved without using any room.
+    /// copies that effects and repeats make have the names of the document's objects, and so do the
+    /// objects inside a step of a blend that copies the nearer key. (The step itself has no name, nor
+    /// has an object interpolated between two keys.) An object whose name doesn't fit is written
+    /// without it, with a warning, and doesn't count as left out. A synthetic layer's name is resolved
+    /// without using any room.
     pub(super) fn name_in_room<'n>(&mut self, name: &'n str, synthetic: bool) -> Option<Cow<'n, str>> {
         let long = self.short_names.get(name).cloned();
         let whole = long.as_deref().unwrap_or(name);

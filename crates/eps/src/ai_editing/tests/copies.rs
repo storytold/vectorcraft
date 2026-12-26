@@ -1497,14 +1497,13 @@ fn the_stops_of_gradients_in_copies_of_an_effect_count() {
 }
 
 /// A document with a group of one square named `name`, and copies of the group that an effect, a
-/// Repeater or a blend makes, by `kind`. A blend has such a group for each of its two keys.
+/// Repeater or a blend makes, by `kind`. The blend's other key is a clipping group that shows such a
+/// square: the two don't pair, so each of the 3 steps is a copy of the nearer key, in which the square
+/// keeps its name. A step between keys that pair is interpolated and has no names.
 fn named_copies(kind: &str, name: &str) -> Document {
     let mut doc = Document::new(400.0, 300.0);
-    let named_group = |doc: &mut Document, x: f64| {
-        let leaf = square(doc, Rect::new(x, 10.0, x + 20.0, 30.0), Color::BLACK);
-        group(doc, vec![named(leaf, name)], false)
-    };
-    let art = named_group(&mut doc, 10.0);
+    let leaf = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    let art = group(&mut doc, vec![named(leaf, name)], false);
     let n = match kind {
         "effect" => copied(art),
         "repeater" => {
@@ -1512,7 +1511,9 @@ fn named_copies(kind: &str, name: &str) -> Document {
             distorted_repeater(&mut doc, art, boundary)
         }
         "blend" => {
-            let last = named_group(&mut doc, 300.0);
+            let place = Rect::new(300.0, 10.0, 320.0, 30.0);
+            let (region, leaf) = (square(&mut doc, place, Color::BLACK), square(&mut doc, place, Color::BLACK));
+            let last = group(&mut doc, vec![region, named(leaf, name)], true);
             let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
             let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ease, ..Default::default() };
             blend_of(&mut doc, vec![Arc::new(art), Arc::new(last)], spec)
@@ -1523,10 +1524,11 @@ fn named_copies(kind: &str, name: &str) -> Document {
     doc
 }
 
-/// The names of the copies that effects, Repeaters and blends make count toward the limit on the names
-/// of copies, and those of the document's own objects don't. With room for just the names of the
-/// copies all are written, with room for one byte less one copy goes without its name, with the
-/// warning, and without room only the document's own objects keep theirs.
+/// The names in the copies that effects and Repeaters make, and in the steps of a blend that copy a
+/// key, count toward the limit on the names of copies, and those of the document's own objects don't.
+/// With room for just the names of the copies all are written, with room for one byte less one copy
+/// goes without its name, with the warning, and without room only the document's own objects keep
+/// theirs.
 #[test]
 fn names_of_copies_made_by_effects_repeaters_and_blends_stay_within_their_limit() {
     // GUARDS: these copies were written with their whole names as the document's own, without a limit.
