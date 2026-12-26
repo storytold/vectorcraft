@@ -874,6 +874,125 @@ fn painted_clipping_gradients_give_raster_warnings() {
     }
 }
 
+/// Art at 0% opacity over bare paper gives no flattening warning and no image, in EPS and in a
+/// PostScript job, also when it is an image, a gradient mesh, a pattern fill or has a drop shadow, or
+/// when the preset rasterizes everything. At 50% opacity it gives the warning.
+#[test]
+fn clear_art_over_bare_paper_is_not_flattened_into_an_image() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in ["image", "mesh", "pattern", "shadow", "rectangle"] {
+        let mut s = session(400.0, 200.0, 1);
+        let mut square = |x: u32| {
+            let id = s.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"ids": [id], "color": "#20c040"})).unwrap();
+            id
+        };
+        let opaque = square(20);
+        let art = if kind == "image" { place_red(&mut s, &red_png(40, 40, |_| 255), [200.0, 40.0, 40.0, 40.0]) } else { square(200) };
+        match kind {
+            "mesh" => {
+                s.execute("object.mesh.create", &json!({"ids": [art], "rows": 2, "cols": 2})).unwrap();
+            }
+            "pattern" => {
+                s.execute("object.pattern.make", &json!({"ids": [opaque], "name": "Tile", "edit": false})).unwrap();
+                s.execute("paint.setFill", &json!({"ids": [art], "swatch": "Tile"})).unwrap();
+            }
+            "shadow" => {
+                s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [art]})).unwrap();
+            }
+            _ => {}
+        }
+        for opacity in [0, 50] {
+            s.execute("transparency.set", &json!({"ids": [art], "opacity": opacity})).unwrap();
+            for flattener in [json!({}), json!({"balance": 0, "clipComplexRegions": false}), json!({"balance": 0, "clipComplexRegions": true})] {
+                let (_, code, w) = flat_eps_with(&mut s, "medium", json!({ "flattener": flattener }));
+                assert_eq!(image_notes(&w).0, opacity > 0, "EPS, {kind} at {opacity}%, {flattener}: {w:?}");
+                assert!(opacity > 0 || !code.contains("/ImageType"), "EPS, {kind} at {opacity}%, {flattener}: {code}");
+            }
+            let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
+            assert_eq!(image_notes(&warnings(&printed)).0, opacity > 0, "PostScript, {kind} at {opacity}%: {}", printed["warnings"]);
+        }
+    }
+}
+
+/// An image at 0% opacity in a knockout group erases the art under it: the file shows paper there.
+#[test]
+fn a_clear_image_in_a_knockout_group_erases_the_art_under_it() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let under = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [under], "color": "#ffdd00"})).unwrap();
+    let image = place_red(&mut s, &red_png(120, 60, |_| 255), [40.0, 40.0, 120.0, 60.0]);
+    s.execute("transparency.set", &json!({"ids": [image], "opacity": 0})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [under, image]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let (bytes, _, w) = flat_eps(&mut s, "medium");
+    assert!(image_notes(&w).0, "{w:?}");
+    let back = vectorcraft_eps::import_with(&bytes, false).unwrap().document;
+    let page = craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0);
+    let drawn = vectorcraft_render::Renderer::new().render_region(&back, page, 1.0, true);
+    // The rectangle has no blue, and paper has all of it.
+    let (inside, beside) = (drawn.pixel(100, 70), drawn.pixel(190, 120));
+    assert!(inside[2] > 250, "paper under the image: {inside:?}");
+    assert!(beside[2] < 40, "the rectangle beside it: {beside:?}");
+}
+
+/// A file without transparency says that transparency is flattened when see-through art became opaque,
+/// not when the only see-through art is a layer at 0% opacity, also when strokes are outlined.
+#[test]
+fn a_clear_layer_gives_no_flattening_warning_in_eps_and_pdf13() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (format, outlined) in [("eps", false), ("eps", true), ("pdf", false), ("pdf", true)] {
+        let mut s = session(200.0, 100.0, 1);
+        let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [r["id"]], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [r["id"]], "weight": 4})).unwrap();
+        for (x, object, layer, expected) in [(80.0, 1.0, 0.0, 0), (140.0, 0.5, 1.0, 1)] {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 10.0, x + 40.0, 50.0));
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            let look = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+            let mut art = vectorcraft_doc::Node::path(doc.alloc_id(), path, look);
+            art.opacity = object;
+            let mut above = vectorcraft_doc::Node::layer(doc.alloc_id(), "Above", vectorcraft_doc::LayerColor::Preset(1));
+            above.opacity = layer;
+            above.children_mut().unwrap().push(std::sync::Arc::new(art));
+            doc.layers.push(std::sync::Arc::new(above));
+            let mut options = json!({"thumbnails": false, "flattener": {"strokesToOutlines": outlined}});
+            if format == "eps" {
+                options["previewFormat"] = json!("none");
+            } else {
+                options["compatibility"] = json!("1.3");
+                options["preserveEditing"] = json!(false);
+            }
+            let result = s.execute(if format == "eps" { "document.exportEps" } else { "document.exportPdf" }, &options).unwrap();
+            let found = warnings(&result);
+            let flattened = found.iter().filter(|w| w.starts_with("transparency is flattened")).count();
+            assert_eq!(flattened, expected, "{format}, strokes outlined {outlined}, layer opacity {layer}: {found:?}");
+        }
+    }
+}
+
+/// See-through art gives the flattening warning only in a file of its artboard.
+#[test]
+fn flattening_warnings_follow_the_exported_artboards_in_eps_and_pdf13() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(200.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    let r = s.execute("shape.rectangle", &json!({"x": second.x0 + 10.0, "y": second.y0 + 10.0, "width": 40, "height": 40})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [r["id"]], "opacity": 50})).unwrap();
+    for (board, expected) in [(0, 0), (1, 1)] {
+        let eps = json!({"artboards": [board], "previewFormat": "none", "thumbnails": false});
+        let pdf = json!({"artboards": [board], "compatibility": "1.3", "preserveEditing": false, "thumbnails": false});
+        for (command, options) in [("document.exportEps", eps), ("document.exportPdf", pdf)] {
+            let found = warnings(&s.execute(command, &options).unwrap());
+            let flattened = found.iter().filter(|w| w.starts_with("transparency is flattened")).count();
+            assert_eq!(flattened, expected, "{command}, artboard {board}: {found:?}");
+        }
+    }
+}
+
 /// A gradient stroke's empty interior does not contribute to an exported page.
 #[test]
 fn painted_clip_gradient_warnings_follow_the_stroke_footprint() {

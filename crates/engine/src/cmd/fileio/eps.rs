@@ -456,15 +456,15 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         &shown,
         super::export::HiddenArtwork::Omitted,
         || flatten_expanded_noting_in(source, &set.flatten, &regions),
-        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
     let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
-    // See-through images over bare paper are not flattened.
-    if transparent && (flat_notes.flattened || (shows_transparency && (flat.is_some() || expanded.is_some()))) {
+    // See-through images over bare paper are not flattened, and neither is art that draws nothing.
+    if transparent && flat_notes.flattened_on_pages {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }
     if flat_notes.gradients {

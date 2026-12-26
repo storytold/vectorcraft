@@ -24,13 +24,15 @@ use vectorcraft_text::FontDb;
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{FlattenOptions, brush_art_shows_transparency, placed_art_shows_transparency, symbol_art_shows_transparency};
+use super::flatten::FlattenOptions;
 use super::fonts::PrintedImage;
 use super::printadvanced::JobFormat;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, u64_req};
 
 const SETUP: &str = "print.setup";
 const PPD: &str = "print.ppd";
+/// The warning of a PostScript job whose transparent art was flattened.
+const TRANSPARENCY_FLATTENED: &str = "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -1110,7 +1112,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let job_format = if postscript { JobFormat::PostScript(level) } else { JobFormat::Pdf(colors) };
     let prepared = super::printadvanced::prepare_noting(PRINT, doc, &set, &flattener_presets, rich_black, job_format, &mut prepared_notes)?;
-    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, images_flattened } = prepared_notes;
+    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, transparency_flattened } = prepared_notes;
     // The type is read before raster effects and Print as Bitmap turn it into images.
     if !postscript {
         let printed = prepared.as_ref().unwrap_or(doc);
@@ -1163,17 +1165,6 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
     let mut setting_notes = bitmap_notes;
-    let transparency_warning = if !bitmap {
-        let selected = select_print_layers(doc, set.print_layers);
-        let transparent = images_flattened
-            || selected.layers.iter().any(|l| l.shows_transparency())
-            || placed_art_shows_transparency(&selected, &FlattenOptions::default())
-            || symbol_art_shows_transparency(&selected, &FlattenOptions::default())
-            || brush_art_shows_transparency(&selected, &FlattenOptions::default());
-        transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
-    } else {
-        None
-    };
     let flatness = (!set.graphics.auto_flatness).then_some(set.graphics.flatness);
     let fonts = match set.graphics.fonts {
         vectorcraft_pdf::FontDownload::None => PrintFonts::Resident,
@@ -1224,7 +1215,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, false);
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
-    warnings.extend(transparency_warning);
+    warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {

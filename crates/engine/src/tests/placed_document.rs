@@ -1302,8 +1302,9 @@ fn flattening_regression_decorated_placed_transparency_detection() {
                 }
                 if matches!(resource, "opacity" | "opaque") {
                     let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
-                    let warned = printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("transparency is flattened"));
-                    if warned != (resource == "opacity") {
+                    let warned = |text: &str| printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
+                    // The flattener keeps the decorated placement live, so the job writes its art opaque.
+                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (false, resource == "opacity") {
                         missed.push((resource, fill, nested, false, resource == "opacity"));
                     }
                 }

@@ -137,6 +137,127 @@ fn transparency_is_flattened_for_postscript() {
     assert_eq!(dsc(&ps, "Pages"), ["1"]);
 }
 
+/// The opacity, blend mode and opacity mask of a layer at the top of the document are flattened with
+/// its art, and nothing is written opaque.
+#[test]
+fn the_transparency_of_a_top_layer_is_flattened_for_postscript() {
+    use vectorcraft_doc::{LayerColor, Node, OpacityMask};
+    let warned = |v: &Value, text: &str| v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
+    for (kind, flattened) in [("opacity", true), ("blend", true), ("mask", true), ("none", false)] {
+        let mut s = session(1);
+        s.execute("shape.rectangle", &json!({"x": 40, "y": 30, "width": 100, "height": 50})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut above = Node::layer(doc.alloc_id(), "Above", LayerColor::Preset(1));
+        let art = std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().pop().unwrap();
+        match kind {
+            "opacity" => above.opacity = 0.5,
+            "blend" => above.blend = vectorcraft_color::BlendMode::Multiply,
+            "mask" => above.extras_mut().mask = Some(Box::new(OpacityMask::new(doc.reid(&art), true))),
+            _ => {}
+        }
+        above.children_mut().unwrap().push(art);
+        doc.layers.push(std::sync::Arc::new(above));
+        let (_, v) = print_ps(&mut s, json!({}));
+        assert_eq!(warned(&v, "flattened"), flattened, "{kind}: {v}");
+        assert!(!warned(&v, "opaque: EPS"), "{kind}: {v}");
+    }
+}
+
+/// How many warnings of `v` say that transparency is flattened.
+fn flattening_warnings(v: &Value) -> usize {
+    v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("transparency is flattened")).count()
+}
+
+/// Adds a black rectangle at `x`, `y` with `object` opacity, alone in a new layer at the top of the
+/// document with `layer` opacity.
+fn rectangle_in_layer(s: &mut Session, [x, y]: [f64; 2], object: f32, layer: f32) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node};
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 40.0, y + 30.0));
+    let mut art = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.opacity = object;
+    let mut above = Node::layer(doc.alloc_id(), "Above", LayerColor::Preset(1));
+    above.opacity = layer;
+    above.children_mut().unwrap().push(std::sync::Arc::new(art));
+    doc.layers.push(std::sync::Arc::new(above));
+}
+
+/// Art that draws nothing, a layer or an object at 0% opacity, gives no warning that transparency is
+/// flattened. A half see-through object in another layer gives one.
+#[test]
+fn clear_art_gives_no_flattening_warning_in_postscript() {
+    for (case, object, layer) in [("layer", 1.0, 0.0), ("object", 0.0, 1.0), ("half object in a clear layer", 0.5, 0.0)] {
+        let mut s = session(1);
+        rectangle_in_layer(&mut s, [150.0, 20.0], object, layer);
+        let (_, v) = print_ps(&mut s, json!({}));
+        assert_eq!(flattening_warnings(&v), 0, "{case}: {v}");
+        rectangle_in_layer(&mut s, [150.0, 100.0], 0.5, 1.0);
+        let (_, v) = print_ps(&mut s, json!({}));
+        assert_eq!(flattening_warnings(&v), 1, "{case}, with a half see-through object: {v}");
+    }
+}
+
+/// See-through art gives the flattening warning only in a job that prints its artboard.
+#[test]
+fn see_through_art_off_the_printed_artboards_gives_no_flattening_warning_in_postscript() {
+    let mut s = session(2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    rectangle_in_layer(&mut s, [second.x0 + 50.0, second.y0 + 50.0], 0.5, 1.0);
+    for (range, warnings) in [("1", 0), ("2", 1), ("1-2", 1)] {
+        let (_, v) = print_ps(&mut s, json!({"settings": {"artboards": "range", "range": range}}));
+        assert_eq!(flattening_warnings(&v), warnings, "artboards {range}: {v}");
+    }
+}
+
+/// Flattening removes a gradient mesh at 0% opacity before laying out the print job. Skip Blank
+/// Artboards skips the artboard that held the mesh, and ignoring artboards lays out one sheet for
+/// the remaining art. The job reports one flattening warning after a half-transparent object is added.
+#[test]
+fn the_flattening_warning_follows_the_sheets_laid_out_after_flattening_in_postscript() {
+    for settings in [json!({"skipBlank": true}), json!({"artboards": "ignore"})] {
+        let mut s = session(2);
+        let second = s.doc().unwrap().doc.artboards[1].rect;
+        let rect = s.execute("shape.rectangle", &json!({"x": second.x0 + 50.0, "y": second.y0 + 50.0, "width": 40, "height": 30})).unwrap();
+        let id = rect["id"].as_u64().unwrap();
+        s.execute("object.mesh.create", &json!({"ids": [id], "rows": 2, "cols": 2})).unwrap();
+        s.execute("transparency.set", &json!({"ids": [id], "opacity": 0})).unwrap();
+        for (warnings, added) in [(0, false), (1, true)] {
+            if added {
+                rectangle_in_layer(&mut s, [150.0, 100.0], 0.5, 1.0);
+            }
+            let (_, v) = print_ps(&mut s, json!({ "settings": settings }));
+            assert_eq!(flattening_warnings(&v), warnings, "{settings}: {v}");
+            assert_eq!(v["pages"], 1, "{settings}: {v}");
+        }
+    }
+}
+
+/// A print job says that transparency is flattened when a blend draws a step between hidden keys at half
+/// opacity, and does not when the hidden keys are opaque.
+#[test]
+fn a_step_between_hidden_see_through_keys_is_flattened_for_postscript() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Node, NodeKind};
+    for (opacity, flattened) in [(0.5, true), (1.0, false)] {
+        let mut s = session(1);
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 20, "height": 20})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 80, "y": 30, "width": 20, "height": 20})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let id = doc.alloc_id();
+        let members = std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+        let mut keys = members.split_off(members.len() - 2);
+        for key in &mut keys {
+            let key = std::sync::Arc::make_mut(key);
+            (key.opacity, key.visible) = (opacity, false);
+        }
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        members.push(std::sync::Arc::new(Node::new(id, NodeKind::Blend { children: keys, spec })));
+        let (_, v) = print_ps(&mut s, json!({}));
+        let warned = v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("transparency is flattened"));
+        assert_eq!(warned, flattened, "opacity {opacity}: {v}");
+    }
+}
+
 /// A rectangle with an opacity mask made of a smaller gray rectangle, on the first artboard.
 fn masked_rectangle(s: &mut Session) -> Vec<u64> {
     let id = |v: Value| v["id"].as_u64().unwrap();

@@ -806,7 +806,7 @@ fn encode_carrying_at(
         &shown,
         hidden,
         || write_pages(cmd, &art, &opts, p, &regions),
-        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
+        |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), false))),
         |art| {
             let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
             // As in write_pages, crop the art to the exact page areas before preparing raster effects.
@@ -835,7 +835,7 @@ fn encode_carrying_at(
     vectorcraft_doc::cancel::check()?;
     // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
     let undecoded = flat_notes.undecoded.then_some(super::super::rasterfx::UNDECODED);
-    if let Some(o) = flattened {
+    if let Some(o) = flattened.filter(|_| flat_notes.flattened_on_pages) {
         let kind = if set.standard.flattens() { set.standard.label() } else { set.compatibility.label() };
         let line_ppi = o.line_art_ppi.round() as u32;
         let grad_ppi = o.gradient_ppi.round() as u32;
