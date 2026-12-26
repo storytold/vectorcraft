@@ -383,7 +383,7 @@ impl Session {
             return Err(EngineError::PluginBusy);
         }
         // A step of a batch a script runs is held to the same rule as the script's own commands.
-        if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
+        if self.script_in_run && crate::script::refused_call(id, params) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
@@ -544,6 +544,7 @@ impl Session {
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
+            self.weight_given_back = None;
             // A frontend can set the paints between commands.
             self.settle_new_art_patterns(false);
             self.batch_stash = None;
@@ -716,6 +717,18 @@ impl Session {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
         }
+    }
+
+    /// Whether a command can take a value from the preferences and note it for a replay ([`Session::note_journal`]):
+    /// not in a replay, nor in a command that a running filter plug-in calls, whose notes are not kept.
+    pub(crate) fn notes_preferences(&self) -> bool {
+        !self.replaying() && self.keeps_notes()
+    }
+
+    /// Whether a journal entry or a batch step keeps what the running command notes ([`Session::note_journal`]). It
+    /// keeps nothing from a command that a running filter plug-in calls, live or in a replay.
+    pub(crate) fn keeps_notes(&self) -> bool {
+        self.depth == 0 || self.depth == self.note_depth
     }
 
     /// Journal the running query command when it is the top-level command: it changed the

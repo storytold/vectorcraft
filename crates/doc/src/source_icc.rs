@@ -59,18 +59,31 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    note_inks(&active, own.is_some(), false);
+    own.map_or(active, Arc::new)
+}
+
+/// Notes, for [`watch_inks_and_previews`], that a CMYK image's inks were converted to the colors shown
+/// with the active settings, through the profile its file embeds with `own`.
+pub fn note_ink_preview(own: bool) {
+    note_inks(&vectorcraft_color::cms::active(), own, true);
+}
+
+/// Notes the settings `active` for the read watched on this thread, a `preview` only when it counts them.
+fn note_inks(active: &Arc<Cms>, own: bool, preview: bool) {
     WATCHED.with(|watched| {
         // One read can turn the inks of several files into RGB, each through a space of its own.
-        if let Some(noted) = watched.borrow_mut().as_mut() {
+        if let Some((previews, noted)) = watched.borrow_mut().as_mut()
+            && (!preview || *previews)
+        {
             let noted = noted.get_or_insert_default();
-            if own.is_some() {
+            if own {
                 noted.own_bpc.get_or_insert(active.settings().bpc);
             } else {
-                noted.settings.get_or_insert_with(|| Arc::clone(&active));
+                noted.settings.get_or_insert_with(|| Arc::clone(active));
             }
         }
     });
-    own.map_or(active, Arc::new)
 }
 
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
@@ -91,25 +104,36 @@ impl InkSource {
     }
 }
 
+/// Whether previews count, and the settings noted so far.
+type Watched = Option<(bool, Option<InkSource>)>;
+
 std::thread_local! {
-    /// What [`watch_inks`] noted so far on this thread. `None` outside it.
-    static WATCHED: RefCell<Option<Option<InkSource>>> = const { RefCell::new(None) };
+    static WATCHED: RefCell<Watched> = const { RefCell::new(None) };
 }
 
 /// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
 /// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
 /// of a file, both are noted.
 pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    watch(false, read)
+}
+
+/// Like [`watch_inks`], with the settings used for linked image previews also counted.
+pub fn watch_inks_and_previews<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
+    watch(true, read)
+}
+
+fn watch<R>(previews: bool, read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     /// Puts back what was noted around this call, when it returns or unwinds.
-    struct Restore(Option<Option<InkSource>>);
+    struct Restore(Watched);
     impl Drop for Restore {
         fn drop(&mut self) {
             WATCHED.with(|watched| *watched.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(WATCHED.with(|watched| watched.borrow_mut().replace(None)));
+    let _restore = Restore(WATCHED.with(|watched| watched.borrow_mut().replace((previews, None))));
     let r = read();
-    let noted = WATCHED.with(|watched| watched.borrow_mut().take()).flatten();
+    let noted = WATCHED.with(|watched| watched.borrow_mut().take()).and_then(|(_, noted)| noted);
     (r, noted)
 }
 
@@ -246,6 +270,11 @@ pub fn rgba16_in_srgb(rgba: &mut [[u16; 4]], p: &IccProfile, gray: bool, scratch
     scratch.convert(rgba.as_flattened_mut(), [n, 4, 3], p, 65_535.0, |v| v.round() as u16)
 }
 
+/// The mean of the sRGB channels, used to keep a converted gray sample neutral.
+pub fn neutral_srgb(rgb: &[f32; 3]) -> f32 {
+    rgb.iter().sum::<f32>() / 3.0
+}
+
 /// Convert the first `n` samples (1: gray, 3: RGB) of each pixel of `samples`, `stride` samples a
 /// pixel, from ICC profile `p` to sRGB with the relative colorimetric intent, a run of pixels at a
 /// time. The sRGB values go into the first `out` samples of each pixel: a gray pixel takes the mean
@@ -290,7 +319,7 @@ impl Scratch {
             let rgb = self.dst.get_mut(..self.src.len() / n * 3)?;
             p.to_srgb_pixels(&self.src, rgb, Intent::RelativeColorimetric)?;
             for (px, rgb) in run.chunks_exact_mut(stride).zip(rgb.as_chunks::<3>().0) {
-                let gray = rgb.iter().sum::<f32>() / 3.0;
+                let gray = neutral_srgb(rgb);
                 for (i, v) in px.iter_mut().take(out).enumerate() {
                     let c = if n == 1 { gray } else { rgb.get(i).copied().unwrap_or(gray) };
                     *v = back(c.clamp(0.0, 1.0) * max);
