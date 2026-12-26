@@ -1607,6 +1607,58 @@ fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<Gradient
     Ok(GradientEditSetup { for_tool, replay_params, item, stroke, replay_targets })
 }
 
+/// `default_paint`, the paint for new art, after the gradient edit `p`. With art `selected`, params that only its
+/// gradients take leave the default as it is. `mode` is the stroke mode `p` gives.
+fn edited_default(
+    p: &Value,
+    default_paint: Paint,
+    selected: bool,
+    mode: Option<StrokeGradientMode>,
+    stored: &StopColors,
+    model: Option<&super::paint::StoreIn>,
+) -> Parsed<Paint> {
+    // A negative aspect for selected conic gradients gives a default of another kind its size.
+    let default_kind = str_param(p, "kind").and_then(GradientKind::parse).or(match &default_paint {
+        Paint::Gradient(g) => Some(g.gradient.kind),
+        _ => None,
+    });
+    let for_default = match p.get("aspect").and_then(Value::as_f64) {
+        Some(a) if a < 0.0 && selected && default_kind != Some(GradientKind::Conic) => {
+            let mut q = p.clone();
+            q["aspect"] = json!(-a);
+            std::borrow::Cow::Owned(q)
+        }
+        _ => std::borrow::Cow::Borrowed(p),
+    };
+    // A spread for selected gradients leaves a freeform default (which has no ends) as it is.
+    let spreads = matches!(spread_param(p), Ok(Some(sp)) if !sp.is_pad());
+    let for_default = match for_default {
+        q if spreads && selected && default_kind == Some(GradientKind::Freeform) => {
+            let mut q = q.into_owned();
+            if let Some(o) = q.as_object_mut() {
+                o.remove("spread");
+            }
+            std::borrow::Cow::Owned(q)
+        }
+        q => q,
+    };
+    // Distance and direction can target contour art without introducing a contour drawing default, and the
+    // Draw mode can target freeform art without introducing a freeform one.
+    let contour_default = default_kind == Some(GradientKind::Contour);
+    let incompatible_default = selected
+        && p.get("kind").is_none()
+        && ((!contour_default && p.get("contour").is_some())
+            || (default_kind != Some(GradientKind::Freeform) && p.get("mode").is_some())
+            || (contour_default
+                && (spreads
+                    || ["angle", "aspect", "start", "end", "focal", "freeform"].iter().any(|key| p.get(*key).is_some())
+                    || mode.is_some_and(|m| m != StrokeGradientMode::Within))));
+    if incompatible_default {
+        return Ok(default_paint);
+    }
+    apply_gradient_edit_in_model(&default_paint, &with_stored_stops(&for_default, &default_paint, stored), None, &|_| true, model, false)
+}
+
 /// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
 /// new paint to it. Characters selected with the Type tool take the edit instead of the whole type
 /// object. A stop-only edit leaves rows without a gradient unchanged.
@@ -1695,55 +1747,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Validate against the defaults first so bad params fail without touching the document.
     let default_paint = if stroke { s.paint.stroke.clone() } else { s.paint.fill.clone() };
-    // A negative aspect for selected conic gradients gives a default of another kind its size.
-    let default_kind = str_param(p, "kind").and_then(GradientKind::parse).or(match &default_paint {
-        Paint::Gradient(g) => Some(g.gradient.kind),
-        _ => None,
-    });
-    let for_default = match p.get("aspect").and_then(Value::as_f64) {
-        Some(a) if a < 0.0 && selected && default_kind != Some(GradientKind::Conic) => {
-            let mut q = p.clone();
-            q["aspect"] = json!(-a);
-            std::borrow::Cow::Owned(q)
-        }
-        _ => std::borrow::Cow::Borrowed(p),
-    };
-    // A spread for selected gradients leaves a freeform default (which has no ends) as it is.
-    let spreads = matches!(spread_param(p), Ok(Some(sp)) if !sp.is_pad());
-    let for_default = match for_default {
-        q if spreads && selected && default_kind == Some(GradientKind::Freeform) => {
-            let mut q = q.into_owned();
-            if let Some(o) = q.as_object_mut() {
-                o.remove("spread");
-            }
-            std::borrow::Cow::Owned(q)
-        }
-        q => q,
-    };
-    // Distance and direction can target contour art without introducing a contour drawing default, and the
-    // Draw mode can target freeform art without introducing a freeform one.
-    let contour_default = default_kind == Some(GradientKind::Contour);
-    let incompatible_default = selected
-        && p.get("kind").is_none()
-        && ((!contour_default && p.get("contour").is_some())
-            || (default_kind != Some(GradientKind::Freeform) && p.get("mode").is_some())
-            || (contour_default
-                && (spreads
-                    || ["angle", "aspect", "start", "end", "focal", "freeform"].iter().any(|key| p.get(*key).is_some())
-                    || mode.is_some_and(|m| m != StrokeGradientMode::Within))));
-    let new_default = if incompatible_default {
-        default_paint
-    } else {
-        apply_gradient_edit_in_model(
-            &default_paint,
-            &with_stored_stops(&for_default, &default_paint, &stored),
-            None,
-            &|_| true,
-            model.as_ref(),
-            false,
-        )
-        .map_err(|e| bad(C, e))?
-    };
+    let new_default = edited_default(p, default_paint, selected, mode, &stored, model.as_ref()).map_err(|e| bad(C, e))?;
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
         let shapes: std::collections::BTreeMap<_, _> =
