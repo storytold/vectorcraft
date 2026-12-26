@@ -871,7 +871,7 @@ impl<'a> Writer<'a> {
         let out = (|| {
             s.execute("select.set", &json!({ "ids": [n.id.0] })).ok()?;
             let mut made = 0_u64;
-            let mut paint = |doc: &mut Document, id: NodeId| {
+            let mut paint = |doc: &mut Document, id: vectorcraft_doc::NodeId| {
                 let left = self.symbols.left();
                 let out = paint_groups_in(doc, id, &mut self.symbols);
                 made = made.saturating_add(left.saturating_sub(self.symbols.left()));
@@ -1174,7 +1174,7 @@ pub(super) fn paint_groups(n: &mut Node, doc: &Document, symbols: &mut SymbolBud
 
 /// [`paint_groups`] on object `id` of `doc`, for [`expand_painting`]. Fails when `symbols` has no room for
 /// the art of one of its groups.
-fn paint_groups_in(doc: &mut Document, id: NodeId, symbols: &mut SymbolBudget) -> crate::Result<()> {
+fn paint_groups_in(doc: &mut Document, id: vectorcraft_doc::NodeId, symbols: &mut SymbolBudget) -> crate::Result<()> {
     let mut n = doc.node(id).ok_or(EngineError::NoNode(id))?.clone();
     let refusals = symbols.refusals();
     let painted = paint_groups(&mut n, doc, symbols);

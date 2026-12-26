@@ -1866,6 +1866,33 @@ fn groups_that_paint_nested_live_effects_copy_as_images() {
     }
 }
 
+/// Expand for the clipboard goes on past a hidden Repeat with a stroke that its effect can read, also
+/// when the group around the Repeat is what is hidden. It is refused when the Repeat is visible.
+#[test]
+fn clipboard_expansion_goes_on_past_hidden_paint_for_effects() {
+    use crate::cmd::expand::expand_painting;
+    use vectorcraft_doc::RepeatSpec;
+
+    let refused = |repeat_visible: bool, group_visible: bool| {
+        let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0))));
+        repeat.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
+        repeat.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        repeat.visible = repeat_visible;
+        let mut inner = Node::group(NodeId(3), vec![repeat.into()]);
+        inner.visible = group_visible;
+        let root = Node::group(NodeId(6), vec![inner.into(), small_square(4, 0.0).into()]);
+        let mut s = crate::Session::new();
+        s.add_document(Clipboard { nodes: vec![root], ..Default::default() }.to_document(), None);
+        let doc = &s.doc().unwrap().doc;
+        let id = doc.layers[0].children().unwrap()[0].id.0;
+        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+        let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
+        let result = s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint));
+        result.is_err_and(|e| e.to_string().contains("would paint other shapes"))
+    };
+    assert_eq!([refused(true, true), refused(false, true), refused(true, false)], [true, false, false]);
+}
+
 /// The midpoint is a visible painted group with a placed document from the hidden group key.
 #[test]
 fn a_painted_blend_step_with_a_placed_document_copies_as_an_image() {
@@ -2095,6 +2122,31 @@ fn a_sampled_symbol_shows_its_hidden_root_without_filling_nested_symbol_art() {
     assert_eq!(back.nodes.len(), 1);
     assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
     assert_images_show(&back, "sampled symbol with a hidden definition root");
+}
+
+/// The group in the symbol's art paints what the effect of the inner Repeat makes, also when the root of
+/// the art is hidden. A Repeat that samples colors makes groups of the Repeats in the art.
+#[test]
+fn sampled_paint_checks_the_effects_in_symbol_art() {
+    use crate::cmd::expand::paints_around_samples;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    for (offset, visible) in [(true, true), (true, false), (false, true)] {
+        let mut inner = Node::new(NodeId(11), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(10, 0.0).into()], 3, Some(40.0))));
+        if offset {
+            inner.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 5.0 }), visible: true });
+        }
+        let outer = Node::new(NodeId(12), NodeKind::Repeat(RepeatSpec::radial(vec![inner.into()], 3, Some(90.0))));
+        let mut badge = painted_group(20, fill(Paint::solid(Color::BLACK)), vec![outer]);
+        badge.visible = visible;
+        let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let root = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![instance.into()], 3, Some(40.0))));
+        let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
+        let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
+
+        assert_eq!(paints_around_samples(&clip.to_document(), &[NodeId(31)]), offset, "{offset} {visible}");
+    }
 }
 
 /// The paths that a group in a symbol's art paints count against the room of the copy: with its fill,

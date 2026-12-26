@@ -462,16 +462,18 @@ fn paints_members(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.items.iter().any(vectorcraft_render::effects::paints)
 }
 
-/// Collect IDs of Intertwine groups and Repeats with unused paint outside Blends.
-fn unused_paint_ids(n: &Node, ids: &mut Vec<NodeId>) {
+/// Collect IDs of Intertwine groups and Repeats with unused paint outside Blends, each with whether
+/// it is drawn. `shown`: what holds `n` is.
+fn unused_paint_ids(n: &Node, shown: bool, ids: &mut Vec<(NodeId, bool)>) {
+    let shown = shown && n.visible;
     if matches!(n.kind, NodeKind::Intertwine { .. } | NodeKind::Repeat(_))
         && (!n.appearance.items.is_empty() || n.appearance.contents_index.is_some())
     {
-        ids.push(n.id);
+        ids.push((n.id, shown));
     }
     if !matches!(n.kind, NodeKind::Blend { .. }) {
         for child in n.children().into_iter().flatten() {
-            unused_paint_ids(child, ids);
+            unused_paint_ids(child, shown, ids);
         }
     }
 }
@@ -485,15 +487,19 @@ fn discard_unused_paint(s: &mut Session, roots: &[NodeId], painting: bool) -> Re
     let doc = &s.doc()?.doc;
     let mut ids = vec![];
     for n in roots.iter().filter_map(|id| doc.node(*id)) {
-        unused_paint_ids(n, &mut ids);
+        unused_paint_ids(n, true, &mut ids);
     }
     if ids.is_empty() {
         return Ok(());
     }
     s.edit("Expand", |d, _| {
-        for id in ids {
+        for (id, shown) in ids {
             let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
-            discard_own_paint(n)?;
+            if shown {
+                discard_own_paint(n)?;
+            } else {
+                clear_own_paint(n);
+            }
         }
         Ok(())
     })
@@ -570,11 +576,12 @@ pub(super) fn paints_around_effects(n: &Node, painted: bool) -> bool {
     if !n.visible {
         return false;
     }
-    if painted && is_live(n) {
+    let clipped = matches!(&n.kind, NodeKind::Repeat(spec) if is_clipped_repeater(spec));
+    if painted && is_live(n) && !clipped {
         return n.children().into_iter().flatten().any(|c| holds_effect(c));
     }
     // A compound shape becomes the area of the same shapes.
-    let painted = painted || paints_members(n) || n.is_compound_shape();
+    let painted = !clipped && (painted || paints_members(n) || n.is_compound_shape());
     let clips = n.clips();
     n.children().into_iter().flatten().enumerate().any(|(i, c)| paints_around_effects(c, painted && !(clips && i > 0)))
 }
@@ -592,17 +599,23 @@ pub(super) fn refuse_painted(painted: bool) -> Result<()> {
     Ok(())
 }
 
-/// Clears unused paint rows and the contents position. Clipboard expansion falls back to an image
-/// when a retained Outline Stroke can read a stroke row or a live-effect plug-in can read paint rows.
+/// Clears the paint rows and the contents position of `n`.
+fn clear_own_paint(n: &mut Node) {
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+}
+
+/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
+/// to an image when the object is visible and a retained Outline Stroke can read a stroke row or a
+/// live-effect plug-in can read paint rows.
 pub(super) fn discard_own_paint(n: &mut Node) -> Result<()> {
-    if !n.appearance.items.is_empty() {
+    if n.visible && !n.appearance.items.is_empty() {
         let effects = n.effects_as_group();
         let outlines_stroke = n.appearance.stroke().is_some() && effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
         let plugin_reads_paint = effects.iter().any(|e| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some());
         refuse_painted(outlines_stroke || plugin_reads_paint)?;
     }
-    n.appearance.items.clear();
-    n.appearance.contents_index = None;
+    clear_own_paint(n);
     Ok(())
 }
 
@@ -711,9 +724,11 @@ impl<'d> SampledPaint<'d> {
             return true;
         }
         self.active.insert(name);
-        let art = overrides.then(|| vectorcraft_doc::symbol_overrides::instance_art(&def.art, inst));
+        let mut art = if overrides { vectorcraft_doc::symbol_overrides::instance_art(&def.art, inst) } else { Node::clone(&def.art) };
+        art.visible = true;
         let scope = SampleScope { clip, painted: false, repeat: Some(true) };
-        let painted = self.in_art(art.as_ref().unwrap_or(def.art.as_ref()), true, scope, depth);
+        // The Repeats in the art become groups with it.
+        let painted = paints_around_effects(&art, false) || self.in_art(&art, true, scope, depth);
         self.active.remove(name);
         painted
     }
