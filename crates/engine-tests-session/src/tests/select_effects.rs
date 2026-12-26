@@ -1043,6 +1043,58 @@ fn direct_selection_takes_a_moved_blends_key_where_it_is_drawn() {
     assert!(take(30.0).is_empty());
 }
 
+/// The end of a blend's spine, at the center of its first key, takes a Direct Selection press at the
+/// blend's own place while the blend is selected and shows its spine. Unselected, it takes one only
+/// where a geometry effect of the blend, or of a group round it, still draws the blend there.
+#[test]
+fn the_spine_of_an_unselected_blend_is_pressed_only_where_the_blend_is_drawn() {
+    let press_at = |s: &mut Session, x: f64| press(s, "directSelection", (x, 30.0), (x, 30.0), Mods::default());
+    let transform = ("distort.transform", json!({"moveH": 100}));
+    for grouped in [false, true] {
+        let mut s = session();
+        let blend = live_object(&mut s, "blend");
+        let moved = if grouped { id_of(&run(&mut s, "object.group", json!({"ids": [blend.0]}))) } else { blend };
+        run(&mut s, "select.none", json!({}));
+        assert_eq!(press_at(&mut s, 30.0), [blend], "grouped {grouped}: the spine's end without an effect");
+        give_effects(&mut s, moved, std::slice::from_ref(&transform), true);
+        run(&mut s, "select.none", json!({}));
+        assert!(press_at(&mut s, 30.0).is_empty(), "grouped {grouped}: nothing is drawn there");
+        give_effects(&mut s, moved, std::slice::from_ref(&transform), false);
+        run(&mut s, "select.none", json!({}));
+        assert_eq!(press_at(&mut s, 30.0), [blend], "grouped {grouped}: the effect is hidden");
+        give_effects(&mut s, moved, &[("path.offsetPath", json!({"offset": 2}))], true);
+        run(&mut s, "select.none", json!({}));
+        assert_eq!(press_at(&mut s, 30.0), [blend], "grouped {grouped}: the effect draws the blend there");
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "prefs.set", json!({"key": "objectSelectionByPathOnly", "value": true}));
+        assert_eq!(press_at(&mut s, 30.0), [blend], "grouped {grouped}: also when objects are selected by their paths only");
+        run(&mut s, "prefs.set", json!({"key": "objectSelectionByPathOnly", "value": false}));
+        give_effects(&mut s, moved, &[("distort.transform", json!({"moveV": -20}))], true);
+        run(&mut s, "select.none", json!({}));
+        assert_eq!(pixel(&s, 30, 30), WHITE, "grouped {grouped}: between two steps");
+        press(&mut s, "directSelection", (30.0, 30.0), (60.0, 30.0), Mods::default());
+        let doc = &s.active().unwrap().doc;
+        let lefts: Vec<f64> = doc.node(blend).unwrap().children().unwrap().iter().map(|key| doc.bounds_of(&[key.id], false).unwrap().x0).collect();
+        assert!((lefts[0] - lefts[1]).abs() < 1e-6, "grouped {grouped}: a drag there moves no single spine point, {lefts:?}");
+    }
+}
+
+/// The canvas shows the spine of a blend that is selected, or has a selected key, at the blend's own
+/// place, and Direct Selection presses its points there, also when a Transform moves the blend.
+#[test]
+fn the_spine_of_a_moved_blend_is_pressed_in_place_while_it_shows() {
+    let press_at = |s: &mut Session, x: f64| press(s, "directSelection", (x, 30.0), (x, 30.0), Mods::default());
+    let mut s = session();
+    let blend = live_object(&mut s, "blend");
+    let key = s.active().unwrap().doc.node(blend).unwrap().children().unwrap()[0].id;
+    give_effects(&mut s, blend, &[("distort.transform", json!({"moveH": 100}))], true);
+    run(&mut s, "select.set", json!({"ids": [blend.0]}));
+    assert_eq!(press_at(&mut s, 30.0), [blend], "the blend is selected");
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(press_at(&mut s, 130.0), [key]);
+    assert_eq!(press_at(&mut s, 30.0), [blend], "its key is selected");
+}
+
 #[test]
 fn selection_edge_hidden_appearance_leaf_shadow_leaves_blank_strip_shearing() {
     selection_edge_unpainted_leaf_shadow_still_shears(true);

@@ -388,6 +388,16 @@ pub(super) struct Frame {
     pub(super) state: Option<ObjectState>,
 }
 
+/// What VectorCraft's own entries in a group's dictionary say that it stands for.
+#[derive(Clone, Debug)]
+pub(super) enum LayerMark {
+    /// All the art of a layer, whose opacity mask the group has ([`crate::ai_editing::LAYER_MASK_KEY`]).
+    Art,
+    /// A sublayer in such a group ([`crate::ai_editing::SUBLAYER_KEY`]): its color, whether it is a
+    /// template, prints and shows in Preview, and the percentage its images are dimmed to.
+    Sublayer((LayerColor, bool, bool, bool, Option<u8>)),
+}
+
 /// The marks of the objects that hold something unread, in reading order, each object marked once,
 /// and the objects' ids: art is looked up in those, not in each mark of the file.
 #[derive(Debug, Default)]
