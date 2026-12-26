@@ -20962,8 +20962,10 @@ prints. The warnings also give the ids of the area type and type on a path that 
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). Both commands say once when an
 image that prints can't be decoded or isn't in the document. `file.print` also says it when a raster effect that
-prints left an image out because there was no memory to decode it. It doesn't say it of a JPEG whose data the
-PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
+prints left an image out because there was no memory to decode it. With `output.mode` `separations` or
+`inRipSeparations` the job is an error instead when there isn't enough memory for the inks of an image that prints, also
+one that a raster effect or the flattener draws. `file.print` doesn't name a JPEG whose data the
+PDF holds as it is, or an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
 doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
 pattern tiles, without working out which images the flattener draws. The warnings of `file.print` and `print.preview`
 list what the job leaves out of the document or prints differently first (art outside the imageable area or type in a
