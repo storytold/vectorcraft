@@ -20792,8 +20792,12 @@ documents every field:
   colors. A freeform or contour gradient set to overprint knocks out the process inks
   below it, with a warning. A placed DCS file is one image in the process inks and the spot inks of its plates (a DeviceN
   color space, section 4.8.4), so each plate prints on its own ink. A spot plate whose ink is converted, or that the
-  document has no spot swatch of, prints in process colors. At Level 2, which has no DeviceN spaces, and for an image with
-  more than 28 spot inks or too large for the page in its spot inks, every spot plate does, with a warning. `print.preview` and `file.print` count one page a sheet.
+  document has no spot swatch of, prints in process colors, without a warning. When at least one plate has a spot swatch
+  whose ink is not converted, every spot plate of the image prints in process colors, with a warning, in these cases: at
+  Level 2, which has no DeviceN spaces; when more than 28 of its plates have such a swatch; when the image is too large
+  for the page in its spot inks but fits it in process colors; and when such a swatch is named `[Registration]`.
+  When the plates can't be read, the file's composite prints in process colors if it can be read, with the same warning
+  when a plate name that can still be read has such a swatch. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
