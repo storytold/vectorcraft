@@ -56,7 +56,7 @@ pub use series::{
     is_design_art, is_graph_line, is_series_group, kept_label_characters, kept_label_para_styles, label_object_opacity_differs, label_rows,
     labels_in, paint_targets, plain_label_colors, plain_labels, recolor_with_wedge_labels, rows_showing_series_paint, series_group_marks,
     series_group_marks_where, series_groups_among, series_marks_in, series_members, series_object_opacity_differs, shown_paint, shown_stroke_style,
-    switch_xy, top_overprint_changed, transpose, wedge_shades,
+    switch_xy, top_overprint_changed, transpose, update_kept_labels, wedge_shades,
 };
 
 /// What the engine's tests of graphs read.

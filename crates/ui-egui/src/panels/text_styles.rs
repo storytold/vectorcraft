@@ -260,7 +260,11 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
                 return;
             }
             let m = textstyles::char_run_attrs(cur);
-            let differs = |k: &str| !same_attr(k, m.get(k), look.get(k)) && !styles.char_style_sets(cur, k);
+            // The settings of the paragraph style's font mean nothing in another one, and clearing its
+            // overrides leaves them as they are there. [Normal Character Style] brings its font back.
+            let other_font = kind == Kind::Para && ["font_family", "font_style"].iter().any(|k| m.get(*k) != look.get(*k));
+            let skipped = |k: &str| other_font && matches!(k, "fontAxes" | "font_version" | "font_postscript");
+            let differs = |k: &str| !same_attr(k, m.get(k), look.get(k)) && !skipped(k) && !styles.char_style_sets(cur, k);
             found.set(keys.iter().any(|k| differs(k) && !unstyled(styles, para.style_name.as_deref(), cur, k)));
         });
     }

@@ -392,6 +392,25 @@ fn a_copied_paragraph_style_keeps_what_the_normal_styles_give_it() {
     }
 }
 
+/// A copied character style is written over the Normal character style alone. With the character
+/// attributes of the Normal paragraph style in it, the tracking is 40, and pasted into another
+/// document the style would set it on all type it is applied to.
+#[test]
+fn a_copied_character_style_has_nothing_of_the_normal_paragraph_style() {
+    let mut s = crate::Session::new();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 200}));
+    let id = run("text.create", json!({"x": 10, "y": 50, "text": "Word"}))["id"].as_u64().unwrap();
+    run("charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"baseline_shift": 3.0}}));
+    run("paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"tracking": 40.0}}));
+    run("charStyle.new", json!({"name": "Big", "attrs": {"size": 24.0}}));
+    run("charStyle.apply", json!({"name": "Big", "id": id}));
+    let doc = &s.doc().unwrap().doc;
+    let payload = to_objects(&Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]));
+    let chars = &payload.char_styles.iter().find(|c| c.name == "Big").unwrap().attrs;
+    assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 0.0, 3.0));
+}
+
 /// A copied style keeps the spot ink that a Normal style gives it where no copied character shows
 /// that ink, and a paste does not bring the ink. Without the swatches of
 /// [`super::super::NormalType`] the style's fill names no ink.

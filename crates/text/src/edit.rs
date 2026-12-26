@@ -504,35 +504,69 @@ pub fn replace_plain(t: &mut TextObject, start: usize, end: usize, insert: &str,
     caret
 }
 
-/// `text.editRange` on `t`: [`replace_text`], then the attributes `paras`, one for each paragraph
-/// the inserted text is in, when given. The characters around the inserted ones follow the
-/// paragraph style they are then in ([`ParagraphEdit`]), as the inserted ones do when no `runs`
-/// give them a look of their own.
-pub fn replace_runs(
-    t: &mut TextObject,
-    start: usize,
-    end: usize,
-    insert: &str,
-    runs: Option<&[TextRun]>,
-    paras: Option<Vec<ParaStyle>>,
-    styles: &TypeStyles,
-) -> usize {
+/// What [`replace_styled`] puts in the place of the bytes it replaces.
+#[derive(Default)]
+pub struct Replacement<'a> {
+    /// The text, in the look of the text around it, when there are no `runs`.
+    pub insert: &'a str,
+    pub runs: Option<&'a [TextRun]>,
+    /// The attributes of each paragraph the new text is in. Without them, a split paragraph's new
+    /// one continues its style and a merge keeps the first paragraph's.
+    pub paras: Option<Vec<ParaStyle>>,
+    /// All the ruby of the text after the edit. Without it, the ruby moves with the text.
+    pub ruby: Option<Vec<RubySpan>>,
+}
+
+/// The edit `text.editRange` makes: [`replace_text`] with `new`, after which the characters follow
+/// the paragraph style they are then in, those of `new.runs` excepted ([`ParagraphEdit`]). The Type
+/// tool keeps its session's text by the same edit.
+pub fn replace_styled(t: &mut TextObject, start: usize, end: usize, new: Replacement<'_>, styles: &TypeStyles) -> usize {
     let edit = ParagraphEdit::of(t, start, end);
-    // Paragraph styles follow the edit: a split paragraph's new one continues its style, a merge
-    // keeps the first paragraph's. Ruby over the edited text moves with it (its ranges are
-    // plain-text bytes).
-    let caret = replace_text(t, start, end, insert, runs);
-    if let Some(paras) = paras {
-        let first = t.paragraphs_in(start, start).start;
-        let mut all = t.paragraph_styles();
-        for (own, mut given) in all.iter_mut().skip(first).zip(paras) {
+    let caret = replace_text(t, start, end, new.insert, new.runs);
+    if let Some(paras) = new.paras {
+        let first = t.paragraphs_in(edit.start, edit.start).start;
+        let mut own = t.paragraph_styles();
+        for (own, mut given) in own.iter_mut().skip(first).zip(paras) {
             given.keep_spacing_in_range();
             *own = given;
         }
-        t.set_paragraph_styles(all);
+        t.set_paragraph_styles(own);
     }
-    edit.follow(t, caret, runs.is_none_or(<[TextRun]>::is_empty), styles);
+    // No runs bring no look of their own.
+    edit.follow(t, caret, new.runs.is_none_or(<[TextRun]>::is_empty), styles);
+    if let Some(ruby) = new.ruby {
+        t.ruby = ruby;
+        t.normalize_ruby();
+    }
     caret
+}
+
+/// [`replace_plain`] of each of the byte ranges `edits` of `t`'s text, in ascending order. They go
+/// in that order so that characters joined to an earlier paragraph follow its style from their own
+/// one. From the last edit back they would pass through the styles of the paragraphs between, and an
+/// override equal to one of those would be taken for the style's value. The inserted texts hold no
+/// paragraph break: after one, each edit would hand the first paragraph's style on to the next.
+pub fn replace_plain_each(t: &mut TextObject, edits: &[(usize, usize, &str)], styles: &TypeStyles) {
+    let plain = t.plain_text();
+    let mut done = 0;
+    let mut places = Vec::with_capacity(edits.len());
+    for &(start, end, insert) in edits {
+        // Bytes an earlier range already took are not there to replace.
+        let a = floor_char(&plain, start).max(done);
+        done = floor_char(&plain, end).max(a);
+        places.push((a, done, insert));
+    }
+    // Text left empty keeps the look of its first character, as after one deletion of all of it.
+    if places.iter().all(|p| p.2.is_empty()) && places.iter().map(|(a, b, _)| b - a).sum::<usize>() == plain.len() {
+        replace_plain(t, 0, plain.len(), "", styles);
+        return;
+    }
+    let (mut removed, mut added) = (0, 0);
+    for (a, b, insert) in places {
+        replace_plain(t, a - removed + added, b - removed + added, insert, styles);
+        removed += b - a;
+        added += insert.len();
+    }
 }
 
 // ---------- navigation on plain text ----------
