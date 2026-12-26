@@ -1406,6 +1406,41 @@ fn separations_keep_the_spot_ink_of_a_rasterized_group_with_art_in_difference() 
     }
 }
 
+/// Overprinting art over the ink in a group that Rasterize or Feather turns into images leaves the
+/// ink on its plate, whatever its blending mode, and the ink overprinting process colors leaves
+/// those. A white fill whose overprint is discarded knocks the ink out.
+#[test]
+fn separations_keep_the_ink_under_overprinting_art_in_a_rasterized_group() {
+    for (effect, params) in [("rasterize", json!({})), ("stylize.feather", json!({"radius": 2}))] {
+        for (blend, fills, right) in [
+            ("Normal", vec![(json!({"color": "#000000"}), true)], [0, 255]),
+            // Red inverts the red of the paper white in the process colors.
+            ("Difference", vec![(json!({"color": "#ff0000"}), true)], [0, 255]),
+            ("Normal", vec![(json!({"color": "#ffffff"}), true)], [255, 0]),
+            ("Normal", vec![(json!({"color": "#000000"}), false), (json!({"swatch": "Ink"}), true)], [0, 255]),
+        ] {
+            let (mut s, r) = inked("rgb", 100);
+            let mut members = vec![r.0];
+            for (fill, overprints) in &fills {
+                let top = id(&s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 50, "height": 100})).unwrap());
+                s.execute("select.set", &json!({"ids": [top.0]})).unwrap();
+                s.execute("paint.setFill", fill).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+                s.execute("attributes.set", &json!({"overprintFill": overprints})).unwrap();
+                s.execute("transparency.set", &json!({"blend": blend, "item": null})).unwrap();
+                members.push(top.0);
+            }
+            s.execute("select.set", &json!({"ids": members})).unwrap();
+            let g = id(&s.execute("object.group", &json!({})).unwrap());
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [g.0]})).unwrap();
+            let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+            let at = |x: f64| process_and_ink(&flat, flat.node(g).unwrap(), craft_geom::Point::new(x, 100.0));
+            assert_eq!(at(75.0), [255, 255], "{effect}, {blend}, {fills:?}: the ink alone");
+            assert_eq!(at(125.0), right, "{effect}, {blend}, {fills:?}: under the art on top");
+        }
+    }
+}
+
 /// The tile of a pattern that visible art and an opacity mask fill with, whose own art is
 /// rasterized and then moved: the visible tile keeps its ink, and the mask's is in process colors.
 #[test]

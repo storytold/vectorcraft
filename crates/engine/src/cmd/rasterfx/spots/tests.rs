@@ -93,6 +93,32 @@ fn a_text_frame_fill_glow_stays_in_process_colors() {
     );
 }
 
+/// Characters overprint on a spot plate as they do in the art, except paper white under Discard
+/// White Overprint, and in the process colors only where they put no process ink down.
+#[test]
+fn overprinting_characters_keep_the_colors_below_them_in_separations() {
+    let mut d = document();
+    let separate = BTreeSet::from(["Ink".to_owned()]);
+    let (black, white) = (Paint::solid(Color::BLACK), Paint::solid(Color::WHITE));
+    for (discard, fill, on_plate, on_process) in
+        [(true, black, true, false), (true, white.clone(), false, false), (false, white, true, true), (true, ink(), true, true)]
+    {
+        d.setup.discard_white_overprint = discard;
+        let style = CharStyle { fill, overprint_fill: true, ..Default::default() };
+        let text = Node::new(NodeId(101), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Text", style))));
+        let art = Node::group(NodeId(102), vec![Arc::new(square(ink())), Arc::new(text)]);
+        assert!(!Spots::of(&d, &art).unwrap().overprints(), "only separations show overprints");
+        let found = Spots::for_plates(&d, &art, Some(&separate)).unwrap();
+        assert!(found.overprints());
+        for ((out, art), kept) in [(found.plate(&d, &art, "Ink"), on_plate), (found.process(&d, &art), on_process)] {
+            let NodeKind::Text(t) = &art.children().unwrap()[1].kind else { panic!("type") };
+            assert_eq!(t.runs.len(), 1);
+            assert_eq!(t.runs[0].style.overprint_fill, kept);
+            assert!(!out.setup.discard_white_overprint, "the white of an absent ink overprints");
+        }
+    }
+}
+
 #[test]
 fn override_patterns_discover_and_recolor_their_inks() {
     let mut d = document();

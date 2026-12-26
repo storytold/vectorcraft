@@ -299,9 +299,7 @@ mod tests {
                 vec![source.clone()],
                 craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
                 1.0,
-                vectorcraft_render::AntiAlias::None,
-                false,
-                false,
+                vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },
             );
             report.record_lost(&source, before);
             report.record(&source, &image(36.0));
