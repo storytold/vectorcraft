@@ -1238,6 +1238,8 @@ pub(crate) struct PlacedProof {
     plates: Option<Arc<crate::proof::PlateLut>>,
     doc: Option<Arc<vectorcraft_doc::Document>>,
     source: Option<Arc<vectorcraft_doc::Document>>,
+    /// The swatches of the document showing the file that `source` was made with.
+    inks: Option<crate::proof::HostInks>,
     source_art: Option<crate::proof::Prepared>,
 }
 
@@ -1473,10 +1475,14 @@ impl Renderer {
         if f.opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
             let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
             kept.stamp = self.stamp;
-            if kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
-                let mut doc = (*e.doc).clone();
+            // The file's colors take the inks its swatch names have in the document that shows it.
+            let inks = crate::proof::HostInks::of(f.doc);
+            let current = kept.inks.as_ref() == Some(&inks);
+            if !current || kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
+                let mut doc = inks.applied_to(&e.doc);
                 doc.layers.push(e.art.clone());
                 kept.source = Some(Arc::new(doc));
+                kept.inks = Some(inks);
             }
             source = kept.source.clone();
             if let Some(original) = source.as_ref() {
@@ -1487,7 +1493,7 @@ impl Renderer {
                     std::borrow::Cow::Borrowed(_) => original.clone(),
                 });
             }
-            child_plates = crate::proof::plate_lut_kept(f.opts, &e.doc, kept.plates.as_ref());
+            child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);

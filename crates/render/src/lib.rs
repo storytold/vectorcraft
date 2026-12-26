@@ -557,6 +557,9 @@ pub struct Renderer {
     proof_art: Option<proof::Prepared>,
     /// The same art prepared for overprints only, without mapping the source paints to plates.
     proof_source_art: Option<proof::Prepared>,
+    /// The swatches of the document last drawn with Separations Preview joined with those of its
+    /// placed files ([`proof::with_placed_inks`]).
+    placed_inks: Option<proof::PlacedInks>,
     /// Plate lookups for the current canvas, retained through other documents' redraws.
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
