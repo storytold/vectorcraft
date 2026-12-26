@@ -1130,7 +1130,9 @@ mod tests {
         let variable = db.style_face(&style(OPTICAL_SIZE_FAMILY, "Regular", &[])).unwrap();
         let fixed = db.style_face(&style("Source Sans 3", "Regular", &[])).unwrap();
         assert!(variable.axes().len() == 2 && variable.variations().is_empty() && fixed.axes().is_empty());
-        let cases: [(&str, &str, &[(&str, f64)], bool); 8] = [
+        // The type's family, style and axis settings, and whether they suit.
+        type Case = (&'static str, &'static str, &'static [(&'static str, f64)], bool);
+        let cases: [Case; 8] = [
             // `font-optical-sizing: none`.
             (OPTICAL_SIZE_FAMILY, "Regular", &[], true),
             // The named instance's size and weight.
