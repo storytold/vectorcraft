@@ -1523,7 +1523,9 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     if let Some(asked) = params["asked"]["mismatches"].as_array()
         && crate::dialogs::profile_mismatch::paste_changed(app, TYPE_PASTE, params, asked)
     {
-        answers.remove("swatchConflict");
+        if params["asked"]["swatchConflictGiven"] != json!(true) {
+            answers.remove("swatchConflict");
+        }
         if vectorcraft_color::cms::working_settings().ask_mismatch_paste {
             answers.remove("profileMismatch");
         }
@@ -1572,10 +1574,11 @@ fn ask_type_paste(app: &mut VectorcraftApp, answers: &Map<String, Value>) -> Opt
     }
     let mut params = type_paste_params(app, answers)?;
     // Both questions' answers are about the colors as these profiles convert them.
-    if let Some(asked) = crate::dialogs::profile_mismatch::paste_mismatches(app, TYPE_PASTE, &params)
-    {
+    if let Some(asked) = crate::dialogs::profile_mismatch::paste_mismatches(app, TYPE_PASTE, &params) {
         params["asked"]["mismatches"] = json!(asked);
     }
+    // Given before any question about the swatches.
+    params["asked"]["swatchConflictGiven"] = json!(answers.contains_key("swatchConflict"));
     crate::dialogs::profile_mismatch::ask_paste(app, TYPE_PASTE, &params)
         .or_else(|| crate::dialogs::swatch_conflict::ask(app, TYPE_PASTE, &params))
         .map(|asked| asked.inspect_err(|e| app.status(e.clone())))
