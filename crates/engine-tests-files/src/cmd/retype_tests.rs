@@ -2650,6 +2650,363 @@ fn an_image_with_no_retained_letters_reports_a_limit_only_when_truncated() {
     }
 }
 
+/// The outline of `letters` at 36 points on one baseline, united into one shape: each one reaches a
+/// hundredth of the size into the one before it.
+fn united_ink(s: &mut Session, letters: &[&str]) -> kurbo::BezPath {
+    use kurbo::Shape;
+    let mut right: Option<f64> = None;
+    let mut glyphs = vec![];
+    for letter in letters {
+        let g = outlined(s, json!({"x": 40, "y": 100, "text": letter, "size": 36}));
+        if let Some(x) = right {
+            let dx = x - outline_of(s, g).bounding_box().x0 - 0.36;
+            s.execute("object.move", &json!({"ids": [g], "dx": dx, "dy": 0})).unwrap();
+        }
+        right = Some(outline_of(s, g).bounding_box().x1);
+        glyphs.extend(children_of(s, g));
+    }
+    let r = s.execute("object.pathfinder.unite", &json!({"ids": glyphs})).unwrap();
+    assert_eq!(r["ids"].as_array().unwrap().len(), 1, "one shape: {r}");
+    let ink = outline_of(s, r["ids"][0].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": r["ids"]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    ink
+}
+
+/// `path` as one filled object without a stroke, selected alone: its id.
+fn filled(s: &mut Session, path: &kurbo::BezPath) -> u64 {
+    let id = s.execute("path.create", &json!({"d": path.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": "#204060"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    id
+}
+
+#[test]
+fn outlined_letters_united_into_one_contour_become_type() {
+    use kurbo::Shape;
+    for (letters, text) in [(&["d", "o"][..], "do"), (&["b", "o", "d"][..], "bod")] {
+        let mut s = session();
+        let ink = united_ink(&mut s, letters);
+        let id = filled(&mut s, &ink);
+        let before = s.doc().unwrap().doc.clone();
+        let fill = before.node(NodeId(id)).unwrap().appearance.fill_paint();
+        assert_eq!(retyped_text(&mut s), (text.to_string(), 0), "{letters:?}");
+        assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none(), "the type replaces the whole shape");
+        let made = s.doc().unwrap().selection.objects.to_vec();
+        let types: Vec<TextObject> = made.iter().map(|id| text_of(&s, id.0)).collect();
+        for t in &types {
+            let style = t.first_style();
+            assert!(near(style.size, 36.0, 36.0 * 0.03), "size {}", style.size);
+            assert!(near(t.xf.translation().y, 100.0, 36.0 * 0.03), "baseline {:?}", t.xf.translation());
+            assert_eq!(style.fill, fill, "the shape's fill");
+        }
+        let drawn = types.iter().flat_map(drawn_boxes).reduce(|a, b| a.union(b)).unwrap();
+        let shape = ink.bounding_box();
+        assert!(near(drawn.x0, shape.x0, 1.0) && near(drawn.x1, shape.x1, 1.0), "{drawn:?} for {shape:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc == before, "one undo step brings the shape back");
+    }
+}
+
+#[test]
+fn united_letters_leave_the_next_exact_glyph_at_its_size_and_angle() {
+    use kurbo::{Affine, Shape};
+
+    for (size, rotation) in [(36.0 * 1.015, 0.0_f64), (36.0, 0.5)] {
+        let mut s = session();
+        let ink = united_ink(&mut s, &["d", "o"]);
+        let ob = outlined(&mut s, json!({"x": 40, "y": 100, "text": "ob", "size": 36}));
+        let ob = children_of(&s, ob);
+        assert_eq!(ob.len(), 2);
+        let neighbor = outlined(&mut s, json!({"x": 40, "y": 100, "text": "b", "size": size, "rotation": rotation}));
+        let b = outline_of(&s, neighbor);
+        let gap = outline_of(&s, ob[1]).bounding_box().x0 - outline_of(&s, ob[0]).bounding_box().x1;
+        let dx = ink.bounding_box().x1 + gap - b.bounding_box().x0;
+        let united = filled(&mut s, &ink);
+        let exact = filled(&mut s, &(Affine::translate((dx, 0.0)) * b));
+        s.execute("select.set", &json!({"ids": [united, exact]})).unwrap();
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["unmatched"], json!([]), "{r}");
+        let texts = r["texts"].as_array().unwrap();
+        let letters: String = texts.iter().map(|t| t.as_str().unwrap()).collect();
+        assert_eq!(letters, "dob", "{r}");
+        assert_eq!(texts.last().unwrap(), &json!("b"), "{r}");
+        let last = r["ids"].as_array().unwrap().last().unwrap().as_u64().unwrap();
+        let t = text_of(&s, last);
+        let xf = t.xf.as_coeffs();
+        assert!(near(t.first_style().size, size, 0.01), "size {}", t.first_style().size);
+        assert!(near(xf[1].atan2(xf[0]), rotation.to_radians(), 1e-4), "{:?}", t.xf);
+    }
+}
+
+#[test]
+fn a_stacked_exact_line_stays_separate_from_a_recovered_outline() {
+    use kurbo::Affine;
+
+    let mut s = session();
+    let do_ink = united_ink(&mut s, &["d", "o"]);
+    let mut ink = Affine::translate((100.0, 0.0)) * do_ink;
+    let anchor = outlined(&mut s, json!({"x": 40, "y": 145, "text": "B", "size": 36}));
+    let b = outline_of(&s, anchor);
+    ink.extend(b.iter());
+    let united = filled(&mut s, &ink);
+    let exact = filled(&mut s, &(Affine::translate((0.0, 45.0)) * b));
+    s.execute("select.set", &json!({"ids": [united, exact]})).unwrap();
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!(r["unmatched"], json!([]), "{r}");
+    let texts = r["texts"].as_array().unwrap();
+    let letters: String = texts.iter().map(|t| t.as_str().unwrap()).flat_map(str::chars).filter(|&c| c != '\n').collect();
+    assert_eq!(letters, "doBB", "{r}");
+    assert_eq!(texts.last(), Some(&json!("B")), "{r}");
+    let last = r["ids"].as_array().unwrap().last().unwrap().as_u64().unwrap();
+    let t = text_of(&s, last);
+    assert!((t.xf * kurbo::Point::ORIGIN).distance(kurbo::Point::new(40.0, 190.0)) < 0.01, "{:?}", t.xf);
+}
+
+#[test]
+fn a_shape_of_united_letters_with_a_gap_becomes_type_when_all_of_it_reads() {
+    use kurbo::Shape;
+    let mut s = session();
+    let ink = united_ink(&mut s, &["d", "o"]);
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "n", "size": 36}));
+    let n = outline_of(&s, g);
+    let dx = ink.bounding_box().x1 + 3.0 - n.bounding_box().x0;
+    let bolt = kurbo::BezPath::from_svg("M0 78h9l-4 9h7l-12 13l4 -10h-6z").unwrap();
+    let bolt = kurbo::Affine::translate((ink.bounding_box().x1 + 5.0, 0.0)) * bolt;
+    for (rest, text) in [(kurbo::Affine::translate((dx, 0.0)) * n, Some("don")), (bolt, None)] {
+        let mut word = ink.clone();
+        word.extend(rest.iter());
+        let id = filled(&mut s, &word);
+        let before = s.doc().unwrap().doc.clone();
+        if let Some(text) = text {
+            assert_eq!(retyped_text(&mut s), (text.to_string(), 0));
+            assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none());
+        } else {
+            let e = s.execute("type.retype", &json!({"installed": false})).unwrap_err().to_string();
+            assert!(e.contains("no selected shape matches"), "{e}");
+            assert!(s.doc().unwrap().doc == before, "the letters that read stay with the one that does not");
+        }
+    }
+}
+
+#[test]
+fn a_plain_letter_beside_united_letters_becomes_type_and_one_far_off_does_not() {
+    use kurbo::Shape;
+    let cases = [
+        (3.0, "", Some("don")),
+        (-3.0, "", Some("ndo")),
+        (200.0, "", None),
+        (3.0, "group", None),
+        (3.0, "fill", None),
+        (3.0, "opacity", None),
+        (3.0, "blend", None),
+    ];
+    for (gap, difference, text) in cases {
+        let mut s = session();
+        let ink = united_ink(&mut s, &["d", "o"]);
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "n", "size": 36}));
+        let n = outline_of(&s, g);
+        let (word, own) = (ink.bounding_box(), n.bounding_box());
+        let dx = if gap > 0.0 { word.x1 + gap - own.x0 } else { word.x0 + gap - own.x1 };
+        let n = kurbo::Affine::translate((dx, 0.0)) * n;
+        let shapes = if gap > 0.0 { [&ink, &n] } else { [&n, &ink] };
+        let ids = shapes.map(|path| filled(&mut s, path));
+        let mut selected = ids;
+        match difference {
+            "group" => {
+                selected[1] = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            }
+            "fill" => {
+                s.execute("paint.setFill", &json!({"ids": [ids[1]], "color": "#ff0000"})).unwrap();
+            }
+            "opacity" | "blend" => {
+                s.edit("test", |d, _| {
+                    let letter = d.node_mut(NodeId(ids[1])).unwrap();
+                    if difference == "opacity" {
+                        letter.opacity = 0.5;
+                    } else {
+                        letter.blend = vectorcraft_color::BlendMode::Multiply;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            _ => {}
+        }
+        s.execute("select.set", &json!({"ids": selected})).unwrap();
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        let texts: String = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+        assert_eq!(texts, text.unwrap_or("do"), "{difference}, {gap}: {r}");
+        assert_eq!(r["unmatched"], if text.is_some() { json!([]) } else { json!([ids[1]]) }, "{difference}, {gap}: {r}");
+    }
+}
+
+#[test]
+fn a_compound_stays_an_outline_when_only_one_glyph_is_beside_united_letters() {
+    use kurbo::{Affine, Shape};
+
+    let mut s = session();
+    let ink = united_ink(&mut s, &["d", "o"]);
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "n", "size": 36}));
+    let n = outline_of(&s, g);
+    let dx = ink.bounding_box().x1 + 3.0 - n.bounding_box().x0;
+    let mut path = Affine::translate((dx, 0.0)) * n.clone();
+    path.extend((Affine::translate((dx, 150.0)) * n).iter());
+    let united = filled(&mut s, &ink);
+    let compound = filled(&mut s, &path);
+    s.execute("select.set", &json!({"ids": [united, compound]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    let texts: String = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect();
+    assert_eq!(texts, "do");
+    assert_eq!(r["unmatched"], json!([compound]));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(NodeId(united)).is_none());
+    assert_eq!(doc.node(NodeId(compound)), before.node(NodeId(compound)));
+}
+
+#[test]
+fn a_ligature_of_one_contour_becomes_its_own_character() {
+    let mut s = session();
+    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "\u{fb00}", "size": 36}));
+    s.execute("select.set", &json!({"ids": [g]})).unwrap();
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!((&r["texts"], &r["fonts"][0]["score"]), (&json!(["\u{fb00}"]), &json!(1.0)), "{r}");
+}
+
+#[test]
+fn united_drawings_and_exact_only_searches_leave_the_outline() {
+    // Two rings joined into a chain, and two united letters when only exact glyphs may be taken.
+    for (letters, params) in [(["o", "o"], json!({"installed": false})), (["d", "o"], json!({"installed": false, "tolerance": 0}))] {
+        let mut s = session();
+        let ink = united_ink(&mut s, &letters);
+        filled(&mut s, &ink);
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("type.retype", &params).unwrap_err().to_string();
+        assert!(e.contains("no selected shape matches") && !e.contains("processing limit reached"), "{e}");
+        assert!(s.doc().unwrap().doc == before, "nothing changes: {letters:?}");
+    }
+}
+
+#[test]
+fn a_translucent_shape_of_united_letters_stays_when_it_needs_several_objects() {
+    for opacity in [1.0f32, 0.5] {
+        let mut s = session();
+        let ink = united_ink(&mut s, &["d", "o"]);
+        let id = filled(&mut s, &ink);
+        s.edit("test", |d, _| {
+            d.node_mut(NodeId(id)).unwrap().opacity = opacity;
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("type.retype", &json!({"installed": false}));
+        if opacity == 1.0 {
+            assert_eq!(r.unwrap()["texts"], json!(["d", "o"]), "the letters lie closer than the font sets them");
+        } else {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("no selected shape matches"), "{e}");
+            assert!(s.doc().unwrap().doc == before, "the overlap would be painted twice");
+        }
+    }
+}
+
+#[test]
+fn a_lone_outline_beside_rejected_united_letters_stays_an_outline() {
+    use kurbo::{Affine, Shape};
+
+    for opacity in [1.0f32, 0.5] {
+        let mut s = session();
+        let ink = united_ink(&mut s, &["d", "o"]);
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "n", "size": 36}));
+        let n = outline_of(&s, g);
+        let dx = ink.bounding_box().x1 + 3.0 - n.bounding_box().x0;
+        let ids = [filled(&mut s, &ink), filled(&mut s, &(Affine::translate((dx, 0.0)) * n))];
+        s.edit("test", |d, _| {
+            for id in ids {
+                d.node_mut(NodeId(id)).unwrap().opacity = opacity;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        if opacity == 1.0 {
+            assert_eq!(retyped_text(&mut s), ("don".to_string(), 0));
+            for id in ids {
+                assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none());
+            }
+        } else {
+            let e = s.execute("type.retype", &json!({"installed": false})).unwrap_err().to_string();
+            assert!(e.contains("no selected shape matches"), "{e}");
+            assert!(s.doc().unwrap().doc == before);
+        }
+    }
+}
+
+#[test]
+fn a_lone_outline_stays_when_compound_cleanup_removes_its_lettering() {
+    use kurbo::{Affine, Shape};
+
+    let mut s = session();
+    let letters = Affine::translate((100.0, 0.0)) * united_ink(&mut s, &["d", "o"]);
+    let g = outlined(&mut s, json!({"x": 40, "y": 145, "text": "Bn", "size": 36}));
+    let glyphs = children_of(&s, g);
+    assert_eq!(glyphs.len(), 2);
+    // The B in the united shape shares a line with the first n of the compound.
+    let mut ink = letters.clone();
+    ink.extend(outline_of(&s, glyphs[0]).iter());
+    let n = outline_of(&s, glyphs[1]);
+    let mut compound = n.clone();
+    compound.extend((Affine::translate((0.0, 150.0)) * n.clone()).iter());
+    let dx = letters.bounding_box().x1 + 3.0 - n.bounding_box().x0;
+    let lone = Affine::translate((dx, -45.0)) * n;
+    let ids = [filled(&mut s, &ink), filled(&mut s, &compound), filled(&mut s, &lone)];
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+
+    let e = s.execute("type.retype", &json!({"installed": false, "tolerance": 0.02})).unwrap_err().to_string();
+    assert!(e.contains("no selected shape matches a glyph of an available font (3 checked)"), "{e}");
+    assert!(s.doc().unwrap().doc == before);
+}
+
+#[test]
+fn a_translucent_shape_of_united_letters_leaves_its_neighbors_free_to_convert() {
+    use kurbo::{Affine, Shape};
+
+    let mut s = session();
+    let ink = united_ink(&mut s, &["d", "o"]);
+    let ad = outlined(&mut s, json!({"x": 40, "y": 100, "text": "ad", "size": 36}));
+    let ob = outlined(&mut s, json!({"x": 40, "y": 100, "text": "ob", "size": 36}));
+    let (ad, ob) = (children_of(&s, ad), children_of(&s, ob));
+    assert_eq!((ad.len(), ob.len()), (2, 2));
+    let dx = outline_of(&s, ad[1]).bounding_box().x0 - ink.bounding_box().x0;
+    let ink = Affine::translate((dx, 0.0)) * ink;
+    let dx = ink.bounding_box().x1 - outline_of(&s, ob[0]).bounding_box().x1;
+    let a = outline_of(&s, ad[0]);
+    let b = Affine::translate((dx, 0.0)) * outline_of(&s, ob[1]);
+    let before = filled(&mut s, &a);
+    let united = filled(&mut s, &ink);
+    let after = filled(&mut s, &b);
+    s.edit("test", |d, _| {
+        for id in [before, united, after] {
+            d.node_mut(NodeId(id)).unwrap().opacity = 0.5;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [before, united, after]})).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!(r["texts"], json!(["a", "b"]), "{r}");
+    assert_eq!(r["unmatched"], json!([united]), "{r}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(NodeId(united)), original.node(NodeId(united)));
+    assert!(doc.node(NodeId(before)).is_none() && doc.node(NodeId(after)).is_none());
+}
+
 #[test]
 fn image_fill_ignores_discarded_dark_specks() {
     for speck in [false, true] {

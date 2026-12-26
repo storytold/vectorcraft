@@ -17,12 +17,12 @@ use crate::Session;
 const TOLERANCE: f64 = super::super::image::DEFAULT_TOLERANCE;
 
 /// The bundled fonts alone: a copy of one that another test adds ties with its original.
-fn bundled() -> &'static FontDb {
+pub(in super::super) fn bundled() -> &'static FontDb {
     static DB: OnceLock<FontDb> = OnceLock::new();
     DB.get_or_init(|| FontDb::with_font_dirs(vec![]))
 }
 
-fn sans() -> Arc<FontFace> {
+pub(in super::super) fn sans() -> Arc<FontFace> {
     bundled().face("Source Sans 3", "Regular").unwrap()
 }
 
@@ -33,7 +33,7 @@ fn document() -> Arc<Document> {
 }
 
 /// Letter `n` of an image, with the ink `path`.
-fn piece(n: u64, path: BezPath) -> Piece {
+pub(in super::super) fn piece(n: u64, path: BezPath) -> Piece {
     Piece {
         id: NodeId(1000 + n),
         parent: None,
@@ -51,7 +51,7 @@ fn piece(n: u64, path: BezPath) -> Piece {
 }
 
 /// `ch` of Source Sans 3 Regular at `size` points, its baseline start at 0, 0.
-fn glyph(ch: char, size: f64) -> BezPath {
+pub(in super::super) fn glyph(ch: char, size: f64) -> BezPath {
     let face = sans();
     let gid = face.mapped_chars().iter().find(|(c, _)| *c == ch).unwrap().1;
     Affine::scale(size / face.units_per_em()) * (*bundled().outline(&face, gid)).clone()
@@ -59,7 +59,7 @@ fn glyph(ch: char, size: f64) -> BezPath {
 
 /// The ink of `text`'s letters at `size` points on one baseline, each one reaching a hundredth of
 /// the size into the one before it.
-pub(in crate::cmd::retype) fn touching(text: &str, size: f64) -> BezPath {
+pub(in super::super) fn touching(text: &str, size: f64) -> BezPath {
     let mut ink = PathData::default();
     for ch in text.chars() {
         let next = glyph(ch, size);

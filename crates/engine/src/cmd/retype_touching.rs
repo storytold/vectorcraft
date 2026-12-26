@@ -9,6 +9,8 @@
 //! closer one is taken, and a part that reads about as well with other cuts stays in the image. Each cut runs
 //! straight down the image, so letters that overlap by more than the tolerance, or that lean over
 //! each other, stay in it too. How a part is cut and which reading is taken are VectorCraft's own.
+//!
+//! Outlined letters united into one contour are cut and read the same way ([`super::united`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
@@ -41,6 +43,8 @@ const MAX_CROSSINGS: usize = 1 << 18;
 const COLUMNS: f64 = 128.0;
 const MIN_COLUMNS: f64 = 16.0;
 const MAX_COLUMNS: f64 = 1024.0;
+/// The parts of a column that the middle of a narrow place of drawn ink is measured at again.
+const FINE: usize = 16;
 /// Ink that narrows and widens by less than this share of the part's height is no narrow place.
 const DEPTH: f64 = 0.06;
 /// The least and the most width of a letter, over the height of its part.
@@ -126,26 +130,33 @@ pub(super) struct Touching {
     conversion_face: u32,
 }
 
-/// What the searches of one command may still cut and add.
+impl Touching {
+    /// Piece number `piece` read as `letters`, each with its ink and the glyphs it matches.
+    pub(super) fn new(piece: usize, letters: Vec<(BezPath, Vec<GlyphMatch>)>, conversion_face: u32) -> Self {
+        Touching { piece, letters: letters.into_iter().map(|(path, matches)| Letter { path, matches }).collect(), conversion_face }
+    }
+}
+
+/// What is left of the limits one command has for cutting, shared by all the parts it cuts.
 pub(super) struct Room {
-    /// Parts, of [`MAX_CUT_PARTS`].
-    parts: usize,
-    /// Pieces of those parts, of [`MAX_RUNS`].
+    /// The parts that can still be cut, at most [`MAX_CUT_PARTS`].
+    pub(super) parts: usize,
+    /// The cuts that can still be made, at most [`MAX_RUNS`].
     runs: usize,
-    /// Letters past the pieces the command has, which count toward [`MAX_PIECES`].
-    letters: usize,
+    /// The letters that can still join the command's pieces, at most [`MAX_PIECES`] in all.
+    pub(super) pieces: usize,
 }
 
 impl Room {
-    /// The room of a command that has `pieces` pieces.
+    /// The limits of a command that compares `pieces` pieces.
     pub(super) fn new(pieces: usize) -> Self {
-        Self { parts: MAX_CUT_PARTS, runs: MAX_RUNS, letters: MAX_PIECES.saturating_sub(pieces) }
+        Room { parts: MAX_CUT_PARTS, runs: MAX_RUNS, pieces: MAX_PIECES.saturating_sub(pieces) }
     }
 
-    /// How many of `wanted` more pieces the command can take. They come out of the letters' room.
+    /// How many of `wanted` more pieces the command can take. They come out of the pieces' room.
     pub(super) fn take(&mut self, wanted: usize) -> usize {
-        let taken = wanted.min(self.letters);
-        self.letters -= taken;
+        let taken = wanted.min(self.pieces);
+        self.pieces -= taken;
         taken
     }
 }
@@ -163,9 +174,44 @@ pub(super) fn read(s: &Search, room: &mut Room, faces: impl FnOnce() -> Vec<Arc<
 pub(super) fn read_with_near(
     s: &Search,
     room: &mut Room,
-    mut near: Option<&mut Near>,
+    near: Option<&mut Near>,
     faces: impl FnOnce() -> Vec<Arc<FontFace>>,
 ) -> Result<(Vec<Touching>, bool)> {
+    let (cuts, mut truncated) = read_cuts(s, room, None, near, faces)?;
+    let mut out: Vec<Touching> = cuts
+        .into_iter()
+        .filter_map(|cut| {
+            let letters = cut.best.as_ref().and_then(|r| r.letters(s, &cut.part));
+            truncated |= cut.part.limited && letters.is_none();
+            let letters = letters?;
+            let conversion_face = cut.part.conversion_face(&letters)?;
+            Some(Touching { piece: cut.part.piece, letters, conversion_face })
+        })
+        .collect();
+    // The letters take places of the pieces a command compares.
+    out.sort_by_key(|t| t.piece);
+    out.retain(|t| match room.pieces.checked_sub(t.letters.len().saturating_sub(1)) {
+        Some(left) => {
+            room.pieces = left;
+            true
+        }
+        None => {
+            truncated = true;
+            false
+        }
+    });
+    Ok((out, truncated))
+}
+
+/// Cuts parts and saves their complete readings within the command's limits, using verified glyph poses when supplied
+/// and the remaining near allowance when one is shared.
+pub(super) fn read_cuts(
+    s: &Search,
+    room: &mut Room,
+    verified: Option<&[&[GlyphMatch]]>,
+    mut near: Option<&mut Near>,
+    faces: impl FnOnce() -> Vec<Arc<FontFace>>,
+) -> Result<(Vec<Cut>, bool)> {
     // A letter cut from its neighbor is never exactly a glyph.
     if s.tolerance.is_nan() || s.tolerance <= 0.0 {
         return Ok((vec![], false));
@@ -177,38 +223,89 @@ pub(super) fn read_with_near(
     while !parts.is_empty() {
         let (count, shared) = with_shared_faces(parts);
         let ((now, later), (now_into, later_into)) = (parts.split_at(count), std::mem::take(&mut into).split_at_mut(count));
-        truncated |= read_in(s, now, shared, now_into, near.as_deref_mut())?;
+        truncated |= read_in(s, now, shared, now_into, verified, near.as_deref_mut())?;
         (parts, into) = (later, later_into);
     }
     let mut open_readings: Vec<PartReading> = std::iter::repeat_with(PartReading::default).take(open.len()).collect();
     if !open.is_empty() {
         for group in faces().chunks(MAX_FACES) {
-            truncated |= read_in(s, &open, group.to_vec(), &mut open_readings, near.as_deref_mut())?;
+            truncated |= read_in(s, &open, group.to_vec(), &mut open_readings, verified, near.as_deref_mut())?;
         }
     }
-    let read = known.iter().chain(&open).zip(readings.into_iter().chain(open_readings));
-    let mut out: Vec<Touching> = read
-        .filter_map(|(part, reading)| {
-            let letters = reading.best.and_then(|r| r.letters(s, part));
-            truncated |= part.limited && letters.is_none();
-            let letters = letters?;
-            let conversion_face = part.conversion_face(&letters)?;
-            Some(Touching { piece: part.piece, letters, conversion_face })
-        })
-        .collect();
-    // The letters take places of the pieces a command compares.
-    out.sort_by_key(|t| t.piece);
-    out.retain(|t| match room.letters.checked_sub(t.letters.len().saturating_sub(1)) {
-        Some(left) => {
-            room.letters = left;
-            true
-        }
-        None => {
-            truncated = true;
-            false
-        }
-    });
+    let read = known.into_iter().chain(open).zip(readings.into_iter().chain(open_readings));
+    let out = read.map(|(part, reading)| Cut { part, best: reading.best }).collect();
     Ok((out, truncated))
+}
+
+/// A cut part and its readings, including lines in fonts that use other cuts.
+pub(super) struct Cut {
+    part: Part,
+    best: Option<Reading>,
+}
+
+impl Cut {
+    pub(super) fn piece(&self) -> usize {
+        self.part.piece
+    }
+
+    pub(super) fn limited(&self) -> bool {
+        self.part.limited
+    }
+
+    /// Whether the part's font list allows this face.
+    pub(super) fn tried(&self, face: u32) -> bool {
+        self.part.faces.is_empty() || self.part.faces.iter().any(|f| f.id() == face)
+    }
+
+    /// The faces with complete readings of this part.
+    pub(super) fn faces(&self) -> impl Iterator<Item = u32> + '_ {
+        self.best.iter().flat_map(|r| r.whole.iter().chain(r.lines.iter().filter_map(|line| line.first().map(|f| &f.glyph))).map(|m| m.face.id()))
+    }
+
+    /// The part's closest reading, or its closest reading in one face.
+    pub(super) fn letters(&self, s: &Search, face: Option<u32>) -> Option<Vec<(BezPath, Vec<GlyphMatch>)>> {
+        let best = self.best.as_ref()?;
+        let restricted;
+        let reading = match face {
+            Some(face) => {
+                restricted = best.in_face(&self.part, face)?;
+                &restricted
+            }
+            None => best,
+        };
+        reading.letters(s, &self.part).map(|letters| letters.into_iter().map(|l| (l.path, l.matches)).collect())
+    }
+
+    /// Whether another font that reads the outline can read this part about as well with different cuts.
+    pub(super) fn has_competing_cuts(&self, face: u32, complete: &BTreeSet<u32>, tolerance: f64) -> bool {
+        let Some(best) = &self.best else { return false };
+        let Some(chosen) = best.in_face(&self.part, face) else { return false };
+        let borders = &self.part.borders;
+        let same_cut = SAME_CUT * self.part.height;
+        !chosen.is_whole()
+            && complete.iter().filter(|&&other| other != face).filter_map(|&other| best.in_face(&self.part, other)).any(|other| {
+                about_as_good(other.worst, chosen.worst, tolerance)
+                    && (other.spans.len() != chosen.spans.len()
+                        || other.spans.iter().zip(&chosen.spans).any(|(&(_, a), &(_, b))| cuts_differ(borders[a], borders[b], same_cut)))
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_fits(piece: usize, fits: Vec<(usize, usize, GlyphMatch)>, tolerance: f64) -> Self {
+        let borders = vec![0.0, 10.0, 20.0, 30.0];
+        let mut fits: Vec<_> = fits.into_iter().map(|(from, to, glyph)| Fit { step: Step { from, to, residual: glyph.residual }, glyph }).collect();
+        fits.sort_by_key(|f| f.step.from);
+        let runs = fits
+            .iter()
+            .map(|f| {
+                let Step { from, to, .. } = f.step;
+                Run { from, to, path: Rect::new(borders[from], 0.0, borders[to], 10.0).to_path(0.0) }
+            })
+            .collect();
+        let best = reading_from_fits(&borders, &fits, None, tolerance);
+        let part = Part { piece, turn: 0.0, height: 10.0, borders, runs, faces: vec![], beside: vec![], limited: false };
+        Cut { part, best }
+    }
 }
 
 /// How many of the first `parts` (one at least) have no more than [`MAX_FACES`] fonts between them,
@@ -226,7 +323,14 @@ fn with_shared_faces(parts: &[Part]) -> (usize, Vec<Arc<FontFace>>) {
 }
 
 /// Reads each part in another batch of faces and reports whether a limit made a search incomplete.
-fn read_in(s: &Search, parts: &[Part], faces: Vec<Arc<FontFace>>, readings: &mut [PartReading], mut near: Option<&mut Near>) -> Result<bool> {
+fn read_in(
+    s: &Search,
+    parts: &[Part],
+    faces: Vec<Arc<FontFace>>,
+    readings: &mut [PartReading],
+    verified: Option<&[&[GlyphMatch]]>,
+    mut near: Option<&mut Near>,
+) -> Result<bool> {
     vectorcraft_doc::cancel::check()?;
     if near.as_ref().is_some_and(|near| near.work == 0) {
         return read_batch(parts, readings, 0, |_| (None, true));
@@ -238,7 +342,13 @@ fn read_in(s: &Search, parts: &[Part], faces: Vec<Arc<FontFace>>, readings: &mut
     let index = RetypeIndex::build_near_in(s.db, faces, &BTreeSet::new(), &keys, s.script);
     let index = if let Some(near) = near.as_ref() { index.with_near_work(near.work) } else { index };
     let limited = read_batch(parts, readings, complete, |part| {
-        let reading = reading_of(s, part, &index);
+        let reading = match verified {
+            Some(verified) => reading_with_anchors(s, part, &index, || {
+                let beside: Vec<_> = part.beside.iter().map(|i| verified.get(*i).copied().unwrap_or_default()).collect();
+                agreeing_anchors(&beside, s.tolerance)
+            }),
+            None => reading_of(s, part, &index),
+        };
         (reading, index.near_work_is_spent())
     })?;
     if let Some(near) = near {
@@ -312,6 +422,23 @@ struct Reading {
 }
 
 impl Reading {
+    /// Chooses the closest row in one face using the fits already available for this part.
+    fn in_face(&self, part: &Part, face: u32) -> Option<Self> {
+        if self.is_whole() {
+            let whole: Vec<_> = self.whole.iter().filter(|m| m.face.id() == face).cloned().collect();
+            return Some(Self { spans: self.spans.clone(), worst: whole.first()?.residual, lines: vec![], lines_omitted: false, whole });
+        }
+        let lines: Vec<_> = self.lines.iter().filter(|line| line.first().is_some_and(|f| f.glyph.face.id() == face)).cloned().collect();
+        let (worst, row) = lines
+            .iter()
+            .filter_map(|line| {
+                let steps: Vec<_> = line.iter().map(|f| f.step).collect();
+                best_row(&part.borders, &steps, None, 0.0)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some(Self { spans: row.iter().map(|l| (l.from, l.to)).collect(), worst, lines, lines_omitted: false, whole: vec![] })
+    }
+
     /// Whether the reading uses a single whole glyph.
     fn is_whole(&self) -> bool {
         self.spans.len() == 1
@@ -343,7 +470,7 @@ impl Reading {
             let steps: Vec<_> = line.iter().map(|f| f.step).collect();
             best_row(&part.borders, &steps, Some(&cuts), SAME_CUT * part.height)
         });
-        others.map(|(worst, _)| worst).any(|worst| worst - self.worst < AS_GOOD * tolerance)
+        others.map(|(worst, _)| worst).any(|worst| about_as_good(worst, self.worst, tolerance))
     }
 
     /// The matches for the chosen cuts, using the closest complete line per font.
@@ -363,9 +490,9 @@ impl Reading {
 
     /// The letters of a whole glyph or split reading. A split is discarded if another cut reads
     /// about as well or if every letter is a plain shape, like the bars of a drawn grid.
-    fn letters(self, s: &Search, part: &Part) -> Option<Vec<Letter>> {
+    fn letters(&self, s: &Search, part: &Part) -> Option<Vec<Letter>> {
         if self.is_whole() {
-            return Some(vec![Letter { path: s.pieces.get(part.piece)?.path.clone(), matches: self.whole }]);
+            return Some(vec![Letter { path: s.pieces.get(part.piece)?.path.clone(), matches: self.whole.clone() }]);
         }
         if self.is_ambiguous(part, s.tolerance) {
             return None;
@@ -375,7 +502,7 @@ impl Reading {
             return None;
         }
         let path = |span: (usize, usize)| part.runs.iter().find(|r| (r.from, r.to) == span).map(|r| r.path.clone());
-        self.spans.into_iter().zip(matches).map(|(span, matches)| Some(Letter { path: path(span)?, matches })).collect()
+        self.spans.iter().copied().zip(matches).map(|(span, matches)| Some(Letter { path: path(span)?, matches })).collect()
     }
 }
 
@@ -403,7 +530,7 @@ fn near_keys(s: &Search, parts: &[Part], limit: usize, mut near: Option<&mut Nea
 }
 
 /// Reports whether a key is represented, adding it when no equivalent key is present and space remains.
-fn add_near_key(keys: &mut Vec<NearKey>, key: NearKey, limit: usize, near: Option<&mut Near>) -> bool {
+pub(super) fn add_near_key(keys: &mut Vec<NearKey>, key: NearKey, limit: usize, near: Option<&mut Near>) -> bool {
     if keys.iter().any(|k| k.contours == key.contours && (k.compact - key.compact).abs() <= SAME_KEY * k.compact) {
         return true;
     }
@@ -451,8 +578,10 @@ struct Run {
     path: BezPath,
 }
 
-/// An ink group in an image with a part to cut.
+/// An ink group in an image, or a shape of united letters, with a part to cut.
 struct Image {
+    /// It is a drawn shape, so its narrow places are measured between the columns too.
+    drawn: bool,
     turn: f64,
     faces: Vec<Arc<FontFace>>,
     /// Its matched letters by number, each with its box turned level.
@@ -478,12 +607,12 @@ fn voted_faces<'a>(fits: impl Iterator<Item = &'a Fitted>) -> impl Iterator<Item
 
 impl Image {
     fn new(s: &Search, id: NodeId, group: Option<usize>) -> Self {
-        let turn = match s.d.node(id).map(|n| &n.kind) {
+        let (turn, drawn) = match s.d.node(id).map(|n| &n.kind) {
             Some(NodeKind::Image(img)) => {
                 let [a, b, ..] = img.xf.as_coeffs();
-                b.atan2(a)
+                (b.atan2(a), false)
             }
-            _ => 0.0,
+            kind => (0.0, kind.is_some()),
         };
         let matched = || {
             s.pieces
@@ -493,6 +622,7 @@ impl Image {
                 .filter(move |(_, (pc, fit))| pc.image == Some(id) && pc.other == group && fit.iter().any(|f| f.character))
         };
         Image {
+            drawn,
             turn,
             faces: voted_faces(matched().map(|(_, (_, fit))| fit)).take(MAX_SHARED_FACES).collect(),
             letters: matched().map(|(i, (pc, _))| (i, level(&pc.path, turn).bounding_box())).collect(),
@@ -528,11 +658,10 @@ fn level(path: &BezPath, turn: f64) -> BezPath {
     Affine::rotate(-turn) * path.clone()
 }
 
-/// The letters traced from images that match nothing, cut at their narrow places, in order, up to
-/// [`MAX_CUT_PARTS`] of them and [`MAX_RUNS`] pieces between them, as `room` has left, and whether
-/// that left some out.
+/// The parts that match nothing, cut at their narrow places, in order, up to the parts and the cuts
+/// that `room` has left, and whether that left some out.
 fn cut_parts(s: &Search, room: &mut Room) -> Result<(Vec<Part>, bool)> {
-    let mut images = HashMap::new();
+    let mut images: HashMap<(NodeId, Option<usize>), Image> = HashMap::new();
     let (mut out, mut truncated) = (vec![], false);
     for (piece, (pc, fit)) in s.pieces.iter().zip(s.fitted).enumerate() {
         let Some(id) = pc.image.filter(|_| fit.is_empty() && !pc.keeps_outline) else { continue };
@@ -551,7 +680,7 @@ fn cut_parts(s: &Search, room: &mut Room) -> Result<(Vec<Part>, bool)> {
         let image = images.entry((id, pc.other)).or_insert_with(|| Image::new(s, id, pc.other));
         let path = level(&pc.path, image.turn);
         let bounds = path.bounding_box();
-        let Some((borders, limited)) = borders(&path, bounds) else {
+        let Some((borders, limited)) = borders(&path, bounds, image.drawn) else {
             truncated = true;
             continue;
         };
@@ -641,7 +770,11 @@ fn runs(path: &BezPath, bounds: Rect, borders: &[f64], spans: Vec<(usize, usize)
 /// `None` for a part whose outline crosses them more than [`MAX_CROSSINGS`] times.
 fn column_ink(path: &BezPath, b: Rect) -> Option<Vec<f64>> {
     let columns = (b.width() / b.height() * COLUMNS).clamp(MIN_COLUMNS, MAX_COLUMNS).round();
-    let step = b.width() / columns;
+    ink_from(path, b.height(), b.x0, b.width() / columns, columns)
+}
+
+/// [`column_ink`] at `columns` columns `step` wide, the first starting at `x0`, of a part `height` high.
+fn ink_from(path: &BezPath, height: f64, x0: f64, step: f64, columns: f64) -> Option<Vec<f64>> {
     if !step.is_finite() || step <= 0.0 {
         return Some(vec![]);
     }
@@ -650,17 +783,17 @@ fn column_ink(path: &BezPath, b: Rect) -> Option<Vec<f64>> {
     let mut cross = |a: Point, z: Point| {
         let (l, r) = if a.x <= z.x { (a, z) } else { (z, a) };
         // The columns whose middle lies from `l`, itself included, to `r`.
-        let column = |x: f64| ((x - b.x0) / step - 0.5).ceil().clamp(0.0, columns) as usize;
+        let column = |x: f64| ((x - x0) / step - 0.5).ceil().clamp(0.0, columns) as usize;
         for (k, at) in crossed.iter_mut().enumerate().take(column(r.x)).skip(column(l.x)) {
             count += 1;
             if count <= MAX_CROSSINGS {
-                let x = b.x0 + (k as f64 + 0.5) * step;
+                let x = x0 + (k as f64 + 0.5) * step;
                 at.push(l.y + (x - l.x) / (r.x - l.x) * (r.y - l.y));
             }
         }
     };
     let (mut start, mut last) = (Point::ZERO, Point::ZERO);
-    kurbo::flatten(path, (b.height() * 1e-3).max(f64::MIN_POSITIVE), |el| match el {
+    kurbo::flatten(path, (height * 1e-3).max(f64::MIN_POSITIVE), |el| match el {
         PathEl::MoveTo(p) => {
             cross(last, start);
             (start, last) = (p, p);
@@ -736,11 +869,24 @@ fn valleys(ink: &[f64], depth: f64) -> Vec<Valley> {
         .collect()
 }
 
+/// The place closest to `x` with the least ink within a column of it, the columns of the part `path`,
+/// `height` high, being `step` wide: `x` is the middle of a narrow place, known to a column alone.
+/// `None` for a part too complex to measure ([`column_ink`]).
+fn narrowest(path: &BezPath, height: f64, x: f64, step: f64) -> Option<f64> {
+    let (from, fine) = (x - step, step / FINE as f64);
+    let ink = ink_from(path, height, from, fine, 3.0 * FINE as f64)?;
+    // The outline is flattened within this much, so ink this close is the same.
+    let most = ink.iter().copied().fold(f64::INFINITY, f64::min) + height * 1e-3;
+    let places = ink.iter().enumerate().filter(|(_, v)| **v <= most).map(|(k, _)| from + (k as f64 + 0.5) * fine);
+    Some(places.min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs())).unwrap_or(x))
+}
+
 /// Where the letters of the level part `path` with the box `b` may start or end: its two sides and,
 /// at each of its narrowest places, the middle and both ends, as a stem starts at once and two bowls
-/// touch where the ink is least. Also reports whether more narrow places were found. The borders
-/// are empty without a narrow place. `None` means the part is too complex to measure ([`column_ink`]).
-fn borders(path: &BezPath, b: Rect) -> Option<(Vec<f64>, bool)> {
+/// touch where the ink is least. The middles of a `drawn` part are measured again ([`narrowest`]).
+/// Also reports whether more narrow places were found. The borders are empty without a narrow
+/// place. `None` means the part is too complex to measure ([`column_ink`]).
+fn borders(path: &BezPath, b: Rect, drawn: bool) -> Option<(Vec<f64>, bool)> {
     if b.width() <= 0.0 || b.height() <= 0.0 {
         return Some((vec![], false));
     }
@@ -755,9 +901,11 @@ fn borders(path: &BezPath, b: Rect) -> Option<(Vec<f64>, bool)> {
     let step = b.width() / ink.len() as f64;
     let same = SAME_BORDER * b.height();
     let mut out = vec![b.x0, b.x1];
+    let at = |k: usize| b.x0 + k as f64 * step;
+    let middle = |v: &Valley| if drawn { narrowest(path, b.height(), at(v.middle), step) } else { Some(at(v.middle)) };
+    let middles: Vec<f64> = found.iter().map(middle).collect::<Option<_>>()?;
     // The middles first, so an end close to one gives way to it.
-    for k in found.iter().map(|v| v.middle).chain(found.iter().flat_map(|v| [v.left, v.right])) {
-        let x = b.x0 + k as f64 * step;
+    for x in middles.into_iter().chain(found.iter().flat_map(|v| [at(v.left), at(v.right)])) {
         if !out.iter().any(|o| (o - x).abs() < same) {
             out.push(x);
         }
@@ -813,14 +961,18 @@ fn glyphs(s: &Search, index: &RetypeIndex, faces: &[Arc<FontFace>], turn: f64, p
     } else {
         faces.iter().flat_map(|f| traced_painted(index, index.near_matches_in(path, s.tolerance, f.id()), path, s.tolerance)).collect()
     };
-    // Each pose alone, read along the image's rows. A mark is no letter of its own.
+    upright(&found, turn).collect()
+}
+
+/// Each pose of the glyphs `found` alone, read along the rows of an image turned by `turn`. A mark is
+/// no letter of its own.
+pub(super) fn upright(found: &[GlyphMatch], turn: f64) -> impl Iterator<Item = GlyphMatch> {
     found
         .iter()
         .filter(|m| !is_combining_mark(m.ch))
         .flat_map(|m| m.poses())
-        .filter(|m| angle_apart(m.angle, turn) <= ASKEW)
+        .filter(move |m| angle_apart(m.angle, turn) <= ASKEW)
         .map(|m| GlyphMatch { alts: vec![], alt_residuals: vec![], ..m })
-        .collect()
 }
 
 fn angle_apart(a: f64, b: f64) -> f64 {
@@ -829,7 +981,7 @@ fn angle_apart(a: f64, b: f64) -> f64 {
 
 /// Are `a` and `m` glyphs of one line of type: the same font, size, turn and baseline, as far apart
 /// as a line of near matches lets them be ([`super::Line::continues`])?
-fn on_one_line(a: &GlyphMatch, m: &GlyphMatch, slack: f64) -> bool {
+pub(super) fn on_one_line(a: &GlyphMatch, m: &GlyphMatch, slack: f64) -> bool {
     let along = Vec2::new(a.angle.cos(), a.angle.sin());
     a.face.id() == m.face.id()
         && (m.scale - a.scale).abs() <= a.scale * slack
@@ -859,9 +1011,14 @@ fn fits(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<Fit> {
 fn anchors(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<GlyphMatch> {
     let beside: Vec<Vec<GlyphMatch>> =
         part.beside.iter().map(|i| s.pieces.get(*i).map_or_else(Vec::new, |pc| glyphs(s, index, &part.faces, part.turn, &pc.path))).collect();
+    agreeing_anchors(&beside.iter().map(Vec::as_slice).collect::<Vec<_>>(), s.tolerance)
+}
+
+/// The glyph poses that agree with a majority of the neighboring letters.
+fn agreeing_anchors(beside: &[&[GlyphMatch]], tolerance: f64) -> Vec<GlyphMatch> {
     // A glyph agrees with itself, so its own letter counts.
-    let agreeing = |a: &GlyphMatch| beside.iter().filter(|ms| ms.iter().any(|m| on_one_line(a, m, s.tolerance))).count();
-    beside.iter().flatten().filter(|a| 2 * agreeing(a) > beside.len()).cloned().collect()
+    let agreeing = |a: &GlyphMatch| beside.iter().filter(|ms| ms.iter().any(|m| on_one_line(a, m, tolerance))).count();
+    beside.iter().copied().flatten().filter(|a| 2 * agreeing(a) > beside.len()).cloned().collect()
 }
 
 /// The lines starting at `first`, with every glyph agreeing with it and with one common anchor
@@ -887,6 +1044,11 @@ fn lines_from<'a>(first: &'a Fit, rest: &[&'a Fit], beside: Option<&[GlyphMatch]
 
 /// A whole glyph if the path fits one, otherwise the closest split reading in the faces tried for it.
 fn reading_of(s: &Search, part: &Part, index: &RetypeIndex) -> Option<Reading> {
+    reading_with_anchors(s, part, index, || anchors(s, part, index))
+}
+
+/// Reads a part using the supplied neighboring glyph poses when it needs anchors.
+fn reading_with_anchors(s: &Search, part: &Part, index: &RetypeIndex, anchors: impl FnOnce() -> Vec<GlyphMatch>) -> Option<Reading> {
     let last = part.borders.len().checked_sub(1)?;
     let mut whole = glyphs(s, index, &part.faces, part.turn, &s.pieces.get(part.piece)?.path);
     whole.sort_by(|a, b| a.residual.total_cmp(&b.residual));
@@ -897,7 +1059,7 @@ fn reading_of(s: &Search, part: &Part, index: &RetypeIndex) -> Option<Reading> {
     if !fits.iter().any(|f| f.step.to == last) {
         return None;
     }
-    let anchors = (!part.beside.is_empty()).then(|| anchors(s, part, index));
+    let anchors = (!part.beside.is_empty()).then(anchors);
     reading_from_fits(&part.borders, &fits, anchors.as_deref(), s.tolerance)
 }
 
@@ -938,6 +1100,14 @@ fn reading_from_fits(borders: &[f64], fits: &[Fit], anchors: Option<&[GlyphMatch
     Some(Reading { spans, worst, lines, lines_omitted: false, whole: vec![] })
 }
 
+fn about_as_good(other: f64, chosen: f64, tolerance: f64) -> bool {
+    other - chosen < AS_GOOD * tolerance
+}
+
+fn cuts_differ(a: f64, b: f64, same_cut: f64) -> bool {
+    (a - b).abs() > same_cut
+}
+
 /// The row of `steps` (by the border each starts at) from the first of `borders` to the last whose
 /// letter furthest from its glyph is closest to it, with that distance: of rows as close, the one of
 /// fewest letters. With `other_than`, the borders the letters of another row end at, only a row of
@@ -951,7 +1121,7 @@ fn best_row(borders: &[f64], steps: &[Step], other_than: Option<&[usize]>, same_
         let (Some(end), before) = (borders.get(step.to), step.from) else { continue };
         for n in 0..last {
             // Is the cut this letter ends at, the row's `n`th, not the other row's?
-            let moved = other_than.is_some_and(|o| o.get(n).and_then(|c| borders.get(*c)).is_none_or(|c| (c - end).abs() > same_cut));
+            let moved = other_than.is_some_and(|o| o.get(n).and_then(|c| borders.get(*c)).is_none_or(|c| cuts_differ(*c, *end, same_cut)));
             for apart in [false, true] {
                 let so_far = if n == 0 { (before == 0 && !apart).then_some(0.0) } else { best.get(&(before, n, apart)).map(|b| b.0) };
                 let Some(so_far) = so_far else { continue };
@@ -1015,8 +1185,9 @@ impl Separated {
 /// `pieces` with each part in `read` replaced by its letters. With an `area`, only split letters
 /// whose centers lie inside it are kept.
 pub(super) fn separated(pieces: Vec<Piece>, read: Vec<Touching>, area: Option<Rect>) -> Separated {
-    // Traced pieces use ids starting at the document's next free id. Letters use ids above those pieces.
-    let mut next = pieces.iter().filter(|pc| pc.image.is_some()).map(|pc| pc.id.0).max().unwrap_or(0).saturating_add(1);
+    // Traced pieces use ids starting at the document's next free id. Letters use ids above those pieces, or
+    // above the outlines when nothing is traced.
+    let mut next = pieces.iter().map(|pc| (pc.image.is_some(), pc.id.0)).max().map_or(0, |(_, id)| id).saturating_add(1);
     let mut read: HashMap<usize, Touching> = read.into_iter().map(|t| (t.piece, t)).collect();
     let mut out = Separated {
         pieces: Vec::with_capacity(pieces.len()),

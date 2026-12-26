@@ -23405,6 +23405,32 @@ found, and the limits start again for that match.
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
 ```
 
+Outlined letters united into one contour, with Pathfinder › Unite for example, are read too, unless `tolerance` is 0. An
+upright outline that matches nothing, neither whole nor split into its glyphs, is taken as its separate pieces of ink.
+Each piece is a glyph or is cut into letters, as letters that touch in an image are (below), in the loaded fonts. A letter
+may lie `tolerance` from its glyph, 0.02 when it is omitted, which is less than for an image's letters. The shape becomes
+type only when every piece reads, all of them in one font, and when at least one piece was cut. A piece that a glyph fits
+whole, turned or within 0.03 too, is never cut. The shape stays an outline when:
+
+- a piece reads about as well with other cuts;
+- no letter or digit in it is more than a plain bar, or it reads as one glyph repeated at one size, as a drawn chain does;
+- it has a stroke, which type would also draw between the letters;
+- it has an opacity below 100%, a blend mode other than Normal or a gradient or pattern fill, and its letters would become
+  more than one object;
+- its letters overlap deeply or lean over each other, or it is turned.
+
+When a united shape needs to paint as one object, its letters start a line of their own so neighboring shapes can convert separately.
+When `tolerance` is omitted, united letters also have lines of their own, so their wider tolerance leaves the size and angle
+of neighboring exact matches intact. With a positive `tolerance`, united letters may share a line with neighboring outlines
+when their paint and placement allow it.
+The type replaces the whole shape, with its fill, opacity and blend mode, in one undo step. `type.retypeFonts` and
+`type.retypeScan` compare such letters whatever the shape's paint is. Letters that lie closer
+than the font sets them become one object each. The 64 shapes, 2,048 cuts and 2,048 pieces that a command has for letters that
+touch hold for the letters of images and of outlines together, the images first. A command looks for united letters in
+outlines of up to 65,536 path elements each and 262,144 in all, with 512 contours each and 16,384 in all. `truncated` is set when a
+limit leaves an outline unread, including when an eligible outline cannot be tried because no split part or piece slot remains.
+These rules are VectorCraft's own.
+
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
 255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
@@ -25125,10 +25151,10 @@ shapes that match a glyph join the word beside them. When no such word is found,
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
 first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order. Letters of an image
-that touch count one each in `shapes`, and the shape they make has one number.
+that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
 `fonts` ranks the fonts by the shapes of that group alone, the first `count` (1 to 96, default 10) of them. With `area`,
 `[x0, y0, x1, y1]` with x0 < x1 and y0 < y1, the reply has one group: the shapes whose middle lies in the area.
-Of letters that touch, each counts only when its own middle lies in the area too, and none is read when the middle of the
+Of letters that touch or are united, each counts only when its own middle lies in the area too, and none is read when the middle of the
 shape they make lies outside it. The part
 of a placed image in the area is traced at the image's own resolution and with a threshold of its own, so light lettering on a dark
 ground and lettering on a plate with transparent surroundings are read too. A part of more than 67,108,864 pixels is scaled

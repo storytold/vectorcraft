@@ -842,6 +842,24 @@ fn a_run_away_from_the_command_loads_the_faces_it_finds() {
 }
 
 #[test]
+fn united_letters_read_after_a_run_away_from_the_command() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let ink = super::super::touching::tests::touching("do", 36.0);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("path.create", &json!({"d": ink.to_svg()})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for (cmd, key) in [("type.retypeFonts", "shapes"), ("type.retype", "texts")] {
+        let run = super::RetypeRun::prepare(&s, cmd, &json!({})).unwrap().expect("the shape matches no glyph, so the installed fonts are searched");
+        run.run_in(&db).unwrap().hand_in(&mut s);
+        let r = s.execute(cmd, run.params()).unwrap();
+        assert_eq!(r[key], if key == "shapes" { json!(2) } else { json!(["d", "o"]) }, "{cmd}: {r}");
+        assert_eq!(r["installed"], json!({"read": 0, "skipped": 0}), "{cmd} takes what the run found: {r}");
+    }
+}
+
+#[test]
 fn what_a_search_found_is_handed_to_the_next_command_in_its_document() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
