@@ -206,7 +206,6 @@ pub(crate) use perspective::{scale_perspective, take_plane};
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
-pub(crate) use types::MAX_PATTERNS;
 pub(crate) use types::default_black;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place, PlacedTail, Raster,
