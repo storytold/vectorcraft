@@ -216,9 +216,11 @@ impl Found {
         let (blend, brushed) = match item {
             AppearanceItem::Fill(l) => {
                 if let Some((corners, _)) = l.mesh_inks.as_ref().and_then(|inks| inks.of(&l.paint)) {
-                    self.inks.extend(corners.iter().filter_map(|(_, swatch, tint)| {
-                        swatch.as_ref().filter(|name| *tint > 0.0 && spot_color(d, name).is_some()).cloned()
-                    }));
+                    self.inks.extend(
+                        corners
+                            .iter()
+                            .filter_map(|(_, swatch, tint)| swatch.as_ref().filter(|name| *tint > 0.0 && spot_color(d, name).is_some()).cloned()),
+                    );
                 }
                 (l.blend, false)
             }
