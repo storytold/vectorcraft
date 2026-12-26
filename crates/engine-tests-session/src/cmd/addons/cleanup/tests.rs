@@ -279,7 +279,7 @@ fn make_issue(s: &mut Session, kind: &str) {
     }
 }
 
-const KINDS: [&str; 16] = [
+const KINDS: &[&str] = &[
     "emptyText",
     "strayPoints",
     "unpainted",
@@ -306,7 +306,7 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     assert_eq!(clean.execute("addon.cleanup.check", &json!({})).unwrap()["total"], 0, "clean art has no issues");
     assert_eq!(clean.execute("addon.cleanup.fix", &json!({"scope": "document"})).unwrap()["total"], 0);
     assert_eq!(node(&clean, r).unwrap(), before);
-    for kind in KINDS {
+    for &kind in KINDS {
         let mut s = session();
         let r = rect(&mut s, 200.0, 20.0, 80.0, 60.0);
         make_issue(&mut s, kind);
@@ -596,7 +596,7 @@ fn doubled_type_within_a_point_is_a_duplicate() {
 #[test]
 fn fix_all_is_one_undo_step() {
     let mut s = session();
-    for kind in KINDS {
+    for &kind in KINDS {
         make_issue(&mut s, kind);
     }
     select(&mut s, &[]);

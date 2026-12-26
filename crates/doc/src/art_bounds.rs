@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Rect, union_opt};
 
-use crate::symbols::{KeptKey, Reads};
+use crate::symbols::{KeptKey, OutsideInputs, Reads, outside_inputs};
 use crate::{Document, Node, NodeId, SymbolBoxes};
 
 /// A group or layer that holds fewer objects than this, at any depth, keeps its own box alone: when
@@ -53,10 +53,8 @@ impl Measured {
     }
 }
 
-/// What boxes depend on outside the document: the caller's font number, the inputs of the regions
-/// that clipping paths with live effects or member overlap clip to, and the number that changes
-/// with what envelopes measure type by.
-type Outside = (u64, (u64, bool), Option<u64>);
+/// The caller's font number, and what boxes depend on outside the document.
+type Outside = (u64, OutsideInputs);
 
 /// [`Document::art_bounds`] kept with the boxes of the objects it was made from. The next version of
 /// the document measures the objects that changed and takes the boxes of the others.
@@ -73,16 +71,17 @@ impl KeptArtBounds {
     /// fonts. Everything is measured when it changes.
     ///
     /// A group or layer with paint or a clipping path of its own is measured whole when something
-    /// in it changes. Symbol instances are measured when the document's symbols change.
+    /// in it changes. Symbol instances are measured when the document's symbols, patterns, or
+    /// Don't Fill Open Paths setting changes.
     pub fn measure(&mut self, doc: &Document, fonts: u64) -> Option<Rect> {
-        let regions = crate::hit::clip_region_inputs();
-        let outside = (fonts, regions, crate::live::type_ink_inputs());
+        let inputs = outside_inputs();
+        let outside = (fonts, inputs);
         if self.outside != Some(outside) {
             *self = Self { outside: Some(outside), ..Self::default() };
         }
-        let same_symbols = self.symbols.as_ref().is_some_and(|s| s.is_of(doc, regions));
+        let same_symbols = self.symbols.as_ref().is_some_and(|s| s.is_of(doc, inputs));
         if !same_symbols {
-            self.symbols = Some(KeptKey::of(doc, regions));
+            self.symbols = Some(KeptKey::of(doc, inputs));
         }
         let symbols = doc.symbol_boxes();
         Walk { symbols: &symbols, same_symbols }.update(&mut self.layers, &doc.layers);

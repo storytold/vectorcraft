@@ -471,7 +471,10 @@ fn a_half_circle_from_minus_front_rounds_at_both_corners() {
     assert_eq!(half.anchor_count(), 3, "{half:?}");
 
     let check = |what: &str, rounded: &craft_geom::PathData| {
+        assert_eq!(rounded.subpaths.len(), 1, "{what}: {rounded:?}");
         let outline = &rounded.subpaths[0];
+        // Two anchors for each of the two corners, and the one in the middle of the arc.
+        assert_eq!(outline.anchors.len(), 5, "{what}: {rounded:?}");
         // Each cut starts 15 pt from the corner along the straight side, and the corner is gone.
         for (corner, cut) in [(50.0, 65.0), (150.0, 135.0)] {
             let (corner, cut) = (Point::new(100.0, corner), Point::new(100.0, cut));
