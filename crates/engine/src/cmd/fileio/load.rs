@@ -3429,9 +3429,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
                     || note.starts_with("the file was read up to an error")
             }
             "svg" | "svgz" => {
-                matches!(note, EDITING_DAMAGED | EDITING_STALE)
-                    || note.starts_with(VARIABLE_DATA_UNREAD)
-                    || vectorcraft_svg::is_loss(note)
+                matches!(note, EDITING_DAMAGED | EDITING_STALE) || note.starts_with(VARIABLE_DATA_UNREAD) || vectorcraft_svg::is_loss(note)
             }
             _ => false,
         }
