@@ -1354,11 +1354,12 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         if let NodeKind::Text(t) = &n.kind {
             t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| drawn(&mut stack, false, i.symbol.as_str(), at.deeper(1)));
         }
-        let members = if hidden == Hidden::InBlend || shows_hidden_members(n, false) { Hidden::InBlend } else { Hidden::LeftOut };
+        let in_blend = hidden == Hidden::InBlend;
+        let members = if shows_hidden_members(n, in_blend) { Hidden::InBlend } else { Hidden::LeftOut };
         // Hidden fills and strokes and strokes without a width are not written, except that the steps
         // of a blend can show them. The object's own fills and strokes come first in `node_paints`.
         let items = &n.appearance.items;
-        let written = |i: usize| members == Hidden::InBlend || items.get(i).is_none_or(paints);
+        let written = |i: usize| in_blend || members == Hidden::InBlend || items.get(i).is_none_or(paints);
         let own = node_paints(n).enumerate().filter(|(i, _)| written(*i)).map(|(_, paint)| paint);
         for paint in own.chain(override_paints(n)) {
             if let Paint::Pattern { pattern, .. } = paint {

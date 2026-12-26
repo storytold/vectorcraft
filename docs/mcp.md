@@ -13243,10 +13243,10 @@ it. In a document whose raster effects are drawn before the file is written, hid
 ones. The limit does not count the Repeaters that an instance expands while it is in perspective, has a color adjustment
 of its own or has effects on its fill or stroke. It also does not count what is expanded only to find the shapes that the
 fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect. The Repeaters in the enabled opacity
-masks that the file holds (SVG other than SVG Tiny, PDF and print) and in the pattern tiles that its art uses (SVG, PDF,
-print, EPS and EMF) count after those in the layers. Those in a mask count for each object with that mask, and formats
-without masks do not count them. Print as Bitmap draws each Repeater with its distortion and effects, so it gives no such warning. A legacy
-`.ai` file (`aiVersion`) holds each
+masks that the file holds (SVG other than SVG Tiny, PDF and print) count with the object that has the mask, for each
+object with that mask, and formats without masks do not count them. Those in the pattern tiles that its art uses (SVG,
+PDF, print, EPS and EMF) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
+effects, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each
 distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents that
 way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
 the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater

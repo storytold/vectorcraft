@@ -1704,6 +1704,12 @@ fn exports_bake_the_masks_and_tiles_of_the_hidden_members_of_a_blend() {
         d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
         assert_eq!(bake_document_placing_symbols(&d, true, ALL).is_some_and(|d| tile_moved(&d, "Tile")), used);
     }
+    // An envelope that is a key shows its content as the blend's keys show it: not what is hidden there.
+    for visible in [true, false] {
+        let mut d = doc_with(Node::new(NodeId(710), still(envelope(Node { visible, ..patterned(700, "Tile") }, false))));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
+        assert_eq!(bake_document_placing_symbols(&d, true, ALL).is_some_and(|d| tile_moved(&d, "Tile")), visible);
+    }
     // A blend with one key has no steps, so its hidden key does not show.
     for (visible, used) in [(true, true), (false, false)] {
         let key = Node { visible, ..patterned(700, "Tile") };

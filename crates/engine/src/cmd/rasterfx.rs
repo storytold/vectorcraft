@@ -1198,12 +1198,13 @@ fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
 /// [`walk`] for `art` of an opacity mask or a pattern's tile, with its geometry effects baked first,
 /// as those of the layers are: writers bake them too, which would reshape an object but not the
 /// image made for it. A mask in a symbol's art keeps them live: an instance that scales the art does
-/// not scale what they do.
+/// not scale what they do. So do the tiles of a pattern that nothing drawn uses, so that the Repeaters
+/// in them take nothing from what those in the others may generate.
 fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Option<Node> {
     if !needs(art, report.which) {
         return None;
     }
-    let baked = if report.in_symbol { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
+    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
     let Some(baked) = baked else { return walk(out, art, report) };
     Some(walk(out, &baked, report).unwrap_or(baked))
 }
@@ -1585,7 +1586,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
     }
-    report.in_symbol = true;
+    report.keeps_live = true;
     for i in 0..out.symbols.len() {
         if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| walk(&mut out, &a, report))
             && let Some(s) = out.symbols.get_mut(i)
@@ -1593,17 +1594,13 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
             s.art = Arc::new(art);
         }
     }
-    report.in_symbol = false;
     // SVG Tiny has no masks.
     let painted = effects::drawn_patterns(&out, !matches!(which, Which::Pixel { filters: false, .. }));
     for i in 0..out.patterns.len() {
         let Some(mut art) = out.patterns.get(i).map(|p| p.art.clone()).filter(|a| any(a)) else { continue };
-        // Nothing draws the tiles of a pattern that no art paints with, so its Repeaters take nothing
-        // from what those in the others may generate.
-        let used = out.patterns.get(i).is_some_and(|p| painted.contains(&p.name));
+        report.keeps_live = out.patterns.get(i).is_none_or(|p| !painted.contains(&p.name));
         for n in &mut art {
-            let made = if used { walk_baked(&mut out, n, report) } else { walk(&mut out, n, report) };
-            if let Some(m) = made {
+            if let Some(m) = walk_baked(&mut out, n, report) {
                 *n = Arc::new(m);
             }
         }

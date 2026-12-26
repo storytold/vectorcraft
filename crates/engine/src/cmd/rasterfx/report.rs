@@ -29,8 +29,9 @@ pub(super) struct FlattenReport {
     /// What the distorted Repeaters in the masks and tiles that the flattening bakes may still
     /// generate.
     pub repeaters_left: usize,
-    /// Whether the art of a symbol is being looked at.
-    pub in_symbol: bool,
+    /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
+    /// of a pattern that nothing drawn uses.
+    pub keeps_live: bool,
 }
 
 #[derive(Default)]
@@ -111,7 +112,7 @@ impl FlattenReport {
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
             repeaters_left: vectorcraft_doc::live::MAX_GENERATED,
-            in_symbol: false,
+            keeps_live: false,
         }
     }
 
