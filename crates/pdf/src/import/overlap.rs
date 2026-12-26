@@ -332,6 +332,7 @@ fn order_changes(a: &[Row], b: &[Row], work: &mut usize) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use kurbo::{Affine, BezPath, Cap, Circle, Join, Rect, Shape};
+    use smallvec::smallvec;
     use vectorcraft_color::Paint;
 
     use super::{MAX_OVERLAP_WORK, chords, paint_over_each_other};
@@ -456,7 +457,7 @@ mod tests {
     /// be told apart.
     #[test]
     fn finely_dashed_glyphs_use_overlap_work() {
-        let stroke = StrokeProps { line_width: 1.0, line_cap: Cap::Butt, dash_array: [0.0625, 0.0625].into(), ..StrokeProps::default() };
+        let stroke = StrokeProps { line_width: 1.0, line_cap: Cap::Butt, dash_array: smallvec![0.0625, 0.0625], ..StrokeProps::default() };
         let pair = [glyph(svg("M0 0H30"), Some(stroke.clone())), glyph(svg("M0 0.5H30"), Some(stroke))];
         let mut work = 1000;
         assert_eq!(paint_over_each_other(&pair, false, &mut work), None);
