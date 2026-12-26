@@ -23959,6 +23959,183 @@ fn objects_with_crop_marks_keep_their_variables() {
     }
 }
 
+/// The document of [`variables_doc`] with only its type bound to variables, to the text variable `name`
+/// and the visibility variable `show`, and that type's id.
+fn bound_type_doc() -> (Document, NodeId) {
+    let mut doc = variables_doc();
+    let [id] = doc.variables.objects_of("name")[..] else { panic!("one object is bound to the text variable") };
+    doc.variables.bindings.clear();
+    doc.variables.bind(id, "name");
+    doc.variables.bind(id, "show");
+    (doc, id)
+}
+
+/// The type objects of `doc`, in the order of their ids: each one's id and text.
+fn type_objects(doc: &Document) -> Vec<(NodeId, String)> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.push((n.id, t.plain_text()));
+        }
+    });
+    out.sort_unstable();
+    out
+}
+
+/// The number of objects of `doc` that hold no others: those in the one object bound to the visibility
+/// variable `show`, itself included, and those outside it.
+fn leaves_shown(doc: &Document) -> (usize, usize) {
+    let [shown] = doc.variables.objects_of("show")[..] else { panic!("one object is bound to the visibility variable") };
+    let (mut all, mut held) = (0, 0);
+    doc.walk(|n| all += usize::from(n.children().is_none()));
+    doc.node(shown).unwrap().walk(&mut |n| held += usize::from(n.children().is_none()));
+    (held, all - held)
+}
+
+/// Type written in a group because an effect moves or copies it, its painted frame has an effect or it
+/// has Crop Marks too: the type in the group, each copy of it, keeps the text variable, and one object
+/// the visibility variable.
+#[test]
+fn type_that_effects_put_in_a_group_keeps_its_text_variable() {
+    use serde_json::json;
+    use vectorcraft_doc::{Effect, TextKind};
+    let marks = || Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: json!({}), visible: true };
+    let moved = || fx("distort.transform", json!({"moveH": 60.0}));
+    let copied = || fx("distort.transform", json!({"moveH": 60.0, "copies": 2}));
+    let with = |effects: Vec<Effect>| {
+        let (mut doc, id) = bound_type_doc();
+        doc.node_mut(id).unwrap().appearance.effects = effects;
+        doc
+    };
+    let in_group = || {
+        let (mut doc, id) = bound_type_doc();
+        let t = Arc::unwrap_or_clone(doc.remove(id).unwrap());
+        let mut g = group(&mut doc, vec![t], false);
+        g.appearance.effects = vec![copied()];
+        put(&mut doc, g);
+        doc
+    };
+    let framed = || {
+        let (mut doc, id) = bound_type_doc();
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 50.0, 90.0, 90.0)) };
+        t.xf = Affine::IDENTITY;
+        let mut frame = Appearance::basic(solid(SKY), Paint::None, 0.0);
+        frame.effects = vec![fx("path.offsetPath", json!({"offset": 4.0}))];
+        t.type_path_paint = Some(Box::new(frame));
+        doc
+    };
+    let cases = [
+        ("a Transform", with(vec![moved()]), 1),
+        ("a Transform on a large canvas", on_large_canvas(with(vec![moved()])), 1),
+        ("a group's Transform with copies", in_group(), 3),
+        ("Crop Marks, then a Transform", with(vec![marks(), moved()]), 1),
+        ("a Transform, then Crop Marks", with(vec![moved(), marks()]), 1),
+        ("Crop Marks, then a Transform with copies", with(vec![marks(), copied()]), 3),
+        ("a Transform with copies, then Crop Marks", with(vec![copied(), marks()]), 3),
+        ("a painted frame with Offset Path", framed(), 1),
+    ];
+    for (what, doc, copies) in cases {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let typed = type_objects(&back);
+        assert_eq!(typed.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>(), vec!["Ann"; copies], "{what}");
+        let typed: Vec<NodeId> = typed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(back.variables.objects_of("name"), typed, "{what}");
+        assert_eq!(leaves_shown(&back).1, leaves_shown(&doc).1, "{what}: all the art of the type is shown together");
+        // A Transform alone at normal size stays live on the type, which has both variables.
+        let shown_type = typed.iter().any(|id| back.variables.objects_of("show").contains(id));
+        assert_eq!(shown_type, what == "a Transform", "{what}: the group is shown, not the type in it");
+        assert_eq!(back.variables.datasets, doc.variables.datasets, "{what}");
+        assert_eq!(library_notes(&doc), Vec::<String>::new(), "{what}");
+    }
+}
+
+/// Type whose copies don't all fit in the text document, so that some are written as outlines, which a
+/// data set can't change: none of them has the text variable, and the save says so.
+#[test]
+fn copies_of_type_partly_written_as_outlines_have_no_text_variable() {
+    let long = format!("A{}", " ".repeat(900_000));
+    let story = || vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 10.0), &long, style(8.0, Color::BLACK));
+    let put_stories = |doc: &mut Document, count: usize| {
+        for _ in 0..count {
+            let n = text_node(doc, story());
+            put(doc, n);
+        }
+    };
+    // How many of these stories the text document has room for.
+    let mut full = Document::new(200.0, 100.0);
+    put_stories(&mut full, 9);
+    let fit = program(&full).matches("/AI11Text :").count();
+    assert!((2..9).contains(&fit), "{fit}");
+
+    // Other type leaves room for one of the three copies.
+    let (mut doc, id) = bound_type_doc();
+    let mut n = Arc::unwrap_or_clone(doc.remove(id).unwrap());
+    n.kind = NodeKind::Text(Box::new(story()));
+    n.appearance.effects = vec![
+        vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true },
+        fx("distort.transform", serde_json::json!({"moveV": 20.0, "copies": 2})),
+    ];
+    put_stories(&mut doc, fit - 1);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::BINDINGS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(type_objects(&back).len(), fit, "one copy is type");
+    assert_eq!(back.variables.objects_of("name"), []);
+    let (held, outside) = leaves_shown(&back);
+    assert!(held > 1, "the group is shown, not the copy that is type");
+    assert_eq!(outside, leaves_shown(&doc).1, "the copies are shown together");
+}
+
+/// Copies of type whose name is so long that the numbers added to their XML ids take some of them past
+/// what the reader keeps: none of them has the text variable, and the save says so.
+#[test]
+fn copies_of_type_with_a_long_name_have_no_text_variable() {
+    let (mut doc, id) = bound_type_doc();
+    let n = doc.node_mut(id).unwrap();
+    n.name = Some("n".repeat(240));
+    n.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 60.0, "copies": 2}))];
+    let doc = on_large_canvas(doc);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::LIMITS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(type_objects(&back).len(), 3);
+    assert_eq!(back.variables.objects_of("name"), []);
+}
+
+/// A frame of threaded type with Crop Marks is written on its own, not in its thread, whose whole text
+/// a data set replaces: it doesn't have the text variable, and the save says so.
+#[test]
+fn a_threaded_frame_with_crop_marks_has_no_text_variable() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let (mut doc, id) = bound_type_doc();
+    let frame = |text: &str, x: f64| {
+        let mut t = TextObject::point(craft_geom::Point::ZERO, text, style(12.0, Color::BLACK));
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(x, 40.0, x + 60.0, 90.0)) };
+        t.xf = Affine::IDENTITY;
+        t
+    };
+    let (first, second) = (frame("First\n", 10.0), frame("Second", 110.0));
+    let second = text_node(&mut doc, second);
+    doc.text_threads.push(vec![id, second.id]);
+    put(&mut doc, second);
+    let n = doc.node_mut(id).unwrap();
+    n.kind = NodeKind::Text(Box::new(first));
+    let marks = vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+    n.appearance.effects = vec![marks];
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BINDINGS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.variables.objects_of("name"), []);
+    let (held, outside) = leaves_shown(&back);
+    assert!(held > 1, "the group is shown, not the frame in it");
+    assert_eq!(outside, leaves_shown(&doc).1, "the frame and its marks are shown together");
+}
+
 /// A graph written as its art, because its records can't give it or because art in it doesn't fit
 /// the object limit, stays bound to its visibility variable only: its binding to the graph variable
 /// is left out with the warning, so the reader isn't given a binding it can't make.

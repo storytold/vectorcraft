@@ -523,10 +523,11 @@ pub(super) struct Writer<'a> {
     sublayers_grouped: Option<u32>,
     /// The layers and objects bound to variables so far, in the order they are written: each one's
     /// id ([`Self::bound_id`]), its XML id and the variables it is bound to
-    /// ([`Self::bound_variables`]).
+    /// ([`Self::bound_variables`]), or no variables for a copy of bound type that is written as its
+    /// outlines ([`Self::note_outlined_copy`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
-    /// The objects in the group that their Crop Marks make, each with the id the group took from it
-    /// ([`variables::marked_objects`]).
+    /// The objects in a group that their Crop Marks, a Transform or the effects of their frame make,
+    /// each with the id the group took from it ([`variables::marked_objects`]).
     pub(super) marked: HashMap<NodeId, NodeId>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
@@ -1979,6 +1980,7 @@ impl<'a> Writer<'a> {
         let placed = std::mem::take(&mut self.placed);
         let typed = std::mem::take(&mut self.typed);
         let graphed = std::mem::take(&mut self.graphed);
+        self.note_outlined_copy(n, typed);
         let bound = match self.lent_bound.take_if(|(id, _)| *id == n.id) {
             Some((_, names)) => names,
             None => self.bound_variables(n, placed, typed, graphed),
