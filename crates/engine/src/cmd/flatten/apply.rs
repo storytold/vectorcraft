@@ -9,10 +9,10 @@ use vectorcraft_render::draws_transparent_bitmap;
 
 use super::super::textwrap_results::{carry_wrap, holds_objects, is_wrap_object, pieces_keep, shared_by_wrap_objects, wrapped_units};
 use super::analysis::{
-    Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path,
-    clips_nothing_shown, clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
-    has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping,
-    painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape, clip_outline_path,
+    clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency,
+    finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -317,6 +317,187 @@ fn plan_noting(
     }
 }
 
+/// Why an object with a geometry effect that could not be applied in full is not flattened.
+pub(super) const EFFECT_INCOMPLETE: &str = "Flatten Transparency: a geometry effect could not be applied in full";
+
+/// What `evaluate` gives, and whether a geometry effect in it could not be applied in full, which
+/// only counts with [`FlattenOptions::whole_effects`].
+fn noting_incomplete<T>(o: &FlattenOptions, evaluate: impl FnOnce() -> T) -> (T, bool) {
+    if o.whole_effects { effects::noting_incomplete_effects(evaluate) } else { (evaluate(), false) }
+}
+
+/// Which of the objects in the layer of `d`, copies of objects `ids` of `src`, show a geometry effect
+/// that [`effects::bake_isolated_document`], given `faces`, could not apply in full, when it left one of
+/// them incomplete. Each is baked on its own, and again without its art that does not show
+/// ([`drop_hidden_art`]) when that fails. Those that then bake in full lose that art in `d`, whose effects
+/// could otherwise take the limits that the rest needs. Those that bake in full alone can still reach a
+/// limit that they share: the ones past it count ([`note_past_shared_limit`]).
+fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[bool], o: &FlattenOptions) -> Vec<bool> {
+    let mut probe = isolated_doc(d, vec![]);
+    let mut fails = |n: &Arc<Node>, faces: bool| {
+        if let Some(children) = probe.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+            *children = vec![n.clone()];
+        }
+        effects::noting_incomplete_effects(|| effects::bake_isolated_document(&probe, &[faces])).1
+    };
+    let mut roots: Vec<Arc<Node>> = d.layers.first().and_then(|l| l.children()).cloned().unwrap_or_default();
+    let mut incomplete: Vec<bool> = roots
+        .iter_mut()
+        .zip(ids.iter().zip(faces))
+        .map(|(root, (&id, &faces))| {
+            // This bake visits clipping children but does not place symbols or bake mask art separately.
+            if !effects::needs_bake(root) || !fails(root, faces) {
+                return false;
+            }
+            let mut shown = (**root).clone();
+            drop_hidden_art(&mut shown, clear_shape(src, id));
+            let shown = Arc::new(shown);
+            if fails(&shown, faces) {
+                return true;
+            }
+            *root = shown;
+            false
+        })
+        .collect();
+    // A distorted Repeater that does not show takes nothing from the shared limits, and one past them does
+    // not count.
+    let written = effects::WrittenArt { hidden: true, ..Default::default() };
+    for ((root, &id), _) in roots.iter_mut().zip(ids).zip(&incomplete).filter(|(_, incomplete)| !**incomplete) {
+        if effects::holds_distorted_repeater(d, root, written) {
+            drop_hidden_art(Arc::make_mut(root), clear_shape(src, id));
+        }
+    }
+    let clip_bounds = |id: NodeId| {
+        let (region, _) = effects::clip_outline(src.node(id)?.children()?.first()?)?;
+        PathData::from_bezpath(&region).bounds()
+    };
+    let mut known: HashMap<NodeId, Option<Rect>> = HashMap::new();
+    let mut clip_bounds = |id: NodeId| *known.entry(id).or_insert_with(|| clip_bounds(id));
+    let symbols = d.symbol_boxes();
+    let reaches = roots.iter().zip(ids).map(|(root, &id)| {
+        let shows = !shows_nothing(src, id, root) || (src.is_visible(id) && clear_shape(src, id).shows());
+        let own = craft_geom::union_opt(reach(root), placed_bounds(root, &symbols)).filter(|_| shows)?;
+        let clipped = clip_ancestors(src, id).into_iter().try_fold(own, |r, clip| clip_bounds(clip).map(|b| r.intersect(b)))?;
+        (clipped.area() > 0.0).then_some(clipped)
+    });
+    let reaches: Vec<Option<Rect>> = reaches.collect();
+    drop(symbols);
+    note_past_shared_limit(d, &roots, &reaches, faces, &mut incomplete, o);
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        *children = roots;
+    }
+    incomplete
+}
+
+/// The visual bounds of the visible art of `n`, its symbol instances measured by their art in `symbols`.
+fn placed_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Rect> {
+    if !n.visible || n.is_guide() {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, placed_bounds(c, symbols)))
+        }
+        _ => n.visual_bounds_with(symbols),
+    }
+}
+
+/// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
+/// past a limit that the objects of one bake share. Objects that show transparency take the limit first,
+/// then those that flatten with them ([`flatten_groups`]), since other opaque objects stay, and last those
+/// that do not show: `reaches` gives where each shows. Geometry effects are no transparency: baking
+/// replaces them with their art.
+fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<Rect>], faces: &[bool], incomplete: &mut [bool], o: &FlattenOptions) {
+    fn keep_raster_effects(n: &mut Node) {
+        n.appearance.effects.retain(|e| effects::is_raster(&e.id));
+        n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
+        n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
+    }
+    // An object with an opacity mask shows transparency whatever its mask holds.
+    fn symbols_in(n: &Node) -> HashSet<&str> {
+        if !n.visible {
+            return HashSet::new();
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => HashSet::from([symbol.as_str()]),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|inline| inline.symbol.as_str()).collect(),
+            _ => n.children().into_iter().flatten().flat_map(|c| symbols_in(c)).collect(),
+        }
+    }
+    let shows_transparency = |n: &Node| {
+        let mut n = n.clone();
+        keep_raster_effects(&mut n);
+        o.shows_transparency(d, &n) || o.draws_see_through_image(&n) || shows_transparent_tiles(d, &n, o)
+    };
+    if incomplete.iter().filter(|incomplete| !**incomplete).count() < 2 {
+        return;
+    }
+    // The symbols whose art shows transparency, that of the symbols in it included. Instances draw the art
+    // also when its root is hidden.
+    let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), vectorcraft_doc::symbol_overrides::root_shown(&s.art))).collect();
+    let holds: Vec<_> = symbols.iter().map(|(name, art)| (*name, symbols_in(art))).collect();
+    let mut clear: HashSet<&str> = symbols.iter().filter(|(_, art)| shows_transparency(art)).map(|(name, _)| *name).collect();
+    loop {
+        let before = clear.len();
+        for (name, inner) in &holds {
+            if !inner.is_disjoint(&clear) {
+                clear.insert(*name);
+            }
+        }
+        if clear.len() == before {
+            break;
+        }
+    }
+    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || !symbols_in(n).is_disjoint(&clear));
+    let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
+    let mut flattened = see_through.clone();
+    // A cancelled sweep leaves the order as it is: the plan stops before it is used.
+    for g in flatten_groups(reaches, reaches, &see_through, 0.0).unwrap_or_default() {
+        if g.iter().any(|&i| see_through[i]) {
+            g.into_iter().for_each(|i| flattened[i] = true);
+        }
+    }
+    let mut whole: Vec<usize> = (0..roots.len()).filter(|&i| !incomplete[i]).collect();
+    whole.sort_by_key(|&i| (reaches[i].is_none(), !see_through[i], !flattened[i]));
+    let faces: Vec<bool> = whole.iter().map(|&i| faces[i]).collect();
+    let probe = isolated_doc(d, whole.iter().map(|&i| (*roots[i]).clone()).collect());
+    for (i, past_limit) in whole.into_iter().zip(effects::incomplete_in_isolated_document(&probe, &faces)) {
+        incomplete[i] = past_limit;
+    }
+}
+
+/// Bake whole roots first to preserve their share of the bake budget, then restore paint order.
+fn bake_whole_roots_first(mut d: Document, faces: &[bool], incomplete: &[bool]) -> Document {
+    let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return d };
+    let mut order: Vec<_> = (0..children.len()).collect();
+    order.sort_by_key(|&i| incomplete[i]);
+    let faces: Vec<_> = order.iter().map(|&i| faces[i]).collect();
+    *children = order.iter().map(|&i| children[i].clone()).collect();
+    let mut d = effects::bake_isolated_document(&d, &faces).unwrap_or(d);
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        let mut restored: Vec<_> = order.into_iter().zip(std::mem::take(children)).collect();
+        restored.sort_unstable_by_key(|&(i, _)| i);
+        children.extend(restored.into_iter().map(|(_, child)| child));
+    }
+    d
+}
+
+/// Whether the clipping path of a clip group or clipping layer around object `id` of `src`, which cuts
+/// the flat art of the object, has a geometry effect that could not be applied in full. `known` keeps
+/// what each path gave.
+fn clip_incomplete(src: &Document, id: NodeId, known: &mut HashMap<NodeId, bool>) -> bool {
+    clips_count()
+        && src.ancestry(id).unwrap_or_default().windows(2).any(|pair| {
+            let Some(clip) = src.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first()) else { return false };
+            // The clipping path itself is not clipped art.
+            clip.id != pair[1]
+                && *known.entry(clip.id).or_insert_with(|| {
+                    let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
+                    effects::noting_incomplete_effects(|| clip_outline_path(clip, &mut left)).1
+                })
+        })
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -339,7 +520,16 @@ fn plan_keeping(
     // Geometry effects first: what is left on the art are raster effects. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
-    let baked = effects::bake_isolated_document(&tmp, &faces).unwrap_or(tmp);
+    let (baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
+    // Stop here when canceled: a bake that stopped early is not an effect that failed.
+    vectorcraft_doc::cancel::check()?;
+    let mut incomplete = vec![false; roots.len()];
+    let baked = if failed {
+        incomplete = incomplete_roots(&mut tmp, src, roots, &faces, o);
+        bake_whole_roots_first(tmp, &faces, &incomplete)
+    } else {
+        baked.unwrap_or(tmp)
+    };
     let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
@@ -354,8 +544,11 @@ fn plan_keeping(
     let (plain, diagnostics): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
-        .map(|(n, &id)| {
-            let mut plain = sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id)));
+        .zip(&mut incomplete)
+        .map(|((n, &id), incomplete)| {
+            // This bakes the effects in the art of symbols, live objects and placed documents.
+            let (mut plain, failed) = noting_incomplete(o, || sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id))));
+            *incomplete |= failed;
             // What is made of the objects in a group has their options already.
             if let Some(source) = src.node(id).filter(|s| is_wrap_object(s) || !holds_objects(s)) {
                 carry_wrap(source, &mut plain);
@@ -381,6 +574,15 @@ fn plan_keeping(
         let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
         if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(shows) {
             *error = Some(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
+        }
+    }
+    let mut clips = HashMap::new();
+    for (i, (error, incomplete)) in outline_errors.iter_mut().zip(&mut incomplete).enumerate() {
+        let id = roots[i];
+        let shows = || !shows_nothing(src, id, &plain[i]) || (src.is_visible(id) && clear_shape(src, id).shows());
+        *incomplete = o.whole_effects && shows() && (*incomplete || clip_incomplete(src, id, &mut clips));
+        if *incomplete && error.is_none() {
+            *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
     }
     // Baking the art placed documents show can have added images. Unexpanded live art has unknown transparency.
@@ -562,6 +764,10 @@ fn plan_keeping(
             if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
                 return Err(error);
             }
+            // The effect could have drawn the art, or the clipping path, where it shows.
+            if hidden.iter().any(|&i| incomplete[i]) {
+                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+            }
             if !hidden.is_empty() {
                 let (outlines, wrap) = (outlines(&hidden), shared_wrap(&hidden));
                 let roots = hidden.iter().map(|&i| roots[i]).collect();
@@ -592,7 +798,12 @@ fn plan_keeping(
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
                 let gapped = clip.is_some() && !a.gapped.is_empty();
                 let around = Around { clip, gapped, edges };
-                let raster = render_raster(&baked, &drawn, rect, a.ppi, Some(around), o)?;
+                // Pattern tiles and opacity masks are drawn from their live art.
+                let (raster, incomplete) = noting_incomplete(o, || render_raster(&baked, &drawn, rect, a.ppi, Some(around), o));
+                let raster = raster?;
+                if incomplete {
+                    return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+                }
                 if vectorcraft_render::decode_failures() > failed {
                     a.undecoded_anywhere = true;
                     let outline = a.outline();
@@ -974,7 +1185,7 @@ impl Kept {
                 for (id, file) in std::mem::take(&mut self.linked) {
                     match d.node(id).map(|n| &n.kind) {
                         Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
-                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id)?,
+                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
                         _ => {}
                     }
                 }
@@ -4522,22 +4733,64 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
-            let shows = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
-            let out = match outline_text_in_place(d, id, live_clips, &finish) {
-                // Output draws such type live.
-                Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => {
-                    return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+            let clips = clips_by(d, id);
+            // Type on a perspective plane, and type or a live object that holds it that becomes the region
+            // it clips to, lose their effects.
+            let bakes = d.node(id).is_some_and(|n| {
+                n.projection().is_some()
+                    || match clips {
+                        Clips::Part { live: Some(_), .. } => true,
+                        Clips::Part { live: None, .. } | Clips::Holder(_) => effects::needs_bake(n),
+                        Clips::Nothing => false,
+                    }
+            });
+            // The inline graphics of other type stay instances of their symbols, which keep an effect that
+            // could not be applied in full.
+            let keeps_effects = !bakes && d.node(id).is_some_and(holds_graphics);
+            // One that clips for a group or layer at 0% opacity counts when strokes become outlines.
+            let used = !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
+            let shows = used && d.is_visible(id);
+            // A hidden clipping path still clips, but not the hidden objects in one, so its effects count
+            // where the group or layer it clips shows.
+            let clips_shown = |holder: NodeId| {
+                let clips_or_shows = |pair: &[NodeId]| {
+                    let first = d.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first());
+                    first.is_some_and(|clip| clip.id == pair[1]) || d.node(pair[1]).is_some_and(|n| n.visible)
+                };
+                d.is_visible(holder)
+                    && (o.strokes_to_outlines || !region_unpainted(d, holder))
+                    && d.ancestry(id).unwrap_or_default().windows(2).all(clips_or_shows)
+            };
+            let counts = match clips {
+                Clips::Holder(holder) => {
+                    let paints = d.is_visible(id) && !fully_transparent(d, id) && d.node(id).is_some_and(effects::clip_paints);
+                    (used || paints) && clips_shown(holder)
                 }
+                Clips::Part { holder, .. } => used && clips_shown(holder),
+                Clips::Nothing => shows && !region_unpainted(d, id),
+            };
+            let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
+            let graphics_show = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
+            let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, &finish));
+            // Output draws such type live.
+            if graphics_show && out.as_ref().is_ok_and(|out| live_clips.graphics_stay(d, id, out.as_ref())) {
+                return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+            }
+            if incomplete && !keeps_effects {
+                if counts {
+                    return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+                }
+                // Type that does not show stays type, with its effects.
+                if let Some(before) = before {
+                    *d = before;
+                    outlined.push(lv);
+                    continue;
+                }
+            }
+            let out = match out {
                 Ok(out) => out,
-                // For output, the plan has reported each of these objects that shows on a page. As
-                // there, one that clips for a group or layer at 0% opacity counts when strokes become
-                // outlines.
-                Err(TooManyLiveObjects)
-                    if regions.is_none()
-                        && d.is_visible(id)
-                        && !clips_nothing_shown(d, id)
-                        && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
-                {
+                // For output, the plan has reported each of these objects that shows on a page.
+                Err(TooManyLiveObjects) if regions.is_none() && shows => {
                     return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                 }
                 // One that is hidden, clips nothing that shows or is outside the output stays live, its
@@ -4575,7 +4828,14 @@ fn outline_kept(
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                match try_outline_strokes_with_retry(d, brushes, l) {
+                let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
+                let outlined = match outlined {
+                    // The outlines take the place of the shape and its geometry effects.
+                    Ok((Some(_), _)) if incomplete && region_unpainted(d, l.id) => continue,
+                    Ok((Some(_), _)) if incomplete => Err(EngineError::Other(EFFECT_INCOMPLETE.into())),
+                    outlined => outlined,
+                };
+                match outlined {
                     Ok((Some(mut new), _)) => {
                         new.take_text_wrap(l);
                         put(d, l.id, new, &mut root)?;
@@ -4659,6 +4919,108 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    /// Two equal distorted Repeaters of `d`, and the number of generated objects that one of them takes.
+    fn distorted_repeaters(d: &mut Document) -> ([Node; 2], usize) {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+        let mut square = |side| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        grid.distorted = true;
+        let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let mut first = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        // A geometry effect of its own, which is no transparency.
+        first.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
+        let second = d.reid(&first);
+        let cost = effects::bake_art(d, &second).unwrap().count_with_masks();
+        ([first, second], cost)
+    }
+
+    /// Of objects that share the room for one distorted Repeater, only the Repeater past it is incomplete.
+    /// One that shows transparency takes the room before an opaque one under it.
+    #[test]
+    fn only_the_objects_past_a_shared_limit_are_incomplete() {
+        for (see_through, expected) in [(false, [false, true, false]), (true, [true, false, false])] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, mut second], cost) = distorted_repeaters(&mut d);
+            second.opacity = if see_through { 0.5 } else { 1.0 };
+            let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+            path.opacity = 0.5;
+            path.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": 1}), visible: true });
+            let roots = [first, second, path].map(Arc::new);
+
+            let mut incomplete = [false; 3];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 3], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "see-through: {see_through}");
+        }
+    }
+
+    /// An object that shows transparency only in a symbol whose art has a hidden root, which instances draw,
+    /// takes the room for one distorted Repeater before an opaque object under it. So does one that shows it
+    /// in a symbol inside such art.
+    #[test]
+    fn see_through_symbols_with_a_hidden_root_take_the_shared_limit_first() {
+        let instance = |d: &mut Document, symbol: &str| {
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }))
+        };
+        for (opacity, nested, expected) in [(1.0, false, [false, true]), (0.5, false, [true, false]), (0.5, true, [true, false])] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, second], cost) = distorted_repeaters(&mut d);
+            let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+            (art.visible, art.opacity) = (nested, opacity);
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+            if nested {
+                let member = instance(&mut d, "Art");
+                let mut outer = Node::group(d.alloc_id(), vec![member]);
+                outer.visible = false;
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+            }
+            let shown = instance(&mut d, if nested { "Outer" } else { "Art" });
+            let group = Node::group(d.alloc_id(), vec![Arc::new(second), shown]);
+            let roots = [first, group].map(Arc::new);
+
+            let mut incomplete = [false; 2];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "opacity: {opacity}, nested: {nested}");
+        }
+    }
+
+    /// A symbol instance is measured by its placed art, and a hidden member of a group is left out.
+    #[test]
+    fn placed_bounds_hold_the_visible_art_of_symbols() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), Appearance::default());
+        let (art, mut hidden) = (square(0.0), square(500.0));
+        hidden.visible = false;
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        let xf = Affine::translate((100.0, 0.0));
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(instance), Arc::new(hidden)]);
+        assert_eq!(placed_bounds(&group, &d.symbol_boxes()), Some(Rect::new(100.0, 0.0, 140.0, 40.0)));
+    }
+
+    /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
+    /// when it is above the other. The objects keep their order.
+    #[test]
+    fn whole_roots_get_the_repeater_budget_before_incomplete_roots() {
+        let mut d = Document::new(100.0, 100.0);
+        let ([first, second], cost) = distorted_repeaters(&mut d);
+        let (first_id, second_id) = (first.id, second.id);
+        let tmp = isolated_doc(&d, vec![first, second]);
+
+        let baked = effects::with_repeater_allowance(cost, || bake_whole_roots_first(tmp, &[false, false], &[true, false]));
+        let children = baked.layers[0].children().unwrap();
+        assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [first_id, second_id]);
+        assert!(matches!(children[0].kind, NodeKind::Repeat(_)));
+        assert!(matches!(children[1].kind, NodeKind::Group { .. }));
+    }
 
     /// A brush counts as able to paint see-through art when type in its art has a brush on its frame or
     /// type path, as when the brush is on the type itself.

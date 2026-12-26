@@ -2087,6 +2087,30 @@ pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
     item.visible() && (!item.paint().is_none() || matches!(n.kind, NodeKind::SymbolInstance { .. }))
 }
 
+/// Is `n` a path or compound path that draws nothing: without a fill or stroke that paints, or a visible
+/// effect on it or on a visible fill or stroke?
+pub fn is_unpainted_path(n: &Node) -> bool {
+    let shown = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && !shown(&n.appearance.effects)
+        && !n.appearance.items.iter().any(|i| paints(i) || (i.visible() && shown(i.effects())))
+}
+
+/// Is `n` a path or compound path that adds nothing to a page: [`is_unpainted_path`], or one whose fills
+/// and strokes that paint are all at 0% opacity, with no effect that can draw there
+/// ([`crate::paints_without_art`])? Any other visible effect than a raster one on the path itself counts
+/// as drawing. A knockout group and a group that paints or reshapes its members still use its shape.
+pub fn is_clear_path(n: &Node) -> bool {
+    let draws = |e: &Effect| e.visible && (!crate::is_raster(&e.id) || crate::paints_without_art(e));
+    let row_draws = |i: &AppearanceItem| {
+        let effects = i.effects().iter().any(|e| if i.opacity() > 0.0 { e.visible } else { crate::paints_without_art(e) });
+        i.visible() && ((i.opacity() > 0.0 && paints(i)) || effects)
+    };
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && !n.appearance.effects.iter().any(draws)
+        && !n.appearance.items.iter().any(row_draws)
+}
+
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?
 fn has_visible_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
