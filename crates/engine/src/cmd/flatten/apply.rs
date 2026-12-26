@@ -4185,8 +4185,7 @@ fn clip_paint_paths(d: &Document, layer: NodeId) -> Option<Vec<(PathData, FillRu
 fn flat_path_overlaps(path: &PathData, margin: f64, paint: &[(PathData, FillRule)]) -> bool {
     let overlaps = |p: &PathData| {
         paint.iter().any(|(clip, rule)| {
-            !po::try_boolean_checked(p, FillRule::NonZero, clip, *rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-                .is_ok_and(|hit| hit.is_empty())
+            !po::try_boolean_checked(p, FillRule::NonZero, clip, *rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).is_ok_and(|hit| hit.is_empty())
         })
     };
     if overlaps(path) {
