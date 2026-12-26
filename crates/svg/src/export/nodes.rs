@@ -804,20 +804,6 @@ pub(super) fn paints_nothing(n: &Node) -> bool {
         }
 }
 
-/// Whether `n` has no SVG output of its own, even when hidden objects are kept.
-/// Empty geometry qualifies only without an enabled opacity mask or visible raster effect.
-fn writes_nothing(n: &Node) -> bool {
-    n.is_guide()
-        || n.is_template()
-        || (n.extras().mask.as_deref().is_none_or(|m| m.disabled)
-            && !has_raster(&n.appearance.effects)
-            && match &n.kind {
-                NodeKind::Path { path, .. } => path.is_empty(),
-                NodeKind::Compound { children, .. } => !children.iter().any(|c| c.visible && c.path_data().is_some_and(|p| !p.is_empty())),
-                _ => false,
-            })
-}
-
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -2401,21 +2387,21 @@ impl Writer<'_> {
     /// first, each with the number of the group's elements ([`Node::knockout_elements`]) below it
     /// and the link it inherits from a flattened group.
     fn kept_hidden<'n>(&self, children: &'n [Arc<Node>]) -> VecDeque<HiddenMember<'n>> {
-        fn push<'n>(children: &'n [Arc<Node>], around: Option<&'n str>, elements: &mut usize, out: &mut VecDeque<HiddenMember<'n>>) {
+        fn push<'n>(w: &Writer<'_>, children: &'n [Arc<Node>], around: Option<&'n str>, elements: &mut usize, out: &mut VecDeque<HiddenMember<'n>>) {
             for c in children.iter().filter(|c| !c.is_ruler_guide()) {
                 match c.children() {
                     _ if !c.visible => {
-                        let url = around.filter(|_| !writes_nothing(c));
+                        let url = around.filter(|_| !w.writes_nothing(c));
                         out.push_back((*elements, c, url));
                     }
-                    Some(ch) if c.passes_knockout_through() => push(ch, c.url().or(around), elements, out),
+                    Some(ch) if c.passes_knockout_through() => push(w, ch, c.url().or(around), elements, out),
                     _ => *elements += 1,
                 }
             }
         }
         let mut out = VecDeque::new();
         if self.opts.hidden_layers {
-            push(children, None, &mut 0, &mut out);
+            push(self, children, None, &mut 0, &mut out);
         }
         out
     }
@@ -2774,7 +2760,7 @@ impl Writer<'_> {
         self.layer_nest += layer;
         // A link of the object's own wins over the one passed on by the group or layer around it.
         let passed = self.links.passed.take();
-        let linkable = (n.visible || self.opts.hidden_layers) && !writes_nothing(n) && !self.anonymous;
+        let linkable = (n.visible || self.opts.hidden_layers) && !self.writes_nothing(n) && !self.anonymous;
         let own = self.own_link(n);
         if let Some(url) = own {
             self.links.find(url);
@@ -2791,10 +2777,26 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether `n` has no SVG output of its own, even when hidden objects are kept.
+    /// Empty geometry and missing symbol instances qualify only without an enabled opacity mask
+    /// or visible raster effect.
+    fn writes_nothing(&self, n: &Node) -> bool {
+        n.is_guide()
+            || n.is_template()
+            || (n.extras().mask.as_deref().is_none_or(|m| m.disabled)
+                && !has_raster(&n.appearance.effects)
+                && match &n.kind {
+                    NodeKind::Path { path, .. } => path.is_empty(),
+                    NodeKind::Compound { children, .. } => !children.iter().any(|c| c.visible && c.path_data().is_some_and(|p| !p.is_empty())),
+                    NodeKind::SymbolInstance { symbol, .. } => self.symbol_lookup.symbol(symbol).is_none(),
+                    _ => false,
+                })
+    }
+
     /// The URL of `n` when it is written as a link. A hidden object that the options keep is written
     /// without its own, inside the link of the group or layer around it.
     fn own_link<'n>(&self, n: &'n Node) -> Option<&'n str> {
-        n.url().filter(|_| n.visible && !writes_nothing(n) && !self.anonymous)
+        n.url().filter(|_| n.visible && !self.writes_nothing(n) && !self.anonymous)
     }
 
     /// Object `n`, which links to `url`: its own link (`own`) or that of a group or layer around it.
@@ -2838,7 +2840,7 @@ impl Writer<'_> {
     /// Whether an object written in `n` links to something other than `url`. This skips objects that
     /// write nothing, art inside symbols and placed files, members of compound paths, and unpainted clips.
     fn holds_other_link(&self, n: &Node, url: &str) -> bool {
-        if matches!(n.kind, NodeKind::Compound { .. }) || writes_nothing(n) {
+        if matches!(n.kind, NodeKind::Compound { .. }) || self.writes_nothing(n) {
             return false;
         }
         let painted = |clip: &Node| {
@@ -2849,7 +2851,7 @@ impl Writer<'_> {
             .into_iter()
             .flatten()
             .enumerate()
-            .filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !writes_nothing(c))
+            .filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !self.writes_nothing(c))
             .any(|(i, c)| {
                 let other = self.own_link(c).is_some_and(|u| u != url);
                 (other || self.holds_other_link(c, url)) && (i > 0 || !n.clips() || painted(c))
@@ -2860,16 +2862,16 @@ impl Writer<'_> {
     /// linked plain group flattened by [`Node::knockout_elements`]. Notes these links and those of the
     /// `hidden` members ([`Self::kept_hidden`]).
     fn unwrapped_links<'n>(&mut self, children: &'n [Arc<Node>], hidden: &VecDeque<HiddenMember<'n>>) -> Vec<Option<&'n str>> {
-        fn push<'n>(children: &'n [Arc<Node>], around: Option<&'n str>, out: &mut Vec<Option<&'n str>>) {
+        fn push<'n>(w: &Writer<'_>, children: &'n [Arc<Node>], around: Option<&'n str>, out: &mut Vec<Option<&'n str>>) {
             for c in children.iter().filter(|c| c.visible && !c.is_ruler_guide()) {
                 match c.children() {
-                    Some(ch) if c.passes_knockout_through() => push(ch, c.url().or(around), out),
-                    _ => out.push(around.filter(|_| !writes_nothing(c) && c.url().is_none())),
+                    Some(ch) if c.passes_knockout_through() => push(w, ch, c.url().or(around), out),
+                    _ => out.push(around.filter(|_| !w.writes_nothing(c) && c.url().is_none())),
                 }
             }
         }
         let mut links = Vec::with_capacity(children.len());
-        push(children, None, &mut links);
+        push(self, children, None, &mut links);
         if self.anonymous {
             return links;
         }

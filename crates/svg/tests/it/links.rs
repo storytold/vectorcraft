@@ -162,17 +162,24 @@ fn a_linked_group_without_other_links_has_one_link() {
 }
 
 #[test]
-fn a_linked_empty_path_does_not_split_the_group_link() {
-    let mut d = Document::new(100.0, 40.0);
-    let mut empty = Node::path(d.alloc_id(), Default::default(), Appearance::default_art());
-    link(&mut empty, INNER);
-    let members = vec![square(&mut d, 5.0, ""), Arc::new(empty), square(&mut d, 45.0, "")];
-    let mut g = Node::group(d.alloc_id(), members);
-    link(&mut g, OUTER);
-    add(&mut d, g);
-    let svg = export(&d, &ExportOptions::default());
-    assert_eq!(svg.matches("<a ").count(), 1, "{svg}");
-    assert_eq!(leads(&svg), [[OUTER], [OUTER]], "{svg}");
+fn a_linked_member_that_writes_nothing_does_not_split_the_group_link() {
+    for missing_symbol in [false, true] {
+        let mut d = Document::new(100.0, 40.0);
+        let id = d.alloc_id();
+        let mut empty = if missing_symbol {
+            Node::new(id, NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY })
+        } else {
+            Node::path(id, Default::default(), Appearance::default_art())
+        };
+        link(&mut empty, INNER);
+        let members = vec![square(&mut d, 5.0, ""), Arc::new(empty), square(&mut d, 45.0, "")];
+        let mut g = Node::group(d.alloc_id(), members);
+        link(&mut g, OUTER);
+        add(&mut d, g);
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<a ").count(), 1, "missing symbol {missing_symbol}: {svg}");
+        assert_eq!(leads(&svg), [[OUTER], [OUTER]], "missing symbol {missing_symbol}: {svg}");
+    }
 }
 
 #[test]
@@ -201,7 +208,8 @@ fn objects_that_write_nothing_leave_no_empty_link() {
         let mut line = square(&mut d, 5.0, INNER);
         let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut line).kind else { unreachable!() };
         *guide = true;
-        let missing = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
+        let mut missing = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Missing".into(), xf: Affine::IDENTITY });
+        link(&mut missing, INNER);
         let mut empty = Node::path(d.alloc_id(), Default::default(), Appearance::default_art());
         link(&mut empty, INNER);
         let members = vec![line, square(&mut d, 25.0, INNER), Arc::new(missing), Arc::new(empty), square(&mut d, 45.0, "")];
