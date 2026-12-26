@@ -705,6 +705,7 @@ fn a_queued_save_asks_about_a_file_written_while_it_waited() {
     let dir = Folder::new("written-in-queue");
     let gate = Gate::default();
     let mut app = saved(&dir);
+    app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
     let doc = dir.path("card.vectorcraft");
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     hold_document(&mut app, &gate);
