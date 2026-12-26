@@ -461,8 +461,8 @@ fn read_source(
     // Primed reads are the same as reads through the loader.
     let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
     let (doc, art) = doc.read_with_open_fills_hidden(art);
-    // The art read for drawing is found by this copy of the bytes, so a read with other color settings
-    // needs a copy of its own: with a shared one, both documents would draw the art read last.
+    // A placed page drawn directly finds its art by this copy of the bytes, so a read with other color
+    // settings needs a copy of its own. Effects, live objects and Flatten find the last read by key alone.
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
