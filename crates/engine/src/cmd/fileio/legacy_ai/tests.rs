@@ -394,7 +394,7 @@ fn instances_past_the_render_limits_stay_instances() {
                     dots
                 }
                 _ => {
-                    let mut picture = embedded_picture(&mut d);
+                    let mut picture = embedded_picture(&mut d, 200);
                     picture.appearance.effects.push(effect("adjust.brightnessContrast", json!({"brightness": 20})));
                     picture
                 }
@@ -418,108 +418,142 @@ fn instances_past_the_render_limits_stay_instances() {
     }
 }
 
-/// An embedded 4 × 4 pixel image.
-fn embedded_picture(d: &mut Document) -> Node {
+/// An embedded 4 × 4 pixel image with `red` in its color.
+fn embedded_picture(d: &mut Document, red: u8) -> Node {
     let mut png = std::io::Cursor::new(vec![]);
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([red, 30, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
     d.images.insert("picture".into(), ImageBlob::new("image/png", png.into_inner()));
     let picture =
         ImageObject { key: "picture".into(), width: 4, height: 4, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-    Node::new(d.alloc_id(), NodeKind::Image(picture))
+    Node::new(d.alloc_id(), NodeKind::Image(Box::new(picture)))
 }
 
-/// Counts the images used by nested effects and leaves instances that go past the limit.
+/// The art of a symbol for `kind`: a group with an effect around an object that has one too in most
+/// kinds. `red` is in the color of its picture.
+fn layered_effects(d: &mut Document, kind: &str, red: u8) -> Node {
+    let halftone = |mode: &str, clip: bool| effect("addon.color.halftone", json!({"frequency": 36, "angle": 0, "mode": mode, "clip": clip}));
+    let blur = || effect("blur.gaussian", json!({"radius": 2}));
+    let adjustment = || effect("adjust.brightnessContrast", json!({"brightness": 20}));
+    let (inner, outer) = match kind {
+        "halftones" => (Some(halftone("mono", false)), halftone("mono", false)),
+        "blurred halftone" => (Some(halftone("mono", true)), blur()),
+        "nested blur" => (Some(blur()), blur()),
+        "mono halftone" | "picture halftone" => (None, halftone("mono", false)),
+        "CMYK halftone" => (None, halftone("cmyk", false)),
+        "halftone adjustment" => (Some(adjustment()), halftone("mono", false)),
+        "adjustments" => (Some(adjustment()), adjustment()),
+        "fill adjustment" => (None, adjustment()),
+        _ => panic!("unknown kind {kind}"),
+    };
+    let picture = kind == "picture halftone" || kind.contains("adjustment");
+    let mut child = if picture { embedded_picture(d, red) } else { square(d, 0.0, 0.0, filled(RED)) };
+    child.appearance.effects.extend(inner);
+    let mut art = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    if kind == "fill adjustment" {
+        art.appearance = filled(BLUE).into();
+        art.appearance.items[0].effects_mut().push(outer);
+    } else {
+        art.appearance.effects.push(outer);
+    }
+    art
+}
+
+/// What the instances of one symbol took from a render limit.
+struct Took {
+    images: u32,
+    pixels: u64,
+    /// The instances that became art.
+    expanded: usize,
+    /// The images in the document afterwards.
+    held: usize,
+}
+
+/// Expand `instances` instances of [`layered_effects`] with `images` and `pixels` as the render limit.
+fn take_within(kind: &str, red: u8, instances: usize, (images, pixels): (u32, u64)) -> Took {
+    let mut d = Document::new(200.0, 100.0);
+    let art = layered_effects(&mut d, kind, red);
+    symbol(&mut d, "S", art);
+    let placed = (0..instances).map(|_| instance(&mut d, "S", Affine::IDENTITY)).collect();
+    let l = layer(&mut d, "Art", placed);
+    d.layers = vec![Arc::new(l)];
+
+    let mut limits = symbols::Limits::FILE;
+    (limits.renders.images, limits.renders.pixels) = (images, pixels);
+    let (raster, symbols) = place_within(&mut d, limits);
+    let expanded = instances - count(&d, is_instance);
+    assert_eq!((symbols.any, symbols.left), (expanded > 0, expanded < instances), "{kind}, {images} images, {pixels} pixels");
+    let left = raster.renders.unwrap();
+    Took { images: images - left.images, pixels: pixels - left.pixels, expanded, held: d.images.len() }
+}
+
+/// The images that nested effects render each count. An instance expands with exactly the images and
+/// pixels it takes, and stays an instance with one image or one pixel less.
 #[test]
 fn nested_render_work_counts_at_each_image() {
-    // A 10 pt square plus one 2 pt cell per side samples at 2 px/pt. Mono with clipping
-    // takes a tone and a coverage pass. Unclipped CMYK takes a CMY and a K pass.
-    let sample = 28 * 28;
-    let clipped_sample = 2 * sample;
-    let cmyk_sample = 2 * sample;
-    // Each radius-2 blur adds 3 pt per side. The 1 px/pt export adds 2 px per side.
-    let blur_image = 20 * 20;
-    let double_blur_image = 26 * 26;
-    // The child renders at 4× supersampling. Its 16 pt blurred bounds get 2 device pixels per side.
-    let child_blur_image = 68 * 68;
-    // A 4 pt image plus 2 pt on each side samples at 2 px/pt. The recolor uses its 4 × 4 source.
-    let picture_sample = 16 * 16;
-    let recolor = 4 * 4;
-    for (kind, images, pixels, used, spent, expanded) in [
-        // Two samples for the first instance, then only the group sample fits.
-        ("halftones", 3, 1_000_000, 3, None, 1),
-        // The blur image fits first. The child's sample is refused, so the instance stays.
-        ("blurred halftone", 1, blur_image + clipped_sample, 1, Some(blur_image), 0),
-        // The blur renders the child once and replaces the group. The child never expands on its own.
-        ("blurred halftone", 2, blur_image + clipped_sample, 2, Some(blur_image + clipped_sample), 1),
-        // The group fits, but the child's offscreen image is one pixel short.
-        ("nested blur", 2, double_blur_image + child_blur_image - 1, 1, Some(double_blur_image), 0),
-        ("nested blur", 2, double_blur_image + child_blur_image, 2, Some(double_blur_image + child_blur_image), 1),
-        // One plane fits on its own, but both must fit before either is drawn.
-        ("CMYK halftone", 1, sample, 0, Some(0), 0),
-        ("CMYK halftone", 1, cmyk_sample, 1, Some(cmyk_sample), 1),
-        // The sample fits, but the recolor is one pixel short. A retry must still need a recolor.
-        ("halftone adjustment", 2, picture_sample + recolor - 1, 1, Some(picture_sample), 0),
-        ("halftone adjustment", 2, picture_sample + recolor, 2, Some(picture_sample + recolor), 1),
-        // Two recolors for the first instance, then only the child's fits. At 31 pixels only one fits.
-        ("adjustments", 3, 1_000_000, 3, Some(3 * recolor), 1),
-        ("adjustments", 10, 31, 1, Some(recolor), 0),
-        // Adjusting only a fill uses no images, so all three instances expand.
-        ("fill adjustment", 0, 0, 0, Some(0), 3),
-    ] {
-        let mut d = Document::new(200.0, 100.0);
-        let halftone = |clip| effect("addon.color.halftone", json!({"frequency": 36, "angle": 0, "mode": "mono", "clip": clip}));
-        let blur = || effect("blur.gaussian", json!({"radius": 2}));
-        let (child, outer) = match kind {
-            "nested blur" => {
-                let mut child = square(&mut d, 0.0, 0.0, filled(RED));
-                child.appearance.effects.push(blur());
-                (child, blur())
+    const ROOM: (u32, u64) = (1_000, 100_000_000);
+    // The renderer keeps recolored images by their source pixels, so each run has a picture of its own.
+    let mut red = 0;
+    let mut run = |kind: &str, instances: usize, limit: (u32, u64)| {
+        red += 1;
+        take_within(kind, red, instances, limit)
+    };
+    for (kind, expected_images) in
+        [("halftones", 2), ("blurred halftone", 2), ("nested blur", 2), ("CMYK halftone", 1), ("halftone adjustment", 2), ("adjustments", 2)]
+    {
+        let all = run(kind, 1, ROOM);
+        assert_eq!(all.expanded, 1, "{kind}");
+        assert_eq!(all.images, expected_images, "{kind}");
+        assert!(all.pixels > 0, "{kind}: {} pixels", all.pixels);
+        let exact = run(kind, 1, (all.images, all.pixels));
+        assert_eq!((exact.expanded, exact.images, exact.pixels), (1, all.images, all.pixels), "{kind}");
+        let [image_short, pixel_short] = [(all.images - 1, all.pixels), (all.images, all.pixels - 1)].map(|limit| {
+            let short = run(kind, 1, limit);
+            assert_eq!(short.expanded, 0, "{kind}, {limit:?} of {} images, {} pixels", all.images, all.pixels);
+            assert_eq!(short.images, all.images - 1, "{kind}, {limit:?}");
+            if kind.contains("blur") {
+                assert_eq!((exact.held, short.held), (1, 0), "{kind}");
             }
-            "CMYK halftone" => (
-                square(&mut d, 0.0, 0.0, filled(RED)),
-                effect("addon.color.halftone", json!({"frequency": 36, "angle": 0, "mode": "cmyk", "clip": false})),
-            ),
-            "halftones" | "blurred halftone" => {
-                let blurred = kind == "blurred halftone";
-                let mut child = square(&mut d, 0.0, 0.0, filled(RED));
-                child.appearance.effects.push(halftone(blurred));
-                let outer = if blurred { blur() } else { halftone(false) };
-                (child, outer)
-            }
-            _ => {
-                let mut picture = embedded_picture(&mut d);
-                let adjustment = effect("adjust.brightnessContrast", json!({"brightness": 20}));
-                if kind != "fill adjustment" {
-                    picture.appearance.effects.push(adjustment.clone());
-                }
-                (picture, if kind == "halftone adjustment" { halftone(false) } else { adjustment })
-            }
-        };
-        let mut art = Node::group(d.alloc_id(), vec![Arc::new(child)]);
-        if kind == "fill adjustment" {
-            art.appearance = filled(BLUE);
-            art.appearance.items[0].effects_mut().push(outer);
-        } else {
-            art.appearance.effects.push(outer);
-        }
-        symbol(&mut d, "S", art);
-        let placed = (0..3).map(|_| instance(&mut d, "S", Affine::IDENTITY)).collect();
-        let l = layer(&mut d, "Art", placed);
-        d.layers = vec![Arc::new(l)];
+            short
+        });
+        assert_eq!(image_short.pixels, pixel_short.pixels, "{kind}");
+        assert!(image_short.pixels < all.pixels, "{kind}: the refused image takes nothing");
 
-        let mut limits = symbols::Limits::FILE;
-        (limits.renders.images, limits.renders.pixels) = (images, pixels);
-        let (raster, symbols) = place_within(&mut d, limits);
-        assert_eq!((symbols.any, symbols.left), (expanded > 0, expanded < 3), "{kind}, {images} images, {pixels} pixels");
-        assert_eq!(rendered(&raster, images), used, "{kind}, {images} images, {pixels} pixels");
-        assert_eq!(count(&d, is_instance), 3 - expanded, "{kind}, {images} images, {pixels} pixels");
-        if let Some(spent) = spent {
-            assert_eq!(raster.renders.unwrap().pixels, pixels - spent, "{kind}, {images} images, {pixels} pixels");
-        }
-        if matches!(kind, "blurred halftone" | "nested blur") {
-            assert_eq!(d.images.len(), expanded);
+        if kind == "nested blur" {
+            // The outer square renders at 1 px/pt. Its supersampled grid draws the 16 pt blurred child.
+            let outer_pixels = image_short.pixels;
+            let side = u32::try_from(outer_pixels.isqrt()).unwrap();
+            assert_eq!(u64::from(side).pow(2), outer_pixels);
+            let factor = u64::from(vectorcraft_render::supersample_factor(side, side).unwrap());
+            assert!(all.pixels - outer_pixels >= (16 * factor).pow(2));
         }
     }
+
+    // The second instance is refused at its last image, and what it rendered before stays counted.
+    for kind in ["halftones", "adjustments"] {
+        let one = run(kind, 1, ROOM);
+        let most = 2 * one.images - 1;
+        let two = run(kind, 2, (most, ROOM.1));
+        assert_eq!((two.expanded, two.images), (1, most), "{kind}");
+    }
+
+    // CMYK dots sample a plane of the three colors and one of black, as one image.
+    let [mono, cmyk] = ["mono halftone", "CMYK halftone"].map(|kind| run(kind, 1, ROOM));
+    assert_eq!((mono.images, cmyk.images), (1, 1));
+    assert_eq!(cmyk.pixels, 2 * mono.pixels);
+
+    // A recolored copy takes the 4 × 4 pixels of its source, also when dots sample it.
+    let recolors = run("adjustments", 1, ROOM);
+    assert_eq!(recolors.pixels, u64::from(recolors.images) * 16);
+    let [plain, adjusted] = ["picture halftone", "halftone adjustment"].map(|kind| run(kind, 1, ROOM));
+    assert_eq!((adjusted.images, adjusted.pixels), (plain.images + 1, plain.pixels + 16));
+    for (kind, all) in [("adjustments", recolors), ("halftone adjustment", adjusted)] {
+        let short = run(kind, 1, (all.images - 1, all.pixels));
+        assert_eq!(all.pixels, short.pixels + 16, "{kind}");
+    }
+
+    // An adjustment of a fill recolors no image.
+    let fills = run("fill adjustment", 3, (0, 0));
+    assert_eq!((fills.expanded, fills.images, fills.pixels), (3, 0, 0));
 }
 
 #[test]
