@@ -201,7 +201,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "select_tool",
             "Select tool",
-            "Switch the active tool (as clicking it in the Tools panel). Ids: selection, directSelection, groupSelection, pen, rectangle, roundedRectangle, ellipse, polygon, star, lineSegment, …",
+            "Switch the active tool (as clicking it in the Tools panel). Ids: selection, directSelection, groupSelection, sharedPoints (moves the points and edges neighboring shapes share together), pen, rectangle, roundedRectangle, ellipse, polygon, star, lineSegment, …",
             obj(json!({"tool": string("Tool id")}), &["tool"]),
             false,
         ),

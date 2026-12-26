@@ -57,12 +57,12 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "tool.select",
         "Select Tool",
-        "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
+        "{tool} e.g. selection, directSelection, sharedPoints, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
     ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
-        "{} choose the selection tool chosen last (Selection, Direct Selection or Group Selection; none yet: the Selection tool) → {tool}",
+        "{} choose the selection tool chosen last (Selection, Direct Selection, Group Selection or Shared Points; none yet: the Selection tool) → {tool}",
     ),
     (
         "tool.setOption",
