@@ -244,17 +244,17 @@ fn an_image_past_the_pixels_left_stays_unmade() {
 
     let mut budget = super::RasterBudget { images: 10, pixels: pixels - 1, ..super::RasterBudget::new() };
     let rows = n.appearance.items.len();
-    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err());
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err());
     assert_eq!((budget.images, budget.pixels, budget.left), (10, pixels - 1, 1), "nothing is taken");
 
     let mut budget = super::RasterBudget { images: 10, pixels, ..super::RasterBudget::new() };
-    let (image, _) = super::raster_image(&mut d, &n, rows, &mut budget).unwrap().expect("the image is made");
+    let (image, _) = super::raster_image(&mut d, &n, rows, false, &mut budget).unwrap().expect("the image is made");
     let NodeKind::Image(img) = &image.kind else { panic!("not an image") };
     assert_eq!(u64::from(img.width) * u64::from(img.height), pixels, "the charge is the image's size");
     assert_eq!((budget.images, budget.pixels, budget.left), (9, 0, 0));
 
     let mut budget = super::RasterBudget { images: 0, pixels, ..super::RasterBudget::new() };
-    assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
+    assert!(super::raster_image(&mut d, &n, rows, false, &mut budget).is_err(), "no image is left");
 }
 
 /// An object whose upper fill casts a shadow on the fill under it stays as it is when the raster
@@ -325,13 +325,13 @@ fn the_images_of_spot_inks_count_toward_the_raster_budget() {
         let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
 
         let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, ..super::RasterBudget::new() };
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).is_err(), "{tint}%: three images may be needed");
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, ..super::RasterBudget::new() };
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).is_err(), "{tint}%: and their pixels");
 
         let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, ..super::RasterBudget::new() };
         let before = d.images.len();
-        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), false, &mut budget).unwrap().is_some());
         assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
     }
 }
