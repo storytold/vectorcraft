@@ -5192,6 +5192,16 @@ fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
     po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
 }
 
+/// A clipping envelope around a compound shape stays as it is once no more members may be visited, and
+/// is the group of its evaluated art otherwise.
+#[test]
+fn an_envelope_with_an_operation_stays_live_past_the_limit_on_visits() {
+    let envelope = clipping_bent_shape(vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+    assert_eq!(crate::clip::with_clip_effects_applied_while(&envelope, || false), None);
+    let art = crate::clip::with_clip_effects_applied_while(&envelope, || true).unwrap();
+    assert!(matches!(art.kind, NodeKind::Group { .. }));
+}
+
 /// Area type in a compound shape in an envelope that clips takes part as its glyphs: subtracted from a
 /// rectangle of the size of its frame, it leaves the rest of it, also when the frame is painted.
 #[test]
