@@ -489,9 +489,9 @@ pub(crate) mod stored {
     }
 
     /// Gives `command` the entry `kept` when it has none and the set gives its default `chord` to another command than
-    /// `sharer`. `p` compares chords as the platform matches them: outside macOS Control is Command, and macOS keeps
-    /// the two apart. `is_app` says whether a command competes on the document canvas (an app-scope command, a dynamic
-    /// menu row) rather than in a panel, context or dialog.
+    /// `sharer`, in an entry the keymap reads ([`super::read_entries`]). `p` compares chords as the platform matches
+    /// them: outside macOS Control is Command, and macOS keeps the two apart. `is_app` says whether a command competes
+    /// on the document canvas (an app-scope command, a dynamic menu row) rather than in a panel, context or dialog.
     fn pin_default(
         overrides: &mut Overrides,
         command: &str,
@@ -505,12 +505,13 @@ pub(crate) mod stored {
             return DefaultPin::Nothing;
         }
         let Some(taken) = vc_binding(chord).map(|b| b.trigger.effective(p)) else { return DefaultPin::Nothing };
-        let assigned = overrides.iter().any(|(other, texts)| {
-            !sharer.is_some_and(|sharer| same_command(other, sharer))
+        let assigned = super::read_entries(overrides).any(|(other, texts)| {
+            let other = other.key();
+            sharer != Some(other.as_str())
                 && texts
                     .iter()
                     .any(|text| Binding::parse(text).is_ok_and(|b| b.scope.as_ref().is_none_or(Scope::is_app) && b.trigger.effective(p) == taken))
-                && is_app(other)
+                && is_app(&other)
         });
         if !assigned {
             return DefaultPin::Nothing;
@@ -824,6 +825,22 @@ mod tests {
             assert_eq!(stored::pin_shared_points(&mut ov, Platform::Windows, &app_scope), stored::DefaultPin::Nothing, "{kept}");
             assert_eq!(ov, before, "{kept}");
         }
+    }
+
+    /// A second spelling of a command that has a plain entry is not read, so a newer default it holds is not given away.
+    /// Alone, that spelling is read.
+    #[test]
+    fn an_entry_the_keymap_does_not_read_gives_no_newer_default_away() {
+        let p = Platform::Windows;
+        let shared_points = |ov: &mut Overrides| stored::pin_shared_points(ov, p, &app_scope);
+        let mut shadowed = stored::from_value(json!({"view.grid": "F8", "view.grid {}": "Shift+A"}));
+        assert_eq!(texts(&shadowed, "view.grid {}"), Some(vec!["Shift+A"]), "both spellings are in the set");
+        assert_eq!(shared_points(&mut shadowed), stored::DefaultPin::Nothing);
+        assert!(shadowed.get("tool:sharedPoints").is_none(), "the tool keeps Shift+A");
+        let mut zoom = stored::from_value(json!({"view.grid": "F8", "view.grid {}": "Cmd+Shift+="}));
+        assert_eq!(stored::pin_zoom_primary(&mut zoom, p, &app_scope), stored::DefaultPin::Nothing);
+        let mut alone = stored::from_value(json!({"view.grid {}": "Shift+A"}));
+        assert_eq!(shared_points(&mut alone), stored::DefaultPin::Added);
     }
 
     /// An edit that gives Shift+A or Cmd+Shift+= to another command too leaves both with it, and the next pin does not
