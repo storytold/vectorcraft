@@ -5,6 +5,7 @@ use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
+use super::reshaped::KeptFonts;
 use super::state::{Builder, OutlinedLines, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -108,8 +109,8 @@ pub(super) fn max_kept_length() -> usize {
 }
 
 /// The step name an import of more than one page reports through
-/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`, before the visibility scan,
-/// before each remaining page, and after the last page.
+/// [`vectorcraft_doc::cancel::progress`]: `(pages read, pages picked)`. The last page is reported
+/// after all readings finish; a second reading holds the count one page short of completion.
 pub const PAGE_STEP: &str = "pdf page";
 
 thread_local! {
@@ -384,6 +385,15 @@ fn read_with_reader_options(bytes: &[u8], opts: &ImportOptions, reader: &craft::
 #[cfg(any(test, feature = "read-count"))]
 static IMPORTS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Adds an import of the pages of `bytes` (tests).
+#[cfg(any(test, feature = "read-count"))]
+fn note_import(bytes: &[u8]) {
+    if let Ok(mut imports) = IMPORTS.lock() {
+        let n = imports.entry(bytes.as_ptr() as usize).or_default();
+        *n = n.saturating_add(1);
+    }
+}
+
 /// How many times the pages of `bytes`, at its address, have been imported on any thread (tests).
 #[cfg(any(test, feature = "read-count"))]
 pub fn imports_of(bytes: &[u8]) -> usize {
@@ -474,12 +484,67 @@ fn read_opened(
     reader: &craft::pdf::OpenOptions,
     original: &craft::pdf::syntax::Pdf,
 ) -> Result<ImportReport, PdfError> {
-    #[cfg(any(test, feature = "read-count"))]
-    if let Ok(mut imports) = IMPORTS.lock() {
-        let n = imports.entry(bytes.as_ptr() as usize).or_default();
-        *n = n.saturating_add(1);
+    let mut reading = read_pages(bytes, opts, reader, original, None)?;
+    loop {
+        reading = match reading {
+            Reading::Done(report) => return Ok(*report),
+            Reading::Again { fonts, line_pairs_left } => read_pages(bytes, opts, reader, original, Some((*fonts, line_pairs_left)))?,
+        };
     }
+}
+
+/// What a reading of a PDF's pages gives ([`read_pages`]).
+enum Reading {
+    Done(Box<ImportReport>),
+    /// Type that came in as outlines draws as the file does in these fonts, which only every page
+    /// together gives: the pages are to be read again with them.
+    Again {
+        fonts: Box<KeptFonts>,
+        line_pairs_left: usize,
+    },
+}
+
+/// Gives `doc` the color mode, the profile, the swatches and the patterns of the art that `b` read
+/// from `original`.
+fn take_colors(original: &craft::pdf::syntax::Pdf, doc: &mut Document, b: &mut Builder<'_>) {
+    // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
+    if b.colors.cmyk_document() {
+        doc.color_mode = ColorMode::Cmyk;
+        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
+        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
+    }
+    // CMYK colors painted in `ICCBased` spaces of one profile: the document takes that profile.
+    if b.colors.icc_cmyk {
+        crate::import_profile::adopt_cmyk(original, || true, doc, &mut b.warnings);
+    }
+    doc.swatches.extend(b.colors.swatches());
+    // Tiling patterns are pattern swatches.
+    for p in b.patterns.drain(..) {
+        doc.swatches.push(Swatch {
+            name: p.name.clone(),
+            paint: Paint::Pattern { pattern: p.name.clone(), xf: Affine::IDENTITY },
+            global: false,
+            spot: false,
+        });
+        doc.patterns.push(p);
+    }
+}
+
+/// One reading of the pages of [`read_opened`]. A retry uses the kept fonts and the remaining
+/// stroke-overlap budget, and always gives [`Reading::Done`] on success.
+fn read_pages(
+    bytes: &[u8],
+    opts: &ImportOptions,
+    reader: &craft::pdf::OpenOptions,
+    original: &craft::pdf::syntax::Pdf,
+    retry: Option<(KeptFonts, usize)>,
+) -> Result<Reading, PdfError> {
+    #[cfg(any(test, feature = "read-count"))]
+    note_import(bytes);
     let picked = crate::pages::picked(opts, original.pages().len())?;
+    let total = picked.len();
+    let offset = if retry.is_some() { total.saturating_sub(1) } else { 0 };
+    report_page(offset, total)?;
     let mut ocgs = Ocgs::read(original);
     let route = opts.layers && !ocgs.list.is_empty();
     let (turned_on, all_on, notes) = reopen_with_groups_on(bytes, opts, reader, original, &picked, &mut ocgs, route)?;
@@ -497,6 +562,9 @@ fn read_opened(
     doc.layers.clear();
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    let (fonts, line_pairs_left) = retry.unzip();
+    b.carried.fonts = fonts;
+    b.line_pairs_left = line_pairs_left.unwrap_or(b.line_pairs_left);
     b.strokes_in_range = opts.strokes_in_range;
     // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
     // show or print on its page's layer.
@@ -532,7 +600,7 @@ fn read_opened(
     b.shared_pages = picked.len() > 1;
     b.fits_art = opts.crop == CropTo::Bounding;
     for (i, &number) in picked.iter().enumerate() {
-        report_page_start(i, picked.len())?;
+        report_page_start(if i == 0 { 0 } else { offset.max(i) }, total)?;
         let Some(page) = pages.get(number) else { continue };
         // The chosen box sits at (x, 0); the page draws round it.
         let (init, frame) = crate::pages::frame(page, opts.crop);
@@ -682,7 +750,11 @@ fn read_opened(
             }
         }
     }
-    report_page(picked.len(), picked.len())?;
+    #[cfg(test)]
+    if let Some(token) = tests::CANCEL_PAGE_READ.take() {
+        token.cancel();
+    }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
@@ -697,7 +769,18 @@ fn read_opened(
     stack_groups(&mut slots, &order);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
-    let kept = std::mem::take(&mut b.file_glyphs).keep(&mut b.images);
+    let kept = b.keep_fonts();
+    #[cfg(test)]
+    if let Some(token) = tests::CANCEL_FONT_READ.take() {
+        token.cancel();
+    }
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(fonts) => return Ok(Reading::Again { fonts, line_pairs_left: b.line_pairs_left }),
+    };
+    #[cfg(test)]
+    tests::ASSEMBLES_PAGES.set(true);
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
@@ -716,28 +799,7 @@ fn read_opened(
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
     }
-    // A file painted mostly in CMYK opens as a CMYK document (with CMYK default swatches).
-    if b.colors.cmyk_document() {
-        doc.color_mode = ColorMode::Cmyk;
-        let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
-        (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
-    }
-    // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
-    let icc_cmyk = b.colors.icc_cmyk;
-    if icc_cmyk {
-        crate::import_profile::adopt_cmyk(original, || true, &mut doc, &mut b.warnings);
-    }
-    doc.swatches.extend(b.colors.swatches());
-    // Tiling patterns are pattern swatches.
-    for p in b.patterns.drain(..) {
-        doc.swatches.push(Swatch {
-            name: p.name.clone(),
-            paint: Paint::Pattern { pattern: p.name.clone(), xf: Affine::IDENTITY },
-            global: false,
-            spot: false,
-        });
-        doc.patterns.push(p);
-    }
+    take_colors(original, &mut doc, &mut b);
     warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
@@ -765,15 +827,9 @@ fn read_opened(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
-    Ok(ImportReport {
-        document: doc,
-        warnings,
-        native: crate::editing::editing_in(pdf),
-        only_text,
-        bounding_source,
-        graphic_style_trim_transform,
-        user_unit,
-    })
+    let native = crate::editing::editing_in(pdf);
+    report_page(total, total)?;
+    Ok(Reading::Done(Box::new(ImportReport { document: doc, warnings, native, only_text, bounding_source, graphic_style_trim_transform, user_unit })))
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque
@@ -846,7 +902,7 @@ fn reopen_with_groups_on(
     ocgs: &mut Ocgs,
     route: bool,
 ) -> Result<(Option<craft::pdf::syntax::Pdf>, bool, Vec<String>), PdfError> {
-    report_page(0, picked.len())?;
+    cancel::check().map_err(|_| PdfError::Cancelled)?;
     // An update can recover hidden layers when every visibility change can be routed to
     // a document layer. Keep the original configuration when reopening would change other art.
     let hide = route && ocgs.skips_any();
@@ -1019,6 +1075,11 @@ mod tests {
     thread_local! {
         // Raises the token before the visibility read returns its result to the importer.
         pub(super) static CANCEL_VISIBILITY_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        // Raises the token after the pages are read, before their layers and text are assembled.
+        pub(super) static CANCEL_PAGE_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        // Raises the token as the font comparison returns its result to the importer.
+        pub(super) static CANCEL_FONT_READ: Cell<Option<cancel::CancelToken>> = const { Cell::new(None) };
+        pub(super) static ASSEMBLES_PAGES: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Mask art that several objects use is moved once with them, the art of a mask in it too, and is still
@@ -1079,11 +1140,40 @@ mod tests {
         let result = cancel::scope(&token, None, || {
             import_on_deep_stack(|| {
                 let report = read(&bytes, &ImportOptions::default()).unwrap();
+                assert!(ASSEMBLES_PAGES.get());
                 token.cancel();
                 Ok(report)
             })
         });
         assert!(matches!(result, Err(PdfError::Cancelled)));
+
+        let token = cancel::CancelToken::new();
+        ASSEMBLES_PAGES.set(false);
+        CANCEL_PAGE_READ.set(Some(token.clone()));
+        let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+        assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    #[test]
+    fn cancellation_at_the_end_of_font_comparison_stops_assembly() {
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let token = cancel::CancelToken::new();
+        ASSEMBLES_PAGES.set(false);
+        CANCEL_FONT_READ.set(Some(token.clone()));
+        let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
+        assert!(matches!(result, Err(PdfError::Cancelled)));
+        assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    #[test]
+    fn a_second_read_requires_at_least_half_the_stroke_overlap_budget() {
+        let opened = crate::open_pdf(&pdf(&[PdfPage::new(100.0, 100.0, "")], None), None).unwrap();
+        let mut b = Builder::new(1, Colors::new(&opened.pdf, vec![]), crate::TextAs::default(), false);
+        b.line_pairs_left = crate::import_reach::MAX_LINE_PAIRS.div_ceil(2);
+        assert!(b.can_read_again());
+        b.line_pairs_left -= 1;
+        assert!(!b.can_read_again());
     }
 
     /// Type is measured on the import's own thread in the composite fonts lent where the import
