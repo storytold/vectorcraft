@@ -22217,15 +22217,21 @@ its first channel in gray.
 The merged image, and the image of each layer that comes in as RGB, of an RGB PSD or PSB file carries the RGB ICC
 profile the file embeds (image resource 1039 in the
 [published PSD file format specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/)), as does the
-merged image of an Indexed file. The color numbers stay in the profile's space, those of a 16-bit file rounded to 8
+merged image of an Indexed file. The images of a Grayscale or Duotone file carry the gray profile it embeds, for
+example one of a dot gain or a gamma. The color numbers stay in the profile's space, those of a 16-bit file rounded to 8
 bits per channel, and the image shows, exports and samples its colors through the profile, as a tagged PNG does. These
 are VectorCraft's own rules:
 
-- A profile that is damaged, not of RGB colors, of 10 MiB or more or that can't convert to sRGB is left out, and the
-  file opens as one without a profile. So is the profile of a 32-bit file, whose colors are stored as sRGB.
+- A profile that is damaged, not of the file's kind of colors (gray or RGB), of 10 MiB or more or that can't convert to
+  sRGB is left out, and the file opens as one without a profile.
+- The linear colors of a 32-bit file are stored through sRGB's tone curve. The images of an RGB one carry a profile made
+  from that curve and the primaries of the RGB profile it embeds. They carry none, and are read as sRGB, when those are
+  sRGB's or the profile has its colors in lookup tables alone or has colorants that can't be inverted. The images of
+  a 32-bit Grayscale file carry none.
 - A solid color fill layer's CMYK, Lab or Grayscale color is converted into the file's profile. When the profile only
-  converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. Layer masks
-  carry no profile.
+  converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. In a gray file, a
+  Grayscale color is in the file's own numbers, a gray one in another model is converted into the profile, and any other
+  color keeps its sRGB numbers without a profile. Layer masks carry no profile.
 - Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
   image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask

@@ -2804,8 +2804,8 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
 /// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
 /// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
-/// limit and convert as those TIFFs do, and RGB ones keep the RGB ICC profile their file embeds
-/// ([`psdread::decode_tagged`]).
+/// limit and convert as those TIFFs do, and gray and RGB ones keep the gray or RGB ICC profile their
+/// file embeds ([`psdread::decode_tagged`]).
 /// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
@@ -2871,7 +2871,7 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
             return Ok(img);
         }
         let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        let mut img = samples_png(img.into(), icc, ppi)?;
+        let mut img = samples_png(img, icc, ppi)?;
         img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
