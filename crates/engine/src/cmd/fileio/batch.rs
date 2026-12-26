@@ -35,9 +35,10 @@ pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
 /// Journal metadata for a kept transform preview followed by commands run directly inside it.
 pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
-/// Journal metadata for a kept preview with `standalonePaints` steps. The live interaction remembered only the last
-/// paint, so a replay does too. Only a replay reads it.
-pub(crate) const KEPT_PREVIEW: &str = "keptPreview";
+/// Journal metadata for a batch whose `standalonePaints` steps each updated the last color, the last gradient and the
+/// recent colors. A kept preview remembered only its last paint, as did every batch of an older version, so a replay of
+/// an entry without it does too. Only a replay reads it.
+pub(crate) const REMEMBERS_EACH_PAINT: &str = "remembersEachPaint";
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -243,7 +244,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
-    s.batch_stash = Some(BatchStash { last_paint_only: s.replaying && p[KEPT_PREVIEW] == true, ..Default::default() });
+    let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
+    s.batch_stash = Some(BatchStash { remembers_each_paint, ..Default::default() });
     let mut grouped = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
@@ -319,9 +321,6 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         if discarded {
             s.pending_paint = None;
         } else {
-            for paint in &stash.paints {
-                s.remember_paint_now(paint);
-            }
             s.remember_pending_paint();
         }
         // The document whose history a discarded preview puts back: its undo tip keeps the paints it recorded.
@@ -401,7 +400,13 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         // The batch journals itself, whichever document it ends in.
         let mut entry = p.clone();
         if let Some(o) = entry.as_object_mut() {
+            let standalone_paints = cmds.iter().any(|step| step["standalonePaints"] == true);
             o.insert("commands".into(), Value::Array(cmds));
+            if remembers_each_paint && standalone_paints {
+                o.insert(REMEMBERS_EACH_PAINT.into(), json!(true));
+            } else {
+                o.remove(REMEMBERS_EACH_PAINT);
+            }
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
@@ -836,13 +841,10 @@ fn run_steps(
             // The enclosing batch inherits after its last step, so use the restored source.
             s.note_defaults_only();
         } else if standalone_paints {
-            // A later step's paint takes the place of the pending one, so Recent Colors gets this one
-            // from the stash. A preview, live or replayed, remembers only its last paint.
-            if !s.previewing
-                && let Some(stash) = &mut s.batch_stash
-                && !stash.last_paint_only
-            {
-                stash.paints.extend(s.pending_paint.take());
+            // A later step can apply the paint again (Apply Last Color) or take its place as the pending
+            // one. A batch that fails puts back what it remembered.
+            if s.batch_stash.as_ref().is_some_and(|stash| stash.remembers_each_paint) {
+                s.remember_pending_paint();
             }
             s.inherit_new_art();
             if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {

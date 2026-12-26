@@ -291,14 +291,24 @@ pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
 }
 
 fn unique_pattern_name(d: &Document, base: &str) -> String {
-    if d.pattern(base).is_none() && !d.swatch_name_taken(base) {
+    let taken = taken_pattern_names(d);
+    if !taken.contains(base) {
         return base.to_string();
     }
-    (2..).map(|i| format!("{base} {i}")).find(|n| d.pattern(n).is_none() && !d.swatch_name_taken(n)).unwrap_or_else(|| base.to_string())
+    (2..).map(|i| format!("{base} {i}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| base.to_string())
 }
 
 fn next_pattern_name(d: &Document) -> String {
-    (1..).map(|i| format!("New Pattern {i}")).find(|n| d.pattern(n).is_none() && !d.swatch_name_taken(n)).unwrap_or_else(|| "New Pattern".to_string())
+    let taken = taken_pattern_names(d);
+    (1..).map(|i| format!("New Pattern {i}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| "New Pattern".to_string())
+}
+
+/// The names a new pattern cannot have: those of the patterns, the swatches (`[Registration]` too)
+/// and the color groups.
+fn taken_pattern_names(d: &Document) -> HashSet<&str> {
+    let patterns = d.patterns.iter().map(|p| p.name.as_str());
+    let swatches = d.swatches_iter().map(|w| w.name.as_str()).chain([vectorcraft_color::swatch::REGISTRATION]);
+    patterns.chain(swatches).chain(d.swatch_groups.iter().map(|g| g.name.as_str())).collect()
 }
 
 /// Add pattern `def` and its swatch.

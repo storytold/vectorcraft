@@ -307,6 +307,7 @@ fn paint_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<Pa
             // A paint key that gives no paint, such as `{"swatch": null}`, is an error.
             paint_from(s, v)?.map(Some).ok_or_else(|| bad(cmd, format!("bad {key} {v}")))
         }
+        Some(Value::Object(o)) if o.contains_key("patternMatrix") => Err(bad(cmd, format!("{key}: `patternMatrix` goes with a `pattern`"))),
         Some(v) => color_value(v).map(|c| Some(Paint::solid(super::paint::new_color(s, p, c)))).ok_or_else(|| bad(cmd, format!("bad {key} {v}"))),
     }
 }

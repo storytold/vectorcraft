@@ -704,7 +704,7 @@ fn paints_of_a_batch_and_of_a_kept_preview_replay_as_the_last_ones_used() {
             }
             let entry = s.journal.last().unwrap();
             assert_eq!(entry.0, "command.batch", "{at}");
-            assert_eq!(entry.1.get("keptPreview").is_some(), preview, "{at}");
+            assert_eq!(entry.1.get("remembersEachPaint").is_some(), !preview, "{at}");
             s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
             s.execute("paint.lastColor", &json!({"stroke": true})).unwrap();
             s.execute("paint.lastGradient", &json!({"stroke": false})).unwrap();
@@ -718,12 +718,11 @@ fn paints_of_a_batch_and_of_a_kept_preview_replay_as_the_last_ones_used() {
     }
 }
 
-/// An Undo step ends the interaction the batch's steps share, which remembers the last paint: the paints the earlier
-/// `standalonePaints` steps applied are remembered before it, not at the end of the batch. A batch that fails after
-/// that remembers none of them.
+/// The paint of a `standalonePaints` step is remembered as the step ends, so the steps after it can apply it and a later
+/// paint is the newer one, also with an Undo step between. A batch that fails after that remembers none of them.
 #[test]
-fn an_undo_step_in_a_batch_leaves_the_last_paint_the_newest() {
-    let (mut s, target, _) = two_squares(true);
+fn a_step_in_a_batch_uses_the_paint_a_standalone_step_applied_before_it() {
+    let (mut s, target, other) = two_squares(true);
     s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
     let remembered = |s: &Session| (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
     let before = remembered(&s);
@@ -740,16 +739,39 @@ fn an_undo_step_in_a_batch_leaves_the_last_paint_the_newest() {
     s.execute("command.batch", &json!({"commands": steps})).unwrap();
     let hex: Vec<String> = s.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
     assert_eq!((s.last_solid.to_hex(), hex), ("#0000ff".into(), vec!["#0000ff".into(), "#ff0000".into()]));
-    // The paint is remembered as Undo ends the interaction, so the step after it can apply it.
-    let steps = json!([
-        {"command": "select.set", "params": {"ids": [target.0]}},
-        {"command": "paint.setFill", "params": {"color": "#00ff00"}, "standalonePaints": true},
-        {"command": "edit.undo", "params": {}},
-        {"command": "paint.lastColor", "params": {"stroke": false}}
-    ]);
-    s.execute("command.batch", &json!({"commands": steps})).unwrap();
-    let fill = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
-    assert_eq!(fill.color().map(|c| c.to_hex()), Some("#00ff00".into()), "Apply Last Color uses the step's paint");
+    for (color, between) in [("#00ff00", "edit.undo"), ("#00ffff", "select.set")] {
+        let select = json!({"ids": [target.0]});
+        let steps = json!([
+            {"command": "select.set", "params": select},
+            {"command": "paint.setFill", "params": {"color": color}, "standalonePaints": true},
+            {"command": between, "params": if between == "select.set" { json!({"ids": [other.0]}) } else { json!({}) }},
+            {"command": "paint.lastColor", "params": {"stroke": false}}
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let painted = if between == "select.set" { other } else { target };
+        let fill = s.doc().unwrap().doc.node(painted).unwrap().appearance.fill_paint();
+        assert_eq!(fill.color().map(|c| c.to_hex()).as_deref(), Some(color), "{between}: Apply Last Color uses the step's paint");
+    }
+}
+
+/// A journal of an older version has no `remembersEachPaint`: its batches remembered only their last paint, and a
+/// replay does too, so a later Apply Last Gradient paints as it did.
+#[test]
+fn a_batch_an_older_version_journaled_remembers_only_its_last_paint() {
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let before = s.last_gradient.clone();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]});
+    let mut batch = json!({"commands": [
+        {"command": "paint.setFill", "params": {"gradient": gradient}, "standalonePaints": true},
+        {"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}
+    ]});
+    s.replay("command.batch", &batch).unwrap();
+    assert_eq!((s.last_solid.to_hex(), &s.last_gradient), ("#ff0000".into(), &before));
+    assert!(s.journal.last().unwrap().1.get("remembersEachPaint").is_none(), "it replays the same way again");
+    batch["remembersEachPaint"] = json!(true);
+    s.replay("command.batch", &batch).unwrap();
+    assert_ne!(s.last_gradient, before, "a marked batch remembers each paint");
 }
 
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops

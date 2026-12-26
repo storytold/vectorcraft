@@ -2425,10 +2425,6 @@ impl Session {
         if repeat_preview_transform && entry.0 == "command.batch" {
             entry.1[cmd::fileio::REPEAT_COMMITTED_TRANSFORM] = Value::Bool(true);
         }
-        if entry.0 == "command.batch" && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["standalonePaints"] == true))
-        {
-            entry.1[cmd::fileio::KEPT_PREVIEW] = Value::Bool(true);
-        }
         let deselected = entry.0 == "select.none"
             || (entry.0 == "command.batch"
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));
@@ -2447,12 +2443,10 @@ impl Session {
         Ok(())
     }
 
-    /// Remember the paint a live preview applied (as its interaction is kept), after the paints the
-    /// `standalonePaints` steps of a running batch applied.
+    /// Remember the paint a live preview applied (as its interaction is kept).
     pub(crate) fn remember_pending_paint(&mut self) {
-        let pending = self.pending_paint.take();
-        for p in self.take_batch_paints().iter().chain(&pending) {
-            self.remember_paint_now(p);
+        if let Some(p) = self.pending_paint.take() {
+            self.remember_paint_now(&p);
         }
     }
 

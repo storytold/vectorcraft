@@ -1619,7 +1619,12 @@ fn shape_builder_fills_with_a_pattern() {
     make_dots(&mut s);
     let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
     let b = rect(&mut s, 130.0, 100.0, 50.0, 50.0);
-    let p = json!({"ids": [a.0, b.0], "points": [[110, 120], [170, 120]], "fill": {"pattern": "Dots"}});
+    let mut p = json!({"ids": [a.0, b.0], "points": [[110, 120], [170, 120]], "fill": {"gray": 50, "patternMatrix": [1, 0, 0, 1, 5, 7]}});
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("shapeBuilder.merge", &p).unwrap_err().to_string();
+    assert!(e.contains("fill: `patternMatrix` goes with a `pattern`"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before, "nothing changes");
+    p["fill"] = json!({"pattern": "Dots"});
     let v = s.execute("shapeBuilder.merge", &p).unwrap();
     let merged = NodeId(v["merged"].as_u64().unwrap());
     assert_eq!(node(&s, merged).appearance.fill_paint(), pattern_paint("Dots"));
