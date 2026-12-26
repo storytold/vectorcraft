@@ -4546,6 +4546,31 @@ fn the_shape_of_a_clipping_envelope_has_the_fill_of_type_on_top() {
     }
 }
 
+/// Type at 50% opacity with Multiply, in an envelope at 50%, gives the shape its opacity and blend mode
+/// with its fill, also when a path without paint lies over it.
+#[test]
+fn the_shape_of_a_clipping_envelope_is_as_transparent_as_type_on_top() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let mut bare = envelope_of_type_over(square_at_100(), blue.clone());
+    bare.opacity = 0.5;
+    let text = Arc::make_mut(&mut bare.children_mut().unwrap()[1]);
+    (text.opacity, text.blend) = (0.5, BlendMode::Multiply);
+    let mut covered = bare.clone();
+    let unpainted = Node { appearance: Default::default(), ..Arc::unwrap_or_clone(sq(32, 120.0, Color::BLACK)) };
+    covered.children_mut().unwrap().push(Arc::new(unpainted));
+    for (what, clip) in [("type", bare), ("covered", covered)] {
+        let leaves = member_leaves(None, &clip_group_of(with_effect(clip, offset_10())), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+        let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
+        assert_eq!(fill, Some(&blue), "{what}");
+        assert!((shape.opacity - 0.25).abs() < 1e-6, "{what}: {}", shape.opacity);
+        assert_eq!(shape.blend, BlendMode::Multiply, "{what}");
+    }
+}
+
 /// Type without paint on top in a clipping envelope does not stand for the art below it: the shape has
 /// the fill, the opacity and the blend mode of the square there.
 #[test]

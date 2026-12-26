@@ -664,23 +664,27 @@ fn restyle(shape: &mut Node, mut effects: Vec<vectorcraft_doc::Effect>) {
 
 /// The group of the art that live object `n` clips by ([`vectorcraft_doc::live::expanded_clip_group`]).
 /// The type that an envelope maps in a clipping path has no paint in that art, so where type is the
-/// topmost object that paints in the envelope, the topmost path of the art is given its fills and
-/// strokes.
+/// topmost object that paints in the envelope, the topmost path of the art is given its fills, strokes,
+/// opacity and blend mode.
 fn clip_group_art(n: &Node, hooks: vectorcraft_doc::live::Hooks) -> Option<Node> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     let mut art = vectorcraft_doc::live::expanded_clip_group(n, hooks)?;
     if matches!(n.kind, NodeKind::Envelope { .. })
         && type_on_top(n) == Some(true)
         && let Some(top) = n.children().into_iter().flatten().rev().find_map(|c| topmost_paint(c, hooks))
     {
-        paint_topmost(&mut art, &top.appearance.items);
+        // The group of the art has the transparency of the envelope, which `top` is drawn inside.
+        art.children_mut().into_iter().flatten().rev().any(|c| paint_topmost(std::sync::Arc::make_mut(c), &top));
     }
     Some(art)
 }
 
-/// Give the topmost visible path or compound path with points, or compound shape, in `art` the fills
-/// and strokes `items`. One at 0% opacity, or in a group at 0%, is passed over, as [`type_on_top`]
-/// passes it over. Returns whether there is one.
-fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> bool {
+/// Give the topmost visible path or compound path with points, or compound shape, in `art` the look of
+/// `top`: its fills and strokes, and its opacity and blend mode in place of those of the path and the
+/// groups around it. One at 0% opacity, or in a group at 0%, is passed over, as [`type_on_top`] passes
+/// it over. Returns whether there is one.
+fn paint_topmost(art: &mut Node, top: &Node) -> bool {
     if !art.visible || art.opacity <= 0.0 || art.extras().raised_copy {
         return false;
     }
@@ -689,10 +693,15 @@ fn paint_topmost(art: &mut Node, items: &[vectorcraft_doc::AppearanceItem]) -> b
         return false;
     }
     if path || art.is_compound_shape() {
-        art.appearance.items = items.to_vec();
+        art.appearance.items.clone_from(&top.appearance.items);
+        (art.opacity, art.blend) = (top.opacity, top.blend);
         return true;
     }
-    art.children_mut().into_iter().flatten().rev().any(|c| paint_topmost(std::sync::Arc::make_mut(c), items))
+    let painted = art.children_mut().into_iter().flatten().rev().any(|c| paint_topmost(std::sync::Arc::make_mut(c), top));
+    if painted {
+        (art.opacity, art.blend) = (1.0, vectorcraft_doc::color::BlendMode::Normal);
+    }
+    painted
 }
 
 /// Replace each live object that `art` clips by, at any depth, by the group of its art, evaluated with

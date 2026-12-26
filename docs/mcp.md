@@ -13778,7 +13778,9 @@ A Pathfinder effect combines its members as they draw. A group or layer inside i
 its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
 Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
-part with their own shapes, unclipped. A Shaper group, with the effect itself or inside a group that has it, takes part
+part with their own shapes, unclipped. A clipping path that is a blend, envelope, mesh, repeat or Intertwine with
+geometry effects, on it or in its contents, takes part as the one region it clips to, with the fills, strokes, opacity
+and blend mode of the topmost object that paints in it. A Shaper group, with the effect itself or inside a group that has it, takes part
 as the faces and strokes it draws, without the original shapes it keeps. A member's own geometry effects
 reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
 and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower
