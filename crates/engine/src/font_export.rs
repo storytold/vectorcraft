@@ -2348,12 +2348,12 @@ fn has_visible_outline_effects(node: &Node) -> bool {
 /// Measures the outlines of painted letters, ruby letters, and decoration bars, plus the boxes of images, color glyphs,
 /// and inline graphics. Applies the type's transform and perspective. Bitmap glyphs use their projected image corners
 /// and keep their flat bounds if any corner cannot be projected. The type's own paint adds one box around all letter,
-/// ruby, and bar paths. The boxes measure geometry before stroke expansion.
-fn letter_boxes(node: &Node, text: &TextObject) -> Vec<Rect> {
+/// ruby, and bar paths. The boxes measure geometry before stroke expansion. With `all`, letters without paint count too.
+fn letter_boxes(node: &Node, text: &TextObject, all: bool) -> Vec<Rect> {
     let fonts = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(fonts, text);
-    let run_paint: Vec<_> = text.runs.iter().map(|run| run_has_paint(&run.style)).collect();
-    let painted = |run: usize| run_paint.get(run).or_else(|| run_paint.first()).copied().unwrap_or_else(|| run_has_paint(&text.first_style()));
+    let run_paint: Vec<_> = text.runs.iter().map(|run| all || run_has_paint(&run.style)).collect();
+    let painted = |run: usize| run_paint.get(run).or_else(|| run_paint.first()).copied().unwrap_or_else(|| all || run_has_paint(&text.first_style()));
     let outline = |path: &BezPath| PathData::from_bezpath(path).transformed(text.xf);
     let mut paths: Vec<_> = layout.glyphs.iter().chain(&layout.ruby).map(|glyph| (outline(&glyph.outline), painted(glyph.run))).collect();
     paths.extend(vectorcraft_text::decorations(&layout, fonts, text).iter().map(|(run, bar)| (outline(bar), painted(*run))));
@@ -2402,9 +2402,10 @@ fn letter_boxes(node: &Node, text: &TextObject) -> Vec<Rect> {
 }
 
 /// The box of the letters of `text` in one step from its measured ink, or `None` when only some of its art counts or it is
-/// in perspective, where [`letter_boxes`] measures it. Blank type gives `Some(None)`.
-fn whole_ink(node: &Node, text: &TextObject) -> Option<Option<Rect>> {
-    let whole = node.projection().is_none() && text.runs.iter().all(|run| run_has_paint(&run.style));
+/// in perspective, where [`letter_boxes`] measures it. Blank type gives `Some(None)`. With `all`, letters without paint
+/// count too.
+fn whole_ink(node: &Node, text: &TextObject, all: bool) -> Option<Option<Rect>> {
+    let whole = node.projection().is_none() && (all || text.runs.iter().all(|run| run_has_paint(&run.style)));
     whole.then(|| vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY))
 }
 
@@ -2416,8 +2417,8 @@ fn painted_frame_bounds(node: &Node) -> Option<Rect> {
 /// Measures type before stroke expansion for placement on the baseline. Unpainted letters still give type a box
 /// when it has no painted letters. Blank type without a painted frame has no box.
 pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject) -> Option<Rect> {
-    let letters = whole_ink(node, text).unwrap_or_else(|| {
-        letter_boxes(node, text).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
+    let letters = whole_ink(node, text, false).unwrap_or_else(|| {
+        letter_boxes(node, text, false).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
             let projection = node.projection().map(|projection| (projection, Affine::IDENTITY));
             vectorcraft_text::envelope_ink(text, text.xf, projection)
         })
@@ -2427,16 +2428,17 @@ pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject) -> Option<Rect> 
 
 /// Places painted letters and the painted frame on glyph artboards. Uses one box for flat letters when every run
 /// has paint and no artboard edge crosses their bounds. Type that draws nothing uses the center of its layout box.
-fn type_boxes(doc: &Document, node: &Node, text: &TextObject, layout: Rect) -> Vec<Rect> {
+/// Letters without paint count as well when a group or layer around the type paints them (`group_paint`).
+fn type_boxes(doc: &Document, node: &Node, text: &TextObject, layout: Rect, group_paint: bool) -> Vec<Rect> {
     let crossed = |letters: Rect| {
         doc.artboards.iter().any(|board| {
             let shared = board.rect.intersect(letters);
             shared != letters && shared.width() > 0. && shared.height() > 0.
         })
     };
-    let mut boxes = match whole_ink(node, text) {
+    let mut boxes = match whole_ink(node, text, group_paint) {
         Some(letters) if !letters.is_some_and(crossed) => letters.into_iter().collect(),
-        _ => letter_boxes(node, text),
+        _ => letter_boxes(node, text, group_paint),
     };
     boxes.extend(painted_frame_bounds(node));
     if boxes.is_empty() {
@@ -2453,7 +2455,7 @@ pub(crate) fn outline_sources<'a, T>(
     mut visit_container: impl FnMut(&'a Node) + 'a,
     mut map: impl FnMut(OutlineSource<'a>, &[&Appearance]) -> T + 'a,
 ) -> impl Iterator<Item = T> + 'a {
-    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, 0)).collect();
+    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false, false, 0)).collect();
     let mut strokes: Vec<&Appearance> = Vec::new();
     // The other parts of the type that came last.
     let mut parts: Vec<OutlineSource<'a>> = Vec::new();
@@ -2461,7 +2463,7 @@ pub(crate) fn outline_sources<'a, T>(
         if let Some(source) = parts.pop() {
             return Some(map(source, &strokes));
         }
-        while let Some((node, clipped, stroke_depth)) = stack.pop() {
+        while let Some((node, clipped, group_paint, stroke_depth)) = stack.pop() {
             // Restore the enclosing strokes when the traversal moves to a sibling.
             strokes.truncate(stroke_depth);
             if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
@@ -2474,8 +2476,8 @@ pub(crate) fn outline_sources<'a, T>(
                 if stroked {
                     strokes.push(&node.appearance);
                 }
-                let unsupported = clipped || stroked || has_outline_fill(&node.appearance);
-                stack.extend(node.drawn_children().map(|child| (child, unsupported, strokes.len())));
+                let paints = group_paint || stroked || has_outline_fill(&node.appearance);
+                stack.extend(node.drawn_children().map(|child| (child, clipped || paints, paints, strokes.len())));
                 continue;
             }
             let Some(bounds) = node.geometric_bounds_with(symbols) else { continue };
@@ -2489,7 +2491,7 @@ pub(crate) fn outline_sources<'a, T>(
             }
             let source = |bounds| OutlineSource { bounds, rule, node, clipped, filled };
             let NodeKind::Text(text) = &node.kind else { return Some(map(source(bounds), &strokes)) };
-            parts.extend(type_boxes(doc, node, text, bounds).into_iter().map(source));
+            parts.extend(type_boxes(doc, node, text, bounds, group_paint).into_iter().map(source));
             if let Some(part) = parts.pop() {
                 return Some(map(part, &strokes));
             }

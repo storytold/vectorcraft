@@ -1281,6 +1281,20 @@ mod tests {
             assert!(sources.next().is_some_and(|bounds| bounds.x1 < right.x0), "artboard edge at {edge}");
             assert!(sources.next().is_none());
         }
+        // A fill on the layer paints both letters, so both glyphs need it expanded. An effect of the layer paints neither.
+        let expand = "Expand group and layer appearances, traces, compound shapes and effects and flatten masks before exporting.";
+        let edge = f64::midpoint(left.x1, right.x0);
+        doc.artboards[0].rect.x1 = edge;
+        doc.artboards[1].rect.x0 = edge;
+        let mut effect = Appearance::default();
+        effect.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let layer = doc.layers[0].id;
+        for (appearance, unpainted) in [(Appearance::default_art(), expand), (effect, NO_OUTLINE)] {
+            doc.node_mut(layer).ok_or_else(|| bad("audit", "Expected a layer."))?.appearance = appearance.into();
+            let found = audit(&doc, false, &Features::default())?;
+            assert_eq!(messages(&found, 'A'), [expand]);
+            assert_eq!(messages(&found, 'B'), [unpainted]);
+        }
         Ok(())
     }
 
