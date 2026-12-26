@@ -828,21 +828,22 @@ impl Interp<'_> {
     }
 
     /// Glyph `cid` of CIDFont `font`: its outline in the CIDFont's glyph space and its width
-    /// there, or `None` when the font has no glyph for it (or isn't a CIDFont with glyphs).
+    /// there, or `None` when the font has no glyph for it (or isn't a CIDFont with glyphs). Each call
+    /// makes the outline again and counts its elements against the operation budget, also when the
+    /// caller only asks whether the font has the glyph.
     pub(super) fn cid_glyph(&mut self, font: &DictRef, cid: u32) -> Res<Option<(BezPath, f64)>> {
         let (kind, count) = {
             let f = font.borrow();
             let num = |k: &str| f.get(&Key::name(k)).and_then(Obj::as_num);
             (num("CIDFontType"), num("CIDCount"))
         };
-        if count.is_some_and(|c| f64::from(cid) >= c) {
-            return Ok(None);
-        }
         let glyph = match kind {
+            _ if count.is_some_and(|c| f64::from(cid) >= c) => None,
             Some(2.0) => self.cid_type2(font, cid)?,
             Some(0.0) => self.cid_type0(font, cid)?,
             _ => None,
         };
+        self.spend_outline(glyph.as_ref().map_or(0, |(outline, _)| outline.elements().len()))?;
         // Widths from the font's `Metrics` override the glyph's own (PLRM 3rd ed., §5.9.2).
         Ok(glyph.map(|(outline, w)| {
             let m = font.borrow().get(&Key::name("Metrics")).cloned();

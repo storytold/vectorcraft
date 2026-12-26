@@ -1362,9 +1362,19 @@ impl Interp<'_> {
 
     /// Glyph outline `outline` (glyph space) under font matrix `fm` at user point `at`: filled, or
     /// added to the current path (`charpath`).
-    fn type42_paint(&mut self, mut outline: craft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
+    fn type42_paint(&mut self, outline: craft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
         // Measuring a glyph reads its outline too, so `stringwidth` in a loop pays for it.
-        self.spend((outline.elements().len() as u64).saturating_add(16))?;
+        self.spend_outline(outline.elements().len())?;
+        self.paint_outline(outline, at, fm, paint)
+    }
+
+    /// Count a glyph outline of `elements` path elements against the operation budget.
+    pub(super) fn spend_outline(&mut self, elements: usize) -> Res {
+        self.spend((elements as u64).saturating_add(16))
+    }
+
+    /// [`Self::type42_paint`] for an outline that is already counted ([`Self::cid_glyph`]).
+    fn paint_outline(&mut self, mut outline: craft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
         if paint == Draw::No {
             return Ok(());
         }
@@ -2292,10 +2302,10 @@ impl Interp<'_> {
             }
         };
         if g.vertical {
-            self.type42_paint(outline, at, fm * Affine::translate((-w / 2.0, -0.88 * em)), paint)?;
+            self.paint_outline(outline, at, fm * Affine::translate((-w / 2.0, -0.88 * em)), paint)?;
             return Ok((fm * Point::new(0.0, -em) - fm * Point::ZERO, font));
         }
-        self.type42_paint(outline, at, fm, paint)?;
+        self.paint_outline(outline, at, fm, paint)?;
         Ok((fm * Point::new(w, 0.0) - fm * Point::ZERO, font))
     }
 

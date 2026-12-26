@@ -9,7 +9,7 @@ use vectorcraft_doc::NodeKind;
 
 use super::obj::Op;
 use super::tests::{all, bounds, check};
-use super::tests_composite::{glyph, sfnts};
+use super::tests_composite::{FONT, glyph, sfnts};
 use crate::import::import;
 
 /// A Type 1 charstring number (Adobe Type 1 Font Format, §6.2).
@@ -1691,7 +1691,7 @@ fn cmaps_over_predefined_cmaps_draw_the_glyphs_a_cidfont_carries() {
     // A missing glyph in font 1 takes the predefined CMap's notdef CID 1 of font 0.
     let two = "/T /Own-H [/TestCID /TestCID] composefont 50 scalefont setfont";
     width(&format!("{} {two}", font("90msp-RKSJ-H", "1 usefont 1 begincidchar <01> 9 endcidchar")), "01", 30.0);
-    // VectorCraft has no CIDs for GBT-H: two codes of two bytes, each CID 0, with a warning.
+    // VectorCraft has no CIDs for GBT-H: three codes of two bytes, each CID 0, with a warning.
     let gbt = font("GBT-H", "1 begincidchar <2121> 1 endcidchar");
     let r = super::tests::read(&format!("{gbt} 10 20 moveto <2122212221222121> show"));
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNMAPPED_CMAP], "{:?}", r.warnings);
@@ -1705,27 +1705,54 @@ fn cmaps_over_predefined_cmaps_draw_the_glyphs_a_cidfont_carries() {
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::UNMAPPED_CMAP], "{:?}", r.warnings);
     assert_eq!(paths(&r).len(), 1, "{:?}", r.warnings);
     // 78-RKSJ-H is read by 90ms-RKSJ-H, which has other forms of some characters: a warning where
-    // the font's own glyphs are drawn, but not for a code the CMap maps itself.
+    // the font's own glyphs are drawn, but not for a code the CMap maps itself. The glyph of 41 is
+    // the empty CID 0, so a square is drawn too.
     let near = font("78-RKSJ-H", "1 begincidchar <42> 1 endcidchar");
     for (hex, warnings) in [("41", vec![super::text::NEAR_CMAP]), ("42", vec![])] {
-        let r = super::tests::read(&format!("{near} 10 20 moveto <{hex}> show"));
+        let r = super::tests::read(&format!("{near} 0 0 5 5 rectfill 10 20 moveto <{hex}> show"));
         assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{hex}: {:?}", r.warnings);
     }
     // An unknown CMap is an error, as it is elsewhere.
     check("/CIDInit /ProcSet findresource begin 12 dict begin begincmap { /Nowhere-H usecmap } stopped endcmap end end");
 }
 
-/// A notdef mapping can select a base font for an unmapped code or a missing CID glyph.
-#[test]
-fn notdef_mappings_can_select_base_fonts() {
-    let primary = cid_font_in_a_directory(false);
-    let base = format!(
+/// A Type 42 font `/Plain42` whose codes are all `.notdef`, glyph 0 of Source Sans 3.
+fn plain_type42() -> String {
+    format!(
         "10 dict begin /FontName /Plain42 def /FontType 42 def /FontMatrix [1 0 0 1 0 0] def /FontBBox [0 0 1 1] def /PaintType 0 def\n\
          /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for\n\
          /CharStrings 1 dict def CharStrings begin /.notdef 0 def end\n\
          /sfnts [\n{}] def FontName currentdict end definefont pop\n",
         sfnts()
-    );
+    )
+}
+
+/// Every time a character's glyph is read from a Type 2 CIDFont, its outline counts against the
+/// operation budget once: where only its presence decides whether the notdef mapping's font is used,
+/// and where it is measured. Over a base font for notdefs the glyph is read twice; over a CIDFont the
+/// file only names, whose type is looked at first, three times.
+#[test]
+fn glyphs_read_for_a_notdef_mapping_count_against_the_budget() {
+    let gid = glyph('@').0;
+    let read = super::type42::glyph(FONT, gid).unwrap().0.elements().len() as u64 + 16;
+    let fonts = cid2_font(&format!("<0000{gid:04x}>")) + &plain_type42();
+    let named = format!("[ {} {} ]", system_info("Identity"), system_info("Japan1"));
+    for (info, notdef_font, notdef, reads) in [("[null null]", "Plain42", 1, 2), (named.as_str(), "NotInFile", 3284, 3)] {
+        let mappings = format!("1 begincidchar <00> 1 endcidchar 1 usefont 1 beginnotdefrange <00> <ff> {notdef} endnotdefrange");
+        let set = format!("{fonts}{}/X /Coded-H [/TestCID2 /{notdef_font}] composefont 50 scalefont setfont", coded_cmap(info, &mappings));
+        let cost = |n: usize| super::tests_strings::cost(&format!("{set} {n} string"), Op::StringWidth);
+        // What 100 characters more cost.
+        let more = cost(200) - cost(100);
+        assert!(more >= 100 * reads * read, "{notdef_font}: {more}, {read} for each glyph read");
+        assert!(more < 100 * (reads + 1) * read, "{notdef_font}: {more}, {read} for each glyph read");
+    }
+}
+
+/// A notdef mapping can select a base font for an unmapped code or a missing CID glyph.
+#[test]
+fn notdef_mappings_can_select_base_fonts() {
+    let primary = cid_font_in_a_directory(false);
+    let base = plain_type42();
     let cmap = coded_cmap("[null null]", "2 begincidchar <42> 9 <43> 1 endcidchar 1 usefont 1 beginnotdefrange <41> <43> 1 endnotdefrange");
     check(&format!(
         "{primary}{base}{cmap}/Plain42 50 selectfont <00> stringwidth pop /baseWidth exch def\n\
