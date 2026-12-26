@@ -1243,8 +1243,9 @@ mod tests {
                 let mut g = Node::group(NodeId(2), vec![Arc::new(member)]);
                 g.appearance.effects = vec![transform(json!({"moveH": 5}))];
                 let art = drawn_container(None, &g).unwrap();
-                let made = paths(&art);
-                let [image] = made.as_slice() else { panic!("{what}: {} paths", made.len()) };
+                // The outlines of two letters are one compound path.
+                let made = carrying(&art, crate::RASTERIZE);
+                let [image] = made.as_slice() else { panic!("{what}: {} images", made.len()) };
                 assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"], "{what}");
                 assert_eq!(image.appearance.items.iter().filter(|i| crate::draws(i)).count(), fills, "{what}");
                 let made = image.geometric_bounds().unwrap();
@@ -1264,7 +1265,14 @@ mod tests {
     fn type_with_several_looks_rasterizes_its_reshaped_outlines() {
         let [red, blue] = [(1.0, 0.0), (0.0, 1.0)].map(|(r, b)| Paint::solid(Color::rgb(r, 0.0, b)));
         let list = |copies: usize| vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90, "copies": copies}))];
+        // The stroke of stretched type is a filled path with an outline of its own.
+        let mut stretched = typed(&[("H", red.clone())], list(0));
+        let NodeKind::Text(text) = &mut stretched.kind else { panic!("type") };
+        text.xf = Affine::scale_non_uniform(2.0, 1.0);
+        text.runs[0].style.stroke = blue.clone();
+        text.runs[0].style.stroke_width = 2.0;
         let cases = [
+            ("a stroke of stretched type", stretched),
             ("two fills", typed(&[("H", red.clone()), ("I", blue)], list(0))),
             ("two runs with one fill", typed(&[("H", red.clone()), ("I", red.clone())], list(0))),
             ("an unpainted letter between two", typed(&[("H", red.clone()), ("I", Paint::None), ("H", red.clone())], list(0))),
@@ -1319,8 +1327,13 @@ mod tests {
         text.runs[0].style.font_family = family.into();
         assert!(image_art(None, &stage).is_some());
 
-        let mut object_stroke = stage.clone();
-        object_stroke.appearance.items.push(stroke());
+        // The object's stroke is all that is drawn, so a letter without overlapping contours places its image.
+        let mut plain = typed(&[("H", Paint::None)], vec![]);
+        plain.appearance.items.push(stroke());
+        assert!(image_art(None, &plain).is_some());
+        let mut object_stroke = plain;
+        let NodeKind::Text(text) = &mut object_stroke.kind else { panic!("type") };
+        text.runs[0].style.font_family = family.into();
         assert!(image_art(None, &object_stroke).is_none());
 
         let NodeKind::Text(text) = &mut stage.kind else { panic!("type") };
