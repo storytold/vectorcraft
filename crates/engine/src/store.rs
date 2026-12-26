@@ -1319,8 +1319,8 @@ fn change_preset_file(dir: &Path, name: &str, file: String, after: Option<Vec<u8
     saved == Some(true)
 }
 
-/// Writes `bytes` to the file `old` and renames it to `file`, a name that differs only in case. When
-/// the rename fails, the old file gets its content back.
+/// Saves `bytes` under `file`, a name that differs from `old` only in case. When the rename fails,
+/// the old file gets its content back or keeps its link.
 ///
 /// Names equal in any case get file names that differ only in case. A file system that ignores case
 /// holds them as one file, which removing the old name would delete.
@@ -1347,16 +1347,28 @@ fn change_preset_case(dir: &Path, name: &str, old: &str, file: String, bytes: Ve
     // file of its own.
     if recorded && std::fs::symlink_metadata(dir.join(old)).is_ok_and(|m| is_link_entry(&m)) {
         let Some(new) = put_beside(dir, &file, &bytes) else { return };
-        if !rename_preset(dir, &new, old) {
+        if !rename_preset(dir, old, &file) {
             take(dir, &new);
             return;
         }
-    } else if !put_preset(dir, old, &bytes) {
-        return;
-    }
-    if !rename_preset(dir, old, &file) {
-        put_preset(dir, old, &before);
-        return;
+        if !rename_preset(dir, &new, &file) {
+            if let Some(rename) = &moved_from
+                && rename_preset(dir, &file, &rename.from)
+                && let Some(replaced) = &rename.replaced
+            {
+                put_preset(dir, &file, replaced);
+            }
+            take(dir, &new);
+            return;
+        }
+    } else {
+        if !put_preset(dir, old, &bytes) {
+            return;
+        }
+        if !rename_preset(dir, old, &file) {
+            put_preset(dir, old, &before);
+            return;
+        }
     }
     if recorded {
         journal.record(setter, PdfPresetChange { dir: store, name: name.to_string(), file, before: Some(before), after: Some(bytes), moved_from });
