@@ -2960,6 +2960,8 @@ name is a spot color, it defines the ink. If it is a process color, there is no 
 process plates, and an image's own plate of that ink prints there in the swatch's color, as in print.
 When the document has no swatch of that name and several placed files do, the first of those files in the order that output adds them defines the ink
 in the same way: a process color there means no spot plate of that name. Files on template layers and on layers with Print turned off come last.
+A template layer in a symbol comes last only when an appearance reads the symbol's art, since print keeps the others.
+A placed file's spot swatch named `Cyan`, `Magenta`, `Yellow` or `Black` has no plate of its own: its art prints on that process plate.
 Files placed only on hidden layers bring no plate. Hiding a layer inside a group or turning its Print off changes neither:
 its files bring their inks in their usual order.
 `color.plates`, `color.samplePlate`, and `view.separationsPreview` return `"incomplete": true` when they scan every placed file

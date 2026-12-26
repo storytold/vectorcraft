@@ -79,6 +79,8 @@ pub struct PlacedPlates {
     pub plates: Vec<Plate>,
     /// False if a placed file could not be read or was past the limits on nested files.
     pub complete: bool,
+    /// The placed files that could not be read.
+    unread: Vec<String>,
     reads: u64,
     sources: PlacedSources,
 }
@@ -87,6 +89,13 @@ impl PlacedPlates {
     /// Whether every preview-only source had its full bytes available at the end of the scan.
     pub fn has_full_bytes(&self) -> bool {
         self.sources.has_full_bytes()
+    }
+
+    /// Which placed files could not be read, and which preview-only sources had their full bytes
+    /// available: it changes when a file read later draws in place of its preview, also when it adds
+    /// no plate.
+    pub fn read_state(&self) -> (Vec<String>, Vec<bool>) {
+        (self.unread.clone(), self.sources.cached())
     }
 
     /// Whether the list still reflects the placed files for the same document and scan mode.
@@ -106,10 +115,10 @@ fn placed_scan_is_current(reads: u64, complete: bool, sources: &PlacedSources) -
 pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
     let reads = reads_revision();
     if doc.images.is_empty() {
-        return PlacedPlates { plates: plates(doc), complete: true, reads, sources: PlacedSources::default() };
+        return PlacedPlates { plates: plates(doc), complete: true, unread: Vec::new(), reads, sources: PlacedSources::default() };
     }
     if files == PlacedFiles::Read && !doc.may_show_placed_reads() {
-        return PlacedPlates { plates: plates(doc), complete: false, reads, sources: PlacedSources::default() };
+        return PlacedPlates { plates: plates(doc), complete: false, unread: Vec::new(), reads, sources: PlacedSources::default() };
     }
     let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
     let plates = if found.swatches.is_empty() {
@@ -119,7 +128,7 @@ pub fn placed_plates(doc: &Document, files: PlacedFiles) -> PlacedPlates {
         joined.swatches.extend(found.swatches);
         plates(&joined)
     };
-    PlacedPlates { plates, complete: found.complete, reads, sources: found.sources }
+    PlacedPlates { plates, complete: found.complete, unread: found.unread, reads, sources: found.sources }
 }
 
 /// The swatches of a document drawn with Separations Preview joined with those of its placed files

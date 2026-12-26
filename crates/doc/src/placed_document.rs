@@ -1587,6 +1587,9 @@ pub struct PlacedSwatches {
     pub swatches: Vec<Swatch>,
     /// False if a placed file could not be read or was past the limits on nested files.
     pub complete: bool,
+    /// The keys of the placed files that could not be read, nested ones by their keys in the file
+    /// that places them.
+    pub unread: Vec<String>,
     pub sources: PlacedSources,
 }
 
@@ -1599,6 +1602,11 @@ impl PlacedSources {
     /// Whether every tracked source had its full bytes cached at the end of the scan.
     pub fn has_full_bytes(&self) -> bool {
         self.0.iter().all(|source| source.cached)
+    }
+
+    /// Whether each tracked source had its full bytes cached at the end of the scan.
+    pub fn cached(&self) -> Vec<bool> {
+        self.0.iter().map(|source| source.cached).collect()
     }
 
     /// Whether every tracked source has the same cached full-byte availability as at the end of the scan.
@@ -1678,8 +1686,12 @@ impl PlacedFile {
             PlacedFiles::Drawn if self.depth == 0 => read(p, &full_bytes_cached(p, &self.blob)?),
             PlacedFiles::Drawn | PlacedFiles::Every => read(p, &full_bytes(p, &self.blob)?),
         };
+        // A document that keeps the preview shows the preview ([`Document::read_placed_file`]).
+        if let Some(kept) = &self.kept {
+            return (!kept.preview).then(|| kept.clone());
+        }
         // The file that one path no longer leads to can still be at another.
-        self.kept.clone().or_else(|| self.links.iter().find_map(of_link))
+        self.links.iter().find_map(of_link)
     }
 
     /// Try the path that `p`, another placement of this file, links it by too.
@@ -1765,7 +1777,8 @@ impl Document {
     /// nested reads limited as there. The hidden layers of this document bring none, as in print,
     /// which leaves them out; a file placed on one and elsewhere too can be read by either path.
     /// Other hidden objects count, as they do there. Files on the layers that print leaves out by
-    /// default, which are template layers and layers with Print turned off, come last.
+    /// default come last: template layers, layers with Print turned off, and the template layers in a
+    /// symbol that an appearance reads ([`Self::without_template_sublayers`]).
     /// [`Self::scope_placed_brushes`] adds the files that brushes place.
     pub fn placed_swatches(&self, files: PlacedFiles) -> PlacedSwatches {
         let mut found = PlacedSwatches { complete: true, ..PlacedSwatches::default() };
@@ -1782,19 +1795,24 @@ impl Document {
             let mut layers = self.layers.clone();
             drop_layers(&mut layers, &|n| !n.visible, &Node::is_layer);
             // Print leaves out the layers with Print turned off among the layers and their sublayers,
-            // and template layers anywhere.
+            // and template layers anywhere. In symbols, masks and the other art it leaves out the
+            // template layers that an appearance reads.
             let print_off = |n: &Node| matches!(n.kind, NodeKind::Layer { printable: false, .. });
-            let unprinted = |n: &Arc<Node>| holds_layer(n, &print_off, &Node::is_layer) || holds_layer(n, &Node::is_template, &|_| true);
-            let printing = layers.iter().any(unprinted).then(|| {
-                let mut printing = layers.clone();
-                drop_layers(&mut printing, &print_off, &Node::is_layer);
-                drop_layers(&mut printing, &Node::is_template, &|_| true);
-                printing
+            let shown: Vec<&Node> = layers.iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
+            let mut templates = false;
+            shown.iter().for_each(|root| walk_all(root, &mut |n| templates |= n.is_template()));
+            let printing = (templates || layers.iter().any(|n| holds_layer(n, &print_off, &Node::is_layer))).then(|| {
+                let mut printing = Self { layers: layers.clone(), ..self.clone() };
+                drop_layers(&mut printing.layers, &print_off, &Node::is_layer);
+                drop_layers(&mut printing.layers, &Node::is_template, &|_| true);
+                match printing.without_template_sublayers() {
+                    Cow::Borrowed(_) => printing,
+                    Cow::Owned(emptied) => emptied,
+                }
             });
-            let art: Vec<&Node> = printing.as_ref().unwrap_or(&layers).iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
-            PlacedFile::push_all(self, &art, dependencies, 0, &mut left);
-            if printing.is_some() {
-                let shown: Vec<&Node> = layers.iter().map(Arc::as_ref).collect();
+            let printed: Option<Vec<&Node>> = printing.as_ref().map(|printing| roots(printing).map(Arc::as_ref).collect());
+            PlacedFile::push_all(self, printed.as_ref().unwrap_or(&shown), dependencies, 0, &mut left);
+            if printed.is_some() {
                 let mut others = Vec::new();
                 PlacedFile::push_all(self, &shown, dependencies, 0, &mut others);
                 let at: HashMap<String, usize> = left.iter().enumerate().map(|(i, file)| (file.links[0].key.clone(), i)).collect();
@@ -1827,13 +1845,14 @@ impl Document {
                 nested += 1;
             }
             let read = file.read(files);
-            let depth = file.depth;
+            let (key, depth) = (file.links.first().map(|p| p.key.clone()), file.depth);
             // Drawing reads the files placed in other files from disk again when it needs them.
             if depth == 0 && file.blob.is_proxy() && file.kept.is_none() {
                 found.sources.0.push(PlacedSource { links: file.links, blob: file.blob, cached: false });
             }
             let Some(e) = read else {
                 found.complete = false;
+                found.unread.extend(key);
                 continue;
             };
             found.swatches.extend(e.doc.swatches_iter().filter(|w| names.insert(w.name.clone())).cloned());
@@ -2468,6 +2487,28 @@ mod tests {
         let found = host.placed_swatches(PlacedFiles::Every);
         assert!(found.swatches.is_empty());
         assert!(found.complete);
+    }
+
+    /// A file that the document keeps as its preview brings no swatch and leaves the scan incomplete.
+    #[test]
+    fn a_kept_preview_leaves_the_placed_swatches_incomplete() {
+        let blob = ImageBlob::new("application/json", b"kept preview".to_vec());
+        let p = placed("kept-preview");
+        let mut d = Document::new(40.0, 20.0);
+        d.keep_placed_read(&p, blob.bytes.clone(), (Document::new(40.0, 20.0), Node::group(NodeId(60), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0)));
+        d.images.insert(p.key.clone(), blob);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(70), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+        for preview in [false, true] {
+            for read in Arc::make_mut(&mut d.prepared_placed).values_mut() {
+                Arc::make_mut(read).preview = preview;
+            }
+            for files in [PlacedFiles::Read, PlacedFiles::Drawn, PlacedFiles::Every] {
+                let found = d.placed_swatches(files);
+                assert_eq!(found.complete, !preview, "{files:?}");
+                assert!(!preview || found.swatches.is_empty(), "{files:?}");
+            }
+        }
     }
 
     /// A copy of a document gives its placed files from the same resources until an image, its

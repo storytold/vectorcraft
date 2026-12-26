@@ -186,6 +186,8 @@ struct InkPoint {
     plugin_revision: u64,
     /// The plates sampled, in the panel's order: reading a placed file can add one.
     plates: Vec<String>,
+    /// Which placed files were not read ([`proof::PlacedPlates::read_state`]).
+    files: (Vec<String>, Vec<bool>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -203,6 +205,7 @@ fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> 
     view.separations.as_ref()?;
     let st = app.session.active()?;
     let at = proof::plate_sample_center(&st.doc, app.hover_doc?)?;
+    let catalog = panel_plates(app, &st.doc, st.revision, true);
     Some(InkPoint {
         document: st.uid,
         revision: st.revision,
@@ -211,7 +214,8 @@ fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> 
         color_generation: cms::profiles_generation(),
         color_settings: crate::panels::color_key(),
         plugin_revision: vectorcraft_render::effects::plugin_revision(),
-        plates: panel_plates(app, &st.doc, st.revision, true).plates.iter().map(|plate| plate.name.clone()).collect(),
+        plates: catalog.plates.iter().map(|plate| plate.name.clone()).collect(),
+        files: catalog.read_state(),
     })
 }
 
@@ -738,6 +742,59 @@ mod tests {
         panel.app().run("view.separationsPreview", json!({"on": false})).unwrap();
         panel.frame();
         assert!(!panel.is_live(WARNING));
+    }
+
+    /// Ink Coverage is sampled again once a placed file is read whose ink another file brought already.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_later_samples_the_ink_coverage_again() {
+        use craft_geom::{Affine, Point, Rect};
+        use vectorcraft_doc::{ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+        if !crate::testing::in_own_process("panels::separations::tests::a_file_read_later_samples_the_ink_coverage_again") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let file = || {
+            let mut file = Document::new(20.0, 20.0);
+            let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 1.0, 1.0, 0.0));
+            file.swatches.push(vectorcraft_color::Swatch { name: "Both Ink".into(), paint, global: true, spot: true });
+            (file, Node::group(NodeId(1), vec![]), Rect::new(0.0, 0.0, 20.0, 20.0))
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut place = |id: u64, key: &str| {
+            let placed = PlacedDocument {
+                link: LinkInfo::new(format!("{key}.vectorcraft")),
+                key: key.into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 20.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+            let bytes = blob.bytes.clone();
+            doc.images.insert(key.into(), blob);
+            doc.insert(Some(layer), 0, Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed.clone())))).unwrap();
+            (placed, bytes)
+        };
+        let (first, first_bytes) = place(50, "coverage-first");
+        let (later, later_bytes) = place(51, "coverage-later");
+        doc.keep_placed_read(&first, first_bytes, file());
+        assert!(app.session.replace_document(0, doc));
+        app.hover_doc = Some(Point::new(10.0, 10.0));
+
+        let before = ink_point(&app, &proof::view()).unwrap();
+        assert!(before.plates.iter().any(|name| name == "Both Ink"));
+        vectorcraft_doc::placed_document::prime(&later, later_bytes, file());
+        let after = ink_point(&app, &proof::view()).unwrap();
+        assert_eq!(after.plates, before.plates);
+        assert_ne!(after, before, "the coverage sampled before the read is not shown after it");
+        assert_eq!(ink_point(&app, &proof::view()).unwrap(), after);
     }
 
     #[test]

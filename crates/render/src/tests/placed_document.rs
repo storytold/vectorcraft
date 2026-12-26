@@ -664,6 +664,40 @@ fn a_file_on_a_layer_that_does_not_print_does_not_define_an_ink_that_prints() {
     }
 }
 
+/// A file on a template layer in a symbol defines a shared ink exactly when print keeps that layer: it leaves
+/// out one whose art the symbol's own appearance reads.
+#[test]
+fn a_file_on_a_template_layer_in_a_symbol_defines_an_ink_as_in_print() {
+    let _serial = serial();
+    let mut host = cmyk_host("symbol-layer-ink", spot_page("Symbol Ink"));
+    let process = ink_swatch("Symbol Ink", Color::cmyk(0.0, 1.0, 0.0, 0.0), false);
+    let mut read = spot_page("Symbol Ink");
+    *read.0.swatch_mut("Symbol Ink").unwrap() = process.clone();
+    let key = "symbol-template-ink";
+    let placed = placed_node(51, key, 40.0, 20.0, Affine::IDENTITY);
+    keep_file(&mut host, key, &placed, read);
+    let mut sublayer = Node::layer(NodeId(52), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut sublayer.kind {
+        *template = true;
+        children.push(Arc::new(placed));
+    }
+    let spot = ink_swatch("Symbol Ink", Color::cmyk(0.0, 1.0, 1.0, 0.0), true);
+    for (filled, ink) in [(true, &spot), (false, &process)] {
+        let mut art = Node::layer(NodeId(53), "Art", vectorcraft_doc::LayerColor::Preset(0));
+        if filled {
+            art.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        }
+        art.children_mut().unwrap().push(Arc::new(sublayer.clone()));
+        let mut doc = host.clone();
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+        assert_eq!(doc.placed_swatches(proof::PlacedFiles::Drawn).swatches, std::slice::from_ref(ink), "filled: {filled}");
+
+        let _reads = doc.use_prepared_placed_reads();
+        let selected = doc.without_template_sublayers();
+        assert_eq!(selected.with_placed_art().swatch("Symbol Ink"), Some(ink), "print, filled: {filled}");
+    }
+}
+
 /// Removing the placed file that defines an ink draws the whole preview again, since the other file
 /// that uses the ink takes its color from its own swatch now; removing the other one does not.
 #[test]
