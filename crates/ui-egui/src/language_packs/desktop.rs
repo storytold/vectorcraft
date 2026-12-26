@@ -136,7 +136,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some(e) = status.errors.get("") {
         let message = crate::i18n::fmt(tl!("Couldn't get the list of Language packs: {error}"), &[("error", &shown_error(e))]);
         app.language_packs.fail(tag, message.clone());
-        app.status(message);
+        announce(app, &message, None);
     } else if let Some(pack) = packs::pack_for_tag(&tag, &packs::available()).cloned() {
         // The person's click asked for it, and turned downloading on.
         install(app, &pack.locale);
@@ -144,7 +144,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
     } else {
         let name = language_name(&tag, None);
-        app.status(crate::i18n::fmt(tl!("There is no Language pack for {language} yet."), &[("language", &name)]));
+        announce(app, &crate::i18n::fmt(tl!("There is no Language pack for {language} yet."), &[("language", &name)]), None);
     }
 }
 
