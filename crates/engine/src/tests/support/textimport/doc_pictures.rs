@@ -109,6 +109,23 @@ pub(crate) fn shape(id: u32, flags: u32, props: &[(u16, i32)], held: &[u8]) -> V
     record(0, 0xF004, &[record(75, 0xF00A, &[id.to_le_bytes(), flags.to_le_bytes()].concat()), table].concat())
 }
 
+/// The shape `shape` with the record `more` after its own.
+pub(crate) fn with_record(shape: &[u8], more: &[u8]) -> Vec<u8> {
+    record(0, 0xF004, &[&shape[8..], more].concat())
+}
+
+/// The shape `shape` in a group, where it has the rectangle `rect`: its left, top, right and bottom.
+pub(crate) fn member(shape: &[u8], rect: [i32; 4]) -> Vec<u8> {
+    with_record(shape, &record(0, 0xF00F, &rect.map(i32::to_le_bytes).concat()))
+}
+
+/// The group that the shape `stands` stands for, whose coordinates are those of the rectangle `units`,
+/// with the shapes and groups `members`.
+pub(crate) fn group(stands: &[u8], units: [i32; 4], members: &[Vec<u8>]) -> Vec<u8> {
+    let first = with_record(stands, &record(0, 0xF009, &units.map(i32::to_le_bytes).concat()));
+    record(0, 0xF003, &[first, members.concat()].concat())
+}
+
 /// The OfficeArtContent of a document whose drawings share the files `store`: one of the headers and
 /// footers with a shape that has the identifier 1025, then the main text's with `shapes`.
 pub(crate) fn drawing(store: &[Vec<u8>], shapes: &[Vec<u8>]) -> Vec<u8> {

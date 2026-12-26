@@ -1,7 +1,7 @@
 //! The inline and floating pictures of a placed Word 97-2003 document (File → Place), as inline
 //! graphics of its text.
 
-use std::io::Write;
+use std::io::{Cursor, Seek, SeekFrom, Write};
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
@@ -18,11 +18,15 @@ const RED: [u8; 3] = [220, 30, 30];
 const DAMAGED: &str = "1 picture in the Word document was left out: missing from the document or damaged";
 const LINKED: &str = "1 picture in the Word document was left out: linked to a file outside the document";
 const FORMAT: &str = "1 picture in the Word document was left out: in a format that isn't placed from a Word document";
-const SHAPES: &str = "the Word document's drawn shapes, and floating pictures in a group or filling a shape, were left out";
+const TILED: &str = "1 picture in the Word document was left out: repeated as tiles to fill a shape";
+const FITTED: &str = "1 picture in the Word document was left out: filling a shape in a way that isn't placed, such as without turning with it";
+const SHAPES: &str = "the Word document's drawn shapes were left out";
 const UNREAD: &str = "the Word document's floating pictures and shapes that can't be read were left out";
 const BLUE: [u8; 3] = [30, 60, 220];
 
 const PICT: (u16, u16) = (0x542, 0xF01C);
+/// The flags of a fill that say that the shape is filled, and that its image turns with it.
+const FILLED: (u16, i32) = (0x01BF, 0x30_0030);
 
 /// The properties of a picture character whose picture is at `at` of the `Data` stream.
 fn picture_at(at: i32) -> Vec<u8> {
@@ -507,7 +511,8 @@ fn floating_shapes_of_a_doc_that_cant_be_placed_are_left_out() {
     let good = png_blip(&png(20, 10, RED));
     let of = |props: &[(u16, i32)]| shape(1025, 0, props, &[]);
     let linked = (0x0106, 0xC);
-    let group = record(0, 0xF003, &[shape(1025, 1, &[], &[]), shape(1026, 2, &[PIB], &[])].concat());
+    let rect = [0, 0, 1440, 720];
+    let drawn = group(&shape(1025, 1, &[PIB], &[]), rect, &[member(&shape(1026, 2, &[], &[]), rect)]);
     // The shape's own two records and 255 after them: one more than are read.
     let long = [of(&[PIB]), record(0, 0xF011, &[]).repeat(255)].concat();
     let mut s = session();
@@ -525,8 +530,8 @@ fn floating_shapes_of_a_doc_that_cant_be_placed_are_left_out() {
         ("another record in the store", record(0, 0xF00A, &[0; 40]), of(&[PIB]), Some(DAMAGED)),
         ("a PDF file", png_blip(b"%PDF-1.4"), of(&[PIB]), Some(FORMAT)),
         ("a drawn shape", good.clone(), of(&[]), Some(SHAPES)),
-        ("a shape that a picture fills", good.clone(), of(&[(0x4186, 1)]), Some(SHAPES)),
-        ("a group with a picture", good.clone(), group, Some(SHAPES)),
+        ("a shape with an image that its fill doesn't use", good.clone(), of(&[(0x4186, 1), FILLED]), Some(SHAPES)),
+        ("a group of a drawn shape", good.clone(), drawn, Some(SHAPES)),
         ("a hidden picture", good.clone(), of(&[PIB, (0x03BF, 0x2_0002)]), None),
         ("a picture cropped away", good.clone(), of(&[(0x0100, 0x8000), (0x0101, 0x8000), PIB]), None),
         ("a deleted shape", good.clone(), shape(1025, 8, &[PIB], &[]), Some(UNREAD)),
@@ -541,6 +546,250 @@ fn floating_shapes_of_a_doc_that_cant_be_placed_are_left_out() {
     let fits = record(0, 0xF004, &long[8..long.len() - 8]);
     let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[good], &[fits]));
     assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
+}
+
+/// The pictures of a group are placed where its anchor is, those of a group in it included, each as large
+/// as its rectangle is in the group.
+#[test]
+fn the_pictures_of_a_group_of_a_doc_are_placed_where_its_anchor_is() {
+    let of = |id: u32, file: i32, rect: [i32; 4]| member(&shape(id, 2, &[(0x4104, file)], &[]), rect);
+    // The anchor's rectangle is 72 by 36 points, so a unit of the group is 0.072 points, and one of the
+    // group in it 0.18 points across and 0.09 down.
+    let inner = member(&shape(1028, 3, &[], &[]), [500, 0, 1000, 250]);
+    let inner = group(&inner, [100, 100, 300, 300], &[of(1029, 2, [100, 200, 200, 300])]);
+    let members = [of(1026, 1, [0, 0, 500, 250]), inner, of(1027, 1, [0, 250, 250, 500])];
+    let all = group(&shape(1025, 1, &[], &[]), [0, 0, 1000, 500], &members);
+    let store = [png_blip(&png(20, 10, RED)), png_blip(&png(8, 4, BLUE))];
+    let mut s = session();
+    let doc = floating("a\u{8}b\r", &store, &[all]);
+    let (t, warnings) = place(&mut s, &doc);
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}{ART}{ART}b"), vec![]));
+    let names = shown(&t);
+    assert_eq!(names, ["Picture", "Picture 2", "Picture 3"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 3);
+    for ((bounds, _), size) in art.iter().zip([(36.0, 18.0), (18.0, 9.0), (18.0, 18.0)]) {
+        assert_size(*bounds, size);
+    }
+    let widths: Vec<Vec<_>> = names.iter().map(|name| images(&symbol(&s, name)).iter().map(|im| im.width).collect()).collect();
+    assert_eq!(widths, [[20], [8], [20]]);
+    // Without the anchor's rectangle or its own, a picture has the size of its file: 20 by 10 pixels.
+    let inline = letter("\u{1}\r", &[Stored { goal: [0, 0], ..Stored::of(png_blip(&png(20, 10, RED))) }]);
+    let natural = drawn(&place(&mut s, &inline).0)[0].0;
+    let (t, warnings) = place(&mut s, &Word97 { rects: vec![], ..doc });
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}{ART}{ART}b"), vec![]));
+    assert_size(drawn(&t)[0].0, (natural.width(), natural.height()));
+    let alone = group(&shape(1025, 1, &[], &[]), [0, 0, 1000, 500], &[shape(1026, 2, &[PIB], &[])]);
+    let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &store, &[alone]));
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
+    assert_size(drawn(&t)[0].0, (natural.width(), natural.height()));
+}
+
+/// A picture in a group turns and flips with the group. In a mirrored group it turns the other way.
+#[test]
+fn a_picture_in_a_group_of_a_doc_turns_and_flips_with_the_group() {
+    let (turned, rect) = ((0x0004, 90 << 16), [0, 0, 1000, 500]);
+    let of = |id: u32, flags: u32, props: &[(u16, i32)], picture: &[(u16, i32)]| {
+        group(&shape(id, flags, props, &[]), rect, &[member(&shape(id + 100, 2, picture, &[]), rect)])
+    };
+    // fFlipH of the second group.
+    let shapes = [of(1025, 1, &[turned], &[PIB]), of(1026, 0x41, &[], &[turned, PIB])];
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &floating("\u{8}\r\u{8}\r", &[png_blip(&png(20, 10, RED))], &shapes));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture 2"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 2);
+    for (bounds, _) in art {
+        assert_size(bounds, (36.0, 72.0));
+    }
+    // The top of the image is at the right after a clockwise quarter turn, and at the left after a
+    // counterclockwise one.
+    for (name, top) in [("Picture", 18.0), ("Picture 2", -18.0)] {
+        assert_near((images(&symbol(&s, name))[0].xf * craft_geom::Point::new(10.0, 0.0)).x, top);
+    }
+}
+
+/// What can't be placed of a group is left out, and its other pictures are placed.
+#[test]
+fn the_other_pictures_of_a_group_of_a_doc_with_a_damaged_shape_are_placed() {
+    let rect = [0, 0, 1440, 720];
+    let good = member(&shape(1030, 2, &[PIB], &[]), rect);
+    let of = |member_of: Vec<u8>| group(&shape(1025, 1, &[], &[]), rect, &[member_of, good.clone()]);
+    let picture = |flags: u32, props: &[(u16, i32)]| member(&shape(1026, flags, props, &[]), rect);
+    // A shape whose identifier and flags are cut short.
+    let damaged = record(0, 0xF004, &record(75, 0xF00A, &[0; 4]));
+    let text = with_record(&picture(2, &[]), &record(0, 0xF00D, &[0; 4]));
+    let hidden = (0x03BF, 0x2_0002);
+    let hidden_group = group(&picture(3, &[hidden]), rect, &[picture(2, &[PIB])]);
+    let mut s = session();
+    for (case, shape, warning) in [
+        ("a damaged shape", of(damaged.clone()), Some(UNREAD)),
+        // The shape's first record, 16 bytes with its header, has its identifier.
+        ("a shape without an identifier", of(record(0, 0xF004, &shape(1026, 2, &[PIB], &[])[24..])), Some(UNREAD)),
+        ("a rectangle that is cut short", of(with_record(&shape(1026, 2, &[PIB], &[]), &record(0, 0xF00F, &[0; 12]))), Some(UNREAD)),
+        ("a group whose own shape is damaged", of(record(0, 0xF003, &[damaged, good.clone()].concat())), Some(UNREAD)),
+        ("a group without shapes", of(record(0, 0xF003, &[])), Some(UNREAD)),
+        ("a picture that isn't in the store", of(picture(2, &[(0x4104, 9)])), Some(DAMAGED)),
+        ("a drawn shape", of(picture(2, &[])), Some(SHAPES)),
+        ("a text box", of(text), None),
+        ("a hidden picture", of(picture(2, &[PIB, hidden])), None),
+        ("a deleted picture", of(picture(0xA, &[PIB])), None),
+        ("a hidden group", of(hidden_group), None),
+        ("another record", of(record(0, 0xF011, &[0; 4])), None),
+    ] {
+        let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[shape]));
+        let expected: Vec<String> = warning.into_iter().map(str::to_string).collect();
+        assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), expected), "{case}");
+    }
+    // A record that is cut short ends the group, and the pictures before it are placed.
+    let cut = group(&shape(1025, 1, &[], &[]), rect, &[good.clone(), good[..20].to_vec()]);
+    let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[cut]));
+    assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![UNREAD.to_string()]));
+}
+
+/// The pictures of a group that hold their files each show their own, also when they have one identifier.
+#[test]
+fn pictures_of_a_group_of_a_doc_with_one_identifier_show_their_own_files() {
+    let rect = [0, 0, 1440, 720];
+    let of = |width: u32| {
+        let file = png_blip(&png(width, 4, RED));
+        member(&shape(1026, 2, &[(0xC104, file.len() as i32)], &file), rect)
+    };
+    let mut s = session();
+    let shapes = [group(&shape(1025, 1, &[], &[]), rect, &[of(20), of(8)])];
+    let (t, warnings) = place(&mut s, &floating("\u{8}\r", &[], &shapes));
+    assert_eq!(warnings, Vec::<String>::new());
+    let names = shown(&t);
+    assert_eq!(names, ["Picture", "Picture 2"]);
+    let widths: Vec<Vec<_>> = names.iter().map(|name| images(&symbol(&s, name)).iter().map(|im| im.width).collect()).collect();
+    assert_eq!(widths, [[20], [8]]);
+}
+
+/// A picture that is stretched to fill a shape is placed at the shape's size, turn and opacity, in a group
+/// or not. The crop of a picture the shape doesn't have is not that of its fill.
+#[test]
+fn a_picture_that_fills_a_shape_of_a_doc_is_placed() {
+    let fill = [(0x0180, 3), (0x4186, 1), FILLED];
+    let with = |more: &[(u16, i32)]| [&fill[..], more].concat();
+    let rect = [0, 0, 1000, 500];
+    // A rectangle, which is filled unless it says otherwise.
+    let mut rectangle = shape(1027, 0, &fill[..2], &[]);
+    rectangle[8..10].copy_from_slice(&0x10u16.to_le_bytes());
+    let shapes = [
+        shape(1025, 0, &with(&[(0x0182, 0x8000), (0x0100, 0x8000)]), &[]),
+        shape(1026, 0, &with(&[(0x0004, 90 << 16)]), &[]),
+        rectangle,
+        group(&shape(1028, 1, &[], &[]), rect, &[member(&shape(1029, 2, &fill, &[]), [0, 0, 500, 250])]),
+    ];
+    let mut s = session();
+    let (t, warnings) = place(&mut s, &floating("\u{8}\r\u{8}\r\u{8}\r\u{8}\r", &[png_blip(&png(20, 10, RED))], &shapes));
+    assert_eq!(warnings, Vec::<String>::new());
+    let names = shown(&t);
+    assert_eq!(names, ["Picture", "Picture 2", "Picture 3", "Picture 4"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 4);
+    for ((bounds, _), size) in art.iter().zip([(72.0, 36.0), (36.0, 72.0), (72.0, 36.0), (36.0, 18.0)]) {
+        assert_size(*bounds, size);
+    }
+    let opacities: Vec<_> = names.iter().map(|name| symbol(&s, name).opacity).collect();
+    assert_eq!(opacities, [0.5, 1.0, 1.0, 1.0]);
+    let image = images(&symbol(&s, "Picture"))[0].clone();
+    assert_size(image.xf.transform_rect_bbox(Rect::new(0.0, 0.0, 20.0, 10.0)), (72.0, 36.0));
+}
+
+/// A picture that fills a shape in another way is left out with a warning, and the image of another fill
+/// is left out with the shape.
+#[test]
+fn a_picture_that_fills_a_shape_of_a_doc_in_another_way_is_left_out() {
+    // The fill's type, its image and the flags of the fill, then other properties.
+    let of = |kind: i32, image: i32, flags: i32, more: &[(u16, i32)]| {
+        shape(1025, 0, &[&[(0x0180, kind), (0x4186, image), (0x01BF, flags)][..], more].concat(), &[])
+    };
+    let filled = FILLED.1;
+    let mut s = session();
+    for (case, shape, warning) in [
+        ("tiles", of(2, 1, filled, &[]), TILED),
+        ("a pattern", of(1, 1, filled, &[]), SHAPES),
+        ("one color", of(0, 1, filled, &[]), SHAPES),
+        ("a shape that isn't filled", of(3, 1, 0x10_0000, &[]), SHAPES),
+        ("a shape whose geometry disables its fill", of(3, 1, filled, &[(0x017F, 0x1_0000)]), SHAPES),
+        ("the frame of a picture, which doesn't say that it is filled", of(3, 1, 0, &[]), SHAPES),
+        ("no image", of(3, 0, filled, &[]), SHAPES),
+        ("an image one past the store", of(3, 2, filled, &[]), DAMAGED),
+        ("a linked image", of(3, 0, filled, &[(0x0188, 9)]), LINKED),
+        ("an image that doesn't turn with its shape", of(3, 1, 0x10_0010, &[(0x0004, 90 << 16)]), FITTED),
+        ("an image with a size", of(3, 1, filled, &[(0x0195, 1)]), FITTED),
+        ("an image with a place", of(3, 1, filled, &[(0x0198, 0x8000)]), FITTED),
+        ("an image that isn't aligned with the shape", of(3, 1, filled | 0x4_0000, &[]), FITTED),
+        ("an image in a rectangle of its own", of(3, 1, filled | 0x2_0002, &[]), FITTED),
+    ] {
+        let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[shape]));
+        assert_eq!((t.plain_text().as_str(), warnings), ("ab", vec![warning.to_string()]), "{case}");
+    }
+    // The size of a shape without a rectangle isn't known.
+    let doc = floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[of(3, 1, filled, &[])]);
+    let (t, warnings) = place(&mut s, &Word97 { rects: vec![], ..doc });
+    assert_eq!((t.plain_text().as_str(), warnings), ("ab", vec![FITTED.to_string()]));
+    // Behind a picture of the shape's own, which is placed.
+    for (kind, warning) in [(3, FITTED), (2, TILED)] {
+        let shape = of(kind, 1, filled, &[PIB]);
+        let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[shape]));
+        assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![warning.to_string()]), "{kind}");
+        let picture = Stored { props: vec![(0x0180, kind), PIB, (0x4186, 1), FILLED], ..Stored::of(png_blip(&png(20, 10, RED))) };
+        let (t, warnings) = place(&mut s, &letter("a\u{1}b\r", &[picture]));
+        assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![warning.to_string()]), "{kind}, inline");
+    }
+}
+
+/// The picture that fills a text box is placed where its anchor is, and the text after the main text.
+#[test]
+fn a_picture_that_fills_a_text_box_of_a_doc_is_placed_with_its_text() {
+    let filled = shape(1025, 0, &[(0x0180, 3), (0x4186, 1), FILLED], &[]);
+    let doc = Word97 {
+        ccp_text: Some(4),
+        stories: [0, 0, 0, 0, 5, 0],
+        box_cps: vec![0, 4, 5],
+        boxes: vec![(0, 1025), (1, 0)],
+        ..floating("a\u{8}b\rBox\r\r", &[png_blip(&png(20, 10, RED))], &[filled])
+    };
+    let (t, warnings) = place(&mut session(), &doc);
+    assert_eq!(t.plain_text(), format!("a{ART}b\nBox"));
+    assert_eq!(warnings, ["the Word document's text boxes were placed after its text"]);
+}
+
+/// A text box keeps its text and warns when its shape is damaged or isn't in the document's drawings.
+#[test]
+fn a_text_box_of_a_doc_with_a_damaged_shape_is_placed_with_a_warning() {
+    let filled = shape(1025, 0, &[(0x0180, 3), (0x4186, 1), FILLED], &[]);
+    let damaged = with_record(&filled, &record(0, 0xF00F, &[0; 12]));
+    let mut doc = Word97 {
+        ccp_text: Some(4),
+        stories: [0, 0, 0, 0, 5, 0],
+        box_cps: vec![0, 4, 5],
+        boxes: vec![(0, 1025), (1, 0)],
+        ..floating("a\u{8}b\rBox\r\r", &[], &[])
+    };
+    let whole = drawing(&[], &[damaged]);
+    for (case, content) in [("cut short", whole[..4].to_vec()), ("another shape", drawing(&[], &[shape(1026, 0, &[], &[])])), ("damaged", whole)] {
+        doc.drawing = content;
+        let (t, warnings) = place(&mut session(), &doc);
+        assert_eq!(t.plain_text(), "ab\nBox", "{case}");
+        assert_eq!(warnings, [UNREAD, "the Word document's text boxes were placed after its text"], "{case}");
+    }
+    // The drawing's FIB length extends past the table stream.
+    let mut file = cfb::CompoundFile::open(Cursor::new(doc.build())).unwrap();
+    {
+        let mut wd = file.open_stream("WordDocument").unwrap();
+        wd.seek(SeekFrom::Start(158 + 8 * 50)).unwrap();
+        wd.write_all(&u32::MAX.to_le_bytes()).unwrap();
+    }
+    file.flush().unwrap();
+    let bytes = file.into_inner().into_inner();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(super::placed(&s, &r).0, "ab\nBox");
+    assert_eq!(r["warnings"], json!([UNREAD, "the Word document's text boxes were placed after its text"]));
 }
 
 /// A shape that is no picture and the anchor of one that the document doesn't have are left out with
