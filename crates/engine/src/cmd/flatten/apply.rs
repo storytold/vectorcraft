@@ -7,10 +7,10 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown,
-    clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, holds_graphics,
-    holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clips, reach,
-    shows_nothing, shows_transparent_tiles,
+    Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path,
+    clips_nothing_shown, clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
+    has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping,
+    painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -4422,7 +4422,12 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
+            let shows = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
             let out = match outline_text_in_place(d, id, live_clips, &finish) {
+                // Output draws such type live.
+                Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => {
+                    return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+                }
                 Ok(out) => out,
                 // For output, the plan has reported each of these objects that shows on a page. As
                 // there, one that clips for a group or layer at 0% opacity counts when strokes become

@@ -8,7 +8,7 @@
 //!   Stroke effect. The Outline Stroke command uses [`try_outline_region`]. A trimmed body that
 //!   exceeds the union limit retries with its lobes.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{LazyCell, OnceCell, RefCell};
 
 use crate::image_quad::max_stretch;
 use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
@@ -16,7 +16,7 @@ use craft_geom::bez::subpaths;
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
-use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape, Vec2};
 
 use super::expand::expand_lobes;
 use super::width::{corner_outline, flatten, starts_along};
@@ -152,7 +152,7 @@ pub fn trimmed_stroke_hit_segment(st: &StrokeLayer, bp: &BezPath, rule: FillRule
 }
 
 /// Tolerance for a crossing probe endpoint or an aligned span on a boundary.
-const PROBE_TOL: f64 = 1e-6;
+pub(crate) const PROBE_TOL: f64 = 1e-6;
 
 /// Bounds with room for endpoint tolerance and the intersection solver's parameter slack.
 fn probe_bounds(path: &BezPath) -> Rect {
@@ -180,17 +180,126 @@ pub(crate) fn fill_edges(path: &BezPath) -> impl Iterator<Item = PathSeg> {
     path.segments().chain(closing)
 }
 
-/// The parts of `probe` that are inside (`inside`) or outside the fill of `path` with `rule`, in order.
-pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside: bool) -> Vec<Line> {
+/// The winding number of a path's fill all along an unbounded line.
+struct Windings {
+    /// Each place where an edge of the fill goes from one side of the line to the other, in order: its
+    /// position along the line, and the winding number just before it.
+    crossings: Vec<(f64, i32)>,
+}
+
+impl Windings {
+    /// The winding number along `line`, whose ends are at 0 and 1, of the fill with the edges `edges`
+    /// ([`fill_edges`]). A point on the line always counts as on the same side of it, so two edges that
+    /// meet there cross the line together once, or not at all.
+    fn along(edges: &[PathSeg], line: Line) -> Self {
+        #[cfg(test)]
+        WINDING_EDGES.with(|looked_at| looked_at.set(looked_at.get() + edges.len()));
+        let dir = line.p1 - line.p0;
+        let side = |p: Point| dir.cross(p - line.p0);
+        let mut crossings: Vec<(f64, i32)> = Vec::new();
+        for edge in edges {
+            // Between these turns the edge moves to one side only, so it crosses the line at most once.
+            let mut turns = crate::reach::curve_tangent_extrema(*edge, Vec2::new(-dir.y, dir.x));
+            if turns[0] > turns[1] {
+                turns.swap(0, 1);
+            }
+            let (mut from, mut from_side) = (0.0, side(edge.start()));
+            for (to, end) in turns.into_iter().flatten().map(|t| (t, edge.eval(t))).chain([(1.0, edge.end())]) {
+                let to_side = side(end);
+                if (from_side < 0.0) != (to_side < 0.0) {
+                    let at = if let PathSeg::Line(_) = edge {
+                        from_side / (from_side - to_side)
+                    } else {
+                        let (mut lo, mut hi) = (from, to);
+                        for _ in 0..52 {
+                            let mid = 0.5 * (lo + hi);
+                            if (side(edge.eval(mid)) < 0.0) == (from_side < 0.0) { lo = mid } else { hi = mid }
+                        }
+                        hi
+                    };
+                    let t = (edge.eval(at) - line.p0).dot(dir) / dir.hypot2();
+                    crossings.push((t, if from_side < 0.0 { 1 } else { -1 }));
+                }
+                (from, from_side) = (to, to_side);
+            }
+        }
+        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        // The winding number at a point is the sum of the crossings past it.
+        let mut winding = 0;
+        for crossing in crossings.iter_mut().rev() {
+            winding += crossing.1;
+            crossing.1 = winding;
+        }
+        Self { crossings }
+    }
+
+    /// The winding number between crossing `k` and the one before it.
+    fn before(&self, k: usize) -> i32 {
+        self.crossings.get(k).map_or(0, |crossing| crossing.1)
+    }
+
+    /// The winding number at `t`.
+    fn at(&self, t: f64) -> i32 {
+        self.before(self.crossings.partition_point(|crossing| crossing.0 <= t))
+    }
+
+    /// The stretches between crossings that have a winding number `test` holds for, in order. Those no longer
+    /// than `rounding` do not count: edges on top of each other can cross the line that far apart.
+    fn stretches(&self, rounding: f64, test: impl Fn(i32) -> bool) -> Vec<(f64, f64)> {
+        #[cfg(test)]
+        WINDING_STRETCHES.with(|looked_at| looked_at.set(looked_at.get() + self.crossings.len() + 1));
+        let starts = std::iter::once(f64::NEG_INFINITY).chain(self.crossings.iter().map(|crossing| crossing.0));
+        let ends = self.crossings.iter().map(|crossing| crossing.0).chain(std::iter::once(f64::INFINITY));
+        let stretches = starts.zip(ends).enumerate();
+        stretches.filter(|(k, (start, end))| end - start > rounding && test(self.before(*k))).map(|(_, stretch)| stretch).collect()
+    }
+}
+
+/// The parts of `probe` that are inside (`inside`) or outside the fill of `path` with `rule`, in order. A part
+/// along an edge of the fill that this side starts at counts too. The points are those between the ends of
+/// `probe` that are in none of the parts, where it only touches the side, such as at a corner of the fill.
+/// The edges of the fill are gone through up to three times.
+pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside: bool) -> (Vec<Line>, Vec<Point>) {
     #[cfg(test)]
     PROBE_SPLITS.with(|splits| splits.set(splits.get() + 1));
+    let dir = probe.p1 - probe.p0;
+    let len = dir.hypot();
+    if len.is_nan() || len <= 0.0 {
+        return (Vec::new(), Vec::new());
+    }
+    let on_side = |winding: i32| {
+        let filled = match rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        };
+        filled == inside
+    };
+    let edges: Vec<PathSeg> = fill_edges(path).collect();
+    let windings = Windings::along(&edges, probe);
+    // Beside the probe on both sides: where it only touches the side, or runs along an edge of it.
+    let beside = LazyCell::new(|| {
+        let off = Vec2::new(-dir.y, dir.x) * (PROBE_TOL / len);
+        [off, -off].map(|off| Windings::along(&edges, Line::new(probe.p0 + off, probe.p1 + off)))
+    });
     // Between these cuts the probe stays on one side of the path.
     let mut cuts = vec![0.0, 1.0];
-    cuts.extend(fill_edges(path).flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
+    cuts.extend(edges.iter().flat_map(|seg| seg.intersect_line(probe)).map(|hit| hit.line_t.clamp(0.0, 1.0)));
+    cuts.extend(windings.crossings.iter().map(|crossing| crossing.0).filter(|t| (0.0..=1.0).contains(t)));
+    // A curve can touch the probe where it turns without an intersection that the solver finds.
+    let turns = |edge: &PathSeg| {
+        let edge = *edge;
+        crate::reach::curve_tangent_extrema(edge, Vec2::new(-dir.y, dir.x)).into_iter().flatten().map(move |t| edge.eval(t) - probe.p0)
+    };
+    let touching = edges.iter().flat_map(turns).filter(|v| dir.cross(*v).abs() <= PROBE_TOL * len);
+    cuts.extend(touching.map(|v| v.dot(dir) / dir.hypot2()).filter(|t| (0.0..=1.0).contains(t)));
     cuts.sort_unstable_by(f64::total_cmp);
+    // Edges that cross the probe at one point can differ there by rounding.
+    let rounding = (1e-9 + 1e-12 * (probe.p0.to_vec2().hypot() + probe.p1.to_vec2().hypot())) / len;
+    cuts.dedup_by(|t, before| *t - *before <= rounding);
     let mut spans: Vec<(f64, f64)> = Vec::new();
-    for t in cuts.windows(2).filter(|t| t[1] > t[0]) {
-        if fill_contains(path, rule, probe.eval(0.5 * (t[0] + t[1]))) != inside {
+    for t in cuts.windows(2) {
+        let mid = 0.5 * (t[0] + t[1]);
+        if !on_side(windings.at(mid)) && !beside.iter().any(|along| on_side(along.at(mid))) {
             continue;
         }
         match spans.last_mut() {
@@ -198,7 +307,20 @@ pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside:
             _ => spans.push((t[0], t[1])),
         }
     }
-    spans.into_iter().map(|(t0, t1)| probe.subsegment(t0..t1)).filter(|span| span.p0 != span.p1).collect()
+    // A corner of the side reaches a line beside the probe this near, unless it is almost along the probe.
+    let around = 1e3 * PROBE_TOL / len;
+    let near = LazyCell::new(|| beside.each_ref().map(|along| along.stretches(rounding, on_side)));
+    let touches = |t: f64| {
+        let next = spans.partition_point(|span| span.1 < t);
+        spans.get(next).is_none_or(|span| t < span.0)
+            && near.iter().any(|stretches| {
+                let next = stretches.partition_point(|stretch| stretch.1 <= t - around);
+                stretches.get(next).is_some_and(|stretch| stretch.0 <= t + around)
+            })
+    };
+    let points = cuts.iter().filter(|t| **t > 0.0 && **t < 1.0 && touches(**t)).map(|t| probe.eval(*t)).collect();
+    let parts = spans.iter().map(|(t0, t1)| probe.subsegment(*t0..*t1)).filter(|span| span.p0 != span.p1).collect();
+    (parts, points)
 }
 
 /// The outlines and input key for a stroke probed on this thread.
@@ -250,6 +372,14 @@ thread_local! {
     /// How many probes [`probe_on_side`] split on this thread.
     #[cfg(test)]
     pub(crate) static PROBE_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// How many edges of fills [`Windings::along`] looked at on this thread.
+    #[cfg(test)]
+    pub(crate) static WINDING_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// How many stretches between crossings [`Windings::stretches`] looked at on this thread.
+    #[cfg(test)]
+    pub(crate) static WINDING_STRETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The boundary of the area `outline` fills with the non-zero rule, without the edges that cancel

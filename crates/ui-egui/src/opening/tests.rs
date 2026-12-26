@@ -929,6 +929,64 @@ fn an_image_read_before_color_settings_change_is_converted_again_off_the_ui_thre
     });
 }
 
+/// An image whose CMYK inks became RGB as it was read, opened or made a new document from, is decoded
+/// again off the UI thread when the working CMYK space changed, and then opens as at once with the
+/// settings in force. Cancel meanwhile opens nothing and leaves the open document as it was.
+#[test]
+fn an_image_whose_inks_became_rgb_is_decoded_again_off_the_ui_thread() {
+    use vectorcraft_color::cms::{DEVICE_CMYK, GENERIC_CMYK};
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    if !crate::testing::in_own_process("opening::tests::an_image_whose_inks_became_rgb_is_decoded_again_off_the_ui_thread") {
+        return;
+    }
+    const PATH: &str = "/art/Inks.tif";
+    let data = [0u8, 128, 0, 200, 128].repeat(16);
+    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let tiff = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+    let images = |app: &VectorcraftApp| -> Vec<Vec<u8>> { app.session.doc().unwrap().doc.images.values().map(|i| i.bytes.to_vec()).collect() };
+    let at_once = |cmyk: &str| {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("edit.colorSettings", json!({"cmyk": cmyk})).unwrap();
+        crate::io::open_document(&mut app, "Inks.tif", &tiff, None, &Value::Null).unwrap();
+        images(&app)
+    };
+    let (generic, device) = (at_once(GENERIC_CMYK), at_once(DEVICE_CMYK));
+    assert!(generic.len() == 1 && generic != device, "the two spaces give the inks other colors");
+    with_threads(|| {
+        for template in [false, true] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+            let (uid, before) = (app.session.doc().unwrap().uid, undo_steps(&app));
+            let read_then_change = |app: &mut VectorcraftApp| {
+                app.run("edit.colorSettings", json!({"cmyk": GENERIC_CMYK})).unwrap();
+                if template {
+                    start_template(app, PATH, tiff.clone())
+                } else {
+                    start(app, PATH, tiff.clone())
+                };
+                wait_read(app);
+                app.run("edit.colorSettings", json!({"cmyk": DEVICE_CMYK})).unwrap();
+                poll(app);
+                assert_eq!(app.opening.pending.len(), 1, "template: {template}: decoded again on a job");
+                assert_eq!(app.ui.status, "Opening Inks.tif…");
+                assert_eq!((app.session.doc().unwrap().uid, undo_steps(app)), (uid, before.clone()), "nothing opens yet");
+            };
+            read_then_change(&mut app);
+            assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
+            poll(&mut app);
+            assert!(app.opening.pending.is_empty());
+            assert_eq!((app.session.doc().unwrap().uid, undo_steps(&app)), (uid, before.clone()), "Cancel opens nothing");
+
+            read_then_change(&mut app);
+            open_ready(&mut app);
+            assert!(app.opening.pending.is_empty(), "settings that stay leave nothing to do again");
+            assert!(images(&app) == device, "template: {template}: the colors of a read under the settings in force");
+            assert_eq!(app.session.doc().unwrap().title().starts_with("Untitled-"), template);
+        }
+    });
+}
+
 /// A file sent back to a job opens in the frame after, also when the job ends before the frame that
 /// sent it does, as each job here does.
 #[test]

@@ -41,6 +41,7 @@ use vectorcraft_doc::{
     PatternDef, StrokeAlign, StrokeLayer,
 };
 
+use super::image_look::without_raster_effects;
 use super::masked_type::{InMask, compared_in_masks, fits, objects_in_masks, page_draws, replace_in_masks, with_looks_in};
 use super::obj::Obj;
 use crate::import::native::compare::{
@@ -1066,9 +1067,9 @@ pub struct WarpedType {
     pub(super) dash_checks: usize,
     /// The objects other than type in the art of opacity masks that VectorCraft may draw a little apart
     /// from their drawn looks, by id, each with that look: those with dashes aligned to corners or a
-    /// centered width array, those whose Transform makes copies, images with a Warp and groups with drawn
-    /// looks put back in them. Whether a mask shows, and so whether the page shows the difference, is known
-    /// once the layers are read ([`Self::settle_masked`]).
+    /// centered width array, those whose Transform makes copies, images with a Warp or Transforms and groups
+    /// with drawn looks put back in them. Whether a mask shows, and so whether the page shows the
+    /// difference, is known once the layers are read ([`Self::settle_masked`]).
     pub(super) masked: BTreeMap<NodeId, Node>,
     pub(super) envelopes: Vec<TypedEnvelope>,
     pub(super) checks: usize,
@@ -1529,6 +1530,8 @@ impl WarpedType {
     /// in others of them is compared as part of those ([`compared_in_masks`]). One whose place takes no
     /// other object ([`can_go`]), as where it clips the group around it, stays with what it holds, and so
     /// does one whose look would nest past the depth limit; what they differ by counts all the same.
+    /// The shadows, glows, feathers and blurs of an image, which its drawn look doesn't hold, are left out of
+    /// its comparison and of those of the objects that hold it ([`without_raster_effects`]).
     /// Returns how many were replaced.
     pub(crate) fn settle_masked(&mut self, doc: &mut Document, aside: &mut [(usize, &mut Node)]) -> usize {
         let masked = std::mem::take(&mut self.masked);
@@ -1540,6 +1543,19 @@ impl WarpedType {
         let layer = doc.alloc_id();
         let shared = Shared { patterns: &doc.patterns, images: &doc.images };
         let mut looks = HashMap::new();
+        // The images with such effects as their drawn looks show them, each with its opacity mask where the look
+        // takes that too.
+        let mut bare: HashMap<NodeId, Node> = HashMap::new();
+        for (id, f) in &found {
+            let Some(look) = masked.get(id).filter(|_| matches!(f.node.kind, NodeKind::Image(_))) else { continue };
+            if f.node.appearance.effects.iter().any(|e| !vectorcraft_effects::is_geometry(&e.id)) {
+                let mut image = without_raster_effects(&f.node, &f.node.appearance);
+                if let Some(mask) = mask_for(&f.node, look) {
+                    image.extras_mut().mask = Some(mask);
+                }
+                bare.insert(*id, image);
+            }
+        }
         // No more objects are drawn than there can be comparisons, those on no page among them.
         let mut checks = MAX_PAGE_COMPARISONS;
         // What an object holds is deeper than it is, and is settled before it.
@@ -1547,9 +1563,11 @@ impl WarpedType {
         order.sort_by_key(|(id, _)| std::cmp::Reverse(found.get(id).map_or(0, |f| f.depth)));
         for (id, mut look) in order {
             let Some(InMask { node: whole, depth, can_go, .. }) = found.remove(&id) else { continue };
+            let shown = bare.get(&id).unwrap_or(&whole).clone();
+            let shown = with_looks_in(&shown, &mut bare).unwrap_or(shown);
             // The objects in it that come in as their looks, as they show outside it too, are those looks here.
-            let placed = with_looks_in(&whole, &mut looks);
-            let (mut live, mut drawn) = (placed.unwrap_or_else(|| whole.clone()), look.clone());
+            let placed = with_looks_in(&shown, &mut looks);
+            let (mut live, mut drawn) = (placed.unwrap_or(shown), look.clone());
             // The mask would be on either, so what it covers is compared too.
             if mask_for(&whole, &look).is_some() {
                 live.extras_mut().mask = None;
@@ -2874,6 +2892,56 @@ mod tests {
             let places = [mask_of(&held.children().unwrap()[0]), mask_of(&objects[1])];
             assert_eq!(held.id, outer_id, "{inner_first}");
             assert_eq!(places.map(|n| (n.id, n.children().map(Vec::len))), [(inner_id, Some(1)); 2], "{inner_first}");
+        }
+    }
+
+    /// The drawn look of an image doesn't hold its shadow, so the shadow is no difference from it: past the
+    /// share of a page, an image that draws as its look but for a shadow stays, on its own and in a group
+    /// that is compared with a look of its own. One that draws elsewhere than its look takes the look.
+    #[test]
+    fn images_in_masks_are_compared_without_their_shadows() {
+        // GUARDS: a shadow counted as a difference from the look, which replaced the image or its group.
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (in_group, moved, replaced) in [(false, 0.0, 0), (true, 0.0, 0), (false, 5.0, 1)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let pixels = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![0, 0, 0]).unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            let blob = ImageBlob::png(png);
+            let key = blob.content_key();
+            doc.images.insert(key.clone(), blob);
+            let image = |id: NodeId, x: f64| {
+                let xf = Affine::new([40.0, 0.0, 0.0, 40.0, x, 10.0]);
+                let shown = vectorcraft_doc::ImageObject {
+                    key: key.clone(),
+                    width: 1,
+                    height: 1,
+                    xf,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                Node::new(id, NodeKind::Image(Box::new(shown)))
+            };
+            let mut live = image(doc.alloc_id(), 10.0);
+            let mut appearance = (*live.appearance).clone();
+            let shadow = serde_json::json!({"x": 10.0, "y": 10.0, "blur": 0.0, "opacity": 100.0});
+            appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+            live.appearance = appearance.into();
+            let drawn = image(doc.alloc_id(), 10.0 + moved);
+            let look = Node::group(doc.alloc_id(), vec![Arc::new(drawn)]);
+            let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(live.id, look.clone())]), ..Default::default() };
+            warped.spent.set(page, MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE);
+            let art = if in_group {
+                let group = Node::group(doc.alloc_id(), vec![Arc::new(live)]);
+                warped.masked.insert(group.id, look);
+                group
+            } else {
+                live
+            };
+            let object = masked_square(&mut doc, &Arc::new(art));
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            assert_eq!(warped.settle_masked(&mut doc, &mut []), replaced, "in a group: {in_group}, moved: {moved}");
+            assert_eq!(warped.spent.compared, 1, "in a group: {in_group}, moved: {moved}");
         }
     }
 
