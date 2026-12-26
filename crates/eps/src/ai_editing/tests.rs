@@ -14008,12 +14008,22 @@ fn warped_type_past_the_readers_checks_is_written_as_its_outlines() {
 
 /// Images with Transforms keep their checks from type with a Warp that is written before them: past
 /// them the type is written as its outlines, and each of the images opens live. Images with a Warp of
-/// the earlier map, which are written as their drawn look, take none.
+/// the earlier map, which are written as their drawn look, take none, and nor do images whose pixels
+/// can't be read or, with Transforms, whose alpha channel opens as an opacity mask.
 #[test]
 fn images_with_transforms_keep_their_checks_from_warped_type() {
     let limit = crate::import::ENVELOPE_CHECKS;
-    let moved = fx("distort.transform", serde_json::json!({"moveH": 20.0}));
-    for (effect, images, kept, stays) in [(moved, limit - 1, limit - 1, vec!["First"]), (old_warp(), limit, 0, vec!["First", "Second"])] {
+    let moved = || fx("distort.transform", serde_json::json!({"moveH": 20.0}));
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let both = vec!["First", "Second"];
+    let cases = [
+        ("photos", moved(), limit - 1, limit - 1, vec!["First"]),
+        ("photos", old_warp(), limit, 0, both.clone()),
+        ("unreadable", moved(), limit, 0, both.clone()),
+        ("unreadable", arc(), limit, 0, both.clone()),
+        ("CMYK with alpha", moved(), limit, 0, both),
+    ];
+    for (pixels, effect, images, kept, stays) in cases {
         let mut doc = Document::new(200.0, 100.0);
         for text in ["First", "Second"] {
             let mut n = label(&mut doc, 60.0, 60.0, text);
@@ -14021,10 +14031,25 @@ fn images_with_transforms_keep_their_checks_from_warped_type() {
             put(&mut doc, n);
         }
         for _ in 0..images {
-            let photo = warped_photo(&mut doc, vec![effect.clone()]);
+            let effects = vec![effect.clone()];
+            let photo = match pixels {
+                "photos" => warped_photo(&mut doc, effects),
+                "unreadable" => {
+                    let place = Affine::new([10.0, 0.0, 0.0, 10.0, 20.0, 10.0]);
+                    let mut n = image_node(&mut doc, ImageBlob::png(b"not a png".to_vec()), (8, 8), place, None);
+                    n.appearance = Appearance { effects, ..Appearance::default() }.into();
+                    n
+                }
+                _ => {
+                    let process = solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+                    let mut n = colorized_image(&mut doc, &[(0, 255), (0, 128)], 2, process, false);
+                    n.appearance = Appearance { effects, ..Appearance::default() }.into();
+                    n
+                }
+            };
             put(&mut doc, photo);
         }
-        let what = &effect.id;
+        let what = format!("{pixels}, {}", effect.id);
         let (p, warnings) = private_data(&doc, &opts()).unwrap();
         assert_eq!(warnings.iter().any(|w| w == writer::TYPE), stays.len() < 2, "{what}: {warnings:?}");
         assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{what}: {warnings:?}");

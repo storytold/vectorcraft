@@ -1654,7 +1654,8 @@ impl Writer<'_> {
         let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
         let art = self.eps_page.or_else(drawn);
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
-        let mut others: Vec<Option<Rect>> = self.styled.values().filter(|n| checked_image(n)).map(|n| reach(n)).collect();
+        let images: Vec<Arc<Node>> = self.styled.values().filter(|n| checked_image(n)).cloned().collect();
+        let mut others: Vec<Option<Rect>> = images.iter().filter(|n| self.image_compared(n)).map(|n| reach(n)).collect();
         // Those of the symbols' art, and of its and the patterns' opacity masks, wherever they show.
         let mut held = HashMap::new();
         for s in &doc.symbols {
@@ -1674,8 +1675,24 @@ impl Writer<'_> {
             });
         }
         let definitions = self.symbol_styled.values().chain(self.pattern_styled.values()).flat_map(HashMap::values);
-        others.extend(definitions.filter(|n| checked_image(n)).map(|_| None));
+        let images: Vec<Arc<Node>> = definitions.filter(|n| checked_image(n)).cloned().collect();
+        others.extend(images.iter().filter(|n| self.image_compared(n)).map(|_| None));
         crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others)
+    }
+
+    /// Can the pixels of `n`, a [`checked_image`], be written with its Warp or Transforms, so that the
+    /// reader compares it ([`Self::check_left`])? What the limits on objects and image data leave out
+    /// depends on the order things are written in: such an image keeps its check. Warns of nothing.
+    fn image_compared(&mut self, n: &Node) -> bool {
+        let NodeKind::Image(im) = &n.kind else { return false };
+        let shown = self.doc.shown_image(n, im);
+        if !shaped_image(n) {
+            return self.image_readable(&shown);
+        }
+        let warned = self.warnings.len();
+        let compared = self.image_effects == ImageEffects::All && self.style_image_bytes(n, &shown).is_some();
+        self.warnings.truncate(warned);
+        compared
     }
 
     /// The envelopes that the art of symbol `name` may be written with live at `place`, up to the
