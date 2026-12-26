@@ -385,6 +385,62 @@ fn an_overprinting_brush_tint_replaces_the_ink_below_it_where_it_is_flattened() 
     assert!((live - 40).abs() <= 3 && (flattened - 20).abs() <= 3, "{live}% Red Ink live and {flattened}% flattened");
 }
 
+/// A horizontal line of 160 pt over a Red Ink square, stroked with an art brush made of a square of
+/// 40 pt with the overprinting fill `fill`. The stroke itself doesn't overprint. → the line.
+fn line_with_overprinting_art(s: &mut Session, fill: Value) -> u64 {
+    let art = square(s, 0.0, 40.0, fill);
+    run(s, "object.setOverprint", json!({"ids": [art], "fill": true}));
+    run(s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [art]}));
+    run(s, "edit.clear", json!({}));
+    square(s, 20.0, 100.0, red_ink());
+    let line = run(s, "shape.line", json!({"x1": 20, "y1": 100, "x2": 180, "y2": 100}))["id"].as_u64().unwrap();
+    run(s, "paint.setFill", json!({"ids": [line], "none": true}));
+    run(s, "paint.setStroke", json!({"ids": [line], "color": {"c": 0, "m": 0, "y": 0, "k": 100}}));
+    run(s, "brush.apply", json!({"name": "Bar", "ids": [line]}));
+    line
+}
+
+/// Brush art that overprints by itself, in a stroke that doesn't, leaves the ink under the paper
+/// white part of its gradient as it is, where the stroke is flattened as where it stays live, also
+/// when the stroke is see-through.
+#[test]
+fn overprinting_brush_art_keeps_the_ink_below_it_where_its_stroke_is_flattened() {
+    let mut s = session();
+    // The first 40% of the line, 20 to 84 pt, is paper white.
+    let paper = |offset: f64| json!({"offset": offset, "color": {"c": 0, "m": 0, "y": 0, "k": 0}});
+    let stops = json!([paper(0.0), paper(0.4), {"offset": 1, "swatch": "Red Ink"}]);
+    let line = line_with_overprinting_art(&mut s, json!({"gradient": {"kind": "linear", "stops": stops}}));
+    let red = |s: &mut Session| ink_at(&plate(s, "postscript", "Red Ink", "medium").0, (40, 100));
+    let live = red(&mut s);
+    square(&mut s, 60.0, 100.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let flattened = red(&mut s);
+    assert!(live >= 95 && flattened >= 95, "{live}% Red Ink live and {flattened}% flattened");
+    let items = &s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(line)).unwrap().appearance.items;
+    let stroke = items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_))).unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [line], "item": stroke, "opacity": 50}));
+    let see_through = red(&mut s);
+    assert!(see_through >= 95, "{see_through}% Red Ink under a see-through stroke");
+}
+
+/// A flattener preset without Preserve Overprints drops the overprints of brush art too, also in a
+/// placed document.
+#[test]
+fn a_preset_that_drops_overprints_drops_those_of_brush_art() {
+    let dir = Folder::new("brush-art-on-plates");
+    let file = dir.file("brush.vectorcraft");
+    let mut own = session();
+    line_with_overprinting_art(&mut own, black());
+    save(&mut own, &file);
+    let mut placed = session();
+    run(&mut placed, "file.place", json!({"path": file, "at": [100, 100]}));
+    for (mut s, case) in [(own, "own art"), (placed, "placed art")] {
+        run(&mut s, "flattener.presets.save", json!({"name": "Knockout", "options": {"preserveOverprints": false}}));
+        let mut red = |preset: &str| ink_at(&plate(&mut s, "postscript", "Red Ink", preset).0, (80, 115));
+        assert_eq!((red("medium"), red("Knockout")), (100, 0), "{case}");
+    }
+}
+
 /// The plates are flattened one by one, and the job warns of it once.
 #[test]
 fn the_plates_of_a_job_share_one_transparency_warning() {

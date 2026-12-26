@@ -622,6 +622,15 @@ fn an_undecodable_overprinting_image_is_named_on_its_ink_plate() {
     assert_eq!(preview_and_print_notes(&mut s, &postscript, &magenta), [0, 0], "PostScript without its plate");
     let all = json!({"output": {"mode": "separations"}});
     assert_eq!(preview_and_print_notes(&mut s, &postscript, &all), [1, 1], "PostScript with its plate");
+    // Without its overprint the image is drawn on every plate, whichever way the job names the preset.
+    s.execute("flattener.presets.save", &json!({"name": "Knockout", "options": {"preserveOverprints": false}})).unwrap();
+    let named = json!({"format": "postscript", "flattenerPreset": "Knockout"});
+    assert_eq!(preview_and_print_notes(&mut s, &named, &magenta), [1, 1], "a named preset that drops overprints");
+    let chosen = json!({"format": "postscript", "flattenerPreset": "medium"});
+    let mut knockout = magenta.clone();
+    knockout["advanced"] = json!({"flattenerPreset": "Knockout"});
+    assert_eq!(preview_and_print_notes(&mut s, &postscript, &knockout), [1, 1], "the settings' preset");
+    assert_eq!(preview_and_print_notes(&mut s, &chosen, &knockout), [0, 0], "a named preset over the settings' one");
     let show = |s: &mut Session, images| {
         let state = s.doc_mut().unwrap();
         state.revision += 1;

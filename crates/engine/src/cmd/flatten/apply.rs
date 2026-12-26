@@ -281,13 +281,15 @@ fn darken_plate_nodes<'a>(plate: &Document, nodes: impl Iterator<Item = &'a mut 
     }
 }
 
-/// Do brushed strokes of `n`, art of `plate` after [`darken_plate_nodes`], overprint? They show the
-/// ink under them as they are drawn.
-fn darkens_as_drawn(plate: &Document, n: &Node) -> bool {
-    let brushes = BrushLookup::default();
+/// Do brushed strokes of `n`, art of `plate` after [`darken_plate_nodes`], overprint, or the art of
+/// its brushes, looked up in `brushes`? They show the ink under them as they are drawn.
+fn darkens_as_drawn(plate: &Document, brushes: &BrushLookup, n: &Node) -> bool {
+    let overprints = |st: &vectorcraft_doc::StrokeLayer| {
+        brushes.stroke(plate, st).is_some_and(|b| st.overprint || b.art().into_iter().any(vectorcraft_doc::overprint::any_overprints))
+    };
     let mut found = false;
     n.walk(&mut |n| {
-        found |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.overprint && brushes.stroke(plate, st).is_some()));
+        found |= n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if overprints(st)));
     });
     found
 }
@@ -394,11 +396,12 @@ fn plan_keeping(
         let mut drawn = darkened_plate(&baked);
         drawn.brush_plate = drawn.brush_plate.as_ref().map(vectorcraft_doc::BrushPlate::drawn);
         let plain = darkened_nodes(&baked, plain);
+        let brushes = BrushLookup::default();
         // The parts of an overprinting gradient that leave ink are clear now.
         joining
             .iter_mut()
             .zip(&plain)
-            .for_each(|(joins, n)| *joins |= reads_backdrop(n) || o.shows_transparency(&baked, n) || darkens_as_drawn(&baked, n));
+            .for_each(|(joins, n)| *joins |= reads_backdrop(n) || o.shows_transparency(&baked, n) || darkens_as_drawn(&baked, &brushes, n));
         (plain, darkened_nodes(&baked, art), drawn)
     } else {
         (plain, art, baked)

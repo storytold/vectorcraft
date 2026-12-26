@@ -575,6 +575,11 @@ impl Document {
     }
 }
 
+/// Whether any fill, stroke, character or image color within `n`'s subtree is set to overprint.
+pub fn any_overprints(n: &Node) -> bool {
+    overprints_anywhere(n, true, true)
+}
+
 /// Whether any requested kind of paint overprints within `n`'s subtree.
 fn overprints_anywhere(n: &Node, images: bool, characters: bool) -> bool {
     n.appearance.items.iter().any(|i| i.overprint())
