@@ -779,7 +779,7 @@ fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
     node_list(x, n)
 }
 
-/// `n` path nodes. The caller has checked them against a limit.
+/// `n` path nodes. The caller has checked them against a limit, or drops them after its record.
 fn node_list(x: &mut Ctx<'_, '_>, n: usize) -> Result<Vec<Node3>, Error> {
     let mut nodes = Vec::new();
     nodes.try_reserve(n).map_err(|_| Error::new("the FreeHand file claims more path nodes than can be read"))?;
@@ -1463,7 +1463,8 @@ fn perspective_envelope(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let shares = u32::from(x.c.u16()?);
     x.c.skip(mul_size(shares, 4, x.limits.max_decompressed)?)?;
     x.c.skip(4)?;
-    let nodes = read_nodes(x, u32::from(count))?;
+    // Only the four corners are kept, so these nodes do not count in the limit for those of paths.
+    let nodes = node_list(x, usize::from(count))?;
     // As in a path, version 8 also stores the room left for more nodes.
     if x.version <= 8 {
         x.c.skip(mul_size(u32::from(capacity.saturating_sub(count)), 27, x.limits.max_decompressed)?)?;

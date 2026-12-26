@@ -176,6 +176,8 @@ const DEPTH: u8 = 64;
 const MAX_STEPS: usize = 100_000;
 /// The warning for text on a path that has no usable path and no place of its own.
 const PATHLESS_TEXT: &str = "text whose path could not be read was placed at the top left of the first page";
+/// The warning for a perspective envelope whose art takes more than envelopes may spend.
+const ENVELOPE_PAST_LIMIT: &str = "art in perspective envelopes past the safety limit was left out";
 
 /// Read a FreeHand drawing. `limits` caps the sizes an untrusted file may ask for.
 pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
@@ -241,6 +243,9 @@ struct Builder<'a> {
     lost: usize,
     /// Perspective envelopes around the object that is read now.
     envelopes: usize,
+    /// The `budget`, `geometry` and `attribute_bytes` of the art in perspective envelopes, a quarter as
+    /// large as those of the other art. That art is still read when an envelope has spent them.
+    envelope_room: [usize; 3],
     /// Segments that envelopes may still add to their curves. Starts at `Limits::max_geometry`.
     halvings: usize,
     /// Segments added that way so far, except in content fills that were not drawn.
@@ -302,6 +307,7 @@ impl<'a> Builder<'a> {
             blends: 0,
             lost: 0,
             envelopes: 0,
+            envelope_room: [limits.max_items, limits.max_geometry, limits.max_decompressed].map(|limit| limit / 4),
             halvings: limits.max_geometry,
             added: 0,
             projected: limits.max_geometry.saturating_add(limits.max_items).saturating_mul(2),
@@ -602,7 +608,7 @@ impl<'a> Builder<'a> {
             }
             Step::Text(text) => Ok(self.text_item(id, text, matrix)?.into_iter().collect()),
             Step::Image(image) => Ok(self.image_item(image, matrix)?.into_iter().collect()),
-            Step::Perspective(envelope) => self.perspective(envelope, matrix),
+            Step::Perspective(envelope) => Ok(self.perspective(envelope, matrix)),
             Step::Movie => {
                 self.left_out("placed Flash movies were left out");
                 Ok(Vec::new())
@@ -648,19 +654,39 @@ impl<'a> Builder<'a> {
     }
 
     /// The art of a perspective envelope, drawn so that the corners of its box are at the corners of
-    /// the envelope.
-    fn perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
+    /// the envelope. Art past a limit is left out with its text, and the rest of the drawing is still read.
+    fn perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Vec<Item> {
+        let outermost = self.envelopes == 0;
+        let texts = self.page_text.len();
+        if outermost {
+            self.swap_envelope_room();
+        }
         self.envelopes += 1;
         let items = self.in_perspective(envelope, matrix);
         self.envelopes -= 1;
-        let mut items = items?;
-        if self.envelopes == 0 {
+        if outermost {
+            self.swap_envelope_room();
+        }
+        let mut items = items.unwrap_or_else(|_| {
+            self.page_text.truncate(texts);
+            self.left_out(ENVELOPE_PAST_LIMIT);
+            Vec::new()
+        });
+        if outermost {
             for text in std::mem::take(&mut self.page_text) {
                 self.note_text(PATHLESS_TEXT);
                 items.push(text);
             }
         }
-        Ok(items)
+        items
+    }
+
+    /// Change between what the art in perspective envelopes may spend and what the other art may.
+    fn swap_envelope_room(&mut self) {
+        let [budget, geometry, attribute_bytes] = &mut self.envelope_room;
+        std::mem::swap(&mut self.budget, budget);
+        std::mem::swap(&mut self.geometry, geometry);
+        std::mem::swap(&mut self.attribute_bytes, attribute_bytes);
     }
 
     fn in_perspective(&mut self, envelope: PerspectiveRec, matrix: Matrix) -> Result<Vec<Item>, Error> {
@@ -673,8 +699,7 @@ impl<'a> Builder<'a> {
             return Ok(Vec::new());
         }
         let Some(room) = self.projected.checked_sub(art_size(&items)) else {
-            self.left_out("art in nested perspective envelopes past the safety limit was left out");
-            return Ok(Vec::new());
+            return Err(ENVELOPE_PAST_LIMIT.into());
         };
         self.projected = room;
         let to = envelope.corners.map(|corners| corners.map(|corner| apply(matrix, corner)));
@@ -686,7 +711,8 @@ impl<'a> Builder<'a> {
             self.note("art was drawn without its perspective, because its envelope could not be used");
             Projection::flat(mul(matrix, down))
         });
-        if self.styles(envelope.style)? != (0, 0, 0) {
+        // A style that cannot be read within the limits gives the warning too. The art is already read.
+        if !matches!(self.styles(envelope.style), Ok((0, 0, 0))) {
             self.note("the fill or stroke of a perspective envelope was left out");
         }
         if !envelope.plain {
@@ -3206,6 +3232,13 @@ mod tests {
             assert!(matches!(items.as_slice(), [Item::Group(_) | Item::Path(_)]), "{id}: {items:?}");
             assert_eq!(builder.notes.contains_key(fitted), warns, "{id}: {:?}", builder.notes);
         }
+
+        // The text of an envelope that is left out is not drawn.
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.projected = 0;
+        assert!(builder.one(10, IDENTITY).unwrap().is_empty());
+        assert!(builder.notes.contains_key(ENVELOPE_PAST_LIMIT), "{:?}", builder.notes);
+        assert!(!builder.notes.contains_key(PATHLESS_TEXT), "{:?}", builder.notes);
     }
 
     #[test]
@@ -3341,13 +3374,41 @@ mod tests {
         let items = builder.one(2, IDENTITY).unwrap();
         let [Item::Path(path)] = items.as_slice() else { panic!("{items:?}") };
         assert!(path.subpaths[0].cubics.len() > 3, "the curve was halved");
-        assert_eq!(builder.geometry, 1000 - 3, "added pieces leave the segments of other paths alone");
+        assert_eq!(builder.geometry, 1000, "an envelope leaves the segments of other paths alone");
+        assert_eq!(builder.envelope_room[1], 1000 / 4 - 3, "added pieces are counted apart");
 
-        // Forty envelopes would project the path forty times.
-        let limits = Limits { max_geometry: 3, max_items: 50, ..Limits::default() };
-        let mut builder = Builder::new(&file, &limits);
+        // Forty envelopes would project the path, its object and its three segments forty times.
+        let mut builder = Builder::new(&file, &Limits::default());
+        builder.projected = 100;
         assert!(builder.one(41, IDENTITY).unwrap().is_empty());
-        assert!(builder.notes.contains_key("art in nested perspective envelopes past the safety limit was left out"), "{:?}", builder.notes);
+        assert!(builder.notes.contains_key(ENVELOPE_PAST_LIMIT), "{:?}", builder.notes);
+    }
+
+    /// The group in the envelope shows the square four times. It takes 9 visits and 16 segments, a quarter
+    /// of the first limits. The layer around it takes 4 visits and 4 segments. The visit for the style of
+    /// the envelope is past the first limits, and the art stays.
+    #[test]
+    fn an_envelope_past_a_limit_leaves_the_rest_of_the_drawing() {
+        let nodes = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]].map(|a| Node3 { a, cin: a, cout: a }).to_vec();
+        let corners = Some([[0.0, 0.0], [100.0, 20.0], [100.0, 70.0], [0.0, 90.0]]);
+        let recs = vec![
+            Rec::Path { style: 0, closed: true, even_odd: false, nodes },
+            Rec::List { ids: vec![1; 4] },
+            Rec::Group { style: 0, elements: 2, xform: 0, clip: false },
+            Rec::Perspective(PerspectiveRec { style: 6, art: 3, corners, plain: true }),
+            Rec::List { ids: vec![4, 1] },
+            Rec::Pairs { parent: 0, pairs: vec![] },
+        ];
+        let file = RawFile { version: 10, block_id: 0, props_id: 0, fallback: None, names: vec![], recs };
+        for (max_items, max_geometry, whole) in [(36, 64, true), (32, 64, false), (36, 60, false)] {
+            let what = format!("{max_items} visits, {max_geometry} segments");
+            let mut builder = Builder::new(&file, &Limits { max_items, max_geometry, ..Limits::default() });
+            let items = builder.children(5, IDENTITY).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(matches!(items.as_slice(), [Item::Group(_), Item::Path(_)]), whole, "{what}: {items:?}");
+            assert_eq!(matches!(items.as_slice(), [Item::Path(_)]), !whole, "{what}: {items:?}");
+            assert_eq!(builder.notes.contains_key(ENVELOPE_PAST_LIMIT), !whole, "{what}: {:?}", builder.notes);
+            assert_eq!((builder.budget, builder.geometry), (max_items - 4, max_geometry - 4), "{what}");
+        }
     }
 
     #[test]

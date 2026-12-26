@@ -260,7 +260,10 @@ Arrowheads have a budget of their own, as large as the geometry budget, and each
 one spends its segments. The nodes of arrowhead art are counted apart from those of paths, with the same
 limit. A head past either limit is left off with a warning.
 A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. A curve in a perspective envelope is cut in
+as any other path, before their points are allocated. The art in perspective envelopes has object,
+segment and attribute byte budgets of its own, each a quarter of that of the other art. An envelope
+that needs more than is left of them is left out with its text, with a warning. The nodes of its outline do not
+count in the node limit. A curve in a perspective envelope is cut in
 at most 64 pieces. One that needs more is approximated, with a warning. The added pieces have an
 allowance as large as the segment limit. When it is spent, a curve stays in one piece, with a warning. Each
 envelope also counts the objects, subpaths and segments of its art. Together the envelopes may
