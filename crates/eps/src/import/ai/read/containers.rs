@@ -15,6 +15,7 @@ use super::{
 use crate::import::ai::envelope::{DashedLook, WarpedLook};
 use craft_geom::SubPath;
 use kurbo::Point;
+use vectorcraft_doc::live::BlendSpacing;
 use vectorcraft_doc::{Appearance, OpacityMask, ShapeMode, TextKind, TextObject, TextWrap, VariableKind};
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
@@ -2304,7 +2305,8 @@ impl<'a> Reader<'a> {
 
     /// Check the symbols read for instances in their art of symbols the file doesn't have, before
     /// the first layer: a symbol with one isn't kept, and so on for the symbols holding its
-    /// instances. The instances in the art kept then name the symbols as the document does.
+    /// instances. The instances in the art kept, and in the drawn steps of its blends, then name the
+    /// symbols as the document does.
     pub(super) fn check_symbols(&mut self) {
         if std::mem::replace(&mut self.symbols_checked, true) {
             return;
@@ -2313,7 +2315,9 @@ impl<'a> Reader<'a> {
         // The symbols are all read now: the heads of those defined after the styles.
         self.read_arrowheads();
         // Each symbol's name in the file (none for one named as an earlier one), and the names its
-        // instances use.
+        // instances use, those in the drawn steps that a blend becomes at the scale the file declares
+        // among them.
+        let declared = self.declared_symbol_scale();
         let files: HashMap<&str, &str> = self.symbol_names.iter().map(|(file, named)| (named.as_str(), file.as_str())).collect();
         let defs: Vec<(Option<String>, Vec<String>)> = self
             .doc
@@ -2322,6 +2326,8 @@ impl<'a> Reader<'a> {
             .map(|s| {
                 let mut uses = vec![];
                 symbol_uses(&s.art, &mut uses, 0);
+                let rescaled = self.drawn_steps.at_scale(&s.art, declared);
+                rescaled.iter().for_each(|art| symbol_uses(art, &mut uses, 0));
                 (files.get(s.name.as_str()).map(|f| f.to_string()), uses.into_iter().map(str::to_string).collect())
             })
             .collect();
@@ -2373,6 +2379,17 @@ impl<'a> Reader<'a> {
         let names = self.symbol_names.clone();
         for s in &mut self.doc.symbols {
             rename_uses(Arc::make_mut(&mut s.art), &names, 0);
+        }
+        // The drawn steps of the symbols' live blends name them so too. Those with an instance of a
+        // symbol that isn't kept are forgotten: at a scale the file doesn't declare, the blend is then
+        // the steps it makes itself ([`crate::import::scale_read_symbols`]).
+        self.drawn_steps.retain(|steps| {
+            let mut uses = vec![];
+            steps.iter().for_each(|n| symbol_uses(n, &mut uses, 0));
+            uses.into_iter().all(|u| names.contains_key(u))
+        });
+        for step in self.drawn_steps.objects_mut() {
+            rename_uses(Arc::make_mut(step), &names, 0);
         }
         self.keep_variants(&names);
     }
@@ -2463,6 +2480,10 @@ impl<'a> Reader<'a> {
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
         let mut record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
+        // The record's distance is in the art's units, and the art is at its size here.
+        if let Some(BlendSpacing::Distance(d)) = record.as_mut().and_then(|r| r.spacing.as_mut()) {
+            *d = crate::import::ai::blend::scaled_distance(*d, self.space_scale());
+        }
         if self.wait_for_key_type(&mut record) {
             // The state block that follows is the drawn steps', which the live blend takes over.
             self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
@@ -2517,6 +2538,7 @@ impl<'a> Reader<'a> {
                     self.own_states.insert(blend.id, own);
                 }
                 super::perspective::take_plane(&mut blend, &steps);
+                self.drawn_steps.remember(&blend, steps.kind);
                 f.children.push(blend);
             }
             None => {

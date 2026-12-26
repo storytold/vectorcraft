@@ -116,8 +116,8 @@ impl Reader<'_> {
 /// Give `doc` the assets of `found`, in the order of their keys (numbers first, smallest first),
 /// each holding the objects still in the document that its ids name, or in `held`: the contents
 /// of envelopes of type that wait for their type, which go back into the document when the
-/// envelope opens live (objects of those left as drawn art are taken out of the assets once the
-/// document is built, [`Document::prune_assets`]).
+/// envelope opens live, and the drawn steps a live blend may be again (objects that don't go back
+/// are taken out of the assets once the document is built, [`Document::prune_assets`]).
 pub(super) fn apply(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>) -> bool {
     apply_within(doc, found, held, MAX_MEMBERS)
 }
@@ -131,6 +131,7 @@ fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limi
     let listed = records.iter().flat_map(|r| &r.arts).filter_map(|a| found.ids.get(a)).flatten().copied();
     let there = doc.index_paths(listed.take(limit));
     let (mut left, mut cut) = (limit, false);
+    let mut unnamed = vec![];
     for r in records {
         let mut seen = HashSet::new();
         let mut nodes = vec![];
@@ -147,9 +148,25 @@ fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limi
         if nodes.is_empty() {
             continue;
         }
-        let name = if r.name.trim().is_empty() { doc.next_asset_name() } else { r.name.clone() };
+        // An unnamed asset that may go again, none of its objects being in the document, is named
+        // last, so the others are numbered as if it weren't there.
+        let named = !r.name.trim().is_empty();
+        let name = match named {
+            true => r.name.clone(),
+            false if nodes.iter().any(|id| there.contains_key(id)) => doc.next_asset_name(),
+            false => {
+                unnamed.push(doc.assets.len());
+                String::new()
+            }
+        };
         let id = doc.alloc_id().0;
         doc.assets.push(ExportAsset { id, name, nodes, format_3d: None });
+    }
+    for i in unnamed {
+        let name = doc.next_asset_name();
+        if let Some(a) = doc.assets.get_mut(i) {
+            a.name = name;
+        }
     }
     cut
 }
@@ -194,10 +211,19 @@ mod tests {
         let mut cut = doc.clone();
         assert!(apply_within(&mut cut, &found, &HashSet::new(), 4));
         assert_eq!(members(&cut), [("A".to_string(), objects.clone()), ("B".to_string(), vec![objects[0]])]);
+        // An unnamed asset of held objects alone is numbered after the unnamed ones of the document's
+        // objects, in its place among them.
+        let held = NodeId(9_000);
+        let mut found = found;
+        found.records = vec![Record { arts: vec![8], ..record("1", "") }, record("2", "")];
+        found.ids.insert(8, vec![held]);
+        assert!(!apply_within(&mut doc, &found, &HashSet::from([held]), 6));
+        assert_eq!(members(&doc), [("Asset 2".to_string(), vec![held]), ("Asset 1".to_string(), objects)]);
     }
 
     /// The assets' objects are looked up in one walk of the document, however many of their ids name
-    /// objects that aren't on its layers. An object that waits for its envelope is still held.
+    /// objects that aren't on its layers. An object that waits for its envelope is still held, in an
+    /// unnamed asset too.
     #[test]
     fn asset_ids_that_are_not_on_the_layers_take_one_walk() {
         let mut doc = Document::new(100.0, 100.0);
@@ -211,8 +237,9 @@ mod tests {
         let gone: Vec<NodeId> = (0..20).map(|_| doc.alloc_id()).collect();
         let waiting = doc.alloc_id();
         let record = |key: &str, arts: &[u64]| Record { key: key.into(), name: key.into(), arts: arts.to_vec() };
+        let unnamed = Record { name: String::new(), ..record("4", &[2, 3]) };
         let found = Assets {
-            records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1])],
+            records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1]), unnamed],
             listed: HashSet::from([1, 2, 3]),
             ids: HashMap::from([(1, there.clone()), (2, gone), (3, vec![waiting])]),
             tagged: 24,
@@ -223,6 +250,6 @@ mod tests {
         assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
         let members: Vec<(&str, &[NodeId])> = doc.assets.iter().map(|a| (a.name.as_str(), a.nodes.as_slice())).collect();
         let (all, turned) = ([&there[..], &[waiting][..]].concat(), [&[waiting][..], &there[..]].concat());
-        assert_eq!(members, [("1", &all[..]), ("3", &turned[..])]);
+        assert_eq!(members, [("1", &all[..]), ("3", &turned[..]), ("Asset 1", &[waiting][..])]);
     }
 }

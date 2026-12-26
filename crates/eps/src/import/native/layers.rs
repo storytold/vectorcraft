@@ -915,7 +915,8 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 /// another swatch has takes that swatch's place when it is a default swatch and not `own_palette`,
 /// the swatches being those of the editing data's palette, and else comes in under a free variant
 /// of the name, which the art then names, as does one whose name a color group has), as [`build`] gives a document read from the layers, and
-/// the note about instances that can't be drawn added to `warnings`. An object of their art linked
+/// the notes about instances that can't be drawn and blends that keep their drawn steps added to
+/// `warnings`. An object of their art linked
 /// to a graphic style keeps the link when [`use_styles`] gave `doc` the editing data's styles. The
 /// symbols' art is drawn as large as a document read from the layers draws it
 /// ([`scale_symbol_art`]): at the editing data's declared large canvas scale for EPS, and at the
@@ -935,16 +936,19 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, guides_warning, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
+    let page_scale = |canvas: f64| match page {
+        LibraryPage::Eps(_) => Some(canvas),
+        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
+    };
+    let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
+    let ai::Symbols { symbols, guides_warning, images, swatches, scale, blends_drawn } = read;
     warnings.extend(guides_warning);
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
-    let k = match page {
-        _ if own_size => None,
-        LibraryPage::Eps(_) => Some(canvas_scale),
-        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
-    };
-    if let Some(k) = k {
+    if let Some(k) = scale {
         scale_symbol_art(&mut symbols, k);
+    }
+    if blends_drawn && !warnings.iter().any(|n| n == ai::BLEND_DRAWN) {
+        warnings.push(ai::BLEND_DRAWN.to_string());
     }
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);

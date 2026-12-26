@@ -1194,7 +1194,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             let placing = PlacementBudget::active().then_some(PlacementBudget::reserve as fn(usize) -> bool);
             // All steps together are counted within one budget.
             let left = Cell::new(countable());
-            crate::blend::blend_expand_measured(children, spec, counted, placing, &|step| copy_anchors(step, hooks, &left)).unwrap_or_default()
+            crate::blend::blend_expand_measured(children, spec, counted, placing, false, &|step| copy_anchors(step, hooks, &left)).unwrap_or_default()
         }
         NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => {

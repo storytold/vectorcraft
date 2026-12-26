@@ -192,7 +192,7 @@ pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
 };
-pub(crate) use document::{slot_frame, slot_of};
+pub(crate) use document::{link_copies, linked_styles, slot_frame, slot_of};
 use graph::Graph;
 pub(crate) use graph::{GraphLabels, settle_label_styles};
 #[cfg(test)]
@@ -209,6 +209,7 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
 pub(crate) use types::MAX_PATTERNS;
+pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub(crate) use types::default_black;
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
@@ -286,6 +287,9 @@ pub struct Structure {
     pub warped_type: super::envelope::WarpedType,
     /// The blends whose key objects hold type, made live once their type is in its slots.
     pub typed_blends: super::blend::TypedBlends,
+    /// The drawn steps of the live blends of the layers and the symbols whose step count can change
+    /// where the document is drawn at another scale than it was read at.
+    pub drawn_steps: super::blend::DrawnSteps,
     /// The text frames (story and frame) that the key objects of blends held which came in as their
     /// drawn steps before their type was read.
     pub frames_of_left_keys: Vec<(u32, usize)>,
@@ -994,6 +998,13 @@ struct Reader<'a> {
     blend_budget: usize,
     /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
     typed_blends: Vec<super::blend::TypedBlend>,
+    /// [`Structure::drawn_steps`].
+    drawn_steps: super::blend::DrawnSteps,
+    /// The objects copied for the steps the blends of the symbols make themselves
+    /// ([`super::blend::StepRoom::copies`]).
+    step_copies: Vec<(NodeId, NodeId)>,
+    /// The document's names of the symbols read that hold a blend that kept its drawn steps.
+    symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
     blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
@@ -1491,6 +1502,9 @@ impl<'a> Reader<'a> {
             blend_record: None,
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
+            drawn_steps: Default::default(),
+            step_copies: vec![],
+            symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
