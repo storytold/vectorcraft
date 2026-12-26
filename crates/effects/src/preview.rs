@@ -2736,9 +2736,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if raster.iter().all(|fx| matches!(fx, RasterFx::Rasterize(z) if !z.white)) {
             let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
             art.extras_mut().mask = None;
-            // The last image clips the art to the filled path when Create Clipping Mask is on.
-            if matches!(object.last(), Some(RasterFx::Rasterize(z)) if z.clipping_mask)
-                && self.placed_group(n).is_none()
+            // Each image with Create Clipping Mask on clips the art to the filled path, and no later one
+            // brings back what it cuts off.
+            if self.placed_group(n).is_none()
                 && let Some(outline) = self.raster_clip(n, None, &object)
             {
                 let mut clip = Self::filled_image_area(n.id, PathData::from_bezpath(&outline), rule);
@@ -4764,7 +4764,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placed_image_of_an_open_path_uses_the_last_rasterize_mask() {
+    fn a_placed_image_of_an_open_path_keeps_the_clip_of_an_earlier_rasterize() {
         use craft_geom::SubPath;
         use serde_json::json;
         use vectorcraft_doc::color::Color;
@@ -4783,19 +4783,15 @@ mod tests {
 
             let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
             let area = &areas.children().unwrap()[0];
-            if unclipped {
-                assert!(!area.clips());
-                continue;
-            }
             let outline = if background == "white" {
                 area.as_ref()
             } else {
-                assert!(area.clips());
+                assert!(area.clips(), "a second image without a mask: {unclipped}");
                 area.children().unwrap()[0].as_ref()
             };
             let path = outline.path_data().unwrap();
-            assert!(path.is_closed(), "{background}");
-            assert_ne!(path.to_bezpath().winding(Point::new(190.0, 120.0)), 0, "{background}");
+            assert!(path.is_closed(), "{background}, {unclipped}");
+            assert_ne!(path.to_bezpath().winding(Point::new(190.0, 120.0)), 0, "{background}, {unclipped}");
         }
     }
 
