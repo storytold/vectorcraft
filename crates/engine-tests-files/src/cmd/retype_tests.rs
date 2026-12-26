@@ -1944,13 +1944,23 @@ fn letters_that_touch_in_a_placed_image_become_type() {
         let ink = touching_ink(&mut s, words);
         let (png, to_pixels) = drawn(&ink, 4.0, 12.0);
         let (img, img_xf) = placed_image(&mut s, &png);
+        // An object above the image, which the type goes below.
+        let rect = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [img]})).unwrap();
         assert_eq!(retyped_text(&mut s), (text.to_string(), 0), "{words:?}");
-        // Each piece of type has the size and the baseline the image shows, above the image.
+        // Each piece of type has the size and the baseline the image shows, and they all sit
+        // between the image and the object above it.
         let xf = img_xf * to_pixels;
         let (size, y) = (36.0 * xf.as_coeffs()[0], (xf * kurbo::Point::new(40.0, 100.0)).y);
         let made = s.doc().unwrap().selection.objects.to_vec();
         assert!(!made.is_empty() && !made.contains(&NodeId(img)));
-        for id in made {
+        let d = &s.doc().unwrap().doc;
+        let (layer, at, _) = d.position(NodeId(img)).unwrap();
+        assert_eq!(d.position(NodeId(rect)).map(|(parent, i, _)| (parent, i)), Some((layer, at + made.len() + 1)), "{words:?}");
+        for &id in &made {
+            let (parent, i, _) = d.position(id).unwrap();
+            assert_eq!(parent, layer, "{words:?}");
+            assert!(i > at && i <= at + made.len(), "{words:?}: type at {i}, the image at {at}");
             let t = text_of(&s, id.0);
             assert!(near(t.first_style().size, size, size * 0.03), "size {} for {size}", t.first_style().size);
             assert!(near(t.xf.translation().y, y, size * 0.03), "baseline {:?} for {y}", t.xf.translation());
