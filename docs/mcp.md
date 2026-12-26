@@ -12977,7 +12977,8 @@ group around them, with the Repeat's id; without effects, its opacity, blend mod
 go on a single released object that has none of its own, or else on a new group. A Repeat with none of these gives its
 objects back as they are, without a group. `object.repeat.expand` keeps the
 effects, transparency and object attributes (text wrap included) of a Repeat on the group of its copies, so the drawing
-stays the same and the effects stay live; Object › Expand Appearance expands them. The Object › Expand menu item is
+stays the same and the effects stay live; Object › Expand Appearance expands them. With a visible 3D effect on the
+Repeat, the group that Release or Expand makes has Knockout Group off ([three-d.md](three-d.md)). The Object › Expand menu item is
 dimmed for a Repeat or group with effects until then, while the `object.expand` command expands the copies and the
 effects of a Repeat in one step. Effects stay live on the group when Expand Appearance cannot expand them; a visible
 plug-in effect in Safe Mode leaves all of them live. `object.repeat.expand` and Object ›
@@ -26813,7 +26814,8 @@ envelopes, the path for a top-object envelope); the content keeps the envelope's
 (a group around it carries them when there are several objects). An envelope with effects of its own gives the content
 back in a group that has the envelope's id, effects and transparency. `object.envelope.expand`, and `object.expand` with
 `object` on, replace envelopes by groups of their distorted content that keep the name, transparency, knockout,
-opacity mask and object attributes (text wrap included). `object.envelope.expand` keeps the envelope's effects live on
+opacity mask and object attributes (text wrap included). With a visible 3D effect on the envelope, the group that Release
+or Expand makes has Knockout Group off ([three-d.md](three-d.md)). `object.envelope.expand` keeps the envelope's effects live on
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
