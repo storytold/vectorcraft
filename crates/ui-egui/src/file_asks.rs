@@ -70,6 +70,9 @@ struct Replacing {
     /// Automation asked, as [`Waiting::automated`].
     automated: bool,
     then: Proceed,
+    /// The document whose queued saves wait for this question, also once `follow` is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    save_doc: Option<u64>,
     /// What follows the save of a document (its uid) that proceeding goes on with ([`crate::io::save::follow`]).
     #[cfg(not(target_arch = "wasm32"))]
     follow: Option<(u64, crate::io::save::Done)>,
@@ -107,13 +110,15 @@ impl FileAsks {
     pub(crate) fn follow_replace(&mut self, uid: u64, follow: crate::io::save::Done) {
         if let Some(asked) = self.replacing.last_mut() {
             asked.follow = Some((uid, follow));
+            asked.save_doc = Some(uid);
         }
     }
 
-    /// Whether a replace question holds a save of document `uid` that something follows.
+    /// Whether a replace question holds a save of document `uid` that something follows, or followed until it was
+    /// dropped ([`Self::drop_follows`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn holds_save(&self, uid: u64) -> bool {
-        self.replacing.iter().any(|r| r.follow.as_ref().is_some_and(|(doc, _)| *doc == uid))
+        self.replacing.iter().any(|r| r.save_doc == Some(uid))
     }
 
     /// Whether something follows a save that a replace question holds.
@@ -285,6 +290,8 @@ pub(crate) fn ask_replace(
         scope,
         automated,
         then: Box::new(then),
+        #[cfg(not(target_arch = "wasm32"))]
+        save_doc: None,
         #[cfg(not(target_arch = "wasm32"))]
         follow: None,
     });

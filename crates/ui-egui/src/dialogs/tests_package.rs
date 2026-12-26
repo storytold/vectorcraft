@@ -762,6 +762,45 @@ fn a_queued_package_waits_for_the_replace_question_of_a_picked_file() {
     assert_eq!(std::fs::read(dir.path("card.vectorcraft")).unwrap(), OTHER, "the changed file stays as it is");
 }
 
+/// Cancel Export drops the package. A queued save waits until the replace question is answered.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancel_export_keeps_a_queued_save_behind_the_replace_question() {
+    let dir = Folder::new("cancel-package-keep-save-order");
+    let gate = Gate::default();
+    let mut app = saved(&dir);
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (second, out) = (dir.path("second.vectorcraft"), dir.path("out"));
+    std::fs::write(&second, OTHER).unwrap();
+    package_over_a_changed_file(&mut app, &dir, &out);
+    answer_changed_file(&mut app, Some("alternate"));
+    hold_document(&mut app, &gate);
+    let (waits, kind) = (background::Waits::Document, background::Kind::Save);
+    background::queue_once(&mut app, waits, kind, "Saving".into(), "file.save".into(), |_| Ok(Value::Null)).unwrap();
+    gate.open();
+    picker.answer_saved(&dir.path("second"), None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    background::wait_all(&mut app);
+    assert_eq!(crate::tests::picks::replace_asked(&app).as_deref(), Some("second.vectorcraft"));
+    assert_eq!(app.background.queued_labels().count(), 1);
+
+    assert_eq!(app.run("file.cancelExport", json!({})).unwrap()["cancelled"], 1);
+    background::wait_all(&mut app);
+    assert_eq!(app.background.queued_labels().count(), 1, "the save still waits for the answer");
+
+    crate::tests::picks::answer_replace(&mut app, true);
+    crate::tests::picks::poll(&mut app, &ctx);
+    background::wait_all(&mut app);
+    crate::io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(app.background.queued_labels().count(), 0);
+    assert_ne!(std::fs::read(&second).unwrap(), OTHER);
+    assert!(!std::path::Path::new(&out).join("card Folder").exists());
+}
+
 /// A picked file whose write waits behind a job of the document is written before the package. When Cancel Save drops
 /// that write, no package is made.
 #[test]
