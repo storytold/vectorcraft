@@ -15100,14 +15100,14 @@ fn type_with_an_effect_keeps_its_variable() {
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
 /// lies at two places or is moved by an effect, a Warp, on the object or on a fill or a stroke,
 /// without a map version, beside a shadow or a brush that varies at random or on type too faint to
-/// compare, an Art, Scatter or Pattern brush, a brush that isn't in the document, a Calligraphic brush at settings of the stroke's own, on a stroke with a
-/// gradient, a pattern, dashes, an arrowhead, a width profile it follows or an alignment inside the
-/// path, or on a large canvas, dashes aligned to corners), its story leaves out what it paints (an underline, its
-/// type path's fill, a character's pattern that can't be written as a pattern: bricks, one repeat of
-/// them past the object limit), it is in a thread with a frame whose appearance is one of these, or it
-/// is somewhere a style isn't written on type (in
-/// perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither its story
-/// nor a style of its own is left behind.
+/// compare, an Art, Scatter or Pattern brush, a brush that isn't in the document, a Calligraphic brush
+/// at settings of the stroke's own, on a stroke with a gradient, a pattern, dashes, an arrowhead, a
+/// width profile it follows or an alignment inside the path, or on a large canvas, dashes aligned to
+/// corners), its story leaves out what it paints (an underline, its type path's fill, a character's
+/// pattern that can't be written as a pattern: bricks, one repeat of them past the object limit), it is
+/// in a thread with a frame whose appearance is one of these, or it is somewhere a style isn't written
+/// on type (in perspective, an opacity mask's art, a symbol, a large canvas, a clipping object). Neither
+/// its story nor a style of its own is left behind.
 #[test]
 fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
     type Make = fn(&mut Document);
