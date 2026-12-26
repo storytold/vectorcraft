@@ -380,6 +380,9 @@ pub struct SymbolBoxes<'a> {
     measured_placements: RefCell<HashMap<PlacementMeasure, Option<Rect>>>,
     /// Remaining measurement work, including live Repeat layout and cache misses.
     geometric_work: Cell<Option<u64>>,
+    /// Set while boxes that lay out copies spend the measurement work of the boxes that measure the
+    /// Repeat ([`Self::charging_layout`]).
+    layout_charged: Cell<bool>,
     /// How many more objects and Repeat copies [`Self::placed_in_cells`] may place to estimate boxes.
     estimate_work: Cell<u64>,
     preview_work_limited: Cell<bool>,
@@ -717,6 +720,7 @@ impl Document {
             runs: Cell::new(0),
             measured_placements: RefCell::default(),
             geometric_work: Cell::new(Some(MAX_SYMBOL_NODES)),
+            layout_charged: Cell::new(false),
             estimate_work: Cell::new(MAX_ESTIMATE_COPIES),
             preview_work_limited: Cell::new(false),
             sliced: RefCell::default(),
@@ -1913,7 +1917,41 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Reserve work for a Repeat layout measured in box axes and for each distinct copy shape.
     pub(crate) fn charge_repeat_measurement(&self, work: u64) -> Option<()> {
-        if self.exact_geometry { self.charge_geometric_work(work) } else { Some(()) }
+        if self.charges_repeats() { self.charge_geometric_work(work) } else { Some(()) }
+    }
+
+    /// Whether measuring Repeats takes work from these boxes.
+    fn charges_repeats(&self) -> bool {
+        self.exact_geometry || self.layout_charged.get()
+    }
+
+    /// Whether laying out Repeats takes work from these boxes ([`Self::charge_repeat_measurement`]):
+    /// while they measure exactly, and in [`Self::charging_layout`].
+    pub(crate) fn charges_layouts(&self) -> bool {
+        self.charges_repeats() && !self.quick.get()
+    }
+
+    /// Runs `measure`, which measures Repeats with `layout`, with the work these boxes have left, and
+    /// takes what it used from them. `layout` keeps its own work. It gives the same boxes as without
+    /// this until the work runs out, which [`Self::geometric_work_limit_hit`] then tells. Boxes that
+    /// do not charge for measuring Repeats only run `measure`.
+    pub(crate) fn charging_layout<R>(&self, layout: &SymbolBoxes<'_>, measure: impl FnOnce() -> R) -> R {
+        if !self.charges_repeats() {
+            return measure();
+        }
+        let start = self.geometric_work.get();
+        let own = layout.geometric_work.replace(start);
+        let charged = layout.layout_charged.replace(true);
+        let r = measure();
+        layout.layout_charged.set(charged);
+        match start.zip(layout.geometric_work.replace(own)) {
+            // `measure` can also have charged these boxes.
+            Some((start, left)) => {
+                self.charge_geometric_work(start.saturating_sub(left));
+            }
+            None => self.geometric_work.set(None),
+        }
+        r
     }
 
     /// Whether this query ran out of work for exact transformed symbol geometry.
