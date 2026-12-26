@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use vectorcraft_color::Color;
 
+use super::paint::Global;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum V {
     Num(f64),
@@ -228,30 +230,43 @@ fn paint_hash(name: &str) -> u64 {
     if paint_cut(name) { !h } else { h }
 }
 
-/// What a name was read as. An object can have the name of a gradient or pattern that isn't used, and
-/// the note on the name of one doesn't stay for the other.
+/// What a name was read as, one bit for each. An object or a pattern can have the name of a gradient that
+/// isn't used, and the note on the name of one doesn't stay for the other.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct ReadAs {
-    /// A gradient's or pattern's name, or the name of its swatch ([`Names::paint`]).
-    paint: bool,
-    /// Another name: an object's, a layer's or a color's.
-    other: bool,
-}
+pub(super) struct ReadAs(u8);
 
 impl ReadAs {
-    const PAINT: Self = Self { paint: true, other: false };
-    const OTHER: Self = Self { paint: false, other: true };
+    /// A gradient's name ([`Names::paint`]).
+    pub const GRADIENT: Self = Self(1);
+    /// A pattern's name.
+    pub const PATTERN: Self = Self(2);
+    /// The name a palette gives the swatch of a gradient or pattern.
+    pub const LABEL: Self = Self(4);
+    /// Another name: an object's, a layer's or a color's.
+    const OTHER: Self = Self(8);
 
-    fn add(&mut self, more: Self) {
-        self.paint |= more.paint;
-        self.other |= more.other;
+    /// The name of a gradient or pattern, as `kind` says.
+    pub fn of(kind: Global) -> Self {
+        match kind {
+            Global::Gradient => Self::GRADIENT,
+            Global::Pattern => Self::PATTERN,
+        }
     }
 
-    /// What it is still read as where the gradient or pattern (`paint`) and the others (`other`) of that
-    /// name are used or not; `None` when neither is.
-    fn among(self, paint: bool, other: bool) -> Option<Self> {
-        let kept = Self { paint: self.paint && paint, other: self.other && other };
-        (kept.paint || kept.other).then_some(kept)
+    /// Whether [`Names::paint`] read it.
+    fn paint(self) -> bool {
+        self.0 & !Self::OTHER.0 != 0
+    }
+
+    fn add(&mut self, more: Self) {
+        self.0 |= more.0;
+    }
+
+    /// What it is still read as where the names in use are read as `used`; `None` when it is none of
+    /// them.
+    fn among(self, used: Self) -> Option<Self> {
+        let kept = self.0 & used.0;
+        (kept != 0).then_some(Self(kept))
     }
 }
 
@@ -268,7 +283,7 @@ struct NameNote {
 impl NameNote {
     /// Whether the name has the marks of a shortened gradient or pattern name.
     fn marked(&self) -> bool {
-        self.read_as.paint && paint_cut(&self.name)
+        self.read_as.paint() && paint_cut(&self.name)
     }
 }
 
@@ -401,21 +416,21 @@ impl Names {
     /// is the name shown, shortened as [`Names::swatch`] does, and what follows it, which tells
     /// objects of the same shown name apart, shortened the same way without a note. A shortened part
     /// ends with [`CUT`], so no other name in the file reads as the same. [`paint_text`] gives the name
-    /// without it.
-    pub(super) fn paint(&mut self, v: &V) -> Option<String> {
+    /// without it. `read_as`: what it names, for the note on a name that isn't UTF-8.
+    pub(super) fn paint(&mut self, v: &V, read_as: ReadAs) -> Option<String> {
         match v {
-            V::Str(s) => Some(self.paint_bytes(s)),
+            V::Str(s) => Some(self.paint_bytes(s, read_as)),
             V::Name(n) => Some(self.short_paint(n.clone())),
             _ => None,
         }
     }
 
     /// `bytes` read as the name of a gradient or pattern (see [`Names::paint`]).
-    pub(super) fn paint_bytes(&mut self, bytes: &[u8]) -> String {
+    pub(super) fn paint_bytes(&mut self, bytes: &[u8], read_as: ReadAs) -> String {
         let d = self.encoding.decode(bytes);
         let name = self.short_paint(d.text);
         if d.fallback {
-            self.note_name(&name, d.replaced, ReadAs::PAINT);
+            self.note_name(&name, d.replaced, read_as);
         }
         name
     }
@@ -483,13 +498,13 @@ impl Names {
     /// A note on `name`, read as `read_as`: one for a gradient's or pattern's name and an object's of the
     /// same text, unless the first was shortened and so isn't shown as that text.
     fn note_name(&mut self, name: &str, replaced: bool, read_as: ReadAs) {
-        let marked = read_as.paint && paint_cut(name);
+        let marked = read_as.paint() && paint_cut(name);
         if let Some(noted) = self.noted.iter_mut().find(|n| n.name == name && n.marked() == marked) {
             noted.read_as.add(read_as);
         } else if self.noted.len() < MAX_NAME_NOTES {
             self.noted.push(NameNote { name: name.to_string(), replaced, read_as });
         } else {
-            self.count(if read_as.paint { paint_hash(name) } else { hash(name) }, read_as);
+            self.count(if read_as.paint() { paint_hash(name) } else { hash(name) }, read_as);
         }
     }
 
@@ -517,18 +532,21 @@ impl Names {
     /// Take the notes of `other` on the names in `used` and on the gradient and pattern names
     /// ([`Self::paint`]) in `paints` (names read but then not used, such as the layers of data whose
     /// layers aren't used, left out). The note on a gradient's or pattern's name stays only for one in
-    /// `paints`, and the note on another name only for one in `used`. Which gradients and patterns in
-    /// use have shortened names isn't known here ([`Self::note_shortened_paint`]).
-    pub fn absorb_among(&mut self, other: Names, used: &[&str], paints: &[&str]) {
+    /// `paints` that is read as the same, and the note on another name only for one in `used`. Which
+    /// gradients and patterns in use have shortened names isn't known here
+    /// ([`Self::note_shortened_paint`]).
+    pub(super) fn absorb_among(&mut self, other: Names, used: &[&str], paints: &[(ReadAs, &str)]) {
         for n in other.noted {
             let name = n.name.as_str();
-            if let Some(read_as) = n.read_as.among(paints.contains(&name), used.contains(&name)) {
+            let mut of = if used.contains(&name) { ReadAs::OTHER } else { ReadAs::default() };
+            paints.iter().filter(|(_, paint)| *paint == name).for_each(|(read_as, _)| of.add(*read_as));
+            if let Some(read_as) = n.read_as.among(of) {
                 self.note_name(name, n.replaced, read_as);
             }
         }
         let used = used.iter().map(|n| (hash(n), ReadAs::OTHER));
-        for (h, of) in used.chain(paints.iter().map(|n| (paint_hash(n), ReadAs::PAINT))) {
-            if let Some(read_as) = other.more.get(&h).and_then(|r| r.among(of.paint, of.other)) {
+        for (h, of) in used.chain(paints.iter().map(|(read_as, n)| (paint_hash(n), *read_as))) {
+            if let Some(read_as) = other.more.get(&h).and_then(|r| r.among(of)) {
                 self.count(h, read_as);
             }
             if other.shortened.names.contains(&h) {
@@ -821,18 +839,18 @@ mod tests {
             (format!("{long}\n{long}"), format!("{short}\n{short}"), true),
         ] {
             let mut names = Names::default();
-            let read = names.paint_bytes(name.as_bytes());
+            let read = names.paint_bytes(name.as_bytes(), ReadAs::GRADIENT);
             assert_eq!(paint_text(&read), want);
             assert_eq!(paint_shown(&read), (want.split('\n').next().unwrap(), noted));
-            assert_eq!(names.paint(&V::Name(name.clone())).as_deref(), Some(read.as_str()));
+            assert_eq!(names.paint(&V::Name(name.clone()), ReadAs::GRADIENT).as_deref(), Some(read.as_str()));
             // Read again, it stays as it is, without a note.
             let mut again = Names::default();
-            assert_eq!(again.paint_bytes(want.as_bytes()), want);
+            assert_eq!(again.paint_bytes(want.as_bytes(), ReadAs::GRADIENT), want);
             assert!(again.notes().is_empty());
             let notes: Vec<&str> = noted.then_some(SWATCH_NAMES_SHORTENED).into_iter().collect();
             assert_eq!(names.notes(), notes);
             let mut kept = Names::default();
-            kept.absorb_among(names, &[paint_shown(&read).0], &[&read]);
+            kept.absorb_among(names, &[paint_shown(&read).0], &[(ReadAs::GRADIENT, &read)]);
             assert!(kept.notes().is_empty());
         }
     }
@@ -848,7 +866,7 @@ mod tests {
                 [(long.clone(), short.clone()), (format!("{long}\n1"), format!("{short}\n1")), (format!("Sky\n{long}"), format!("Sky\n{short}"))]
             {
                 let mut names = Names::default();
-                let (cut, own) = (names.paint_bytes(long.as_bytes()), names.paint_bytes(short.as_bytes()));
+                let [cut, own] = [&long, &short].map(|name| names.paint_bytes(name.as_bytes(), ReadAs::GRADIENT));
                 assert_ne!(cut, own);
                 assert_eq!((own.as_str(), paint_text(&cut).as_str()), (short.as_str(), short.as_str()));
                 assert!(!paint_shown_whole(&cut));
@@ -897,7 +915,7 @@ mod tests {
     #[test]
     fn an_object_and_a_gradient_of_one_name_keep_their_own_notes() {
         let long = [&b"\xe9"[..], &b"x".repeat(MAX_SWATCH_NAME)].concat();
-        let marked = Names::default().paint_bytes(&long);
+        let marked = Names::default().paint_bytes(&long, ReadAs::GRADIENT);
         let ordinary = [&b"\xe9"[..], &marked.as_bytes()[2..]].concat();
         for (paint, object) in [(&b"\xe9Sky"[..], &b"\xe9Sky"[..]), (&long[..], &ordinary[..])] {
             for before in [0, MAX_NAME_NOTES] {
@@ -906,9 +924,9 @@ mod tests {
                     for i in 0..before {
                         apart.bytes(&[&b"\xe9"[..], i.to_string().as_bytes()].concat());
                     }
-                    let name = Names::default().paint_bytes(paint);
+                    let name = Names::default().paint_bytes(paint, ReadAs::GRADIENT);
                     if as_paint {
-                        assert_eq!(apart.paint_bytes(paint), name);
+                        assert_eq!(apart.paint_bytes(paint, ReadAs::GRADIENT), name);
                     }
                     if as_object {
                         assert_eq!(apart.bytes(object), name);
@@ -917,9 +935,9 @@ mod tests {
                 };
                 let kept = |as_paint: bool, as_object: bool, used: bool, painted: bool| {
                     let (apart, name) = read(as_paint, as_object);
-                    let names = [name.as_str()];
+                    let (objects, gradients) = ([name.as_str()], [(ReadAs::GRADIENT, name.as_str())]);
                     let mut kept = Names::default();
-                    kept.absorb_among(apart, if used { &names } else { &[] }, if painted { &names } else { &[] });
+                    kept.absorb_among(apart, if used { &objects } else { &[] }, if painted { &gradients } else { &[] });
                     kept.noted.len() + kept.more.len()
                 };
                 let case = format!("{} bytes after {before} others", paint.len());
@@ -935,13 +953,34 @@ mod tests {
         }
     }
 
+    /// The note on the name of a gradient, a pattern or a palette's swatch of one stays only where that
+    /// name is in use as the same, for a short name and a shortened one, one of the first or a counted one.
+    #[test]
+    fn a_paint_names_note_stays_for_its_own_kind_only() {
+        let kinds = [ReadAs::GRADIENT, ReadAs::PATTERN, ReadAs::LABEL];
+        for bytes in [b"\xe9Sky".to_vec(), [&b"\xe9"[..], &b"x".repeat(MAX_SWATCH_NAME)].concat()] {
+            for before in [0, MAX_NAME_NOTES] {
+                for (read, used) in kinds.iter().flat_map(|read| kinds.map(|used| (*read, used))) {
+                    let (mut kept, mut apart) = (Names::default(), Names::default());
+                    for i in 0..before {
+                        apart.bytes(&[&b"\xe9"[..], i.to_string().as_bytes()].concat());
+                    }
+                    let name = apart.paint_bytes(&bytes, read);
+                    kept.absorb_among(apart, &[], &[(used, &name)]);
+                    let stays = usize::from(read == used);
+                    assert_eq!(kept.noted.len() + kept.more.len(), stays, "{read:?} {used:?}, {} bytes after {before} others", bytes.len());
+                }
+            }
+        }
+    }
+
     /// The note that a palette swatch's own name was shortened doesn't stay for an object whose name is
     /// the text it was read as.
     #[test]
     fn a_kept_paint_names_shortening_is_not_an_objects() {
-        let marked = Names::default().paint_bytes("x".repeat(MAX_SWATCH_NAME + 1).as_bytes());
-        let names = [marked.as_str()];
-        for (used, paints, notes) in [(&names[..], &[][..], &[][..]), (&[][..], &names[..], &[SWATCH_NAMES_SHORTENED][..])] {
+        let marked = Names::default().paint_bytes("x".repeat(MAX_SWATCH_NAME + 1).as_bytes(), ReadAs::LABEL);
+        let (objects, labels) = ([marked.as_str()], [(ReadAs::LABEL, marked.as_str())]);
+        for (used, paints, notes) in [(&objects[..], &[][..], &[][..]), (&[][..], &labels[..], &[SWATCH_NAMES_SHORTENED][..])] {
             let (mut kept, mut apart) = (Names::default(), Names::default());
             apart.keep_shortened(Shortened::default(), [marked.as_str()].into_iter());
             kept.absorb_among(apart, used, paints);
@@ -958,7 +997,7 @@ mod tests {
         let ordinary = format!("{short}{CUT}");
         let bytes = [&b"\xe9"[..], &ordinary.as_bytes()[2..]].concat();
         assert_eq!(names.bytes(&bytes), ordinary);
-        assert_eq!(names.paint_bytes(&long), ordinary);
+        assert_eq!(names.paint_bytes(&long, ReadAs::GRADIENT), ordinary);
         let notes = names.notes();
         assert!(notes[0].contains(&format!("`{ordinary}`")), "{notes:?}");
         assert!(notes[1].contains(&format!("`{short}`")), "{notes:?}");

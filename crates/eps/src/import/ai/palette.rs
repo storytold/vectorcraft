@@ -30,7 +30,7 @@ use vectorcraft_color::Color;
 use vectorcraft_doc::swatches::color_name;
 
 use super::lex::{Lexer, Tok};
-use super::obj::{Names, V, paint_text};
+use super::obj::{Names, ReadAs, V, paint_text};
 use super::paint::{self, Named};
 
 /// Largest number of swatches read from one palette.
@@ -56,7 +56,8 @@ pub(super) struct Entry {
     pub name: String,
     /// The swatch inherits the display name of its gradient or pattern.
     pub from_paint: bool,
-    /// The internal key of a shortened explicit label, used to keep its name notes.
+    /// The internal key of an explicit label that is shortened or is the name of the swatch's gradient or
+    /// pattern, used to keep its name notes.
     pub read_as: Option<String>,
     pub cell: Cell,
 }
@@ -87,7 +88,10 @@ impl Entry {
             }
             (None, Cell::Color { .. }) => shortened,
             // Shortening the paint's own name is tracked at its definition or page fallback.
-            _ => false,
+            (label, _) => {
+                self.read_as = label;
+                false
+            }
         }
     }
 }
@@ -190,7 +194,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 cell = None;
             }
             "Bg" if in_gradient => {
-                if let Some(name) = last_string(&vals).and_then(|v| names.paint(v)) {
+                if let Some(name) = last_string(&vals).and_then(|v| names.paint(v, ReadAs::GRADIENT)) {
                     cell = Some(Entry::of_paint(Cell::Gradient, name));
                 }
             }
@@ -198,7 +202,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             "p" => {
                 let matrix = pattern_matrix(&vals, &marks);
                 let pattern = |name: String| Cell::Pattern(name, matrix);
-                cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry::of_paint(pattern, name));
+                cell = first_string(&vals).and_then(|v| names.paint(v, ReadAs::PATTERN)).map(|name| Entry::of_paint(pattern, name));
             }
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
             "g" | "k" | "x" | "Xa" | "Xx" | "Xk" => {
@@ -225,7 +229,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 // file gives both the same name, not when they are the same once shortened.
                 names.take_shortened();
                 let color = matches!(&cell, Some(Entry { cell: Cell::Color { .. }, .. }));
-                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.paint(v) });
+                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.paint(v, ReadAs::LABEL) });
                 if let Some(mut e) = cell.take()
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
@@ -329,14 +333,14 @@ mod tests {
         );
         let mut names = Names::default();
         let p = super::palette(format!("0 0 Pb\n{shade}{dots}PB\n").as_bytes(), &mut names);
-        let paint = Names::default().paint_bytes(long.as_bytes());
-        let entry = |cell: Cell| Entry { name: short.clone(), from_paint: true, read_as: None, cell };
-        assert_eq!(p.swatches, [entry(Cell::Gradient(paint.clone())), entry(Cell::Pattern(paint, Affine::IDENTITY))]);
+        let paint = Names::default().paint_bytes(long.as_bytes(), ReadAs::GRADIENT);
+        let entry = |cell: Cell| Entry { name: short.clone(), from_paint: true, read_as: Some(paint.clone()), cell };
+        assert_eq!(p.swatches, [entry(Cell::Gradient(paint.clone())), entry(Cell::Pattern(paint.clone(), Affine::IDENTITY))]);
         assert_eq!(p.own_names().count(), 0);
         assert!(names.notes().is_empty());
         let own = format!("0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\nPB\n");
         let p = super::palette(own.as_bytes(), &mut names);
-        let read_as = Some(Names::default().paint_bytes(long.as_bytes()));
+        let read_as = Some(Names::default().paint_bytes(long.as_bytes(), ReadAs::LABEL));
         let cell = Cell::Pattern("Dots".into(), Affine::IDENTITY);
         assert_eq!(p.swatches, [Entry { name: short.clone(), from_paint: false, read_as, cell }]);
         assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);

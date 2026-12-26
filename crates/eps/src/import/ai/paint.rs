@@ -33,7 +33,7 @@ use vectorcraft_color::{Color, Paint};
 
 use super::MAX_PATTERNS;
 use super::lex::{Lexer, Tok};
-use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem, paint_shown, paint_shown_whole};
+use super::obj::{NameEncoding, Names, ReadAs, V, numbered_name, numbered_stem, paint_shown, paint_shown_whole};
 
 /// Largest number of stops read in one gradient.
 pub(crate) const MAX_STOPS: usize = 256;
@@ -205,7 +205,7 @@ pub(super) struct GradientDef {
 impl GradientDef {
     /// `(name) type stops Bd`, the name read by `names`.
     pub fn begin(vals: &[V], names: &mut Names) -> Option<Self> {
-        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v))?;
+        let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.paint(v, ReadAs::GRADIENT))?;
         let nums: Vec<f64> = vals.iter().filter_map(V::num).collect();
         let kind = if nums.first().copied() == Some(1.0) { GradientKind::Radial } else { GradientKind::Linear };
         Some(Self { name, gradient: Gradient::new(kind, vec![]) })
@@ -583,8 +583,8 @@ pub(super) struct ShownNames {
     gradients: HashMap<String, String>,
     patterns: HashMap<String, String>,
     taken: HashSet<String>,
-    /// The names given for names that were shortened.
-    shortened: HashSet<String>,
+    /// The names given for names that were shortened, by the kind of object that got them.
+    shortened: HashSet<(Global, String)>,
     /// Names of unread patterns, up to the pattern limit.
     unread: HashSet<String>,
     /// Shortened references resolved to patterns from the page, by file and display name.
@@ -633,23 +633,24 @@ impl ShownNames {
     /// Record a pattern reference resolved to `shown` in the page's patterns.
     pub fn show(&mut self, name: String, shown: String) {
         if paint_shown(&name).1 {
-            self.shortened.insert(shown.clone());
+            self.shortened.insert((Global::Pattern, shown.clone()));
         }
         self.others.push((name, shown));
     }
 
     /// Return the original keys for display names that `used` accepts for their kind and that differ
-    /// from their keys. Encoding notes are recorded under the original keys.
-    pub fn read_as(&self, used: impl Fn(Global, &str) -> bool) -> Vec<&str> {
+    /// from their keys, with their kinds. Encoding notes are recorded under the original keys.
+    pub fn read_as(&self, used: impl Fn(Global, &str) -> bool) -> Vec<(ReadAs, &str)> {
         let others = self.others.iter().map(|(name, shown)| (name, shown));
         let gradients = self.gradients.iter().map(|names| (Global::Gradient, names));
         let shown = gradients.chain(self.patterns.iter().chain(others).map(|names| (Global::Pattern, names)));
-        shown.filter(|(kind, (name, shown))| name != shown && used(*kind, shown)).map(|(_, (name, _))| name.as_str()).collect()
+        let differ = shown.filter(|(kind, (name, shown))| name != shown && used(*kind, shown));
+        differ.map(|(kind, (name, _))| (ReadAs::of(kind), name.as_str())).collect()
     }
 
-    /// Is `shown` a name given for one that was shortened?
-    pub fn shortened(&self, shown: &str) -> bool {
-        self.shortened.contains(shown)
+    /// Does `used` accept, for its kind, a name given for one that was shortened?
+    pub fn shortened(&self, used: impl Fn(Global, &str) -> bool) -> bool {
+        self.shortened.iter().any(|(kind, shown)| used(*kind, shown))
     }
 
     /// Keep `name` from the objects defined after.
@@ -685,7 +686,7 @@ impl ShownNames {
             }
         };
         if shortened {
-            self.shortened.insert(shown.clone());
+            self.shortened.insert((kind, shown.clone()));
         }
         self.taken.insert(shown.clone());
         let by_file = match kind {
@@ -731,7 +732,7 @@ impl Instance {
     /// `flag (name) x y angle length a b c d tx ty Bg`, the name read by `names`.
     pub fn bg(&mut self, vals: &[V], names: &mut Names) {
         let Some(at) = vals.iter().rposition(|v| matches!(v, V::Str(_))) else { return };
-        self.name = vals.get(at).and_then(|v| names.paint(v));
+        self.name = vals.get(at).and_then(|v| names.paint(v, ReadAs::GRADIENT));
         let n: Vec<f64> = vals.get(at + 1..).unwrap_or_default().iter().filter_map(V::num).collect();
         if let [x, y, angle, length, m @ ..] = n.as_slice() {
             self.origin = Point::new(*x, *y);
@@ -1078,7 +1079,7 @@ mod tests {
         let short = short_swatch_name(&long).unwrap();
         let numbered = |n: usize| format!("{} {n}", &short[..1003]);
         let mut names = Names::default();
-        let mut read = |name: &str| names.paint_bytes(name.as_bytes());
+        let mut read = |name: &str| names.paint_bytes(name.as_bytes(), ReadAs::GRADIENT);
         let mut shown = ShownNames::default();
         shown.reserve(&short);
         assert_eq!(shown.define(Global::Gradient, &read(&long)), numbered(2));
@@ -1088,12 +1089,13 @@ mod tests {
         assert_eq!(shown.get(Global::Gradient, &read(&long)), numbered(2));
         assert_eq!(shown.get(Global::Gradient, &read(&short)), short);
         for (name, shortened) in [(&short, false), (&numbered(2), true), (&numbered(3), true), (&numbered(4), false)] {
-            assert_eq!(shown.shortened(name), shortened, "{name}");
+            assert_eq!(shown.shortened(|kind, n| kind == Global::Gradient && n == *name), shortened, "{name}");
         }
         // Without another of its name, it keeps it.
         let mut shown = ShownNames::default();
         assert_eq!(shown.define(Global::Pattern, &read(&long)), short);
-        assert!(shown.shortened(&short));
+        assert!(shown.shortened(|kind, n| kind == Global::Pattern && n == short));
+        assert!(!shown.shortened(|kind, _| kind == Global::Gradient));
     }
 
     #[test]

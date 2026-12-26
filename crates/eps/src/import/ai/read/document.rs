@@ -10,6 +10,7 @@ use super::{
     Structure, Swatch, Tok, Unit, Unread, V, obj,
 };
 use crate::import::ai::NameEncoding;
+use crate::import::ai::obj::ReadAs;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::{DataSet, DataValue, GraphicStyle, Guide, ImageBlob, PatternDef, Symbol, TextWrap, Variable, VariableKind, Variables};
 
@@ -639,16 +640,17 @@ fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections
 /// Keep notes on the names in use: the objects' names `used`, the links `paints` with the names the file
 /// has for them, and the gradient and pattern names `keys` as [`obj::Names::paint`] gives them. A
 /// pattern of the page or a renamed one can have the name of a gradient of the editing data, so a link
-/// keeps the notes of its own kind only. The link to a color keeps none on a gradient's or pattern's
-/// name.
-fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[PaintLink<'_>], keys: &[&str]) {
+/// keeps the notes of its own kind only, the one that names were shortened included. The link to a color
+/// keeps none on a gradient's or pattern's name.
+fn absorb_used(names: &mut obj::Names, r: &mut Reader<'_>, used: &[&str], paints: &[PaintLink<'_>], keys: &[(ReadAs, &str)]) {
     let shown: std::collections::HashSet<PaintLink<'_>> = paints.iter().copied().collect();
-    let read = r.global_names.read_as(|kind, n| shown.contains(&(Some(kind), n)));
-    let linked = |color: bool| paints.iter().filter(move |(kind, _)| kind.is_none() == color).map(|(_, n)| *n);
-    let used: Vec<&str> = used.iter().copied().chain(linked(true)).collect();
-    let keys: Vec<&str> = keys.iter().copied().chain(linked(false)).chain(read).collect();
+    let in_use = |kind: Global, n: &str| shown.contains(&(Some(kind), n));
+    let read = r.global_names.read_as(in_use);
+    let used: Vec<&str> = used.iter().copied().chain(paints.iter().filter(|(kind, _)| kind.is_none()).map(|(_, n)| *n)).collect();
+    let linked = paints.iter().filter_map(|(kind, n)| kind.map(|kind| (ReadAs::of(kind), *n)));
+    let keys: Vec<(ReadAs, &str)> = keys.iter().copied().chain(linked).chain(read).collect();
     names.absorb_among(std::mem::take(&mut r.names), &used, &keys);
-    if paints.iter().any(|(_, n)| r.global_names.shortened(n)) {
+    if r.global_names.shortened(in_use) {
         names.note_shortened_paint();
     }
 }
@@ -707,9 +709,9 @@ fn read_definitions(
 /// What the notes on the names of the swatches [`Reader::palette_swatches`] kept go by.
 #[derive(Default)]
 struct PaletteNameNotes {
-    /// The names as [`obj::Names::paint`] gives them: the gradient and pattern swatches' own, and those
-    /// of the gradients that name a swatch.
-    keys: Vec<String>,
+    /// The names as [`obj::Names::paint`] gives them: the labels of the gradient and pattern swatches, and
+    /// the names of the gradients that name a swatch.
+    keys: Vec<(ReadAs, String)>,
     /// Whether a gradient that names a swatch has a shortened name.
     shortened_gradient: bool,
 }
@@ -763,7 +765,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         }
         paints.extend(paint_links(&swatch.paint));
     }
-    let keys: Vec<&str> = palette_names.keys.iter().map(String::as_str).collect();
+    let keys: Vec<(ReadAs, &str)> = palette_names.keys.iter().map(|(read_as, name)| (*read_as, name.as_str())).collect();
     absorb_used(names, &mut r, &used, &paints, &keys);
     if palette_names.shortened_gradient {
         names.note_shortened_paint();
@@ -1728,7 +1730,7 @@ impl<'a> Reader<'a> {
                         e.name = self.global_names.get(Global::Gradient, &g).to_string();
                         if let Some(notes) = name_notes.as_deref_mut() {
                             notes.shortened_gradient |= obj::paint_shown(&g).1;
-                            notes.keys.push(g);
+                            notes.keys.push((ReadAs::GRADIENT, g));
                         }
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
@@ -1755,8 +1757,10 @@ impl<'a> Reader<'a> {
                     (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
-            if label_of_paint && let Some(notes) = name_notes.as_deref_mut() {
-                notes.keys.push(e.read_as.unwrap_or_else(|| e.name.clone()));
+            if let Some(notes) = name_notes.as_deref_mut()
+                && let Some(label) = e.read_as.or_else(|| label_of_paint.then(|| e.name.clone()))
+            {
+                notes.keys.push((ReadAs::LABEL, label));
             }
             Some(Swatch { name: e.name, paint, global, spot })
         };

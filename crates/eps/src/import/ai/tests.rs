@@ -1287,7 +1287,7 @@ fn a_symbol_named_like_an_unused_gradient_leaves_no_name_note() {
     let long = "g".repeat(1025);
     let short = short_swatch_name(&long).unwrap();
     let accented = format!("\\351{}", "g".repeat(1024));
-    let read_as = obj::Names::default().paint_bytes(format!("é{}", "g".repeat(1024)).as_bytes());
+    let read_as = obj::Names::default().paint_bytes(format!("é{}", "g".repeat(1024)).as_bytes(), obj::ReadAs::GRADIENT);
     for (gradient, shown) in [("\\351Sky", "éSky"), ("\\351Sky\\n1", "éSky"), (long.as_str(), short.as_str()), (accented.as_str(), read_as.as_str())]
     {
         let def = GRADIENT_G.replace("(G)", &format!("({gradient})"));
@@ -1367,6 +1367,59 @@ fn a_pattern_named_like_an_unused_gradient_leaves_no_name_note() {
         assert!(matches!(&read.swatches[1].paint, Paint::Pattern { pattern, .. } if pattern == shown), "{shown}");
         let notes = names.notes();
         assert!(notes.is_empty(), "{shown}: {notes:?}");
+    }
+}
+
+/// The label of a swatch that isn't UTF-8 keeps its note where the swatch's gradient or pattern has the
+/// same name in UTF-8.
+#[test]
+fn a_swatch_label_like_its_paints_name_keeps_its_note() {
+    let shade = "Bb\n2 (éSky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n";
+    let dots = "(éSky) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    for paint in [shade, dots] {
+        for (label, noted) in [("(\\351Sky)\n", 1), ("(éSky)\n", 0), ("", 0)] {
+            let def = GRADIENT_G.replace("(G)", "(éSky)");
+            let data = stream(&format!("{def}%AI5_BeginPalette\n0 0 Pb\n{paint}{label}Pc\nPB\n%AI5_EndPalette\n"));
+            let page = [PatternDef::new("éSky", vec![])];
+            let mut names = obj::Names::default();
+            let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut names).expect("the palette");
+            assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["[None]", "éSky"]);
+            let notes = names.notes();
+            assert_eq!(notes.len(), noted, "{paint}{label}: {notes:?}");
+        }
+    }
+}
+
+/// A color or a page's pattern in use whose name is the one an unused gradient is shown by keeps no note
+/// on the gradient's name, neither that it was shortened nor that it isn't UTF-8.
+#[test]
+fn a_swatch_named_like_an_unused_gradient_leaves_no_name_note() {
+    let long = "g".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    for (gradient, shown) in [(long.as_str(), short.as_str()), ("\\351Sky", "éSky")] {
+        let def = GRADIENT_G.replace("(G)", &format!("({gradient})"));
+        let ink = format!("0 1 1 0 ({shown}) 0 x\n");
+
+        // The color of a symbol's art.
+        let art = format!("{ink}{}f\n", rect_path(-2.0, -2.0, 2.0, 2.0));
+        let data = stream(&format!("{def}{}", symbols(&symbol("Dot", &art, 5))));
+        let mut names = obj::Names::default();
+        let read = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).expect("the symbol");
+        assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [shown]);
+        let notes = names.notes();
+        assert!(notes.is_empty(), "a symbol's color: {notes:?}");
+
+        // A color swatch of the palette, and a swatch of the page's pattern.
+        let tile = format!("({shown}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Tile)\nPc\n");
+        for (swatch, name) in [(format!("{ink}({shown})\nPc\n"), shown), (tile, "Tile")] {
+            let data = stream(&format!("{def}%AI5_BeginPalette\n0 0 Pb\n{swatch}PB\n%AI5_EndPalette\n"));
+            let page = [PatternDef::new(shown, vec![])];
+            let mut names = obj::Names::default();
+            let read = super::palette(data.as_bytes(), &page, ColorMode::Rgb, &mut names).expect("the palette");
+            assert_eq!(read.swatches.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["[None]", name]);
+            let notes = names.notes();
+            assert!(notes.is_empty(), "the palette's {name}: {notes:?}");
+        }
     }
 }
 
