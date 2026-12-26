@@ -1609,6 +1609,56 @@ fn font_variation_settings_become_variable_font_settings() {
     }
 }
 
+/// `font-kerning: none` turns the font's pair kerning off, `auto` and `normal` inside it turn it on
+/// again, and it is inherited as CSS inherits it. As an attribute it does nothing, in browsers too:
+/// it is no presentation attribute.
+#[test]
+fn font_kerning_none_leaves_the_letters_at_their_own_widths() {
+    let open_text = |body: &str| only_text(&open(body)).clone();
+    let (own, kerned) = (r#"<text y="90" font-size="80" kerning="0">AVAX</text>"#, r#"<text y="90" font-size="80">AVAX</text>"#);
+    let (own, kerned) = (glyph_origins(&open_text(own)), glyph_origins(&open_text(kerned)));
+    assert!(own[1].x > kerned[1].x + 1.0, "the font kerns A and V: {own:?} {kerned:?}");
+    let inside = |css: &str| format!(r#"<text y="90" font-size="80" style="font-kerning:none"><tspan style="{css}">AVAX</tspan></text>"#);
+    for (body, expected) in [
+        (r#"<text y="90" font-size="80" style="font-kerning:none">AVAX</text>"#.to_string(), &own),
+        (r#"<style>g{font-kerning:NONE}</style><g><text y="90" font-size="80">AVAX</text></g>"#.to_string(), &own),
+        (inside("font-kerning:unset"), &own),
+        (inside("font-kerning:nonsense"), &own),
+        (inside("font:80px sans-serif;font-kerning:none"), &own),
+        (inside("font-kerning:auto"), &kerned),
+        (inside("font-kerning:normal"), &kerned),
+        (inside("font-kerning:initial"), &kerned),
+        (r#"<text y="90" font-size="80" font-kerning="none">AVAX</text>"#.to_string(), &kerned),
+    ] {
+        let got = glyph_origins(&open_text(&body));
+        assert!(got.len() == 4 && got.iter().zip(expected).all(|(a, b)| close(a.x, b.x, 1e-6)), "{body}: {got:?}, not {expected:?}");
+    }
+    // The `font` shorthand sets `font-kerning` back to `auto`.
+    let t = open_text(&inside("font:80px sans-serif"));
+    assert_eq!(t.runs[0].style.kerning, None);
+}
+
+/// A manually kerned letter saved as SVG opens with the next one where it was, and saving again
+/// writes the same file.
+#[test]
+fn manual_kerning_saved_as_svg_opens_in_place() {
+    for kerning in [-250.0, 0.0, 120.0] {
+        let st = CharStyle { size: 80.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 90.0), "A", CharStyle { kerning: Some(kerning), ..st.clone() });
+        t.runs.push(vectorcraft_doc::TextRun { text: "VAX".into(), style: st, inline: None });
+        let mut d = Document::new(400.0, 120.0);
+        let (layer, node) = (d.layers[0].id, Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+        d.insert(Some(layer), 0, node).unwrap();
+        let save = |d: &Document| vectorcraft_svg::export(d, &vectorcraft_svg::ExportOptions::default());
+        let saved = save(&d);
+        let back = import(&saved).unwrap();
+        let (was, is) = (glyph_origins(only_text(&d)), glyph_origins(only_text(&back)));
+        assert!(was.len() == is.len() && was.iter().zip(&is).all(|(a, b)| a.distance(*b) < 0.05), "{kerning}: {was:?} opened at {is:?}\n{saved}");
+        let again = save(&back);
+        assert_eq!(save(&import(&again).unwrap()), again, "{kerning}");
+    }
+}
+
 #[test]
 fn comment_markers_inside_css_strings_are_not_comments() {
     let d = open(r#"<style>text { font-family: "A/*B"; fill: red }</style><text y="10">x</text>"#);
@@ -1721,6 +1771,27 @@ fn white_space_handling() {
     let t = texts(&d);
     assert_eq!(t[0].plain_text(), "Hello big world");
     assert_eq!(t[1].plain_text(), " a  b ");
+}
+
+/// The nearest `white-space` or `xml:space` decides, and `white-space` where one element has both.
+#[test]
+fn css_white_space_decides_which_spaces_are_kept() {
+    let d = open(concat!(
+        "<style>.chart text { white-space: pre; }</style>",
+        "<g class=\"chart\"><text y=\"10\">Coef    Est  SE </text></g>",
+        "<text y=\"30\" style=\"white-space: pre;\">    return\n1</text>",
+        "<text y=\"50\"><tspan style=\"white-space:pre-wrap\">  a  b </tspan>  c  </text>",
+        "<text y=\"70\" xml:space=\"preserve\" style=\"white-space:normal\">  d  e  </text>",
+        "<g xml:space=\"preserve\"><text y=\"90\">  f  g</text></g>",
+        "<text y=\"110\" style=\"--spaces:pre;white-space:var(--spaces)\">  h  i</text>",
+        "<g style=\"white-space:pre\"><text y=\"130\" style=\"white-space:initial\">j  k</text></g>",
+        "<text y=\"150\" style=\"white-space:pre\">l  m<tspan style=\"white-space:initial\">n  o</tspan></text>",
+        "<text y=\"170\">p<tspan xml:space=\"preserve\" style=\"white-space:inherit\">q  r</tspan></text>",
+        "<text y=\"190\">s<tspan xml:space=\"preserve\" style=\"white-space:unset\">t  u</tspan></text>",
+        "<text y=\"210\">v<tspan xml:space=\"preserve\" style=\"white-space:var(--none)\">w  x</tspan></text>",
+    ));
+    let found: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(found, ["Coef    Est  SE ", "    return 1", "  a  b  c", "d e", "  f  g", "  h  i", "j k", "l  mn o", "pq r", "st u", "vw x"]);
 }
 
 #[test]

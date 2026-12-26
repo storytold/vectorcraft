@@ -425,6 +425,12 @@ pub struct SymbolBoxes<'a> {
     /// The boxes [`Self::inline_drawn`] has measured, by symbol name and the bits of the type's
     /// linear map.
     inline_drawn: RefCell<HashMap<Placing, Option<Rect>>>,
+    /// The most objects of nested symbol art [`Self::inline_drawn`] expands for one box:
+    /// [`MAX_INLINE_ART_WORK`].
+    inline_most: u64,
+    /// Whether type is measured with the strokes in its inline graphics: false in the boxes that
+    /// [`Self::inline_drawn`] measures the instances it did not expand with.
+    inline_strokes: bool,
     /// What [`Self::placed_resources`] gave last, with the [`crate::placed_document::reads_revision`]
     /// it was made at and whether [`crate::placed_document::BrushOwners`] was alive.
     placed_resources: RefCell<Option<PlacedResources>>,
@@ -616,15 +622,16 @@ impl KeptKey {
     }
 }
 
-/// Art boxes, nesting depths, outlined layers, the name index and the boxes of Repeats measured apart
-/// ([`SymbolBoxes::repeat_measured_apart`]) by boxes made by [`Document::kept_symbol_boxes`], kept for
-/// the next ones made for the same symbols.
+/// Art boxes, nesting depths, outlined layers, the boxes of inline graphics, the name index and the
+/// boxes of Repeats measured apart ([`SymbolBoxes::repeat_measured_apart`]) by boxes made by
+/// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
 struct Kept {
     key: KeptKey,
     names: Option<Arc<SymbolNames>>,
     measured: HashMap<String, Option<ArtBox>>,
     depths: HashMap<String, Option<usize>>,
     outlined_layers: HashMap<String, bool>,
+    inline_drawn: HashMap<Placing, Option<Rect>>,
     apart_repeats: HashMap<Vec<usize>, ApartRepeat>,
 }
 
@@ -690,8 +697,9 @@ impl Drop for KeptBoxes<'_> {
             }
         }
         measured.retain(|_, a| a.is_none_or(|a| !a.sliced && !a.estimated));
+        let inline_drawn = b.inline_drawn.take();
         let apart_repeats = b.apart_repeats.take();
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, apart_repeats };
+        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers, inline_drawn, apart_repeats };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -707,9 +715,17 @@ impl Drop for KeptBoxes<'_> {
                     for (name, o) in other.outlined_layers {
                         kept.outlined_layers.entry(name).or_insert(o);
                     }
+                    let room = MAX_MEASURED_PLACEMENTS.saturating_sub(kept.inline_drawn.len());
+                    for (placing, drawn) in other.inline_drawn.into_iter().take(room) {
+                        kept.inline_drawn.entry(placing).or_insert(drawn);
+                    }
                     for (sources, r) in other.apart_repeats {
                         kept.apart_repeats.entry(sources).or_insert(r);
                     }
+                }
+                // A full map takes no new measurements, so the next boxes start without it.
+                if kept.inline_drawn.len() >= MAX_MEASURED_PLACEMENTS {
+                    kept.inline_drawn = HashMap::new();
                 }
                 kept.apart_repeats.retain(|_, r| r.sources.iter().all(|n| n.strong_count() > 0));
                 if kept.apart_repeats.len() > KEPT_SOURCES {
@@ -779,6 +795,8 @@ impl Document {
             consulted: RefCell::default(),
             reads: Cell::default(),
             inline_drawn: RefCell::default(),
+            inline_most: MAX_INLINE_ART_WORK,
+            inline_strokes: true,
             placed_resources: RefCell::default(),
             pooled: None,
             pool: OnceCell::new(),
@@ -822,6 +840,7 @@ impl Document {
                         measured: e.measured.clone(),
                         depths: e.depths.clone(),
                         outlined_layers: e.outlined_layers.clone(),
+                        inline_drawn: e.inline_drawn.clone(),
                         apart_repeats: e.apart_repeats.clone(),
                     })
                 } else {
@@ -839,6 +858,7 @@ impl Document {
                 *boxes.measured.get_mut() = e.measured;
                 *boxes.depths.get_mut() = e.depths;
                 *boxes.outlined_layers.get_mut() = e.outlined_layers;
+                *boxes.inline_drawn.get_mut() = e.inline_drawn;
                 *boxes.apart_repeats.get_mut() = e.apart_repeats;
                 e.key
             }
@@ -1210,7 +1230,9 @@ impl<'a> SymbolBoxes<'a> {
     /// it to its natural size ([`Document::symbol_art_bounds`]), and the strokes draw at their own
     /// weight there, scaled by the type alone ([`crate::InlinePlacement`]). Graphics in vertical type
     /// are measured both upright and turned with a column. For type on a path, whose layout turns each
-    /// graphic by the path, this is an estimate that holds their corners at any angle.
+    /// graphic by the path, this is an estimate that holds their corners at any angle. Type that
+    /// Dynamic Text or Shrink Text to Fit scales is measured at the size it is drawn at
+    /// ([`crate::TextObject::fit_scale`]).
     pub fn inline_outset(&self, t: &crate::TextObject) -> f64 {
         self.inline_outset_in(t, Affine::IDENTITY)
     }
@@ -1219,11 +1241,15 @@ impl<'a> SymbolBoxes<'a> {
     /// past the box of the room measured in that frame.
     pub fn inline_outset_in(&self, t: &crate::TextObject, frame: Affine) -> f64 {
         use std::f64::consts::{FRAC_PI_2, SQRT_2};
+        if !self.inline_strokes {
+            return 0.0;
+        }
         let xf = frame * t.xf;
+        let fit = t.fit_scale();
         let past = t.runs.iter().filter_map(|r| {
             let graphic = r.inline.as_ref()?;
             let room = graphic.bounds?;
-            let size = Affine::scale(graphic.safe_scale() * r.style.size / room.height());
+            let size = Affine::scale(graphic.safe_scale() * r.style.size * fit / room.height());
             let past = |placed: Affine| self.inline_past(&graphic.symbol, room, placed);
             let mut outset = past(xf * size);
             if t.vertical {
@@ -1295,9 +1321,13 @@ impl<'a> SymbolBoxes<'a> {
             let [a, b, c, d] = linear;
             let mut placed = Node::clone(&self.drawn_art(name, art));
             self.doc.inline_placement(name, Affine::new([a, b, c, d, 0.0, 0.0])).place(&mut placed);
-            let mut work = MAX_INLINE_ART_WORK;
-            self.expand_instances(&mut placed, &mut work);
-            placed.visual(None)
+            let mut work = self.inline_most;
+            if self.expand_instances(&mut placed, &mut work) {
+                return placed.visual(None);
+            }
+            // New boxes, so that the measuring work these have left does not matter.
+            let boxes = SymbolBoxes { inline_strokes: false, ..self.unmeasured() };
+            placed.visual(Some(&boxes))
         });
         if self.inline_drawn.borrow().len() < MAX_MEASURED_PLACEMENTS {
             self.inline_drawn.borrow_mut().insert(key, drawn);
@@ -1307,11 +1337,13 @@ impl<'a> SymbolBoxes<'a> {
 
     /// Puts a group of the art they show in the place of the symbol instances in `n` at any depth, at
     /// most `work` objects of it, so that the art can be measured without these boxes. 9-slice guides
-    /// are not applied, and an instance that is a clipping path, which clips nothing, stays.
-    fn expand_instances(&self, n: &mut Node, work: &mut u64) {
+    /// are not applied, and an instance that is a clipping path, which clips nothing, stays. Returns
+    /// whether `work` was enough: false when it left an instance in place whose art has yet to be
+    /// measured.
+    fn expand_instances(&self, n: &mut Node, work: &mut u64) -> bool {
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
-            let Some(art) = self.depth(symbol).and(self.symbol_art(symbol)) else { return };
-            let Some(left) = work.checked_sub(placement_work(art, false, true, false)) else { return };
+            let Some(art) = self.depth(symbol).and(self.symbol_art(symbol)) else { return true };
+            let Some(left) = work.checked_sub(placement_work(art, false, true, false)) else { return false };
             *work = left;
             let art = crate::symbol_overrides::dynamic_art(art, n);
             let shown = transformed(&pruned_drawn_art(&art).unwrap_or(art), *xf);
@@ -1320,9 +1352,11 @@ impl<'a> SymbolBoxes<'a> {
             *n = group;
         }
         let clip = usize::from(n.clips());
+        let mut all = true;
         for c in n.children_mut().into_iter().flatten().skip(clip) {
-            self.expand_instances(Arc::make_mut(c), work);
+            all &= self.expand_instances(Arc::make_mut(c), work);
         }
+        all
     }
 
     /// Runs `measure`, and returns the names of the symbols whose art boxes it took from these
@@ -5482,6 +5516,85 @@ mod tests {
         assert!(got < 1e-6, "{got}");
     }
 
+    /// Dynamic Text and Shrink Text to Fit draw type at another size than the stored one, and its
+    /// inline graphics with it: they are measured as in type stored at the drawn size.
+    #[test]
+    fn inline_graphics_are_measured_at_the_fitted_size_of_their_type() {
+        use crate::{CharStyle, InlineArt, TextObject, TextRun};
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0], "Holder": [4.0, 4.0] }));
+        let square = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), 6.0);
+        symbol(&mut d, "Square", vec![square]);
+        let holder = instance(&mut d, "Square", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![holder]);
+        let line = shapes::line(Point::ZERO, Point::new(100.0, 0.0));
+        let boxes = d.symbol_boxes();
+        // The strokes in "Square" grow with the type and reach farthest in enlarged type. The
+        // instance in "Holder" keeps its stroke, which reaches farthest in shrunk type.
+        for (name, fit) in [("Square", 3.0), ("Holder", 0.5)] {
+            let bounds = d.symbol_art_bounds(name);
+            let stored_at = |fit: f64| {
+                let style = CharStyle { size: bounds.unwrap().height() * fit, ..Default::default() };
+                let mut t = TextObject::point(Point::ZERO, "", style.clone());
+                t.runs = vec![TextRun::inline(InlineArt { bounds, ..InlineArt::new(name) }, style)];
+                t.kind = crate::TextKind::OnPath { path: line.clone(), start: 0.0, end: None };
+                t.cached_bounds = Some(Rect::new(0.0, -10.0, 100.0, 0.0));
+                t
+            };
+            let (unfitted, want) = (boxes.inline_outset(&stored_at(1.0)), boxes.inline_outset(&stored_at(fit)));
+            assert!(want > unfitted + 0.1, "{name}: {want} past {unfitted}");
+            let mut fitted = stored_at(1.0);
+            fitted.cache_fit(fit);
+            let got = boxes.inline_outset(&fitted);
+            assert!((got - want).abs() < 1e-6, "{name} drawn at {fit} times its size: {got}, not {want}");
+            // A fit kept with other bounds is another layout's.
+            fitted.cached_bounds = Some(Rect::new(0.0, -20.0, 100.0, 0.0));
+            assert_eq!(boxes.inline_outset(&fitted), unfitted, "{name}");
+        }
+    }
+
+    /// Nested art too large to expand in an inline graphic counts with its strokes, as expanded art
+    /// does. The strokes in the inline graphics of the nested art's own type are left out either way.
+    #[test]
+    fn nested_art_too_large_to_expand_in_an_inline_graphic_counts_with_its_strokes() {
+        use crate::{CharStyle, InlineArt, TextObject, TextRun};
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0], "Holder": [4.0, 4.0] }));
+        let showing = |name: &str, bounds: Rect| {
+            let style = CharStyle { size: bounds.height(), ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "", style.clone());
+            t.runs = vec![TextRun::inline(InlineArt { bounds: Some(bounds), ..InlineArt::new(name) }, style)];
+            t
+        };
+        let square = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), 6.0);
+        symbol(&mut d, "Square", vec![square]);
+        let holder = instance(&mut d, "Square", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![holder]);
+        let letter = showing("Square", d.symbol_art_bounds("Square").unwrap());
+        let letter = Node::new(d.alloc_id(), NodeKind::Text(Box::new(letter)));
+        symbol(&mut d, "Letter", vec![letter]);
+        let card = instance(&mut d, "Letter", Affine::IDENTITY);
+        symbol(&mut d, "Card", vec![card]);
+        let unexpanded = SymbolBoxes { inline_most: 0, ..d.symbol_boxes() };
+        // The room of "Card" is smaller than its type, so that something reaches past it.
+        for (name, room) in [("Holder", d.symbol_art_bounds("Holder").unwrap()), ("Card", Rect::new(-1.0, -1.0, 1.0, 1.0))] {
+            let t = showing(name, room);
+            let want = d.symbol_boxes().inline_outset(&t);
+            assert!(want > 1.0, "{name}: {want}");
+            let got = unexpanded.inline_outset(&t);
+            assert!((got - want).abs() < 1e-6, "{name}: {got}, expanded {want}");
+        }
+        // A turned disk without strokes stays in its room.
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let disk = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), look);
+        symbol(&mut d, "Disk", vec![disk]);
+        let turned = instance(&mut d, "Disk", Affine::rotate(std::f64::consts::FRAC_PI_4));
+        symbol(&mut d, "Turned", vec![turned]);
+        let t = showing("Turned", d.symbol_art_bounds("Turned").unwrap());
+        let got = SymbolBoxes { inline_most: 0, ..d.symbol_boxes() }.inline_outset(&t);
+        assert!(got < 1e-6, "{got}");
+    }
+
     /// An envelope bends the letters of its type and leaves the inline graphics out, so their strokes
     /// add nothing to its box.
     #[test]
@@ -5555,6 +5668,38 @@ mod tests {
 
         d.setup.dont_fill_open_paths = true;
         assert!(!key.is_of(&d, inputs), "the open fill setting changed");
+    }
+
+    /// The art of an inline graphic can take long to measure, so hit tests measure it at one size
+    /// once, and again after a symbol's art changes.
+    #[test]
+    fn measured_inline_graphics_are_kept_until_the_symbols_change() {
+        use crate::{CharStyle, InlineArt, TextObject, TextRun};
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0] }));
+        let square = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), 6.0);
+        symbol(&mut d, "Square", vec![square]);
+        let style = CharStyle { size: 52.0, ..Default::default() };
+        let mut t = TextObject::point(Point::ZERO, "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt { bounds: d.symbol_art_bounds("Square"), ..InlineArt::new("Square") }, style)];
+        KEPT.with_borrow_mut(Vec::clear);
+        let outset = d.kept_symbol_boxes().inline_outset(&t);
+        assert!((outset - 24.0).abs() < 1e-6, "{outset}");
+        let next = d.kept_symbol_boxes();
+        assert_eq!(next.inline_drawn.borrow().len(), 1, "the next boxes start with the measurement");
+        assert_eq!(next.inline_outset(&t), outset);
+        // Full boxes would take no other size, so the next ones start empty.
+        for i in 0..MAX_MEASURED_PLACEMENTS {
+            next.inline_drawn.borrow_mut().insert((format!("Other {i}"), [0; 4]), None);
+        }
+        drop(next);
+        let after_full = d.kept_symbol_boxes();
+        assert!(after_full.inline_drawn.borrow().is_empty(), "a full map is not kept");
+        assert_eq!(after_full.inline_outset(&t), outset);
+        drop(after_full);
+        // Without its stroke, the art stays in its room.
+        d.symbols[0].art = Arc::new(rect(&mut d, Rect::new(-1.0, -1.0, 1.0, 1.0), 0.0));
+        assert_eq!(d.kept_symbol_boxes().inline_outset(&t), 0.0);
     }
 
     #[test]
