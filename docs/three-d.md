@@ -44,8 +44,12 @@ pages describe it.
 - The object types **Plane**, **Extrude**, **Revolve** and **Inflate** sit at the top. A type applies its effect
   to each selected object that has no 3D effect (Plane is Rotate, Extrude is Extrude & Bevel), and changes the
   3D effect of each other selected object in place (`effect.setParams` with `threeDType`): the settings both
-  effects take keep their values, and the rest start at the new effect's defaults. One click is one undo step,
-  and an object whose effect already has the type does not change.
+  effects take keep their values, and the rest start at the new effect's defaults, unless the panel remembers
+  that object's own earlier settings for the new type. Switching away keeps each converted object's settings
+  for the type it leaves (keyed by document, object and effect), and switching back seeds them again, but only
+  the settings the type left does not take: shared settings such as rotation stay as the conversion left them,
+  and lights and mapped graphics stay with the conversion. The memory lasts while the document is open. One
+  click is one undo step, and an object whose effect already has the type does not change.
 - **Render Settings › Wireframe**, under the object types, draws each selected 3D object as the edges of its
   faces instead of its shaded surface, as the public
   [Render 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/render-3d-vector-artwork.html)
