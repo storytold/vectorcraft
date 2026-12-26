@@ -1348,7 +1348,7 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 }
                 children.push(Arc::new(art));
             } else {
-                let flat = Appearance { items: vec![item.clone()], ..Default::default() };
+                let flat = Appearance { items: vec![own.flat_item(item)], ..Default::default() };
                 children.push(Arc::new(crate::group::shape_node(n.id, own.shape.path.clone(), rule, flat)));
             }
         }

@@ -255,7 +255,26 @@ impl Own<'_> {
     /// effects of `before`. `source` is the item of the object that `item` copies. The copies of a
     /// Transform effect are one outline.
     pub(crate) fn item(&self, item: &AppearanceItem, source: &AppearanceItem, before: &[Effect]) -> Option<Profile> {
-        let mut shapes = vec![Profile {
+        let mut shapes = vec![self.painted(item)];
+        reshape(before, &mut shapes, &self.ctx.item(source), Room { most: 0, drawn: Drawn::Every });
+        pin_frames(&mut shapes);
+        shapes.pop()
+    }
+
+    /// `item`, one of [`Self::shape`]'s fills and strokes without a 3D effect, as it paints the outline
+    /// beside the solids of the others. The outline does not give the box that a gradient on type fits
+    /// ([`Profile::fit`]), so one without a place is placed on it, as on type without a 3D effect.
+    pub(crate) fn flat_item(&self, item: &AppearanceItem) -> AppearanceItem {
+        let mut ap = Appearance { items: vec![item.clone()], ..Default::default() };
+        if let Some(fit) = self.shape.fit.filter(|_| self.shape.fits_type()) {
+            ap.pin_gradients(fit);
+        }
+        ap.items.pop().unwrap_or_else(|| item.clone())
+    }
+
+    /// The shape painted with `item` alone.
+    fn painted(&self, item: &AppearanceItem) -> Profile {
+        Profile {
             adrift: self.shape.adrift,
             one_color: self.shape.one_color,
             fit: self.shape.fit,
@@ -265,10 +284,7 @@ impl Own<'_> {
             is_type: self.shape.is_type,
             whole: self.shape.whole.clone(),
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
-        }];
-        reshape(before, &mut shapes, &self.ctx.item(source), Room { most: 0, drawn: Drawn::Every });
-        pin_frames(&mut shapes);
-        shapes.pop()
+        }
     }
 }
 
@@ -391,12 +407,18 @@ pub(super) fn reshape(fx: &[Effect], shapes: &mut Vec<Profile>, ctx: &GeomContex
 /// mesh has them. Those of copies in one outline fit each face, unless an effect moved the type
 /// before.
 pub(super) fn pin_frames(shapes: &mut [Profile]) {
-    for s in shapes.iter_mut().filter(|s| (s.frame.is_some() || s.is_type) && s.reshaped && (s.moved || !s.adrift.gradients)) {
+    for s in shapes.iter_mut().filter(|s| s.reshaped && s.fits_type()) {
         s.pin(s.fit);
     }
 }
 
 impl Profile {
+    /// Do its gradients without a place fit the box of type ([`Self::fit`])? Not those of copies in one
+    /// outline, unless an effect moved the type before.
+    fn fits_type(&self) -> bool {
+        (self.frame.is_some() || self.is_type) && (self.moved || !self.adrift.gradients)
+    }
+
     /// The paints that its meshes show in one color: those the geometry effects left [`Adrift`], and
     /// those that had no place already when a clipping path cut the shape ([`Self::one_color`]).
     pub(crate) fn in_one_color(&self) -> Adrift {

@@ -910,6 +910,44 @@ fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
     }
 }
 
+/// The gradient of a fill of type that has no 3D effect lies beside the solid of another fill where it
+/// lies on the type without that fill, fitted to the layout and not to the outlines.
+#[test]
+fn a_flat_gradient_beside_a_solid_of_type_lies_as_on_flat_type() {
+    let text = vectorcraft_doc::TextObject { kind: vectorcraft_doc::TextKind::Point, ..area_type() };
+    let gradients = |art: &Node| {
+        let Paint::Gradient(own) = red_to_blue() else { panic!("a gradient") };
+        let mut out = vec![];
+        art.walk(&mut |c| {
+            for item in &c.appearance.items {
+                if let Paint::Gradient(g) = item.paint()
+                    && g.gradient.stops == own.gradient.stops
+                {
+                    out.push(g.geom);
+                }
+            }
+        });
+        out
+    };
+    let moves = [vec![], vec![("distort.transform", json!({"moveH": 50.0}))], vec![("path.offsetPath", json!({"offset": 10.0}))]];
+    for (effects, id) in moves.iter().flat_map(|effects| [EXTRUDE, crate::REVOLVE].map(|id| (effects, id))) {
+        let mut plain = Node::new(NodeId(41), NodeKind::Text(Box::new(text.clone())));
+        plain.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+        let plain = effects.iter().fold(plain, |n, (id, params)| with(n, id, params.clone()));
+        let flat = if effects.is_empty() { crate::outline_text(&plain) } else { crate::reshape::reshape(None, &plain, None) };
+        let [Some(want)] = gradients(&flat.unwrap())[..] else { panic!("one placed gradient on flat type, {effects:?}") };
+
+        let mut lifted = FillLayer::new(Paint::solid(Color::BLACK));
+        lifted.effects.push(crate::new_effect(id, &json!({})).unwrap());
+        let mut n = plain;
+        n.appearance.items.push(AppearanceItem::Fill(lifted));
+        let made = gradients(&art(&Document::new(100.0, 100.0), &n, id).unwrap());
+        let [got] = made[..] else { panic!("{id} {effects:?}: {made:?}") };
+        let near = got.is_some_and(|got| got.start.distance(want.start) < 0.01 && got.end.distance(want.end) < 0.01);
+        assert!(near, "{id} {effects:?}: {got:?}, not {want:?}");
+    }
+}
+
 /// The group Warp reshapes the fitted frame left by the type's Offset Path.
 #[test]
 fn a_group_warp_refits_the_gradient_of_an_offset_type_frame() {

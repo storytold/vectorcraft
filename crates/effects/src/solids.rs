@@ -3127,7 +3127,7 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
                 }));
                 children.extend(surfaces.into_iter().map(with_later));
             } else {
-                let flat = Appearance { items: vec![item.clone()], ..Default::default() };
+                let flat = Appearance { items: vec![own_art.flat_item(item)], ..Default::default() };
                 children.push(Arc::new(crate::group::shape_node(n.id, own_art.shape.path.clone(), rule, flat)));
             }
         }
