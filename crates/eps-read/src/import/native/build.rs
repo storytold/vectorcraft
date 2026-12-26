@@ -1990,8 +1990,10 @@ fn reaches_frame(shape: &vectorcraft_doc::WrapShape, text: &vectorcraft_doc::Tex
     shape.wrap.invert || shape.path.bounds().is_some_and(|b| b.inflate(reach, reach).overlaps(lines))
 }
 
-/// The largest rise from any baseline to the top of its line or a later line in the threaded
-/// stories, laid out as point type to include lines that don't fit in their frames.
+/// The most that a line of the threaded stories can rise above the top of its frame, wherever the
+/// lines break: the tallest line's ascent, and how far negative space between paragraphs moves the
+/// baseline up when each paragraph is one line with the story's smallest leading. The ascents are
+/// those of the type laid out as point type, which has the lines that don't fit in the frames.
 fn largest_rise(doc: &Document, frames: &BTreeSet<NodeId>) -> f64 {
     let mut rise: f64 = 0.0;
     doc.walk(|n| {
@@ -2000,10 +2002,16 @@ fn largest_rise(doc: &Document, frames: &BTreeSet<NodeId>) -> f64 {
         {
             let point = vectorcraft_doc::TextObject { kind: vectorcraft_doc::TextKind::Point, ..vectorcraft_doc::TextObject::clone(text) };
             let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &point).lines;
-            let mut max_baseline = f64::NEG_INFINITY;
-            for line in lines {
-                max_baseline = max_baseline.max(line.baseline);
-                rise = rise.max(max_baseline - line.baseline + line.ascent);
+            let ascent = lines.iter().map(|line| line.ascent).fold(0.0, f64::max);
+            let auto = text.para_styles().map(|p| p.justification.auto_leading / 100.0).fold(1.2, f64::min);
+            let leadings = text.runs.iter().map(|run| run.style.leading.unwrap_or(run.style.size * auto));
+            let leading = leadings.fold(f64::INFINITY, f64::min).max(0.0);
+            let mut up: f64 = 0.0;
+            rise = rise.max(ascent);
+            for i in 1..text.paragraph_count() {
+                let space = text.para_at(i - 1).space_after + text.para_at(i).space_before;
+                up = (up - space - leading).max(0.0);
+                rise = rise.max(ascent + up);
             }
         }
     });
@@ -5677,6 +5685,22 @@ mod candidate_tests {
         let mut spaced = first("Wrapped\nit");
         spaced.para.space_after = -50.0;
         assert_eq!(replaced(Some((0, far(), Some(spaced))), 0, |_| {}), refused, "negative paragraph spacing brings type within reach");
+        // The second paragraph's first line has 1-point leading where the paragraph wraps. On one
+        // line with the last character it has 100-point leading.
+        let mut mixed = first("Wrapped\n");
+        mixed.para.space_after = -50.0;
+        for (text, leading) in [("it is as if we go on ", 1.0), ("i", 100.0)] {
+            mixed.runs.push(vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle { leading: Some(leading), ..Default::default() }));
+        }
+        assert_eq!(replaced(Some((0, far(), Some(mixed))), 0, |_| {}), refused, "a first line above the last character's leading");
+        // Space before the first paragraph isn't used, the space on both sides of a break adds up, and
+        // negative space smaller than the leading moves no line up.
+        let many = "it\n".repeat(30);
+        for (text, before, after) in [("Wrapped", -50.0, 0.0), ("Wrapped\nit", 50.0, -50.0), (many.as_str(), 0.0, -2.0)] {
+            let mut down = first(text);
+            (down.para.space_before, down.para.space_after) = (before, after);
+            assert_eq!(replaced(Some((0, far(), Some(down))), 0, |_| {}), Ok(false), "paragraphs that only go down: {text:?}");
+        }
         assert_eq!(replaced(None, 1, |_| {}), Ok(false), "type that goes with the group");
         // 250 copies of the wrap object's 10,000 anchors are more than `MAX_WRAP_WORK`.
         assert_eq!(replaced(None, 250, |_| {}), Ok(false), "type that goes with the group isn't counted as wrapped");
