@@ -327,13 +327,18 @@ fn package_now(
     asking: io::ReplaceAsk,
 ) -> Result<Value, String> {
     // A Save As it waited for gave the document another file, which the package is named and checked by.
-    let now = prepare(app, &job)?;
-    let task = task.unwrap_or_else(|| now.clone());
-    if !Arc::ptr_eq(&task, &now) {
-        let named = now.lock().unwrap_or_else(PoisonError::into_inner).package.take();
+    let task = if let Some(task) = task {
+        require_package_document(app, job.document)?;
         let mut work = task.lock().unwrap_or_else(PoisonError::into_inner);
-        work.package = named.zip(work.package.take()).map(|(named, earlier)| named.holding(earlier));
-    }
+        if let Some(package) = work.package.take() {
+            work.package =
+                Some(package.refresh(&mut app.session, &job.params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?);
+        }
+        drop(work);
+        task
+    } else {
+        prepare(app, &job)?
+    };
     write_after(app, job, task, saving, asking)
 }
 

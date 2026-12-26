@@ -1606,6 +1606,39 @@ fn a_package_behind_an_earlier_save_holds_the_document_as_it_was() {
     assert_eq!(vectorcraft_format::load(packaged).unwrap().node_count(), nodes, "{}", app.ui.status);
 }
 
+/// A script linked outside the automation roots after OK is not in the package that waits for its save, so it does not
+/// keep that package from being written.
+#[test]
+fn a_package_waiting_for_its_save_checks_the_artwork_at_ok() {
+    let (dir, elsewhere) = (Folder::new("waiting-artwork"), Folder::new("waiting-artwork-elsewhere"));
+    let mut app = saved(&dir);
+    let (finish, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let source = dir.path("card.vectorcraft");
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        if p == source {
+            wait.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    let out = dir.path("out");
+    let roots = AutomationRoots::new(&[dir.0.as_path()], &[dir.0.as_path()]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || package_over_a_changed_file(&mut app, &dir, &out));
+    let nodes = app.session.active().unwrap().doc.node_count();
+    answer_changed_file(&mut app, Some("proceed"));
+    assert!(!app.background.jobs.is_empty(), "the save is in progress");
+
+    let script = elsewhere.path("menu.js");
+    std::fs::write(&script, b"").unwrap();
+    app.run("svgInteractivity.addFile", json!({ "file": script })).unwrap();
+    finish.send(()).unwrap();
+    background::wait_all(&mut app);
+    let bytes = std::fs::read(dir.path("out/card Folder/card.vectorcraft")).unwrap_or_else(|e| panic!("{e}: {}", app.ui.status));
+    let doc = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(doc.node_count(), nodes);
+    assert!(doc.svg_scripts.is_empty());
+}
+
 /// The recorded files of the package `card Folder` in `out`, by name.
 fn packaged_files(files: &Files, out: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
     let root = std::path::Path::new(out).join("card Folder");
