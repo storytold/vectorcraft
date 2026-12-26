@@ -2634,7 +2634,7 @@ fn surfaces_with(
             let surfaces = vectorcraft_three_d::extrude_surfaces(area, *rule, bounds, options).unwrap_or_default();
             let first = surfaces_before;
             surfaces_before += surfaces.len();
-            SolidLayout { first, surfaces, ends: Some(SolidEnds::Extrude(bounds, options, view_options(&p))) }
+            SolidLayout { first, surfaces, ends: Some(SolidEnds::Extrude(Box::new((bounds, options, view_options(&p))))) }
         });
         match f {
             Ok(Some((f, _))) if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(&f, paint_ref(item), colored), paint_ref(item)) => {
@@ -3741,7 +3741,7 @@ pub(crate) fn split_mapped(
         .enumerate()
         .filter(|(k, _)| mapped(*k))
         .filter_map(|(k, s)| {
-            let (SurfaceKind::End(face), Some(ends)) = (s.kind, layout.ends) else { return None };
+            let (SurfaceKind::End(face), Some(ends)) = (s.kind, &layout.ends) else { return None };
             Some((k, ends.mesh_face(face)?))
         })
         .collect();
@@ -3916,7 +3916,7 @@ fn meshes_for(
             let surfaces = numbered.get_mut(k).map(std::mem::take).unwrap_or_default();
             let first = surfaces_before;
             surfaces_before += surfaces.len();
-            Box::new(SolidLayout { first, surfaces, ends: Some(SolidEnds::Extrude(bounds, extrude, view)) })
+            Box::new(SolidLayout { first, surfaces, ends: Some(SolidEnds::Extrude(Box::new((bounds, extrude, view)))) })
         });
         let Some(shape) = shapes.get(*member) else { continue };
         #[cfg(test)]

@@ -236,12 +236,11 @@ pub(crate) struct SolidLayout {
 }
 
 /// How a solid with planar ends was built, which places the points of its ends' own planes.
-#[derive(Clone, Copy)]
 pub(crate) enum SolidEnds {
     /// The caps of Extrude & Bevel: the bounds, options and view.
-    Extrude(Rect, Extrude, View),
+    Extrude(Box<(Rect, Extrude, View)>),
     /// The cut faces of Revolve's partial sweep: the bounds and options.
-    Revolve(Rect, Revolve),
+    Revolve(Box<(Rect, Revolve)>),
 }
 
 impl SolidEnds {
@@ -249,17 +248,29 @@ impl SolidEnds {
     /// from the viewer: Revolve draws its faces whichever way they are turned, and that one shows its
     /// inside.
     pub(crate) fn face_map(&self, end: PlanarFace) -> Option<FaceMap> {
-        match *self {
-            Self::Extrude(bounds, options, view) => vectorcraft_three_d::extrude_face_map(bounds, options, view, end),
-            Self::Revolve(bounds, options) => vectorcraft_three_d::revolve_face_map(bounds, options, end).filter(|map| map.visible),
+        match self {
+            Self::Extrude(built) => {
+                let (bounds, options, view) = **built;
+                vectorcraft_three_d::extrude_face_map(bounds, options, view, end)
+            }
+            Self::Revolve(built) => {
+                let (bounds, options) = **built;
+                vectorcraft_three_d::revolve_face_map(bounds, options, end).filter(|map| map.visible)
+            }
         }
     }
 
     /// `end` in the solid's mesh.
     pub(crate) fn mesh_face(&self, end: PlanarFace) -> Option<MeshFace> {
-        match *self {
-            Self::Extrude(bounds, options, view) => vectorcraft_three_d::extrude_mesh_face(bounds, options, view, end),
-            Self::Revolve(bounds, options) => vectorcraft_three_d::revolve_mesh_face(bounds, options, end),
+        match self {
+            Self::Extrude(built) => {
+                let (bounds, options, view) = **built;
+                vectorcraft_three_d::extrude_mesh_face(bounds, options, view, end)
+            }
+            Self::Revolve(built) => {
+                let (bounds, options) = **built;
+                vectorcraft_three_d::revolve_mesh_face(bounds, options, end)
+            }
         }
     }
 }
@@ -343,7 +354,7 @@ impl<'a> MapArt<'a> {
                 let art = match ends.entry(local) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
-                        let Some(map) = layout.ends.and_then(|ends| ends.face_map(end)) else { continue };
+                        let Some(map) = layout.ends.as_ref().and_then(|ends| ends.face_map(end)) else { continue };
                         e.insert(self.end_art(id, m, (end, &map), center, &recolor, MAX_ELEMENTS.saturating_sub(budget.elements))?)
                     }
                 };

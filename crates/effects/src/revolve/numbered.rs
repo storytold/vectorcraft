@@ -64,7 +64,7 @@ fn run_layouts(shapes: &[Profile], b: Rect, options: Revolve) -> Option<Vec<Soli
         if next > MAX_RUN_SURFACES {
             return None;
         }
-        out.push(SolidLayout { first, surfaces, ends: Some(SolidEnds::Revolve(b, options)) });
+        out.push(SolidLayout { first, surfaces, ends: Some(SolidEnds::Revolve(Box::new((b, options)))) });
         first = next;
     }
     Some(out)
@@ -77,7 +77,7 @@ pub(crate) fn seen_edges(layout: &SolidLayout, facets: &[Facet]) -> Vec<(bool, V
     let mut out: Vec<(bool, Vec<[Point; 2]>)> = vec![(false, vec![]); layout.surfaces.len()];
     for (surface, (visible, edges)) in layout.surfaces.iter().zip(out.iter_mut()) {
         let SurfaceKind::End(end) = surface.kind else { continue };
-        if layout.ends.and_then(|ends| ends.face_map(end)).is_none() {
+        if layout.ends.as_ref().and_then(|ends| ends.face_map(end)).is_none() {
             continue;
         }
         // The path of a cut face has straight edges and holds its holes, which its contours leave out.
