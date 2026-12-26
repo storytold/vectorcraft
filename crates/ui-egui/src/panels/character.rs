@@ -1520,13 +1520,15 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     let mut answers = picked_keys(params, &PASTE_ANSWERS);
     // Profiles that changed since the question are asked about again (with Ask When Pasting on), and then the swatches,
     // whose colors they convert.
-    if let Some(asked) = params["asked"]["mismatches"].as_array()
-        && crate::dialogs::profile_mismatch::paste_changed(app, TYPE_PASTE, params, asked)
-    {
-        if params["asked"]["swatchConflictGiven"] != json!(true) {
+    // Ask When Pasting may have been turned on since, too.
+    if let Some(asked) = params["asked"]["mismatches"].as_array() {
+        let ask = vectorcraft_color::cms::working_settings().ask_mismatch_paste;
+        let changed = crate::dialogs::profile_mismatch::paste_changed(app, TYPE_PASTE, params, asked);
+        let unasked = ask && !asked.is_empty() && answers.get("profileMismatch").is_none_or(Value::is_null);
+        if (changed || unasked) && params["asked"]["swatchConflictGiven"] != json!(true) {
             answers.remove("swatchConflict");
         }
-        if vectorcraft_color::cms::working_settings().ask_mismatch_paste {
+        if changed && ask {
             answers.remove("profileMismatch");
         }
     }
