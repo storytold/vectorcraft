@@ -494,6 +494,22 @@ impl Warper<'_> {
         Self { plane: None, member_mask_plane: self.plane, shown: None, ..*self }
     }
 
+    /// This warper for art that its hooks skip ([`Hooks::skips`]). A hidden contour retains its effects,
+    /// and a hidden clipping path still bakes its geometry effects. The art in a hidden clipping path that
+    /// cannot clip stays unevaluated, as in a visible one.
+    fn for_hidden_art(&self) -> Self {
+        let clipping = self.hooks.clipping;
+        let hooks = Hooks {
+            appearance: self.hooks.appearance.filter(|_| clipping),
+            type_appearance: None,
+            painted_hooks: None,
+            visible_appearance_only: clipping,
+            geometry_only: true,
+            ..self.hooks
+        };
+        Self { hooks, ..*self }
+    }
+
     /// Does the clipping path of clip group `n` draw a stroke or pattern fill that bends with the
     /// art? In a clipping path, `n` gives only its region and paints nothing.
     fn clip_paint_bends(&self, n: &Node) -> bool {
@@ -859,25 +875,8 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // This goes by the address of `n`, so it takes the object that is expanded below.
     let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);
-    // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
-    // The art in a hidden clipping path that cannot clip stays unevaluated, as in a visible one.
-    let hidden;
-    let w = if w.hooks.skips(n) {
-        hidden = Warper {
-            hooks: Hooks {
-                appearance: w.hooks.appearance.filter(|_| w.hooks.clipping),
-                type_appearance: None,
-                painted_hooks: None,
-                visible_appearance_only: w.hooks.clipping,
-                geometry_only: true,
-                ..w.hooks
-            },
-            ..*w
-        };
-        &hidden
-    } else {
-        w
-    };
+    let hidden = w.hooks.skips(n).then(|| w.for_hidden_art());
+    let w = hidden.as_ref().unwrap_or(w);
     // Before the hooks below bake the effects of a group that holds placed documents.
     let framed = if w.hooks.frame_placed { n.with_framed_placed_art() } else { None };
     let n = framed.as_ref().unwrap_or(n);
