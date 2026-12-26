@@ -2900,6 +2900,98 @@ fn layers_keep_their_state_colour_lineweight_and_linetype() {
     assert_eq!(merged.layers[0].children().unwrap().len(), 4);
 }
 
+/// A LAYER table: each layer's name, flags (1 frozen, 4 locked), colour (negative: off) and
+/// whether it plots.
+fn layer_table(layers: &[(&'static str, &'static str, &'static str, bool)]) -> Vec<(i32, &'static str)> {
+    let mut t = vec![(0, "TABLE"), (2, "LAYER")];
+    for &(name, flags, color, plot) in layers {
+        t.extend([(0, "LAYER"), (2, name), (70, flags), (62, color), (290, if plot { "1" } else { "0" })]);
+    }
+    t.push((0, "ENDTAB"));
+    t
+}
+
+/// A line from the origin to (`x`, `y`) on `layer`.
+fn line_on(layer: &'static str, x: &'static str, y: &'static str) -> [(i32, &'static str); 6] {
+    [(0, "LINE"), (8, layer), (10, "0"), (20, "0"), (11, x), (21, y)]
+}
+
+fn merged() -> ImportOptions {
+    ImportOptions { merge_layers: true, ..points() }
+}
+
+/// Whether layer `l` prints.
+fn prints(l: &Node) -> bool {
+    matches!(l.kind, NodeKind::Layer { printable: true, .. })
+}
+
+/// Part of the warning that art on layers that do not plot is merged with art that does.
+const PLOT_LOST: &str = "loses that setting";
+
+#[test]
+fn merged_layers_keep_hidden_and_locked_art_hidden_and_locked() {
+    let tables = layer_table(&[("Off", "0", "-3", true), ("Frozen", "1", "2", true), ("Locked", "4", "1", true)]);
+    let blocks = [(0, "BLOCK"), (2, "Mark"), (10, "0"), (20, "0"), (0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "5"), (21, "5"), (0, "ENDBLK")];
+    let mut e = [line_on("Off", "300", "200"), line_on("frozen", "20", "0"), line_on("Locked", "30", "0"), line_on("Unlisted", "40", "10")].concat();
+    e.extend([(0, "INSERT"), (8, "Off"), (2, "Mark"), (10, "0"), (20, "0")]);
+    let bytes = drawing(&[], &tables, &blocks, &e);
+    let r = open(&bytes, &merged());
+    let [layer] = &r.document.layers[..] else { panic!("{} layers", r.document.layers.len()) };
+    assert!(layer.visible && !layer.locked && prints(layer), "the merged layer itself is shown, unlocked and prints");
+    let states: Vec<(bool, bool)> = layer.children().unwrap().iter().map(|n| (n.visible, n.locked)).collect();
+    // In drawing order: off, frozen, locked, a layer the table doesn't list, and an insert on Off.
+    assert_eq!(states, [(false, false), (false, false), (true, true), (true, false), (false, false)]);
+    assert!(!r.warnings.iter().any(|w| w.contains(PLOT_LOST)), "{:?}", r.warnings);
+    // The artboard takes in hidden art, merged or not.
+    let apart = open(&bytes, &points()).document;
+    assert_eq!(r.document.artboards[0].rect, apart.artboards[0].rect);
+}
+
+#[test]
+fn a_merged_layer_prints_when_some_of_its_art_does() {
+    let tables = layer_table(&[("Plots", "0", "1", true), ("Notes", "0", "2", false), ("OffNotes", "0", "-2", false), ("OffPlots", "0", "-1", true)]);
+    let import = |layers: &[&'static str]| {
+        let e: Vec<(i32, &str)> = layers.iter().flat_map(|&l| line_on(l, "50", "20")).collect();
+        let r = open(&drawing(&[], &tables, &[], &e), &merged());
+        (prints(&r.document.layers[0]), r.warnings.iter().any(|w| w.contains(PLOT_LOST)))
+    };
+    assert_eq!(import(&["Notes", "OffNotes"]), (false, false), "none of the art plots");
+    assert_eq!(import(&["Plots", "Notes"]), (true, true), "art that does not plot loses that");
+    assert_eq!(import(&["Plots", "OffNotes"]), (true, false), "the art that does not plot is hidden");
+    assert_eq!(import(&["OffPlots", "Notes"]), (true, true), "hidden art on a layer that plots counts too");
+}
+
+#[test]
+fn merged_block_art_takes_the_states_of_its_inserts_layer() {
+    let tables = layer_table(&[("Plots", "0", "1", true), ("Notes", "0", "2", false), ("Off", "0", "-3", true)]);
+    let mut blocks = vec![];
+    for (name, layer) in [("Note", "Notes"), ("Part", "Plots"), ("*U1", "Plots")] {
+        blocks.extend([(0, "BLOCK"), (2, name), (10, "0"), (20, "0")]);
+        blocks.extend(line_on(layer, "50", "20"));
+        if name == "*U1" {
+            blocks.extend(line_on("Off", "90", "20"));
+        }
+        blocks.push((0, "ENDBLK"));
+    }
+    // Blocks inserted at the origin, each on a layer.
+    let import = |inserts: &[(&'static str, &'static str)]| {
+        let e: Vec<(i32, &str)> = inserts.iter().flat_map(|&(block, layer)| [(0, "INSERT"), (8, layer), (2, block), (10, "0"), (20, "0")]).collect();
+        open(&drawing(&[], &tables, &blocks, &e), &merged())
+    };
+    let printing = |inserts: &[(&'static str, &'static str)]| {
+        let r = import(inserts);
+        (prints(&r.document.layers[0]), r.warnings.iter().any(|w| w.contains(PLOT_LOST)))
+    };
+    // The layer of the insert decides the printing and the warning, not that of the block's art.
+    assert_eq!(printing(&[("Note", "Plots")]), (true, false), "the insert plots");
+    assert_eq!(printing(&[("Part", "Notes")]), (false, false), "the insert does not plot");
+    assert_eq!(printing(&[("Part", "Notes"), ("Note", "Plots")]), (true, true), "one insert plots");
+    // Art on a hidden layer inside a block is left out: only the line 50 wide is there, shown.
+    let r = import(&[("*U1", "Plots")]);
+    let art: Vec<(bool, f64)> = leaves(&r.document).iter().map(|n| (n.visible, bounds(n).width().round())).collect();
+    assert_eq!(art, [(true, 50.0)]);
+}
+
 #[test]
 fn entity_colours_lineweights_and_transparency() {
     let e = [

@@ -61,7 +61,9 @@ pub struct ImportOptions {
     /// The art's centre on the artboard's (else the drawing's origin, or fitted art's
     /// bottom-left corner, on the artboard's bottom-left corner).
     pub center: bool,
-    /// All art on one layer.
+    /// All art on one layer. Art on layers that are off or frozen comes in as hidden objects, and
+    /// art on locked layers as locked ones. The layer prints when any of the art's layers does.
+    /// The art of a block counts as on the layer of its insert (nested blocks: the outermost one).
     pub merge_layers: bool,
     /// The drawing to read for an external reference, by the reference's name (any case; a
     /// nested one's with its parents': `Plan|Doors`), instead of the path it names.
