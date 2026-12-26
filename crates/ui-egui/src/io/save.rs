@@ -666,6 +666,9 @@ pub(crate) fn run_followed(
         Some(r) if !queued && !matches!(r, Ok(v) if v.get("pending").is_some()) => follow(app, r.clone()),
         // Another question that the ended flow left behind runs a save of its own.
         _ if queued || app.saves.flows.get(&uid).is_some_and(SaveFlow::is_busy) => {
+            if queued {
+                app.background.follow_queued();
+            }
             app.saves.follows.insert(uid, Follow { then: follow, queued });
         }
         _ => {}
@@ -674,19 +677,24 @@ pub(crate) fn run_followed(
 }
 
 /// Document `uid`'s queued save goes on in the document's flow when that asks now: what follows it goes on there too.
+/// What follows another save that still waits in the queue stays with that one.
 #[cfg(not(target_arch = "wasm32"))]
 fn left_queue(app: &mut VectorcraftApp, uid: u64) {
     if flow_asks(app, uid)
+        && !app.background.holds_followed(uid)
         && let Some(follow) = app.saves.follows.get_mut(&uid)
     {
         follow.queued = false;
     }
 }
 
-/// Drops what follows document `uid`'s queued save, which will not run.
+/// Drops what follows document `uid`'s queued save, which will not run. What follows another save that still waits in
+/// the queue stays.
 #[cfg(not(target_arch = "wasm32"))]
 fn unfollow(app: &mut VectorcraftApp, uid: u64) {
-    drop(take_follow(app, uid, true));
+    if !app.background.holds_followed(uid) {
+        drop(take_follow(app, uid, true));
+    }
 }
 
 /// A written file's stamp, with the digest of the bytes written to it.
@@ -782,8 +790,11 @@ fn finish(
     }
     // The write of another save's flow still waits in the queue. A save that wrote nothing leaves that one there.
     let flow_waits = !own_write && !wrote_file && app.background.has_flow(uid);
+    // What follows a save that still waits in the queue, as the write of a picked file does, stays with it, whether this
+    // one wrote its file or not.
+    let follow_waits = app.background.holds_followed(uid);
     // A queued save that asks about files it would replace ends there: that question's OK is a save of its own.
-    let follow = if retargets && !flow_waits { take_follow(app, uid, true).filter(|_| !asks) } else { None };
+    let follow = if retargets && !follow_waits { take_follow(app, uid, true).filter(|_| !asks) } else { None };
     // The changed-on-disk question of another save of the document. A save that wrote nothing leaves it open, and that
     // save's comparison or save panel too, unless the write was that flow's own.
     let question = app.saves.done.get(&uid).and_then(|d| d.question);
