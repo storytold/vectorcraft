@@ -149,6 +149,8 @@ pub struct Image {
     /// The solid fill of the picture's style. FreeHand draws a black-and-white or gray picture in
     /// this color.
     pub color: Option<Rgba>,
+    /// Whether the white of a black-and-white or gray picture is see-through. Otherwise it is solid.
+    pub transparent: bool,
     pub file: ImageFile,
 }
 
@@ -1101,7 +1103,7 @@ impl<'a> Builder<'a> {
             Some(Rec::Fill(FillRec::Solid(color))) => self.rgba(*color, 0),
             _ => None,
         };
-        Ok(Some(Item::Image(Image { origin, right, down, color, file })))
+        Ok(Some(Item::Image(Image { origin, right, down, color, transparent: image.transparent, file })))
     }
 
     /// The file outside the drawing that record `id` names. Its name and path are spent from the text
@@ -2794,8 +2796,16 @@ mod tests {
             let empty = Subpath { start: [0.0; 2], cubics: vec![], closed: false };
             Item::Compound(Path { subpaths: vec![empty; n], even_odd: false, fill: Fill::None, stroke: None })
         };
-        let image =
-            || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file: ImageFile::Stored(Arc::default()) });
+        let image = || {
+            Item::Image(Image {
+                origin: [0.0; 2],
+                right: [1.0, 0.0],
+                down: [0.0, 1.0],
+                color: None,
+                transparent: false,
+                file: ImageFile::Stored(Arc::default()),
+            })
+        };
         let clipped_by = |clip: Item| match clip {
             Item::Compound(clip) => Item::ClipGroup { clip, children: vec![path()] },
             other => other,
@@ -3230,7 +3240,7 @@ mod tests {
             recs: vec![
                 Rec::Shape(ShapeRec::Rect { style: 0, xform: 0, b: [0., 0., 5., 5.], rx: 0., ry: 0. }),
                 // A picture that cannot be read, alone and beside the unpainted shape.
-                Rec::Image(ImageRec { style: 0, data: 0, link: 0, xform: 0, b: [0., 0., 20., 10.] }),
+                Rec::Image(ImageRec { style: 0, data: 0, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false }),
                 Rec::List { ids: vec![2, 1] },
                 Rec::Group { style: 0, elements: 3, xform: 0, clip: false },
                 Rec::List { ids: vec![2] },
@@ -3293,7 +3303,7 @@ mod tests {
             (3, b, [f64::MAX, 0., 0., 0., f64::MAX, 0.], "placed images without a size were left out"),
         ] {
             let mut builder = Builder::new(&file, &Limits::default());
-            assert_eq!(builder.image_item(ImageRec { style: 0, data, link: 0, xform: 0, b }, matrix).unwrap(), None, "{note}");
+            assert_eq!(builder.image_item(ImageRec { style: 0, data, link: 0, xform: 0, b, transparent: false }, matrix).unwrap(), None, "{note}");
             assert_eq!(builder.notes.keys().collect::<Vec<_>>(), [note], "list {data}, {b:?}, {matrix:?}");
         }
     }
@@ -3302,7 +3312,7 @@ mod tests {
     fn joined_image_files_stop_at_the_budget_and_repeats_are_free() {
         let file = image_pieces();
         let mut builder = Builder::new(&file, &Limits { max_decompressed: 10, ..Limits::default() });
-        let image = |data| ImageRec { style: 0, data, link: 0, xform: 0, b: [0., 0., 20., 10.] };
+        let image = |data| ImageRec { style: 0, data, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false };
         for _ in 0..3 {
             let Some(Item::Image(joined)) = builder.image_item(image(3), IDENTITY).unwrap() else { panic!("the image fits") };
             assert_eq!(joined.file, ImageFile::Stored(Arc::new(vec![1, 2, 3, 4, 5, 6])));
@@ -3319,7 +3329,7 @@ mod tests {
         file.recs.extend([Rec::Str("logo.tif".into()), Rec::LinkedFile { name: 7, path: Some("/art/logo.tif".into()) }]);
         // The name and the path take 21 bytes together.
         let mut builder = Builder::new(&file, &Limits { max_decompressed: 43, ..Limits::default() });
-        let image = ImageRec { style: 0, data: 0, link: 8, xform: 0, b: [0., 0., 20., 10.] };
+        let image = ImageRec { style: 0, data: 0, link: 8, xform: 0, b: [0., 0., 20., 10.], transparent: false };
         let drawn = [(); 3].map(|()| builder.image_item(image, IDENTITY).unwrap().is_some());
         assert_eq!(drawn, [true, true, false]);
         assert_eq!(builder.notes.keys().collect::<Vec<_>>(), ["placed images past the safety limit were left out"]);
@@ -3419,7 +3429,7 @@ mod tests {
     #[test]
     fn a_shape_can_be_filled_with_a_placed_image() {
         let mut file = image_pieces();
-        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.] }));
+        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false }));
         let mut builder = Builder::new(&file, &Limits::default());
         let fill = Fill::Solid(rgba(1., 0., 0., 1.));
         let path = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke: None };
@@ -3442,7 +3452,7 @@ mod tests {
         file.names.push("MName".into());
         let mut builder = Builder::new(&file, &Limits::default());
         for (style, color) in [(10, Some(rgba(1., 0., 0., 1.))), (0, None)] {
-            let image = ImageRec { style, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.] };
+            let image = ImageRec { style, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false };
             let Some(Item::Image(image)) = builder.image_item(image, IDENTITY).unwrap() else { panic!("an image") };
             assert_eq!(image.color, color);
         }

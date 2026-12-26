@@ -10106,6 +10106,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-pathops",
  "craft-psd",
+ "crc32fast",
  "flate2",
  "heic-rs",
  "image",

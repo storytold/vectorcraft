@@ -70,6 +70,8 @@ vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"
 # The archive reader of the `.pcraft` tests.
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
+# The PNG files of the FreeHand tests.
+crc32fast = { workspace = true }
 # JPEG XL files for the `.jxl` tests.
 zune-core = { workspace = true }
 zune-jpegxl = { workspace = true }

@@ -892,12 +892,17 @@ pub fn demo() -> Vec<u8> {
 /// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
 /// or longer ones when a data list cannot count that many, stored last piece first.
 pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
+    placed_image_with(file, version, false)
+}
+
+/// [`placed_image`], with the Transparent setting of the picture on or off.
+pub fn placed_image_with(file: &[u8], version: u8, transparent: bool) -> Vec<u8> {
     let mut records = image_names();
     let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
     let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
     pieces.reverse();
     let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
-    image_page(records, data, 0, version)
+    image_page(records, [data, 0], version, transparent)
 }
 
 /// The page of [`placed_image`] with the image linked to a file outside the drawing. Its record holds
@@ -906,19 +911,19 @@ pub fn linked_image(name: &str, path: &[u8], version: u8) -> Vec<u8> {
     let mut records = image_names();
     let name = push(&mut records, "UString", ustring(name));
     let link = push(&mut records, "FileDescriptor", file_descriptor(name, path));
-    image_page(records, 0, link, version)
+    image_page(records, [0, link], version, false)
 }
 
 fn image_names() -> Vec<(String, Vec<u8>)> {
     vec![("MName".into(), mname("pages")), ("MName".into(), mname("Ink"))]
 }
 
-/// The rest of the drawing of [`placed_image`], after the `records` of the image's file: the list
-/// `data` of its pieces, or the record `link` that names it.
-fn image_page(mut records: Vec<(String, Vec<u8>)>, data: u32, link: u32, version: u8) -> Vec<u8> {
+/// The rest of the drawing of [`placed_image`], after the `records` of the image's file. `file` is the
+/// list of its pieces and the record that names it, one of them 0.
+fn image_page(mut records: Vec<(String, Vec<u8>)>, file: [u32; 2], version: u8, transparent: bool) -> Vec<u8> {
     let version = version.clamp(8, 11);
     let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
-    let image = push(&mut records, "ImageImport", image_import([data, link], turn, [10.0, 20.0, 40.0, 30.0], version));
+    let image = push(&mut records, "ImageImport", image_import(file, turn, [10.0, 20.0, 40.0, 30.0], version, transparent));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
     let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
     let again = push(&mut records, "MList", list(&[image]));
@@ -1036,7 +1041,7 @@ fn file_descriptor(name: u32, path: &[u8]) -> Vec<u8> {
 }
 
 /// `file` is the list of the pieces of the image file and the record of the file it links to.
-fn image_import(file: [u32; 2], xform: u32, b: [f64; 4], version: u8) -> Vec<u8> {
+fn image_import(file: [u32; 2], xform: u32, b: [f64; 4], version: u8, transparent: bool) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(0);
     w.id(0);
@@ -1052,7 +1057,9 @@ fn image_import(file: [u32; 2], xform: u32, b: [f64; 4], version: u8) -> Vec<u8>
         w.fixed(v);
     }
     // No byte is zero, so a reader that takes a different size misreads the next record.
-    w.0.extend_from_slice(&[0x5A; 18]);
+    // Only the lowest bit of the first two is Transparent.
+    w.u16(if transparent { 0x5A5B } else { 0x5A5A });
+    w.0.extend_from_slice(&[0x5A; 16]);
     if version > 8 {
         w.0.extend_from_slice(b"BMP\0");
     }

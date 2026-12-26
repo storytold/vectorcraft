@@ -903,6 +903,18 @@ fn a_linked_image_keeps_only_a_plain_file_name_and_a_path_that_ends_in_it() {
     }
 }
 
+#[test]
+fn a_placed_image_says_whether_its_white_is_see_through() {
+    for version in 8..=11u8 {
+        for transparent in [false, true] {
+            let file = synth::placed_image_with(&[1, 2, 3], version, transparent);
+            let doc = read(&file, Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+            let [Item::Image(image), Item::Group(_), Item::Path(_)] = doc.layers[0].items.as_slice() else { panic!("v{version}: {:?}", doc.layers) };
+            assert_eq!(image.transparent, transparent, "v{version}");
+        }
+    }
+}
+
 /// The triangle is stored after the tile fill, so it only comes back right when the reader took the
 /// whole record.
 #[test]

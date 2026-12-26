@@ -1037,13 +1037,20 @@ pub(super) struct TaggedImage {
 }
 
 /// [`decode`] with CMYK converted by [`ink_converter`], and the profile the document's pixels are
-/// in. Pixels in a gray profile come back as gray and alpha, others as RGBA.
+/// in ([`samples_profile`]). Pixels in a gray profile come back as gray, with alpha when some are
+/// see-through, others as RGBA.
 pub(super) fn decode_tagged(bytes: &[u8], max_alloc: u64) -> Result<TaggedImage, String> {
     let h = header(&mut Reader::new(bytes))?;
     let img = decode(bytes, max_alloc, ink_converter(&h))?;
     match samples_profile(&h) {
         Ok(Some((icc, profile))) => {
-            let img = if profile.kind == ProfileKind::Gray { gray_image(img)? } else { img.into() };
+            let img = if profile.kind == ProfileKind::Gray {
+                let opaque = img.pixels().all(|p| p.0[3] == 255);
+                let gray = gray_image(img)?;
+                if opaque { gray.into_luma8().into() } else { gray }
+            } else {
+                img.into()
+            };
             Ok(TaggedImage { img, icc: Some(icc.into_owned()), note: None })
         }
         Ok(None) => Ok(TaggedImage { img: img.into(), icc: None, note: ink_profile_note(cmyk_profile(&h), true) }),
