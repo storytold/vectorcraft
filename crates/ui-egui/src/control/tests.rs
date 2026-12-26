@@ -1639,6 +1639,11 @@ fn invoking_construction_guide_angles_refuses_a_set_while_guides_are_off() {
     let r = input_request(&mut app, "engine.execute", read);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["angles"], "30° Angles");
+
+    app.run("prefs.set", json!({"key": "constructionGuides", "value": true})).unwrap();
+    let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id, "params": {"angles": "45° Angles"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.construction_angles, "45° Angles", "with Construction Guides on, the row sets the angles");
 }
 
 #[test]
