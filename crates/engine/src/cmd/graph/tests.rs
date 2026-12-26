@@ -2884,6 +2884,12 @@ fn through_ai(s: &mut Session, version: &str) -> (Session, NodeId) {
     (t, id)
 }
 
+/// Give graph `id` data without negative values: its horizontal axis line is then on the bottom edge of its plot, which an
+/// `.ai` file's graph records need.
+fn set_positive_data(s: &mut Session, id: NodeId) {
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6"})).unwrap();
+}
+
 /// Give the first series of graph `id` the paint `paint`, with the changes `f` to the graph.
 fn paint_first_series(s: &mut Session, id: NodeId, paint: SeriesPaint, f: impl FnOnce(&mut GraphSpec)) {
     let mut g = spec(s, id);
@@ -2901,6 +2907,7 @@ fn hidden_connecting_lines_keep_their_color_in_an_ai_file_with_gradient_markers(
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
         let id = graph(&mut s, "line");
+        set_positive_data(&mut s, id);
         let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.1, 0.2, 0.8))];
         let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
         let paint = SeriesPaint { fill: Some(ramp), stroke: Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), ..Default::default() };
@@ -2933,6 +2940,7 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
         let id = graph(&mut s, "line");
+        set_positive_data(&mut s, id);
         save_design(&mut s, "Square");
         s.execute("graph.marker", &json!({"id": id.0, "seriesIndexes": [0], "design": "Square"})).unwrap();
         let color = super::default_series_color(0, ColorMode::Rgb);
@@ -2940,6 +2948,8 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
         paint_first_series(&mut s, id, SeriesPaint { fill, stroke, stroke_width: Some(1.0), ..Default::default() }, |g| g.filled_lines = true);
         assert_eq!(bands(&s, id), [color.to_hex()], "version {version}");
         let (mut t, id) = through_ai(&mut s, version);
+        let kept = spec(&t, id).series_paints.first().map(|p| (p.stroke.as_ref().and_then(Paint::color).map(|c| c.to_hex()), p.stroke_width));
+        assert_eq!(kept, Some((Some("#0000ff".to_string()), Some(1.0))), "version {version}");
         t.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
         assert_eq!(bands(&t, id), [color.to_hex()], "version {version}");
     }
@@ -2950,6 +2960,7 @@ fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_
 fn a_fill_under_a_graph_design_is_kept_in_an_ai_file() {
     for version in ["7", "16"] {
         let (mut s, id, ..) = design_art();
+        set_positive_data(&mut s, id);
         let green = SeriesPaint { fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), ..Default::default() };
         paint_first_series(&mut s, id, green, |_| {});
         let (mut t, id) = through_ai(&mut s, version);
