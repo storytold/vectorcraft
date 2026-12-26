@@ -515,11 +515,8 @@ mod tests {
             let x = 400.0 + 20.0 * f64::from(i);
             path.extend(Rect::new(x, -100.0, x + 4.0, -96.0).to_path(0.1));
         }
-        let pages = [
-            (Rect::new(0.0, 0.0, 3000.0, 200.0), 1.0),
-            (Rect::new(0.0, 0.0, 200.0, 3000.0), 1.0),
-            (Rect::new(0.0, 0.0, 3000.0, 0.125), 100.0),
-        ];
+        let pages =
+            [(Rect::new(0.0, 0.0, 3000.0, 200.0), 1.0), (Rect::new(0.0, 0.0, 200.0, 3000.0), 1.0), (Rect::new(0.0, 0.0, 3000.0, 0.125), 100.0)];
         for (page, distance) in pages {
             let g = GradientPaint {
                 contour: Some(ContourGradient { distance, direction: ContourDirection::Outward }),
