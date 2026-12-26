@@ -1886,12 +1886,13 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 /// effects included ([`crate::import::ai::envelope::warped_alike`], or for copies
 /// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
 /// id no other node has? Both are drawn shown, opaque and in the Normal mode; an object with aligned
-/// dashes that differs from a look without an opacity mask is compared once more without its own
-/// mask, which a save writes on the object alone. A hidden look and its object are drawn with what
+/// dashes that differs from a look with no opacity mask in it is compared once more without its
+/// own mask, which a save writes on the object alone. A hidden look and its object are drawn with what
 /// they hold shown as it is once they are ([`show_look_members`], after [`hide_copies`] for the look,
 /// by `own` and `joined`). With `varied`, the differences are weighed against the pixels where it
-/// shows: the stroke with a centered width array, or the looks put back in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
-/// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
+/// shows: the stroke with a centered width array, or the looks put back in the group. Unless the look
+/// is on `%_` lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are
+/// left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1926,11 +1927,16 @@ fn look_alike(
         return true;
     }
     // A save writes the opacity mask of an object with aligned dashes on the object alone.
-    if !crate::import::ai::aligns_dashes(appearance) || live.extras().mask.is_none() || plain.extras().mask.is_some() {
+    if !crate::import::ai::aligns_dashes(appearance) || live.extras().mask.is_none() || holds_mask(&plain) {
         return false;
     }
     live.extras_mut().mask = None;
     alike(&live)
+}
+
+/// Does `n`, or an object in it, have an opacity mask?
+fn holds_mask(n: &Node) -> bool {
+    n.extras().mask.is_some() || n.children().into_iter().flatten().any(|c| holds_mask(c))
 }
 
 /// Is `object` with `appearance` an object other than type whose Transform makes copies?

@@ -1712,7 +1712,12 @@ impl Writer<'_> {
         }
         let left = self.copies_left.after_written(orig)?;
         self.copy_draws = self.copy_draws.after_written(orig)?;
-        crate::import::last_copy_shows(orig, self.doc).then_some(left)
+        // The reader compares an object with aligned dashes without its opacity mask too.
+        let mut unmasked = Cow::Borrowed(orig);
+        if crate::import::aligns_dashes(&orig.appearance) && orig.extras().mask.is_some() {
+            unmasked.to_mut().extras_mut().mask = None;
+        }
+        crate::import::last_copy_shows(&unmasked, self.doc).then_some(left)
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
