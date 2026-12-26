@@ -75,6 +75,11 @@ impl ToolIcons {
             ToolIcons::Classic => classic_tool_icon(name).unwrap_or_else(|| tool_icon(name)),
         }
     }
+
+    /// The icon this set shows for the tool with the id `tool`.
+    pub fn of_tool(self, tool: &str) -> &'static str {
+        vectorcraft_tools::tool_info(tool).map_or("square-dashed", |info| self.tool_icon(info.icon))
+    }
 }
 
 /// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the

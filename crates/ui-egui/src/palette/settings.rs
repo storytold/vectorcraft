@@ -1264,11 +1264,10 @@ pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = St
 }
 
 /// The names, in English and in `lang`, of the preference that the setting with result `id` turns on and off
-/// ([`TOOL_PREFERENCES`]), one per line: a search for the preference finds the setting by them.
-fn preference_names(id: &str, lang: Lang) -> Option<String> {
+/// ([`TOOL_PREFERENCES`]): a search for the preference finds the setting by them.
+fn preference_names(id: &str, lang: Lang) -> Option<[String; 2]> {
     let (.., key) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}"))?;
-    let (english, shown) = in_both(lang, vectorcraft_engine::cmd::prefscmds::spec(key)?.label);
-    Some(format!("{english}\n{shown}"))
+    Some(<[String; 2]>::from(in_both(lang, vectorcraft_engine::cmd::prefscmds::spec(key)?.label)))
 }
 
 /// The results in `lang` of [`TOOL_PREFERENCES`], which the palette lists while the other settings are not listed:
@@ -1546,8 +1545,12 @@ impl<'a> Settings<'a> {
                 };
                 // Sharing the window's command lets recents resolve to the window's own entry.
                 let command = opening(entry.target, plain(&entry.name.0), opens.command());
-                let words = preference_names(&entry.id, self.lang);
-                let mut result = HelpEntry::new(command, shown).with_english(english).with_ids([entry.id]).with_tie_order(entry.order);
+                // The names of its preference are searched as ids too: the description words leave out "the", so the
+                // whole name would not be found among them. The first id stays the entry's own.
+                let names = preference_names(&entry.id, self.lang);
+                let words = names.as_ref().map(|names| names.join("\n"));
+                let ids = std::iter::once(entry.id).chain(names.into_iter().flatten());
+                let mut result = HelpEntry::new(command, shown).with_english(english).with_ids(ids).with_tie_order(entry.order);
                 if let Some(words) = words {
                     result = result.with_words(words);
                 }

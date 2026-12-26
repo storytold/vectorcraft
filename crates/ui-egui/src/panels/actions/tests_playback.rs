@@ -553,6 +553,8 @@ fn a_workspace_step_whose_workspace_is_gone_names_the_step() {
     let (mut app, x) = app_with_three_moves();
     crate::workspaces::save_as(&mut app.ui, "My Layout").unwrap();
     app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "step": 0, "command": "window.workspace", "params": {"name": "My Layout"}})).unwrap();
+    // The current workspace can't be deleted.
+    app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
     app.run("window.workspace.delete", json!({"name": "My Layout"})).unwrap();
     assert_names_step(&play(&mut app, 0, 0).unwrap_err(), 2, "window.workspace");
     assert_eq!(x(&app), 1.0);

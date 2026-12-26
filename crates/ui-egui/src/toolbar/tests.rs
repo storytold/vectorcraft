@@ -1427,9 +1427,11 @@ fn review_8758_toolbar_search_accepts_a_tool_query_and_is_blocked_over_a_dialog(
     let nodes = frame(&mut app, &ctx, 0.4, vec![Event::Text("Scissors".into())], 1400.0);
     assert_eq!(review_8758_query(&nodes), "Scissors", "the actual focused query field receives typing");
     let nodes = settled(&mut app, &ctx, 0.5, 1400.0);
+    // The settings of the tool are results too, below it.
     let tool = nodes
         .iter()
-        .find(|n| n.role() == Role::ListBoxOption && n.label().is_some_and(|label| label.starts_with("Scissors")))
+        .filter(|n| n.role() == Role::ListBoxOption && n.label().is_some_and(|label| label.starts_with("Scissors")))
+        .min_by(|a, b| bounds(a).unwrap().top().total_cmp(&bounds(b).unwrap().top()))
         .expect("the native palette lists the matching Scissors tool");
     assert!(!tool.is_disabled());
     click(&mut app, &ctx, 0.7, bounds(tool).unwrap().center(), 1400.0);

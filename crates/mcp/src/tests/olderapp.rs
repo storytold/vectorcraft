@@ -68,6 +68,19 @@ impl Backend for Older {
             doc["selectionRotation"] = json!(0.0);
             return Ok(doc);
         }
+        if method == "document.inspect" && request.get("ids").is_none() {
+            let mut doc = self.app.call(method, request)?;
+            // Before `pivot`, an app gave the angle of the object also while only anchors of it were selected.
+            if doc["selectionRotation"] == json!(0.0)
+                && let Some([id]) = doc["selection"].as_array().map(Vec::as_slice)
+            {
+                let listed = self.app.call(method, json!({"ids": [id], "depth": 0}))?;
+                if let Some(angle) = listed["nodes"][0]["rotation"].as_f64() {
+                    doc["selectionRotation"] = json!(angle);
+                }
+            }
+            return Ok(doc);
+        }
         if method == "engine.execute" && matches!(command, "object.scale" | "object.reflect") {
             self.asked.borrow_mut().push(request["params"].clone());
             // Exercise both refusal orders across the two commands.

@@ -1057,7 +1057,9 @@ impl PreferencesModel for Live<'_> {
         // Called each pass from the window's body, so `ui` is in the window's viewport.
         self.w.viewport = Some(ui.ctx().viewport_id());
         crate::dialogs::tool_options::sync(self.app);
-        if let Some(asked) = self.w.options_asked.as_ref().filter(|asked| asked.group == "easeArcEnds")
+        // A run that only measures the window can't announce the change.
+        if !craft::ui::runtime::measure::active(ui.ctx())
+            && let Some(asked) = self.w.options_asked.as_ref().filter(|asked| asked.group == "easeArcEnds")
             && let Some(dialog) = self.w.nested.get_by_id::<HostedParamDialog>(asked.id)
         {
             crate::dialogs::shapes::sync_arc_picture(ui.ctx(), self.app, dialog.fields());
