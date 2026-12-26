@@ -234,7 +234,8 @@ impl Writer<'_> {
         let copies = copies.ok()?;
         // The blends in the key objects are written with steps of their own, which need room too.
         let inside = inner.values().map(LiveBlend::all_copies).fold(copies, usize::saturating_add);
-        if nested && self.copied == 0 && inside > self.copied_anchor_room() {
+        let room = if self.copied == 0 { self.copied_anchor_room() } else { usize::MAX };
+        if nested && inside > room.min(self.made_room()) {
             return None;
         }
         let mut steps: Vec<Arc<Node>> = art.children().cloned().unwrap_or_default();
