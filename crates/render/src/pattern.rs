@@ -1096,6 +1096,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let images = (false, true, true, false);
     let opts = RenderOptions::default();
     let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
+    crate::contour::begin_frame();
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {

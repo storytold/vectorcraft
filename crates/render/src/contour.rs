@@ -353,8 +353,8 @@ impl Renderer {
 }
 
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
-/// draft, a picture whose cells depend on the frame's size, and a reduction to fit the cell or work
-/// limit are counted in `stats`.
+/// draft (including one that falls back when sampling exceeds its work limit), a picture whose cells
+/// depend on the frame's size, and a reduction to fit the cell or work limit are counted in `stats`.
 fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, stats: &mut FrameStats) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
@@ -405,9 +405,13 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
             Ok(Some(art)) => break art,
             Ok(None) => return false,
             Err(NoPicture::TooMuchWork { fewer }) => fewer.min(count(grid.cells) / 4),
-            Err(NoPicture::Failed) => 0,
+            Err(NoPicture::Failed) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd),
         };
         let Some(coarser) = (fewer >= LEAST_CELLS).then(|| grid_of(fewer)).flatten() else {
+            if draft {
+                stats.drafted += 1;
+                stats.moved += 1;
+            }
             return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
         };
         (grid, limit, drafted) = (coarser, Some(fewer), draft);
@@ -727,6 +731,42 @@ mod tests {
         assert_eq!(second, cells);
     }
 
+    /// A standalone node render lets an earlier node's picture make room in the cache.
+    #[test]
+    fn a_node_render_can_keep_its_picture_in_a_full_cache() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, Document, Node};
+
+        let bounds = Rect::new(0.0, 0.0, 32.0, 32.0);
+        let shape = craft_geom::shapes::rectangle(bounds);
+        let target = Rect::new(0.0, 0.0, 48.0, 48.0);
+        let grid = Grid::new(Affine::IDENTITY, bounds, target, MAX_CELLS).unwrap();
+        let first = paint(ContourDirection::Inward);
+        let field = ContourField::new(&first, &shape.to_bezpath(), false, grid.scale, true, &Color::to_rgb).unwrap().unwrap();
+        let bytes = count(grid.cells) * std::mem::size_of::<PremulRgba8>() + field.bytes();
+        let mut second = first.clone();
+        second.gradient.stops[0].color = Color::WHITE;
+        second.gradient.stops[1].color = Color::BLACK;
+        let mut doc = Document::new(48.0, 48.0);
+        let [a, b] = [first, second].map(|paint| {
+            let id = doc.alloc_id();
+            let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+            doc.insert(doc.default_layer(), 0, Node::path(id, shape.clone(), look)).unwrap();
+            id
+        });
+        let usual = PICTURES.with(|c| c.replace(FrameCache::new(bytes, usize::MAX)));
+        let mut renderer = Renderer::new();
+        let mut draw = |id| {
+            let before = sampled_cells();
+            renderer.render_node(&doc, doc.node_arc(id).unwrap(), 48, 48, Affine::IDENTITY).unwrap();
+            sampled_cells() - before
+        };
+        let (first, second, again) = cms::with_active(Arc::new(cms::Cms::default()), || (draw(a), draw(b), draw(b)));
+        PICTURES.with(|c| c.replace(usual));
+        assert!(first > 0 && second > 0, "each node samples its own gradient");
+        assert_eq!(again, 0, "the second node's picture is kept");
+    }
+
     /// The grid of a view of a 300 pt square, 16 times enlarged and panned by `x` pixels, on a target
     /// `width` pixels wide.
     fn enlarged(paint: &GradientPaint, x: f64, width: f64) -> Grid {
@@ -798,6 +838,33 @@ mod tests {
         let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
         doc.insert(Some(layer), 0, Node::path(id, shape, look)).unwrap();
         doc
+    }
+
+    /// A blur over a draft's first-stop fallback is drawn again in the still frame.
+    #[test]
+    fn a_blurred_draft_fallback_is_drawn_again_in_the_still_frame() {
+        let mut doc = filled(craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 76.0, 76.0)));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            params: serde_json::json!({"radius": 3.0}),
+            visible: true,
+        });
+
+        let usual = WORK_LIMITS.replace((MAX_WORK, 0));
+        forget_pictures();
+        let mut renderer = Renderer::new();
+        let options = crate::RenderOptions { interacting: true, ..Default::default() };
+        renderer.render(&doc, 96, 96, Affine::IDENTITY, &options);
+        let draft = renderer.stats;
+        renderer.render(&doc, 96, 96, Affine::IDENTITY, &Default::default());
+        let still = renderer.stats;
+        WORK_LIMITS.set(usual);
+        forget_pictures();
+
+        assert!(draft.drafted > 0);
+        assert!(draft.contour_fallbacks > 0);
+        assert_eq!(still.contour_fallbacks, 0);
     }
 
     /// A picture that only a later ink pass drew as a draft or with larger cells counts for the frame.

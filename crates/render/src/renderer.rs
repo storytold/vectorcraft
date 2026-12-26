@@ -1149,6 +1149,7 @@ impl Renderer {
             return pixels;
         }
         // All ink and coverage passes share one frame lifetime in `node_pass`.
+        crate::contour::begin_frame();
         let mut pixels: P = self.node_pass(doc, n, (w, h), view, visible, opts, forced, cell, if inks { background } else { None }, display);
         if inks {
             return pixels;

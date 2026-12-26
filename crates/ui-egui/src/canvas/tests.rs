@@ -9948,6 +9948,9 @@ fn the_canvas_reports_a_contour_gradient_drawn_at_a_lower_resolution() {
 
 fn the_canvas_reports_a_reduced_contour_gradient() {
     const REDUCED: &str = "A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.";
+    const FALLBACK: &str = "A contour gradient could not be rasterized. The canvas displays its first color stop.";
+    const BOTH: &str = "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
+                        Another is drawn at a lower resolution, and thin parts of it may be missing.";
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.canvas.worker_started = true;
@@ -9980,9 +9983,9 @@ fn the_canvas_reports_a_reduced_contour_gradient() {
     assert_eq!(shown(done(false, false, false)), quiet(false), "a still frame without one");
     assert_eq!(shown(done(true, false, false)), quiet(false), "a drag's frame after it");
     assert_eq!(shown(done(false, false, true)).0, REDUCED, "told again");
-    let (status, reduced, fallback) = shown(done(false, true, true));
-    assert!(status.contains("first color stop"), "the first stop is the greater loss: {status}");
-    assert_eq!((reduced, fallback), (Some(true), Some(true)));
+    assert_eq!(shown(done(false, true, true)), (FALLBACK.into(), Some(true), Some(true)), "only the fallback is new");
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a frame without either");
+    assert_eq!(shown(done(false, true, true)), (BOTH.into(), Some(true), Some(true)), "both are new");
 }
 
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a

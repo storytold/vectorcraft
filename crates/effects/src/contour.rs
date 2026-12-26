@@ -218,6 +218,9 @@ impl ContourField {
     /// The image of the whole paint at `pixels_per_point`, with at most `max_side` cells along a
     /// side, and with larger cells when those would take more than `max_work`.
     fn image(&self, pixels_per_point: f64, max_side: f64, max_work: usize) -> Result<ContourRaster, ContourRasterError> {
+        if max_side.is_nan() {
+            return Err(ContourRasterError);
+        }
         let bounds = self.bounds;
         let mut max_side = max_side.clamp(1.0, ContourRaster::MAX_SIDE);
         let full = raster_size(bounds, pixels_per_point, self.contour, ContourRaster::MAX_SIDE);
@@ -574,7 +577,8 @@ impl ContourRaster {
         Self::within(g, path, even_odd, pixels_per_point, fill, Self::MAX_SIDE, rgb)
     }
 
-    /// [`Self::new`] with at most `max_side` cells along a side.
+    /// [`Self::new`] with at most `max_side` cells along a side. A NaN limit returns an error
+    /// when there is a contour to rasterize.
     pub fn within(
         g: &GradientPaint,
         path: &BezPath,
@@ -1093,6 +1097,13 @@ mod tests {
         assert!(edges(&path, 0.25 / 100_000.0).is_none(), "the finest edges are too many");
         let field = field(&path, 5.0, ContourDirection::Inward, 100_000.0);
         assert!(field.edges.len() <= MAX_EDGES);
+    }
+
+    #[test]
+    fn a_nan_side_limit_returns_a_raster_error() {
+        let path = Rect::new(0.0, 0.0, 20.0, 20.0).to_path(0.1);
+        let g = paint(5.0, ContourDirection::Inward);
+        assert!(matches!(ContourRaster::within(&g, &path, false, 1.0, true, f64::NAN, &Color::to_rgb), Err(ContourRasterError)));
     }
 
     /// An export of a large shape has a cell for each pixel, however many edges the shape has.

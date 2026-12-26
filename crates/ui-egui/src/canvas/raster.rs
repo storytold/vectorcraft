@@ -1491,10 +1491,14 @@ fn report_contours(app: &mut VectorcraftApp, key: &CacheKey, (fallback, reduced)
     // A frame of an interaction draws drafts, which it does not count as reduced: the still frame
     // after it tells, without saying again what the one before it said.
     let reduced = reduced || key.interacting && had_reduced;
-    if fallback && !had_fallback {
-        app.status("A contour gradient could not be rasterized. The canvas displays its first color stop.");
-    } else if reduced && !had_reduced {
-        app.status("A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.");
+    match (fallback && !had_fallback, reduced && !had_reduced) {
+        (true, true) => app.status(
+            "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
+             Another is drawn at a lower resolution, and thin parts of it may be missing.",
+        ),
+        (true, false) => app.status("A contour gradient could not be rasterized. The canvas displays its first color stop."),
+        (false, true) => app.status("A contour gradient is drawn at a lower resolution, and thin parts of it may be missing."),
+        (false, false) => {}
     }
     app.canvas.contour_fallback = fallback;
     app.canvas.contour_reduced = reduced;

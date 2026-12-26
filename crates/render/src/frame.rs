@@ -235,7 +235,8 @@ pub struct FrameStats {
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
     /// drew at a drag's lower resolution ([`Self::previewed`]) or as a draft ([`Self::drafted`]).
     pub moved: usize,
-    /// The large contour gradients the frame sampled with fewer cells than the view has pixels
+    /// The contour gradients the frame sampled with fewer cells during an interaction, or drew
+    /// with their first stop when sampling exceeded the draft work limit
     /// ([`RenderOptions::interacting`]). [`Self::moved`] counts them too, so no raster made over
     /// one is kept for a still frame.
     pub drafted: usize,
