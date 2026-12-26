@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
 
@@ -27,10 +27,11 @@ thread_local! {
 /// legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with its art on one
 /// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
 /// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]).
+/// The page's spot inks take the full names that private data has for them ([`restore_ink_names`]).
 /// `names`: the encoding of names that aren't UTF-8. Cancellation stops recovery of the editing copy.
 pub(in super::super) fn layered(
     ps: &[u8],
-    visible: Box<Imported>,
+    mut visible: Box<Imported>,
     page_space: Affine,
     trust: bool,
     dsc: &super::super::Dsc,
@@ -47,6 +48,9 @@ pub(in super::super) fn layered(
     // Private data kept apart from the program: the program's own header gives the author and
     // custom colors the private data's header may lack.
     let private = matches!(data, Ok(Cow::Owned(_)));
+    if private && let Ok(d) = data.as_deref() {
+        restore_ink_names(&mut visible, &ai::shortened_inks(d, names), MAX_RESTORED_NAMES);
+    }
     let read = |d: &[u8]| match (private, program_page) {
         (true, _) => ai::read_beside(d, true, ps, true, names),
         (false, Page::Program) => ai::read_program(d, true, true, names),
@@ -74,6 +78,46 @@ pub(in super::super) fn layered(
         Ok(read) => Ok(read),
         Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
         Err(why) => Ok(on_its_page(visible, data.as_deref().ok(), &tree, &why, page_space, names)),
+    }
+}
+
+/// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
+const MAX_RESTORED_NAMES: usize = 256 << 20;
+
+/// Give the spot inks of `page` whose names `inks` lists (shortened → full, [`ai::shortened_inks`])
+/// their full names, in the swatches and in every color linked to them. An ink whose full name
+/// another swatch of the page has keeps its own. Colors past `room` bytes of names keep their color
+/// without the link. The page gets one warning if any links are removed.
+#[inline(never)]
+fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut room: usize) {
+    if inks.is_empty() {
+        return;
+    }
+    let taken: HashSet<String> = page.document.swatches_iter().map(|s| s.name.clone()).collect();
+    let mut names: HashMap<String, &str> = HashMap::new();
+    for s in page.document.swatches_iter_mut().filter(|s| s.spot) {
+        if let Some(full) = inks.get(&s.name).filter(|full| !taken.contains(*full)) {
+            names.insert(std::mem::replace(&mut s.name, full.clone()), full);
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let mut lost_links = false;
+    let mut restore = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
+        let Some(&full) = link.as_deref().and_then(|name| names.get(name)) else { return false };
+        let left = room.checked_sub(full.len());
+        lost_links |= left.is_none();
+        *link = left.map(|_| full.to_string());
+        room = left.unwrap_or(0);
+        true
+    };
+    page.document.map_solid_paints(&mut restore);
+    for stroke in page.line_strokes.values_mut() {
+        vectorcraft_doc::swatches::map_shared_solid_paints(stroke, &mut restore);
+    }
+    if lost_links {
+        page.warnings.push("some colors lost the link to their spot ink: the ink names take too much memory".into());
     }
 }
 
@@ -1295,6 +1339,93 @@ mod merge_inks_tests {
         merge_file_inks(&mut doc, (0..INKS).map(|i| ink(&format!("Ink {i}"), 0.5)).collect(), false, None);
         assert_eq!(swatch_scans() - before, 0);
         assert_eq!(doc.swatches.len(), INKS + 1);
+    }
+}
+
+#[cfg(test)]
+mod ink_name_tests {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    use super::{Arc, Document, HashMap, Imported, MAX_RESTORED_NAMES, Node, Rect, restore_ink_names};
+
+    const FULL: &str = "Full name";
+
+    /// A path filled with `fill`.
+    fn filled(doc: &mut Document, fill: Paint) -> Node {
+        let path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0));
+        Node::path(doc.alloc_id(), path, Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    /// A page with the spot ink `Cut` and the global process color `Plain`: paths filled with a tint
+    /// of the ink, with a gradient of the ink and with the process color, a pattern whose tile is in
+    /// the ink, and a line's stroke in the ink. With the names `Cut` and `Plain` are short for.
+    fn page() -> (Imported, HashMap<String, String>) {
+        let swatch = |name: &str, spot: bool| Swatch { name: name.into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot };
+        let linked = |name: &str| Paint::Solid { color: Color::gray(0.5), swatch: Some(name.into()), tint: 0.5 };
+        let mut document = Document::new(100.0, 100.0);
+        document.swatches = vec![swatch("Cut", true), swatch("Plain", false)].into();
+        document.swatch_groups = vec![].into();
+        let stop = GradientStop { swatch: Some("Cut".into()), ..GradientStop::new(0.0, Color::gray(1.0)) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop, GradientStop::new(1.0, Color::gray(0.0))]);
+        let layer = document.layers[0].id;
+        for fill in [linked("Cut"), Paint::Gradient(Box::new(GradientPaint::new(gradient))), linked("Plain")] {
+            let node = filled(&mut document, fill);
+            document.insert(Some(layer), usize::MAX, node).unwrap();
+        }
+        let tile = filled(&mut document, linked("Cut"));
+        document.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let stroke = filled(&mut document, linked("Cut"));
+        let line_strokes = HashMap::from([(stroke.id, Arc::new(stroke))]);
+        let inks = HashMap::from([("Cut".to_string(), FULL.to_string()), ("Plain".to_string(), "Another".to_string())]);
+        (Imported { document, warnings: vec![], preview: false, line_strokes }, inks)
+    }
+
+    /// The swatches that the colors of `page` link to: those of the document, then the lines'.
+    fn links(page: &Imported) -> Vec<String> {
+        let mut links = vec![];
+        let mut add = |p: &Paint| match p {
+            Paint::Solid { swatch, .. } => links.extend(swatch.clone()),
+            Paint::Gradient(g) => links.extend(g.gradient.stops.iter().filter_map(|s| s.swatch.clone())),
+            _ => {}
+        };
+        page.document.visit_paints(&mut add);
+        for stroke in page.line_strokes.values() {
+            vectorcraft_doc::swatches::visit_node_paints(stroke, &mut add);
+        }
+        links
+    }
+
+    fn swatches(page: &Imported) -> Vec<&str> {
+        page.document.swatches_iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_shortened_spot_ink_takes_its_full_name_in_the_swatches_and_every_color() {
+        let (mut page, inks) = page();
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), [FULL, "Plain"], "a process color isn't an ink");
+        assert_eq!(links(&page), [FULL, FULL, "Plain", FULL, FULL]);
+        assert!(page.warnings.is_empty());
+    }
+
+    /// Past the limit a color loses its link, so none links to a swatch that isn't there.
+    #[test]
+    fn restored_ink_names_have_a_limit() {
+        let (mut page, inks) = page();
+        restore_ink_names(&mut page, &inks, 2 * FULL.len() - 1);
+        assert_eq!(swatches(&page), [FULL, "Plain"]);
+        assert_eq!(links(&page), [FULL, "Plain"]);
+        assert_eq!(page.warnings, ["some colors lost the link to their spot ink: the ink names take too much memory"]);
+    }
+
+    #[test]
+    fn a_shortened_ink_keeps_its_name_when_the_page_has_the_full_one() {
+        let (mut page, inks) = page();
+        page.document.swatches.push(Swatch { name: FULL.into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot: true });
+        restore_ink_names(&mut page, &inks, MAX_RESTORED_NAMES);
+        assert_eq!(swatches(&page), ["Cut", "Plain", FULL]);
+        assert_eq!(links(&page), ["Cut", "Cut", "Plain", "Cut", "Cut"]);
     }
 }
 

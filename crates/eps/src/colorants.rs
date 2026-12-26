@@ -15,6 +15,8 @@ pub(crate) const MAX_NAME: usize = 127;
 const NUMBER_ROOM: usize = 12;
 /// The most shortened names listed one by one in a page's warnings.
 const MAX_LISTED: usize = 20;
+/// The most bytes of the end of an ink's own name in those warnings.
+const ENDING: usize = 24;
 
 /// The colorant names of the spot swatches of a document.
 pub(crate) struct Colorants<'a> {
@@ -56,14 +58,19 @@ impl<'a> Colorants<'a> {
         self.shortened.get_or_init(|| shortened_names(self.doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str())))
     }
 
-    /// A warning for each of the spot inks `names` that is written under a shortened name; past
-    /// [`MAX_LISTED`] of them, one for the rest.
+    /// A warning for each of the spot inks `names` that is written under a shortened name, with the
+    /// end of its own name, which the shortened one lacks; past [`MAX_LISTED`] of them, one for the
+    /// rest.
     pub fn shortened_warnings<'n>(&self, names: impl Iterator<Item = &'n str>) -> Vec<String> {
         let long: Vec<&str> = names.filter(|n| n.len() > MAX_NAME).collect();
         let mut warnings: Vec<String> = long
             .iter()
             .take(MAX_LISTED)
-            .map(|n| format!("a spot ink's name is longer than PostScript's {MAX_NAME} bytes and is shortened to `{}`", self.name(n, false)))
+            .map(|&n| {
+                let end = n.get(n.ceil_char_boundary(n.len().saturating_sub(ENDING))..).unwrap_or(n);
+                let short = self.name(n, false);
+                format!("the spot ink name ending in `{end}` is longer than PostScript's {MAX_NAME} bytes and is shortened to `{short}`")
+            })
             .collect();
         let more = long.len().saturating_sub(MAX_LISTED);
         if more > 0 {
@@ -149,5 +156,17 @@ mod tests {
         assert_eq!(warnings.len(), 21, "{warnings:?}");
         assert!(warnings[0].contains(&format!("`00{}`", "v".repeat(125))), "{}", warnings[0]);
         assert!(warnings[20].starts_with("2 more spot inks "), "{}", warnings[20]);
+    }
+
+    /// Names that start alike are told apart by their ends, which start between two characters.
+    #[test]
+    fn warnings_give_the_end_of_an_inks_own_name() {
+        let stem = "é".repeat(70);
+        let names = [format!("{stem}A"), format!("{stem}B")];
+        let d = doc(&names);
+        let warnings = Colorants::new(&d).shortened_warnings(names.iter().map(String::as_str));
+        let end = "é".repeat(11);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains(&format!("ending in `{end}A`")) && warnings[1].contains(&format!("ending in `{end}B`")), "{warnings:?}");
     }
 }

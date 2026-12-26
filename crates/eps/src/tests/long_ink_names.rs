@@ -56,8 +56,64 @@ fn editable_eps_keeps_the_full_ink_name_and_any_other_program_ink() {
     let with_other = text(&out).replacen("%%EndComments\n", &format!("%%CMYKCustomColor: 1 0 1 0 ({other})\n%%EndComments\n"), 1);
     for (bytes, expected) in [(out.bytes.as_slice(), vec![name.as_str()]), (with_other.as_bytes(), vec![name.as_str(), other.as_str()])] {
         let read = import_trusting(bytes, true, true).unwrap();
-        let mut inks: Vec<_> = read.document.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
-        inks.sort_unstable();
-        assert_eq!(inks, expected, "{:?}", read.warnings);
+        assert_eq!(spot_inks(&read.document), expected, "{:?}", read.warnings);
+        assert_eq!(linked_fills(&read.document), [(name.clone(), 1.0)], "{:?}", read.warnings);
     }
+}
+
+/// The names of the spot swatches of `d`, sorted.
+fn spot_inks(d: &Document) -> Vec<&str> {
+    let mut inks: Vec<_> = d.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+    inks.sort_unstable();
+    inks
+}
+
+/// The swatch and tint of each solid fill of `d` that links to one.
+fn linked_fills(d: &Document) -> Vec<(String, f32)> {
+    let link = |p: Paint| if let Paint::Solid { swatch: Some(name), tint, .. } = p { Some((name, tint)) } else { None };
+    fill_paints(d).into_iter().filter_map(link).collect()
+}
+
+/// An EPS whose editing data is for a page of another size comes in as its page, whose art is in the
+/// one ink the palette of the editing data has.
+#[test]
+fn an_editable_eps_that_comes_in_as_its_page_has_a_long_named_ink_once() {
+    let name = "v".repeat(128);
+    let d = spot_and_plain_doc(&name, GOLD, 1.0);
+    let options = opts(&d);
+    let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let out = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    // The first two are the page's `%%BoundingBox` and `%%HiResBoundingBox`.
+    let resized = text(&out).replacen("BoundingBox: 0 0 200 200\n", "BoundingBox: 0 0 300 250\n", 2);
+    let read = import_trusting(resized.as_bytes(), true, true).unwrap();
+    assert!(read.warnings.iter().any(|w| w.starts_with("the file's layers weren't read")), "{:?}", read.warnings);
+    assert_eq!(spot_inks(&read.document), [name.as_str()], "{:?}", read.warnings);
+    assert_eq!(linked_fills(&read.document), [(name, 1.0)], "{:?}", read.warnings);
+}
+
+/// The page's art that replaces an object drawn differently in the layers links to the ink the
+/// editing data has.
+#[test]
+fn page_art_in_the_layers_of_an_editable_eps_keeps_a_long_named_ink_once() {
+    let name = "v".repeat(128);
+    // The layers have the ink's rectangle at 100%, the page at `tint`.
+    let doc = |tint: f32| {
+        let mut d = doc_with(|d| {
+            let ink = Paint::Solid { color: GOLD.tinted(tint), swatch: Some(name.clone()), tint };
+            let mut rect = |y: f64, fill: Paint| path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), fill, Paint::None, 0.0);
+            vec![rect(20.0, ink), rect(100.0, Paint::solid(LEAF))]
+        });
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d.swatches.push(spot_swatch(&name, GOLD));
+        d
+    };
+    let layers = doc(1.0);
+    let options = opts(&layers);
+    let (editing, _) = eps_editing_data(&layers, &AiEditingOptions::default(), options.region).unwrap();
+    let out = export(&doc(0.25), &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let read = import_trusting(&out.bytes, true, false).unwrap();
+    let replaced = "objects that drew differently from the file's own page came in as its art";
+    assert!(read.warnings.iter().any(|w| w.starts_with(replaced)), "{:?}", read.warnings);
+    assert_eq!(spot_inks(&read.document), [name.as_str()], "{:?}", read.warnings);
+    assert_eq!(linked_fills(&read.document), [(name.clone(), 0.25)], "{:?}", read.warnings);
 }

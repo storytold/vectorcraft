@@ -1113,6 +1113,23 @@ fn read_beside_keeps_distinct_inks_with_a_shared_prefix_for_another_creator() {
     assert!(doc.swatch(&program_ink).unwrap().spot);
 }
 
+#[test]
+fn shortened_inks_gives_no_names_when_the_header_lists_too_many_colors() {
+    let full = "v".repeat(128);
+    let creator = crate::ai_editing::CREATOR_TEXT;
+    let mut header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({full})\n");
+    for index in 1..1000 {
+        header.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
+    }
+    let data = format!("{header}%%EndComments\n");
+    let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default());
+    assert_eq!(inks.len(), 1);
+    assert_eq!(inks.get(&full[..127]), Some(&full));
+
+    header.push_str("%%+ 1 0 0 0 (Ink 1000)\n%%EndComments\n");
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default()).is_empty());
+}
+
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
 /// art alike: each path stays linked to its own swatch, also where two names start alike, and one
 /// warning says so. Names of 1,024 bytes are kept as they are.

@@ -552,6 +552,18 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
     read.map_err(|unread| unread.error)
 }
 
+/// Map shortened PostScript spot ink names to their full names in the editing data.
+/// Return an empty map if the creator is not VectorCraft or if the header reader skips custom colors because the list is full.
+#[inline(never)]
+pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> HashMap<String, String> {
+    let header = Reader::header_of(data, names);
+    if !header.symbols_own_size || header.custom_colors_left_out {
+        return HashMap::new();
+    }
+    let inks = header.custom_colors.iter().map(|n| n.name.as_str());
+    crate::colorants::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect()
+}
+
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't, and the version that decides whether crop areas are artboards when the editing data has
@@ -561,14 +573,8 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     with_known_black(|mode| {
         let mut header = Reader::header_of(ps, names);
         if !header.custom_colors.is_empty() {
-            let editing = Reader::header_of(data, names);
-            let inks = editing.custom_colors.iter().map(|n| n.name.as_str());
-            if editing.symbols_own_size && inks.clone().any(|n| n.len() > crate::colorants::MAX_NAME) {
-                // Only when the editing data names VectorCraft as its creator do matching program inks
-                // stand for shortened names. The writer numbers shortened names around existing inks.
-                let shortened: HashSet<_> = crate::colorants::shortened_names(inks).into_values().collect();
-                header.custom_colors.retain(|n| !shortened.contains(&n.name));
-            }
+            let shortened = shortened_inks(data, names);
+            header.custom_colors.retain(|n| !shortened.contains_key(&n.name));
         }
         let mut read = Reader::read_whole(|| {
             let mut r = Reader::boxed(data, names, &header.custom_colors, mode);
@@ -872,6 +878,8 @@ struct Reader<'a> {
     author: Option<String>,
     /// The custom colors the header's `%%CMYKCustomColor` and `%%RGBCustomColor` define.
     custom_colors: Vec<Named>,
+    /// The reader skipped a header custom color because the list was full.
+    custom_colors_left_out: bool,
     /// The last header comment defined custom colors (CMYK when true), which a `%%+` line continues.
     custom_more: Option<bool>,
     /// The header ended (`%%EndComments`).
@@ -1430,6 +1438,7 @@ impl<'a> Reader<'a> {
             active_board: None,
             author: None,
             custom_colors: Vec::new(),
+            custom_colors_left_out: false,
             custom_more: None,
             header_done: false,
             variables: VariableRead::default(),
