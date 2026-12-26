@@ -139,7 +139,7 @@ fn keeps_shape(n: &Node) -> bool {
 /// Whether an object whose effects copy it is drawn with copies here: not where it is baked again
 /// without any, to count what they hold ([`vectorcraft_doc::live::without_copies`]).
 fn draws_copies() -> bool {
-    vectorcraft_doc::live::copies_fit(0)
+    vectorcraft_doc::live::EffectCopies::default().take(0)
 }
 
 /// How many copies with marks of their own ([`with_marks`]) the effects before and at `t`, a

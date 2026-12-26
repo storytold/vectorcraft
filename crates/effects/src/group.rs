@@ -2658,7 +2658,7 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t, keep));
     }
-    let PreparedContainer { mut m, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
+    let PreparedContainer { mut m, sources, guides, paint, carry, before_effects } = prepare_container(doc, n, keep)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
@@ -2666,7 +2666,8 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
         // Members that are still live here (under traps, or past a Pathfinder's budget) stay live.
         let charges = RepeaterCharges::now();
-        let shapes = member_shapes(doc, &m);
+        let mut shapes = sources.map_or_else(Vec::new, |s| member_shapes(doc, &s));
+        shapes.extend(member_shapes(doc, &m));
         drop_shaper_sources(&mut m);
         let bounds = crate::reshape::clip_bounds(doc, &m);
         charges.take_back();
