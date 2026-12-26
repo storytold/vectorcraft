@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling, Selection};
+use vectorcraft_doc::{Appearance, Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling, Selection};
 use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 
 use super::buildcmds::LivePaintMove;
@@ -347,6 +347,7 @@ pub(super) fn layer_color_param(v: &Value) -> std::result::Result<LayerColor, St
 /// stored as the object name ([`vectorcraft_doc::xml_id`]).
 fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
     if let Some(v) = str_param(p, "name") {
+        super::buildcmds::keep_live_paint(n);
         if v.trim().is_empty() {
             // A layer keeps a name; an object goes back to its generated `<Kind>` one.
             if !n.is_layer() {
@@ -1190,50 +1191,91 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         _ => object_param(p, "parent", C)?,
     };
     let index = p.get("index").and_then(Value::as_u64).map_or(usize::MAX, index);
-    let d = &s.doc()?.doc;
-    let n = d.node(id).ok_or(EngineError::NoNode(id))?;
-    let compound = parent.and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
-    if let Some(c) = compound {
-        if !matches!(n.kind, NodeKind::Path { guide: false, .. }) {
-            return Err(bad(C, "a compound path holds only paths"));
+    let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
+    s.edit(plan.label(), |d, sel| plan.apply(d, sel))?;
+    ok()
+}
+
+/// The move of one object to a place in the tree, as `node.move` makes it: planned on the document
+/// before the move, which refuses what does not go there, then applied inside an edit.
+pub(super) struct NodeMove {
+    id: NodeId,
+    /// The container the object leaves.
+    from: Option<NodeId>,
+    parent: Option<NodeId>,
+    index: usize,
+    /// The compound path the object, a path, goes into.
+    into: Option<NodeId>,
+    /// The empty compound path the path goes into and the paint it takes.
+    paint: Option<(NodeId, vectorcraft_doc::Shared<Appearance>)>,
+    /// Whether the compound path the path leaves or goes into is pixel-aligned.
+    from_aligned: bool,
+    /// The paint and pixel alignment of the compound path the path leaves for a layer or a group.
+    out_of: Option<(vectorcraft_doc::Shared<Appearance>, bool)>,
+    /// The Intertwine group the object leaves.
+    left: Vec<NodeId>,
+    live_paint: LivePaintMove,
+}
+
+impl NodeMove {
+    /// Plan moving `id` to `index` among the children of `parent` (`None`: the top level) for
+    /// command `cmd`, which the errors name.
+    pub(super) fn plan(d: &Document, id: NodeId, parent: Option<NodeId>, index: usize, cmd: &str) -> Result<Self> {
+        let n = d.node(id).ok_or(EngineError::NoNode(id))?;
+        let compound = parent.and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
+        if let Some(c) = compound {
+            if !matches!(n.kind, NodeKind::Path { guide: false, .. }) {
+                return Err(bad(cmd, "a compound path holds only paths"));
+            }
+            // A clip group's or clipping layer's clipping path stays where it is: without it, the
+            // next object up would become the clipping path.
+            if d.position(id).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
+                return Err(bad(cmd, "a clipping path does not go into a compound path; release the clipping mask first"));
+            }
+            if !d.is_editable(c.id) {
+                return Err(bad(cmd, "the compound path is hidden or locked"));
+            }
+        } else if !accepts(d, parent, n) {
+            return Err(bad(cmd, "layers go only at the top level or in layers, objects in layers and groups"));
         }
-        // A clip group's or clipping layer's clipping path stays where it is: without it, the
-        // next object up would become the clipping path.
-        if d.position(id).is_some_and(|(from, i, _)| i == 0 && from.and_then(|f| d.node(f)).is_some_and(Node::clips)) {
-            return Err(bad(C, "a clipping path does not go into a compound path; release the clipping mask first"));
+        // The clipping path stays at the bottom of its clip group or clipping layer.
+        let from = d.parent_of(id);
+        let clips = |p: Option<NodeId>| p.and_then(|p| d.node(p)).filter(|p| p.clips());
+        let is_mask = clips(from).and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == id);
+        if is_mask && (parent != from || index != 0) {
+            return Err(bad(cmd, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
         }
-        if !d.is_editable(c.id) {
-            return Err(bad(C, "the compound path is hidden or locked"));
+        let index =
+            if !is_mask && clips(parent).and_then(Node::children).is_some_and(|c| c.iter().any(|c| c.id != id)) { index.max(1) } else { index };
+        // An empty compound path takes the paint of the first path that goes into it: the path's own,
+        // or the paint of the compound path it leaves, which is what painted it.
+        let from_compound = from.and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
+        let shown = from_compound.map_or(&n.appearance, |p| &p.appearance);
+        let paint = compound.filter(|c| c.children().is_some_and(Vec::is_empty)).map(|c| (c.id, shown.clone()));
+        let into = compound.map(|c| c.id);
+        // A compound path that is pixel-aligned already snaps the path it takes, too.
+        let from_aligned = from_compound.is_some_and(|c| c.extras().pixel_aligned) || compound.is_some_and(|c| c.extras().pixel_aligned);
+        // A path that leaves a compound path for a layer or a group takes the compound path's paint and
+        // pixel alignment, as Release Compound Path gives them to its paths.
+        let out_of = from_compound.filter(|_| compound.is_none()).map(|c| (c.appearance.clone(), c.extras().pixel_aligned));
+        if let Some(what) = super::intertwine::refused_in(d, parent, n) {
+            return Err(bad(cmd, format!("{what} can't be intertwined")));
         }
-    } else if !accepts(d, parent, n) {
-        return Err(bad(C, "layers go only at the top level or in layers, objects in layers and groups"));
+        let live_paint = LivePaintMove::plan(d, &[id], parent, false)?;
+        let left = super::intertwine::groups_of(d, &[id]);
+        Ok(Self { id, from, parent, index, into, paint, from_aligned, out_of, left, live_paint })
     }
-    // The clipping path stays at the bottom of its clip group or clipping layer.
-    let from = d.parent_of(id);
-    let clips = |p: Option<NodeId>| p.and_then(|p| d.node(p)).filter(|p| p.clips());
-    let is_mask = clips(from).and_then(Node::children).and_then(|c| c.first()).is_some_and(|c| c.id == id);
-    if is_mask && (parent != from || index != 0) {
-        return Err(bad(C, "the clipping path stays at the bottom of its clip group; release the clipping mask first"));
+
+    /// The name of the undo step of a move by itself.
+    fn label(&self) -> &'static str {
+        if self.live_paint.joins() { "Merge Live Paint" } else { "Reorder" }
     }
-    let index = if !is_mask && clips(parent).and_then(Node::children).is_some_and(|c| c.iter().any(|c| c.id != id)) { index.max(1) } else { index };
-    // An empty compound path takes the paint of the first path that goes into it: the path's own,
-    // or the paint of the compound path it leaves, which is what painted it.
-    let from_compound = d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
-    let shown = from_compound.map_or(&n.appearance, |p| &p.appearance);
-    let paint = compound.filter(|c| c.children().is_some_and(Vec::is_empty)).map(|c| (c.id, shown.clone()));
-    let into = compound.map(|c| c.id);
-    // A compound path that is pixel-aligned already snaps the path it takes, too.
-    let from_aligned = from_compound.is_some_and(|c| c.extras().pixel_aligned) || compound.is_some_and(|c| c.extras().pixel_aligned);
-    // A path that leaves a compound path for a layer or a group takes the compound path's paint and
-    // pixel alignment, as Release Compound Path gives them to its paths.
-    let out_of = from_compound.filter(|_| compound.is_none()).map(|c| (c.appearance.clone(), c.extras().pixel_aligned));
-    if let Some(what) = super::intertwine::refused_in(d, parent, n) {
-        return Err(bad(C, format!("{what} can't be intertwined")));
-    }
-    let live_paint = LivePaintMove::plan(d, &[id], parent, false)?;
-    let label = if live_paint.joins() { "Merge Live Paint" } else { "Reorder" };
-    let left = super::intertwine::groups_of(d, &[id]);
-    s.edit(label, |d, sel| {
+
+    /// Move the object in `d`, the document [`NodeMove::plan`] read, and give it the paint and pixel
+    /// alignment it has in its new place. Objects of `sel` that the move left hidden, locked or gone
+    /// are deselected.
+    pub(super) fn apply(self, d: &mut Document, sel: &mut Selection) -> Result<()> {
+        let Self { id, from, parent, index, into, paint, from_aligned, out_of, left, live_paint } = self;
         d.keep_template_sources(&[id], |d| d.move_node(id, parent, index))?;
         if let Some((c, appearance)) = paint
             && let Some(n) = d.node_mut(c)
@@ -1247,7 +1289,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(c) = into {
             let mut aligned = from_aligned;
             if let Some(m) = d.node_mut(id) {
-                m.appearance = vectorcraft_doc::Appearance::default().into();
+                m.appearance = Appearance::default().into();
                 aligned |= std::mem::take(&mut m.extras_mut().pixel_aligned);
                 if let NodeKind::Path { live, .. } = &mut m.kind {
                     *live = None;
@@ -1274,8 +1316,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(())
-    })?;
-    ok()
+    }
 }
 
 /// The rectangle from `x`, `y`, `width` and `height`, each defaulting to `default`'s. Sides are kept as given.

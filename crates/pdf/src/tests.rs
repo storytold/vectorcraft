@@ -38,6 +38,7 @@ mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
+mod nested_patterns;
 mod output;
 mod pdf13;
 mod pdfx;
@@ -793,6 +794,107 @@ fn dash_offsets_beyond_a_billion_points_wrap_into_their_pattern() {
     n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![5.0, 5.0], offset: -2_147_483_649.0, align_corners: false });
     add(&mut d, n);
     assert!(uncompressed(&d).contains("[5 5]1 d"));
+}
+
+/// A 40 pt square painted with a pattern of `art` whose tiles are too small for a tiling pattern and
+/// too many for a fill, in a document whose one brush is Dots.
+fn dense_pattern_doc(art: Node, stroked: bool) -> Document {
+    let mut d = doc(100.0, 100.0);
+    let dots = vectorcraft_brush::BrushKind::Scatter(Default::default());
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Dots".into(), kind: dots }]);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(art)]) });
+    let tiled = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e-7) };
+    let (fill, stroke) = if stroked { (Paint::None, tiled) } else { (tiled, Paint::None) };
+    add(&mut d, Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(fill, stroke, 4.0)));
+    d
+}
+
+/// The colors `d` is written with, and its warnings about patterns.
+fn written_fills(d: &Document) -> (Vec<String>, Vec<String>) {
+    let mut out = export_with_report(d, &PdfOptions::default()).unwrap();
+    out.warnings.retain(|w| w.contains("pattern"));
+    (leaf_fills(&import(&out.bytes).unwrap()), out.warnings)
+}
+
+/// A pattern fill or stroke written as its tiles that needs more of them than a fill places is
+/// written in its art's color, or gray where the art has none to take, with a warning. Art that
+/// paints nothing writes nothing.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let square = |fill: Paint| Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+    for stroked in [false, true] {
+        let (fills, warnings) = written_fills(&dense_pattern_doc(square(Paint::solid(red)), stroked));
+        assert_eq!(fills, [red.to_hex()], "stroked: {stroked}");
+        assert!(warnings.len() == 1 && warnings[0].contains("as one color"), "{warnings:?}");
+    }
+    let mut gray = doc(100.0, 100.0);
+    add(&mut gray, rect_node(Rect::new(20.0, 20.0, 60.0, 60.0), Color::gray(0.5)));
+    let brushed = |brush: &str| {
+        let mut n = square(Paint::None);
+        let stroke = vectorcraft_doc::StrokeLayer { brush: Some(brush.into()), ..vectorcraft_doc::StrokeLayer::new(Paint::solid(red), 1.0) };
+        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+        n
+    };
+    assert_eq!(written_fills(&dense_pattern_doc(brushed("Dots"), false)).0, written_fills(&gray).0, "the brush draws its own art");
+    assert_eq!(written_fills(&dense_pattern_doc(brushed("Missing"), false)).0, [red.to_hex()], "a plain line");
+    assert_eq!(written_fills(&dense_pattern_doc(square(Paint::None), false)), (vec![], vec![]));
+    // The color is as see-through as the art. It blends as the art does while the fill is opaque.
+    let mut d = dense_pattern_doc(Node { opacity: 0.5, blend: BlendMode::Multiply, ..square(Paint::solid(red)) }, false);
+    let text = uncompressed(&d).replace(' ', "");
+    assert!(text.contains("/ca0.5") && text.contains("/BM/Multiply"));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    let text = uncompressed(&d).replace(' ', "");
+    assert!(text.contains("/ca0.25") && !text.contains("/BM/Multiply"));
+}
+
+/// The color that stands in for a pattern overprints as the art it comes from does. On a separation
+/// plate it darkens what is below, art without the plate's ink adds nothing, and art without a color
+/// to take is left out with a warning, since gray there is ink.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_overprints_and_separates_as_its_art_does() {
+    let square = |overprint: bool| {
+        let fill = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let mut n = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().overprint = overprint;
+        n
+    };
+    let cmyk = |art: Node| {
+        let mut d = dense_pattern_doc(art, false);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        d
+    };
+    let plate = |d: &Document, ink: &str| crate::print::plate_document(d, &Default::default(), ink);
+    for overprint in [false, true] {
+        let d = cmyk(square(overprint));
+        assert_eq!(uncompressed(&d).contains("/OP true/op true"), overprint);
+        let cyan = plate(&d, "Cyan");
+        assert_eq!(written_fills(&cyan).0, [Color::BLACK.to_hex()], "full ink");
+        assert_eq!(uncompressed(&cyan).contains("/Darken"), overprint);
+        let magenta = written_fills(&plate(&d, "Magenta")).0;
+        assert_eq!(magenta, if overprint { vec![] } else { vec![Color::WHITE.to_hex()] }, "white knocks out unless it overprints");
+    }
+    // Simulated overprints darken on the page.
+    let settings = serde_json::from_value(serde_json::json!({"advanced": {"overprints": "simulate"}})).unwrap();
+    let simulated = uncompressed(&crate::print::printed_document(&cmyk(square(true)), &settings));
+    assert!(simulated.contains("/Darken") && !simulated.contains("/OP true"));
+
+    let symbol = || Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    let (fills, warnings) = written_fills(&plate(&cmyk(symbol()), "Cyan"));
+    assert!(fills.is_empty(), "{fills:?}");
+    assert!(warnings.len() == 1 && warnings[0].contains("left out of plates"), "{warnings:?}");
+
+    // An opacity mask's art isn't ink: its fill is gray on a plate too.
+    let mut masked = cmyk(symbol());
+    let id = masked.layers[0].children().unwrap()[0].id;
+    let shown = masked.node_mut(id).unwrap();
+    let art = Node { id: NodeId(901), ..shown.clone() };
+    shown.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    shown.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    let (_, warnings) = written_fills(&plate(&masked, "Cyan"));
+    assert!(warnings.len() == 1 && warnings[0].contains("as one color"), "{warnings:?}");
 }
 
 /// The page of an artboard beyond a billion points is left blank: what is on it would be placed

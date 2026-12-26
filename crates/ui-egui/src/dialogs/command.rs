@@ -2031,10 +2031,10 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
     }
 
-    /// Params that are not an object go to the command as they do with Open Repeat Options After Making a Repeat
-    /// off: the preference opens no dialog for them.
+    /// Params that are not an object are refused with Open Repeat Options After Making a Repeat on as they are with
+    /// it off: no repeat is made and no dialog opens.
     #[test]
-    fn repeat_make_with_params_that_are_not_an_object_ignores_the_preference() {
+    fn repeat_make_with_params_that_are_not_an_object_is_refused() {
         let run = |on: bool| {
             let mut app = windowed();
             app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
@@ -2047,7 +2047,7 @@ mod tests {
         };
         let (off, on) = (run(false), run(true));
         assert!(!on.0, "no dialog opens");
-        assert_eq!(on.2, 2, "the command makes the repeat with its defaults");
+        assert_eq!(on.2, 1, "the rectangle is the only undo step: no repeat is made");
         assert_eq!(on, off, "the call does what it does with the preference off");
     }
 

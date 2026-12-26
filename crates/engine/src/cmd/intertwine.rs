@@ -21,6 +21,7 @@
 //! and Send to Back where three or more objects overlap:
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -491,12 +492,20 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself but its visible Pathfinder effects, which
 /// do nothing on an Intertwine group and would combine its art; the generated art gets ids of its own.
-fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
+/// The objects of the blends that expand in the copies are taken from `left`.
+fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
     let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
-    let children = vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect();
+    let room = Cell::new(Some(*left));
+    let charge = |count: usize| {
+        room.set(room.get().and_then(|left| left.checked_sub(count)));
+        room.get().is_some()
+    };
+    let children = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
+    *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
     g.appearance.effects = g.effects_as_group();
     g.kind = NodeKind::Group { children, clip: false };
+    vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, id));
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
@@ -504,7 +513,8 @@ fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
 
 /// Object › Expand: every Intertwine group in the subtrees of `roots` becomes a group of the art
 /// it draws ([`expand_group`]), inner ones first so an outer one copies plain art. Returns how
-/// many. Copies of groups in `expanded_blends` take their object counts from `left`.
+/// many. Copies of groups in `expanded_blends` and the blends that expand in the copies take their
+/// object counts from `left`.
 /// A live Intertwine is expanded before it can be ungrouped:
 /// <https://community.adobe.com/questions-652/expand-ungroup-800281>.
 pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId], expanded_blends: &HashSet<NodeId>, left: &mut usize) -> Result<usize> {
@@ -522,7 +532,7 @@ pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId], expanded_bl
         }
     }
     for g in groups.iter().rev() {
-        expand_group(d, *g)?;
+        expand_group(d, *g, left)?;
     }
     Ok(groups.len())
 }

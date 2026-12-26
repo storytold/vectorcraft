@@ -427,8 +427,10 @@ fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a F
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     with_trim_param(s, p, C, |s| {
         // Inside an interaction the stages record no undo steps, so a failed Expand puts back the
-        // document and selection it started from while that interaction is still open.
-        let checkpoint = s.active().filter(|st| st.interaction.is_some()).map(|st| (st.uid, st.doc.clone(), st.selection.clone()));
+        // document and selection it started from while that interaction is still open, and the
+        // interaction's step names its objects as it did before.
+        let checkpoint =
+            s.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, st.doc.clone(), st.selection.clone(), it.suppress_subject)));
         let scope = s.begin_undo_scope();
         let saved = scope.as_ref().and_then(|scope| s.document_mut(scope.uid)).map(|st| {
             let h = &mut st.history;
@@ -452,11 +454,12 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
             s.end_undo_scope(scope, result.is_err());
         }
         if result.is_err()
-            && let Some((uid, doc, selection)) = checkpoint
+            && let Some((uid, doc, selection, suppress_subject)) = checkpoint
             && let Some(st) = s.document_mut(uid)
-            && st.interaction.is_some()
+            && let Some(it) = &mut st.interaction
             && !Arc::ptr_eq(&st.doc, &doc)
         {
+            it.suppress_subject = suppress_subject;
             st.doc = doc;
             st.selection = selection;
             st.revision += 1;
@@ -1283,6 +1286,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         made.set(made.get() + size);
         g.id = *id;
+        vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, *id));
         fresh_ids(d, &mut g);
         *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = g;
         count += 1;

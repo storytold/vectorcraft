@@ -9,6 +9,9 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, Ima
 
 use crate::*;
 
+mod nested_patterns;
+mod scaled_patterns;
+
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
 fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
     let mut d = Document::new(200.0, 200.0);
@@ -845,6 +848,14 @@ fn a_pattern_of_too_many_tiles_inks_a_plate_only_with_its_own_color() {
     let white = || square(Paint::solid(Color::WHITE));
     assert_eq!(run(white(), true, true), (false, true));
     assert_eq!(run(white(), false, true), (true, true), "white that knocks out is drawn");
+    let brushed = || {
+        let mut n = square(Paint::None);
+        let stroke =
+            vectorcraft_doc::StrokeLayer { brush: Some("Missing".into()), ..vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::gray(0.25)), 1.0) };
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        n
+    };
+    assert_eq!(run(brushed(), false, true), (true, true), "a stroke whose brush the document lacks is a plain line");
     for plate in [false, true] {
         assert_eq!(run(square(Paint::None), false, plate), (false, false));
     }
@@ -867,6 +878,29 @@ fn the_color_of_a_pattern_of_too_many_tiles_overprints_as_its_art_does() {
         let (on, filled) = (line_at(&body, |l| l == "true op"), line_at(&body, |l| l.ends_with("rectfill")));
         assert!(filled.is_some(), "{body}");
         assert_eq!(on.is_some_and(|on| on < filled.unwrap()), overprint, "{body}");
+    }
+}
+
+/// The color that stands in for a pattern is written opaque, with the warning, where the art it
+/// comes from is see-through or blends.
+#[test]
+fn the_color_of_a_pattern_of_too_many_tiles_warns_of_its_arts_transparency() {
+    use vectorcraft_doc::color::BlendMode;
+    for (opacity, blend, warned) in [(1.0, BlendMode::Normal, false), (0.5, BlendMode::Normal, true), (1.0, BlendMode::Multiply, true)] {
+        let mut d = doc_with(|_| vec![]);
+        let mut dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+        let fill = dot.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend) = (opacity, blend);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(dot)]));
+        let mut n = red_rect(&mut d);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::scale(1e-3) };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let (eps, ai) = (export(&d, &opts(&d), None, None).unwrap(), export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap());
+        for (name, warnings) in [("EPS", eps.warnings), ("legacy", ai.warnings)] {
+            assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{name}: {warnings:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("written opaque")), warned, "{name}: {warnings:?}");
+        }
     }
 }
 
@@ -1206,6 +1240,24 @@ fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
     assert!(ps.contains("/VCdn0 [/DeviceN [(Harbor) cvn (Berry) cvn ] /DeviceCMYK"), "{ps}");
     assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// The middle of a gradient between two amounts of black ink stays black ink alone when its
+/// midpoint is moved.
+#[test]
+fn a_moved_midpoint_between_blacks_uses_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    for (a, b, ramps) in [
+        (Color::gray(0.0), Color::gray(1.0), ["/C0 [1] /C1 [0.5]", "/C0 [0.5] /C1 [0]"]),
+        (k(0.0), k(1.0), ["/C0 [0 0 0 0] /C1 [0 0 0 0.5]", "/C0 [0 0 0 0.5] /C1 [0 0 0 1]"]),
+    ] {
+        let d = spot_gradient_doc(vec![GradientStop { midpoint: 0.25, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/Bounds [0.25 ]"), "{a:?}: {page}");
+        for ramp in ramps {
+            assert!(page.contains(ramp), "{a:?}: no {ramp} in {page}");
+        }
+    }
 }
 
 /// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
@@ -3854,7 +3906,7 @@ fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
         let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
         let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
         cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
-        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0));
+        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0), 1.0);
         assert!(exact, "size {size}: the bars are united");
         // By the even-odd rule.
         let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;
@@ -3876,7 +3928,7 @@ fn the_clip_outside_a_contour_that_crosses_itself_leaves_out_its_middle() {
     // The second time around is nearer the middle.
     let twice = closed((0..12).map(|i| around(if i < 6 { 40.0 } else { 30.0 }, f64::from(i) / 6.0)).collect());
     for (name, shape) in [("star", &star), ("twice around", &twice)] {
-        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0);
         assert!(exact, "{name}: united");
         assert_eq!(clip.winding(Point::new(50.0, 50.0)) % 2, 0, "{name}: its middle is covered");
         assert_ne!(clip.winding(Point::new(5.0, 5.0)) % 2, 0, "{name}: beside it");

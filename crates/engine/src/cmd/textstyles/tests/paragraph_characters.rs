@@ -116,7 +116,11 @@ fn changing_a_paragraph_style_updates_the_characters_that_follow_it() {
         s.execute("paraStyle.apply", &json!({"name": "Body", "id": id, "start": 0, "end": 7})).unwrap();
         let undo = undo_len(&s);
         let change = |s: &mut Session, mut p: Value| {
-            (p["name"], p["to"]) = (json!("Body"), json!("Body"));
+            p["name"] = json!("Body");
+            // Only Edit renames.
+            if command == "paraStyle.edit" {
+                p["to"] = json!("Body");
+            }
             s.execute(command, &p).unwrap();
         };
         change(&mut s, json!({"charAttrs": {"size": 18.0, "tracking": 80.0}}));
@@ -662,7 +666,11 @@ fn paragraph_style_character_attributes_are_checked() {
         (json!([1]), "charAttrs must be an object"),
     ] {
         for (command, name) in [("paraStyle.new", "Other"), ("paraStyle.setAttrs", "Body"), ("paraStyle.edit", "Body")] {
-            let p = json!({"name": name, "to": name, "attrs": {}, "charAttrs": chars});
+            let mut p = json!({"name": name, "attrs": {}, "charAttrs": chars});
+            // Only Edit renames.
+            if command == "paraStyle.edit" {
+                p["to"] = json!(name);
+            }
             let e = s.execute(command, &p).unwrap_err().to_string();
             assert!(e.contains(why), "{command} {chars}: {e}");
         }

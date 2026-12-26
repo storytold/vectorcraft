@@ -39,6 +39,7 @@ pub use fragment::{TypeFragment, round_drawn_length};
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
 pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
+pub(crate) use object::is_similarity;
 pub use para_style::{
     Burasagari, Composer, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kashida, Kinsoku, KinsokuShoriType, LeadingModel,
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
@@ -51,8 +52,9 @@ pub use tabs_lists::{
     TabAlign, TabStop,
 };
 pub use wrap::{
-    MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded,
-    same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap,
+    resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_outline_units,
+    wrap_source_objects, wrap_sources, wrap_work,
 };
 
 /// A text object. `runs` split into paragraphs at `\n`.
