@@ -103,6 +103,12 @@ pub(crate) fn shortened_names<'a>(inks: impl Iterator<Item = &'a str>) -> HashMa
     names
 }
 
+/// Returns whether `name` has a byte length that [`shortened_names`] can produce.
+pub(crate) fn may_be_shortened(name: &str) -> bool {
+    // The shortest numbered name loses three bytes at the character boundary and adds " 2".
+    (MAX_NAME - NUMBER_ROOM - 1..=MAX_NAME).contains(&name.len())
+}
+
 /// `name` cut to at most `max` bytes, between two characters.
 fn cut(name: &str, max: usize) -> &str {
     name.get(..name.floor_char_boundary(max)).unwrap_or(name)
@@ -146,6 +152,21 @@ mod tests {
         let d = doc(&names);
         let written = names.each_ref().map(|n| Colorants::new(&d).name(n, false));
         assert_eq!(written, [stem, format!("{base} 3"), format!("{base} 2")]);
+    }
+
+    #[test]
+    fn may_be_shortened_accepts_generated_lengths() {
+        for character in ["v", "é", "界", "😀"] {
+            let stem = character.repeat(127);
+            let names = [format!("{stem}A"), format!("{stem}B")];
+            let shortened = shortened_names(names.iter().map(String::as_str));
+            assert_eq!(shortened.len(), names.len());
+            for name in shortened.values() {
+                assert!(may_be_shortened(name), "{name:?}");
+            }
+        }
+        assert!(!may_be_shortened(&"v".repeat(128)));
+        assert!(!may_be_shortened(&"v".repeat(20)));
     }
 
     #[test]

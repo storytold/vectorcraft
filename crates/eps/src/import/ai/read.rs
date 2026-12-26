@@ -223,6 +223,7 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
+pub(crate) use directives::MAX_CUSTOM_COLORS;
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
@@ -552,16 +553,19 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
     read.map_err(|unread| unread.error)
 }
 
-/// Map shortened PostScript spot ink names to their full names in the editing data.
-/// Return an empty map if the creator is not VectorCraft or if the header reader skips custom colors because the list is full.
+/// Returns a map from shortened PostScript spot ink names to full names. Returns an empty map for
+/// another program's data and `None` when our editing data lists more custom colors than we read.
 #[inline(never)]
-pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> HashMap<String, String> {
+pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap<String, String>> {
     let header = Reader::header_of(data, names);
-    if !header.symbols_own_size || header.custom_colors_left_out {
-        return HashMap::new();
+    if !header.symbols_own_size {
+        return Some(HashMap::new());
+    }
+    if header.custom_colors_left_out {
+        return None;
     }
     let inks = header.custom_colors.iter().map(|n| n.name.as_str());
-    crate::colorants::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect()
+    Some(crate::colorants::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
 }
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
@@ -572,8 +576,7 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> HashMap<String
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| {
         let mut header = Reader::header_of(ps, names);
-        if !header.custom_colors.is_empty() {
-            let shortened = shortened_inks(data, names);
+        if !header.custom_colors.is_empty() && let Some(shortened) = shortened_inks(data, names) {
             header.custom_colors.retain(|n| !shortened.contains_key(&n.name));
         }
         let mut read = Reader::read_whole(|| {

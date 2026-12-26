@@ -1243,7 +1243,7 @@ fn legacy_pattern(section: &[u8]) -> Legacy {
 }
 
 /// How many custom colors the header may define.
-pub(super) const MAX_CUSTOM_COLORS: usize = 1000;
+pub(crate) const MAX_CUSTOM_COLORS: usize = 1000;
 
 /// The longest string the header's comments may give, in bytes.
 const MAX_STRING: usize = 4096;
