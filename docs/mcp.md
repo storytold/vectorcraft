@@ -8182,7 +8182,9 @@ off. A neutral group in a knockout group that has no opacity, blend mode or othe
 members come back as elements of the group around it. Place and the `clipboard.import*` commands leave the layers of a
 file out, and put the objects of a knockout layer in one knockout group, without its template sublayers and ruler guides
 (Place leaves out the paths made into guides too). Both also make a group of a layer with another look of its own (see
-Place). `warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
+Place). A layer that directly contains paths made into guides and nothing else makes no group. `clipboard.import*` brings
+those guides in loose.
+`warnings` of a `clipboard.import*` command reports template sublayers left out this way. When
 `clipboard.importPdf` reads the page and not a file's editing data, the page has no layers.
 That group adds a level: `warnings` of the command reports art that is then too deep and is merged or left out.
 When editable art of any file nests too deep where `file.place` or a paste after `clipboard.import*` puts it (inside an
@@ -12645,10 +12647,12 @@ overlaps no transparency stays linked, except with `textToOutlines` when its fil
 envelope, a blend, a live Repeat or another live object that holds the placed document, `strokesToOutlines` alone
 leaves the placed document linked. The command otherwise replaces the placed
 document with an editable copy of the art it shows (for a PDF, the placed page) and outlines the type or strokes in it.
-Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
-instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
-fill or stroke set on the placed document itself, which the page does not show, is left out. A placed document that is
-or is in a clipping path stays linked. A placed document whose file is missing or changed also stays linked, unless the app
+Type takes the fonts the file carries. Images and gradients in the art keep their kind. Art that nests too deep where it
+takes the place of the placed document is merged or left out with a warning, which PDF, EPS and print output also give
+when the bounds of the placed document reach an exported page. A placed document or a symbol instance in the art is
+replaced the same way when it holds such type or strokes, and stays as it is when it does not. A fill or stroke set on
+the placed document itself, which the page does not show, is left out. A placed document that is or is in a clipping path
+stays linked. A placed document whose file is missing or changed also stays linked, unless the app
 still has the contents that were placed, which the page then shows and the command converts. In the art, a symbol
 instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
 included, when its symbol or its opacity mask holds a placed document. When either option is on and one of these
@@ -20129,8 +20133,11 @@ notes clears the notes message that an earlier Copy or Cut left. The `clipboard.
 replies still list every note of their own format.
 
 The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
-group with that look. The objects of other layers come in loose, as described below. The art of a hidden layer comes in
-hidden, its group too, except with `clipboard.importSvg`, which brings both in visible.
+group with that look. A layer that directly contains paths made into guides and nothing else makes no group, and its
+guides come in loose. The group adds a level, and a layer whose art is all left out for being nested or drawn too deep
+in it makes no group either: its guides come in loose, and the import is refused when nothing else is left. The objects
+of other layers come in loose, as described below. The art of a hidden layer comes in hidden, its group too, except with
+`clipboard.importSvg`, which brings both in visible.
 Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,

@@ -2562,8 +2562,8 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
-/// Notes on the images flattening makes, including decode failures on and off the output pages.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Notes on flattening, including decode failures and depth limits on and off the output pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputNotes {
     /// Transparent art was flattened, not only type, strokes or overprints changed.
     pub(crate) flattened: bool,
@@ -2578,6 +2578,11 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
+    /// What was done to art that nested too deep in the placed files whose art replaced them, each
+    /// once ([`FileNotes::nested`]).
+    pub(crate) nested: Vec<String>,
+    /// A file's art nested too deep, even if the file does not draw on the output pages.
+    pub(crate) nested_anywhere: bool,
 }
 
 /// The part of a page that the clipping around an object leaves visible.
@@ -3563,7 +3568,8 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
+/// and the page-specific notes on undecoded images and on art nested too deep limited to
+/// `note_regions` (each anywhere when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
@@ -3610,7 +3616,10 @@ fn flatten_expanded_with(
         }
         return Ok(None);
     }
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut FileNotes::default())?;
+    let mut files = FileNotes { pages: note_regions.map(<[Rect]>::to_vec), ..FileNotes::default() };
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut files)?;
+    notes.nested = files.nested;
+    notes.nested_anywhere = files.nested_anywhere;
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -4285,6 +4294,7 @@ pub(super) fn apply_with_repeat_placement(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut files = Files::new();
+    files.pages.clone_from(&notes.pages);
     notes.unread = 0;
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
     for k in plan.work {
@@ -4298,6 +4308,7 @@ pub(super) fn apply_with_repeat_placement(
         let _fonts = lend_opened_fonts(d, &files);
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips)?);
     }
+    notes.nested_anywhere = files.nested_anywhere;
     notes.nested = files.into_nested();
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());

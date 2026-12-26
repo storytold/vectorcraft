@@ -19,7 +19,7 @@ use crate::EngineError;
 
 use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
-use super::only_templates;
+use super::nothing_left;
 use super::private::PRIVATE;
 use super::{Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
 
@@ -1243,7 +1243,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
     if clip.is_empty() {
-        if let Some(error) = only_templates(cmd, &loaded.warnings) {
+        if let Some(error) = nothing_left(cmd, &loaded.warnings) {
             return Err(error);
         }
         return Err(bad(cmd, "the picture has no objects"));

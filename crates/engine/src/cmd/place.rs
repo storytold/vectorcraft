@@ -984,7 +984,8 @@ pub(crate) const OMITTED_TEMPLATE_SUBLAYERS_WARNING: &str = "the template sublay
 /// leaves out the paths made into guides too. These paths paste as those of other layers do, and
 /// a layer that holds nothing else makes no group. A warning tells of the template sublayers
 /// pasting leaves out. What the added levels nest too deep in the group is merged, and symbol
-/// instances and pattern paints they draw too deep are left out, as importers do, with a warning.
+/// instances and pattern paints they draw too deep are left out, as importers do, with a warning. A
+/// group that loses all its art this way is left out too, and only its guides are kept.
 pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
     /// Turns layer `n` into a group and converts its sublayers, omitting templates and sublayers
     /// emptied by their omission. Keeps paths made into guides when `path_guides` is set and
@@ -1045,10 +1046,13 @@ pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &m
     if templates {
         warnings.push(OMITTED_TEMPLATE_SUBLAYERS_WARNING.into());
     }
+    let held: Vec<bool> = groups.iter().map(|group| holds_objects(group, false)).collect();
     // A layer is 1 deep, what it holds 2. None of the groups is as deep as an object can be, so each
-    // stays.
+    // is still there.
     doc.limit_art_noting(&mut groups, 2 + usize::from(placed), warnings);
-    for (i, group) in layers.into_iter().zip(groups) {
+    for ((i, group), held) in layers.into_iter().zip(groups).zip(held) {
+        // A group that lost all its art is left out: its guides come in loose.
+        let emptied = held && !holds_objects(&group, false);
         // The group has the layer's look now: kept on the layer too, it would apply twice.
         let layer = Arc::make_mut(&mut doc.layers[i]);
         layer.set_clips(false);
@@ -1059,9 +1063,52 @@ pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &m
             extras.mask = None;
         }
         if let Some(children) = layer.children_mut() {
-            *children = vec![group];
+            *children = if emptied {
+                let mut guides = vec![];
+                take_guides(&group, true, &mut guides);
+                guides
+            } else {
+                vec![group]
+            };
         }
     }
+}
+
+/// Adds the guides in `n`, at any depth and without clipping paths, to `out`, hidden when they or a
+/// group around them are. `visible`: whether what holds `n` shows.
+fn take_guides(n: &Arc<Node>, visible: bool, out: &mut Vec<Arc<Node>>) {
+    let visible = visible && n.visible;
+    if let Some(held) = n.children() {
+        for c in held.iter().skip(usize::from(n.clips())) {
+            take_guides(c, visible, out);
+        }
+    } else if n.is_guide() {
+        let mut guide = Arc::clone(n);
+        if guide.visible != visible {
+            Arc::make_mut(&mut guide).visible = visible;
+        }
+        out.push(guide);
+    }
+}
+
+/// Does `n` hold an object besides guides and clipping paths that paint nothing, hidden or not?
+/// A compound path with members counts as an object because it paints their contours even if they are guides.
+/// A clipping path counts if it paints or if a container paints its clipping region with fills or strokes.
+/// `painted` is true if a container around `n` paints its members.
+fn holds_objects(n: &Node, painted: bool) -> bool {
+    if let NodeKind::Compound { children, .. } = &n.kind {
+        return !children.is_empty();
+    }
+    let painted = painted || n.appearance.paints_members();
+    let Some(held) = n.children() else { return !n.is_guide() };
+    held.iter().enumerate().any(|(i, c)| {
+        if i == 0 && n.clips() {
+            let paint = c.clip_paint();
+            paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || painted
+        } else {
+            holds_objects(c, painted)
+        }
+    })
 }
 
 /// Does `n` hold a visible object besides clipping paths, whether or not `n` itself shows?

@@ -473,6 +473,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if flat_notes.undecoded {
         enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
+    enc.warnings.extend(flat_notes.nested);
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();

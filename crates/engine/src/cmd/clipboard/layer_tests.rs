@@ -402,6 +402,91 @@ fn deep_symbols_document() -> Document {
     d
 }
 
+/// A layer whose symbol instance draws too deep in the layer's group makes no empty group. A guide
+/// in a sublayer beside it pastes loose. With nothing else in the file, the import is refused with
+/// the reason and the clipboard stays as it was.
+#[test]
+fn a_layer_whose_art_is_all_drawn_too_deep_makes_no_group() {
+    let note = vectorcraft_doc::depth::symbols_note();
+    for with_guide in [false, true] {
+        let mut s = session();
+        let mut d = deep_symbols_document();
+        // The instance is 30 deep and draws as deep as it can.
+        let mut art = instance(&mut d, 0);
+        for _ in 0..MAX_DEPTH - 4 {
+            art = Node::group(d.alloc_id(), vec![art.into()]);
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, art).unwrap();
+        if with_guide {
+            let mut made = centered_square(&mut d, 60.0, "#000000");
+            if let NodeKind::Path { guide, .. } = &mut made.kind {
+                *guide = true;
+            }
+            let sublayer = Node::layer(d.alloc_id(), "Guides", LayerColor::Preset(2));
+            let sublayer = d.insert(Some(layer), usize::MAX, sublayer).unwrap();
+            d.insert(Some(sublayer), usize::MAX, made).unwrap();
+        }
+        d.node_mut(layer).unwrap().opacity = 0.4;
+        assert!(!d.too_deep(None));
+        *doc_mut(&mut s) = d;
+        let ai = saved_ai(&mut s);
+
+        let mut t = session();
+        t.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        t.execute("edit.copy", &json!({})).unwrap();
+        let read = t.execute("clipboard.importPdf", &json!({"dataBase64": ai, "editingData": true}));
+        if with_guide {
+            let read = read.unwrap();
+            assert_eq!((&read["count"], &read["warnings"]), (&json!(1), &json!([note])), "{read}");
+        } else {
+            let error = read.expect_err("nothing is left").to_string();
+            assert!(error.contains(&format!("nothing is left to paste: {note}")), "{error}");
+        }
+        let ids = paste_in_place(&mut t);
+        assert_eq!(ids.len(), 1);
+        let pasted = node(&t, ids[0]);
+        assert!(matches!(pasted.kind, NodeKind::Path { .. }), "{pasted:?}");
+        assert_eq!(pasted.is_guide(), with_guide);
+    }
+}
+
+/// When a layer's other art is all drawn too deep, its group stays if the clipping path paints or
+/// the layer paints the clipping region. If neither paints, the group is dropped.
+#[test]
+fn the_painted_clipping_path_of_a_layer_drawn_too_deep_stays() {
+    for (clip_painted, layer_painted) in [(false, false), (true, false), (false, true)] {
+        let mut d = deep_symbols_document();
+        let layer = d.layers[0].id;
+        let mut clip = centered_square(&mut d, 0.0, "#ff0000");
+        if !clip_painted {
+            clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        }
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        let mut art = instance(&mut d, 0);
+        for _ in 0..MAX_DEPTH - 4 {
+            art = Node::group(d.alloc_id(), vec![art.into()]);
+        }
+        for n in [clip, art] {
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let look = d.node_mut(layer).unwrap();
+        look.set_clips(true);
+        look.opacity = 0.4;
+        if layer_painted {
+            look.appearance.set_fill(Paint::solid(Color::from_hex("#ffff00").unwrap()));
+        }
+        let mut warnings = vec![];
+        super::super::place::group_styled_layers(&mut d, false, &mut warnings);
+        assert_eq!(warnings, [vectorcraft_doc::depth::symbols_note()], "clip painted: {clip_painted}, layer painted: {layer_painted}");
+        let left = d.layers[0].children().unwrap();
+        assert_eq!(left.len(), usize::from(clip_painted || layer_painted), "clip painted: {clip_painted}, layer painted: {layer_painted}");
+        assert!(left.iter().all(|n| n.clips() && n.opacity == 0.4));
+    }
+}
+
 /// The paste is refused if it would supply a missing symbol and make an existing instance draw too
 /// deep. The instance stays in its group at either depth.
 #[test]

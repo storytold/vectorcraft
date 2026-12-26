@@ -937,15 +937,21 @@ fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "svg": s.clipboard.svg() }))
 }
 
-/// The error of command `cmd` for an import without objects when `warnings` tell that template
-/// sublayers were left out.
-fn only_templates(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
+/// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted
+/// template sublayers or art that was nested or drawn too deep.
+fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
+    use vectorcraft_doc::depth::{merged_note, symbols_note};
+
     use super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
 
-    if warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING) {
-        Some(bad(cmd, "nothing is left to paste without the template sublayers of layers with a look of their own"))
-    } else {
-        None
+    let template_omitted = warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING);
+    let template_error = "nothing is left to paste without the template sublayers of layers with a look of their own";
+    let depth_notes: Vec<_> = [symbols_note(), merged_note()].into_iter().filter(|note| warnings.contains(note)).collect();
+    match (template_omitted, depth_notes.is_empty()) {
+        (true, false) => Some(bad(cmd, format!("{template_error}; {}", depth_notes.join("; ")))),
+        (true, true) => Some(bad(cmd, template_error)),
+        (false, false) => Some(bad(cmd, format!("nothing is left to paste: {}", depth_notes.join("; ")))),
+        (false, true) => None,
     }
 }
 
@@ -969,7 +975,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
-        if let Some(error) = only_templates(C, &warnings) {
+        if let Some(error) = nothing_left(C, &warnings) {
             return Err(error);
         }
         return Err(bad(C, "the SVG has no drawable objects"));
