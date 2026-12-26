@@ -632,13 +632,14 @@ fn flattened_pdf_notes_only_images_missing_on_its_pages() {
     s.execute("object.move", &json!({"ids": [rect.0, cut.0], "dx": dx, "dy": dy})).unwrap();
     let placed = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
     assert!(boards[1].contains_rect(placed) && placed.intersect(boards[0]).area() <= 0.0, "{placed:?} {boards:?}");
-    let notes = |s: &mut Session, range: &str| {
+    let notes = |s: &mut Session, range: &str, flattened: bool| {
         let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "thumbnails": false, "range": range})).unwrap();
-        assert!(warnings(&v).iter().any(|w| w.starts_with("transparency is flattened")), "range {range}: {}", v["warnings"]);
-        warnings(&v).iter().filter(|w| *w == NOTE).count()
+        let found = warnings(&v);
+        assert_eq!(found.iter().any(|w| w.starts_with("transparency is flattened")), flattened, "range {range}: {found:?}");
+        found.iter().filter(|w| *w == NOTE).count()
     };
     for (range, count) in [("1", 0), ("2", 1), ("1-2", 1)] {
-        assert_eq!(notes(&mut s, range), count, "range {range}");
+        assert_eq!(notes(&mut s, range, range != "1"), count, "range {range}");
     }
     // A see-through rectangle across both artboards over the damaged image and over an image that
     // decodes on the first artboard: the flattener makes one image across both, and only the PDF
@@ -660,7 +661,7 @@ fn flattened_pdf_notes_only_images_missing_on_its_pages() {
     let span = bounds(&s, wide);
     assert!(span.intersect(boards[0]).area() > 0.0 && span.intersect(boards[1]).area() > 0.0, "{span:?} {boards:?}");
     for (range, count) in [("1", 0), ("2", 1)] {
-        assert_eq!(notes(&mut s, range), count, "range {range} with the rectangle across both artboards");
+        assert_eq!(notes(&mut s, range, true), count, "range {range} with the rectangle across both artboards");
     }
 }
 

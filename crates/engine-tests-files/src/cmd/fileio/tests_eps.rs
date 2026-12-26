@@ -973,6 +973,26 @@ fn a_clear_layer_gives_no_flattening_warning_in_eps_and_pdf13() {
     }
 }
 
+/// See-through art gives the flattening warning only in a file of its artboard.
+#[test]
+fn flattening_warnings_follow_the_exported_artboards_in_eps_and_pdf13() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(200.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    let r = s.execute("shape.rectangle", &json!({"x": second.x0 + 10.0, "y": second.y0 + 10.0, "width": 40, "height": 40})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [r["id"]], "opacity": 50})).unwrap();
+    for (board, expected) in [(0, 0), (1, 1)] {
+        let eps = json!({"artboards": [board], "previewFormat": "none", "thumbnails": false});
+        let pdf = json!({"artboards": [board], "compatibility": "1.3", "preserveEditing": false, "thumbnails": false});
+        for (command, options) in [("document.exportEps", eps), ("document.exportPdf", pdf)] {
+            let found = warnings(&s.execute(command, &options).unwrap());
+            let flattened = found.iter().filter(|w| w.starts_with("transparency is flattened")).count();
+            assert_eq!(flattened, expected, "{command}, artboard {board}: {found:?}");
+        }
+    }
+}
+
 /// A gradient stroke's empty interior does not contribute to an exported page.
 #[test]
 fn painted_clip_gradient_warnings_follow_the_stroke_footprint() {
