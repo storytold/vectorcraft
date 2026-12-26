@@ -151,15 +151,17 @@ fn page_with_a_tint_swatch(tint: &str, other: &str, more: usize) -> Imported {
 #[test]
 fn page_art_in_the_layers_of_an_editable_eps_keeps_a_long_named_ink_once() {
     let name = "v".repeat(128);
+    // An ink dark enough for the page check to tell its tints apart: a light one's look alike to it.
+    let navy = Color::Cmyk { c: 1.0, m: 0.8, y: 0.0, k: 0.4 };
     // The layers have the ink's rectangle at 100%, the page at `tint`.
     let doc = |tint: f32| {
         let mut d = doc_with(|d| {
-            let ink = Paint::Solid { color: GOLD.tinted(tint), swatch: Some(name.clone()), tint };
+            let ink = Paint::Solid { color: navy.tinted(tint), swatch: Some(name.clone()), tint };
             let mut rect = |y: f64, fill: Paint| path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), fill, Paint::None, 0.0);
             vec![rect(20.0, ink), rect(100.0, Paint::solid(LEAF))]
         });
         d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        d.swatches.push(spot_swatch(&name, GOLD));
+        d.swatches.push(spot_swatch(&name, navy));
         d
     };
     let layers = doc(1.0);

@@ -421,6 +421,8 @@ mod tests {
               (Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n(Dots)\nPc\nPB\n",
         );
         assert!(p.groups.is_empty());
+        // A label that names the swatch's own gradient or pattern is kept for the notes on its name.
+        let labeled = |e: Entry| Entry { read_as: Some(e.name.clone()), ..e };
         assert_eq!(
             p.swatches,
             vec![
@@ -428,8 +430,8 @@ mod tests {
                 color("Ink 185", Color::cmyk(0.1, 0.9, 0.8, 0.0), true, true),
                 color("Brand", Color::rgb(1.0, 0.5, 0.0), true, false),
                 color("Lab ink", Color::lab(50.0, 40.0, -20.0), true, true),
-                Entry::of_paint(Cell::Gradient, "Sky".into()),
-                Entry::of_paint(|name| Cell::Pattern(name, Affine::IDENTITY), "Dots".into()),
+                labeled(Entry::of_paint(Cell::Gradient, "Sky".into())),
+                labeled(Entry::of_paint(|name| Cell::Pattern(name, Affine::IDENTITY), "Dots".into())),
             ]
         );
     }

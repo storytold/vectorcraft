@@ -4539,6 +4539,22 @@ mod candidate_tests {
             assert_eq!(copy_page_resources(&mut doc, &mut PageResources::new(&page), &nodes), copied);
             assert!(doc.swatches.is_empty());
         }
+
+        // A spot ink in its own color is the group's; one of another color comes with a number, and the
+        // group keeps its own.
+        page.swatches = vec![ink("Own", 0.3)].into();
+        for (k, added) in [(0.3, None), (0.9, Some("Own 2"))] {
+            let group = SwatchGroup { name: "Inks".into(), swatches: vec![ink("Own", k)] };
+            let mut doc = Document::new(100.0, 100.0);
+            doc.swatches = vec![].into();
+            doc.swatch_groups = vec![group.clone()].into();
+            let mut resources = PageResources::new(&page);
+            assert_eq!(copy_page_resources(&mut doc, &mut resources, &nodes), Ok(()));
+            assert_eq!(resources.names.inks.get("Own").map(String::as_str), added);
+            let came: Vec<Swatch> = added.map(|name| Swatch { name: name.into(), ..ink("Own", 0.3) }).into_iter().collect();
+            assert_eq!(doc.swatches.to_vec(), came);
+            assert_eq!(doc.swatch_groups.to_vec(), [group]);
+        }
     }
 
     /// Unread objects that each take page art with its own swatch and pattern have the names on the
@@ -7213,7 +7229,10 @@ mod candidate_tests {
             assert_eq!(notes.iter().filter(|n| *n == ai::ENVELOPE_DRAWN).count(), 1, "{notes:?}");
             assert!(!notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
             assert_eq!(image_place(&doc), at);
-            assert!(doc.node(live).is_none() && doc.node(art).is_some(), "the drawn art is in the envelope's place, with the file at {at:?}");
+            // The live envelope had taken the drawn art's id, and the art put back takes it again.
+            assert!(doc.node(art).is_none(), "the drawn art comes in once, with the file at {at:?}");
+            let place = doc.node(live).and_then(Node::geometric_bounds);
+            assert_eq!(place, Some(Rect::new(60.0, 5.0, 80.0, 25.0)), "the drawn art is in the envelope's place, with the file at {at:?}");
         }
     }
 

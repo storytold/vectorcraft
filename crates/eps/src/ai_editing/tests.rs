@@ -5834,9 +5834,10 @@ fn stops_that_mix_a_spot_ink_with_process_inks_are_written_as_they_look() {
         let back = read_back(&doc);
         let items = &back.layers[0].children().unwrap()[0].appearance.items;
         let swatch = &back.swatch("Shade").unwrap().paint;
-        for (what, p, link) in [("the fill", items[0].paint(), Some("Shade")), ("the stroke", items[1].paint(), None), ("the swatch", swatch, None)] {
+        // The stroke's gradient has its definition's name, which is no swatch's.
+        for (what, p, linked) in [("the fill", items[0].paint(), "Shade"), ("the stroke", items[1].paint(), "-"), ("the swatch", swatch, "-")] {
             let Paint::Gradient(g) = p else { panic!("{kind:?}, {what}: {p:?}") };
-            assert_eq!(g.swatch.as_deref(), link, "{kind:?}, {what}");
+            assert_eq!(link(&back, &g.swatch), linked, "{kind:?}, {what}");
             let links: Vec<(Option<&str>, f32)> = g.gradient.stops.iter().map(|s| (s.swatch.as_deref(), s.tint)).collect();
             assert_eq!(links, [(None, 1.0), (Some("Ink"), 1.0)], "{kind:?}, {what}");
             assert_eq!(color(&g.gradient.stops[0].color), color(&shown), "{kind:?}, {what}");
@@ -17091,15 +17092,25 @@ fn symbol_instances_and_clipping_groups_keep_their_live_effects() {
 }
 
 /// A hidden Pucker & Bloat draws nothing, so a symbol instance and a clipping group with one beside a
-/// drop shadow come back as themselves, with both effects and the one still hidden.
+/// drop shadow, in the graphic style they are linked to, come back as themselves, with both effects and
+/// the one still hidden.
 #[test]
 fn a_hidden_pucker_and_bloat_stays_on_instances_and_clipping_groups() {
     let mut pucker = fx("distort.puckerBloat", serde_json::json!({"amount": 40.0}));
     pucker.visible = false;
-    let doc = placed_and_cut(&[drop_shadow(), pucker]);
+    let effects = vec![drop_shadow(), pucker];
+    let mut doc = placed_and_cut(&effects);
+    let mut style = vectorcraft_doc::GraphicStyle::new("Listed", Appearance { effects, ..Appearance::default() });
+    style.id = 40;
+    doc.graphic_styles.push(style);
+    for id in doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>() {
+        let n = doc.node_mut(id).unwrap();
+        (n.opacity, n.blend) = (1.0, BlendMode::Normal);
+        n.extras_mut().graphic_style = Some(40);
+    }
     let (program, back, warnings) = saved_as(&doc, AiVersion::default());
-    assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
-    assert_eq!(own_styles(&program), 2);
+    assert!(!warnings.iter().any(|w| w == writer::STYLE_LINKS || w == writer::EFFECTS), "{warnings:?}");
+    assert_eq!(program.matches("\n1 (Listed) XW\n").count(), 2);
     let kids = back.layers[0].children().unwrap();
     assert_eq!(kids.len(), 2, "{kids:#?}");
     assert!(matches!(kids[0].kind, NodeKind::SymbolInstance { .. }), "{:?}", kids[0].kind);
@@ -25706,8 +25717,8 @@ fn paths_with_their_own_brush_settings_are_read_back_with_them() {
 
 /// A path whose Art brush follows its stroke's width profile comes back with the brush and the
 /// profile, the same both sides or not, and with settings of its own beside it. On a closed path, the
-/// profile comes back from the path's start. A profile the brush doesn't follow is written as the
-/// brush's art, and one as wide as the stroke all along comes back as none.
+/// profile comes back from the path's start. A profile the brush doesn't follow, which doesn't draw,
+/// and one as wide as the stroke all along come back as none.
 #[test]
 fn paths_whose_art_brush_follows_their_profile_are_read_back_with_it() {
     let profile = |points: &[(f64, f64, f64)]| vectorcraft_doc::WidthProfile { points: points.to_vec() };
@@ -25741,7 +25752,9 @@ fn paths_whose_art_brush_follows_their_profile_are_read_back_with_it() {
     let st = st.unwrap();
     assert_eq!((st.profile_start_norm(), st.brush_uses_width_profile, st.profile), (0.0, true, Some(both.shifted_by(0.25))));
     let (st, warned) = saved(line(), &both, &|s| s.brush_uses_width_profile = false);
-    assert!(st.is_none() && warned);
+    assert!(!warned);
+    let st = st.unwrap();
+    assert_eq!((st.brush.as_deref(), st.profile, st.brush_uses_width_profile), (Some("Ribbon"), None, false));
     // As wide as the stroke all along, wherever it starts: the brush draws the same without it.
     let even = profile(&[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
     for (shape, start) in [(line(), 0.0), (ellipse(), 0.25)] {
@@ -29218,8 +29231,8 @@ fn strokes_in_a_patterns_tiles_written_as_art_take_the_patterns_scale() {
         let mut filled = square(&mut doc, Rect::new(0.0, 0.0, 80.0, 80.0), Color::BLACK);
         filled.appearance = Appearance::basic(patterned("Brick", Affine::scale(1.5)), Paint::None, 0.0).into();
         put(&mut doc, filled);
-        let plain = read_back(&doc);
-        let large = read_back(&on_large_canvas(doc));
+        let plain = as_tiles(|| read_back(&doc));
+        let large = as_tiles(|| read_back(&on_large_canvas(doc)));
         for (canvas, back) in [("plain", &plain), ("large", &large)] {
             let mut widths = vec![];
             back.layers[0].walk(&mut |n| widths.extend(n.extras().mask.as_ref().map(|m| m.art.geometric_bounds().unwrap().width())));
@@ -29282,8 +29295,7 @@ fn a_large_canvas_nine_slice_instance_keeps_the_size_of_its_corners() {
         } else {
             n
         };
-        // A plain canvas writes an instance of a symbol without guides as one: what it draws, on the
-        // layer, is compared with it.
+        // A plain canvas writes the instance as one, a large one as its art: what each draws is compared.
         let mut large = on_large_canvas(doc.clone());
         if holder == "in a symbol" {
             large.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(n.clone()), dynamic: false });
@@ -29293,11 +29305,29 @@ fn a_large_canvas_nine_slice_instance_keeps_the_size_of_its_corners() {
             put(&mut large, n.clone());
         }
         put(&mut doc, n);
-        let plain = paths_drawn(&read_back(&doc).layers);
+        let drawn = |doc: &Document| {
+            let back = read_back(doc);
+            paths_drawn(&back.layers.iter().map(|l| Arc::new(with_instances_drawn(&back, l))).collect::<Vec<_>>())
+        };
+        let plain = drawn(&doc);
         let corners = plain.iter().filter(|(what, v)| *what == "bounds" && (v[2] - v[0] - 10.0).abs() < 0.02 && (v[3] - v[1] - 10.0).abs() < 0.02);
         assert!(corners.count() > 0, "{holder}: {plain:?}");
-        assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, holder);
+        assert_drawn(&drawn(&large), &plain, holder);
     }
+}
+
+/// `n` of `doc` with its live objects as what they draw and each symbol instance as its art where it
+/// places it.
+fn with_instances_drawn(doc: &Document, n: &Node) -> Node {
+    if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+        let art = &doc.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+        return with_instances_drawn(doc, &doc.place_symbol_art(symbol, art, *xf).unwrap());
+    }
+    let mut drawn = vectorcraft_effects::expand_live_deep(Some(doc), n);
+    for c in drawn.children_mut().into_iter().flatten() {
+        *c = Arc::new(with_instances_drawn(doc, c));
+    }
+    drawn
 }
 
 /// On a large canvas, an opacity mask that isn't linked to its object, in a repeat's art or in a
@@ -34093,7 +34123,7 @@ fn blends_of_type_on_a_large_canvas_are_read_back_live() {
             let steps = vectorcraft_doc::blend::blend_expand(children, got);
             assert_eq!(steps.len(), laid.len(), "{what}");
             for (i, (g, w)) in steps.iter().zip(&laid).enumerate() {
-                let center = |n: &Node| n.geometric_bounds().map(|b| b.center()).unwrap();
+                let center = |n: &Node| measured(n.clone()).geometric_bounds().map(|b| b.center()).unwrap();
                 assert!((center(g) - center(w)).hypot() <= 0.5, "{what}, step {i}: {:?} for {:?}", center(g), center(w));
             }
         }
@@ -34132,6 +34162,20 @@ fn a_blend_that_counts_otherwise_on_a_large_canvas_is_written_as_its_full_size_s
     }
 }
 
+/// How many paths `nodes` draw, the live objects in them and in their opacity masks as their art.
+fn steps_drawn(nodes: &[Arc<Node>]) -> usize {
+    let mut count = 0;
+    for n in nodes {
+        vectorcraft_effects::expand_live_deep(None, n).walk(&mut |m| {
+            count += usize::from(matches!(m.kind, NodeKind::Path { .. }));
+            if let Some(mask) = &m.extras().mask {
+                count += steps_drawn(&[mask.art.clone()]);
+            }
+        });
+    }
+    count
+}
+
 /// On a large canvas, blends in a blend of blends, in an envelope and in opacity masks, linked to
 /// their object or not, are written with the number of steps they have on a plain canvas, whether
 /// they are spaced by Smooth Color or by a distance.
@@ -34166,10 +34210,11 @@ fn blends_in_other_objects_on_a_large_canvas_keep_their_step_count() {
                 }
             };
             put(&mut doc, n);
-            let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+            // The blends that open live are counted by the steps they draw.
+            let plain = steps_drawn(read_back(&doc).layers[0].children().unwrap());
             assert!(plain >= own, "{what}: {plain} paths for {own} steps and keys");
             for (route, top) in layer_by_both_routes(&on_large_canvas(doc)).0 {
-                assert_eq!(paths_held(&top), plain, "{what}, {route}");
+                assert_eq!(steps_drawn(&top), plain, "{what}, {route}");
             }
         }
     }

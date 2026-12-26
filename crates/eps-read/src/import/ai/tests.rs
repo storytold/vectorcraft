@@ -12902,10 +12902,10 @@ fn a_symbol_whose_placed_pdf_strokes_past_its_page_isnt_kept() {
 }
 
 /// A symbol with a placed PDF that isn't read whole isn't kept, and its instance has the box of the
-/// rest of its art: a PDF with type, also in the tile of a pattern, whose place in the instances the
-/// page's type isn't matched with; one with an image that isn't read; one with a second page, even an
-/// empty one; one with art past its page, whose box isn't known; one that draws nothing; and any PDF
-/// without the template box that gives the canvas's place.
+/// rest of its art: a PDF with type, whose place in the instances the page's type isn't matched with;
+/// one with an image that isn't read; one with a second page, even an empty one; one with art past its
+/// page, whose box isn't known; one that draws nothing; and any PDF without the template box that gives
+/// the canvas's place. Type in the tile of a pattern comes in as outlines, and a symbol with it is kept.
 #[test]
 fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
@@ -12931,12 +12931,13 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     for n in imported(&tiled).patterns.iter().flat_map(|p| &p.art) {
         n.walk(&mut |n| tile_texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
     }
-    assert_eq!((texts, tile_texts), (1, 1));
+    // The type of a pattern's tile comes in as outlines, so the PDF holds none.
+    assert_eq!((texts, tile_texts), (1, 0));
+    assert!(report(&tiled).warnings.iter().any(|w| w == "text was converted to outlines"));
 
     let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
     for (what, pdf, head) in [
         ("type", &typed, template),
-        ("type in a pattern's tile", &tiled, template),
         ("an image that isn't read", &unread, template),
         ("a second page", &pdf(&[page("", square), page("", "")], None), template),
         ("art past the page", &tiny_pdf(10.0, "1 0 0 rg 1 2 14 6 re f"), template),
@@ -12951,6 +12952,13 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
         let (id, _) = &r.unread[0];
         assert_eq!(r.doc.node(*id).and_then(|n| n.geometric_bounds()), Some(Rect::new(18.0, 48.0, 22.0, 52.0)), "{what}");
     }
+
+    let defs = symbols(&symbol("Mixed", &(dot() + &placed_pdf(&tiled, -8104.0, 8257.0)), 5));
+    let r = read_ok(&format!("{template}{defs}{}", layer(&instance("Mixed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]))));
+    assert!(r.unread.is_empty(), "{:?}", r.unread);
+    assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+    assert_eq!(patterns_painted(&r.doc.symbols[0].art), ["Placed Pattern"]);
+    assert!(!r.doc.pattern("Placed Pattern").unwrap().art.is_empty());
 }
 
 /// A PDF's tiling pattern with tiles of 2 points that draw `content` with `resources`: in colors of
@@ -13059,10 +13067,7 @@ fn a_placed_pdf_keeps_its_patterns_and_spot_inks() {
         let alone = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap().document;
         let want = placed_squares(&alone, Affine::IDENTITY);
         assert!(want.iter().any(|c| *c != [255; 3]), "{what}: the PDF alone draws something");
-        let in_symbol = |art: String, larger: bool| {
-            let m = if larger { [2.0, 0.0, 0.0, -2.0, 100.0, 50.0] } else { [1.0, 0.0, 0.0, -1.0, 20.0, 50.0] };
-            with_placed_symbol(&art, &instance("Placed", m))
-        };
+        let in_symbol = |art: String, [scale, x, y]: [f64; 3]| with_placed_symbol(&art, &instance("Placed", [scale, 0.0, 0.0, -scale, x, y]));
         let symbol_art = || placed_pdf(&pdf, -8104.0, 8257.0);
         for (at, body, place) in [
             ("on a layer", layer(&placed_pdf(&pdf, 100.0, 50.0)), Affine::translate((110.0, 60.0))),
@@ -13073,14 +13078,24 @@ fn a_placed_pdf_keeps_its_patterns_and_spot_inks() {
             ),
             ("turned", layer(&turned(placed_pdf(&pdf, 0.0, 0.0))), Affine::new([0.0, -1.0, 1.0, 0.0, 10.0, 90.0])),
             ("mirrored", layer(&placed_pdf(&pdf, 100.0, 20.0).replacen("1 0 0 -1 ", "1 0 0 1 ", 1)), Affine::new([1.0, 0.0, 0.0, -1.0, 110.0, 70.0])),
-            ("in a symbol", in_symbol(symbol_art(), false), Affine::translate((17.0, 45.0))),
-            ("in a symbol twice as large", in_symbol(symbol_art(), true), Affine::new([2.0, 0.0, 0.0, 2.0, 94.0, 40.0])),
-            ("turned in a symbol", in_symbol(turned(placed_pdf(&pdf, -8106.0, 8229.0)), false), Affine::new([0.0, -1.0, 1.0, 0.0, 15.0, 53.0])),
+            ("in a symbol", in_symbol(symbol_art(), [1.0, 20.0, 50.0]), Affine::translate((17.0, 45.0))),
+            ("in a symbol twice as large", in_symbol(symbol_art(), [2.0, 100.0, 50.0]), Affine::new([2.0, 0.0, 0.0, 2.0, 94.0, 40.0])),
+            ("in a symbol half a tile away", in_symbol(symbol_art(), [1.0, 21.0, 50.0]), Affine::translate((18.0, 45.0))),
+            (
+                "turned in a symbol",
+                in_symbol(turned(placed_pdf(&pdf, -8106.0, 8229.0)), [1.0, 20.0, 50.0]),
+                Affine::new([0.0, -1.0, 1.0, 0.0, 15.0, 53.0]),
+            ),
         ] {
             let what = format!("{what} {at}");
             let r = read_ok(&body);
             assert!(r.unread.is_empty(), "{what}: {:?} {:?}", r.unread, r.warnings);
             assert_placed_squares(&r.doc, place, &want, &what);
+            // An instance leaves the pattern where the symbol has it: one that has to move it is its art.
+            if at.contains("in a symbol") {
+                let live = patterns == 0 || matches!(at, "in a symbol" | "turned in a symbol");
+                assert_eq!(matches!(art(&r.doc)[0].kind, NodeKind::SymbolInstance { .. }), live, "{what}");
+            }
             let (mut painted, mut linked) = (vec![], vec![]);
             r.doc.visit_paints(&mut |paint| match paint {
                 Paint::Pattern { pattern, .. } => painted.push(pattern.clone()),
@@ -20349,7 +20364,9 @@ fn drawn_steps_put_back_are_held_to_the_depth_cap() {
     let back = art(&s.doc).into_iter().next().expect("an object");
     let steps = back.children().expect("the drawn steps");
     assert_eq!(steps.len(), 162);
-    assert!(steps[0].extras().mask.is_some(), "the first step keeps its mask");
+    // The depth cap leaves out an opacity mask that nests too deep, and only that.
+    assert!(matches!(steps[0].kind, NodeKind::Path { .. }), "the first step stays: {:?}", steps[0].kind);
+    assert!(steps[0].extras().mask.is_none(), "without its mask");
     for note in [super::blend::DRAWN.to_string(), vectorcraft_doc::depth::merged_note()] {
         assert_eq!(s.warnings.iter().filter(|w| **w == note).count(), 1, "{note}: {:?}", s.warnings);
     }
@@ -23240,7 +23257,8 @@ fn a_path_whose_brush_could_draw_too_much_keeps_the_look() {
 /// two anchors opens with the brush at 2,000 pt and not at 6,000 pt.
 #[test]
 fn a_long_path_whose_brush_art_takes_too_many_points_keeps_the_look() {
-    let (def, style) = ribbon_with(&[(1, "2")]);
+    // The width is the path's own setting: the brush has another one.
+    let ((def, _), (_, style)) = (ribbon_with(&[]), ribbon_with(&[(1, "2")]));
     let stripes: String = (0..20).map(|i| format!("{}f\n", rect_path(0.0, 10.0 * f64::from(i), 40.0, 10.0 * f64::from(i) + 10.0))).collect();
     let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n0 g\n{stripes}%AI8_EndBrushPattern\n");
     let def = def.replace(&lopsided_art("Ribbon art"), &section);
