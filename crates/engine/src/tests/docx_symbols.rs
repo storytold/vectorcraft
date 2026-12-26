@@ -2,7 +2,7 @@
 
 use vectorcraft_doc::TextObject;
 
-use super::docx_notes::notes_part;
+use super::docx_notes::{FOOTNOTES, notes_part};
 use super::docx_pictures::{BOXES, STRICT, TRANSITIONAL, boxed, main_part, package, paragraph, place, run, session, words};
 
 const LEFT_OUT: &str = "the Word document's symbols whose font or character can't be read were left out";
@@ -348,7 +348,7 @@ fn the_font_table_decides_in_text_boxes_and_notes_and_after_hidden_marks() {
     let main = paragraph(&[words("Text"), run(r#"<w:footnoteReference w:id="1"/>"#)].concat());
     let (t, warnings) = listed_with(&main, &[table, ("word/footnotes.xml", notes.as_bytes())]);
     assert_eq!((t.plain_text().as_str(), lists(&t)), ("Text1\n1.\ta", vec![None, None]));
-    assert_eq!(warnings, ["the Word document's footnotes were placed after its text"]);
+    assert_eq!(warnings, [FOOTNOTES]);
     let hidden = |runs: &str| format!("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{runs}</w:p>");
     let body = [hidden(&words("Intro ")), numbered, hidden(&typed("Marks", "b")), item(1, &words(" two"))];
     let (t, warnings) = listed_with(&body.concat(), &[table]);

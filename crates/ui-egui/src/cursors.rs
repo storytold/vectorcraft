@@ -78,8 +78,8 @@ const WAND_TIP: Vec2 = Vec2::new(2.5, 2.5);
 const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
 /// Where the scissors' blades cross.
 const BLADES_CROSS: Vec2 = Vec2::new(9.5, 9.5);
-/// The middle of the Anchor Point caret's square.
-const CARET: Vec2 = Vec2::new(12.0, 6.0);
+/// The middle of the top edge of the Anchor Point caret's hollow square, the glyph's tip.
+const CARET: Vec2 = Vec2::new(12.0, 3.5);
 /// The blade's point of the knife, at the box's upper right.
 const BLADE_POINT: Vec2 = Vec2::new(20.0, 4.0);
 /// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
