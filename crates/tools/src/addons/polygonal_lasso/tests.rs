@@ -241,3 +241,22 @@ fn the_tool_shows_the_lasso_cursor() {
     let cx = cx(&d, &s, &p);
     assert_eq!(PolygonalLassoTool::default().cursor(&cx, Point::new(10.0, 10.0), Mods::default()), Cursor::Lasso);
 }
+
+#[test]
+fn polygonal_lasso_selects_point_and_area_type() {
+    use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
+
+    let (mut d, area_id) = doc_with_area_type();
+    let point_id = d.alloc_id();
+    let point_text = TextObject::point(Point::new(100.0, 50.0), "Hello", CharStyle { size: 24.0, ..Default::default() });
+    d.insert(Some(d.layers[0].id), usize::MAX, Node::new(point_id, NodeKind::Text(Box::new(point_text)))).unwrap();
+
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let mut tool = PolygonalLassoTool::default();
+    clicks(&mut tool, &cx, &[(90.0, 20.0), (180.0, 20.0), (180.0, 70.0), (90.0, 70.0)], Mods::default());
+    assert_eq!(selected(&tool.key(&cx, ToolKey::Enter, Mods::default())), (vec![(point_id.0, 0)], "set".to_owned()));
+
+    clicks(&mut tool, &cx, &[(310.0, 310.0), (350.0, 310.0), (350.0, 330.0), (310.0, 330.0)], Mods::default());
+    assert_eq!(selected(&tool.key(&cx, ToolKey::Enter, Mods::default())), (vec![(area_id.0, 0)], "set".to_owned()));
+}
