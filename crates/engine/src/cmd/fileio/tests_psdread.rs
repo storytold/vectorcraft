@@ -936,6 +936,117 @@ fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
     assert!(note.starts_with("the profile the file embeds can't be used for its CMYK colors"), "{note}");
 }
 
+/// Opaque CMYK files, `width` × 1 pixels large, whose profile can't be used, each with a name and the
+/// one warning it gives: a damaged profile, one of RGB colors, and a well-formed one that the color
+/// engine can't read, which the image keeps.
+fn unusable_ink_files(width: u32) -> [(&'static str, Vec<u8>, String); 3] {
+    let row = vec![128; width as usize];
+    let inks = black_ink_only_profile();
+    let not = "it is damaged or isn't a profile of CMYK colors";
+    let cases = [
+        ("cut.psd", inks[..inks.len() - 1].to_vec(), not),
+        ("rgb.psd", swapped_rgb_profile(), not),
+        ("large.psd", large_ink_profile(), "invalid ICC profile: it takes 10 MB or more"),
+    ];
+    cases.map(|(name, icc, why)| {
+        let file = psd(1, 4, (width, 1), 8, 4, &[], &icc_resource(&icc), &[], &raw(&[row.as_slice(); 4]));
+        let warning = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
+        (name, file, warning)
+    })
+}
+
+/// The default color settings with `policy` for RGB and CMYK images.
+fn under_policy(policy: vectorcraft_color::cms::Policy) -> std::sync::Arc<vectorcraft_color::cms::Cms> {
+    let settings = vectorcraft_color::cms::ColorSettings { rgb_policy: policy, cmyk_policy: policy, ..Default::default() };
+    std::sync::Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap())
+}
+
+/// Under Convert to Working Space, a merged image that keeps its inks gives one warning for a profile
+/// that can't be used: opened, placed, put in the place of another image and read for the clipboard,
+/// and also pasted or opened when it was read under Preserve Embedded Profiles.
+#[test]
+fn a_merged_image_that_keeps_its_inks_warns_once_of_an_unusable_profile() {
+    use vectorcraft_color::cms::{Policy, with_active};
+
+    let session = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        s
+    };
+    for (name, file, warning) in unusable_ink_files(1) {
+        assert!(raster_image(&file).unwrap().blob.is_cmyk(), "{name}: the image keeps its inks");
+        let want = json!([warning]);
+        let data = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file), "layers": false});
+        let image = json!({"dataBase64": data["dataBase64"]});
+        with_active(under_policy(Policy::Convert), || {
+            let mut s = session();
+            let r = s.execute("file.place", &data).unwrap();
+            assert_eq!(r["warnings"], want, "{name}: placed");
+            let r = s.execute("links.replaceEmbedded", &merge(image.clone(), json!({"ids": r["ids"]}))).unwrap();
+            assert_eq!(r["warnings"], want, "{name}: put in the place of another image");
+            assert_eq!(s.execute("clipboard.importImage", &image).unwrap()["warnings"], want, "{name}: read for the clipboard");
+            assert_eq!(s.execute("document.open", &data).unwrap()["warnings"], want, "{name}: opened");
+        });
+
+        let mut s = session();
+        let read = with_active(under_policy(Policy::PreserveEmbedded), || {
+            assert_eq!(s.execute("clipboard.importImage", &image).unwrap()["warnings"], want, "{name}: read before the policy changed");
+            let mut read = read_for_open(name, &file, None, &json!({}), false, false).unwrap();
+            read.finish_read().unwrap();
+            read
+        });
+        with_active(under_policy(Policy::Convert), || {
+            assert_eq!(s.execute("edit.paste", &json!({})).unwrap()["warnings"], want, "{name}: pasted after the policy changed");
+            assert_eq!(open_read(&mut s, read).unwrap()["warnings"], want, "{name}: opened after the policy changed");
+        });
+    }
+}
+
+/// Embed Image reads the file of a linked image that shows its saved preview, and warns once of what
+/// the image leaves out of that file, also when the file was read ahead of the command. Convert to
+/// Working Space adds no warning of its own for a CMYK profile the reader named.
+#[test]
+fn embedding_an_image_that_shows_its_preview_warns_once_of_what_its_file_loses() {
+    use vectorcraft_color::cms::{Policy, with_active};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-embed-preview");
+    let document = dir.join("linked.vectorcraft").to_string_lossy().into_owned();
+    // Larger than a preview, so that the document saves one.
+    let row = [128_u8; 300];
+    let mut cases = unusable_ink_files(300).to_vec();
+    cases.push(("plates.psd", multichannel(&[], &[&row, &row]), psdread::MULTICHANNEL_NOTE.to_owned()));
+    with_active(under_policy(Policy::Convert), || {
+        for (name, file, warning) in cases {
+            let want = json!([warning]);
+            let path = write_file(&dir, name, &file);
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let r = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+            assert_eq!(r["warnings"], want, "{name}: placed");
+            s.execute("file.saveAs", &json!({"path": document})).unwrap();
+            for ahead in [false, true] {
+                std::fs::remove_file(&path).unwrap();
+                let mut s = Session::new();
+                s.execute("document.open", &json!({"path": document})).unwrap();
+                let doc = &s.doc().unwrap().doc;
+                assert!(doc.images.values().any(ImageBlob::is_proxy), "{name}: the preview shows");
+                let mut linked = vec![];
+                doc.visit_images(|n, _| linked.push(n.id.0));
+                assert_eq!(linked.len(), 1, "{name}");
+                let ids = json!({"ids": linked});
+                write_file(&dir, name, &file);
+                if ahead {
+                    let read = s.prepare_embed(&ids).unwrap().read().unwrap();
+                    s.hand_in_embed(Some(read));
+                }
+                let r = s.execute("links.embed", &ids).unwrap();
+                assert_eq!(r["embedded"], ids["ids"], "{name}, read ahead: {ahead}");
+                assert_eq!(r["warnings"], want, "{name}, read ahead: {ahead}");
+            }
+        }
+    });
+}
+
 /// A profile whose resource block says it is longer than the resources are is a damaged one, and an
 /// empty block, or another block cut short, is a file without a profile.
 #[test]

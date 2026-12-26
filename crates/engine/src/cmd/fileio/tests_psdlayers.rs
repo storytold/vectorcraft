@@ -2745,7 +2745,8 @@ fn profiled_file(mode: u16, depth: u16, icc: &[u8]) -> Vec<u8> {
 
 /// A profile that can't be used for the file's colors gives one warning, which says why: opened and
 /// placed, with the layers and as the merged image, whether the color management policies keep
-/// embedded profiles or convert to the working space.
+/// embedded profiles or convert to the working space. The merged images of these files have
+/// transparency, so those of the CMYK files come in as RGB.
 #[test]
 fn an_embedded_profile_that_cannot_be_used_gives_one_warning() {
     use super::tests_psdread::{black_ink_only_profile, gray_profile, one_way_rgb_profile, swapped_rgb_profile};
@@ -2895,6 +2896,23 @@ fn a_one_way_cmyk_profile_warns_when_a_layer_becomes_rgb() {
         let (s, r) = open(&cmyk_file(1, 1, &[below, L { clipped: true, ..above }], 8, &resources), json!({}));
         assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "{what}: merged");
         assert_eq!(r["warnings"], want, "{what}");
+    }
+    // An ink layer that knocks out an RGB fill brings its inks into their merge.
+    let layers = [group_end(), red(), knockout(ink(255), 1, 128), group("Group", b"norm")];
+    let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 1, "the knockout merged");
+    assert_eq!(r["warnings"], json!([super::psdread::UNUSABLE_INK_PROFILE]), "an ink knockout");
+    // What is clipped to a gradient fill without pixels shows on the canvas only: inks beside it don't count.
+    let mut gradient = layer("Gradient", [0, 0, 0, 0], [0; 4]);
+    gradient.blocks.push((*b"GdFl", vec![0; 8]));
+    for (left, want) in [(0, 1), (1, 0)] {
+        let inks = L { rect: [0, left, 1, left + 1], clipped: true, ..ink(255) };
+        let layers = [gradient.clone(), L { clipped: true, ..red() }, inks];
+        let (s, r) = open(&cmyk_file(1, 1, &layers, 8, &resources), json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "inks at {left}: merged");
+        let warnings = r["warnings"].as_array().unwrap();
+        let said = warnings.iter().filter(|w| w.as_str() == Some(super::psdread::UNUSABLE_INK_PROFILE)).count();
+        assert_eq!(said, want, "inks at {left}: {warnings:?}");
     }
 }
 

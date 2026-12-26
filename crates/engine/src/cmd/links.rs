@@ -4924,8 +4924,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         if img.blob.is_separated() {
             return Err(bad(C, format!("object {}: {}", g.ids.first().map_or(0, |id| id.0), super::place::dcs::LINK_ONLY)));
         }
-        let (own_key, own) = (img.key.clone(), img.blob.clone());
+        // The reader's note is this file's own: another file with the same pixels can have none.
+        let (own_key, own, left_out) = (img.key.clone(), img.blob.clone(), img.note.clone());
         let (img, note) = take_in(img)?;
+        let note = note.filter(|note| fileio::keep_policy_note(note, left_out.as_slice()));
+        warnings.extend(left_out.filter(|note| !warnings.contains(note)));
         warnings.extend(note.filter(|note| !warnings.contains(note)));
         if img.key != own_key {
             hidden.extend(hides(&g.ids, &own));

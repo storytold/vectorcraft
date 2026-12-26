@@ -4096,9 +4096,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
   PSD or PSB file is left out when the file is read, with one warning under every policy, for the file opened or placed
   with its layers or as its merged image; images that keep their inks also keep a CMYK profile that is only
-  unreadable to the color engine. `links.embed` has none for a linked image whose unusable profile was
-  left out when the document took in its pixels, as it is for an RGB TIFF and for an image that its EXIF orientation
-  turns. They also say when inks converted without the black point compensation asked for, because a profile's black
+  unreadable to the color engine. `links.embed` gives that warning when it reads the file of an image that shows its
+  saved preview. It has none for a linked image whose unusable profile was left out when the document took in its
+  pixels, as it is for a PSD or PSB file, an RGB TIFF and an image that its EXIF orientation turns. They also say when inks converted without the black point compensation asked for, because a profile's black
   point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup
   tables. The status bar shows the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the
   warnings of the first step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
@@ -20455,7 +20455,9 @@ object whose clipping path holds nothing that clips, such as symbol instances al
 every object in the layers each time the list is read. A `dcsTransparency` that is not true or false is an error.
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
-file is missing stays linked: relink it first); `links.unembed {id, path}` writes an embedded image to a file
+file is missing stays linked: relink it first). When it reads the file of an image that shows its saved preview, the
+`warnings` say what the image leaves out of that file, as those of `file.place` do.
+`links.unembed {id, path}` writes an embedded image to a file
 (another extension converts it) and links to it, and without `path` returns `{name, dataBase64}`. An image from a PSD
 or PSB file written as stored (PNG, or TIFF for a CMYK file), with `path` or `folder`, keeps the clip group of the
 clipping path that file names, and the file written keeps the path: Open, Place, Relink and Update Links read the file
