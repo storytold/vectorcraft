@@ -28,6 +28,7 @@
 //! [`crate::RenderOptions`] with [`active_proof`] and [`overprint_preview_on`].
 
 use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,12 +36,12 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use vectorcraft_color::cms::{self, Cms, CmykLut, PROCESS_PLATES, ProofLut, lab};
 pub use vectorcraft_color::cms::{Intent, ProofSetup, ProofTarget};
-use vectorcraft_color::{Color, Paint, Swatch, SwatchGroup};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch, SwatchGroup};
 pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, map_node_colors, plates, spot_color};
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, stop_inks};
 use vectorcraft_doc::overprint::{DiscardWhite, darken_overprints};
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
-use vectorcraft_doc::symbol_overrides::changed_parts;
+use vectorcraft_doc::symbol_overrides::{changed_parts, keep_plate_paints};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, Shared};
 use vello_cpu::Pixmap;
 use vello_cpu::color::PremulRgba8;
@@ -48,6 +49,7 @@ use vello_cpu::color::PremulRgba8;
 use crate::RenderOptions;
 use crate::blobs::lookup;
 use crate::images::{self, ImageKey};
+use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d, type_path_has_three_d};
 
 /// Whether overprinting shows: Overprint Preview, or Separations Preview (which implies it).
 pub(crate) fn overprints(opts: &RenderOptions) -> bool {
@@ -307,11 +309,76 @@ pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -
 
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
 pub(crate) fn generated_colors(doc: &Document, opts: &RenderOptions, art: &Arc<Node>) -> Arc<Node> {
-    let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
+    let mut arts = [art.clone()];
+    separate_generated(doc, opts, &mut arts, None);
+    let [art] = arts;
+    art
+}
+
+/// [`generated_colors`] for each of `arts`, which are all made in the colors of `doc`.
+pub(crate) fn separate_generated(doc: &Document, opts: &RenderOptions, arts: &mut [Arc<Node>], definitions: Option<&ThreeDDefinitions>) {
+    let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return };
     let c = cms::active();
     let discard_white = DiscardWhite::of(doc);
-    let how = How { doc, discard_white: &discard_white, plates: Some((&c, proof, visible)) };
-    prepare_node(art, None, &how)
+    let how = How::separating(doc, &discard_white, (&c, proof, visible));
+    if let Some(definitions) = definitions {
+        let _ = how.three_d.set(Cow::Borrowed(definitions));
+    }
+    for art in arts {
+        *art = prepare_node(art, None, &how);
+    }
+}
+
+/// Separate `art`, made from an object in its own colors ([`How::separates_art`]). The objects in
+/// it that are drawn through 3D art of their own keep their colors until that art is made. With
+/// `made`, `art` is what the effects of an object made and is drawn as it is, so the object it
+/// stands for is not one of those.
+pub(crate) fn generated_three_d(
+    doc: &Document,
+    discard_white: &DiscardWhite,
+    opts: &RenderOptions,
+    art: &Arc<Node>,
+    made: bool,
+    definitions: Option<&ThreeDDefinitions>,
+) -> Arc<Node> {
+    let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
+    let c = cms::active();
+    let how = How::separating(doc, discard_white, (&c, proof, visible));
+    if let Some(definitions) = definitions {
+        let _ = how.three_d.set(Cow::Borrowed(definitions));
+    }
+    // A live object is evaluated, and a symbol instance places its art, when it is drawn, and the
+    // art made then is separated.
+    let evaluated = |n: &Node| vectorcraft_doc::live::is_drawn_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let own = made && !evaluated(art);
+    let mut source = art.clone();
+    if !visible.iter().any(|plate| plate == "Black") {
+        // Black shading that overprints leaves the plates under it as they are, also at its edges.
+        // Objects whose art is made later keep their paints for it.
+        let later = |n: &Node| evaluated(n) || how.separates_art(n) || crate::fx::draws_from_whole_color(&n.appearance.effects);
+        if own || !later(&source) {
+            hide_generated_black(Arc::make_mut(&mut source), &later);
+        }
+    }
+    if own { prepare_own(&source, None, &how) } else { prepare_node(&source, None, &how) }
+}
+
+/// What the plates of art separated by [`generated_three_d`] depend on besides the art.
+#[derive(PartialEq)]
+pub(crate) struct Separation {
+    plates: Plates,
+    discard_white: bool,
+    images: u64,
+}
+
+impl Separation {
+    /// That of `doc` drawn with `opts`, whose images hash to what `images` gives, or `None` without
+    /// Separations Preview.
+    pub(crate) fn of(doc: &Document, opts: &RenderOptions, images: impl FnOnce() -> u64) -> Option<Self> {
+        let proof = opts.proof.as_ref().filter(|p| p.separations.is_some())?;
+        let plates = Plates::new(doc, proof, &cms::active());
+        Some(Self { plates, discard_white: doc.setup.discard_white_overprint, images: images() })
+    }
 }
 
 /// Map grayscale inks created after document preparation to the visible plates.
@@ -320,7 +387,7 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
     let c = cms::active();
     let mut made = Node::clone(art);
     if !visible.iter().any(|plate| plate == "Black") {
-        hide_generated_black(&mut made);
+        hide_generated_black(&mut made, &|_| false);
     }
     let mut changed = false;
     map_node_inks(&mut made, &mut |color, link, plates| {
@@ -386,22 +453,78 @@ fn restore_type_path_source(mapped: &mut Node, source: Option<&vectorcraft_doc::
     }
 }
 
-fn hide_generated_black(node: &mut Node) {
+/// Keep the paints of the type path of type `node` beside those the visible plates give them, when
+/// the type path has a 3D effect: the frame of type that clips makes its 3D art from its own colors
+/// ([`take_kept_colors`]).
+fn keep_type_path_paints(node: &mut Node) {
+    if !type_path_has_three_d(node) {
+        return;
+    }
+    let NodeKind::Text(t) = &mut node.kind else { return };
+    for item in t.type_path_paint.iter_mut().flat_map(|ap| &mut ap.items) {
+        let (paint, kept) = match item {
+            AppearanceItem::Fill(f) => (&f.paint, &mut f.plate_source),
+            AppearanceItem::Stroke(st) => (&st.paint, &mut st.plate_source),
+        };
+        if !paint.is_none() {
+            *kept = Some(Box::new(paint.clone()));
+        }
+    }
+}
+
+/// Give the fills and strokes of `node` and of its members the colors they had before the visible
+/// plates changed them, where they kept them ([`keep_type_path_paints`]). Gradients and patterns stay
+/// where they are.
+pub(crate) fn take_kept_colors(node: &mut Node) {
     for item in &mut node.appearance.items {
+        let (paint, kept) = match item {
+            AppearanceItem::Fill(f) => (&mut f.paint, f.plate_source.take()),
+            AppearanceItem::Stroke(st) => (&mut st.paint, st.plate_source.take()),
+        };
+        let Some(kept) = kept else { continue };
+        match (paint, &*kept) {
+            (Paint::Gradient(own), Paint::Gradient(source)) => {
+                own.gradient.clone_from(&source.gradient);
+                let points = own.freeform.iter_mut().flat_map(|f| &mut f.points);
+                for (own, source) in points.zip(source.freeform.iter().flat_map(|f| &f.points)) {
+                    own.color = source.color;
+                }
+            }
+            // A plate changes a pattern's tile and not the paint that shows it.
+            (Paint::Pattern { .. }, Paint::Pattern { .. }) => {}
+            (own, source) => own.clone_from(source),
+        }
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        take_kept_colors(Arc::make_mut(child));
+    }
+}
+
+/// Hide the black shading that 3D (Classic) effects overprint, which they multiply over a face and
+/// darken along its seams, and other overprinting black drawn with those blend modes: without the
+/// Black plate it leaves what is below it as it is. The members of `node` that `later` accepts stay
+/// as they are. Strokes with a brush stay visible, as do fills and strokes with a visible effect
+/// of their own, so the renderer still draws their effects.
+fn hide_generated_black(node: &mut Node, later: &dyn Fn(&Node) -> bool) {
+    let black = |overprint: bool, blend: BlendMode, paint: &Paint| {
+        overprint
+            && matches!(blend, BlendMode::Multiply | BlendMode::Darken)
+            && matches!(paint, Paint::Solid { color: Color::Gray { .. }, swatch: None, .. })
+    };
+    for item in &mut node.appearance.items {
+        if item.effects().iter().any(|effect| effect.visible) {
+            continue;
+        }
         match item {
-            AppearanceItem::Fill(layer) if layer.overprint && matches!(layer.paint, Paint::Solid { color: Color::Gray { .. }, swatch: None, .. }) => {
-                layer.visible = false;
-            }
-            AppearanceItem::Stroke(layer)
-                if layer.overprint && matches!(layer.paint, Paint::Solid { color: Color::Gray { .. }, swatch: None, .. }) =>
-            {
-                layer.visible = false;
-            }
+            AppearanceItem::Fill(layer) if black(layer.overprint, layer.blend, &layer.paint) => layer.visible = false,
+            AppearanceItem::Stroke(layer) if layer.brush.is_none() && black(layer.overprint, layer.blend, &layer.paint) => layer.visible = false,
             _ => {}
         }
     }
     for child in node.children_mut().into_iter().flatten() {
-        hide_generated_black(Arc::make_mut(child));
+        if !later(child) {
+            hide_generated_black(Arc::make_mut(child), later);
+        }
     }
 }
 
@@ -692,6 +815,9 @@ pub(crate) struct Prepared {
     /// The swatches `inputs.discard_white` was read from, while Discard White Overprint is on.
     spots: Option<SpotSwatches>,
     layers: (Vec<Arc<Node>>, Vec<Arc<Node>>),
+    /// The names of the symbols that `art` is the art of, and of the patterns that `patterns` is
+    /// the art of.
+    names: (Vec<String>, Vec<String>),
     art: ArtPair,
     patterns: Vec<ArtPair>,
 }
@@ -702,6 +828,18 @@ impl Prepared {
         let spots = self.spots.as_ref()?;
         (doc.setup.discard_white_overprint && Shared::ptr_eq(&spots.swatches, &doc.swatches) && Shared::ptr_eq(&spots.groups, &doc.swatch_groups))
             .then(|| self.inputs.discard_white.clone())
+    }
+
+    /// Whether `doc` holds the symbols and patterns that this was made for, by name and art.
+    fn holds_art_of(&self, doc: &Document) -> bool {
+        let symbols = self.names.0.iter().zip(&self.art.0);
+        let patterns = self.names.1.iter().zip(&self.patterns);
+        symbols.len() == doc.symbols.len()
+            && patterns.len() == doc.patterns.len()
+            && symbols.zip(&doc.symbols).all(|((name, art), s)| *name == s.name && Arc::ptr_eq(art, &s.art))
+            && patterns.zip(&doc.patterns).all(|((name, (art, _)), p)| {
+                *name == p.name && art.len() == p.art.len() && art.iter().zip(&p.art).all(|(was, now)| Arc::ptr_eq(was, now))
+            })
     }
 }
 
@@ -716,6 +854,8 @@ struct Inputs {
     /// ([`ImageBlob::takes_colorize`]), and so whether it darkens, depend on the document's images.
     images: u64,
     plates: Option<Plates>,
+    /// With `plates`, the symbols and patterns whose art holds a 3D effect ([`How::three_d`]).
+    three_d: ThreeDDefinitions,
 }
 
 /// The document's swatches and swatch groups, which name its spot inks ([`DiscardWhite`]): while
@@ -729,7 +869,7 @@ struct SpotSwatches {
 /// A hash of `images`' keys and the address of each one's bytes and whether they are a preview
 /// ([`ImageBlob::is_proxy`]): it changes when an image is added, removed or given other bytes,
 /// without reading any pixels.
-fn images_state(images: &BTreeMap<String, ImageBlob>) -> u64 {
+pub(crate) fn images_state(images: &BTreeMap<String, ImageBlob>) -> u64 {
     let mut h = DefaultHasher::new();
     for (key, b) in images {
         (key, Arc::as_ptr(&b.bytes), b.is_proxy()).hash(&mut h);
@@ -780,9 +920,42 @@ struct How<'a> {
     discard_white: &'a DiscardWhite,
     /// Separations Preview: the color settings, the proof setup and the visible plates.
     plates: Option<(&'a Cms, &'a ProofSetup, &'a [String])>,
+    /// The symbols and patterns whose art holds a 3D effect, found when first needed.
+    three_d: OnceCell<Cow<'a, ThreeDDefinitions>>,
+    /// Whether the nodes being prepared are in a blend that can hold a brushed stroke
+    /// ([`blends_brushed_stroke`], [`Self::keep_brush_paints`]).
+    in_brushed_blend: Cell<bool>,
+    /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
+    /// glyphs: the document does not hold them.
+    generated: bool,
+}
+
+impl<'a> How<'a> {
+    /// What separates art made in the colors of `doc` for the visible plates of `plates`.
+    fn separating(doc: &'a Document, discard_white: &'a DiscardWhite, plates: (&'a Cms, &'a ProofSetup, &'a [String])) -> Self {
+        Self { doc, discard_white, plates: Some(plates), three_d: OnceCell::new(), in_brushed_blend: Cell::new(false), generated: true }
+    }
 }
 
 impl How<'_> {
+    /// Whether Separations Preview separates the art made from `n` rather than `n`: `n` has a 3D
+    /// effect, or is drawn through art that holds one ([`drawn_through_art`]). 3D shading darkens
+    /// the object's own inks, as printing does, so it cannot work from a plate's gray.
+    /// [`crate::Renderer::separates_art`] finds the same for the node as drawn.
+    fn separates_art(&self, n: &Node) -> bool {
+        let held = || {
+            let held = HeldThreeD::of(n);
+            held.alone().unwrap_or_else(|| self.three_d.get_or_init(|| Cow::Owned(ThreeDDefinitions::of(self.doc))).held_by(&held))
+        };
+        self.plates.is_some() && (has_three_d(n) || (drawn_through_art(n) && held()))
+    }
+
+    /// Whether Separations Preview draws `n` and the objects in it in their own colors and separates
+    /// what is made from them ([`prepare_node`]).
+    fn keeps_colors(&self, n: &Node) -> bool {
+        self.plates.is_some() && (crate::fx::draws_from_whole_color(&n.appearance.effects) || self.separates_art(n))
+    }
+
     /// Whether [`Self::apply`] can change `n`: with Separations Preview any node, else a node with
     /// an overprinting fill or stroke, or a colorized image whose color overprints.
     fn changes(&self, n: &Node) -> bool {
@@ -843,6 +1016,8 @@ impl How<'_> {
         }
         if let Some((c, proof, visible)) = self.plates {
             let node = Arc::make_mut(a);
+            self.keep_brush_paints(node);
+            keep_type_path_paints(node);
             // Opaque images apply sample darkness before the plate conversion, in image_tint.
             let colorize = node.colorize_opaque().then(|| node.extras_mut().colorize.take()).flatten();
             map_node_inks(node, &mut |col, sw, plates| plate_color(self.doc, c, proof, visible, col, sw, plates));
@@ -855,6 +1030,53 @@ impl How<'_> {
             restore_type_path_source(node, type_path.as_deref());
         }
     }
+
+    /// Keep the paints of `node`'s brushed strokes beside those the visible plates give them, as the
+    /// plates that separations print do: a brush makes its art from the stroke's own color, and that
+    /// art is separated ([`separate_generated`]). In a blend that can hold a brushed stroke, plain
+    /// strokes keep their source paint too. Each key keeps its top fill when it is a solid color, as
+    /// the stain it contributes to the steps of a blend with an instance.
+    fn keep_brush_paints(&self, node: &mut Node) {
+        let frame = match &mut node.kind {
+            NodeKind::Text(t) => {
+                if self.generated {
+                    for style in t.runs.iter_mut().map(|r| &mut r.style) {
+                        style.fill_plate_source = Some(Box::new(style.fill.clone()));
+                        style.stroke_plate_source = Some(Box::new(style.stroke.clone()));
+                    }
+                }
+                t.type_path_paint.as_deref_mut()
+            }
+            _ => None,
+        };
+        for item in node.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|ap| &mut ap.items)) {
+            if let AppearanceItem::Stroke(st) = item
+                && (st.brush.is_some() || self.in_brushed_blend.get())
+                && !st.paint.is_none()
+            {
+                st.plate_source = Some(Box::new(st.paint.clone()));
+            }
+        }
+        keep_plate_paints(node, self.in_brushed_blend.get());
+    }
+}
+
+/// Whether `n` is a blend with a brushed stroke in its keys, or a symbol instance, whose art can hold
+/// one.
+fn blends_brushed_stroke(n: &Node) -> bool {
+    let mut brushed = false;
+    if matches!(n.kind, NodeKind::Blend { .. }) {
+        n.walk(&mut |c| {
+            let frame = match &c.kind {
+                NodeKind::Text(t) => t.type_path_paint.as_deref(),
+                _ => None,
+            };
+            let mut items = c.appearance.items.iter().chain(frame.into_iter().flat_map(|ap| &ap.items));
+            brushed |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+            brushed |= items.any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()));
+        });
+    }
+    brushed
 }
 
 /// The document as it should be drawn for these options (overprints, separations). `kept` holds
@@ -870,17 +1092,30 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let c = cms::active();
     let spots = doc.setup.discard_white_overprint.then(|| SpotSwatches { swatches: doc.swatches.clone(), groups: doc.swatch_groups.clone() });
     let read = kept.as_ref().filter(|k| k.spots == spots).map(|k| k.inputs.discard_white.clone());
+    let symbol_art: Vec<Arc<Node>> = doc.symbols.iter().map(|s| s.art.clone()).collect();
+    let three_d = match kept.as_ref().filter(|k| k.inputs.plates.is_some() && k.holds_art_of(doc)) {
+        _ if seps.is_none() => ThreeDDefinitions::default(),
+        Some(k) => k.inputs.three_d.clone(),
+        None => ThreeDDefinitions::of(doc),
+    };
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
+        three_d: three_d.clone(),
     };
     let earlier = kept.take().filter(|k| k.inputs == inputs);
-    let how = How { doc, discard_white: &inputs.discard_white, plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())) };
+    let how = How {
+        doc,
+        discard_white: &inputs.discard_white,
+        plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
+        three_d: OnceCell::from(Cow::Owned(three_d)),
+        in_brushed_blend: Cell::new(false),
+        generated: false,
+    };
     let none = (vec![], vec![]);
     let (layers, art) = earlier.as_ref().map_or((&none, &none), |k| (&k.layers, &k.art));
     let made_layers = prepare_list(&doc.layers, &layers.0, &layers.1, &how);
-    let symbol_art: Vec<Arc<Node>> = doc.symbols.iter().map(|s| s.art.clone()).collect();
     let made_art = prepare_list(&symbol_art, &art.0, &art.1, &how);
     let same = |made: &[Arc<Node>], from: &[Arc<Node>]| made.iter().zip(from).all(|(a, b)| Arc::ptr_eq(a, b));
     let patterns = prepare_patterns(doc, earlier.as_ref(), &how);
@@ -898,7 +1133,8 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         }
         Cow::Owned(d)
     };
-    *kept = Some(Prepared { inputs, spots, layers: (doc.layers.clone(), made_layers), art: (symbol_art, made_art), patterns });
+    let names = (doc.symbols.iter().map(|s| s.name.clone()).collect(), doc.patterns.iter().map(|p| p.name.clone()).collect());
+    *kept = Some(Prepared { inputs, spots, layers: (doc.layers.clone(), made_layers), names, art: (symbol_art, made_art), patterns });
     out
 }
 
@@ -957,16 +1193,52 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     }
     // An object-level transparent Bitmap, or a filter that redraws the art from its tones, first
     // draws this whole subtree in its own source colors. The resulting image is separated
-    // afterward, just as Object › Rasterize's is.
-    if how.plates.is_some() && crate::fx::draws_from_whole_color(&n.appearance.effects) {
+    // afterward, just as Object › Rasterize's is. 3D art is made from the whole object in its own
+    // colors too, and separated afterward ([`generated_three_d`]). Overprints darken here, so the
+    // groups around them are drawn over what is below.
+    if how.keeps_colors(n) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
-        let mut source = Arc::new(Node::clone(n));
+        let mut source = mark_kept_stains(n).unwrap_or_else(|| Arc::new(Node::clone(n)));
         darken_overprints(&mut source, how.discard_white, &how.doc.images);
         return source;
     }
+    prepare_own(n, earlier, how)
+}
+
+/// Mark swatch-linked stains on instances that keep their colors, sharing branches with no new marks.
+fn mark_kept_stains(n: &Arc<Node>) -> Option<Arc<Node>> {
+    let mut marked = None;
+    if matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && vectorcraft_doc::symbol_overrides::stain(n).is_some()
+        && let Some(fill) = n.appearance.fill()
+        && matches!(fill.paint, Paint::Solid { swatch: Some(_), .. })
+        && n.extras().plate_stain.as_deref() != Some(&fill.paint)
+    {
+        Arc::make_mut(marked.insert(n.clone())).extras_mut().plate_stain = Some(Box::new(fill.paint.clone()));
+    }
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(child) = mark_kept_stains(child)
+            && let Some(slot) = Arc::make_mut(marked.get_or_insert_with(|| n.clone())).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = child;
+        }
+    }
+    marked
+}
+
+/// [`prepare_node`] for a node whose own colors are separated: `n` with its fills and strokes
+/// changed and its members prepared.
+fn prepare_own(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &How) -> Arc<Node> {
+    let brushed_blend = how.plates.is_some() && blends_brushed_stroke(n);
     let members = n.children().map(|ch| {
+        // The strokes of a blend that held no brushed stroke did not keep their paints, and the
+        // members of an object that kept its own colors were not separated.
+        let earlier = earlier.filter(|(was, _)| (!brushed_blend || blends_brushed_stroke(was)) && !how.keeps_colors(was));
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();
-        prepare_list(ch, was, made, how)
+        let outer = how.in_brushed_blend.replace(how.in_brushed_blend.get() || brushed_blend);
+        let members = prepare_list(ch, was, made, how);
+        how.in_brushed_blend.set(outer);
+        members
     });
     let same_members = match (&members, n.children()) {
         (Some(m), Some(ch)) => m.iter().zip(ch).all(|(a, b)| Arc::ptr_eq(a, b)),

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
 use crate::merged_params;
@@ -455,14 +455,7 @@ pub fn adjust(
             }
         }
     }
-    for (i, item) in n.appearance.items.iter().enumerate() {
-        if let Some(map) = color_map(item.effects())
-            && let Some(it) = m.get_or_insert_with(|| n.clone()).appearance.items.get_mut(i)
-        {
-            map_paint(it.paint_mut(), &map, swatches);
-            it.effects_mut().retain(|e| !is_adjustment(&e.id));
-        }
-    }
+    adjust_rows(n, &mut m, swatches);
     let map = match (color_map(&n.appearance.effects), outer) {
         (Some(own), Some(outer)) => Some(own.then(outer)),
         (own, None) => own,
@@ -475,6 +468,33 @@ pub fn adjust(
         recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
     }
     m
+}
+
+/// Apply row adjustments to the drawn paints and the paints kept for generated art.
+fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
+    let top_fill = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+    for (i, item) in n.appearance.items.iter().enumerate() {
+        let Some(map) = color_map(item.effects()) else { continue };
+        let changed = m.get_or_insert_with(|| n.clone());
+        // The top fill stains a symbol instance, whose brushed strokes take the stain from before a plate.
+        if top_fill == Some(i)
+            && let Some(stain) = changed.extras_if_any().and_then(|e| e.plate_stain.as_deref_mut())
+        {
+            map_paint(stain, &map, swatches);
+        }
+        if let Some(it) = changed.appearance.items.get_mut(i) {
+            map_paint(it.paint_mut(), &map, swatches);
+            // Generated art can use the paint the row had before separation.
+            let source = match it {
+                AppearanceItem::Fill(fill) => &mut fill.plate_source,
+                AppearanceItem::Stroke(stroke) => &mut stroke.plate_source,
+            };
+            if let Some(source) = source.as_deref_mut() {
+                map_paint(source, &map, swatches);
+            }
+            it.effects_mut().retain(|e| !is_adjustment(&e.id));
+        }
+    }
 }
 
 /// Whether `n` is an image that [`recolor_node`] recolours (embedded, not colorized, without
@@ -667,6 +687,39 @@ mod tests {
         assert_eq!(out.appearance.items[1].paint().color().unwrap().to_hex(), "#ffffff");
         assert_eq!(out.appearance.items[0].paint(), p.appearance.items[0].paint());
         assert!(out.appearance.items[1].effects().is_empty());
+    }
+
+    /// Adjustments recolor the source paints that generated art uses on a separation plate.
+    #[test]
+    fn adjust_recolors_kept_fill_and_stroke_paints_on_a_plate() {
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let turn = || Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+        let mut line = Node::path(NodeId(1), shapes::line((0.0, 0.0).into(), (10.0, 0.0).into()), Appearance::basic(Paint::None, red(), 1.0));
+        let stroke = line.appearance.stroke_mut().unwrap();
+        (stroke.paint, stroke.plate_source) = (Paint::solid(Color::WHITE), Some(Box::new(red())));
+        let source = |n: &Node| n.appearance.stroke().unwrap().plate_source.as_deref().unwrap().color().unwrap().to_hex();
+        let adjusted = |n: &Node| adjust(n, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+
+        let mut group = Node::group(NodeId(2), vec![Arc::new(line.clone())]);
+        group.appearance.effects.push(turn());
+        assert_eq!(source(&adjusted(&group).children().unwrap()[0]), "#00ff00");
+        line.appearance.stroke_mut().unwrap().effects.push(turn());
+        assert_eq!(source(&adjusted(&line)), "#00ff00");
+
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::WHITE));
+        fill.plate_source = Some(Box::new(red()));
+        fill.effects.push(turn());
+        *line.appearance.fill_mut().unwrap() = fill;
+        let out = adjusted(&line);
+        let fill = out.appearance.fill().unwrap();
+        assert_eq!(fill.plate_source.as_deref().unwrap().color().unwrap().to_hex(), "#00ff00");
+
+        // The stain that an instance gives the brushed strokes of its symbol follows its fill.
+        let mut instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+        instance.appearance.fill_mut().unwrap().effects.push(turn());
+        instance.extras_mut().plate_stain = Some(Box::new(red()));
+        assert_eq!(adjusted(&instance).extras().plate_stain.as_deref().unwrap().color().unwrap().to_hex(), "#00ff00");
     }
 
     #[test]

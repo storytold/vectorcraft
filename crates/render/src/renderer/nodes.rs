@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
+
 use super::{
     Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
     Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx, effects, fx, group,
@@ -648,8 +652,9 @@ impl Renderer {
     }
 
     /// Cached background, fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
-    /// allocations between frames, so their own geometry stays cached.
-    fn clip_paint_of(&mut self, a: &Arc<Node>) -> ClipPaintParts {
+    /// allocations between frames, so their own geometry stays cached. In Separations Preview, a type
+    /// path with a 3D effect has its own colors, which frame `f` separates once the 3D art is made.
+    fn clip_paint_of(&mut self, f: &Frame, a: &Arc<Node>) -> ClipPaintParts {
         let key = Arc::as_ptr(a) as usize;
         if let Some((node, background, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
@@ -657,10 +662,31 @@ impl Renderer {
             return (background.clone(), fill.clone(), stroke.clone());
         }
         let paint = a.clip_paint();
-        let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        let (mut background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        if let Some(part) = &mut background
+            && self.separates_art(f, part, false)
+        {
+            crate::proof::take_kept_colors(Arc::make_mut(part));
+        }
         let bytes =
             size_of::<ClipPaintEntry>() + [&background, &fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
         self.clip_paints.insert(key, (a.clone(), background.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
+        (background, fill, stroke)
+    }
+
+    /// The parts of clipping path `clip` ([`Self::clip_paint_of`]) that frame `f` draws: in
+    /// Separations Preview, a part drawn through 3D art has its own colors until that art is made.
+    fn clip_parts(&mut self, f: &Frame, clip: &Arc<Node>) -> ClipPaintParts {
+        let (mut background, mut fill, mut stroke) = self.clip_paint_of(f, clip);
+        if self.separates_art(f, clip, true) {
+            // The parts of a clipping path in its own colors: those without a 3D effect of their own
+            // separate here.
+            for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
+                if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
+                    *part = made;
+                }
+            }
+        }
         (background, fill, stroke)
     }
 
@@ -1146,7 +1172,7 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                let (background, fill, stroke) = children.first().map(|clip| self.clip_parts(f, clip)).unwrap_or_default();
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
                 if let Some(background) = &background {
                     self.draw_clip_part(ctx, f, background, &mut shared);
@@ -1228,36 +1254,7 @@ impl Renderer {
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);
             }
-            NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = f.symbols.symbol(symbol).filter(|sym| !self.is_in_symbol_art(&sym.art)) {
-                    // The instance draws when the frame has room for its art's objects; a symbol
-                    // with 9-slice guides is placed cell by cell (`Self::sliced_art`).
-                    let mut used = self.symbol_nodes;
-                    let placed = match f.doc.symbol_slice_map(symbol, *xf) {
-                        Some(m) => self.sliced_art(f.doc, &sym.art, &m, *xf, n, &mut used),
-                        None => {
-                            let count = sym.art.count() as u64;
-                            let placed =
-                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, None, Some(n)), count));
-                            if placed.is_some() {
-                                self.note_symbols_admitted(count);
-                            }
-                            placed
-                        }
-                    };
-                    self.symbol_nodes = used;
-                    if let Some((art, kept)) = placed {
-                        let original = f
-                            .source_symbol(symbol)
-                            .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
-                        let source = original.as_ref().map(crate::frame::SourceArt::new);
-                        let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
-                        self.in_symbol_art(&sym.art, |r| r.draw_placed_art(ctx, &frame, &art, kept));
-                    } else {
-                        self.note_symbol_left_out();
-                    }
-                }
-            }
+            NodeKind::SymbolInstance { symbol, xf } => self.draw_symbol_instance(ctx, f, n, symbol, *xf),
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
             | NodeKind::Mesh(_)
@@ -1271,6 +1268,61 @@ impl Renderer {
             // The canvas draws ruler guides over the art; the renderer draws nothing for them.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// Place a symbol instance and draw its art with the corresponding source paints.
+    fn draw_symbol_instance(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, symbol: &str, xf: Affine) {
+        if let Some(sym) = f.symbols.symbol(symbol).filter(|sym| !self.is_in_symbol_art(&sym.art)) {
+            // The instance draws when the frame has room for its art's objects; a symbol
+            // with 9-slice guides is placed cell by cell (`Self::sliced_art`).
+            let mut used = self.symbol_nodes;
+            let repainted = self.repaints_three_d(f, n, symbol);
+            let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
+            let placed = match f.doc.symbol_slice_map(symbol, xf) {
+                Some(m) => self.sliced_art(f.doc, art, &m, xf, n, &mut used),
+                None => {
+                    let count = art.count() as u64;
+                    let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, xf, None, Some(n)), count));
+                    if placed.is_some() {
+                        self.note_symbols_admitted(count);
+                    }
+                    placed
+                }
+            };
+            self.symbol_nodes = used;
+            let placed = placed.map(|(art, kept)| {
+                if !repainted {
+                    return (art, kept);
+                }
+                let (mut made, all) = self.separated_arts(f, f.doc, std::slice::from_ref(&art), kept);
+                (made.pop().unwrap_or(art), all)
+            });
+            if let Some((art, kept)) = placed {
+                let original = f.source_symbol(symbol).map(|sym| {
+                    // A brush copy can share an ID with an edited page instance. A page
+                    // instance restores the same paints it kept from its own source node.
+                    let source = (!keeps_plate_paints(n)).then(|| f.unseparated_node(n.id)).flatten();
+                    let own = source.map_or_else(|| Cow::Owned(with_kept_paints(n)), Cow::Borrowed);
+                    instance_art(&sym.art, &own)
+                });
+                let source = original.as_ref().map(crate::frame::SourceArt::new);
+                let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
+                self.in_symbol_art(&sym.art, |r| r.draw_placed_art(ctx, &frame, &art, kept));
+            } else {
+                self.note_symbol_left_out();
+            }
+        }
+    }
+
+    /// Whether frame `f` of Separations Preview draws 3D art of the symbol named `symbol` that the
+    /// paints of its instance `n` change. The instance keeps its own colors then
+    /// ([`Self::separates_art`]): they reach the art before its 3D effects, and the placed art is
+    /// separated.
+    fn repaints_three_d(&mut self, f: &Frame, n: &Node, symbol: &str) -> bool {
+        !f.opts.outline
+            && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
+            && crate::node_checks::repaints_symbol(n)
+            && self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol)
     }
 
     fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {

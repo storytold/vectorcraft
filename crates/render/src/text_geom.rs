@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 type GlyphOutline = (Range<usize>, BezPath);
+pub(crate) type GlyphPlacement = (Arc<vectorcraft_text::GlyphImage>, Affine);
 
 #[cfg(test)]
 std::thread_local! {
@@ -92,7 +93,7 @@ pub(crate) struct TextGeom {
     /// Inline graphics placed by the layout.
     pub(crate) inlines: Vec<vectorcraft_text::InlineGlyph>,
     /// Colour bitmap glyphs: (image, its pixels → text space).
-    pub(crate) images: RunItems<(Arc<vectorcraft_text::GlyphImage>, Affine)>,
+    pub(crate) images: RunItems<GlyphPlacement>,
     /// COLR colour glyphs: their layers placed in text space.
     pub(crate) colours: RunItems<Arc<Node>>,
 }

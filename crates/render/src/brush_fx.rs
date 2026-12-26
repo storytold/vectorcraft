@@ -22,6 +22,8 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, Sym
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
+use crate::node_checks::HeldThreeD;
+use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
 pub(crate) struct Entry {
@@ -32,6 +34,9 @@ pub(crate) struct Entry {
     /// The definitions the pieces were made with, when they can show symbol or pattern art
     /// ([`shows_definitions`]).
     definitions: Option<Arc<Definitions>>,
+    /// The plates of Separations Preview the pieces were separated for. Other plates take pieces of
+    /// their own.
+    separation: Option<Separation>,
 }
 
 /// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
@@ -478,10 +483,12 @@ impl Renderer {
         let (brush, st) = self.stroke_brush(f, st)?;
         let st = st.as_ref();
         let (key, stamp) = (brush_key(f, n, bp, source), self.stamp);
+        let separation = self.separation(f, f.doc);
         let definitions = &self.brushes.definitions[0];
         if let Some(e) = self.brushes.entries.get(&key, stamp)
             && Arc::ptr_eq(&e.brush, &brush)
             && e.definitions.as_ref().is_none_or(|made_with| Arc::ptr_eq(made_with, definitions))
+            && e.separation == separation
             && e.stroke == *st
             && e.path == *bp
         {
@@ -491,10 +498,21 @@ impl Renderer {
         {
             self.brushes.made += 1;
         }
-        let pieces: Arc<Vec<Arc<Node>>> = Arc::new(vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, st).into_iter().map(Arc::new).collect());
-        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        // Separations Preview has changed the stroke's paint to that of the visible plates, so the art is
+        // made from the paint it had before and separated then.
+        let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
+        let made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
+        let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
-        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions };
+        // A stroke whose paint is still its own is separated once an effect has used its whole color.
+        if own.is_some() {
+            let inputs = pieces.iter().any(|art| HeldThreeD::of(art).reads_definitions()).then(|| self.doc_inputs(f.doc));
+            let three_d = inputs.as_ref().map(|inputs| inputs.three_d(f.doc));
+            crate::proof::separate_generated(f.doc, f.opts, &mut pieces, three_d);
+        }
+        let pieces = Arc::new(pieces);
+        let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
+        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation };
         let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
         Some((pieces, kept))
     }

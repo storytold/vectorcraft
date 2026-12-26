@@ -83,6 +83,10 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// What pixels made from a document read from it ([`Renderer::doc_inputs`]), with the frame and the
+/// address of the document they were found for.
+type SeenInputs = ((u64, usize), Arc<fx::DocInputs>);
+
 /// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
 /// of its image were measured with, and those bounds.
 type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
@@ -357,8 +361,9 @@ pub struct Renderer {
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink, bool, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
-    /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
-    doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
+    /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]), the latest
+    /// first: Separations Preview reads the document and its plates by turns.
+    doc_inputs: [Option<SeenInputs>; 2],
     /// Whether the group being drawn is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Address of the knockout-group element being drawn as its knockout shape: at full object

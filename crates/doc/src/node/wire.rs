@@ -614,6 +614,7 @@ impl From<NodeWire> for Node {
             art_stroke_scale: w.art_stroke_scale.filter(|k| k.is_finite() && *k > 0.0 && (k - 1.0).abs() > 1e-9),
             repeater_color: w.repeater_color,
             plate_override_strokes: None,
+            plate_override_fills: None,
             plate_stain: None,
             plate_repeater_color: None,
             mounted_stroke_path: None,

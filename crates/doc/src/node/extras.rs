@@ -270,7 +270,12 @@ pub struct NodeExtras {
     /// The source stroke paints of this instance's overrides, in the same order, while drawing
     /// a print plate. Brush evaluation needs these before it can separate the resulting colors.
     pub plate_override_strokes: Option<Box<[Option<vectorcraft_color::Paint>]>>,
-    /// The source stain when this instance's colors have been separated for a print plate.
+    /// The source fill paints of this instance's overrides, in the same order, while drawing
+    /// a separation plate, for the color glyphs in its art.
+    pub plate_override_fills: Option<Box<[Option<vectorcraft_color::Paint>]>>,
+    /// The source stain for Separations Preview. When it matches the instance's fill, a full stain
+    /// keeps its swatch on visible solid paints. On another key of a blend this holds the source
+    /// fill, which mixes into the stain of its steps.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
     /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
     /// print plate. Brush evaluation separates it for the sampled brush strokes.
@@ -433,6 +438,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     art_stroke_scale: None,
     repeater_color: None,
     plate_override_strokes: None,
+    plate_override_fills: None,
     plate_stain: None,
     plate_repeater_color: None,
     mounted_stroke_path: None,

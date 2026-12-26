@@ -960,20 +960,7 @@ fn keep_brush_paints(node: &mut Node, blend_key: bool) {
             _ => {}
         }
     }
-    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
-        let overrides = &node.extras().symbol_overrides;
-        if overrides.iter().any(|o| o.stroke.is_some()) {
-            let strokes = overrides.iter().map(|o| o.stroke.clone()).collect();
-            node.extras_mut().plate_override_strokes = Some(strokes);
-        }
-        if vectorcraft_doc::symbol_overrides::stain(node).is_some() {
-            node.extras_mut().plate_stain = Some(Box::new(node.appearance.fill_paint()));
-        }
-        // A sampled symbol left in place keeps its Repeater color for the brushed strokes of its art.
-        if let Some(color) = node.extras().repeater_color.clone() {
-            node.extras_mut().plate_repeater_color = Some(color);
-        }
-    }
+    vectorcraft_doc::symbol_overrides::keep_plate_paints(node, blend_key);
     let blend_key = blend_key || matches!(node.kind, NodeKind::Blend { .. });
     for child in node.children_mut().into_iter().flatten() {
         keep_brush_paints(Arc::make_mut(child), blend_key);
