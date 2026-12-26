@@ -481,8 +481,9 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
 type CutPieces = std::result::Result<Option<Vec<PathData>>, String>;
 
 /// What `areas` ([`filled_areas`]) become when `drag` cuts them, or None when the drag splits nothing off. `near` is
-/// the box around the drag, and `fitted` a path with fewer anchors that is used where it makes the same pieces.
-/// `along` gives the pieces of an area cut along a path, or None where that path does not cut it.
+/// the box around the drag, and `fitted` a path with fewer anchors that is used when it makes the same pieces of every
+/// area, so that a cut across the edge that two areas share has no step there. `along` gives the pieces of an area cut
+/// along a path, or None where that path does not cut it.
 fn knife_pieces(
     areas: &[PathData],
     near: Rect,
@@ -490,22 +491,39 @@ fn knife_pieces(
     fitted: Option<&PathData>,
     along: &dyn Fn(&PathData, &PathData) -> CutPieces,
 ) -> CutPieces {
-    let mut out = vec![];
-    let mut cut = false;
-    for area in areas {
-        let pieces = if area.bounds().is_some_and(|b| b.overlaps(near)) { along(area, drag)? } else { None };
-        let Some(mut pieces) = pieces else {
-            out.push(area.clone());
-            continue;
-        };
-        cut = true;
-        let fit = fitted.and_then(|spine| along(area, spine).ok().flatten());
-        if let Some(fit) = fit.filter(|fit| contour_counts(fit) == contour_counts(&pieces) && anchor_total(fit) < anchor_total(&pieces)) {
-            pieces = fit;
+    // The areas that `line` cuts, by index, with their pieces.
+    let cut_along = |line: &PathData| -> std::result::Result<Vec<(usize, Vec<PathData>)>, String> {
+        let mut cuts = vec![];
+        for (i, area) in areas.iter().enumerate() {
+            if area.bounds().is_some_and(|b| b.overlaps(near))
+                && let Some(pieces) = along(area, line)?
+            {
+                cuts.push((i, pieces));
+            }
         }
-        out.append(&mut pieces);
+        Ok(cuts)
+    };
+    let mut cuts = cut_along(drag)?;
+    if cuts.is_empty() {
+        return Ok(None);
     }
-    Ok(cut.then_some(out))
+    let counts = |cuts: &[(usize, Vec<PathData>)]| cuts.iter().map(|(i, pieces)| (*i, contour_counts(pieces))).collect::<Vec<_>>();
+    let anchors = |cuts: &[(usize, Vec<PathData>)]| cuts.iter().map(|(_, pieces)| anchor_total(pieces)).sum::<usize>();
+    if let Some(fit) = fitted.and_then(|spine| cut_along(spine).ok())
+        && counts(&fit) == counts(&cuts)
+        && anchors(&fit) < anchors(&cuts)
+    {
+        cuts = fit;
+    }
+    let mut cuts = cuts.into_iter().peekable();
+    let mut out = vec![];
+    for (i, area) in areas.iter().enumerate() {
+        match cuts.next_if(|(cut, _)| *cut == i) {
+            Some((_, pieces)) => out.extend(pieces),
+            None => out.push(area.clone()),
+        }
+    }
+    Ok(Some(out))
 }
 
 /// `pieces` ([`pieces_along`] of `area`, an area of member `id` of a compound path, and `line`), with those joined that
