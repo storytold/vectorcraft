@@ -17,6 +17,9 @@ pub(crate) struct Style {
     pub corner_deg: f64,
     pub corner_win: f64,
     pub tol: f64,
+    /// How many times `tol` an edge without anti-aliasing gets, whose position is only known to about
+    /// half a pixel ([`hard_edges`]).
+    pub hard: f64,
     pub snap: bool,
     /// With `snap`: parts of circles become true arcs too.
     pub arcs: bool,
@@ -50,6 +53,7 @@ impl Default for Style {
             corner_deg: 60.0,
             corner_win: 0.7,
             tol: 0.12,
+            hard: hard_edges(1.0),
             snap: true,
             arcs: true,
             line_tol: 0.22,
@@ -63,6 +67,12 @@ impl Default for Style {
             sharp: None,
         }
     }
+}
+
+/// [`Style::hard`] for a tolerance that counts pixels `pixel` of the image's across: 2.5, less as far as the pixels of
+/// an enlarged image make the tolerance looser already.
+pub(crate) fn hard_edges(pixel: f64) -> f64 {
+    (2.5 / pixel).max(1.0)
 }
 
 /// What fitting did, for tests and diagnostics.

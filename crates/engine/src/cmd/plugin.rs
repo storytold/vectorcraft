@@ -588,7 +588,7 @@ impl FilterRun {
         let may = r.plugin.manifest().permissions();
         let calls = super::plugin_call::Calls::of(s, may.contains(&Permission::DocRead), may.contains(&Permission::DocWrite));
         let job = r.job();
-        s.plugin_calling = Some(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx });
+        s.plugin_calling = Some(Box::new(Calling { cmd: c.to_string(), params: p.clone(), run: r, calls, tx }));
         Ok(job)
     }
 
@@ -996,7 +996,7 @@ fn end_held(s: &mut Session, c: &str, p: &Value, handed: &mut Option<HandedIn>) 
         s.plugin_calling = Some(held);
         return Some(Err(EngineError::PluginBusy));
     };
-    let Calling { cmd, run, calls, tx, .. } = held;
+    let Calling { cmd, run, calls, tx, .. } = *held;
     // A panic applying the output still ends the run, so what its calls did is undone.
     let r = if calls.kept(s) {
         crate::guard::catch_panic(|| run.finish(s, &h.output)).unwrap_or_else(|msg| Err(EngineError::Internal { cmd, msg }))
@@ -1266,6 +1266,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Dynamic Text Presets"),
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
+    (&["Type"], "Add Selection as Characters…"),
     (&["Type"], "Find Font…"),
     (&["Type"], "Compare Fonts…"),
     (&["Type"], "Change Case"),
