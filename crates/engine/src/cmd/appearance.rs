@@ -1807,7 +1807,8 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         aligned(p, "appearance.setItem")?;
         targets_contents(p)?;
         let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;
-        if super::typepath::replayable_frames(s).is_some() {
+        // A step that names its type paths by id is saved as it is.
+        if super::typepath::replayable_frames(s).is_some() && !super::typepath::names_type_paths(p)? {
             s.note_journal("recordedTypePath", Value::Bool(true));
         }
         super::typepath::edit(s, &type_paths, "Appearance", |ap, id, bounds| {

@@ -1005,6 +1005,26 @@ fn type_paths_aims_paint_commands_by_id() {
     assert_eq!(type_of(&s, id), t);
 }
 
+/// The saved step of a row edit that names its type path by id edits that path whatever is selected,
+/// though the type was selected when the step was recorded.
+#[test]
+fn a_saved_row_edit_of_a_named_type_path_plays_back() {
+    let mut s = new_doc();
+    let id = area_type(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "typePaths": true, "color": "#ff0000"})).unwrap();
+    let index = type_of(&s, id).type_path_paint.unwrap().items.iter().position(|it| it.is_fill()).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let start = s.journal.len();
+    s.execute("appearance.setItem", &json!({"ids": [id.0], "typePaths": true, "index": index, "opacity": 40})).unwrap();
+    let action = s.journal_for_action(start).remove(0);
+    let edited = s.active().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.active().unwrap().doc, edited);
+    s.execute("select.none", &json!({})).unwrap();
+    s.replay(&action.0, &action.1).unwrap();
+    assert_eq!(s.active().unwrap().doc, edited);
+}
+
 /// Without a target, `typePaths` is refused where a command without it paints the selected
 /// characters or the defaults.
 #[test]
