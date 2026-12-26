@@ -158,7 +158,7 @@ wat = "1.228"
 # rendering / formats
 # Without `text` (glyph runs, through glifo and a second skrifa): the renderer draws the outlines
 # vectorcraft-text gives it. The other default features stay.
-vello_cpu = { version = "0.2", default-features = false, features = ["std", "png", "u8_pipeline", "f32_pipeline"] }
+vello_cpu = { version = "0.5", default-features = false, features = ["std", "png", "u8_pipeline", "f32_pipeline"] }
 # The image crate still decodes and encodes for the readers not yet moved to craft-image-codecs
 # (File › Open's raster path, PDF and SVG images, the renderer's image paint, DIBs). Its format
 # features stay until the last of those moves, so no file that opens today stops opening.
@@ -194,7 +194,7 @@ jxl-grid = "0.6.2"
 # Tests: a lossless JPEG XL encoder (pure Rust, MIT OR Apache-2.0 OR Zlib) for the `.jxl` test files.
 zune-jpegxl = { version = "0.5.2", default-features = false, features = ["std"] }
 zune-core = "0.5"
-hayro-ccitt = "0.3"
+hayro-ccitt = "0.6"
 jpeg-encoder = { version = "0.6", default-features = false, features = ["std"] }
 # Substring search for the EPS reader's PostScript `search`.
 memchr = "2"
