@@ -1,0 +1,920 @@
+//! Which lines of a change are old code in a new place.
+//!
+//! A function, constant, type or macro call whose code leaves one place and appears in another is
+//! moved: from one file or crate to another, within a file, or in or out of an inline module. Each
+//! item of the base stands for one item of the work tree, so a copy of code that stays where it was
+//! is new. An item that is still in its file, as it was or edited there, does not count as gone.
+//!
+//! Items are compared without indentation, blank lines, `use` declarations, the visibility at the
+//! start of a line and the line breaks that rustfmt adds or takes away. An item with the same kind and
+//! name that keeps at least half of its lines is moved and edited: its new and changed lines are
+//! changed lines, and a line taken out changes the lines next to it.
+//!
+//! The methods of an `impl` or a `trait` and the items of an inline module or of a macro call like
+//! `proptest! { … }` are items of their own.
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use super::{
+    Lines, body_open, find, hunk_range, hunk_side, inert_deleted_line, is_ident, lines_affecting_tests, lines_in_literals, mask, mask_parts,
+    matching, name_at, parallel, patch_path, skip_ws,
+};
+
+/// The most cells of the table that compares the lines of two items. The lines of larger items that
+/// differ count as edited.
+const MAX_CELLS: usize = 4_000_000;
+
+/// Stands for whitespace outside literals while a source is masked.
+const SPACE: char = '\u{1}';
+
+/// The first and last line of a range, 1-based.
+pub(super) type Range = (usize, usize);
+
+/// The hunks of one file in a diff: the start and the line count of the old side and of the new side.
+#[derive(Default)]
+pub(super) struct Hunks(Vec<((usize, usize), (usize, usize))>);
+
+impl Hunks {
+    /// The hunks of each file of `diff`, by its path.
+    pub(super) fn by_file(diff: &str) -> HashMap<String, Hunks> {
+        let mut files: HashMap<String, Hunks> = HashMap::new();
+        let (mut header, mut path) = (false, None);
+        for line in diff.lines() {
+            if line.starts_with("diff --git ") {
+                (header, path) = (true, None);
+            } else if let Some(label) = line.strip_prefix("--- ").or_else(|| line.strip_prefix("+++ ")).filter(|_| header) {
+                // `/dev/null` has no prefix, and the other label names the file.
+                let named = patch_path(label).and_then(|p| p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).map(str::to_owned));
+                path = named.or(path);
+            } else if let (Some(hunk), Some(path)) = (line.strip_prefix("@@ "), &path) {
+                header = false;
+                if let (Some(old), Some(new)) = (hunk_side(hunk, '-'), hunk_range(hunk)) {
+                    files.entry(path.clone()).or_default().0.push((old, new));
+                }
+            }
+        }
+        files
+    }
+
+    /// The line of the old side that `line` of the new side is, or `None` for a line that the change
+    /// adds.
+    pub(super) fn base_line(&self, line: usize) -> Option<usize> {
+        let mut old = line;
+        for &((old_start, old_count), (start, count)) in &self.0 {
+            // The first line after the hunk: a side without lines names the line before it.
+            let (old_next, next) = (old_start + old_count.max(1), start + count.max(1));
+            if line >= next {
+                old = old_next + (line - next);
+            } else {
+                return (count == 0 || line < start).then_some(old);
+            }
+        }
+        Some(old)
+    }
+
+    fn removes(&self, (first, last): Range) -> bool {
+        self.0.iter().any(|&((start, count), _)| count > 0 && start <= last && first < start + count)
+    }
+}
+
+/// The moved code of a change.
+#[derive(Default)]
+pub(super) struct Moves {
+    /// By file and line of the work tree: the base file, as an index of `paths`, and the lines there.
+    from: HashMap<String, HashMap<usize, (usize, Range)>>,
+    paths: Vec<String>,
+    /// By file, the lines of moved items, blank lines and imports included.
+    lines: HashMap<String, BTreeSet<usize>>,
+    /// By file, the lines next to one that a moved item lost.
+    edited: HashMap<String, BTreeSet<usize>>,
+    /// By base file, the lines of the items that moved.
+    gone: HashMap<String, BTreeSet<usize>>,
+}
+
+impl Moves {
+    /// The base file and its lines that `line` of `path` comes from, when it is in moved code and has
+    /// not been edited.
+    pub(super) fn origin(&self, path: &str, line: usize) -> Option<(&str, Range)> {
+        let &(file, lines) = self.from.get(path)?.get(&line)?;
+        Some((&self.paths[file], lines))
+    }
+
+    /// Whether `line` of the base file `path` is in an item that moved.
+    pub(super) fn is_gone(&self, path: &str, line: usize) -> bool {
+        self.gone.get(path).is_some_and(|lines| lines.contains(&line))
+    }
+
+    /// The base files that moved code comes from.
+    pub(super) fn sources(&self) -> impl Iterator<Item = &String> {
+        self.gone.keys()
+    }
+
+    /// `changed`, the changed lines of `path` (`None`: all of its `count` lines), without those that
+    /// moved, and with the lines next to one that a moved item lost.
+    pub(super) fn edited(&self, path: &str, changed: Option<&BTreeSet<usize>>, count: usize) -> Option<BTreeSet<usize>> {
+        let Some(moved) = self.lines.get(path) else { return changed.cloned() };
+        let mut lines: BTreeSet<usize> = match changed {
+            Some(changed) => changed.difference(moved).copied().collect(),
+            None => (1..=count).filter(|line| !moved.contains(line)).collect(),
+        };
+        lines.extend(self.edited.get(path).into_iter().flatten());
+        Some(lines)
+    }
+
+    /// Finds the moved items of the files of `changed` ([`super::changed_in`]), whose hunks are in
+    /// `hunks`. `read_base` and `read_work` give a file with all of its blank lines.
+    pub(super) fn find(
+        changed: &BTreeMap<String, Option<BTreeSet<usize>>>,
+        hunks: &HashMap<String, Hunks>,
+        read_base: &dyn Fn(&str) -> Option<String>,
+        read_work: &dyn Fn(&str) -> Option<String>,
+    ) -> Moves {
+        // Nothing moved when no file lost a line.
+        if !hunks.iter().any(|(path, h)| changed.contains_key(path) && h.0.iter().any(|&((_, count), _)| count > 0)) {
+            return Moves::default();
+        }
+        let sources: Vec<(&String, Option<String>, Option<String>)> =
+            changed.keys().map(|path| (path, hunks.get(path).and_then(|_| read_base(path)), read_work(path))).collect();
+        let none = Hunks::default();
+        let files: Vec<Changed> = parallel::map(&sources, |(path, old, new)| {
+            let old = old.as_deref().map(Side::read);
+            let new = new.as_deref().map(Side::read);
+            let hunks = hunks.get(*path).unwrap_or(&none);
+            let base_of = match (&old, &new) {
+                (Some(_), Some(new)) => (1..=new.keys.len()).map(|line| hunks.base_line(line)).collect(),
+                _ => vec![],
+            };
+            Changed { path, old, new, hunks, base_of, lines: changed[*path].as_ref() }
+        });
+        Pairs::of(&files).moves()
+    }
+}
+
+/// A changed file at the base and in the work tree.
+struct Changed<'a> {
+    path: &'a str,
+    old: Option<Side<'a>>,
+    new: Option<Side<'a>>,
+    hunks: &'a Hunks,
+    /// By line of the work tree, less 1, its line at the base; empty when a side is missing.
+    base_of: Vec<Option<usize>>,
+    /// The changed lines, or `None` when all of them are new.
+    lines: Option<&'a BTreeSet<usize>>,
+}
+
+/// One version of a file.
+struct Side<'a> {
+    lines: Vec<&'a str>,
+    /// The text of each line that counts when items are compared.
+    keys: Vec<Option<String>>,
+    items: Vec<Item>,
+    src: &'a str,
+    /// [`lines_affecting_tests`], when a comparison needs it.
+    in_tests: OnceCell<BTreeSet<usize>>,
+}
+
+/// A function, constant, type or macro call, from its attributes and the comments right above it.
+struct Item {
+    kind: &'static str,
+    name: String,
+    first: usize,
+    /// The line where the declaration starts, after the comments and the attributes.
+    head: usize,
+    last: usize,
+    /// The keys of its lines, joined ([`joined`]).
+    text: String,
+}
+
+impl<'a> Side<'a> {
+    fn read(src: &'a str) -> Side<'a> {
+        let m = mask(src);
+        let lines: Vec<&str> = src.split('\n').collect();
+        let keys = line_keys(src, &m);
+        let mut items = vec![];
+        Scan { m: &m, starts: Lines::new(src), lines: &lines }.items(0, m.len(), 0, &mut items);
+        for item in &mut items {
+            item.text = joined(&keys, item.first..=item.last).0;
+        }
+        Side { lines, keys, items, src, in_tests: OnceCell::new() }
+    }
+
+    fn key(&self, line: usize) -> &str {
+        self.keys[line - 1].as_deref().unwrap_or_default()
+    }
+
+    /// The lines of `item` that count when it is compared.
+    fn keyed(&self, item: &Item) -> Vec<usize> {
+        (item.first..=item.last).filter(|line| self.keys[line - 1].is_some()).collect()
+    }
+
+    fn is_comment(&self, line: usize) -> bool {
+        inert_deleted_line(self.lines[line - 1])
+    }
+
+    /// Whether taking `line` of the base out can change a finding.
+    fn matters(&self, line: usize) -> bool {
+        !self.is_comment(line) || self.in_tests.get_or_init(|| lines_affecting_tests(self.src)).contains(&line)
+    }
+}
+
+/// The text of each line of `src`, whose [`mask`] is `m`, without the whitespace outside literals and
+/// without the visibility at its start. `None` for a blank line and for the lines of a `use`. A line
+/// that starts in a literal starts with a line break here, and one with a comment ends with one.
+fn line_keys(src: &str, m: &[u8]) -> Vec<Option<String>> {
+    let is_space = |c: u8| matches!(c, b' ' | b'\t' | b'\r');
+    let marked: String = src.chars().map(|c| if matches!(c, ' ' | '\t' | '\r') { SPACE } else { c }).collect();
+    let literals = mask_parts(&marked, false, true);
+    let in_literal = lines_in_literals(src);
+    let (mut at, mut in_use) = (0, false);
+    let mut keys = vec![];
+    for (n, line) in src.split('\n').enumerate() {
+        let (start, end) = (at, at + line.len());
+        at = end + 1;
+        let literal = in_literal.contains(&(n + 1));
+        let from = if literal { start } else { start + item_start(line) };
+        if !literal && (in_use || m[from..end].starts_with(b"use ")) {
+            in_use = !m[from..end].contains(&b';');
+            keys.push(None);
+            continue;
+        }
+        let mut key: Vec<u8> = if literal { vec![b'\n'] } else { vec![] };
+        let (mut comment, mut gap) = (false, false);
+        for i in from..end {
+            let c = src.as_bytes()[i];
+            if is_space(c) && literals[i] != b' ' {
+                gap = true;
+            } else {
+                if gap && key.last().is_some_and(|&before| would_merge(before, c)) {
+                    key.push(b' ');
+                }
+                gap = false;
+                key.push(c);
+            }
+            comment |= !is_space(c) && m[i] == b' ' && literals[i] != b' ';
+        }
+        if comment {
+            key.push(b'\n');
+        }
+        keys.push((!key.is_empty()).then(|| String::from_utf8_lossy(&key).into_owned()));
+    }
+    keys
+}
+
+/// Whether two tokens, the first with `before` as its last byte and the second with `after` as its
+/// first, can read as one without the whitespace between them: `n as` or `& &`.
+fn would_merge(before: u8, after: u8) -> bool {
+    let is_word = |c: u8| is_ident(c) || c >= 0x80;
+    let is_operator = match after {
+        b'=' => b"=!<>+-*/%^&|".contains(&before),
+        // Two `>` apart only close generic arguments.
+        b'>' => b"-=".contains(&before),
+        b'*' => before == b'/',
+        b'&' | b'|' | b'<' | b'.' | b':' | b'/' => before == after,
+        _ => false,
+    };
+    is_operator || (is_word(before) && is_word(after))
+}
+
+/// Where the text of `line` starts after its indentation and a `pub` or `pub(…)`.
+fn item_start(line: &str) -> usize {
+    let text = line.trim_start();
+    let visible = text.strip_prefix("pub").and_then(|rest| match rest.strip_prefix('(') {
+        Some(scope) if ["crate", "super", "self", "in "].iter().any(|s| scope.starts_with(s)) => scope.split_once(')').map(|(_, rest)| rest),
+        Some(_) => None,
+        None => Some(rest),
+    });
+    let text = visible.filter(|rest| rest.starts_with(char::is_whitespace)).map_or(text, str::trim_start);
+    line.len() - text.len()
+}
+
+/// The keys of `lines` as one text, with where each line starts in it. rustfmt ends a list that it
+/// breaks into lines with a comma, which is left out.
+fn joined(keys: &[Option<String>], lines: impl IntoIterator<Item = usize>) -> (String, Vec<(usize, usize)>) {
+    let (mut text, mut starts) = (String::new(), vec![]);
+    for line in lines {
+        let Some(key) = &keys[line - 1] else { continue };
+        if text.ends_with(',') && key.starts_with([')', ']', '}']) {
+            text.pop();
+        }
+        if text.bytes().last().zip(key.bytes().next()).is_some_and(|(before, after)| would_merge(before, after)) {
+            text.push(' ');
+        }
+        starts.push((text.len(), line));
+        text += key;
+    }
+    (text, starts)
+}
+
+// ---- The items of a file ----
+
+struct Scan<'a> {
+    m: &'a [u8],
+    starts: Lines,
+    lines: &'a [&'a str],
+}
+
+/// What a declaration is, up to its last byte, with the braces of its body.
+struct Declared {
+    kind: &'static str,
+    name: String,
+    end: usize,
+    body: Option<(usize, usize)>,
+}
+
+impl Scan<'_> {
+    /// Adds the items between `from` and `to`, which start below line `above`.
+    fn items(&self, from: usize, to: usize, mut above: usize, out: &mut Vec<Item>) {
+        let m = self.m;
+        let mut at = skip_ws(m, from);
+        while at < to {
+            let start = at;
+            let mut head = at;
+            while let Some(end) = attribute_end(m, head) {
+                head = skip_ws(m, end + 1);
+                if m[start..].starts_with(b"#!") {
+                    break;
+                }
+            }
+            if m[start..].starts_with(b"#!") && head > start {
+                at = head;
+                continue;
+            }
+            let Some(found) = declared(m, head).filter(|d| d.end < to) else {
+                at = skip_ws(m, name_at(m, head).1.max(head + 1));
+                continue;
+            };
+            let (first, last) = (self.starts.of(start), self.starts.of(found.end));
+            let mut inner = vec![];
+            if let Some((open, close)) = found.body.filter(|_| matches!(found.kind, "mod" | "impl" | "trait" | "macro")) {
+                self.items(open + 1, close, self.starts.of(open), &mut inner);
+            }
+            let whole = match found.kind {
+                "use" | "mod" | "impl" | "trait" => false,
+                "macro" => !inner.iter().any(|item| item.kind == "fn"),
+                _ => true,
+            };
+            if whole {
+                let is_note = |line: usize| {
+                    let text = self.lines[line - 1].trim_start();
+                    text.starts_with("//") && !text.starts_with("//!")
+                };
+                let notes = (above + 1..first).rev().take_while(|&line| is_note(line)).count();
+                let head = self.starts.of(head);
+                out.push(Item { kind: found.kind, name: found.name, first: first - notes, head, last, text: String::new() });
+            } else {
+                out.append(&mut inner);
+            }
+            above = last;
+            at = skip_ws(m, found.end + 1);
+        }
+    }
+}
+
+/// The `]` of the attribute that starts at `at`.
+fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
+    let rest = m.get(at..)?.strip_prefix(b"#")?;
+    let inner = usize::from(rest.starts_with(b"!"));
+    let open = skip_ws(m, at + 1 + inner);
+    (m.get(open) == Some(&b'[')).then(|| matching(m, open)).flatten()
+}
+
+/// The declaration or macro call at `at` of masked code, after its attributes.
+fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
+    let name_from = |at: usize| {
+        let (start, end) = name_at(m, at);
+        (String::from_utf8_lossy(&m[start..end]).into_owned(), end)
+    };
+    loop {
+        let (start, end) = name_at(m, at);
+        let after = skip_ws(m, end);
+        let next = m.get(after);
+        let (name, name_end) = name_from(end);
+        match &m[start..end] {
+            b"" => return None,
+            b"pub" => at = if next == Some(&b'(') { matching(m, after)? + 1 } else { end },
+            b"unsafe" | b"async" | b"default" | b"safe" if next != Some(&b'!') => at = end,
+            b"extern" => {
+                // The ABI, a literal whose text is masked.
+                at = if next == Some(&b'"') { find(m, b"\"", after + 1)? + 1 } else { end };
+                if m.get(skip_ws(m, at)) == Some(&b'{') {
+                    return block(m, "extern", String::new(), at);
+                }
+            }
+            b"const" if matches!(name.as_str(), "fn" | "unsafe" | "async" | "extern") => at = end,
+            b"const" => return statement(m, "const", name, name_end),
+            b"static" if name == "mut" => {
+                let (name, name_end) = name_from(name_end);
+                return statement(m, "static", name, name_end);
+            }
+            b"static" => return statement(m, "static", name, name_end),
+            b"type" => return statement(m, "type", name, name_end),
+            b"use" | b"crate" => return statement(m, "use", String::new(), end),
+            b"fn" => return block(m, "fn", name, name_end),
+            b"struct" => return block(m, "struct", name, name_end),
+            b"enum" => return block(m, "enum", name, name_end),
+            b"union" if !name.is_empty() => return block(m, "union", name, name_end),
+            b"trait" => return block(m, "trait", name, name_end),
+            b"mod" => return block(m, "mod", name, name_end),
+            b"impl" => return block(m, "impl", String::new(), end),
+            b"macro_rules" if next == Some(&b'!') => {
+                let (name, name_end) = name_from(after + 1);
+                return call(m, "macro_rules", name, name_end);
+            }
+            _ => {
+                let mut path_end = end;
+                while m[skip_ws(m, path_end)..].starts_with(b"::") {
+                    path_end = name_at(m, skip_ws(m, path_end) + 2).1;
+                }
+                let bang = skip_ws(m, path_end);
+                let path = String::from_utf8_lossy(&m[start..path_end]).into_owned();
+                return if m.get(bang) == Some(&b'!') { call(m, "macro", path, bang + 1) } else { None };
+            }
+        }
+    }
+}
+
+/// A declaration that a body or a `;` ends.
+fn block(m: &[u8], kind: &'static str, name: String, from: usize) -> Option<Declared> {
+    let Some(open) = body_open(m, from) else { return statement(m, kind, name, from) };
+    let close = matching(m, open)?;
+    Some(Declared { kind, name, end: close, body: Some((open, close)) })
+}
+
+/// A declaration up to its `;`.
+fn statement(m: &[u8], kind: &'static str, name: String, from: usize) -> Option<Declared> {
+    let mut at = from;
+    loop {
+        match m.get(at)? {
+            b'(' | b'[' | b'{' => at = matching(m, at)?,
+            b';' => return Some(Declared { kind, name, end: at, body: None }),
+            _ => {}
+        }
+        at += 1;
+    }
+}
+
+/// A macro call whose arguments start at `from`.
+fn call(m: &[u8], kind: &'static str, name: String, from: usize) -> Option<Declared> {
+    let open = skip_ws(m, from);
+    let close = matching(m, open)?;
+    if m[open] == b'{' {
+        return Some(Declared { kind, name, end: close, body: Some((open, close)) });
+    }
+    let after = skip_ws(m, close + 1);
+    Some(Declared { kind, name, end: if m.get(after) == Some(&b';') { after } else { close }, body: None })
+}
+
+// ---- Which item is which ----
+
+/// An item, as the index of its file and its index there.
+type Place = (usize, usize);
+
+/// Items of the base with the item of the work tree that each one is now.
+struct Pairs<'a> {
+    files: &'a [Changed<'a>],
+    old: Vec<(Place, &'a Item)>,
+    new: Vec<(Place, &'a Item)>,
+    old_used: Vec<bool>,
+    new_used: Vec<bool>,
+    /// Pairs of indexes into `old` and `new`.
+    found: Vec<(usize, usize)>,
+}
+
+impl<'a> Pairs<'a> {
+    fn of(files: &'a [Changed<'a>]) -> Pairs<'a> {
+        let places = |side: fn(&'a Changed<'a>) -> Option<&'a Side<'a>>| -> Vec<(Place, &'a Item)> {
+            let items = files.iter().enumerate().filter_map(|(f, file)| Some((f, side(file)?)));
+            items.flat_map(|(f, side)| side.items.iter().enumerate().map(move |(i, item)| ((f, i), item))).collect()
+        };
+        let (old, new) = (places(|f| f.old.as_ref()), places(|f| f.new.as_ref()));
+        let (old_used, new_used) = (vec![false; old.len()], vec![false; new.len()]);
+        let mut pairs = Pairs { files, old, new, old_used, new_used, found: vec![] };
+        // An item that is still in its place, as it was or edited, is not free to stand for a copy.
+        let stayed = pairs.matched(|(f, _), item| (f, "", "", item.text.as_str()), |old, new| pairs.keeps_head(old, new).then_some(0));
+        pairs.take(stayed, true);
+        let edited = pairs.matched(
+            |(f, _), item| (f, item.kind, item.name.as_str(), ""),
+            |old, new| {
+                let (kept, (before, after)) = (pairs.kept_lines(old, new), pairs.sizes(old, new));
+                (pairs.keeps_head(old, new) || kept > 0 && kept * 2 >= before.min(after)).then_some(kept)
+            },
+        );
+        pairs.take(edited, false);
+        let shifted = pairs.matched(|(f, _), item| (f, "", "", item.text.as_str()), |old, new| Some(pairs.kept_lines(old, new)));
+        pairs.take(shifted, true);
+        // The rest has left its place, and only code that the change adds can be the same item.
+        for (used, ((f, _), item)) in pairs.old_used.iter_mut().zip(&pairs.old) {
+            *used |= !files[*f].hunks.removes((item.first, item.last));
+        }
+        for (used, ((f, _), item)) in pairs.new_used.iter_mut().zip(&pairs.new) {
+            *used |= files[*f].lines.is_some_and(|lines| lines.range(item.first..=item.last).next().is_none());
+        }
+        let within = pairs.matched(|(f, _), item| (f, item.kind, item.name.as_str(), ""), |old, new| pairs.alike(old, new));
+        pairs.take(within, true);
+        let exact = pairs.matched(|_, item| (0, "", "", item.text.as_str()), |_, _| Some(0));
+        pairs.take(exact, true);
+        let alike = pairs.matched(|_, item| (0, item.kind, item.name.as_str(), ""), |old, new| pairs.alike(old, new));
+        pairs.take(alike, true);
+        pairs
+    }
+
+    /// The pairs of free items with the same `key`, one old item to one new item, the highest `score`
+    /// first.
+    fn matched<'k>(
+        &self,
+        key: impl Fn(Place, &'a Item) -> (usize, &'k str, &'k str, &'k str),
+        score: impl Fn(usize, usize) -> Option<usize>,
+    ) -> Vec<(usize, usize)>
+    where
+        'a: 'k,
+    {
+        let mut by_key: HashMap<_, Vec<usize>> = HashMap::new();
+        for (o, &(place, item)) in self.old.iter().enumerate().filter(|&(o, _)| !self.old_used[o]) {
+            by_key.entry(key(place, item)).or_default().push(o);
+        }
+        let mut scored = vec![];
+        for (n, &(place, item)) in self.new.iter().enumerate().filter(|&(n, _)| !self.new_used[n]) {
+            let candidates = by_key.get(&key(place, item)).into_iter().flatten();
+            scored.extend(candidates.filter_map(|&o| Some((std::cmp::Reverse(score(o, n)?), n, o))));
+        }
+        scored.sort_unstable();
+        let (mut old, mut new) = (BTreeSet::new(), BTreeSet::new());
+        let mut out = vec![];
+        for (_, n, o) in scored {
+            if !old.contains(&o) && !new.contains(&n) {
+                old.insert(o);
+                new.insert(n);
+                out.push((o, n));
+            }
+        }
+        out
+    }
+
+    /// Marks the items of `pairs` as used, and keeps the pairs whose lines are to be compared.
+    fn take(&mut self, pairs: Vec<(usize, usize)>, compare: bool) {
+        for &(o, n) in &pairs {
+            (self.old_used[o], self.new_used[n]) = (true, true);
+        }
+        if compare {
+            self.found.extend(pairs);
+        }
+    }
+
+    fn sides(&self, old: usize, new: usize) -> Option<(&'a Side<'a>, &'a Side<'a>)> {
+        let ((of, _), (nf, _)) = (self.old[old].0, self.new[new].0);
+        Some((self.files[of].old.as_ref()?, self.files[nf].new.as_ref()?))
+    }
+
+    /// How many lines of the two items count.
+    fn sizes(&self, old: usize, new: usize) -> (usize, usize) {
+        self.sides(old, new).map_or((0, 0), |(before, after)| (before.keyed(self.old[old].1).len(), after.keyed(self.new[new].1).len()))
+    }
+
+    /// How many lines of the new item the diff shows as unchanged lines of the old one, both in one
+    /// file.
+    fn kept_lines(&self, old: usize, new: usize) -> usize {
+        let (((f, _), before), (_, after)) = (self.old[old], self.new[new]);
+        let file = &self.files[f];
+        let kept = |line: &usize| {
+            let keyed = file.new.as_ref().is_some_and(|side| side.keys[line - 1].is_some());
+            keyed && file.base_of.get(line - 1).copied().flatten().is_some_and(|base| (before.first..=before.last).contains(&base))
+        };
+        (after.first..=after.last).filter(kept).count()
+    }
+
+    /// Whether the diff shows the line that declares the new item as that of the old one, both in one
+    /// file. The item is then in its place, however much of its body is new.
+    fn keeps_head(&self, old: usize, new: usize) -> bool {
+        let (((f, _), before), (_, after)) = (self.old[old], self.new[new]);
+        self.files[f].base_of.get(after.head - 1).copied().flatten() == Some(before.head)
+    }
+
+    /// How many lines with a name or a number the two items share, in any order, when that is at least
+    /// half of the lines of each.
+    fn alike(&self, old: usize, new: usize) -> Option<usize> {
+        let (before, after) = self.sides(old, new)?;
+        let words = |side: &'a Side<'a>, item: &Item| -> Vec<&'a str> {
+            side.keyed(item).into_iter().map(|line| side.key(line)).filter(|key| key.contains(char::is_alphanumeric)).collect()
+        };
+        let (before, after) = (words(before, self.old[old].1), words(after, self.new[new].1));
+        let mut left: HashMap<&str, usize> = HashMap::new();
+        for key in &before {
+            *left.entry(key).or_default() += 1;
+        }
+        let shared = after
+            .iter()
+            .filter(|key| {
+                left.get_mut(**key).is_some_and(|count| {
+                    let some = *count > 0;
+                    *count = count.saturating_sub(1);
+                    some
+                })
+            })
+            .count();
+        (shared > 0 && shared * 2 >= before.len().max(after.len())).then_some(shared)
+    }
+
+    fn moves(&self) -> Moves {
+        let files = self.files;
+        let mut moves = Moves { paths: files.iter().map(|f| f.path.to_owned()).collect(), ..Moves::default() };
+        for &(o, n) in &self.found {
+            let (((of, _), before), ((nf, _), after)) = (self.old[o], self.new[n]);
+            let (from, to) = (&files[of], &files[nf]);
+            let is_changed = to.lines.is_none_or(|lines| lines.range(after.first..=after.last).next().is_some());
+            // An item that no line of the diff touches.
+            if !is_changed && !from.hunks.removes((before.first, before.last)) {
+                continue;
+            }
+            let Some((old_side, new_side)) = self.sides(o, n) else { continue };
+            let compared = compare(old_side, before, new_side, after);
+            moves.gone.entry(from.path.to_owned()).or_default().extend(before.first..=before.last);
+            moves.from.entry(to.path.to_owned()).or_default().extend(compared.same.iter().map(|&(line, lines)| (line, (of, lines))));
+            let blank = (after.first..=after.last).filter(|line| new_side.keys[line - 1].is_none());
+            moves.lines.entry(to.path.to_owned()).or_default().extend(compared.same.iter().map(|&(line, _)| line).chain(blank));
+            moves.edited.entry(to.path.to_owned()).or_default().extend(compared.edited);
+        }
+        // An edited line comes from no line of the base.
+        for (path, edited) in &moves.edited {
+            if let Some(from) = moves.from.get_mut(path) {
+                from.retain(|line, _| !edited.contains(line));
+            }
+        }
+        moves
+    }
+}
+
+// ---- The lines of a moved item ----
+
+/// The lines of a moved item that it had at the base, each with its lines there, and the unchanged
+/// lines next to one that it lost.
+#[derive(Default)]
+struct Compared {
+    same: Vec<(usize, Range)>,
+    edited: Vec<usize>,
+}
+
+fn compare(before: &Side, old: &Item, after: &Side, new: &Item) -> Compared {
+    let (a, b) = (before.keyed(old), after.keyed(new));
+    let (old_keys, new_keys): (Vec<&str>, Vec<&str>) = (a.iter().map(|&l| before.key(l)).collect(), b.iter().map(|&l| after.key(l)).collect());
+    let mut out = Compared::default();
+    let (mut i, mut j) = (0, 0);
+    for (x, y) in common(&old_keys, &new_keys).into_iter().chain([(a.len(), b.len())]) {
+        out.gap(before, &a[i..x], after, (&b[..j], &b[j..y], &b[y..]));
+        if let (Some(&line), Some(&now)) = (a.get(x), b.get(y)) {
+            out.same.push((now, (line, line)));
+        }
+        (i, j) = (x + 1, y + 1);
+    }
+    out
+}
+
+impl Compared {
+    /// Compares `gone`, the lines of the base between two lines that both items have, with `added`,
+    /// those of the work tree, which has the lines `above` and `below` around them.
+    fn gap(&mut self, before: &Side, gone: &[usize], after: &Side, (above, added, below): (&[usize], &[usize], &[usize])) {
+        if gone.is_empty() {
+            return;
+        }
+        if !added.is_empty() {
+            let (old, old_starts) = joined(&before.keys, gone.iter().copied());
+            let (new, new_starts) = joined(&after.keys, added.iter().copied());
+            if old == new {
+                // The same code with other line breaks.
+                let line_at = |at: usize| old_starts[old_starts.partition_point(|&(start, _)| start <= at).max(1) - 1].1;
+                for (k, &(start, line)) in new_starts.iter().enumerate() {
+                    let end = new_starts.get(k + 1).map_or(new.len(), |next| next.0).saturating_sub(1).max(start);
+                    self.same.push((line, (line_at(start), line_at(end))));
+                }
+                return;
+            }
+        }
+        // As for a deletion in place: a comment outside tests does not count, and the comment that
+        // explained a line can stand above others.
+        let only_comments = gone.iter().all(|&line| before.is_comment(line));
+        if !gone.iter().any(|&line| before.matters(line)) || !(added.is_empty() || only_comments) {
+            return;
+        }
+        if added.is_empty() {
+            self.edited.extend(above.last());
+        }
+        let is_note = |line: usize| after.lines[line - 1].trim_start().starts_with("//");
+        let code = below.iter().position(|&line| !is_note(line)).map_or(below.len(), |at| at + 1);
+        self.edited.extend(&below[..code]);
+    }
+}
+
+/// The longest list of pairs of equal lines in the order of both texts, as indexes into `a` and `b`.
+fn common(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a_rest, b_rest) = (&a[start..], &b[start..]);
+    let end = a_rest.iter().rev().zip(b_rest.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (n, m) = (a_rest.len() - end, b_rest.len() - end);
+    let mut out: Vec<(usize, usize)> = (0..start).map(|i| (i, i)).collect();
+    if n * m <= MAX_CELLS {
+        // The length of the longest list from each pair of lines on.
+        let mut table = vec![0u32; (n + 1) * (m + 1)];
+        let at = |i: usize, j: usize| i * (m + 1) + j;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                table[at(i, j)] = if a_rest[i] == b_rest[j] { table[at(i + 1, j + 1)] + 1 } else { table[at(i + 1, j)].max(table[at(i, j + 1)]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if a_rest[i] == b_rest[j] {
+                out.push((start + i, start + j));
+                (i, j) = (i + 1, j + 1);
+            } else if table[at(i + 1, j)] >= table[at(i, j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    out.extend((0..end).map(|k| (a.len() - end + k, b.len() - end + k)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{git, hits_since, is_scanned};
+    use super::*;
+
+    const A: &str = "crates/a/src/tests.rs";
+    const B: &str = "crates/b/src/tests.rs";
+
+    /// A test with one hit, `sleep` on its fourth line.
+    const WAITS: &str = "#[test]\nfn waits() {\n    let n = start();\n    thread::sleep(D);\n    assert_eq!(n.count(), 1);\n}\n";
+    const OTHER: &str = "fn other() -> u8 {\n    let one = 1;\n    one + 1\n}\n";
+
+    /// The hits that count when the files of `base` change to those of `work`.
+    fn since(base: &[(&str, &str)], work: &[(&str, &str)]) -> Vec<(String, usize, &'static str)> {
+        let repo = tempfile::Builder::new().prefix("test-lint-moved-").tempdir().unwrap();
+        let root = repo.path();
+        let write = |files: &[(&str, &str)]| {
+            for (path, src) in files {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), src).unwrap();
+            }
+        };
+        git(root, &["init", "--quiet"]).unwrap();
+        write(base);
+        git(root, &["add", "-A"]).unwrap();
+        let tree = git(root, &["write-tree"]).unwrap();
+        for (path, _) in base {
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
+        write(work);
+        git(root, &["add", "-A"]).unwrap();
+        let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|p| is_scanned(p)).collect();
+        let found = hits_since(root, &tree, &files, Default::default()).unwrap();
+        found.counted.into_iter().map(|h| (h.path, h.line, h.rule.id())).collect()
+    }
+
+    fn sleep(path: &str, line: usize) -> (String, usize, &'static str) {
+        (path.to_owned(), line, "sleep")
+    }
+
+    #[test]
+    fn a_hit_in_code_that_only_moved_does_not_count() {
+        assert_eq!(since(&[(A, OTHER)], &[(A, OTHER), (B, WAITS)]), [sleep(B, 4)], "a new test");
+        assert_eq!(since(&[(A, WAITS)], &[(B, WAITS)]), [], "to another crate");
+        let (before, after) = (format!("{OTHER}\n{WAITS}"), format!("{WAITS}\n{OTHER}"));
+        assert_eq!(since(&[(A, &before)], &[(A, &after)]), [], "within a file");
+        let inline = format!("#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    {}\n}}\n", WAITS.trim_end().replace('\n', "\n    "));
+        let file = format!("use crate::*;\n\n{}", WAITS.replace("fn waits", "pub(crate) fn waits"));
+        let (lib, tests) = ("crates/a/src/lib.rs", "#[cfg(test)]\nmod tests;\n");
+        assert_eq!(since(&[(lib, &inline)], &[(lib, tests), (A, &file)]), [], "out of an inline module");
+        assert_eq!(since(&[(lib, tests), (A, &file)], &[(lib, &inline)]), [], "into an inline module");
+    }
+
+    #[test]
+    fn a_copy_counts() {
+        assert_eq!(since(&[(A, WAITS)], &[(A, WAITS), (B, WAITS)]), [sleep(B, 4)], "the code stays where it was");
+        let edited = WAITS.replace("n.count(), 1", "n.count(), 2");
+        assert_eq!(since(&[(A, WAITS)], &[(A, &edited), (B, WAITS)]), [sleep(B, 4)], "the code stays and is edited");
+        let rewritten = "#[test]\nfn waits() {\n    let mut list = read();\n    list.sort();\n    list.dedup();\n    assert_eq!(list, [1, 2]);\n}\n";
+        assert_eq!(since(&[(A, WAITS)], &[(A, rewritten), (B, WAITS)]), [sleep(B, 4)], "the code stays with another body");
+        let beside = format!("{edited}mod old {{\n    use super::*;\n\n    {}\n}}\n", WAITS.trim_end().replace('\n', "\n    "));
+        assert_eq!(since(&[(A, WAITS)], &[(A, &beside)]), [sleep(A, 13)], "in a module below the edited code");
+        let c = "crates/c/src/tests.rs";
+        assert_eq!(since(&[(A, WAITS)], &[(B, WAITS), (c, WAITS)]), [sleep(c, 4)], "one removal stands for one addition");
+        let twice = format!("{WAITS}\n{WAITS}");
+        assert_eq!(since(&[(A, WAITS)], &[(A, &twice)]).len(), 1, "beside the code it copies");
+    }
+
+    #[test]
+    fn the_edited_lines_of_a_moved_test_count() {
+        let more = WAITS.replace("    thread::sleep(D);\n", "    thread::sleep(D);\n    thread::sleep(E);\n");
+        assert_eq!(since(&[(A, WAITS)], &[(B, &more)]), [sleep(B, 5)], "a line added");
+        let longer = WAITS.replace("sleep(D)", "sleep(2 * D)");
+        assert_eq!(since(&[(A, WAITS)], &[(B, &longer)]), [sleep(B, 4)], "a line changed");
+        let checks = "#[test]\nfn reads() {\n    let n = read();\n    assert_eq!(n, 1);\n}\n";
+        let lost = checks.replace("    assert_eq!(n, 1);\n", "");
+        assert_eq!(since(&[(A, checks)], &[(B, &lost)]), [(B.to_owned(), 2, "no-assertion")], "a line taken out");
+        let fresh = format!("{WAITS}\n{}", WAITS.replace("waits", "fresh").replace("start()", "begin()"));
+        assert_eq!(since(&[(A, WAITS)], &[(B, &fresh)]), [sleep(B, 11)], "a new test beside it");
+    }
+
+    #[test]
+    fn a_hit_that_the_new_place_causes_counts() {
+        let helper = "fn near(a: u8) {\n    assert_eq!(a, 1);\n}\n";
+        let test = "#[test]\nfn reads() {\n    near(read());\n}\n";
+        let both = format!("{helper}\n{test}");
+        assert_eq!(since(&[(A, &both)], &[(A, helper), (B, test)]), [(B.to_owned(), 2, "no-assertion")], "without its helper");
+        assert_eq!(since(&[(A, &both)], &[(B, &both)]), [], "with its helper");
+        let search = "fn read(mut s: &str) {\n    while s.find('a') < s.find('b') {\n        s = &s[1..];\n    }\n}\n";
+        let (lib, new) = ("crates/a/src/lib.rs", "crates/b/src/lib.rs");
+        assert_eq!(since(&[(lib, search)], &[(new, search)]), [], "a loop that shipped");
+        assert_eq!(since(&[(A, search)], &[(new, search)]), [(new.to_owned(), 2, "paired-search")], "a loop that only tests had");
+    }
+
+    #[test]
+    fn code_that_leaves_does_not_change_the_tests_around_it() {
+        let quiet = |name: &str| format!("#[test]\nfn {name}() {{\n    let _ = read();\n}}\n");
+        let (one, two) = (quiet("one"), quiet("two"));
+        let (before, after) = (format!("{one}{WAITS}{two}"), format!("{one}{two}"));
+        assert_eq!(since(&[(A, &before)], &[(A, &after), (B, WAITS)]), []);
+        let module = |inner: &str| format!("{one}#[cfg(test)]\nmod inner {{\n    use super::*;\n\n{inner}}}\n{two}");
+        let before = module(WAITS);
+        assert_eq!(since(&[(A, &before)], &[(A, &after), (B, WAITS)]), [], "with the module around it");
+        let before = module(&format!("{WAITS}{}", quiet("three")));
+        assert_eq!(since(&[(A, &before)], &[(A, &after), (B, WAITS)]), [], "with a test that is deleted");
+        let added = format!("{after}{}", quiet("three"));
+        assert_eq!(since(&[(A, &before)], &[(A, &added), (B, WAITS)]), [], "three moves out of the module");
+        assert_eq!(since(&[(A, &after)], &[(A, &added)]), [(A.to_owned(), 10, "no-assertion")], "three is new");
+    }
+
+    #[test]
+    fn a_parameter_that_the_command_loses_makes_a_new_hit() {
+        let cmd = "crates/engine/src/cmd/a.rs";
+        let spec = |text: &str| {
+            format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n        cmd!(\"a.set\", \"Set\", [], None, \"{text}\", ok, run),\n    ]\n}}\n")
+        };
+        let test = "#[test]\nfn sets() {\n    s.execute(\"a.set\", json!({\"size\": 1})).unwrap();\n    assert_eq!(s.size(), 1);\n}\n";
+        let hit = |line| (B.to_owned(), line, "unlisted-param");
+        let (with, without) = (spec("{size?: pt, align?}"), spec("{align?}"));
+        assert_eq!(since(&[(cmd, &with), (A, test)], &[(cmd, &without), (B, test)]), [hit(3)], "with the move");
+        assert_eq!(since(&[(cmd, &without), (A, test)], &[(cmd, &without), (B, test)]), [], "before the move");
+    }
+
+    #[test]
+    fn other_line_breaks_are_the_same_code() {
+        let test = |call: &str| format!("#[test]\nfn waits() {{\n    let n = {call};\n    assert_eq!(n, 1);\n}}\n");
+        let (long, short) = (test("run(\n        first,\n        thread::sleep(D),\n    )"), test("run(first, thread::sleep(D))"));
+        assert_eq!(since(&[(A, &long)], &[(B, &short)]), []);
+        assert_eq!(since(&[(A, &short)], &[(B, &long)]), []);
+    }
+
+    #[test]
+    fn a_line_is_compared_without_its_indentation_and_visibility() {
+        let keys = |src: &str| line_keys(src, &mask(src));
+        assert_eq!(keys("    pub(in crate::a) fn f( ) {\n\n}"), keys("fn f() {\n\n}"));
+        assert_eq!(keys("struct S(\n    pub (A, B),\n);"), keys("struct S(\n    (A, B),\n);"), "a visible tuple");
+        assert_ne!(keys("f(n as u64)"), keys("f(nasu64)"), "two words");
+        assert_ne!(keys("a & &b"), keys("a && b"), "two operators");
+        assert_eq!(keys("f::<A<B> >()"), keys("f::<A<B>>()"));
+        assert_eq!(keys("a*-b"), keys("a * -b"), "operators that never read as one");
+        assert_eq!(joined(&keys("a\n    & &b"), 1..=2).0, joined(&keys("a & &b"), 1..=1).0);
+        assert_eq!(joined(&keys("n as\n    u64"), 1..=2).0, joined(&keys("n as u64"), 1..=1).0);
+        assert_ne!(keys("f(\"a b\")"), keys("f(\"ab\")"), "the spaces of a literal");
+        assert_ne!(keys("f(\"\n  a\")"), keys("f(\"\na\")"), "the indentation inside a literal");
+        assert_eq!(keys("use a::{\n    b,\n};\nf();"), [None, None, None, Some("f();".to_owned())]);
+        let (note, code) = ("// a\nb();", "// a b();");
+        assert_ne!(joined(&keys(note), 1..=2).0, joined(&keys(code), 1..=1).0, "code that becomes a comment");
+    }
+
+    #[test]
+    fn items_reach_from_their_notes_to_their_end() {
+        let src = "//! A file.\n\nuse a::b;\n\n// Why.\n#[cfg(unix)]\npub const fn f() -> [u8; 2] {\n    [1, 2]\n}\n\nconst N: S = S { n: 1 };\n\
+                   impl<T: Fn() -> u8> S<T> {\n    /// Reads.\n    fn get(&self) {}\n}\nmod m {\n    static mut X: u8 = 1;\n}\n\
+                   proptest! {\n    #![config(c)]\n    #[test]\n    fn p(x in 0..9u8) {}\n}\nthread_local! {\n    static T: u8 = 1;\n}\nunsafe extern \"C\" {\n    fn c();\n}\n";
+        let side = Side::read(src);
+        let found: Vec<(&str, &str, usize, usize)> = side.items.iter().map(|i| (i.kind, i.name.as_str(), i.first, i.last)).collect();
+        assert_eq!(
+            found,
+            [
+                ("fn", "f", 5, 9),
+                ("const", "N", 11, 11),
+                ("fn", "get", 13, 14),
+                ("static", "X", 17, 17),
+                ("fn", "p", 21, 22),
+                ("macro", "thread_local", 24, 26),
+                ("extern", "", 27, 29),
+            ]
+        );
+    }
+
+    #[test]
+    fn equal_lines_are_paired_in_order() {
+        assert_eq!(common(&["a", "b", "c", "d"], &["a", "c", "x", "d"]), [(0, 0), (2, 1), (3, 3)]);
+        // Too many different lines to compare: only the equal ends are paired, not the line in the middle.
+        let text = |other: &'static str| {
+            let mut lines = vec![other; 2003];
+            (lines[0], lines[1000], lines[2002]) = ("first", "same", "last");
+            lines
+        };
+        assert_eq!(common(&text("a"), &text("b")), [(0, 0), (2002, 2002)]);
+    }
+}
