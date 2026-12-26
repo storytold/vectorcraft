@@ -2,8 +2,10 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
-use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, take_mask_type};
-use super::plan::{FlowedPathMatches, StoryReads, TypeNotes, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
+use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type};
+use super::plan::{
+    FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
+};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
@@ -282,7 +284,8 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 }
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
-/// that don't show included, with at least one that shows, and none of them type that a look draws?
+/// that don't show included, with at least one that shows, and none of them type that a look draws? An
+/// empty frame or path in data VectorCraft wrote counts as made.
 /// Neither may the type of a symbol's art or of an opacity mask's art be left out. The type of the key
 /// objects of blends that wait for it isn't looked at: a blend whose keys don't get theirs keeps its
 /// drawn steps, the page there or not. A story that flows from such a key object into a text object
@@ -316,8 +319,14 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     }
     let mut stories = read.stories(&infos);
     leave_later_frames(&infos, &broken, &mut stories);
-    stories.iter().all(Option::is_some)
-        && make_slots(&infos, &stories, template, structure.to_doc, &mut read.notes, |_| false).iter().all(Option::is_some)
+    let made = make_slots(&infos, &stories, template, structure.to_doc, &mut read.notes, |_| false);
+    // Page type goes into no empty frame of data VectorCraft wrote ([`slot_content`]).
+    // This only asks whether the slot is one, so what the frame leaves out isn't noted.
+    let empty = |info: &SlotInfo, story: &Story| {
+        let mut unused = super::plan::TypeNotes::default();
+        structure.symbols_own_size && template.is_some_and(|t| blank_frame(info, story, t, structure.to_doc, &mut unused).is_some())
+    };
+    infos.iter().zip(&stories).zip(&made).all(|((i, s), m)| s.as_deref().is_some_and(|s| m.is_some() || empty(i, s)))
 }
 
 /// The frame or path in art space of the text object of slot `info`: the object's own, by its slot's
@@ -703,20 +712,18 @@ pub(super) fn build_weighing(
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
     let scanned = text.frames(data);
     place_frames(&mut infos, &slot_frames, &scanned, to_doc);
-    let in_symbols = symbols_hold_type(&doc);
-    // Type asked for as outlines is the page's: the text objects that show, the symbols' type and that
-    // of the opacity masks of what shows can't be filled.
-    if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
+    if outlined && outlines_on_page(&doc, &infos, symbols_own_size, data, text, &page_widths) {
         return Err("its type is to come in as outlines, which only its page has".into());
     }
     let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
     let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
-    // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
+    // Match shown page text to symbol instances when no layer slot shows type. Match hidden page text
     // to instances when the layers have no slots.
     let none_shown = !infos.iter().any(|i| i.shown);
     let no_slots = infos.iter().all(|i| i.key);
     // Each story is read once, however many text objects name it.
     let mut read = StoryReads::of(texts);
+    let none_drawn = none_shown || (symbols_own_size && only_empty_shown(&infos, &mut read));
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
@@ -724,7 +731,7 @@ pub(super) fn build_weighing(
         &mut read,
         (&slot_frames, center),
         &slot_names,
-        [(&mut shown, none_shown), (&mut hidden, no_slots)],
+        [(&mut shown, none_drawn), (&mut hidden, no_slots)],
         &mut page_fonts,
         &mut warnings,
     )?;
@@ -766,11 +773,11 @@ pub(super) fn build_weighing(
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
     let (mut content, reflow, flowed_paths) =
-        slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
+        slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances, symbols_own_size), &mut notes, made)?;
     *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
-    // Where the symbols' instances draw the page's type and no layer slot shows, the page's type is
-    // all laid out again too (`symbol_shown` is empty while a layer slot shows).
-    let reflow = reflow || !symbol_shown.is_empty();
+    // Where the symbols' instances draw the page's type and no layer slot shows any, the page's type is
+    // all laid out again too (`symbol_shown` is empty while a layer slot shows type).
+    let reflow = reflow || (!symbol_shown.is_empty() && (none_shown || shown.is_empty()));
     // The glyphs left out with the rest of the page's art, and how many text objects take type of
     // the page right next to them (not counted past `MAX_PAIRS` comparisons).
     let compared = lone.len().saturating_mul(shown.iter().chain(&hidden).map(Vec::len).sum());
@@ -826,7 +833,7 @@ pub(super) fn build_weighing(
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
     // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
     // other live envelopes, one opens live only where the layers with it draw as the page.
-    let warped_type = warped_type.compared(frame.is_some(), &mut notes);
+    let warped_type = warped_type.compared(frame.is_some(), page.includes_non_printing(), &mut notes);
     let kept = [&threaded_frames, &bound_text, &bound_visible];
     let slots = (&filled, &mask_type.filled, &text_looks);
     let ai::TypedSettled { put_back: typed, retyped, ungrouped, .. } =
@@ -1382,7 +1389,10 @@ type SlotMaps<'a> =
 /// `restyled`. Type in opacity masks is settled too, warped or with dashes aligned to corners, that in
 /// the masks of `drawn`, the drawn art kept aside for live envelopes, included. No variable binds type in
 /// a mask ([`bind_variables`]), so none keeps it type. Type whose look
-/// can't take its place stays type, with a note ([`ai::WARPED_TYPE_KEPT`]). Fails as
+/// can't take its place stays type, with a note ([`ai::WARPED_TYPE_KEPT`]). The other objects in
+/// opacity masks that were read with their appearance keep it within what the type leaves of each
+/// page's share, and come in as their drawn looks past it, with a note
+/// ([`ai::MASKED_LOOKS_DRAWN`]). Fails as
 /// [`resolve_text_wrap`] does when the looks give the wrap shapes too many anchors. Before that,
 /// the envelopes of type open live where they draw as their drawn art, with the type of their text
 /// slots (made type, one text object for the slot, not threaded, bound to no visibility variable,
@@ -1458,11 +1468,16 @@ fn settle_warped_type(
             text.name = (!name.is_empty()).then(|| name.to_string());
         }
     }
+    // The other objects in masks take what the envelopes and the type leave of each page's share.
+    let looks = warped.settle_masked(doc, &mut aside);
     typed.ungrouped = dashed.ungrouped;
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
     }
-    if replaced > 0 || !dashed.live.is_empty() {
+    if looks > 0 {
+        notes.push(format!("{}: {looks}", ai::MASKED_LOOKS_DRAWN));
+    }
+    if replaced > 0 || looks > 0 || !dashed.live.is_empty() {
         resolve_text_wrap(doc)?;
     }
     Ok(typed)
@@ -2337,12 +2352,18 @@ fn reid_page_art_masks(doc: &mut Document, source: &Node) -> Node {
     copy
 }
 
+/// The page's shown and hidden type, the boxes of the symbol instances' type, and whether VectorCraft wrote the
+/// file's editing data.
+type PageType<'a> = ([&'a [Vec<Arc<Node>>]; 2], &'a InstanceType, bool);
+
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
 /// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
 /// type to make, so it doesn't stop that: it takes only page type that no made type takes
 /// ([`made_only`]). When there are blank stories, the type isn't all made if a blank story's slot
-/// takes page type or no made type has words. The comparison uses `own` to get the shown page text
+/// takes page type or no made type has words. In editing data VectorCraft wrote (`own_data`), type the
+/// text document can't hold is outlines on the layers, so a blank story's slot takes no page type.
+/// The comparison uses `own` to get the shown page text
 /// outside placed files and visible symbol instances' type. Type laid out again
 /// may differ from the page's, including when the file's font isn't installed. Otherwise see
 /// [`plan`], which matches slots by position using the supplied shown and hidden page lists.
@@ -2353,15 +2374,18 @@ fn slot_content(
     stories: &[Option<Arc<Story>>],
     (template, to_doc): (Option<(f64, f64)>, Affine),
     own: Option<impl FnOnce() -> Result<Vec<Vec<Arc<Node>>>, &'static str>>,
-    (pages, instances): ([&[Vec<Arc<Node>>]; 2], &InstanceType),
+    (mut pages, instances, own_data): PageType<'_>,
     notes: &mut Vec<String>,
     made: Vec<Option<super::plan::Made>>,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
+    if own_data && !hidden_slot_unread(infos, stories, &made) {
+        pages[1] = &[];
+    }
     instances.check_hidden(infos, &made, pages[1])?;
     if let Some(own) = own.filter(|_| made_or_blank(infos, stories, &made)) {
         let own = own()?;
         let (all, words) = (readable_all(infos, &made), shows_made_words(infos, &made));
-        let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
+        let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], !own_data, notes);
         let from_page = |(i, c): (&SlotInfo, &Content)| i.shown && i.look.is_none() && matches!(c, Content::Page(parts) if !parts.is_empty());
         let all_made = all || (words && !infos.iter().zip(&content).any(from_page));
         settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
@@ -2383,6 +2407,48 @@ fn slot_content(
     let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
     settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
     Ok((content, false, vec![]))
+}
+
+/// Do the slots of `infos` that show all have a blank story, which draws nothing? Stories past the size
+/// limit aren't read.
+fn only_empty_shown(infos: &[SlotInfo], read: &mut StoryReads<'_>) -> bool {
+    read.size_of_all(infos) <= MAX_TEXT && infos.iter().zip(read.stories(infos)).all(|(i, s)| !i.shown || s.is_some_and(|s| s.is_blank()))
+}
+
+/// Has only the page the outlines of type of `doc`, whose layers' text slots are `infos`: is there a
+/// text object that shows, one in a symbol's art or one in the opacity masks of what shows? In
+/// editing data VectorCraft wrote (`own_data`, read from `data`), a blank story's has no outlines.
+fn outlines_on_page(
+    doc: &Document,
+    infos: &[SlotInfo],
+    own_data: bool,
+    data: &[u8],
+    text: &mut ReadText,
+    page_widths: &vectorcraft_pdf::PageWidths,
+) -> bool {
+    let found = symbols_hold_type(doc) || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l));
+    if !found || !own_data {
+        return found;
+    }
+    let mut elsewhere = vec![];
+    for symbol in &doc.symbols {
+        collect_slots(std::slice::from_ref(&symbol.art), true, &mut elsewhere);
+    }
+    doc.layers.iter().for_each(|l| shown_mask_slots(l, &mut elsewhere));
+    let mut read = StoryReads::of(text.texts(data, page_widths));
+    // The stories' sizes are held to the limit before any is decoded.
+    if read.size_of_all(infos.iter().chain(&elsewhere)) > MAX_TEXT {
+        return true;
+    }
+    let drawn = |s: &Option<Arc<Story>>| s.as_ref().is_none_or(|s| !s.is_blank());
+    infos.iter().zip(read.stories(infos)).any(|(i, s)| i.shown && drawn(&s)) || read.stories(&elsewhere).iter().any(drawn)
+}
+
+/// Is the type of a slot that doesn't show neither made nor a blank story's? The slots in a blend's
+/// key objects don't count: the page never draws their type.
+fn hidden_slot_unread(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &[Option<super::plan::Made>]) -> bool {
+    let blank = |s: &Option<Arc<Story>>| s.as_ref().is_some_and(|s| s.is_blank());
+    infos.iter().zip(stories).zip(made).any(|((i, s), m)| !i.shown && !i.key && m.is_none() && !blank(s))
 }
 
 /// The threads of the text objects `made` (story, frame and id of each, sorted): each story in

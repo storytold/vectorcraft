@@ -273,6 +273,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
         super::compare_fonts::pump,
+        crate::font_studio::add_art::pump,
         crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,
         super::find_replace::pump,
@@ -321,6 +322,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
     kept.retain(|record| !app.held.reopened(record.id));
     kept.append(&mut app.held.0);
     app.held.0 = kept;
+    crate::file_asks::settle_picked(app);
 }
 
 #[cfg(test)]

@@ -189,6 +189,9 @@ fn bundled_and_akshara_languages_do_not_read_a_packs_patterns() {
         ("ks-deva", aksharas, vec![], one_break),
         ("nl", "boekhandel", vec![4, 7], "boekha1ndel"),
         ("fr", "typographie", vec![2, 4, 7], "typogr1aphie"),
+        ("sk", "počítač", vec![2, 4], "počít1ač"),
+        ("el", "άνθρωπος", vec![2, 5], "άνθ1ρωπος"),
+        ("uk", "словник", vec![4], "сло1вник"),
     ] {
         assert_eq!(points(word, language), own, "{language}: no pack");
         packs.install(language, Some(patterns));

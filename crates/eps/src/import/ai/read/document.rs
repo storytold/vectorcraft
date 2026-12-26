@@ -2,7 +2,6 @@ use super::super::brush;
 use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
@@ -1420,7 +1419,7 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
-                self.count_linked_frames(|| copy_weight(&value.art, 1, &|_| 0))?;
+                self.count_linked_frames(|r| r.copy_weight(&value.art, 1))?;
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
@@ -1456,7 +1455,7 @@ impl<'a> Reader<'a> {
             && let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. }))
         {
             n.extras_mut().wrap = Some(wrap);
-            self.count_linked_frames(|| 1)?;
+            self.count_linked_frames(|_| 1)?;
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
         // The object's XML id, which the variable library's bindings name it by. One of an object that
@@ -2010,7 +2009,8 @@ impl<'a> Reader<'a> {
 
     /// The art read that isn't in the document: the art of the brushes `lib`, the looks of warped
     /// type, the type with dashes aligned to corners in its style, the parts of the envelopes that
-    /// wait for their type and the drawn art of the live ones.
+    /// wait for their type, the drawn art of the live ones and the looks kept for objects in opacity
+    /// masks.
     fn art_apart<'s>(&'s mut self, lib: Option<&'s mut Vec<vectorcraft_brush::Brush>>) -> impl Iterator<Item = &'s mut Node> {
         lib.into_iter()
             .flatten()
@@ -2019,6 +2019,7 @@ impl<'a> Reader<'a> {
             .chain(self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled)))
             .chain(self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)))
             .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
+            .chain(self.masked_looks.values_mut())
     }
 
     /// Settle the objects that the data never closed, each with a warning.
@@ -2219,6 +2220,7 @@ impl<'a> Reader<'a> {
                 for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
+                link_look_styles(&mut self.masked_looks, &links, &styles);
             }
             self.dashed_type.iter_mut().for_each(|d| {
                 let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
@@ -2322,10 +2324,12 @@ impl<'a> Reader<'a> {
                 looks: self.warped_type,
                 dashed: self.dashed_type,
                 dash_checks: self.dash_checks,
+                masked: self.masked_looks,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,
                 pages: pages.to_vec(),
+                non_printing: false,
                 alone: None,
                 type_clips: self.type_clips,
             },
@@ -2349,6 +2353,19 @@ impl<'a> Reader<'a> {
             unset_black: left_out || self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
             warnings,
         })
+    }
+}
+
+/// [`link_styles`] for what each of `looks`, the drawn looks kept for objects in opacity masks
+/// ([`Reader::masked_looks`]), holds.
+fn link_look_styles(looks: &mut std::collections::BTreeMap<NodeId, Node>, links: &HashMap<NodeId, u32>, styles: &[GraphicStyle]) {
+    for look in looks.values_mut() {
+        if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            link_styles(std::slice::from_mut(&mut mask.art), links, styles, 0);
+        }
+        if let Some(members) = look.children_mut() {
+            link_styles(members, links, styles, 0);
+        }
     }
 }
 
