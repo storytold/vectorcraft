@@ -199,7 +199,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
     p!(at "Arc Segment Tool Options", "easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
-    p!(at "the Ellipse dialog (click the artboard with the Ellipse tool)", "keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
+    p!(at "Ellipse Tool Options", "keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!(at "Paintbrush Tool Options", "paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),

@@ -3169,7 +3169,8 @@ The Ellipse dialog (a click with the Ellipse tool) has an Anchors field that sen
 number from 2 to 1000 (an empty field, or text that is not a number, sends 4). The count confirmed last is kept as the
 Ellipse tool's `anchors` option (`tool.setOption`): the next Ellipse dialog opens on it, and a drag with the Ellipse
 tool draws with it. Under it, `live` (Keep Ellipses with Other Anchor Counts Live) shows the `keepEllipseAnchorsLive`
-preference: OK draws an ellipse with another count than 4 with it and then stores it when it changed.
+preference: OK draws an ellipse with another count than 4 with it and then stores it when it changed. Ellipse Tool Options
+(`tool.options {tool: "ellipse"}`) has the same two fields; its OK sets them and draws nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"shape.ellipse","params":{"x":100,"y":100,"width":120,"height":80,"anchors":6}}}
@@ -17179,8 +17180,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
   its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
   way. Off, each end leaves along its base axis.
-- `keepEllipseAnchorsLive` (Keep Ellipses with Other Anchor Counts Live in the Ellipse dialog, its field `live`, whose OK
-  stores it; off by default): the default of the `live` param of `shape.ellipse` for an anchor count other than 4, so an Ellipse tool drag and the Ellipse dialog follow
+- `keepEllipseAnchorsLive` (Ellipse Tool Options › Keep Ellipses with Other Anchor Counts Live, the field `live` of the
+  Ellipse tool's options and click dialog, whose OK stores it; off by default): the default of the `live` param of `shape.ellipse` for an anchor count other than 4, so an Ellipse tool drag and the Ellipse dialog follow
   it. On, such an ellipse is live and can be cut into a pie with its widgets or `object.setLiveShape`. Off, it is a plain
   path. Ellipses already drawn do not change.
 - `paintbrushClickDrawsDot` (Paintbrush Tool Options › Paintbrush Click Draws a Dot, its field `clickDrawsDot`, whose OK
@@ -18222,8 +18223,7 @@ Canvas, Linux Display Server (`linuxDisplayServer`) on User Interface › Window
 (`__taskBar`) on User Interface › Panels and Tools. `prefs.list` still reports each preference's own `category`, and
 `prefs.reset {category}` still resets it. The search also finds a setting by its section's title. While the search
 field holds text, General also lists the settings kept in the tools' own dialogs (`easeArcEnds`, `keepEllipseAnchorsLive`
-and `paintbrushClickDrawsDot`), each with a button that opens the tool's options, or chooses the Ellipse tool, instead of
-a control. The Reset All
+and `paintbrushClickDrawsDot`), each with a button that opens the tool's options instead of a control. The Reset All
 Preferences… button, at the top of General under Preferences File, opens a
 question over Preferences, which `ui.inspect` does not list in `dialogs`. While it shows, `ui.dialog.cancel` on
 Preferences answers it and shows Preferences again as it was, and `ui.dialog.confirm` shows it again with every preference at its default value, applied by OK in

@@ -205,9 +205,6 @@ pub struct PrefsWindow {
     templates_default: Option<String>,
     /// The page a link on another page goes to, once the running pass has given the page state back.
     go_to: Option<&'static str>,
-    /// A row chose the tool whose click opens a setting's dialog: the window closes as Cancel does once the running
-    /// pass ends.
-    leave: bool,
 }
 
 impl PrefsWindow {
@@ -434,7 +431,6 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         automated: false,
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
         go_to: None,
-        leave: false,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -473,10 +469,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         // A search would keep the page it found in view.
         w.state.search.clear();
         ui.ctx().request_repaint();
-    }
-    if std::mem::take(&mut w.leave) && out.closed.is_none() {
-        (Live { app: &mut *app, w: &mut w }).cancel();
-        return;
     }
     if let Some(request) = out.pick_color {
         w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));
@@ -673,6 +665,19 @@ pub(crate) fn inspect_options(app: &VectorcraftApp) -> Option<Value> {
 /// The id of the options dialog a row opened over the window; `None` when none is open.
 pub(crate) fn options_id(app: &VectorcraftApp) -> Option<DialogId> {
     app.prefs.as_ref()?.options_id()
+}
+
+/// Whether the options dialog open over the window has a Reset to run; `None` when none is open.
+pub(crate) fn can_reset_options(app: &VectorcraftApp) -> Option<bool> {
+    let w = app.prefs.as_ref()?;
+    Some(w.nested.can_reset_by_id(w.options_id()?))
+}
+
+/// Resets the options dialog open over the window. `None` when none is open, `Some(false)` when it has nothing to reset.
+pub(crate) fn reset_options(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<bool> {
+    let w = app.prefs.as_mut()?;
+    let id = w.options_id()?;
+    Some(w.nested.reset_by_id(ctx, id))
 }
 
 /// Whether an options dialog is still over Preferences, including while its accepted OK closes it.

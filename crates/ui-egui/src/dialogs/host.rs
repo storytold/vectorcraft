@@ -180,26 +180,37 @@ fn reset_target(app: &VectorcraftApp) -> Option<DialogId> {
 
 /// Whether the top dialog has a Reset to run.
 pub(crate) fn can_reset_top(app: &VectorcraftApp) -> bool {
+    super::tool_options::sync(app);
+    if let Some(can) = crate::prefs_dialog::can_reset_options(app) {
+        return can;
+    }
     let (Some(host), Some(top)) = (app.dialogs(), reset_target(app)) else { return false };
     host.with(|h| h.can_reset_by_id(top))
 }
 
-/// `ui.dialogReset`: resets the top dialog.
+/// `ui.dialogReset`: resets the options dialog open over Preferences, otherwise the top dialog.
 pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), reset_target(app)) else {
-        return Err("no dialog open".into());
+    super::tool_options::sync(app);
+    let Some(ctx) = app.ui_ctx.clone() else { return Err("no dialog open".into()) };
+    let reset = match crate::prefs_dialog::reset_options(app, &ctx) {
+        Some(reset) => reset,
+        None => {
+            let (Some(host), Some(top)) = (app.dialogs(), reset_target(app)) else { return Err("no dialog open".into()) };
+            host.with(|h| h.reset_by_id(&ctx, top))
+        }
     };
-    if host.with(|h| h.reset_by_id(&ctx, top)) { Ok(Value::Null) } else { Err("the dialog has no Reset".into()) }
+    if reset { Ok(Value::Null) } else { Err("the dialog has no Reset".into()) }
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke, Transform Each against the canvas), and loads the tool settings
-/// of a machine chosen in Cut.
+/// image, Width Point Edit against the selected stroke, Transform Each against the canvas) or follow a preference (the
+/// tools' dialogs), and loads the tool settings of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
     super::transform_each::sync(app);
     super::cut::sync(app);
+    super::tool_options::sync(app);
 }
 
 macro_rules! pumps {
@@ -259,6 +270,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::javascript_files::pump,
         super::script_check::pump,
         super::object_dialogs::pump,
+        super::tool_options::pump,
         super::tracing_presets::pump,
         super::plugin::pump,
         #[cfg(not(target_arch = "wasm32"))]

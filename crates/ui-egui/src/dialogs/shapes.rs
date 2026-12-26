@@ -1,12 +1,12 @@
 //! Shape size dialogs (a click with a shape tool): Rectangle, Rounded Rectangle, Ellipse, Polygon,
 //! Star, Line Segment, Arc and Spiral tool options, and the two grids (size, divider counts and skews, switches).
 //! The Line Segment, Arc and grid dialogs are also their tools' Tool Options (a double-click on the
-//! tool, [`open_options`]): OK then sets the options the tool's next drag and click use, and draws
-//! nothing. Arc Segment Tool Options also shows a picture of the arc its fields describe.
+//! tool, [`open_options`]), and so is the Ellipse dialog without its size: OK then sets the options the tool's next
+//! drag and click use, and draws nothing. Arc Segment Tool Options also shows a picture of the arc its fields describe.
 //!
-//! Two switches show and set a preference, which OK stores when the dialog changed it: the Arc's `easeEnds` (Ease Arc Ends
-//! Toward the Chord, `easeArcEnds`) and the Ellipse's `live` (Keep Ellipses with Other Anchor Counts Live,
-//! `keepEllipseAnchorsLive`), under Anchors.
+//! Two switches show and set a preference ([`KeptSwitch`]): the Arc's `easeEnds` (Ease Arc Ends Toward the Chord,
+//! `easeArcEnds`) and the Ellipse's `live` (Keep Ellipses with Other Anchor Counts Live, `keepEllipseAnchorsLive`), under
+//! Anchors.
 
 // PLAN: `mod tool_options;` in dialogs.rs and the `shapes::open` arms of `open_tool_dialog` in dialogs/tools.rs
 // belong to object-dialogs-w5.
@@ -27,12 +27,12 @@ use vectorcraft_color::Paint;
 
 use super::form;
 use super::host::{HeldOk, open_held};
-use super::tool_options::{self, length_of, reference_index, reference_param, set_changed_options, set_length, set_options};
+use super::tool_options::{KeptSwitch, length_of, reference_index, reference_param, set_changed_options, set_length, set_options};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
 /// The tools whose Tool Options are this dialog.
-pub(crate) const OPTION_TOOLS: [&str; 4] = ["rectangularGrid", "polarGrid", "arc", "lineSegment"];
+pub(crate) const OPTION_TOOLS: [&str; 5] = ["rectangularGrid", "polarGrid", "arc", "lineSegment", "ellipse"];
 
 /// The click dialogs whose Width and Height share a Constrain Width and Height Proportions link
 /// (<https://krankykids.com/cheatsheets/illustrator_cs6/shape_tool_rectangle.html>,
@@ -56,10 +56,11 @@ pub(crate) struct Click {
 }
 
 /// The title of the `kind` dialog; `tool_options` for the dialog of the tool's Tool Options.
-fn title(kind: &str, tool_options: bool) -> &'static str {
-    match kind {
+fn title(kind: &str, tool_options: bool) -> String {
+    let title = match kind {
         "rectangle" => tl!("Rectangle"),
         "roundedRectangle" => tl!("Rounded Rectangle"),
+        "ellipse" if tool_options => return super::tool_options::title(kind),
         "ellipse" => tl!("Ellipse"),
         "polygon" => tl!("Polygon"),
         "star" => tl!("Star"),
@@ -70,11 +71,12 @@ fn title(kind: &str, tool_options: bool) -> &'static str {
         "polarGrid" => tl!("Polar Grid"),
         "arc" => tl!("Arc Segment Tool Options"),
         _ => tl!("Line Segment Tool Options"),
-    }
+    };
+    title.to_owned()
 }
 
 /// The title of the Tool Options of `tool`, one of [`OPTION_TOOLS`].
-pub(crate) fn options_title(tool: &str) -> &'static str {
+pub(crate) fn options_title(tool: &str) -> String {
     title(tool, true)
 }
 
@@ -97,12 +99,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
         app.status(format!("no window to show the {kind} dialog"));
         return;
     };
-    let mut values = start_values(app, kind);
-    if SIZE_KINDS.contains(&kind) {
-        values.insert("constrain".into(), json!(app.object_dialogs.shape_link));
-    }
+    let mut values = start_values(app, kind, click.is_none());
     // Keep the placement with the draft whose fields OK receives.
     if let Some(click) = click {
+        if SIZE_KINDS.contains(&kind) {
+            values.insert("constrain".into(), json!(app.object_dialogs.shape_link));
+        }
         let Some((document, reverts)) = app.session.active().map(|doc| (doc.uid, doc.reverts)) else {
             app.status(tl!("Open a document before drawing a shape").to_string());
             return;
@@ -119,9 +121,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
     }
 }
 
-/// Arc Segment Tool Options and what its OK runs, for the Preferences window to open over itself.
-pub(crate) fn arc_options_dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, HeldOk<ParamResult>) {
-    build(app, ctx, "arc", &start_values(app, "arc"), true)
+/// The Tool Options of `tool`, one of [`OPTION_TOOLS`], and what their OK runs, for the Preferences window to open over
+/// itself.
+pub(crate) fn options_dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (HostedParamDialog, HeldOk<ParamResult>) {
+    build(app, ctx, tool, &start_values(app, tool, true), true)
 }
 
 /// The `kind` dialog over its start `values` and what its OK runs; `tool_options` for the tool's Tool Options, which
@@ -133,39 +136,39 @@ fn build(
     values: &Map<String, Value>,
     tool_options: bool,
 ) -> (HostedParamDialog, HeldOk<ParamResult>) {
-    let preview = kind == "arc" && tool_options;
-    if preview {
+    if kind == "arc" && tool_options {
         ArcPreviewPrefs::sync(ctx, app, None);
         ArcInk::sync(ctx, app, None);
     }
-    let params = shape_params(kind, values, general_lengths(app), preview);
+    let params = shape_params(kind, values, general_lengths(app), tool_options);
     let fields = form::fields_of(&params, values);
     let opened = option_values(kind, &fields).unwrap_or_default();
     let (key, title) = (kind.to_owned(), title(kind, tool_options));
+    let switch = KeptSwitch::of(app, kind);
+    let shown = switch.clone();
     let dialog = HostedParamDialog::new(ctx, kind, fields, move |fields: &mut DialogFields| {
-        ParamDialog::new(key.clone(), title, params.clone()).values(Bind::bound(fields))
+        let current = shown.as_ref().map(|switch| switch.follow(fields)).unwrap_or_default();
+        ParamDialog::new(key.clone(), title.clone(), params.clone()).values(Bind::bound(fields)).reset_to(current)
     });
-    let (kind, switch) = (kind.to_owned(), kept_switch(app, kind));
+    let kind = kind.to_owned();
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
-        confirm(app, &kind, &opened, &result.fields)?;
-        match &switch {
-            Some(switch) => tool_options::keep_preference(app, switch.pref, switch.stored, switch.value(&result.fields)),
-            None => Ok(()),
-        }
+        confirm(app, &kind, &opened, switch.as_ref(), &result.fields)?;
+        switch.as_ref().map_or(Ok(()), |switch| switch.store(app, &result.fields))
     };
     (dialog, Box::new(ok))
 }
 
 /// The values the `kind` dialog opens with: the tool's options (and General › Corner Radius for the Rounded
-/// Rectangle, and the preference of [`kept_switch`]), as numbers in points. A key with no value is left out, so its row
-/// opens on its default.
-fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
+/// Rectangle, and the preference of its [`KeptSwitch`]), as numbers in points. A key with no value is left out, so its
+/// row opens on its default. `tool_options` for the tool's Tool Options: the Ellipse's have no size.
+fn start_values(app: &VectorcraftApp, kind: &str, tool_options: bool) -> Map<String, Value> {
     let o = app.session.tool_options_of(kind);
     let kept = |key: &str, default: Value| o.get(key).cloned().unwrap_or(default);
     let size = |key: &str, default: f64| json!(o.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(default));
     let flag = |key: &str, default: bool| o.get(key).and_then(Value::as_bool).unwrap_or(default);
     let values = match kind {
         "rectangle" => json!({"width": 100.0, "height": 100.0}),
+        "ellipse" if tool_options => json!({"anchors": kept("anchors", Value::Null)}),
         "ellipse" => json!({"width": 100.0, "height": 100.0, "anchors": kept("anchors", Value::Null)}),
         // The radius starts at General › Corner Radius, which OK sets to the radius typed.
         "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session.prefs.corner_radius}),
@@ -199,37 +202,10 @@ fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
     };
     let mut values = object(values).unwrap_or_default();
     values.retain(|_, value| !value.is_null());
-    if let Some(switch) = kept_switch(app, kind) {
-        values.insert(switch.field.into(), json!(switch.stored));
+    if let Some(switch) = KeptSwitch::of(app, kind) {
+        switch.start(&mut values);
     }
     values
-}
-
-/// A dialog's switch whose value is a preference.
-struct KeptSwitch {
-    /// The dialog's field, and the parameter of the shape's command that takes its value.
-    field: &'static str,
-    /// The preference OK stores the switch in.
-    pref: &'static str,
-    /// The preference's value when the switch was read.
-    stored: bool,
-}
-
-impl KeptSwitch {
-    /// The switch as `fields` hold it; the preference where they hold none.
-    fn value(&self, fields: &DialogFields) -> bool {
-        fields.bool(self.field).unwrap_or(self.stored)
-    }
-}
-
-/// The switch of the `kind` dialog that shows and sets a preference.
-fn kept_switch(app: &VectorcraftApp, kind: &str) -> Option<KeptSwitch> {
-    let prefs = &app.session.prefs;
-    match kind {
-        "arc" => Some(KeptSwitch { field: "easeEnds", pref: "easeArcEnds", stored: prefs.ease_arc_ends }),
-        "ellipse" => Some(KeptSwitch { field: "live", pref: "keepEllipseAnchorsLive", stored: prefs.keep_ellipse_anchors_live }),
-        _ => None,
-    }
 }
 
 /// What Ease Arc Ends Toward the Chord does: its tool tip, and words a search in Preferences finds it by.
@@ -246,11 +222,12 @@ pub(crate) fn live_help() -> &'static str {
     )
 }
 
-/// The rows of the `kind` dialog over its start `values`. Arc Tool Options show a preview.
-fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, preview: bool) -> Vec<Param> {
+/// The rows of the `kind` dialog over its start `values`. With `tool_options`, the Arc shows a preview and the Ellipse
+/// has no size.
+fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, tool_options: bool) -> Vec<Param> {
     match kind {
         "rectangle" | "roundedRectangle" | "ellipse" => {
-            let mut params = vec![size_param(lengths, kind == "ellipse")];
+            let mut params = if tool_options { Vec::new() } else { vec![size_param(lengths, kind == "ellipse")] };
             match kind {
                 "roundedRectangle" => params.push(Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths)),
                 "ellipse" => {
@@ -261,7 +238,7 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, p
             }
             params
         }
-        "arc" => arc_params(lengths, preview),
+        "arc" => arc_params(lengths, tool_options),
         _ => {
             let mut params = Vec::new();
             if matches!(kind, "rectangularGrid" | "polarGrid") {
@@ -667,10 +644,17 @@ fn option_values(kind: &str, fields: &DialogFields) -> Option<Map<String, Value>
     object(options)
 }
 
-/// OK of the `kind` dialog, which opened on the options `opened`: Tool Options set the options that changed and draw
-/// nothing; a click dialog draws at the click, then keeps the options and General › Corner Radius. Every refusal comes
-/// before the draw, so a refused OK draws nothing and the dialog stays open for a second OK.
-fn confirm(app: &mut VectorcraftApp, kind: &str, opened: &Map<String, Value>, fields: &DialogFields) -> Result<(), String> {
+/// OK of the `kind` dialog, which opened on the options `opened` and has the switch `switch`: Tool Options set the
+/// options that changed and draw nothing; a click dialog draws at the click, then keeps the options and General ›
+/// Corner Radius. Every refusal comes before the draw, so a refused OK draws nothing and the dialog stays open for a
+/// second OK.
+fn confirm(
+    app: &mut VectorcraftApp,
+    kind: &str,
+    opened: &Map<String, Value>,
+    switch: Option<&KeptSwitch>,
+    fields: &DialogFields,
+) -> Result<(), String> {
     let options = option_values(kind, fields);
     let Some(document) = fields.text(CLICK_DOCUMENT) else {
         return match options {
@@ -777,8 +761,8 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, opened: &Map<String, Value>, fi
         params["edgeLength"] = json!(length_of(fields, "edgeLength", f64::NAN));
     }
     // An ellipse of 4 anchors is live with the switch on or off.
-    if let Some(switch) = kept_switch(app, kind).filter(|_| kind != "ellipse" || ellipse_anchors(fields) != 4) {
-        params[switch.field] = json!(switch.value(fields));
+    if let Some(switch) = switch.filter(|_| kind != "ellipse" || ellipse_anchors(fields) != 4) {
+        params[switch.field()] = json!(switch.value(app, fields));
     }
     let options = options.or_else(|| {
         (kind == "spiral")
@@ -886,6 +870,13 @@ mod tests {
             fx.frame(vec![]);
             crate::dialogs::host::pump(app, &ctx);
         }
+    }
+
+    fn says(fx: &Fixture, text: &str) -> bool {
+        let tree = fx.tree();
+        tree.keys()
+            .into_iter()
+            .any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key).is_some_and(|name| name.contains(text)))
     }
 
     fn press_ok(app: &mut VectorcraftApp, fx: &mut Fixture, kind: &str) {
@@ -1266,9 +1257,10 @@ mod tests {
     }
 
     /// The picture follows Ease Arc Ends Toward the Chord and General › Constrain Angle while Arc Segment Tool Options
-    /// stays open. Only a change of the preference, made away from the dialog, is announced.
+    /// stays open. Only a change of a preference, made away from the dialog, is announced.
     #[test]
     fn the_open_arc_preview_follows_the_switch_and_the_constrain_angle() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
         let (mut app, mut fx) = shown();
         let color = Color::rgb8(74, 120, 53);
         app.session.paint.stroke = Paint::solid(color);
@@ -1277,8 +1269,8 @@ mod tests {
         set(&app, &fx, "arc", "lengthY", json!(60.0)).unwrap();
         set(&app, &fx, "arc", "slope", json!(50.0)).unwrap();
 
-        let directions = |app: &mut VectorcraftApp, fx: &mut Fixture| {
-            settle(app, fx);
+        let directions = |fx: &mut Fixture| {
+            // This renders the frame after the last pump and refreshes the accessibility tree.
             let points = fx
                 .frame_shapes()
                 .into_iter()
@@ -1293,20 +1285,32 @@ mod tests {
         };
 
         let message = tl!("The arc preview now follows the changed General preferences.");
-        let announces = |fx: &Fixture| {
-            let tree = fx.tree();
-            tree.keys().into_iter().any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message))
-        };
+        let announces = |fx: &Fixture| says(fx, message);
 
-        let (_, plain) = directions(&mut app, &mut fx);
+        settle(&mut app, &mut fx);
+        let (_, plain) = directions(&mut fx);
         assert!(!announces(&fx), "opening the dialog announces nothing");
+        for on in [true, false] {
+            app.run("prefs.set", json!({"key": "easeArcEnds", "value": on})).unwrap();
+            settle(&mut app, &mut fx);
+            let (_, start) = directions(&mut fx);
+            assert_eq!(start > plain, on, "the picture follows the changed preference");
+            let text = format!("Ease Arc Ends Toward the Chord is now {}.", if on { "on" } else { "off" });
+            assert!(says(&fx, &text), "the switch that follows the preference is announced");
+            fx.advance(0.5);
+            fx.frame(vec![]);
+            assert!(!says(&fx, &text), "the announcement has ended");
+        }
         set(&app, &fx, "arc", "easeEnds", json!(true)).unwrap();
-        let (chord, eased) = directions(&mut app, &mut fx);
+        settle(&mut app, &mut fx);
+        let (chord, eased) = directions(&mut fx);
         assert!(eased > plain, "the arc now leaves closer to the chord");
         assert!(!announces(&fx), "the dialog's own switch is not announced");
+        assert!(!says(&fx, "Ease Arc Ends Toward the Chord is now on."));
 
         app.run("prefs.set", json!({"key": "constrainAngle", "value": 90})).unwrap();
-        let (turned, _) = directions(&mut app, &mut fx);
+        settle(&mut app, &mut fx);
+        let (turned, _) = directions(&mut fx);
         assert!(turned.dot(chord).abs() < 1e-3, "the chord turned a quarter turn");
         assert!(announces(&fx), "the changed picture is announced");
         assert!(is_open(&app, "arc"));
@@ -1510,17 +1514,137 @@ mod tests {
         assert!(!app.session.prefs.ease_arc_ends);
     }
 
-    /// A switch left alone in the dialog keeps the value the preference was given while the dialog was open.
+    /// A switch left alone in a dialog follows its preference while the dialog is open, and OK draws with the preference
+    /// as it is then. A switch changed in the dialog keeps that value, also when the change puts back the value the
+    /// dialog opened on, and OK stores it.
     #[test]
-    fn an_untouched_switch_keeps_a_preference_set_meanwhile() {
+    fn a_switch_left_alone_follows_its_preference() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let click = Some(Click { at: Point::new(40.0, 60.0), alt: false });
+        for (kind, field, key) in [("arc", "easeEnds", "easeArcEnds"), ("ellipse", "live", "keepEllipseAnchorsLive")] {
+            let (mut app, mut fx) = shown();
+            app.run("tool.setOption", json!({"tool": "ellipse", "values": {"anchors": 6}})).unwrap();
+            let give = |app: &mut VectorcraftApp, on: bool| app.run("prefs.set", json!({"key": key, "value": on})).unwrap();
+            let stored = |app: &VectorcraftApp| app.session.prefs.to_json()[key].clone();
+            let last = |app: &VectorcraftApp| {
+                let n = app.session.doc().unwrap().doc.layers[0].children().unwrap().last().cloned().expect("a shape");
+                (n.live_shape().is_some(), anchor_points(n.path_data().unwrap()))
+            };
+            // The shapes OK draws with the preference off and on.
+            let mut drawn_with = |on: bool| {
+                give(&mut app, on);
+                open(&mut app, kind, click);
+                press_ok(&mut app, &mut fx, kind);
+                last(&app)
+            };
+            let (off, on) = (drawn_with(false), drawn_with(true));
+            assert_ne!(off, on, "{kind}: the preference changes what OK draws");
+
+            give(&mut app, false);
+            open(&mut app, kind, click);
+            settle(&mut app, &mut fx);
+            give(&mut app, true);
+            settle(&mut app, &mut fx);
+            assert_eq!(open_fields(&app, kind).bool(field), Some(true), "{kind}: the open dialog shows the changed preference");
+            give(&mut app, false);
+            press_ok(&mut app, &mut fx, kind);
+            assert_eq!(last(&app), off, "{kind}: OK draws with the preference as it is then");
+            assert_eq!(stored(&app), json!(false), "{kind}: OK keeps it");
+
+            open(&mut app, kind, click);
+            settle(&mut app, &mut fx);
+            give(&mut app, true);
+            settle(&mut app, &mut fx);
+            if kind == "ellipse" {
+                fx.frame(vec![]);
+                assert!(says(&fx, "Keep Ellipses with Other Anchor Counts Live is now on."));
+                fx.advance(0.5);
+                fx.frame(vec![]);
+            }
+            set(&app, &fx, kind, field, json!(false)).unwrap();
+            settle(&mut app, &mut fx);
+            assert_eq!(open_fields(&app, kind).bool(field), Some(false), "{kind}: the changed switch stays");
+            if kind == "ellipse" {
+                fx.frame(vec![]);
+                assert!(!says(&fx, "Keep Ellipses with Other Anchor Counts Live is now"), "a dialog edit announces no preference change");
+            }
+            for on in [true, false] {
+                set(&app, &fx, kind, field, json!(on)).unwrap();
+                settle(&mut app, &mut fx);
+                assert_eq!(open_fields(&app, kind).bool(field), Some(on), "{kind}: it can be changed again");
+            }
+            press_ok(&mut app, &mut fx, kind);
+            assert_eq!(last(&app), off, "{kind}: OK draws with the switch as it was changed");
+            assert_eq!(stored(&app), json!(false), "{kind}: OK stores the changed switch");
+        }
+    }
+
+    #[test]
+    fn a_reopened_switch_starts_with_its_own_announcement_baseline() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
         let (mut app, mut fx) = shown();
-        open_options(&mut app, "arc").unwrap();
+        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": false})).unwrap();
+        open(&mut app, "ellipse", None);
         settle(&mut app, &mut fx);
-        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
-        set(&app, &fx, "arc", "slope", json!(20)).unwrap();
-        press_ok(&mut app, &mut fx, "arc");
-        assert_eq!(app.session.tool_options_of("arc")["slope"].as_f64(), Some(20.0));
-        assert!(app.session.prefs.ease_arc_ends);
+
+        let ctx = fx.ctx().clone();
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog_id("ellipse"))));
+        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": true})).unwrap();
+        open(&mut app, "ellipse", None);
+        settle(&mut app, &mut fx);
+        fx.frame(vec![]);
+
+        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(true));
+        assert!(!says(&fx, "Keep Ellipses with Other Anchor Counts Live is now"));
+    }
+
+    #[test]
+    fn a_switch_announces_a_preference_change_before_its_first_pump() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let (mut app, mut fx) = shown();
+        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": false})).unwrap();
+        open(&mut app, "ellipse", None);
+        app.run("prefs.set", json!({"key": "keepEllipseAnchorsLive", "value": true})).unwrap();
+        crate::dialogs::host::sync(&mut app);
+        // An automation request builds the form before the host draws it.
+        set(&app, &fx, "ellipse", "anchors", json!(6)).unwrap();
+        assert_eq!(open_fields(&app, "ellipse").bool("live"), Some(true));
+        assert!(!says(&fx, "Keep Ellipses with Other Anchor Counts Live is now"));
+
+        settle(&mut app, &mut fx);
+        fx.frame(vec![]);
+        assert!(says(&fx, "Keep Ellipses with Other Anchor Counts Live is now on."));
+    }
+
+    /// The Ellipse tool's options, opened as a double-click on the tool opens them, set the anchor count and the
+    /// preference on OK, draw nothing and have no size. Cancel stores nothing.
+    #[test]
+    fn ellipse_tool_options_store_their_settings_and_draw_nothing() {
+        let (mut app, mut fx) = shown();
+        let undo = app.session.doc().unwrap().history.undo.len();
+        app.run("tool.options", json!({"tool": "ellipse"})).unwrap();
+        settle(&mut app, &mut fx);
+        assert!(fx.by_label("Width:").is_none(), "no size row");
+        assert_eq!(set(&app, &fx, "ellipse", "width", json!(40)), Err("unknown field `width`".to_owned()));
+        set(&app, &fx, "ellipse", "live", json!(true)).unwrap();
+        cancel(&mut app, &mut fx, "ellipse");
+        assert!(!app.session.prefs.keep_ellipse_anchors_live, "Cancel stores nothing");
+
+        app.run("tool.options", json!({"tool": "ellipse"})).unwrap();
+        set(&app, &fx, "ellipse", "live", json!(true)).unwrap();
+        set(&app, &fx, "ellipse", "anchors", json!(6)).unwrap();
+        press_ok(&mut app, &mut fx, "ellipse");
+        assert!(!is_open(&app, "ellipse"));
+        assert!(app.session.prefs.keep_ellipse_anchors_live);
+        let kept = app.session.tool_options_of("ellipse");
+        assert_eq!(kept["anchors"], json!(6));
+        assert!(kept.get("live").is_none(), "the preference is no tool option: {kept}");
+        assert_eq!((drawn(&app), app.session.doc().unwrap().history.undo.len()), (0, undo));
+
+        // A click's dialog opens on them, with a size.
+        open(&mut app, "ellipse", Some(Click { at: Point::new(40.0, 60.0), alt: false }));
+        let fields = open_fields(&app, "ellipse");
+        assert_eq!((fields.number("anchors"), fields.bool("live"), fields.number("width")), (Some(6.0), Some(true), Some(100.0)));
     }
 
     /// Tool Options set only the options changed there: one set some other way while the dialog was open stays.
@@ -1553,12 +1677,14 @@ mod tests {
         assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(100.0), Some(180.0)), "{kept}");
     }
 
-    /// With Alt held, Cancel is Reset: it puts the switch back to the preference it opened on.
+    /// With Alt held, Cancel is Reset: it puts the switch back to the preference, also when that changed while the dialog
+    /// was open, and the switch follows the preference again.
     #[test]
     fn reset_puts_the_switch_back() {
         let (mut app, mut fx) = shown();
-        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
         open_options(&mut app, "arc").unwrap();
+        settle(&mut app, &mut fx);
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
         settle(&mut app, &mut fx);
         set(&app, &fx, "arc", "easeEnds", json!(false)).unwrap();
         fx.hold(egui::Modifiers::ALT).idle(2);
@@ -1568,6 +1694,17 @@ mod tests {
         settle(&mut app, &mut fx);
         assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
         assert!(is_open(&app, "arc"));
+
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": false})).unwrap();
+        settle(&mut app, &mut fx);
+        assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(false), "the switch follows the preference again");
+
+        // `ui.dialogReset` uses a preference changed since the last frame.
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
+        crate::dialogs::host::reset_top(&mut app).unwrap();
+        assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
+        press_ok(&mut app, &mut fx, "arc");
+        assert!(app.session.prefs.ease_arc_ends);
     }
 
     /// Pressing the Ellipse dialog's Height caption copies Width into Height, as one undo step once OK draws the

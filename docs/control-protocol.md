@@ -336,11 +336,13 @@ the `transformPatternTiles` preference, which its OK sets). For `selectByPath` i
 (dialog `selectByPathOptions`, field `ignoreFillAreas`, off by default; OK runs
 `tool.setOption {tool: "selectByPath", values}`), even without a selection. `ui.key` Enter with one of those eight
 tools opens its dialog too (nothing happens without a selection for the first seven), with the transform tools' `origin`
-at their reference point. For `lineSegment`, `arc`, `rectangularGrid` and `polarGrid` it opens the tool's Tool Options: the dialog its
+at their reference point. For `lineSegment`, `arc`, `rectangularGrid`, `polarGrid` and `ellipse` it opens the tool's Tool Options: the dialog its
 click opens (kind = the tool id) without `x` and `y`, whose `ui.dialog.confirm` runs
 `tool.setOption {tool, values}` with the options changed in the dialog and draws nothing; the next drag with the tool and its click dialog use the values
 (the line's `fillLine`, the grids' Default Size `width`, `height` and `reference` too; the arc's and the grids'
-`reference` is an index from 0 to 8, row by row from the top left). For `typeOnPath` and
+`reference` is an index from 0 to 8, row by row from the top left). The ellipse's has `anchors` and `live` without the
+click dialog's `width` and `height`; `live` holds the `keepEllipseAnchorsLive` preference and the arc's `easeEnds` the
+`easeArcEnds` preference, and OK runs `prefs.set` for them when they changed. For `typeOnPath` and
 `verticalTypeOnPath` it opens Type on a Path Options for the selected type on a path (`key` in `ui.inspect`:
 `type.pathOptions`, which runs that command), or fails when no type on a path is selected. The returned `dialog` field
 holds `command`. Gradient tool handles snap to

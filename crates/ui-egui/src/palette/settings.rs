@@ -1239,19 +1239,14 @@ const KEYED: &[(&str, &[&str])] = &[
 const TOOL_OPTIONS: &[(&str, &[&str])] = &[
     (vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]),
     ("arc", &["Ease Arc Ends Toward the Chord"]),
+    ("ellipse", &["Keep Ellipses with Other Anchor Counts Live"]),
     ("paintbrush", &["Paintbrush Click Draws a Dot"]),
 ];
 
-/// The labels of the settings in the dialogs that a click on the artboard with a tool opens, as the dialogs write them:
-/// (tool id, the dialog's title, labels). Their results choose the tool.
-const TOOL_CLICKS: &[(&str, &str, &[&str])] = &[("ellipse", "Ellipse", &["Keep Ellipses with Other Anchor Counts Live"])];
-
-/// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] and [`TOOL_CLICKS`] give the tool whose result
-/// is `id`.
+/// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
 pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = String> {
     let tool = id.strip_prefix("tool:");
-    let clicks = TOOL_CLICKS.iter().map(|(tool, _, labels)| (*tool, *labels));
-    let labels = TOOL_OPTIONS.iter().copied().chain(clicks).filter(move |(listed, _)| Some(*listed) == tool).flat_map(|(_, labels)| labels.iter());
+    let labels = TOOL_OPTIONS.iter().filter(move |(listed, _)| Some(*listed) == tool).flat_map(|(_, labels)| labels.iter());
     labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
 }
 
@@ -1304,17 +1299,13 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
     for (tool, labels) in TOOL_OPTIONS {
         let title = || {
             if crate::dialogs::shapes::OPTION_TOOLS.contains(tool) {
-                crate::dialogs::shapes::options_title(tool).to_string()
+                crate::dialogs::shapes::options_title(tool)
             } else {
                 crate::dialogs::tool_options::title(tool)
             }
         };
         let names = labels.iter().map(|label| in_both(lang, label));
         found.add(&format!("tool:{tool}"), Some((in_language(Lang::EN, title), in_language(lang, title))), DIALOG_ORDER, names);
-    }
-    for (tool, title, labels) in TOOL_CLICKS {
-        let names = labels.iter().map(|label| in_both(lang, label));
-        found.add(&format!("tool:{tool}"), Some(in_both(lang, title)), DIALOG_ORDER, names);
     }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {
@@ -1393,10 +1384,9 @@ fn has_own_dialog(command: &str) -> bool {
 }
 
 /// The command that opens the window of a setting found in the result `target`, whose own command is `command`: a tool's
-/// result chooses the tool, so the settings in its options open them instead ([`TOOL_OPTIONS`]). A setting of
-/// [`TOOL_CLICKS`] chooses the tool, whose click opens the dialog.
+/// result chooses the tool, so its settings open the tool's options instead ([`TOOL_OPTIONS`]).
 fn opening(target: &str, command: &CommandRef) -> CommandRef {
-    match target.strip_prefix("tool:").filter(|tool| TOOL_OPTIONS.iter().any(|(listed, _)| listed == tool)) {
+    match target.strip_prefix("tool:") {
         Some(tool) => CommandRef::with_params("tool.options", serde_json::json!({ "tool": tool })),
         None => command.clone(),
     }

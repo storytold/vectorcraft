@@ -140,8 +140,12 @@ fn paintbrush_tool_options_show_and_store_click_draws_a_dot() {
     app.run("tool.options", json!({"tool": "paintbrush"})).unwrap();
     assert_eq!(field(&app), Some(true));
 
-    // Left alone in the dialog, the switch keeps a value the preference was given meanwhile.
+    // Left alone in the dialog, the switch follows a value the preference was given meanwhile, and OK keeps it.
     app.run("prefs.set", json!({"key": "paintbrushClickDrawsDot", "value": false})).unwrap();
+    crate::dialogs::host::sync(&mut app);
+    let id = open_id(&app, &key);
+    app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, "fidelity", json!(3.0))).unwrap();
+    assert_eq!(field(&app), Some(false));
     assert!(crate::dialogs::tests::confirm(&mut app));
     assert!(!app.session.prefs.paintbrush_click_draws_dot);
     for tool in ["pencil", "smooth", "blobBrush", "eraser"] {

@@ -3281,6 +3281,14 @@ fn open_options_dialog(a: &mut VectorcraftApp, key: &str) {
     frame(a, &ctx);
 }
 
+/// Sets `field` of the open options dialog as automation does.
+fn set_in_options_dialog(a: &mut VectorcraftApp, field: &str, value: Value) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let id = options_id(a).expect("an options dialog is open");
+    let w = a.prefs.as_mut().expect("Preferences is open");
+    w.nested.set_json_fields(&ctx, id, &[(field.to_string(), value)]).expect("the dialog takes the value");
+}
+
 /// Answers the open options dialog: OK with `values` set in its fields, or Cancel without them.
 fn answer_options_dialog(a: &mut VectorcraftApp, values: Option<(&str, Value)>) {
     let ctx = a.ui_ctx.clone().expect("a window context");
@@ -3349,7 +3357,7 @@ fn a_search_lists_the_settings_kept_in_the_tools_dialogs() {
     // Each is found by its name and by a word of what it does, which only the dialog's tool tip says.
     for (key, words, does, place) in [
         ("easeArcEnds", "ease arc", "thick stroke", "Arc Segment Tool Options"),
-        ("keepEllipseAnchorsLive", "ellipses with other anchor", "pie", "click the artboard"),
+        ("keepEllipseAnchorsLive", "ellipses with other anchor", "pie", "Ellipse Tool Options"),
         ("paintbrushClickDrawsDot", "draws a dot", "named brush", "Paintbrush Tool Options"),
     ] {
         set_field(&mut a, "__search", json!("")).unwrap();
@@ -3370,27 +3378,23 @@ fn a_search_lists_the_settings_kept_in_the_tools_dialogs() {
     }
 }
 
-/// The button a search shows for the Ellipse dialog's setting chooses the Ellipse tool and closes the window, which
-/// stays open while it holds a change to apply.
+/// The button a search shows for a setting kept in a tool's options opens them over the window and keeps the tool in
+/// use.
 #[test]
-fn the_ellipse_dialogs_setting_leads_to_the_ellipse_tool() {
+fn a_moved_settings_button_opens_the_tools_options() {
     use egui::accesskit::{Action, Role};
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    for changed in [false, true] {
-        let mut a = app();
-        open(&mut a, Some("General"));
-        if changed {
-            set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
-        }
-        settled_tree(&mut a);
-        set_field(&mut a, "__search", json!("ellipses with other anchor")).unwrap();
-        let (button, _) = the_control(&mut a, "Choose the Ellipse Tool", Role::Button);
-        assert_ne!(a.session.tool_id(), "ellipse");
-        act(&mut a, button, Action::Click);
-        app_tree(&mut a, vec![]);
-        assert_eq!(a.session.tool_id(), "ellipse", "{}", a.ui.status);
-        assert_eq!(is_open(&a), changed, "only a window with changes to apply stays open");
-    }
+    let mut a = app();
+    open(&mut a, Some("General"));
+    settled_tree(&mut a);
+    set_field(&mut a, "__search", json!("ellipses with other anchor")).unwrap();
+    let (button, _) = the_control(&mut a, "Ellipse Tool Options…", Role::Button);
+    let tool = a.session.tool_id().to_string();
+    act(&mut a, button, Action::Click);
+    app_tree(&mut a, vec![]);
+    assert!(options_id(&a).is_some(), "the options are open");
+    assert!(is_open(&a), "over the window");
+    assert_eq!(a.session.tool_id(), tool);
 }
 
 /// The options a search's row opens are the tool's own: OK sets the preference beside them and keeps the options, and
@@ -3399,6 +3403,7 @@ fn the_ellipse_dialogs_setting_leads_to_the_ellipse_tool() {
 fn a_moved_settings_row_opens_the_tools_options() {
     for (key, field_key, tool, option, kept) in [
         ("easeArcEnds", "easeEnds", "arc", "slope", json!(-30.0)),
+        ("keepEllipseAnchorsLive", "live", "ellipse", "anchors", json!(6)),
         ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(7.0)),
     ] {
         let mut a = app();
@@ -3422,17 +3427,20 @@ fn a_moved_settings_row_opens_the_tools_options() {
     }
 }
 
-/// OK in a tool's options over a pending Reset All Preferences: the setting changed there wins, also when a command set
-/// the same value while the dialog was open. With only another option of the tool changed, the reset still applies.
+/// OK in a tool's options over a pending Reset All Preferences: the setting changed there wins, also when a command then
+/// set the same value while the dialog was open. With only another option of the tool changed, the reset still applies.
 #[test]
 fn a_moved_setting_wins_over_a_pending_reset_only_when_changed() {
-    for (key, switch, option, value) in
-        [("easeArcEnds", "easeEnds", "slope", json!(20.0)), ("paintbrushClickDrawsDot", "clickDrawsDot", "fidelity", json!(9.0))]
-    {
+    for (key, switch, tool, option, value) in [
+        ("easeArcEnds", "easeEnds", "arc", "slope", json!(20.0)),
+        ("keepEllipseAnchorsLive", "live", "ellipse", "anchors", json!(6)),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(9.0)),
+    ] {
         let mut a = app();
         open(&mut a, Some("General"));
         reset_preferences(&mut a, PromptChoice::Proceed);
         open_options_dialog(&mut a, key);
+        set_in_options_dialog(&mut a, switch, json!(true));
         a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
         answer_options_dialog(&mut a, Some((switch, json!(true))));
         confirm(&mut a).unwrap();
@@ -3441,7 +3449,8 @@ fn a_moved_setting_wins_over_a_pending_reset_only_when_changed() {
         open(&mut a, Some("General"));
         reset_preferences(&mut a, PromptChoice::Proceed);
         open_options_dialog(&mut a, key);
-        answer_options_dialog(&mut a, Some((option, value)));
+        answer_options_dialog(&mut a, Some((option, value.clone())));
+        assert_eq!(a.session.tool_options_of(tool)[option].as_f64(), value.as_f64(), "{key}: OK sets the tool's option");
         assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}: the reset waits for OK in Preferences");
         confirm(&mut a).unwrap();
         assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: the reset still applies");
@@ -3454,6 +3463,7 @@ fn a_moved_setting_wins_over_a_pending_reset_only_when_changed() {
 fn a_moved_setting_leaves_the_tools_other_options_alone() {
     for (key, switch, tool, option, value) in [
         ("easeArcEnds", "easeEnds", "arc", "slope", json!(-30.0)),
+        ("keepEllipseAnchorsLive", "live", "ellipse", "anchors", json!(6)),
         ("paintbrushClickDrawsDot", "clickDrawsDot", "paintbrush", "fidelity", json!(7.0)),
     ] {
         let mut a = app();
@@ -3463,6 +3473,37 @@ fn a_moved_setting_leaves_the_tools_other_options_alone() {
         answer_options_dialog(&mut a, Some((switch, json!(true))));
         assert_eq!(a.session.prefs.to_json()[key], json!(true), "{key}");
         assert_eq!(a.session.tool_options_of(tool)[option], value, "{key}: the later option stays");
+    }
+}
+
+/// A setting left alone in a tool's options over the window follows its preference. Set back there to the value the
+/// options opened on, it is a change: OK stores it.
+#[test]
+fn a_moved_setting_left_alone_follows_its_preference() {
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+    use egui::accesskit::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    for (key, switch, message) in [
+        ("easeArcEnds", "easeEnds", "Ease Arc Ends Toward the Chord is now on."),
+        ("keepEllipseAnchorsLive", "live", "Keep Ellipses with Other Anchor Counts Live is now on."),
+        ("paintbrushClickDrawsDot", "clickDrawsDot", "Paintbrush Click Draws a Dot is now on."),
+    ] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        open_options_dialog(&mut a, key);
+        a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+        let announced = (0..3).any(|_| {
+            app_tree(&mut a, vec![]).nodes.iter().any(|(_, node)| node.role() == Role::Status && node.label().is_some_and(|l| l.contains(message)))
+        });
+        assert!(announced, "{key}: the changed preference is announced over Preferences");
+        let id = options_id(&a).expect("the options are open");
+        let shown = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.nested.get_by_id::<HostedParamDialog>(id)?.fields().bool(switch));
+        assert_eq!(shown(&a), Some(true), "{key}: the options show the changed preference");
+        set_in_options_dialog(&mut a, switch, json!(false));
+        crate::dialogs::host::reset_top(&mut a).unwrap();
+        assert_eq!(shown(&a), Some(true), "{key}: Reset acts on the options over Preferences");
+        answer_options_dialog(&mut a, Some((switch, json!(false))));
+        assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: OK stores the change");
     }
 }
 

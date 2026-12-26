@@ -36,9 +36,10 @@ use egui::{Response, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::Variation;
 
+use super::form;
 use super::host::{HeldOk, open_held};
+use super::tool_options::{self, KeptSwitch};
 use super::variation::variation_param;
-use super::{form, tool_options};
 use crate::VectorcraftApp;
 
 /// The dialog kind of the freehand tools' Tool Options.
@@ -309,15 +310,16 @@ pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (
     let present: Vec<&'static str> = KEYS.iter().copied().filter(|key| o.get(*key).is_some()).collect();
     let mut values: Map<String, Value> = present.iter().filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
     values.insert("tool".into(), json!(tool));
-    let click_dot = app.session.prefs.paintbrush_click_draws_dot;
-    if tool == "paintbrush" {
-        values.insert(CLICK_DOT.into(), json!(click_dot));
+    let switch = KeptSwitch::of(app, tool);
+    if let Some(switch) = &switch {
+        switch.start(&mut values);
     }
     let fields = form::fields_of(&params(tool, &present), &values);
     let dialog = {
-        let (tool, present) = (tool.to_owned(), present.clone());
+        let (tool, present, switch) = (tool.to_owned(), present.clone(), switch.clone());
         HostedParamDialog::new(ctx, KIND, fields.clone(), move |fields| {
-            ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present)).values(Bind::bound(fields))
+            let current = switch.as_ref().map(|switch| switch.follow(fields)).unwrap_or_default();
+            ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present)).values(Bind::bound(fields)).reset_to(current)
         })
     };
     let tool = tool.to_owned();
@@ -327,8 +329,7 @@ pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (
     let opened = options(&tool, &fields);
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         tool_options::set_changed_options(app, &tool, &opened, options(&tool, &result.fields))?;
-        let on = result.fields.bool(CLICK_DOT).filter(|_| tool == "paintbrush").unwrap_or(click_dot);
-        tool_options::keep_preference(app, "paintbrushClickDrawsDot", click_dot, on)
+        switch.as_ref().map_or(Ok(()), |switch| switch.store(app, &result.fields))
     };
     (dialog, Box::new(ok))
 }

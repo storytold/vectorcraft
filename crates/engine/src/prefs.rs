@@ -78,7 +78,7 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
-    /// Ellipse dialog › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// Ellipse Tool Options › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
     /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
     /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
     /// plain path.
