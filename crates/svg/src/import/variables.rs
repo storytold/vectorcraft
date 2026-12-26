@@ -587,6 +587,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 "initial" if unset != "inherit" => unset.to_string(),
                 // Text import takes one for the inherited size and weight.
                 "initial" if name == "font-size" => css::initial_font_size(),
+                "initial" if name == "font-optical-sizing" => "auto".into(),
                 "initial" if name.starts_with("font-") && name != "font-family" => "normal".into(),
                 "inherit" => "inherit".into(),
                 _ if font.is_some() => {
@@ -984,6 +985,15 @@ mod tests {
         assert!(copied > 0 && copied <= MAX_AT_USES, "{copied}");
         let warnings = resolve_all(&svg).unwrap().warnings;
         assert!(warnings.len() == 1 && warnings[0].len() < 200, "{warnings:?}");
+    }
+
+    /// The initial value of `font-optical-sizing` is `auto`: CSS doesn't read `normal` there.
+    #[test]
+    fn an_initial_optical_sizing_is_auto() {
+        for property in ["font-optical-sizing", "font"] {
+            let out = resolved("font-optical-sizing:none", &format!(r#"<text style="{property}:var(--missing,initial)">H</text>"#));
+            assert!(out.svg.contains("font-optical-sizing:auto") && !out.svg.contains("font-optical-sizing:normal"), "{property}: {}", out.svg);
+        }
     }
 
     #[test]

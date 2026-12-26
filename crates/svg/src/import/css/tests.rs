@@ -391,6 +391,21 @@ fn not_rules_test_only_the_indexed_candidates() {
     });
 }
 
+/// The rules picked that match an element are found while the tests stay in the limit.
+#[test]
+fn matching_rules_are_found_within_a_limit() {
+    let sheet = "#a{x:1}rect{x:2}.b{x:3}rect,.none{x:4}*{x:5}";
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style><rect id="a" class="b"/></svg>"#);
+    with_doc(&svg, |doc, st| {
+        let rect = by_id(doc, "a");
+        let mut steps = 0;
+        // The selectors are numbered 0 to 5, and 4 is `.none`.
+        assert_eq!(st.matching(rect, |_| true, &mut steps, u64::MAX), Some(vec![0, 1, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |i| i != 1, &mut 0, steps), Some(vec![0, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |_| true, &mut 0, steps - 1), None);
+    });
+}
+
 /// The block that the selectors of a rule share is read once however many of them match: for all elements
 /// where its bytes are counted, each match counting all of them, and for each element where the element's
 /// properties and those `:not()` rules set are worked out.
