@@ -20516,7 +20516,17 @@ They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike
 
 Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type. In the
 Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
-On Windows, Copy and Cut put the SVG, PDF, EMF and PNG on the clipboard in that order and the text last, after
+Windows Copy and Cut also offer the entire selection as editable legacy paths under the registered format
+`ADOBE AI3` when it consists of simple opaque paths, compound paths and groups. This works independently
+of the SVG and PDF preferences. A compound path can retain its holes. A live compound shape is excluded,
+even when its members have paint and the shape itself has none.
+If any part of the selection needs text, images, transparency, clipping, live effects, complex paint or
+too much geometry, the extra format is omitted for the entire selection. The same applies to Registration
+paint, process Lab colours and spot names outside Windows-1252 (for example `赤`). A Lab spot with an
+encodable name can keep its identity as a spot. With inner stroke lobe trimming enabled at copy time,
+a stroke that would lose a lobe also rules out this format. A later preference change does not affect
+the pending copy. The stored `copyAicb` and `aicbMode` choices remain unused.
+On Windows, Copy and Cut put SVG, PDF, eligible legacy paths, EMF and PNG on the clipboard in that order and the text last, after
 VectorCraft's own copy and the Craft apps' objects. A program that pastes the first format it knows finds the EMF
 before the bitmap. The EMF writes partly transparent solid fills and strokes opaque and leaves out blending modes and
 opacity masks, which the PNG keeps; fills and strokes at 0% opacity are left out of both. When the EMF can't show the
@@ -20525,7 +20535,8 @@ type, the PNG goes before it. Type written as outlines and patterns written as t
 same, so the EMF stays first. Art wider or taller than 409,600 pt, VectorCraft's own limit, gets no PNG, and the status
 bar says so; its EMF is then offered whether or not it shows the art as it looks.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
-preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default), `image/emf` (where the
+preferences: `image/svg+xml` (`copyAsSvg`), `application/pdf` (`copyAsPdf`, on by default),
+`application/x-vectorcraft-legacy-paths` (eligible paths in the Windows app), `image/emf` (where the
 system clipboard carries enhanced metafiles: the Windows app; after `image/png` when it can't show the art as it
 looks), `image/png` (whatever the preferences, up to the size above; PDF, EMF and PNG need objects with an area) and
 `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it embeds total at most
@@ -20534,7 +20545,7 @@ the list still names it. For a caller with read roots, the list leaves out `imag
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
 feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel documents use unitless lengths.
-Each one but the EMF has a query command:
+Each one except the two Windows formats has a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the size of what the objects draw, brush art and effects included) and
 `clipboard.exportPng {scale?}` (cropped the same way, transparent around the objects). When what the objects draw reaches past

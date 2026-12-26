@@ -303,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard Formats",
             [],
             None,
-            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
+            "{} → {flavours: [mime…]} what Copy offers other apps for the current clipboard, best first, by the Clipboard Handling preferences: image/svg+xml (copyAsSvg), application/pdf (copyAsPdf), application/x-vectorcraft-legacy-paths (Windows app, simple opaque paths and groups only), image/emf (where the system clipboard carries enhanced metafiles: the Windows app; after image/png when the metafile can't show the art as it looks, such as transparent fills, blending modes and opacity masks), image/png (whatever the preferences, for art of at most 409,600 pt a side; PDF, EMF and PNG only for objects with an area), text/plain (a type-only copy's text, else the SVG markup with copyAsSvg when the images it embeds total at most 1 MiB); under read roots, SVG and its markup as text are left out when clipboard.exportSvg would refuse; the app publishes them on Copy and Cut",
             always,
             flavours
         ),
@@ -516,6 +516,25 @@ impl Clipboard {
         Ok(made.files.into_iter().next().map(|(_, bytes)| vectorcraft_metafile::Output { bytes, warnings, changes_look }))
     }
 
+    fn has_legacy_paths(&self) -> bool {
+        self.artboards.is_empty() && vectorcraft_eps::can_copy_legacy_paths(&self.nodes, &self.swatches)
+    }
+
+    /// Path coordinates are already points. Give even a horizontal or vertical
+    /// unpainted path a non-empty artboard without changing its scale.
+    fn legacy_paths(&self) -> Option<Vec<u8>> {
+        if !self.has_legacy_paths() {
+            return None;
+        }
+        let mut b = self.bounds()?;
+        b.x1 = b.x1.max(b.x0 + 1.0);
+        b.y1 = b.y1.max(b.y0 + 1.0);
+        // Use the exact swatches checked above. A new document's default swatch
+        // with the same name must not hide a copied spot ink.
+        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
+        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+    }
+
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
     fn image_bytes(&self) -> usize {
         self.images.values().fold(0usize, |sum, b| sum.saturating_add(b.bytes.len()))
@@ -532,8 +551,10 @@ impl Clipboard {
         }
         let text = (svg && self.image_bytes() <= COPY_TEXT_IMAGE_BYTES) || self.nodes.iter().all(type_only);
         // Art without an area (a lone guide-like line) has no page or picture.
-        let area = self.bounds().is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
-        [(SVG, svg), (PDF, pdf && area), (EMF, emf && area), (PNG, area && self.png_scale().is_some()), (TEXT, text)]
+        let bounds = self.bounds();
+        let area = bounds.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0);
+        let paths = emf && bounds.is_some() && self.has_legacy_paths();
+        [(SVG, svg), (PDF, pdf && area), (AICB, paths), (EMF, emf && area), (PNG, area && self.png_scale().is_some()), (TEXT, text)]
             .into_iter()
             .filter_map(|(m, on)| on.then_some(m))
             .collect()
@@ -545,7 +566,7 @@ impl Clipboard {
     }
 
     /// What Copy offers other apps, best first, with Include SVG Code (`svg`), On Copy: PDF (`pdf`)
-    /// and an enhanced metafile (`emf`, where the system clipboard carries one) as given (see
+    /// and the Windows formats (legacy paths and enhanced metafile, `emf`) as given (see
     /// `clipboard.flavours`). A [`Flavour`] that can't be made (art too large to render) is left
     /// out; the PNG is scaled down to at most [`COPY_PNG_SIDE`] pixels a side, and left out when
     /// even [`MIN_COPY_PNG_SCALE`] can't bring it that small.
@@ -594,6 +615,7 @@ impl Clipboard {
         match mime {
             TEXT => text(self.text().or_else(svg)),
             SVG => text(svg()),
+            AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
             EMF => self.emf().inspect_err(|e| log::warn!("clipboard EMF: {e}")).ok().flatten().map_or_else(MadeFlavour::default, |emf| MadeFlavour {
                 data: Some(emf.bytes),

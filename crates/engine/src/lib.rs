@@ -146,7 +146,8 @@ pub struct Session {
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
     pub(crate) clipboard_copied: bool,
     /// The host's system clipboard carries enhanced metafiles (Windows): Copy offers other apps an
-    /// EMF of the copied objects besides its other formats. Off by default.
+    /// EMF of the copied objects and, for simple paths, the Windows legacy vector format.
+    /// Off by default.
     pub clipboard_metafile: bool,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,

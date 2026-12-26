@@ -651,7 +651,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
     ("copyAsPdf", "On the desktop, Copy and Cut also give other apps a PDF of the art."),
-    ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
+    ("copyAicb", "VectorCraft stores this choice. Windows Copy and Cut offer simple paths independently of it."),
     (
         "aicbMode",
         "Preserve Paths or Preserve Appearance and Overprints for the legacy vector clipboard; VectorCraft stores the choice but does not use it yet.",
