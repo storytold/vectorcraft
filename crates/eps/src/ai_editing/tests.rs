@@ -2338,6 +2338,9 @@ fn a_layer_with_crop_marks_keeps_its_art_and_gets_the_marks() {
             }
         }
         let name = doc.layers[0].name.clone();
+        // Without transparency or an opacity mask, the layer has no state of its own and no masked group.
+        let text = program(&doc);
+        assert!(!text.contains("7 () XW") && !text.contains("VectorCraftLayerMask"), "clipping {clipping}: {text}");
         let back = read_back(&doc);
         assert_eq!(back.layers.len(), 1);
         assert_eq!(back.layers[0].name, name);
@@ -4078,6 +4081,52 @@ fn a_group_of_layers_at_the_top_level_keeps_them_all() {
     back.walk(|n| names.extend(n.name.clone().filter(|_| n.is_layer())));
     assert_eq!(names, ["Layer", "Left", "Right"]);
     same_picture(&back, &doc, "a group of two layers");
+}
+
+/// A group at the top level of a layer and a path that one layer can't stand for is written whole, in a
+/// layer of its own: one that clips, one with a knockout setting, and one whose layer has an opacity or an
+/// opacity mask of its own.
+#[test]
+fn a_group_of_a_layer_and_a_path_keeps_the_settings_of_both() {
+    fn half() -> Node {
+        let left = shapes::rectangle(Rect::new(10.0, 20.0, 50.0, 80.0));
+        Node::path(vectorcraft_doc::NodeId(900), left, Appearance::basic(solid(Color::gray(0.5)), Paint::None, 0.0))
+    }
+    // The group and the layer in it.
+    type Setting = (&'static str, fn(&mut Node, &mut Node));
+    let settings: [Setting; 5] = [
+        ("a clipping group", |g, _| g.kind = NodeKind::Group { children: vec![], clip: true }),
+        ("a knockout group", |g, _| g.knockout = Knockout::On),
+        ("a group whose opacity defines the knockout shape", |g, _| g.knockout_shape = true),
+        ("a layer at 50%", |_, l| l.opacity = 0.5),
+        ("a masked layer", |_, l| l.extras_mut().mask = Some(Box::new(OpacityMask::new(half(), true)))),
+    ];
+    for (what, set) in settings {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut layer = Node::layer(doc.alloc_id(), "Left", LayerColor::Preset(1));
+        let red = square(&mut doc, Rect::new(10.0, 20.0, 90.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+        *layer.children_mut().unwrap() = vec![Arc::new(red)];
+        let blue = see_through(square(&mut doc, Rect::new(70.0, 20.0, 150.0, 80.0), Color::rgb(0.0, 0.0, 1.0)), 0.5, BlendMode::Normal);
+        let mut both = group(&mut doc, vec![], false);
+        set(&mut both, &mut layer);
+        let (opacity, masked) = (layer.opacity, layer.extras().mask.is_some());
+        *both.children_mut().unwrap() = vec![Arc::new(layer), Arc::new(blue)];
+        doc.layers = vec![Arc::new(both)];
+        let back = read_back(&doc);
+        let [outer] = back.layers.as_slice() else { panic!("{what}: {:?}", all_looks(&back)) };
+        assert_eq!(outer.name.as_deref(), Some("Layer"), "{what}");
+        let [read] = outer.children().unwrap().as_slice() else { panic!("{what}: {:?}", all_looks(&back)) };
+        same_picture(&back, &doc, what);
+        let [first, _] = read.children().unwrap().as_slice() else { panic!("{what}: {read:?}") };
+        assert_eq!(first.name.as_deref(), Some("Left"), "{what}");
+        // The art that a layer clips is written cut to it, and the layer as its outline.
+        if doc.layers[0].clips() {
+            continue;
+        }
+        assert_eq!((read.knockout, read.knockout_shape), (doc.layers[0].knockout, doc.layers[0].knockout_shape), "{what}");
+        assert!(first.is_layer(), "{what}: {first:?}");
+        assert_eq!((first.opacity, first.extras().mask.is_some()), (opacity, masked), "{what}");
+    }
 }
 
 /// A layer without an opacity mask, and a sublayer in it, are written without a group around their art.
