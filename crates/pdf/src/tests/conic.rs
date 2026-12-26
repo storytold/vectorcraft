@@ -184,7 +184,7 @@ fn a_conic_of_like_inks_with_smooth_midpoints_is_an_image() {
         [("straight", straight, true, true), ("smooth", smooth.clone(), true, false), ("smooth process swatches", smooth, false, true)]
     {
         let mut d = doc(g, geom);
-        d.swatches.extend(names.map(|name| vectorcraft_doc::Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot }));
+        d.swatches.extend(names.map(|name| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot }));
         let (text, warnings) = uncompressed(&d, &PdfOptions::uncompressed());
         assert_eq!(text.contains("/ShadingType 1"), sweep, "{case}");
         assert_eq!(warnings.iter().any(|w| w.contains("conic gradients") && w.contains("images")), !sweep, "{case}: {warnings:?}");
