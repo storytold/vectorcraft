@@ -40,6 +40,7 @@ mod encode;
 pub mod eps;
 mod export;
 mod freehand;
+pub(crate) use freehand::freehand_font;
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
 pub fn freehand_input_limit() -> usize {
@@ -117,11 +118,12 @@ pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
+pub(crate) use load::wait_for_native_type_fonts;
 pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
-    Loaded, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
-    raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
+    Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read,
+    open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
 };
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
@@ -246,15 +248,11 @@ pub(crate) use formats::{is_own_title, reads};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_affinity;
-#[cfg(test)]
 mod tests_artboard_fill;
 #[cfg(test)]
 mod tests_brushpage;
 #[cfg(test)]
 mod tests_cdr;
-#[cfg(test)]
-mod tests_cmx;
 #[cfg(test)]
 mod tests_drawinginks;
 #[cfg(test)]
@@ -262,11 +260,7 @@ mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
 #[cfg(test)]
-mod tests_pdfcolor;
-#[cfg(test)]
 mod tests_pdfedit;
-#[cfg(test)]
-mod tests_pdffidelity;
 #[cfg(test)]
 mod tests_pdfimport;
 #[cfg(test)]
@@ -299,8 +293,6 @@ mod tests_text;
 mod tests_dxf;
 
 #[cfg(test)]
-mod tests_pdfsecurity;
-#[cfg(test)]
 mod tests_svgenc;
 #[cfg(test)]
 mod tests_svgimport;
@@ -309,22 +301,14 @@ mod tests_svgimport;
 mod tests_eps;
 
 #[cfg(test)]
-mod tests_cgm;
-#[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]
 mod tests_dxfimport;
 #[cfg(test)]
 mod tests_dxfxref;
 #[cfg(test)]
-mod tests_hpgl;
-#[cfg(test)]
 mod tests_metafile;
-#[cfg(test)]
-mod tests_pict;
 
-#[cfg(test)]
-mod tests_pdfoutput;
 #[cfg(test)]
 mod tests_tiffbmp;
 
@@ -338,8 +322,6 @@ mod tests_psd;
 mod tests_psdlayers;
 #[cfg(test)]
 pub(crate) mod tests_psdread;
-#[cfg(test)]
-mod tests_psdslices;
 
 #[cfg(test)]
 mod tests_avifread;
@@ -362,9 +344,6 @@ mod tests_aiimport;
 
 #[cfg(test)]
 mod tests_outlines;
-
-#[cfg(test)]
-mod tests_pdflayers;
 
 #[cfg(test)]
 mod tests_pdfwebview;

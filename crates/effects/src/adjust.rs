@@ -528,6 +528,12 @@ fn color_mask_keys<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
 /// when given, otherwise the symbol's art with the instance's own appearance changes, stained by
 /// the instance's fill ([`vectorcraft_doc::symbol_overrides::instance_art`]).
 pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> Option<Node> {
+    adjust_noting_images(d, n, symbol_art, &mut |_| {})
+}
+
+/// [`adjust_in_document`] that calls `added` with the key of each image it adds to `d`: not with that
+/// of a recolored copy that `d` had already.
+pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Option<Node>, added: &mut dyn FnMut(&str)) -> Option<Node> {
     let art;
     let src = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } if has_adjustment(n) => {
@@ -543,7 +549,6 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
     color_mask_keys(src, &mut masked);
     masked.retain(|k| d.images.contains_key(*k));
     let recolored = RECOLORED.get();
-    let doc = std::ptr::from_ref(d);
     let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
         let source = d.images.get(key)?;
         let from = source.bytes.clone();
@@ -557,12 +562,8 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
         let to = &d
             .images
             .entry(k.clone())
-            .or_insert_with_key(|key| {
-                IMAGE_ADDITIONS.with_borrow_mut(|attempts| {
-                    if let Some(attempt) = attempts.iter_mut().rfind(|attempt| attempt.doc == doc) {
-                        attempt.keys.push(key.clone());
-                    }
-                });
+            .or_insert_with(|| {
+                added(&k);
                 blob
             })
             .bytes;
@@ -572,57 +573,6 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
         Some(k)
     };
     adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
-}
-
-struct AddedImages {
-    doc: *const Document,
-    keys: Vec<String>,
-}
-
-thread_local! {
-    static IMAGE_ADDITIONS: std::cell::RefCell<Vec<AddedImages>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Tracks the new image keys in a blend attempt and passes retained keys to its enclosing attempt.
-pub(crate) struct ImageAdditions;
-
-impl ImageAdditions {
-    /// Tracks inserts into `d`, including those from nested blend attempts that keep their steps.
-    pub(crate) fn start(d: &Document) -> Self {
-        IMAGE_ADDITIONS.with_borrow_mut(|attempts| attempts.push(AddedImages { doc: std::ptr::from_ref(d), keys: Vec::new() }));
-        Self
-    }
-
-    /// Removes the images added by this attempt and releases their cached source bytes.
-    pub(crate) fn discard(self, d: &mut Document) {
-        IMAGE_ADDITIONS.with_borrow_mut(|attempts| {
-            if let Some(attempt) = attempts.last_mut() {
-                for key in attempt.keys.drain(..) {
-                    if let Some(blob) = d.images.remove(&key) {
-                        SHARED.with_borrow_mut(|shared| {
-                            if let Some(shared) = shared {
-                                shared.remove(&Arc::as_ptr(&blob.bytes));
-                            }
-                        });
-                    }
-                }
-            }
-        });
-        drop(self);
-    }
-}
-
-impl Drop for ImageAdditions {
-    fn drop(&mut self) {
-        IMAGE_ADDITIONS.with_borrow_mut(|attempts| {
-            if let Some(attempt) = attempts.pop()
-                && !attempt.keys.is_empty()
-                && let Some(parent) = attempts.iter_mut().rfind(|parent| parent.doc == attempt.doc)
-            {
-                parent.keys.extend(attempt.keys);
-            }
-        });
-    }
 }
 
 /// Maximum number of recent copies cached per embedded image.
@@ -656,6 +606,15 @@ pub(crate) fn sharing_recolored_images<R>(f: impl FnOnce() -> R) -> R {
 /// Finds the newest cached copy of `bytes` with matching adjustments and returns its entry.
 fn shared_copy(bytes: &Arc<Vec<u8>>, map: &ColorMap) -> Option<(ColorMap, Option<String>)> {
     SHARED.with_borrow(|shared| shared.as_ref()?.get(&Arc::as_ptr(bytes))?.1.iter().rev().find(|(with, _)| with == map).cloned())
+}
+
+/// Drops the cached copies of the image in `bytes`, which releases its bytes.
+pub(crate) fn forget_shared_copies(bytes: &Arc<Vec<u8>>) {
+    SHARED.with_borrow_mut(|shared| {
+        if let Some(shared) = shared {
+            shared.remove(&Arc::as_ptr(bytes));
+        }
+    });
 }
 
 /// Caches the copy of `bytes` made with `map`, evicting the oldest entry when the cache is full for this image.

@@ -1065,6 +1065,21 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
+    /// Drop a port frame that is back on the page's axes, within rounding, while the bounding box is square to the
+    /// page: the node has the same ports without it, so a transform and its inverse leave the node as it was. A frame
+    /// under a turned box stays. Call it once the box angle is final, since a node without a frame takes its ports from
+    /// its box.
+    pub fn drop_plain_port_frame(&mut self) {
+        const ROUNDING: f64 = 1e-12;
+        if self.bbox_angle != 0.0 || self.extras().port_segment_delta.is_some() {
+            return;
+        }
+        let Some(frame) = self.extras().port_frame else { return };
+        if frame.as_coeffs().into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(is, plain)| (is - plain).abs() <= ROUNDING) {
+            self.extras_mut().port_frame = None;
+        }
+    }
+
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
     /// The source keys go first: they hold the source keys of the blends inside the live keys, which
     /// then take the transformed ones from `placed`.
@@ -1098,7 +1113,7 @@ impl Node {
     /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
     fn scale_strokes_and_effects(&mut self, a: Affine, sc: &Scaling) {
         let Some(k) = sc.stroke_factor(a) else { return };
-        if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
+        if matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a, sc.repeater_extent)) {
             return;
         }
         self.appearance.scale_strokes(k);
@@ -1116,7 +1131,7 @@ impl Node {
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
         #[cfg(test)]
         super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
-        let whole = Scaling { repeater_extent: false, ..*sc };
+        let whole = sc.with_repeaters_whole();
         let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
         self.transform_extras(a, sc);

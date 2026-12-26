@@ -1865,6 +1865,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
                 view,
                 opts: opts.clone(),
                 scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
+                fonts: vectorcraft_text::FontWait::current(),
                 effects: effects.clone(),
                 may_copy,
                 may_keep: true,

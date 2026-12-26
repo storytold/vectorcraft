@@ -776,7 +776,10 @@ impl Component for TypeEditor<'_> {
 /// Shows the editor part over the Type tool's caret while the tool edits text, before the tool host; returns the part's
 /// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition. The part is shown at
 /// the caret's rect and takes no room in the canvas's flow, as the canvas's other overlays are.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::Id> {
+///
+/// The keys of a pass go to what had the focus as it began. An edit that a script's run left starts without a press, so
+/// the text typed in its first pass is typed here when the canvas `canvas` had the keys ([`type_first_text`]).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<egui::Id>) -> Option<egui::Id> {
     if !app.session.tool_wants_text() || app.viewport_hidden(ui.ctx()) {
         return None;
     }
@@ -789,9 +792,32 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {
-        focus::request(ui.ctx(), FocusTarget::Id(out.response.id));
+        let left = app.session.script_left_text() && !app.dialog_has_keys() && canvas.is_some_and(|id| crate::canvas::canvas_has_keys(app, id));
+        if focus::request(ui.ctx(), FocusTarget::Id(out.response.id)) && left {
+            type_first_text(app, ui.ctx(), view);
+        }
     }
     Some(out.response.id)
+}
+
+/// Types the text of the pass's events in the edited text, and deletes there with Backspace and Delete, in the order they
+/// came. The keys run no command ([`crate::caches::CanvasCache::typed_first_text`]).
+fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
+    use egui::Event;
+    for event in ctx.input(|i| i.events.clone()) {
+        match event {
+            Event::Text(text) => {
+                app.canvas.typed_first_text = true;
+                let r = app.session.tool_typed_text(&text, view);
+                crate::canvas::apply_requests(app, r);
+            }
+            Event::Key { key: key @ (egui::Key::Backspace | egui::Key::Delete), pressed: true, modifiers, .. } if modifiers.is_none() => {
+                app.canvas.typed_first_text = true;
+                text_key(app, if key == egui::Key::Delete { ToolKey::Delete } else { ToolKey::Backspace }, Mods::default());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What [`keep_keys`] keeps between passes of the keys' way out of the edit.

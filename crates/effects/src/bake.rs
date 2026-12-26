@@ -6,7 +6,7 @@
 //! outlines, [`reshape`]) — is evaluated exactly like the renderer does, and so are the own fills,
 //! strokes and geometry effects of groups and layers ([`evaluate_container`]). Raster effects
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
-//! Colour adjustments recolour the objects ([`adjust_in_document`]; recoloured embedded images
+//! Colour adjustments recolour the objects ([`crate::adjust_in_document`]; recoloured embedded images
 //! become images of their own). A blend with a key that baking changes is evaluated into its steps
 //! before the keys are baked, since the canvas applies the effects to each step ([`bake_blend_steps`]).
 //!
@@ -43,8 +43,8 @@ use crate::reshape::{
 };
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
-    GeomContext, adjust_in_document, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry,
-    has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
+    GeomContext, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry, has_instance_row_raster,
+    has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
 };
 
 pub(crate) fn item_effects(item: &AppearanceItem) -> &[vectorcraft_doc::Effect] {
@@ -853,7 +853,7 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool, adjus
             BLEND_STEPS_LOST.with_borrow_mut(|lost| lost.add(id));
         }
     };
-    let images = crate::adjust::ImageAdditions::start(d);
+    let images = copies::ImageAdditions::start(d);
     let mut too_deep = false;
     let inside = IN_REPEATER.get();
     let mut bake = |room: Option<usize>| {
@@ -1645,7 +1645,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // Colour adjustments: the object recoloured (inside it too), then baked as it is. A symbol
     // instance is a plain group of its art then, copied by its Transform effects.
     if has_adjustment(n)
-        && let Some(m) = adjust_in_document(d, n, None)
+        && let Some(m) = copies::adjusted(d, n)
     {
         if blend_steps_refused {
             // The adjusted keys are baked one by one.
@@ -2273,7 +2273,7 @@ fn transform_moves(fx: &[&Effect]) -> Option<Vec<serde_json::Value>> {
 
 /// Type `n` in each place that Transform effects that only move ([`transform_moves`]) copy its
 /// glyph outlines to: `n` moved there, the original's place first, with the copies there is room for
-/// ([`vectorcraft_doc::live::copies_fit`]), each of the anchors of `n`'s frame or path. `None` for
+/// ([`vectorcraft_doc::live::EffectCopies`]), each of the anchors of `n`'s frame or path. `None` for
 /// other objects; for type that is hidden, in perspective, has effects, transparency, an opacity
 /// mask or fills and strokes of its own (beyond its characters'), has characters painted with a
 /// gradient or pattern, underlined or struck through, has character strokes and is scaled or sheared, holds inline
@@ -2318,11 +2318,12 @@ fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
         return None;
     }
     let held = vectorcraft_doc::live::own_anchors(n);
+    let mut taken = vectorcraft_doc::live::EffectCopies::default();
     Some(
         offsets
             .into_iter()
             .enumerate()
-            .take_while(|(copies, _)| *copies == 0 || vectorcraft_doc::live::copies_fit(held.saturating_mul(*copies)))
+            .take_while(|(copies, _)| *copies == 0 || taken.take(held))
             .map(|(_, o)| {
                 let mut c = n.clone();
                 c.transform(Affine::translate(o), false);

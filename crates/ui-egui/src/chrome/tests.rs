@@ -5156,6 +5156,25 @@ fn the_style_popover_gives_focus_back_and_closes_with_its_controls() {
     assert!(style_popovers(&bar).is_empty(), "the popover stays closed until a click opens it");
 }
 
+/// A bar too narrow for the Style controls leaves them out and closes their popover, which stays closed once the bar
+/// has room for them again.
+#[test]
+fn the_style_popover_closes_when_a_narrow_bar_leaves_its_controls_out() {
+    let mut bar = style_bar();
+    let hidden = control_bar_widths(&mut bar, &["Style:"]).iter().position(|shown| !shown[0]).expect("some width leaves the Style: link out");
+    let (wide, narrow) = (egui::vec2(2400.0, 900.0), egui::vec2(2400.0 - 10.0 * hidden as f32, 900.0));
+    bar.room(wide).settle();
+    let link = caption(&bar, "Style:").expect("the Style: link");
+    bar.click_on(&link).settle();
+    assert_eq!(style_popovers(&bar).len(), 1, "the link opens the popover");
+    bar.room(narrow).settle();
+    bar.advance(1.0).settle();
+    assert!(caption(&bar, "Style:").is_none() && style_popovers(&bar).is_empty(), "the narrow bar leaves the Style controls out");
+    bar.room(wide).settle();
+    assert!(caption(&bar, "Style:").is_some(), "the wide bar shows the Style controls");
+    assert!(style_popovers(&bar).is_empty(), "the popover stays closed until a click opens it");
+}
+
 #[test]
 fn both_style_controls_announce_the_same_open_state() {
     let mut bar = style_bar();

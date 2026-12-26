@@ -1790,6 +1790,85 @@ fn a_transform_after_a_fills_or_strokes_own_rasterize_moves_its_image() {
     }
 }
 
+/// A stroke's own Feather, Inner Glow and Rasterize with Create Clipping Mask cut to the outline of
+/// the stroke when a Transform effect moves it, in the stroke's list or the object's: the canvas draws
+/// what it does without the Transform effect, moved.
+#[test]
+fn a_moved_strokes_own_effects_cut_to_the_outline_of_the_stroke() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let raster = ("rasterize", hard(json!({"background": "transparent"})));
+    let glow = json!({"color": "#0000ff", "mode": "normal", "opacity": 100, "blur": 1, "source": "center"});
+    let cases = [
+        vec![("rasterize", hard(json!({"background": "transparent", "clippingMask": true})))],
+        vec![raster.clone(), ("stylize.feather", json!({"radius": 1}))],
+        vec![raster, ("stylize.innerGlow", glow)],
+    ];
+    let transform = ("distort.transform", json!({"moveH": 6}));
+    for fx in cases {
+        let what = fx.last().map(|(id, _)| *id);
+        let want = Renderer::new().render(&on_item(stroked(&fx), &[]), 400, 400, Affine::scale(10.0) * Affine::translate((6.0, 0.0)), &opts);
+        // On the left side of the rectangle, outside its path: half of the stroke lies there.
+        assert!(pixel(&want, 155, 180)[3] > 0, "{what:?}");
+        let listed: Vec<_> = fx.iter().cloned().chain([transform.clone()]).collect();
+        for (whose, d) in [("its own", on_item(stroked(&listed), &[])), ("the object's", on_item(stroked(&fx), std::slice::from_ref(&transform)))] {
+            let drawn = draw(&d, 10.0, 400);
+            let off = drawn.pixels.iter().zip(&want.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+            assert_eq!(off, 0, "{what:?}, {whose}");
+        }
+    }
+}
+
+/// The bounds kept for a path with a brushed stroke follow the brush art: a symbol in the brush that
+/// grows is in the image that the path's or the stroke's Rasterize effect makes in the next frame. A
+/// frame with nothing changed measures nothing.
+#[test]
+fn kept_bounds_of_a_brushed_path_follow_a_symbol_in_its_brush() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let square = |d: &mut Document, half: f64| {
+        let art = shapes::rectangle(craft_geom::Rect::new(-half, -half, half, half));
+        Arc::new(Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let raster = || Effect { id: "rasterize".into(), params: hard(json!({"background": "transparent"})), visible: true };
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+    for (own, on_object) in [(vec![raster()], vec![moved]), (vec![], vec![raster()])] {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        let small = square(&mut d, 2.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: small });
+        let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+        let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind }]);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some("Stamps".into());
+        st.effects = own;
+        let mut n = Node::path(d.alloc_id(), shapes::line((30.0, 50.0).into(), (50.0, 50.0).into()), ap);
+        n.appearance.effects = on_object.clone();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let mut measured = vec![];
+        let mut frame = |d: &Document| {
+            let drawn = renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
+            measured.push(renderer.brushes.measured);
+            drawn
+        };
+        frame(&d);
+        frame(&d);
+        d.symbols[0].art = square(&mut d, 35.0);
+        let warm = frame(&d);
+        let what = &on_object[0].id;
+        assert_eq!(measured, [1, 1, 2], "{what}");
+        // The line's brush art reaches 24 pt from it at most without the symbol.
+        assert!(pixel(&warm, 45, 20)[3] > 200, "{what}");
+        assert!(warm.pixels == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}");
+    }
+}
+
 /// Rasterize listed after the Transform effect of a fill makes its image of the turned fill, on a grid
 /// that is not turned: the canvas draws what the fill of a turned path does.
 #[test]

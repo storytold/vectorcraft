@@ -1,4 +1,8 @@
 use vectorcraft_engine_test_support::{clip, history, menucmds, not_a_number, not_a_switch, not_refused, select_with_a_step_to_redo};
+pub(crate) use vectorcraft_engine_test_support::{
+    in_own_process,
+    tagged_ink::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display},
+};
 
 pub(super) mod adjust;
 mod appearance;

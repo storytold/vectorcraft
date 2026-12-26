@@ -945,7 +945,9 @@ Rotate (Classic) and the other 3D effects take no map. The command is `threeD.ma
 - **Surface**: the first, previous, next and last buttons and a number field pick the surface, with the count beside
   them. A light gray mark shows that the surface faces the viewer and a dark gray mark that it is hidden. With Preview
   on, the surface is outlined in red on the artboard.
-- **Symbol**: None or one of the document's symbols. Each surface keeps one symbol.
+- **Symbol**: None or one of the document's symbols. Each surface keeps one symbol. While the document has no symbols,
+  a line under the list says to add artwork to the Symbols panel. A surface that can take no map because the object
+  has reached its limit shows None without the line.
 - The surface is shown laid out flat with the box of the mapped art on it. A drag inside the box moves the art, a
   drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. The box
   follows the pointer until the button is released. Escape while the button is held ends the drag and puts the map
