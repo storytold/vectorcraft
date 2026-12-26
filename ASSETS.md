@@ -289,6 +289,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-basic-shape.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Basic Shape (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-batch-trace-folder.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Document Tools › Batch Trace Folder, on a custom toolbar |
 | `assets/icons/dc-batch.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Batch… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-blank.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Action Studio row spacer, keeps row labels aligned with the lock and group icons |
 | `assets/icons/dc-blend-options.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Blend Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-blend.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-blend-align-page.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | |
@@ -742,6 +743,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-link-in-folder.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show in Folder, for links (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-list-to-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Bullets and Numbering › Convert to Text, on a custom toolbar |
 | `assets/icons/dc-list-view.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-action-studio.svg` | Auriga | Drawn for the Action Studio panel, supplied with the feature request (storytold/vectorcraft#13031) | MIT OR Apache-2.0 | The Action Studio panel's icon |
 | `assets/icons/dc-live-bucket.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-live-bucket-classic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Live Paint Bucket tool's 0.24 icon, shown by Tool Icons › Classic |
 | `assets/icons/dc-live-paint-expand.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Live Paint › Expand, on a custom toolbar |

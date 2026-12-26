@@ -1,0 +1,636 @@
+//! Action Studio: the active document's list of commands recorded as they run, shown by the
+//! Action Studio panel ([`vectorcraft_doc::ActionStudio`]). The list lives with the session, is
+//! not an undo step, and is not saved with the document. These commands are not journaled: an
+//! action or a replay naming entries by id would name another document's list.
+
+use serde_json::{Value, json};
+use vectorcraft_doc::Lock;
+
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
+
+/// Register the Action Studio commands.
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            query "actionStudio.list",
+            "Action Studio List",
+            [],
+            None,
+            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
+            has_doc,
+            list
+        ),
+        cmd!(
+            query "actionStudio.rename",
+            "Rename Action Studio Entry",
+            [],
+            None,
+            "{id: an entry's or a group's id, name: string (not empty after spaces at the ends are removed)} rename the entry or group in the Action Studio list. An unknown id or an empty name is an error and changes nothing → {id, name}",
+            has_doc,
+            rename
+        ),
+        cmd!(
+            query "actionStudio.setLock",
+            "Set Action Studio Lock",
+            [],
+            None,
+            "{id: an entry's or a group's id, lock: none|history|full} set the item's lock: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing and manual changes. An unknown id or lock is an error → {id, lock}",
+            has_doc,
+            set_lock
+        ),
+        cmd!(
+            query "actionStudio.setPauseType",
+            "Pause Recording a Command Type",
+            [],
+            None,
+            "{id: an entry's id, paused?: bool (default true)} tick or untick the entry's field that pauses recording commands of its type: while any entry of a type is ticked, new commands of that type are not recorded. An unknown id is an error → {id, paused}",
+            has_doc,
+            set_pause_type
+        ),
+        cmd!(
+            query "actionStudio.clearPauseTypes",
+            "Resume Recording All Command Types",
+            [],
+            None,
+            "{} untick every entry's pause-recording field, so every command type is recorded again → {cleared: true}",
+            has_doc,
+            clear_pause_types
+        ),
+        cmd!(
+            query "actionStudio.delete",
+            "Delete Action Studio Entry",
+            [],
+            None,
+            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded. An unknown id is an error → {deleted: whether the item went}",
+            has_doc,
+            delete
+        ),
+        cmd!(
+            query "actionStudio.clear",
+            "Clear Action Studio List",
+            [],
+            None,
+            "{} clear the Action Studio list, keeping only locked entries and groups → {cleared: true}",
+            has_doc,
+            clear
+        ),
+        cmd!(
+            query "actionStudio.move",
+            "Move Action Studio Entry",
+            [],
+            None,
+            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group; a group left with fewer than two entries is disbanded; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
+            has_doc,
+            move_item
+        ),
+        cmd!(
+            query "actionStudio.group",
+            "Group Action Studio Entries",
+            [],
+            None,
+            "{id: an entry's id, target: an entry's id} drop the entry on the target entry: the pair becomes a group (or the entry joins the target's group). Locked entries neither move nor are grouped onto. An unknown id is an error → {group: the group's id, or null when they could not be grouped}",
+            has_doc,
+            group
+        ),
+        cmd!(
+            query "actionStudio.setCollapsed",
+            "Collapse Action Studio Group",
+            [],
+            None,
+            "{id: a group's id, collapsed?: bool (default true)} collapse or expand the group in the Action Studio list. An unknown id is an error → {id, collapsed}",
+            has_doc,
+            set_collapsed
+        ),
+        cmd!(
+            query "actionStudio.play",
+            "Play Action Studio Entry",
+            [],
+            None,
+            "{id: an entry's or a group's id} play the entry (its one command) or the group (its entries in order) as one batch: one undo step, as the Actions panel plays an action. An unknown id, or one with nothing to play, is an error → the batch's result",
+            has_doc,
+            play
+        ),
+        cmd!(
+            query "actionStudio.steps",
+            "Action Studio Steps",
+            [],
+            None,
+            "{id: an entry's or a group's id} the steps the item plays, in order (what saving it as an action records): [{command, params}], with the item's name → {name, steps}",
+            has_doc,
+            steps
+        ),
+        cmd!(
+            query "actionStudio.setRecording",
+            "Pause Action Studio Recording",
+            [],
+            None,
+            "{paused?: bool (default true)} pause or resume recording commands into the Action Studio list → {recordingPaused}",
+            has_doc,
+            set_recording
+        ),
+        cmd!(
+            query "actionStudio.setLimit",
+            "Set Action Studio History Limit",
+            [],
+            None,
+            "{limit: a count of entries (0..=100000; 0 keeps none)} set the history limit: at most this many entries are kept, the oldest removable ones going first; locked entries stay. A negative, out-of-range or non-numeric limit is an error → {limit}",
+            has_doc,
+            set_limit
+        ),
+        cmd!(
+            query "actionStudio.setHotkey",
+            "Set Action Studio Function Key",
+            [],
+            None,
+            "{id: an entry's or a group's id, hotkey?: a function key in F9..=F12 (empty or omitted clears it)} assign the key that plays the entry or group. An unknown id is an error → {id, hotkey}",
+            has_doc,
+            set_hotkey
+        ),
+        cmd!(
+            query "actionStudio.setParams",
+            "Set Action Studio Entry Params",
+            [],
+            None,
+            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry (or one in a locked group) is an error → {id}",
+            has_doc,
+            set_params
+        ),
+    ]
+}
+
+fn live<'a>(s: &'a mut Session, _cmd: &str) -> Result<&'a mut vectorcraft_doc::ActionStudio> {
+    Ok(std::sync::Arc::make_mut(&mut s.doc_mut()?.action_studio))
+}
+
+fn lock_param(p: &Value, cmd: &str) -> Result<Lock> {
+    match text_param(p, "lock", cmd)? {
+        Some("none") => Ok(Lock::None),
+        Some("history") => Ok(Lock::History),
+        Some("full") => Ok(Lock::Full),
+        _ => Err(bad(cmd, "`lock` must be none, history or full")),
+    }
+}
+
+fn lock_name(lock: Lock) -> &'static str {
+    match lock {
+        Lock::None => "none",
+        Lock::History => "history",
+        Lock::Full => "full",
+    }
+}
+
+fn list(s: &mut Session, _p: &Value) -> Result<Value> {
+    let live = &s.doc()?.action_studio;
+    Ok(json!({ "actionStudio": serde_json::to_value(live).unwrap_or(Value::Null) }))
+}
+
+fn rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.rename";
+    let id = u64_req(p, "id", C)?;
+    let name = text_param(p, "name", C)?.unwrap_or_default();
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err(bad(C, "`name` must not be empty"));
+    }
+    if !live(s, C)?.rename(id, name.clone()) {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    }
+    Ok(json!({ "id": id, "name": name }))
+}
+
+fn set_lock(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setLock";
+    let id = u64_req(p, "id", C)?;
+    let lock = lock_param(p, C)?;
+    if !live(s, C)?.set_lock(id, lock) {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    }
+    Ok(json!({ "id": id, "lock": lock_name(lock) }))
+}
+
+fn set_pause_type(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setPauseType";
+    let id = u64_req(p, "id", C)?;
+    let paused = switch_or(p, "paused", true, C)?;
+    if !live(s, C)?.set_pause_type(id, paused) {
+        return Err(bad(C, format!("no Action Studio entry {id}")));
+    }
+    Ok(json!({ "id": id, "paused": paused }))
+}
+
+fn clear_pause_types(s: &mut Session, _p: &Value) -> Result<Value> {
+    live(s, "actionStudio.clearPauseTypes")?.clear_pause_types();
+    Ok(json!({ "cleared": true }))
+}
+
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.delete";
+    let id = u64_req(p, "id", C)?;
+    let live = live(s, C)?;
+    if live.find_entry(id).is_none() && live.find_group(id).is_none() {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    }
+    Ok(json!({ "deleted": live.delete(id) }))
+}
+
+fn clear(s: &mut Session, _p: &Value) -> Result<Value> {
+    live(s, "actionStudio.clear")?.clear();
+    Ok(json!({ "cleared": true }))
+}
+
+fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.move";
+    let id = u64_req(p, "id", C)?;
+    let parent = match p.get("parent") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`parent` must be a group id"))?),
+    };
+    let index = p.get("index").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`index` must be a count"))?;
+    let live = live(s, C)?;
+    if live.find_entry(id).is_none() && live.find_group(id).is_none() {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    }
+    Ok(json!({ "moved": live.move_to(id, parent, index) }))
+}
+
+fn group(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.group";
+    let id = u64_req(p, "id", C)?;
+    let target = u64_req(p, "target", C)?;
+    let live = live(s, C)?;
+    if live.find_entry(id).is_none() || live.find_entry(target).is_none() {
+        return Err(bad(C, format!("no Action Studio entry {id} or {target}")));
+    }
+    Ok(json!({ "group": live.group_onto(id, target) }))
+}
+
+fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setCollapsed";
+    let id = u64_req(p, "id", C)?;
+    let collapsed = switch_or(p, "collapsed", true, C)?;
+    if !live(s, C)?.set_collapsed(id, collapsed) {
+        return Err(bad(C, format!("no Action Studio group {id}")));
+    }
+    Ok(json!({ "id": id, "collapsed": collapsed }))
+}
+
+/// Step-level flags the batch runner reads beside `command`/`params`, kept when a
+/// recorded step flattens so playback treats it as the recorded run did.
+const STEP_FLAGS: [&str; 3] = ["standalonePaints", crate::cmd::fileio::RESTORED_SELECTION, crate::cmd::fileio::KEEP_NEW_ART_PAINTS];
+
+/// What a recorded `command.batch` carries into the steps it flattens into. Restrictions
+/// combine with each nested batch's own as the runner combines them: file access ANDs (an
+/// outer `false` confines every step), save-path requirements OR. The artboard is the
+/// outermost batch's: an inner batch never ran, its steps ran under the outer one.
+#[derive(Clone, Copy)]
+struct Carry {
+    file_access: bool,
+    require_save_path: bool,
+    artboard: Option<u64>,
+}
+
+/// Convert a pure-rotation `object.transform` parameter object into `object.rotate`'s params
+/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids` or
+/// `anchors: true` unchanged.
+pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f64; 2]>) -> Option<Value> {
+    if params.get("ids").is_some_and(|v| !v.is_null()) || params.get("anchors").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let coeffs: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(Value::as_f64).collect();
+    let [a, b, c, d, e, f] = coeffs[..] else { return None };
+    let (angle, _) = crate::cmd::object::rotation_from_matrix(craft_geom::Affine::new([a, b, c, d, e, f]))?;
+    let mut out = serde_json::Map::new();
+    out.insert("angle".to_string(), serde_json::json!(angle));
+    if let Some([rx, ry]) = origin_rel
+        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+    {
+        out.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+    }
+    if let Some(src) = params.as_object() {
+        for key in crate::cmd::object::ROTATE_TRANSFORM_SWITCHES {
+            if let Some(v) = src.get(key) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    Some(Value::Object(out))
+}
+
+/// Effect commands whose explicit `ids`/`id` target the recorded object at its old artboard
+/// position; Action Studio playback strips those targets so the effect applies to the current
+/// selection instead.
+pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
+    ["effect.apply", "appearance.addEffect", "effect.setParams", "effect.remove", "effect.move", "effect.duplicate", "svgFilter.apply"];
+
+/// Convert an effect step's artboard-space `params.origin: [x, y]` into `params.originRel`
+/// normalized to the target object's oriented bounding box.
+pub(crate) fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Value> {
+    let origin = params.get("params")?.get("origin")?.as_array()?;
+    if origin.len() != 2 {
+        return None;
+    }
+    let (ox, oy) = (origin[0].as_f64()?, origin[1].as_f64()?);
+    if !ox.is_finite() || !oy.is_finite() {
+        return None;
+    }
+    let ids: Vec<vectorcraft_doc::NodeId> = if let Some(arr) = params.get("ids").and_then(Value::as_array) {
+        arr.iter().filter_map(Value::as_u64).map(vectorcraft_doc::NodeId).collect()
+    } else if let Some(id) = params.get("id").and_then(Value::as_u64) {
+        vec![vectorcraft_doc::NodeId(id)]
+    } else {
+        s.active()?.selection.objects.clone()
+    };
+    let b = s.transform_box(&ids)?;
+    let local_o = b.to_local(craft_geom::Point::new(ox, oy));
+    let local_c = b.rect.center();
+    let (w, h) = (b.rect.width(), b.rect.height());
+    let rx = if w.abs() > 1e-9 { (local_o.x - local_c.x) / w } else { 0.0 };
+    let ry = if h.abs() > 1e-9 { (local_o.y - local_c.y) / h } else { 0.0 };
+    if !rx.is_finite() || !ry.is_finite() {
+        return None;
+    }
+    let mut out = params.clone();
+    if let Some(inner) = out.get_mut("params").and_then(Value::as_object_mut) {
+        inner.remove("origin");
+        inner.insert("originRel".to_string(), json!([rx, ry]));
+    }
+    Some(out)
+}
+
+/// Resolve an effect step's `params.originRel` back to `params.origin` relative to the currently
+/// selected object's oriented bounding box. Always drops any stale absolute `origin` / `originRel`.
+pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
+    let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) else { return };
+    inner.remove("origin");
+    let Some((rx, ry)) = inner.remove("originRel").and_then(|v| {
+        let a = v.as_array()?;
+        if a.len() == 2 { Some((a[0].as_f64()?, a[1].as_f64()?)) } else { None }
+    }) else {
+        return;
+    };
+    let Some(ids) = s.active().map(|st| &st.selection.objects).filter(|ids| !ids.is_empty()) else { return };
+    let Some(b) = s.transform_box(ids) else { return };
+    let local_c = b.rect.center();
+    let p = b.to_doc() * craft_geom::Point::new(local_c.x + rx * b.rect.width(), local_c.y + ry * b.rect.height());
+    if p.x.is_finite() && p.y.is_finite() {
+        inner.insert("origin".to_string(), json!([p.x, p.y]));
+    }
+}
+
+/// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
+/// or `object.transform` step against the current selection's oriented bounding box. Always drops
+/// any stale absolute `origin` / `originRel`.
+pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
+    let Some(obj) = params.as_object_mut() else { return };
+    obj.remove("origin");
+    let Some((rx, ry)) = obj.remove("originRel").and_then(|v| {
+        let a = v.as_array()?;
+        if a.len() == 2 { Some((a[0].as_f64()?, a[1].as_f64()?)) } else { None }
+    }) else {
+        return;
+    };
+    let Some(ids) = s.active().map(|st| st.selection.objects.clone()).filter(|ids| !ids.is_empty()) else { return };
+    let Some(origin) = crate::cmd::object::resolve_relative_pivot(s, &ids, craft_geom::Point::new(rx, ry)) else { return };
+    if command == "object.transform" {
+        let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
+        if coeffs.len() != 6 {
+            return;
+        }
+        let (Some(a), Some(b), Some(c), Some(d)) = (coeffs[0].as_f64(), coeffs[1].as_f64(), coeffs[2].as_f64(), coeffs[3].as_f64()) else {
+            return;
+        };
+        let e = origin.x - (a * origin.x + c * origin.y);
+        let f = origin.y - (b * origin.x + d * origin.y);
+        if e.is_finite() && f.is_finite() {
+            obj.insert("matrix".to_string(), json!([a, b, c, d, e, f]));
+        }
+    } else if origin.x.is_finite() && origin.y.is_finite() {
+        obj.insert("origin".to_string(), json!([origin.x, origin.y]));
+    }
+}
+
+/// Expand `steps` into flat batch steps: a recorded `command.batch` entry cannot nest
+/// inside the playback batch, so its own steps take its place. The recorded params are
+/// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
+/// resolves the recorded batch's artboard into each step's own parameter, as the batch
+/// runner would resolve its outer artboard at playback.
+fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
+    fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<Value>) {
+        let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
+        if command != "command.batch" {
+            let mut command = command;
+            let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+            crate::command_sets::strip_replay_only(&command, &mut params);
+            // Played rotations, scales, reflections and shears act about the target's own pivot
+            // rather than the recorded artboard-space origin or baked matrix translation.
+            if matches!(command.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.remove("origin");
+                obj.remove("ids");
+            } else if command == "object.transform"
+                && let Some(rotated) = rotate_params_from_transform(&params, None)
+            {
+                command = "object.rotate".to_string();
+                params = rotated;
+            } else if command.starts_with("object.") {
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("ids");
+                }
+            } else if EFFECT_TARGET_COMMANDS.contains(&command.as_str()) {
+                // Played effects target the current selection and resolve `originRel` right when
+                // the step runs, so earlier steps (move/scale) are reflected in the target bounds.
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("ids");
+                    if !(matches!(command.as_str(), "effect.apply" | "appearance.addEffect")
+                        && obj.get("effect").is_none()
+                        && obj.get("id").is_some_and(Value::is_string))
+                    {
+                        obj.remove("id");
+                    }
+                }
+                if let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) {
+                    inner.remove("origin");
+                }
+            }
+            let mut flat = json!({ "command": command, "params": params });
+            for key in STEP_FLAGS {
+                if let Some(v) = step.get(key).filter(|v| !v.is_null()) {
+                    flat[key] = v.clone();
+                }
+            }
+            if !(step_bool(&step, "fileAccess", true) && carry.file_access) {
+                flat["fileAccess"] = Value::Bool(false);
+            }
+            if step_bool(&step, "requireSavePath", false) || carry.require_save_path {
+                flat["requireSavePath"] = Value::Bool(true);
+            }
+            if let Some(artboard) = carry.artboard
+                && let Some(params) = flat.get_mut("params")
+            {
+                resolve_artboard(s, &command, params, artboard);
+            }
+            out.push(flat);
+            return;
+        }
+        let params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+        let next = Carry {
+            file_access: carry.file_access && batch_bool(&params, "fileAccess", true),
+            require_save_path: carry.require_save_path || batch_bool(&params, "requireSavePath", false),
+            artboard: carry.artboard.or_else(|| params.get("artboard").and_then(Value::as_u64)),
+        };
+        if let Some(inner) = params.get("commands").and_then(Value::as_array) {
+            for step in inner {
+                expand(s, step.clone(), &next, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let carry = Carry { file_access: true, require_save_path: false, artboard: None };
+    for (command, params) in steps {
+        expand(s, json!({ "command": command, "params": params }), &carry, &mut out);
+    }
+    out
+}
+
+/// A step's own `key` switch (`default` when absent or null, as the runner reads it).
+fn step_bool(step: &Value, key: &str, default: bool) -> bool {
+    step.get(key).filter(|v| !v.is_null()).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// A recorded batch's own `key` switch from its params (`default` when absent or null).
+fn batch_bool(params: &Value, key: &str, default: bool) -> bool {
+    params.get(key).filter(|v| !v.is_null()).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// Resolve a recorded batch's artboard into a step's own parameter, as the batch runner
+/// resolves its outer artboard: the commands that act on the active artboard name it,
+/// Fit to Artwork Bounds and Fit to Selected Art name it as `index`, clamped to the
+/// document; explicit targets, artboard lists and Artboard-tool picks stay the runner's.
+fn resolve_artboard(s: &Session, command: &str, params: &mut Value, artboard: u64) {
+    use crate::command_sets::{FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD};
+    let key = if ON_ACTIVE_ARTBOARD.contains(&command) {
+        "artboard"
+    } else if FIT_ACTIVE_ARTBOARD.contains(&command) {
+        "index"
+    } else {
+        return;
+    };
+    let Some(obj) = params.as_object_mut() else { return };
+    if obj.contains_key(key) {
+        return;
+    }
+    if command == "artboard.fitToArt" && obj.contains_key("indices") {
+        return;
+    }
+    if command.starts_with("edit.pasteIn") {
+        if obj.contains_key("artboards") {
+            return;
+        }
+        if obj.get("artboard").is_none() && !super::edit::artboard_tool_picks(s).is_empty() {
+            return;
+        }
+    }
+    if command == "artboard.fitToArt" && !super::edit::artboard_tool_picks(s).is_empty() {
+        return;
+    }
+    let Some(last) = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1)) else { return };
+    obj.insert(key.into(), json!(usize::try_from(artboard).map_or(last, |a| a.min(last))));
+}
+
+fn play(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.play";
+    if s.batch_stash.is_some() {
+        return Err(bad(C, "cannot run actionStudio.play inside command.batch"));
+    }
+    let id = u64_req(p, "id", C)?;
+    let live = &s.doc()?.action_studio;
+    let (name, steps) = if let Some(entry) = live.find_entry(id) {
+        (entry.name.clone(), live.steps(id))
+    } else if let Some(group) = live.find_group(id) {
+        (group.name.clone(), live.steps(id))
+    } else {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    };
+    let commands = flattened_steps(s, steps);
+    if commands.is_empty() {
+        return Err(bad(C, "nothing to play"));
+    }
+    s.replay("command.batch", &json!({ "label": name, "commands": commands }))
+}
+
+fn steps(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.steps";
+    let id = u64_req(p, "id", C)?;
+    let live = &s.doc()?.action_studio;
+    let name = if let Some(entry) = live.find_entry(id) {
+        entry.name.clone()
+    } else if let Some(group) = live.find_group(id) {
+        group.name.clone()
+    } else {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    };
+    let steps = flattened_steps(s, live.steps(id));
+    Ok(json!({ "name": name, "steps": steps }))
+}
+
+fn set_recording(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setRecording";
+    let paused = switch_or(p, "paused", true, C)?;
+    live(s, C)?.recording_paused = paused;
+    Ok(json!({ "recordingPaused": paused }))
+}
+
+fn set_limit(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setLimit";
+    let limit = p
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= vectorcraft_doc::ActionStudio::MAX_LIMIT)
+        .ok_or_else(|| bad(C, format!("`limit` must be a count between 0 and {}", vectorcraft_doc::ActionStudio::MAX_LIMIT)))?;
+    live(s, C)?.set_limit(limit);
+    Ok(json!({ "limit": limit }))
+}
+
+/// Validate and normalize an Action Studio function key (`F9`..=`F12`, rejecting default
+/// shortcuts `F1`..=`F8` that are already in use).
+fn parse_hotkey(raw: &str, cmd: &str) -> Result<String> {
+    let key = raw.trim().to_ascii_uppercase();
+    if vectorcraft_doc::ActionStudio::is_allowed_hotkey(&key) {
+        return Ok(key);
+    }
+    if matches!(key.as_str(), "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8") {
+        return Err(bad(cmd, format!("function key `{key}` is already reserved by a default shortcut")));
+    }
+    Err(bad(cmd, format!("`hotkey` must be one of {} (got `{raw}`)", vectorcraft_doc::ActionStudio::ALLOWED_HOTKEYS.join(", "))))
+}
+
+fn set_hotkey(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setHotkey";
+    let id = u64_req(p, "id", C)?;
+    let hotkey = match text_param(p, "hotkey", C)?.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(raw) => Some(parse_hotkey(raw, C)?),
+        None => None,
+    };
+    if !live(s, C)?.set_hotkey(id, hotkey.clone()) {
+        return Err(bad(C, format!("no Action Studio item {id}")));
+    }
+    Ok(json!({ "id": id, "hotkey": hotkey }))
+}
+
+fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "actionStudio.setParams";
+    let id = u64_req(p, "id", C)?;
+    let Some(params) = p.get("params") else { return Err(bad(C, "`params` is required")) };
+    if !params.is_object() {
+        return Err(bad(C, "`params` must be an object"));
+    }
+    if Session::has_pdf_password(params) {
+        return Err(bad(C, "PDF passwords cannot be stored in Action Studio"));
+    }
+    if !live(s, C)?.set_params(id, params.clone()) {
+        return Err(bad(C, format!("no unlocked Action Studio entry {id}")));
+    }
+    Ok(json!({ "id": id }))
+}

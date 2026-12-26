@@ -224,6 +224,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("repeaterReleaseSelectsShapes", "General", "Repeat", "Select Only the Shapes When Releasing a Repeater", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
+    p!("actionStudioAutoRecord", "General", "Options", "Start Action Studio Recording Automatically", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),

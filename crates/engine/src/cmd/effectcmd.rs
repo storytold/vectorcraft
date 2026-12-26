@@ -565,6 +565,19 @@ pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
     str_param(p, "effect").or_else(|| str_param(p, "id"))
 }
 
+/// Validate an effect's `params` object using the same checks `effect.apply` enforces.
+/// Exposed for Action Studio's in-place **Effect Settings…** dialog confirmation.
+pub fn validate_effect_params(cmd: &str, id: &str, params: &Value) -> Result<()> {
+    super::params::check_effect_color(cmd, id, params)?;
+    super::params::check_effect_channel(cmd, id, params)?;
+    super::params::check_effect_center(cmd, id, params)?;
+    super::params::check_effect_halftone_style(cmd, id, params)?;
+    super::params::check_effect_halftone_screening(cmd, id, params)?;
+    super::params::check_effect_halftone_inks(cmd, id, params)?;
+    super::params::check_effect_pathfinder(cmd, id, params)?;
+    Ok(())
+}
+
 /// `effect.apply`: adds effect `effect` (or `id`) with `params`, its defaults filled in, to the
 /// targets' active item as one undo step; the legacy `id` form defaults to the object itself.
 /// A 3D effect must fit each target, which takes only one.
@@ -592,13 +605,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if !params.is_null() && !params.is_object() {
         return Err(bad(C, "`params` must be an object"));
     }
-    super::params::check_effect_color(C, id, &params)?;
-    super::params::check_effect_channel(C, id, &params)?;
-    super::params::check_effect_center(C, id, &params)?;
-    super::params::check_effect_halftone_style(C, id, &params)?;
-    super::params::check_effect_halftone_screening(C, id, &params)?;
-    super::params::check_effect_halftone_inks(C, id, &params)?;
-    super::params::check_effect_pathfinder(C, id, &params)?;
+    validate_effect_params(C, id, &params)?;
     // Crop Marks take their style from the preferences when applied.
     if id == effects::CROP_MARKS && params.get("style").is_none() {
         params["style"] = json!(s.crop_mark_style().id());

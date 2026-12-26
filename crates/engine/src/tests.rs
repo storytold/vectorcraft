@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 
+mod actionstudio;
 pub(super) mod adjust;
 mod appearance;
 mod areafit;

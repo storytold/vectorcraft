@@ -43,6 +43,8 @@ pub(crate) struct Session {
     pub(crate) data: Arc<RwLock<Data>>,
     /// The themed line width as a share of the current viewport.
     width_share: Arc<RwLock<f32>>,
+    /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`.
+    action_studio_entry: Option<(u64, u64, u64)>,
 }
 
 /// The interaction and preview last written by the 3D dialog.
@@ -206,6 +208,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     let label = info.label.trim_end_matches('…').to_owned();
     let params = p.get("params").and_then(Value::as_object).cloned().or_else(|| info.defaults.as_object().cloned()).unwrap_or_default();
     let source = active_drawing(app);
+    let action_studio_entry = p.get("actionStudioEntry").and_then(Value::as_u64).and_then(|entry| source.map(|(u, r)| (u, r, entry)));
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let shared = Arc::new(RwLock::new(data(app, Some(&effect), &params)));
     let width_share = Arc::new(RwLock::new(dialog_width_share(&ctx)));
@@ -270,6 +273,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
         tried: None,
         data: shared,
         width_share,
+        action_studio_entry,
     });
     Ok(Value::Null)
 }
@@ -284,7 +288,15 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
         app.three_d_dialog = Some(s);
         return Err(why);
     }
-    let (cmd, p, _) = s.request(&answer.fields);
+    let (cmd, p, params) = s.request(&answer.fields);
+    if let Some((_, _, entry_id)) = s.action_studio_entry {
+        if let Err(why) = super::effect::update_action_studio_effect(app, entry_id, &s.effect, params, None) {
+            app.three_d_dialog = Some(s);
+            return Err(why);
+        }
+        s.cancel_preview(app);
+        return Ok(());
+    }
     // OK must validate afresh: the live preview also caches refused requests. The running preview is ended first;
     // a fresh preview refuses to start while another interaction is open, which left OK refused and the old
     // preview's interaction open.

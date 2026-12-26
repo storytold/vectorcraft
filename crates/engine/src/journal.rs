@@ -15,11 +15,23 @@ use serde_json::Value;
 /// [`crate::Session::note_journal`]).
 pub type JournalEntry = (String, Value);
 
+/// Action Studio take-back target for one journal entry: the exact document version and
+/// recorded-entry state to undo if that provisional journal entry is popped.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LiveTakeBack {
+    pub doc_uid: u64,
+    pub reverts: u64,
+    pub recorded: vectorcraft_doc::RecordedEntry,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Journal {
     /// How many entries were let go from the front; the first kept one has this number.
     dropped: usize,
     entries: Vec<JournalEntry>,
+    /// Per-entry Action Studio take-back info, aligned with `entries` (only kept for the
+    /// most recent [`Journal::MIN_ENTRIES`] slots so `pre_image` snapshots stay bounded).
+    live: Vec<Option<LiveTakeBack>>,
     /// Each kept entry's estimated size, and their sum.
     sizes: Vec<usize>,
     bytes: usize,
@@ -89,21 +101,35 @@ impl Journal {
     pub fn push(&mut self, e: JournalEntry) {
         let size = entry_bytes(&e);
         self.entries.push(e);
+        self.live.push(None);
         self.sizes.push(size);
         self.bytes += size;
         self.trim();
+        self.trim_live();
+    }
+    /// Attach Action Studio take-back info to entry number `i`, if kept.
+    pub(crate) fn set_live(&mut self, i: usize, rec: Option<LiveTakeBack>) {
+        if let Some(slot) = i.checked_sub(self.dropped).and_then(|k| self.live.get_mut(k)) {
+            *slot = rec;
+        }
+    }
+    /// Take Action Studio take-back info from entry number `i`, leaving `None` in its slot.
+    pub(crate) fn take_live(&mut self, i: usize) -> Option<LiveTakeBack> {
+        i.checked_sub(self.dropped).and_then(|k| self.live.get_mut(k)).and_then(Option::take)
     }
     /// Take back the last entry before callers can observe it, preserving the rewrite count.
-    pub(crate) fn pop_provisional(&mut self) -> Option<JournalEntry> {
+    pub(crate) fn pop_provisional(&mut self) -> Option<(JournalEntry, Option<LiveTakeBack>)> {
         let entry = self.entries.pop()?;
+        let live = self.live.pop().flatten();
         self.bytes -= self.sizes.pop().unwrap_or_default();
-        Some(entry)
+        Some((entry, live))
     }
     /// Drop the entries from number `len` on.
     pub fn truncate(&mut self, len: usize) {
         self.rewrites += 1;
         let keep = len.saturating_sub(self.dropped);
         self.entries.truncate(keep);
+        self.live.truncate(keep);
         self.sizes.truncate(keep);
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
@@ -121,6 +147,11 @@ impl Journal {
         let gone = |i: usize| numbers.binary_search(&(dropped + i)).is_ok();
         let mut i = 0;
         self.entries.retain(|_| {
+            i += 1;
+            !gone(i - 1)
+        });
+        let mut i = 0;
+        self.live.retain(|_| {
             i += 1;
             !gone(i - 1)
         });
@@ -145,6 +176,9 @@ impl Journal {
         if let (Some(old), Some(size)) = (self.entries.get_mut(k), self.sizes.get_mut(k)) {
             *size = entry_bytes(&e);
             *old = e;
+            if let Some(slot) = self.live.get_mut(k) {
+                *slot = None;
+            }
             self.bytes = self.sizes.iter().sum();
         }
     }
@@ -179,9 +213,19 @@ impl Journal {
         }
         if n > 0 {
             self.entries.drain(..n);
+            self.live.drain(..n);
             self.sizes.drain(..n);
             self.bytes = bytes;
             self.dropped += n;
+        }
+    }
+
+    /// Clear Action Studio take-back snapshots older than the tail window so `pre_image`
+    /// clones never accumulate over a long session.
+    fn trim_live(&mut self) {
+        let drop_before = self.live.len().saturating_sub(Self::MIN_ENTRIES);
+        for slot in &mut self.live[..drop_before] {
+            *slot = None;
         }
     }
 }

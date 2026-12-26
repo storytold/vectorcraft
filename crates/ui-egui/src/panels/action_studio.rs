@@ -1,0 +1,2225 @@
+//! Action Studio panel: the commands the active document records as they run
+//! ([`vectorcraft_doc::ActionStudio`]), as a list of entries and groups that can be renamed,
+//! rearranged, locked and played back. Everything the list holds lives with the session;
+//! the panel runs the `actionStudio.*` commands for its changes and reads the list back from
+//! the document's state. Playback Options are the Actions panel's, shared: the settings
+//! menu opens that same dialog, and stepped playback follows it.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
+use craft::keymap::CommandRef;
+use craft::theme::variant::Tone;
+use craft::ui::buttons::IconButton;
+use craft::ui::contract::{
+    Bind, CollectionEvent, ColumnSpec, Props as _, ReorderRule, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn,
+    request_rename,
+};
+use craft::ui::display::{Icon, Picture};
+use craft::ui::layout_components::Stack;
+use craft::ui::list::{List, ListRow, ThumbAspect};
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
+use craft::ui::notices::{Notice, NoticeLayout};
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::env::Label;
+use craft::ui::sections::{FooterAction, FooterBar};
+use egui::{Color32, Rect, Ui};
+use serde_json::{Value, json};
+use vectorcraft_doc::{ActionStudio, Document, LiveNode, Lock};
+
+use crate::VectorcraftApp;
+use crate::panels::actions::PlaybackSpeed;
+
+/// The panel's id in the dock and the Window menu.
+pub const ID: &str = "actionStudio";
+
+const PAUSE: ColumnKey = ColumnKey::new("pause");
+const NAME: ColumnKey = ColumnKey::new("name");
+
+/// The Action Studio panel's session state, which is not saved.
+#[derive(Clone, Debug, Default)]
+pub struct ActionStudioUi {
+    /// The document version `(uid, reverts)` the selection and playback belong to: entry
+    /// ids restart at 1 in each document and reverting resets the list, so both are dropped
+    /// when another document comes to the front or the active document reverts.
+    pub doc: Option<(u64, u64)>,
+    /// The selected entry or group.
+    pub selection: Selection<u64>,
+    /// Whether the user picked the selection themselves for this document: cleared when a
+    /// new entry is recorded or when the selection leaves the list.
+    pub manual: bool,
+    /// The greatest entry id the panel has seen: a larger one means a new entry was
+    /// recorded since the last frame.
+    pub seen: u64,
+    /// A group playback stepping through its entries, one at a time.
+    pub playing: Option<LivePlaying>,
+    /// Temporary `"X items played"` notice shown in the footer, fading out over 2 seconds.
+    pub played_notice: Option<PlayedNotice>,
+}
+
+/// Temporary notice displayed in the bottom-left footer area after playing items.
+#[derive(Clone, Debug)]
+pub struct PlayedNotice {
+    /// Number of played entries.
+    pub count: usize,
+    /// When playback completed (seconds on the egui clock).
+    pub started: f64,
+}
+
+/// How long `"X items played"` remains visible before fully fading out.
+const PLAYED_NOTICE_SECS: f64 = 2.0;
+
+/// Ease-out alpha for `played_notice` (1.0 at start, smoothly easing to 0.0 at 2.0 s).
+fn notice_alpha(elapsed: f64) -> f32 {
+    let t = (elapsed / PLAYED_NOTICE_SECS).clamp(0.0, 1.0) as f32;
+    (1.0 - t).powi(3)
+}
+
+fn played_notice_text(count: usize) -> String {
+    if count == 1 { tl!("1 item played").to_string() } else { crate::i18n::fmt(tl!("{n} items played"), &[("n", &count.to_string())]) }
+}
+
+/// A stepped playback in progress: the document version `(uid, reverts)` it plays in, the
+/// entries still to play and when the next one runs (seconds on the egui clock).
+/// `pause_pending` marks that a step just ran: the pause before the next step starts in
+/// the following frame, as ordinary Actions start theirs, so a slow step does not shorten it.
+#[derive(Clone, Debug)]
+pub struct LivePlaying {
+    pub document: (u64, u64),
+    pub entries: Vec<u64>,
+    pub next: usize,
+    pub due: f64,
+    pub pause_pending: bool,
+}
+
+/// One shown row of the list: an entry, or a group with its children under it.
+#[derive(Clone, Debug)]
+struct Row {
+    key: u64,
+    depth: usize,
+    group: bool,
+    open: bool,
+    name: String,
+    detail: String,
+    lock: Lock,
+    pause: bool,
+    /// A paint entry's recorded colour, for its swatch and editor.
+    swatch: Option<Swatch>,
+    /// An effect entry's effect id, when the catalog still holds it.
+    effect: Option<String>,
+}
+
+/// A recorded colour: the shown hex code and the colour it paints.
+#[derive(Clone, Debug)]
+struct Swatch {
+    hex: String,
+    color: Color32,
+}
+
+impl Row {
+    fn entry(&self) -> bool {
+        !self.group
+    }
+}
+
+/// The shown rows as the list's source: groups report their children and open state, the
+/// pause column reports an entry's ticked field.
+struct Rows<'a> {
+    rows: &'a [Row],
+}
+
+impl DisplayOrder<u64> for Rows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn key(&self, at: usize) -> u64 {
+        self.rows[at].key
+    }
+    fn depth(&self, at: usize) -> usize {
+        self.rows[at].depth
+    }
+    fn has_children(&self, at: usize) -> bool {
+        self.rows[at].group
+    }
+    fn open(&self, at: usize) -> bool {
+        self.rows[at].open
+    }
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        Some(self.rows[at].name.as_str().into())
+    }
+}
+
+impl ItemSource<u64> for Rows<'_> {
+    fn toggled(&self, at: usize, column: &ColumnKey) -> bool {
+        *column == PAUSE && self.rows[at].pause
+    }
+    fn toggle_enabled(&self, at: usize, column: &ColumnKey) -> bool {
+        *column == PAUSE && self.rows[at].entry()
+    }
+}
+
+/// The display label for an entry's name: default command labels are translated for the
+/// current interface language, while user-renamed labels stay verbatim.
+fn entry_display_name<'a>(name: &'a str, command: &str) -> &'a str {
+    if vectorcraft_engine::cmd::find_command(command).is_some_and(|spec| spec.label == name) { crate::i18n::t(name) } else { name }
+}
+
+/// The rows the list shows for `live`: each group, then its children unless it is collapsed.
+fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for node in &live.nodes {
+        match node {
+            LiveNode::Entry(e) => {
+                let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock);
+                rows.push(Row {
+                    key: e.id,
+                    depth: 0,
+                    group: false,
+                    open: false,
+                    name,
+                    detail,
+                    lock: e.lock,
+                    pause: e.pause_type,
+                    swatch: entry_swatch(&e.command, &e.params, doc),
+                    effect: entry_effect(&e.command, &e.params),
+                });
+            }
+            LiveNode::Group(g) => {
+                rows.push(Row {
+                    key: g.id,
+                    depth: 0,
+                    group: true,
+                    open: !g.collapsed,
+                    name: g.name.clone(),
+                    detail: group_detail(g.children.len(), &g.hotkey, g.lock),
+                    lock: g.lock,
+                    pause: false,
+                    swatch: None,
+                    effect: None,
+                });
+                if !g.collapsed {
+                    for e in &g.children {
+                        let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock);
+                        rows.push(Row {
+                            key: e.id,
+                            depth: 1,
+                            group: false,
+                            open: false,
+                            name,
+                            detail,
+                            lock: e.lock,
+                            pause: e.pause_type,
+                            swatch: entry_swatch(&e.command, &e.params, doc),
+                            effect: entry_effect(&e.command, &e.params),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// A paint entry's recorded colour as the shown hex and the colour it paints: `None`
+/// for other commands and for paints with no single colour.
+fn entry_swatch(command: &str, params: &serde_json::Value, doc: &Document) -> Option<Swatch> {
+    let hex = color_detail(command, params, doc)?;
+    let color = parse_hex_color(&hex)?;
+    Some(Swatch { hex, color })
+}
+
+/// An effect entry's effect id (or `"object.vectorHalftone"` for Vector Halftone): only those
+/// rows open settings.
+fn entry_effect(command: &str, params: &serde_json::Value) -> Option<String> {
+    if command == "object.vectorHalftone" {
+        return Some(command.to_string());
+    }
+    if !matches!(command, "effect.apply" | "appearance.addEffect") {
+        return None;
+    }
+    let id = params.get("effect")?.as_str()?;
+    vectorcraft_effects::effect_info(id)?;
+    Some(id.to_string())
+}
+
+/// A `#rrggbb` hex code (with or without the `#`, either case) as an opaque colour.
+fn parse_hex_color(hex: &str) -> Option<Color32> {
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
+    Some(Color32::from_rgb(channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// A colour as an uppercase `#rrggbb` hex code.
+#[cfg(test)]
+fn hex_of_color(color: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
+fn child_count(n: &usize) -> String {
+    crate::i18n::fmt(tl!("{n} entries"), &[("n", &n.to_string())])
+}
+
+fn lock_detail(lock: Lock) -> Option<&'static str> {
+    match lock {
+        Lock::None => None,
+        Lock::History => Some(tl!("history lock")),
+        Lock::Full => Some(tl!("lock")),
+    }
+}
+
+/// The commands that transform the selection and take a `copy` switch: their rows name
+/// the copy in the detail when it is set.
+const TRANSFORM_COMMANDS: [&str; 8] =
+    ["object.transform", "object.move", "object.nudge", "object.rotate", "object.scale", "object.reflect", "object.shear", "object.transformAgain"];
+
+/// A row's shown name and its bracketed extras on the same line. The most specific
+/// descriptor leads: a transform's kind, `none` for a cleared fill or stroke, or an
+/// effect's type. Solid fill and stroke colors keep their recorded command name (no
+/// six-character hex code) beside their color swatch. The recorded command's label moves
+/// into the brackets behind a leading descriptor (`Rotate [Transform]`), then whether a
+/// transform copies, the hotkey and the lock. Rows with none of those show the recorded
+/// name alone.
+fn entry_parts(name: &str, command: &str, params: &serde_json::Value, doc: &Document, hotkey: &Option<String>, lock: Lock) -> (String, String) {
+    let copies = TRANSFORM_COMMANDS.contains(&command) && params.get("copy").is_some_and(|copy| copy.as_bool().unwrap_or(false));
+    let mut parts = Vec::new();
+    let display = if let Some(kind) = transform_kind(command, params).or_else(|| effect_detail(command, params)) {
+        parts.push(name.to_string());
+        if copies {
+            parts.push(tl!("copy").to_string());
+        }
+        kind
+    } else if let Some(color) = color_detail(command, params, doc)
+        && parse_hex_color(&color).is_none()
+    {
+        parts.push(name.to_string());
+        color
+    } else {
+        if copies {
+            parts.push(tl!("copy").to_string());
+        }
+        name.to_string()
+    };
+    if let Some(key) = hotkey.as_deref() {
+        parts.push(key.to_string());
+    }
+    if let Some(lock_text) = lock_detail(lock) {
+        parts.push(lock_text.to_string());
+    }
+    if parts.is_empty() { (display, String::new()) } else { (display, format!("[{}]", parts.join(" · "))) }
+}
+
+/// A fill or stroke colour as an uppercase `#rrggbb`, shown as the display renders it:
+/// from a hex string, an RGB triple (0..1 or 0..255), a CMYK, gray or Lab object, or
+/// a swatch name (a toolbar pick) resolved through the document, tint and all.
+/// `none` when the paint is none (a set `none`, or a null swatch). Gradients and
+/// patterns name no single colour, so they show nothing.
+fn color_detail(command: &str, params: &serde_json::Value, doc: &Document) -> Option<String> {
+    if !matches!(command, "paint.setFill" | "paint.setStroke") {
+        return None;
+    }
+    if params.get("none").is_some_and(|none| none.as_bool().unwrap_or(false)) || params.get("swatch").is_some_and(serde_json::Value::is_null) {
+        return Some(tl!("none").to_string());
+    }
+    hex_string(&color_value_of(command, params, doc)?)
+}
+
+/// Resolve a fill or stroke entry's recorded solid colour in its native colour model
+/// (swatch link/tint, hex string, RGB array, CMYK, gray, or Lab object) without
+/// round-tripping through display sRGB hex.
+fn color_value_of(command: &str, params: &serde_json::Value, doc: &Document) -> Option<vectorcraft_color::Color> {
+    if !matches!(command, "paint.setFill" | "paint.setStroke") {
+        return None;
+    }
+    if params.get("none").is_some_and(|none| none.as_bool().unwrap_or(false)) || params.get("swatch").is_some_and(serde_json::Value::is_null) {
+        return None;
+    }
+    if let Some(name) = params.get("swatch").and_then(serde_json::Value::as_str) {
+        let tint = params.get("tint").and_then(serde_json::Value::as_f64).map(|t| (t / 100.0) as f32);
+        return swatch_color(doc, name, tint);
+    }
+    let color = match params.get("color")? {
+        serde_json::Value::String(s) => vectorcraft_color::Color::from_hex(s)?,
+        serde_json::Value::Array(items) if items.len() == 3 => {
+            let mut channel = [0.0f32; 3];
+            for (i, item) in items.iter().enumerate() {
+                channel[i] = item.as_f64()? as f32;
+            }
+            if channel.iter().any(|v| *v > 1.0) {
+                for v in &mut channel {
+                    *v /= 255.0;
+                }
+            }
+            vectorcraft_color::Color::rgb(channel[0], channel[1], channel[2])
+        }
+        serde_json::Value::Object(map) => {
+            let number = |key: &str| map.get(key).and_then(serde_json::Value::as_f64).map(|v| v as f32);
+            if let (Some(c), Some(m), Some(y), Some(k)) = (number("c"), number("m"), number("y"), number("k")) {
+                // One scale for the whole colour, as the commands read it: percent when
+                // any component is above 1, else 0..1.
+                let scale = if [c, m, y, k].iter().any(|v| *v > 1.0) { 100.0 } else { 1.0 };
+                vectorcraft_color::Color::cmyk(c / scale, m / scale, y / scale, k / scale)
+            } else if let Some(g) = number("gray") {
+                vectorcraft_color::Color::gray(if g > 1.0 { g / 100.0 } else { g })
+            } else if let (Some(l), Some(a), Some(b)) = (number("l"), number("a"), number("b")) {
+                if map.contains_key("model") {
+                    return None;
+                }
+                vectorcraft_color::Color::lab(l, a, b)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(color)
+}
+
+/// A swatch's native solid colour, resolved the way the commands apply it: a tint swatch
+/// links to its base at its tint, a global or spot colour takes an explicit `tint`, and a
+/// process colour is just its colour (a tinted one was refused when recorded). `None` for
+/// swatches with no solid colour.
+fn swatch_color(doc: &Document, name: &str, tint: Option<f32>) -> Option<vectorcraft_color::Color> {
+    let swatch = doc.swatch(name)?;
+    swatch.paint.color()?;
+    let paint = match (doc.swatch_link(name), tint) {
+        (Some((base, own)), _) => doc.tint_paint(&base, tint.unwrap_or(own))?,
+        (None, None) => swatch.paint.clone(),
+        (None, Some(_)) => return None,
+    };
+    match paint {
+        vectorcraft_color::Paint::Solid { color, .. } => Some(color),
+        _ => None,
+    }
+}
+
+/// A colour as an uppercase `#rrggbb`, shown as the display renders it.
+fn hex_string(color: &vectorcraft_color::Color) -> Option<String> {
+    let [r, g, b] = color.to_rgb();
+    if ![r, g, b].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(format!("#{:02X}{:02X}{:02X}", channel(r), channel(g), channel(b)))
+}
+
+/// The kind of an `object.transform` matrix: moves, rotations (also with a uniform
+/// scale), scales (also about a rotated frame, as a free-transform scale drag on a
+/// turned object makes), single-axis mirrors and axis shears name themselves; anything
+/// else stays a plain transform.
+fn transform_kind(command: &str, params: &serde_json::Value) -> Option<String> {
+    if command != "object.transform" {
+        return None;
+    }
+    let matrix: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
+    let [a, b, c, d, _, _] = matrix[..] else { return None };
+    let close = |x: f64, y: f64| (x - y).abs() < 1e-9;
+    if close(b, 0.0) && close(c, 0.0) {
+        if a * d < 0.0 {
+            return Some(tl!("Reflect").to_string());
+        }
+        return Some(if close(a, 1.0) && close(d, 1.0) { tl!("Move") } else { tl!("Scale") }.to_string());
+    }
+    if close(a, d) && close(b, -c) {
+        return Some(if close(a * a + b * b, 1.0) { tl!("Rotate") } else { tl!("Rotate & Scale") }.to_string());
+    }
+    if a * d - b * c < 0.0 {
+        return Some(tl!("Reflect").to_string());
+    }
+    if close(b, c) {
+        return Some(tl!("Scale").to_string());
+    }
+    if close(b, 0.0) || close(c, 0.0) {
+        return Some(tl!("Shear").to_string());
+    }
+    None
+}
+
+/// An applied effect's type, from the effect catalog: `effect.apply` and
+/// `appearance.addEffect` rows name it.
+fn effect_detail(command: &str, params: &serde_json::Value) -> Option<String> {
+    if !matches!(command, "effect.apply" | "appearance.addEffect") {
+        return None;
+    }
+    let id = params.get("effect")?.as_str()?;
+    let label = vectorcraft_effects::effect_info(id)?.label;
+    // Catalog labels end with an ellipsis, as the menus show them.
+    Some(label.trim_end_matches('\u{2026}').to_string())
+}
+
+fn group_detail(count: usize, hotkey: &Option<String>, lock: Lock) -> String {
+    let mut parts = vec![child_count(&count)];
+    if let Some(key) = hotkey.as_deref() {
+        parts.push(key.to_string());
+    }
+    if let Some(lock_text) = lock_detail(lock) {
+        parts.push(lock_text.to_string());
+    }
+    format!("[{}]", parts.join(" · "))
+}
+
+/// Draws each open group's link: a line from its header to its last shown child,
+/// with the chain icon at its middle, so grouped entries read as one. Collapsed
+/// groups show no children, so they draw no link. The line keeps to the indent
+/// gutter between the header's and the child's name column, falling back to just
+/// Past the header's name when the list draws no indent.
+fn paint_group_links(ui: &mut Ui, groups: &[(u64, Vec<u64>)], rows: &[(u64, Rect)]) {
+    use std::collections::HashMap;
+    let rects: HashMap<u64, Rect> = rows.iter().copied().collect();
+    let color = ui.visuals().text_color().gamma_multiply(0.5);
+    for (group_id, children) in groups {
+        let Some(&head) = rects.get(group_id) else { continue };
+        let mut shown = children.iter().filter_map(|child_id| rects.get(child_id));
+        let Some(first) = shown.next() else { continue };
+        let last = shown.next_back().unwrap_or(first);
+        let bottom = last.center().y;
+        if bottom <= head.bottom() {
+            continue;
+        }
+        let indent = first.left() - head.left();
+        let x = if indent >= 8.0 { head.left() + indent * 0.5 } else { head.left() + 10.0 };
+        let top = head.bottom() - 1.0;
+        ui.painter().line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], egui::Stroke::new(1.0, color));
+        Icon::new(IconSpec::svg(IconId::new("link")))
+            .show_at(ui, Rect::from_center_size(egui::pos2(x, (top + bottom) * 0.5), egui::Vec2::splat(12.0)));
+    }
+}
+
+/// Attach click and hover handling to unlocked 2:1 colour swatch thumbs painted by the list rows.
+/// A click opens the same Color Picker used by the Swatches panel.
+fn wire_swatch_clicks(ui: &mut Ui, document: u64, swatch_rects: &[(u64, Rect, bool)], acts: &mut Vec<Act>) {
+    for &(key, rect, editable) in swatch_rects {
+        if !editable {
+            continue;
+        }
+        let response = ui.interact(rect, egui::Id::unique(("action-studio-swatch", document, key)), egui::Sense::click());
+        let response = response.on_hover_text(tl!("Change Color…"));
+        if response.clicked() {
+            acts.push(Act::ColorEdit(key));
+        }
+    }
+}
+
+/// Open the Color Picker used by Swatches for an entry's recorded colour, when it resolves to one.
+fn open_color_editor(app: &mut VectorcraftApp, id: u64) {
+    let color = app.session.active().and_then(|st| st.action_studio.find_entry(id).and_then(|e| color_value_of(&e.command, &e.params, &st.doc)));
+    let Some(c) = color else {
+        app.status(tl!("The entry has no single color to edit"));
+        return;
+    };
+    if let Err(e) = crate::dialogs::color_picker::open_for_action_studio(app, id, c) {
+        app.status(e);
+    }
+}
+
+/// What a row's menu or the footer asked for, run after the list's pass.
+enum Act {
+    Play(u64),
+    Delete(u64),
+    Hotkey(u64, Option<String>),
+    SetLock(u64, Lock),
+    Save(u64),
+    /// Copy an entry's shown hex code to the clipboard.
+    CopyColor(String),
+    /// Open the colour editor for an entry.
+    ColorEdit(u64),
+    /// Open the effect's settings for an effect entry.
+    EffectSettings(u64),
+}
+
+/// Draws the panel and runs what the user did in it.
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(doc_key) = app.session.active().map(|st| (st.uid, st.reverts)) else {
+        super::empty_state(ui, ID, tl!("No document"), tl!("Open a document to see its Action Studio list."));
+        return;
+    };
+    let document = doc_key.0;
+    // Entry ids restart at 1 per document and revert resets the list: a selection or
+    // playback from another document or version would act on the wrong entries.
+    if app.ui.action_studio_ui.doc != Some(doc_key) {
+        app.ui.action_studio_ui.doc = Some(doc_key);
+        app.ui.action_studio_ui.selection = Selection::default();
+        app.ui.action_studio_ui.manual = false;
+        app.ui.action_studio_ui.seen = 0;
+        app.ui.action_studio_ui.playing = None;
+        app.ui.action_studio_ui.played_notice = None;
+    }
+    let now = ui.ctx().input(|i| i.time);
+    let playing = app.ui.action_studio_ui.playing.is_some();
+    let notice_display = app.ui.action_studio_ui.played_notice.as_ref().and_then(|notice| {
+        let elapsed = now - notice.started;
+        if elapsed >= PLAYED_NOTICE_SECS {
+            None
+        } else {
+            ui.ctx().request_repaint();
+            Some((played_notice_text(notice.count), notice_alpha(elapsed)))
+        }
+    });
+    if notice_display.is_none() {
+        app.ui.action_studio_ui.played_notice = None;
+    }
+    let Some(active) = app.session.active() else { return };
+    let recording_paused = active.action_studio.recording_paused;
+    let group_links: Vec<(u64, Vec<u64>)> = active
+        .action_studio
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            LiveNode::Group(g) => Some((g.id, g.children.iter().map(|e| e.id).collect())),
+            _ => None,
+        })
+        .collect();
+    let group_ids: std::collections::HashSet<u64> = group_links.iter().map(|(id, _)| *id).collect();
+    // Swatch colours resolve against this document; the rows own their strings, so the
+    // borrow ends after layout without cloning the recorded command list.
+    let rows = flatten(&active.action_studio, &active.doc);
+    let mut selection = std::mem::take(&mut app.ui.action_studio_ui.selection);
+    let mut manual = app.ui.action_studio_ui.manual;
+    let mut seen = app.ui.action_studio_ui.seen;
+    // Whenever a new entry is recorded, select it and scroll it into view. A selection
+    // whose focus left the list (its entries deleted or reverted away) falls back to the
+    // latest shown row.
+    let max_id = rows.iter().map(|r| r.key).max().unwrap_or(0);
+    let max_entry_id = rows.iter().filter(|r| r.entry()).map(|r| r.key).max().unwrap_or(0);
+    let stale = selection.lead.is_some_and(|lead| !rows.iter().any(|r| r.key == lead));
+    let reveal = (max_entry_id > seen).then_some(max_entry_id);
+    if let Some(id) = reveal {
+        selection = Selection::single(id);
+        manual = false;
+    } else if stale {
+        selection = (max_id > 0).then_some(max_id).map_or_else(Selection::default, Selection::single);
+        manual = false;
+    }
+    seen = seen.max(max_entry_id);
+    // What the pass below starts from: anything different after it is the user's doing.
+    let before_ids = ordered_selection(&rows, &selection);
+    let before_lead = selection.lead;
+    let mut acts: Vec<Act> = Vec::new();
+    let mut pending: Vec<(&'static str, Value)> = Vec::new();
+    let mut footer_pick = None;
+    let mut menu_row = None;
+    let mut rename_row = None;
+    let picked = selection.lead;
+    let selected = ordered_selection(&rows, &selection);
+    let group_count = selected.iter().filter(|id| group_ids.contains(id)).count();
+    let can_group = group_count > 0 || selected.len() - group_count >= 2;
+    let live_ref = &active.action_studio;
+    Stack::new()
+        .fill()
+        .footer(|ui, _| {
+            let (footer, _) = FooterBar::actions([
+                FooterAction::new(IconId::new("trash-2"), tl!("Clear Action Studio List")),
+                FooterAction::new(IconId::new("x"), tl!("Delete Selected Entries")).enabled(!selected.is_empty()),
+                FooterAction::new(IconId::new("save"), tl!("Save Selected as Action")).enabled(picked.is_some()),
+                if recording_paused {
+                    FooterAction::new(IconId::new("circle"), tl!("Resume Recording"))
+                } else {
+                    FooterAction::new(IconId::new("pause"), tl!("Pause Recording"))
+                },
+                FooterAction::new(IconId::new("lock"), tl!("Lock Selected Entries")).enabled(!selected.is_empty()),
+                if group_count > 0 {
+                    FooterAction::new(IconId::new("ungroup"), tl!("Ungroup Selected")).enabled(can_group)
+                } else {
+                    FooterAction::new(IconId::new("link"), tl!("Group Selected")).enabled(can_group)
+                },
+                if playing {
+                    FooterAction::new(IconId::new("square"), tl!("Stop Playback"))
+                } else {
+                    FooterAction::new(IconId::new("play"), tl!("Play Selected Entry or Group")).enabled(!selected.is_empty())
+                },
+            ])
+            .show_footer_leading(ui, |ui, _| {
+                if let Some((text, alpha)) = notice_display.as_ref() {
+                    let color = ui.visuals().text_color().gamma_multiply(*alpha);
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let galley = ui.painter().layout_no_wrap(text.clone(), font, color);
+                    let (_, rect) = ui.allocate_space(galley.size());
+                    if !ui.is_sizing_pass() {
+                        ui.painter().galley(rect.min, galley, color);
+                    }
+                }
+            });
+            if !ui.is_sizing_pass() {
+                footer_pick = footer.picked;
+            }
+        })
+        .show(ui, |ui, _| {
+            if rows.is_empty() {
+                Notice::new(
+                    Tone::Neutral,
+                    tl!("Action Studio records your actions. You can play, group, save and assign key to them.\nPress Record icon to start recording your actions."),
+                )
+                .lines([tl!("Warning! This is an experimental tool. Save all your files before using it!")])
+                .layout(NoticeLayout::Centred)
+                .show(ui);
+            }
+            let columns =
+                vec![ColumnSpec::toggle(PAUSE, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
+            // Fully locked rows can be played and renamed but not dragged.
+            let drag_locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock == Lock::Full).map(|r| r.key).collect();
+            let sizing = ui.is_sizing_pass();
+            let mut row_rects: Vec<(u64, Rect)> = Vec::new();
+            let mut hit_rects: Vec<Rect> = Vec::new();
+            let swatch_rects: Rc<RefCell<Vec<(u64, Rect, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+            let gear_acts: Rc<RefCell<Vec<Act>>> = Rc::new(RefCell::new(Vec::new()));
+            let swatch_border = ui.visuals().text_color().gamma_multiply(0.4);
+            let mut list = List::<u64>::new(tl!("Action Studio"))
+                .id(ui.scope_id().with(("action-studio-rows", document)))
+                .tree(true)
+                .columns(columns)
+                .select(SelectMode::Multi)
+                .command_click(true)
+                .deletable(true)
+                .row_menu()
+                .rename(true)
+                .can_drag(move |key: &u64| !drag_locked.contains(key))
+                .reorder(ReorderRule::new().into_groups())
+                .selection(Bind::bound(&mut selection))
+                .sizing(Sizing::Fill);
+            if let Some(id) = reveal {
+                list = list.reveal(id);
+            }
+            let out = list.show_items(ui, &Rows { rows: &rows }, &mut |key, icx| {
+                let row = &rows[icx.at];
+                let mut item = ListRow::new(row.name.clone()).depth(row.depth).cells(icx.cells()).state(icx.row.clone()).striped(icx.at % 2 == 1);
+                if row.group {
+                    item = item.group(icx.row.open);
+                }
+                // Every row keeps the exact same icon slot so all icons and names align on one column.
+                item = item.icon(
+                    match (row.group, row.lock) {
+                        (false, Lock::None) => IconId::new("dc-blank"),
+                        (_, Lock::History) => IconId::new("lock-open"),
+                        (_, Lock::Full) => IconId::new("lock"),
+                        (true, Lock::None) => IconId::new("link"),
+                    }
+                    .into(),
+                );
+                if let Some(swatch) = row.swatch.as_ref() {
+                    let row_key = *key;
+                    let color = swatch.color;
+                    let editable = row.lock != Lock::Full;
+                    let recorded = Rc::clone(&swatch_rects);
+                    let preview = Picture::painter(Label::Empty, ThumbAspect::new(2, 1), move |cx, rect| {
+                        let c = vectorcraft_color::Color::rgb(f32::from(color.r()) / 255.0, f32::from(color.g()) / 255.0, f32::from(color.b()) / 255.0);
+                        crate::paint_preview::paint_rect(cx, rect, &vectorcraft_color::Paint::solid(c));
+                        cx.data_shapes([egui::Shape::rect_stroke(rect, 0.0, egui::Stroke::new(1.0, swatch_border), egui::StrokeKind::Inside)]);
+                        recorded.borrow_mut().push((row_key, rect, editable));
+                    });
+                    item = item.trailing_field(preview, |_| {});
+                }
+                if row.effect.is_some() {
+                    let row_key = *key;
+                    let editable = row.lock != Lock::Full;
+                    let gear_acts = Rc::clone(&gear_acts);
+                    let gear =
+                        IconButton::new(IconId::new("settings")).label(tl!("Effect Settings…")).tooltip(tl!("Effect Settings…")).enabled(editable);
+                    item = item.trailing_field(gear, move |out| {
+                        if editable && out.clicks == 1 {
+                            gear_acts.borrow_mut().push(Act::EffectSettings(row_key));
+                        }
+                    });
+                }
+                if !row.detail.is_empty() {
+                    item = item.detail(row.detail.clone()).detail_after();
+                }
+                if !sizing {
+                    // The name cell starts past the tree indent, so the gap between a
+                    // header's and its child's left edge is the indent the link uses.
+                    row_rects.push((*key, icx.cell(&NAME).unwrap_or(icx.rect)));
+                    hit_rects.push(icx.rect);
+                }
+                item
+            });
+            if ui.is_sizing_pass() {
+                return;
+            }
+            if let Some(request) = out.menu.as_ref() {
+                menu_row = Some(request.key);
+            }
+            for event in &out.events {
+                match event {
+                    CollectionEvent::Toggle(edit) => {
+                        if let Some(after) = edit.value() {
+                            pending.push(("actionStudio.setPauseType", json!({ "id": after.key, "paused": after.on })));
+                        }
+                    }
+                    CollectionEvent::Open(change) => {
+                        pending.push(("actionStudio.setCollapsed", json!({ "id": change.key, "collapsed": !change.open })));
+                    }
+                    CollectionEvent::Rename(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => {
+                        pending.push(("actionStudio.rename", json!({ "id": after.key, "name": after.name })));
+                    }
+                    CollectionEvent::Rename(_) => {}
+                    CollectionEvent::Delete(keys) => {
+                        for key in keys {
+                            acts.push(Act::Delete(*key));
+                        }
+                    }
+                    CollectionEvent::Activate(key) => acts.push(Act::Play(*key)),
+                    CollectionEvent::Reorder(edit) => {
+                        if let Some(mv) = edit.value() {
+                            pending.extend(move_commands(live_ref, &rows, mv));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A changed selection is the user's doing; an emptied one hands back the default.
+            let after_ids = ordered_selection(&rows, &selection);
+            if after_ids.is_empty() {
+                if !before_ids.is_empty() {
+                    manual = false;
+                }
+            } else if after_ids != before_ids || selection.lead != before_lead {
+                manual = true;
+            }
+            // A click on no row clears the selection, back to the default behaviour.
+            if out.response.clicked()
+                && let Some(pos) = out.response.interact_pointer_pos()
+                && !hit_rects.iter().any(|rect| rect.contains(pos))
+            {
+                selection = Selection::default();
+                manual = false;
+            }
+            acts.extend(gear_acts.borrow_mut().drain(..));
+            wire_swatch_clicks(ui, document, &swatch_rects.borrow(), &mut acts);
+            if let Some(key) = menu_row {
+                let row = rows.iter().find(|r| r.key == key);
+                let locked = row.is_some_and(|r| r.lock == Lock::Full);
+                let shown = Menu::context(tl!("Action Studio"), &out.response).show(ui, |ui, _| {
+                    if MenuItem::new(tl!("Play")).show(ui).ran {
+                        acts.push(Act::Play(key));
+                    }
+                    if MenuItem::new(tl!("Rename")).show(ui).ran {
+                        rename_row = Some(key);
+                    }
+                    if MenuItem::new(tl!("Save as Action…")).show(ui).ran {
+                        acts.push(Act::Save(key));
+                    }
+                    let _ = Menu::submenu_row(ui, tl!("Function Key"), |ui, _| {
+                        if MenuItem::new(tl!("None")).show(ui).ran {
+                            acts.push(Act::Hotkey(key, None));
+                        }
+                        for n in [9, 10, 11, 12] {
+                            if MenuItem::new(format!("F{n}")).show(ui).ran {
+                                acts.push(Act::Hotkey(key, Some(format!("F{n}"))));
+                            }
+                        }
+                    });
+                    let _ = Menu::submenu_row(ui, tl!("Lock"), |ui, _| {
+                        for (label, value) in [(tl!("None"), Lock::None), (tl!("History"), Lock::History), (tl!("Full"), Lock::Full)] {
+                            if MenuItem::new(label).show(ui).ran {
+                                acts.push(Act::SetLock(key, value));
+                            }
+                        }
+                    });
+                    if MenuItem::new(tl!("Delete")).enabled(!locked).show(ui).ran {
+                        acts.push(Act::Delete(key));
+                    }
+                    if let Some(row) = rows.iter().find(|r| r.key == key) {
+                        if let Some(swatch) = row.swatch.as_ref() {
+                            if MenuItem::new(tl!("Copy Color Code")).show(ui).ran {
+                                acts.push(Act::CopyColor(swatch.hex.clone()));
+                            }
+                            if !locked && MenuItem::new(tl!("Change Color…")).show(ui).ran {
+                                acts.push(Act::ColorEdit(key));
+                            }
+                        }
+                        if row.effect.is_some() && MenuItem::new(tl!("Effect Settings…")).enabled(!locked).show(ui).ran {
+                            acts.push(Act::EffectSettings(key));
+                        }
+                    }
+                });
+                let _ = shown;
+            }
+            if let Some(key) = rename_row {
+                request_rename(ui.ctx(), out.response.id, &key);
+            }
+            paint_group_links(ui, &group_links, &row_rects);
+        });
+    for (command, params) in pending {
+        if app.session.active().map(|st| (st.uid, st.reverts)) != Some(doc_key) {
+            break;
+        }
+        let _ = app.run(command, params);
+    }
+    // Hotkeys play their entry or group while the panel is open and no dialog, text field or
+    // Type tool takes the keys. Require unmodified function keys and stop at the first match so
+    // shortcuts like Shift+F9 / Cmd+F9 never fire a hotkey and duplicates never double-run.
+    if !ui.ctx().egui_wants_keyboard_input() && !app.dialog_has_keys() && !crate::shortcuts::text_has_keys(app, ui.ctx()) {
+        let matched = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key).and_then(|active| {
+            for node in &active.action_studio.nodes {
+                let keyed: Vec<(u64, &Option<String>)> = match node {
+                    LiveNode::Entry(e) => vec![(e.id, &e.hotkey)],
+                    LiveNode::Group(g) => std::iter::once((g.id, &g.hotkey)).chain(g.children.iter().map(|e| (e.id, &e.hotkey))).collect(),
+                };
+                for (id, hotkey) in keyed {
+                    if let Some(hotkey) = hotkey
+                        && let Some(key) = fkey(hotkey)
+                        && ui.ctx().input(|i| {
+                            i.modifiers.is_none()
+                                && i.events.iter().any(|e| {
+                                    matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. } if *k == key && modifiers.is_none())
+                                })
+                        })
+                    {
+                        return Some((id, hotkey.clone()));
+                    }
+                }
+            }
+            None
+        });
+        if let Some((id, hotkey)) = matched
+            && hotkey_conflict(app, &hotkey).is_none()
+        {
+            acts.push(Act::Play(id));
+        }
+    }
+    match footer_pick {
+        Some(0) => {
+            let _ = app.run("actionStudio.clear", json!({}));
+        }
+        Some(1) => {
+            delete_selected(app, &selected);
+        }
+        Some(2) => {
+            if let Some(id) = picked {
+                acts.push(Act::Save(id));
+            }
+        }
+        Some(3) => {
+            let _ = app.run("actionStudio.setRecording", json!({ "paused": !recording_paused }));
+        }
+        Some(4) => {
+            lock_selected(app, &rows, &selected);
+        }
+        Some(5) => {
+            group_or_ungroup(app, &selected, &mut selection);
+        }
+        Some(6) => {
+            if playing {
+                app.ui.action_studio_ui.playing = None;
+            } else {
+                play_all(app, &selected, now);
+            }
+        }
+        _ => {}
+    }
+    // The footer may have regrouped the selection (grouping selects the new group),
+    // so it is written back after the footer ran.
+    app.ui.action_studio_ui.selection = selection;
+    app.ui.action_studio_ui.manual = manual;
+    app.ui.action_studio_ui.seen = seen;
+    for act in acts {
+        if app.session.active().map(|st| (st.uid, st.reverts)) != Some(doc_key) {
+            break;
+        }
+        match act {
+            Act::Play(id) => play(app, id, now),
+            Act::Delete(id) => {
+                let _ = app.run("actionStudio.delete", json!({ "id": id }));
+            }
+            Act::Hotkey(id, hotkey) => {
+                if let Some(ref key) = hotkey
+                    && let Some(msg) = hotkey_conflict(app, key)
+                {
+                    app.status(msg);
+                    continue;
+                }
+                if let Err(e) = app.run("actionStudio.setHotkey", json!({ "id": id, "hotkey": hotkey })) {
+                    app.status(e);
+                }
+            }
+            Act::SetLock(id, lock) => {
+                let name = match lock {
+                    Lock::None => "none",
+                    Lock::History => "history",
+                    Lock::Full => "full",
+                };
+                if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": name })) {
+                    app.status(e);
+                }
+            }
+            Act::Save(id) => save_as_action(app, id),
+            Act::CopyColor(hex) => {
+                ui.ctx().copy_text(hex.clone());
+                app.status(crate::i18n::fmt(tl!("Copied {code}"), &[("code", &hex)]));
+            }
+            Act::ColorEdit(id) => open_color_editor(app, id),
+            Act::EffectSettings(id) => {
+                let open_target = app.session.active().and_then(|st| {
+                    if entry_is_full_locked(&st.action_studio, id) {
+                        return None;
+                    }
+                    let entry = st.action_studio.find_entry(id)?;
+                    Some((entry.command.clone(), entry.params.clone()))
+                });
+                if let Some((command, params)) = open_target {
+                    let result = if command == "object.vectorHalftone" {
+                        crate::dialogs::halftone::open_for_action_studio(app, id, params)
+                    } else if let Some(effect) = params.get("effect").or_else(|| params.get("id")).and_then(Value::as_str).map(str::to_owned) {
+                        crate::dialogs::effect::open_for_action_studio(app, id, &effect, params)
+                    } else {
+                        Ok(Value::Null)
+                    };
+                    if let Err(e) = result {
+                        app.status(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The commands a drag the list reported runs: into a group, onto an entry (grouping the
+/// pair), or to a place at a level.
+fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>) -> Vec<(&'static str, Value)> {
+    if mv.copy || mv.keys.is_empty() {
+        return Vec::new();
+    }
+    // A dragged group moves as one: when its header and some of its children drag
+    // together, the children's keys name no move of their own.
+    let keys: Vec<u64> = mv
+        .keys
+        .iter()
+        .copied()
+        .filter(|key| {
+            !mv.keys.iter().any(|head| *head != *key && live.find_group(*head).is_some_and(|group| group.children.iter().any(|e| e.id == *key)))
+        })
+        .collect();
+    let mv = &craft::ui::contract::ReorderMove { keys, ..mv.clone() };
+    let (target_parent, base_index) = match mv.parent {
+        Some(parent) if live.find_group(parent).is_some() => (Some(parent), child_index_at(live, rows, mv, parent)),
+        Some(target) => {
+            return mv.keys.iter().map(|key| ("actionStudio.group", json!({ "id": key, "target": target }))).collect();
+        }
+        None => place_at(rows, mv),
+    };
+    // Anchor on the first non-dragged item at or after `base_index` in the target level so
+    // moving multiple rows keeps their order in every direction (up, down, in, or out).
+    let anchor: Option<u64> = match target_parent {
+        None => live.nodes.iter().map(LiveNode::id).filter(|id| !mv.keys.contains(id)).nth(base_index),
+        Some(group_id) => live.find_group(group_id).and_then(|g| g.children.iter().map(|e| e.id).filter(|id| !mv.keys.contains(id)).nth(base_index)),
+    };
+    let mut sim = live.clone();
+    let mut out = Vec::with_capacity(mv.keys.len());
+    for &key in &mv.keys {
+        let index = match target_parent {
+            None => {
+                let len = sim.nodes.iter().filter(|n| n.id() != key).count();
+                anchor.and_then(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == a)).unwrap_or(len)
+            }
+            Some(group_id) => sim.find_group(group_id).map_or(0, |g| {
+                let len = g.children.iter().filter(|e| e.id != key).count();
+                anchor.and_then(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == a)).unwrap_or(len)
+            }),
+        };
+        if sim.move_to(key, target_parent, index) {
+            out.push(("actionStudio.move", json!({ "id": key, "parent": target_parent, "index": index })));
+        }
+    }
+    out
+}
+
+/// The child index in group `parent` that a drop at `mv.to` (a display position in the order
+/// without the dragged rows) names. Dropping into a collapsed group appends to its children.
+fn child_index_at(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>, parent: u64) -> usize {
+    if let Some(group) = live.find_group(parent)
+        && group.collapsed
+    {
+        return group.children.len();
+    }
+    let dragged: Vec<u64> = mv.keys.clone();
+    let mut index = 0;
+    let mut in_group = false;
+    let mut position = 0;
+    for row in rows {
+        if dragged.contains(&row.key) {
+            continue;
+        }
+        if position >= mv.to {
+            break;
+        }
+        position += 1;
+        if row.group {
+            in_group = row.key == parent;
+        } else if in_group && row.depth == 1 {
+            index += 1;
+        }
+    }
+    index
+}
+
+/// The (parent group, index at that level) a drop at the top level names.
+fn place_at(rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>) -> (Option<u64>, usize) {
+    let dragged: Vec<u64> = mv.keys.clone();
+    let remaining: Vec<&Row> = rows.iter().filter(|r| !dragged.contains(&r.key)).collect();
+    let at = mv.to.min(remaining.len());
+    // Walk to the landing place: `top` counts the top-level rows before it, and `group` with
+    // `child` counts the children of the group the landing row sits among, if any.
+    let (mut top, mut group, mut child) = (0, None, 0);
+    for row in &remaining[..at] {
+        if row.depth == 0 {
+            top += 1;
+            group = if row.group { Some(row.key) } else { None };
+            child = 0;
+        } else {
+            child += 1;
+        }
+    }
+    if at < remaining.len()
+        && remaining[at].depth == 1
+        && let Some(group) = group
+    {
+        return (Some(group), child);
+    }
+    (None, top)
+}
+
+/// The selected rows' ids in list order, without the children of a selected group
+/// (the group's play already runs them).
+fn ordered_selection(rows: &[Row], selection: &Selection<u64>) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut skip_below: Option<usize> = None;
+    for row in rows {
+        if let Some(depth) = skip_below {
+            if row.depth > depth {
+                continue;
+            }
+            skip_below = None;
+        }
+        if selection.contains(&row.key) {
+            out.push(row.key);
+            if row.group {
+                skip_below = Some(row.depth);
+            }
+        }
+    }
+    out
+}
+
+/// Whether entry `id` or its containing group has a full lock.
+fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
+    live.nodes.iter().any(|node| match node {
+        LiveNode::Entry(e) if e.id == id => e.lock == Lock::Full,
+        LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => {
+            g.lock == Lock::Full || g.children.iter().any(|e| e.id == id && e.lock == Lock::Full)
+        }
+        _ => false,
+    })
+}
+
+/// Play an entry or a group: at once with Accelerated, stepped with the other speeds.
+fn play(app: &mut VectorcraftApp, id: u64, now: f64) {
+    let Some((count, entries)) = app.session.active().and_then(|st| {
+        let live = &st.action_studio;
+        if live.find_entry(id).is_some() {
+            Some((1, vec![id]))
+        } else {
+            let group = live.find_group(id)?;
+            let ids: Vec<u64> = group.children.iter().map(|e| e.id).collect();
+            Some((ids.len(), ids))
+        }
+    }) else {
+        return;
+    };
+    match app.ui.action_playback.speed {
+        PlaybackSpeed::Accelerated => match app.run("actionStudio.play", json!({ "id": id })) {
+            Ok(_) => {
+                if count > 0 {
+                    app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count, started: now });
+                }
+            }
+            Err(e) => app.status(e),
+        },
+        _ => {
+            let Some(document) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
+            if entries.is_empty() {
+                return;
+            }
+            app.ui.action_studio_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0, pause_pending: false });
+        }
+    }
+}
+
+/// Delete every selected entry or group in list order; locked ones stay behind.
+fn delete_selected(app: &mut VectorcraftApp, ids: &[u64]) {
+    let existing: Vec<u64> = match app.session.active() {
+        Some(st) => {
+            ids.iter().copied().filter(|id| st.action_studio.find_entry(*id).is_some() || st.action_studio.find_group(*id).is_some()).collect()
+        }
+        None => return,
+    };
+    let mut kept = false;
+    for id in existing {
+        match app.run("actionStudio.delete", json!({ "id": id })) {
+            Ok(out) => kept = kept || !out["deleted"].as_bool().unwrap_or(true),
+            Err(e) => {
+                app.status(e);
+                return;
+            }
+        }
+    }
+    if kept {
+        app.status(tl!("Locked items stay in the list"));
+    }
+}
+
+/// Lock or unlock the whole selection together: if anything selected is unlocked,
+/// lock everything, otherwise unlock everything. Groups carry their children along.
+fn lock_selected(app: &mut VectorcraftApp, rows: &[Row], ids: &[u64]) {
+    let any_unlocked = ids.iter().any(|id| rows.iter().find(|r| r.key == *id).is_some_and(|r| r.lock == Lock::None));
+    let lock = if any_unlocked { "full" } else { "none" };
+    for id in ids {
+        if let Err(e) = app.run("actionStudio.setLock", json!({ "id": id, "lock": lock })) {
+            app.status(e);
+            return;
+        }
+    }
+}
+
+/// Group the selected entries, or ungroup the selected groups: whichever fits.
+fn group_or_ungroup(app: &mut VectorcraftApp, selected: &[u64], selection: &mut Selection<u64>) {
+    let (groups, entries): (Vec<u64>, Vec<u64>) = match app.session.active() {
+        Some(st) => (
+            selected.iter().copied().filter(|id| st.action_studio.find_group(*id).is_some()).collect(),
+            selected.iter().copied().filter(|id| st.action_studio.find_entry(*id).is_some()).collect(),
+        ),
+        None => return,
+    };
+    if !groups.is_empty() {
+        ungroup_groups(app, &groups);
+        return;
+    }
+    if entries.len() < 2 {
+        app.status(tl!("Select two or more entries to group"));
+        return;
+    }
+    let out = match app.run("actionStudio.group", json!({ "id": entries[1], "target": entries[0] })) {
+        Ok(out) => out,
+        Err(e) => {
+            app.status(e);
+            return;
+        }
+    };
+    let Some(group) = out["group"].as_u64() else {
+        app.status(tl!("Locked entries stay out of groups"));
+        return;
+    };
+    for (offset, id) in entries[2..].iter().enumerate() {
+        if app.run("actionStudio.move", json!({ "id": id, "parent": group, "index": 2 + offset })).is_err() {
+            break;
+        }
+    }
+    *selection = Selection::single(group);
+}
+
+/// Move every child of each selected group back to the top level, in place, so the
+/// groups disband. Groups protected by a full lock (or holding a full-locked child) stay grouped.
+fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
+    for id in groups {
+        let Some((locked, at, children)) = app.session.active().and_then(|st| {
+            let live = &st.action_studio;
+            let group = live.find_group(*id)?;
+            let locked = group.lock == Lock::Full || group.children.iter().any(|e| e.lock == Lock::Full);
+            let at = live.nodes.iter().position(|n| n.id() == *id)?;
+            let children: Vec<u64> = group.children.iter().rev().map(|e| e.id).collect();
+            Some((locked, at, children))
+        }) else {
+            continue;
+        };
+        if locked {
+            app.status(tl!("Locked groups stay grouped"));
+            continue;
+        }
+        for child_id in children {
+            if app.run("actionStudio.move", json!({ "id": child_id, "index": at })).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Play the selected entries and groups one by one in list order: each at once with
+/// Accelerated, their steps queued back to back with the other speeds.
+fn play_all(app: &mut VectorcraftApp, ids: &[u64], now: f64) {
+    let Some(items): Option<Vec<(u64, Vec<u64>)>> = app.session.active().map(|st| {
+        let live = &st.action_studio;
+        ids.iter()
+            .filter_map(|&id| {
+                if live.find_entry(id).is_some() {
+                    Some((id, vec![id]))
+                } else {
+                    let group = live.find_group(id)?;
+                    Some((id, group.children.iter().map(|e| e.id).collect()))
+                }
+            })
+            .collect()
+    }) else {
+        return;
+    };
+    match app.ui.action_playback.speed {
+        PlaybackSpeed::Accelerated => {
+            let doc_key = app.session.active().map(|st| (st.uid, st.reverts));
+            let mut played = 0usize;
+            for (id, entries) in items {
+                if app.session.active().map(|st| (st.uid, st.reverts)) != doc_key {
+                    break;
+                }
+                match app.run("actionStudio.play", json!({ "id": id })) {
+                    Ok(_) => played += entries.len(),
+                    Err(e) => {
+                        app.status(e);
+                        break;
+                    }
+                }
+            }
+            if played > 0 {
+                app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count: played, started: now });
+            }
+        }
+        _ => {
+            let entries: Vec<u64> = items.into_iter().flat_map(|(_, children)| children).collect();
+            if entries.is_empty() {
+                return;
+            }
+            let Some(document) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
+            app.ui.action_studio_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0, pause_pending: false });
+        }
+    }
+}
+
+/// Run the next stepped entry when its time comes, and ask for the frame it is due in:
+/// driven from the app's frame loop so playback finishes (or cancels on doc switch) even
+/// while the Action Studio panel is hidden.
+pub(crate) fn advance_playback(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
+    let Some(mut playing) = app.ui.action_studio_ui.playing.take() else { return };
+    // The steps name entries of one document version; switch or revert and playback stops.
+    if app.session.active().map(|st| (st.uid, st.reverts)) != Some(playing.document) {
+        return;
+    }
+    if playing.next >= playing.entries.len() {
+        return;
+    }
+    let pause = match app.ui.action_playback.speed {
+        PlaybackSpeed::Pause => f64::from(app.ui.action_playback.seconds),
+        _ => 0.0,
+    };
+    // The pause after a step starts in this frame, the frame after that step ran, so a
+    // step that took longer than the pause does not shorten it.
+    if playing.pause_pending {
+        playing.pause_pending = false;
+        playing.due = now + pause;
+        if pause > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(pause));
+        }
+        app.ui.action_studio_ui.playing = Some(playing);
+        return;
+    }
+    if now < playing.due {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(playing.due - now));
+        app.ui.action_studio_ui.playing = Some(playing);
+        return;
+    }
+    let id = playing.entries[playing.next];
+    playing.next += 1;
+    if let Err(e) = app.run("actionStudio.play", json!({ "id": id })) {
+        app.status(e);
+        return;
+    }
+    if playing.next < playing.entries.len() {
+        playing.pause_pending = pause > 0.0;
+        ctx.request_repaint();
+        app.ui.action_studio_ui.playing = Some(playing);
+    } else if !playing.entries.is_empty() {
+        app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count: playing.entries.len(), started: now });
+        ctx.request_repaint();
+    }
+}
+
+/// Save an entry or a group as a regular action in the Actions panel's current set: one
+/// `command.batch` step holding the entry's flattened steps, so the action plays them with
+/// the same per-step execution options Action Studio playback uses.
+fn save_as_action(app: &mut VectorcraftApp, id: u64) {
+    let out = match app.run("actionStudio.steps", json!({ "id": id })) {
+        Ok(out) => out,
+        Err(e) => return app.status(e),
+    };
+    let name = out["name"].as_str().unwrap_or("Action Studio").to_string();
+    let steps: Vec<Value> = out["steps"].as_array().cloned().unwrap_or_default();
+    if steps.is_empty() {
+        return app.status(tl!("Nothing to save: the entry has no steps.").to_string());
+    }
+    let name = app.ui.actions.unique_name(&name);
+    let batch = craft::automation::actions::ActionStep::new("command.batch", json!({ "label": name, "commands": steps }));
+    let mut action = craft::automation::actions::Action::new(name.clone(), vec![batch]);
+    // Into the current set while it lasts, as New Action saves, else the first set.
+    let sets = app.ui.actions.sets();
+    action.set = app
+        .ui
+        .action_set
+        .as_deref()
+        .filter(|current| sets.iter().any(|s| s == current))
+        .map(str::to_owned)
+        .or_else(|| sets.first().map(|s| s.to_string()));
+    if let Err(e) = app.ui.actions.push(action) {
+        app.status(e.to_string());
+    }
+}
+
+/// Check whether `hotkey` is already used by an Action's function key or the live keymap.
+fn hotkey_conflict(app: &VectorcraftApp, hotkey: &str) -> Option<String> {
+    let chord = craft::keymap::Chord::parse(hotkey).ok()?;
+    for (name, action_chord) in crate::panels::actions::function_keys(&app.ui.actions) {
+        if action_chord == chord {
+            return Some(crate::i18n::fmt(tl!("{key} is already assigned to action {name}"), &[("key", hotkey), ("name", &name)]));
+        }
+    }
+    if let Some(keymap) = app.ui_ctx.as_ref().and_then(craft::ui::runtime::commands::keymap) {
+        for def in keymap.catalog() {
+            if keymap.bindings(&def.command).iter().any(|b| b.trigger.single_chord() == Some(chord)) {
+                return Some(crate::i18n::fmt(tl!("{key} is already assigned to {name}"), &[("key", hotkey), ("name", &def.label)]));
+            }
+        }
+    }
+    None
+}
+
+/// The egui key an eligible stored hotkey name (`F9`..=`F12`) names.
+fn fkey(name: &str) -> Option<egui::Key> {
+    if !ActionStudio::is_allowed_hotkey(name) {
+        return None;
+    }
+    use egui::Key::*;
+    Some(match name {
+        "F9" => F9,
+        "F10" => F10,
+        "F11" => F11,
+        "F12" => F12,
+        _ => return None,
+    })
+}
+
+/// The panel menu's rows (the settings hamburger).
+pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+    vec![
+        PanelRow::Command(CommandRef::new("ui.actionStudio.playbackOptions")),
+        PanelRow::Command(CommandRef::new("ui.actionStudio.limit")),
+        PanelRow::Separator,
+        PanelRow::Command(CommandRef::new("ui.actionStudio.pauseRecording")),
+        PanelRow::Command(CommandRef::new("ui.actionStudio.recordOnStart")),
+        PanelRow::Command(CommandRef::new("ui.actionStudio.playSelected")),
+    ]
+}
+
+/// The titles and enabled states of [`menu_rows`].
+pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    let state = |title: &'static str, enabled: bool| CommandState::new().title(title).enabled(enabled);
+    let live = app.session.active().map(|st| &st.action_studio);
+    states.set(CommandRef::new("ui.actionStudio.playbackOptions"), state(tl!("Playback Options…"), true));
+    states.set(CommandRef::new("ui.actionStudio.limit"), state(tl!("History Limit…"), live.is_some()));
+    states.set(
+        CommandRef::new("ui.actionStudio.pauseRecording"),
+        state(tl!("Pause Recording"), live.is_some()).checked(live.is_some_and(|l| l.recording_paused)),
+    );
+    states.set(
+        CommandRef::new("ui.actionStudio.recordOnStart"),
+        state(tl!("Record on Start"), true).checked(app.session.prefs.action_studio_auto_record),
+    );
+    states.set(
+        CommandRef::new("ui.actionStudio.playSelected"),
+        state(tl!("Play Selected Entry or Group"), app.ui.action_studio_ui.selection.lead.is_some()),
+    );
+}
+
+/// Runs the panel menu's own rows; `None` for an id that is not one of them.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+    match id {
+        "ui.actionStudio.playbackOptions" => {
+            crate::dialogs::action_playback::open(app);
+            Some(Ok(Value::Null))
+        }
+        "ui.actionStudio.limit" => Some(crate::dialogs::action_studio_limit::open(app).map(|_| Value::Null)),
+        "ui.actionStudio.pauseRecording" => {
+            let on = app.session.active().is_some_and(|st| st.action_studio.recording_paused);
+            Some(app.run("actionStudio.setRecording", json!({ "paused": !on })))
+        }
+        "ui.actionStudio.recordOnStart" => {
+            let on = app.session.prefs.action_studio_auto_record;
+            Some(app.run("prefs.set", json!({ "key": "actionStudioAutoRecord", "value": !on })))
+        }
+        "ui.actionStudio.playSelected" => {
+            let selected = {
+                let active = app.session.active()?;
+                // The selection belongs to its document (see `show`); another document's
+                // selection plays nothing here.
+                if app.ui.action_studio_ui.doc != Some((active.uid, active.reverts)) {
+                    return Some(Ok(Value::Null));
+                }
+                let rows = flatten(&active.action_studio, &active.doc);
+                ordered_selection(&rows, &app.ui.action_studio_ui.selection)
+            };
+            let now = app.ui_ctx.as_ref().map_or(0.0, |ctx| ctx.input(|i| i.time));
+            play_all(app, &selected, now);
+            Some(Ok(Value::Null))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panel_harness::{Panel, previews_of};
+    use vectorcraft_color::Color;
+    use vectorcraft_engine::Session;
+
+    fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
+        app.session.execute(id, &p).unwrap()
+    }
+
+    fn entries(app: &VectorcraftApp) -> usize {
+        app.session.active().map_or(0, |st| st.action_studio.entry_count())
+    }
+
+    #[test]
+    fn the_panel_lists_recorded_commands_and_plays_the_selection() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(panel.shows("Rectangle"), "the recorded step is listed by its command's name");
+        panel.click("Rectangle");
+        panel.click("Play Selected Entry or Group");
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 2, "playing the entry drew the rectangle again");
+    }
+
+    #[test]
+    fn playing_several_selected_entries_runs_each_one() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        {
+            let mut app = panel.app();
+            let ids: Vec<u64> = app
+                .session
+                .active()
+                .unwrap()
+                .action_studio
+                .nodes
+                .iter()
+                .filter_map(|n| match n {
+                    LiveNode::Entry(e) if e.command == "shape.rectangle" => Some(e.id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids.len(), 2);
+            let lead = ids.last().copied();
+            app.ui.action_studio_ui.selection = Selection::new(ids, lead, None);
+        }
+        panel.click("Play Selected Entry or Group");
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 4, "each selected entry played once");
+    }
+
+    #[test]
+    fn saving_an_entry_as_an_action_keeps_it_as_one_batch_step() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let live = run(&mut app, "actionStudio.list", json!({}));
+        let entry = live["actionStudio"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["command"] == "shape.rectangle")
+            .and_then(|n| n["id"].as_u64())
+            .unwrap();
+        save_as_action(&mut app, entry);
+        let saved = app.ui.actions.actions().iter().find(|a| a.name.starts_with("Rectangle")).expect("the saved action");
+        assert_eq!(saved.steps.len(), 1, "the entry is one batch step, not one step per command");
+        let step = &saved.steps[0];
+        assert_eq!(step.command, "command.batch");
+        let inner = step.params["commands"].as_array().expect("the batch step holds the entry's steps");
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0]["command"], "shape.rectangle");
+    }
+
+    #[test]
+    fn pausing_recording_in_the_footer_stops_new_entries() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        {
+            let mut app = panel.app();
+            assert!(app.session.active().unwrap().action_studio.recording_paused, "recording starts paused");
+            run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        }
+        panel.frame();
+        assert_eq!(entries(&panel.app()), 0, "nothing was recorded while paused");
+        panel.click("Resume Recording");
+        {
+            let mut app = panel.app();
+            assert!(!app.session.active().unwrap().action_studio.recording_paused);
+            run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        }
+        panel.frame();
+        assert_eq!(entries(&panel.app()), 1, "resuming records again");
+        panel.click("Pause Recording");
+        {
+            let mut app = panel.app();
+            assert!(app.session.active().unwrap().action_studio.recording_paused);
+            run(&mut app, "shape.rectangle", json!({ "x": 160, "y": 20, "width": 60, "height": 60 }));
+        }
+        panel.frame();
+        assert_eq!(entries(&panel.app()), 1, "nothing was recorded while paused");
+    }
+
+    #[allow(clippy::field_reassign_with_default)] // private bookkeeping fields prevent struct literal outside vectorcraft-doc
+    fn recording_live() -> ActionStudio {
+        let mut live = ActionStudio::default();
+        live.recording_paused = false;
+        live
+    }
+
+    #[test]
+    fn dropping_into_a_collapsed_group_appends_to_its_children() {
+        let mut live = recording_live();
+        let a = live.record("a".into(), "a".into(), json!({})).unwrap();
+        let b = live.record("b".into(), "b".into(), json!({})).unwrap();
+        let c = live.record("c".into(), "c".into(), json!({})).unwrap();
+        let group = live.group_onto(b, a).unwrap();
+        assert!(live.set_collapsed(group, true));
+        let rows = flatten(&live, &Document::new(200.0, 200.0));
+        let mv = craft::ui::contract::ReorderMove { key: c, keys: vec![c], parent: Some(group), to: 0, copy: false };
+        assert_eq!(child_index_at(&live, &rows, &mv, group), 2);
+    }
+
+    #[test]
+    fn modified_function_key_does_not_fire_action_studio_hotkey() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let entry = app
+            .session
+            .active()
+            .unwrap()
+            .action_studio
+            .nodes
+            .iter()
+            .find(|n| matches!(n, LiveNode::Entry(e) if e.command == "shape.rectangle"))
+            .unwrap()
+            .id();
+        run(&mut app, "actionStudio.setHotkey", json!({ "id": entry, "hotkey": "F9" }));
+        let mut panel = Panel::new(app, show);
+        let key = |pressed, modifiers| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers };
+        panel.frame_with(vec![key(true, egui::Modifiers::SHIFT), key(false, egui::Modifiers::SHIFT)]);
+        {
+            let mut app = panel.app();
+            run(&mut app, "select.all", json!({}));
+            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F9 event modifiers must not fire an F9 hotkey");
+        }
+        panel.frame_with(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+            key(true, egui::Modifiers::SHIFT),
+            key(false, egui::Modifiers::SHIFT),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]);
+        {
+            let mut app = panel.app();
+            run(&mut app, "select.all", json!({}));
+            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F9 must not fire an F9 hotkey");
+        }
+        panel.frame_with(vec![key(true, egui::Modifiers::NONE), key(false, egui::Modifiers::NONE)]);
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 2, "unmodified F9 fires its hotkey");
+    }
+
+    #[test]
+    fn transform_kinds_lead_and_the_command_follows_in_brackets() {
+        let doc = Document::new(200.0, 200.0);
+        let bare: Option<String> = None;
+        let row = |matrix: &[f64; 6]| entry_parts("Transform", "object.transform", &json!({ "matrix": matrix }), &doc, &bare, Lock::None);
+        let (name, detail) = row(&[1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
+        assert_eq!(name, "Shear", "an axis shear leads with its kind");
+        assert!(detail.contains("Transform"), "the command follows in brackets: {detail}");
+        let (name, _) = row(&[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(name, "Reflect", "a mirrored scale is a reflection, not a scale");
+        let (name, _) = row(&[0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
+        assert!(name.contains("Rotate") && name.contains("Scale"), "a scaled rotation names both: {name}");
+        let (name, _) = row(&[1.5, 0.5, 0.5, 1.5, 0.0, 0.0]);
+        assert_eq!(name, "Scale", "a scale about a rotated frame is still a scale");
+        let (name, detail) = row(&[1.0, 0.5, -0.3, 1.0, 0.0, 0.0]);
+        assert_eq!(name, "Transform", "a combined matrix no kind names stays a bare transform");
+        assert!(detail.is_empty(), "and it shows no brackets: {detail}");
+    }
+
+    #[test]
+    fn copies_name_themselves_in_the_transform_detail() {
+        let doc = Document::new(200.0, 200.0);
+        let bare: Option<String> = None;
+        let (name, detail) =
+            entry_parts("Transform", "object.transform", &json!({ "matrix": [1.0, 0.0, 0.5, 1.0, 0.0, 0.0], "copy": true }), &doc, &bare, Lock::None);
+        assert_eq!(name, "Shear", "the kind still leads");
+        assert!(detail.contains("Transform") && detail.contains("copy"), "the command and the copy follow: {detail}");
+        let (_, detail) = entry_parts("Rotate", "object.rotate", &json!({ "angle": 30.0, "copy": true }), &doc, &bare, Lock::None);
+        assert!(detail.contains("copy"), "a copying rotate says it copies: {detail}");
+        let (_, detail) = entry_parts("Rotate", "object.rotate", &json!({ "angle": 30.0 }), &doc, &bare, Lock::None);
+        assert!(detail.is_empty(), "a rotate without a copy shows no detail: {detail}");
+    }
+
+    #[test]
+    fn fill_and_stroke_details_omit_hex_and_keep_none() {
+        let doc = Document::new(200.0, 200.0);
+        let bare: Option<String> = None;
+        let row = |command: &str, params: Value| entry_parts("Fill", command, &params, &doc, &bare, Lock::None);
+        let (name, detail) = row("paint.setFill", json!({ "color": "#ff0000" }));
+        assert_eq!(name, "Fill", "a hex fill keeps the command name instead of the hex code");
+        assert!(detail.is_empty(), "and shows no redundant bracket detail: {detail}");
+        let (name, _) = row("paint.setStroke", json!({ "color": [255.0, 0.0, 0.0] }));
+        assert_eq!(name, "Fill", "a 0..255 triple omits its hex code");
+        let (name, _) = row("paint.setFill", json!({ "color": { "gray": 0.5 } }));
+        assert_eq!(name, "Fill", "a gray omits its hex code");
+        let (name, _) = row("paint.setStroke", json!({ "color": { "l": 100.0, "a": 0.0, "b": 0.0 } }));
+        assert_eq!(name, "Fill", "a Lab white omits its hex code");
+        let (name, _) = row("paint.setFill", json!({ "color": { "c": 0.0, "m": 100.0, "y": 100.0, "k": 0.0 } }));
+        assert!(!name.contains('#'), "a CMYK colour omits its hex code: {name}");
+        let (name, _) = row("paint.setFill", json!({ "none": true }));
+        assert_eq!(name, "none", "a cleared paint shows none, not nothing");
+        let (name, _) = row("paint.setStroke", json!({ "swatch": null }));
+        assert_eq!(name, "none", "a null swatch names none");
+    }
+
+    #[test]
+    fn a_swatch_fill_resolves_the_same_swatch_as_a_plain_colour() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "swatch.new", json!({ "name": "Studio Red", "color": "#ff0000" }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "select.all", json!({}));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        // What the toolbar's swatch wells run: the same command with a swatch name.
+        run(&mut app, "paint.setFill", json!({ "swatch": "Studio Red" }));
+        // What the Color panel runs: the same command with a plain colour.
+        run(&mut app, "paint.setStroke", json!({ "color": "#ff0000" }));
+        let live = app.session.active().unwrap().action_studio.clone();
+        let doc = app.session.active().unwrap().doc.clone();
+        let hexes: Vec<String> = live
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                LiveNode::Entry(e) if e.command == "paint.setFill" || e.command == "paint.setStroke" => {
+                    Some(entry_swatch(&e.command, &e.params, &doc)?.hex)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hexes, vec!["#FF0000", "#FF0000"], "a toolbar swatch pick resolves the same colour as a plain colour: {hexes:?}");
+        let names: Vec<String> = live
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                LiveNode::Entry(e) if e.command == "paint.setFill" || e.command == "paint.setStroke" => {
+                    Some(entry_parts(&e.name, &e.command, &e.params, &doc, &e.hotkey, e.lock).0)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(names.iter().all(|n| !n.contains('#')), "no 6-digit hex code appears in row names: {names:?}");
+    }
+
+    #[test]
+    fn an_applied_effect_names_its_type_first() {
+        let doc = Document::new(200.0, 200.0);
+        let bare: Option<String> = None;
+        let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({ "effect": "stylize.dropShadow" }), &doc, &bare, Lock::None);
+        assert_eq!(name, "Drop Shadow", "the effect type leads");
+        assert!(detail.contains("Apply Effect"), "the command follows in brackets: {detail}");
+        let (name, detail) = entry_parts("Apply Effect", "effect.apply", &json!({}), &doc, &bare, Lock::None);
+        assert_eq!(name, "Apply Effect", "without a known effect the name stays");
+        assert!(detail.is_empty(), "and it shows no brackets: {detail}");
+    }
+
+    #[test]
+    fn dragging_a_group_header_with_its_children_moves_the_group_once() {
+        let mut live = recording_live();
+        let a = live.record("a".into(), "a".into(), json!({})).unwrap();
+        let b = live.record("b".into(), "b".into(), json!({})).unwrap();
+        live.record("c".into(), "c".into(), json!({})).unwrap();
+        let group = live.group_onto(b, a).unwrap();
+        let rows = flatten(&live, &Document::new(200.0, 200.0));
+        // The list drags the grabbed selection: the header with the selected child.
+        let mv = craft::ui::contract::ReorderMove { key: group, keys: vec![group, b], to: 3, copy: false, parent: None };
+        let commands = move_commands(&live, &rows, &mv);
+        assert_eq!(commands.len(), 1, "the group drags as a single item, not once per dragged row");
+        assert_eq!(commands[0].1["id"], json!(group), "the one move is the group's");
+    }
+
+    #[test]
+    fn playing_a_group_starts_from_its_first_entry() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let first_two: Vec<u64> = app
+            .session
+            .active()
+            .unwrap()
+            .action_studio
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                LiveNode::Entry(e) if e.command == "shape.rectangle" => Some(e.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(first_two.len(), 2);
+        let group = run(&mut app, "actionStudio.group", json!({ "id": first_two[1], "target": first_two[0] }))["group"].as_u64().unwrap();
+        app.ui.action_playback.speed = PlaybackSpeed::Step;
+        play_all(&mut app, &[group], 0.0);
+        let playing = app.ui.action_studio_ui.playing.as_ref().expect("a stepped group play queues its entries");
+        assert_eq!(playing.entries, first_two, "a played group starts from its first entry, in list order");
+    }
+
+    fn entry_ids(app: &VectorcraftApp, command: &str) -> Vec<u64> {
+        app.session
+            .active()
+            .unwrap()
+            .action_studio
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                LiveNode::Entry(e) if e.command == command => Some(e.id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_entries_select_the_last_by_default() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        let app = panel.app();
+        let ui = &app.ui.action_studio_ui;
+        let last = entry_ids(&app, "shape.rectangle").into_iter().max().unwrap();
+        assert_eq!(ui.selection.lead, Some(last), "the last recorded entry is selected");
+        assert!(!ui.manual, "nothing was picked by hand");
+    }
+
+    #[test]
+    fn recording_a_new_entry_selects_it_even_after_a_manual_pick() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.click("Rectangle");
+        panel.frame();
+        let first = entry_ids(&panel.app(), "shape.rectangle")[0];
+        assert_eq!(panel.app().ui.action_studio_ui.selection.lead, Some(first), "the click picks the first row");
+        assert!(panel.app().ui.action_studio_ui.manual, "picking is manual");
+        // Without a new entry, the manual pick stays selected.
+        panel.frame();
+        assert_eq!(panel.app().ui.action_studio_ui.selection.lead, Some(first), "a manual pick holds with no new entry");
+        {
+            let mut app = panel.app();
+            run(&mut app, "shape.rectangle", json!({ "x": 160, "y": 20, "width": 60, "height": 60 }));
+        }
+        panel.frame();
+        let app = panel.app();
+        let last = entry_ids(&app, "shape.rectangle").into_iter().max().unwrap();
+        assert_eq!(app.ui.action_studio_ui.selection.lead, Some(last), "a newly recorded entry is selected");
+        assert!(!app.ui.action_studio_ui.manual, "following a new entry clears manual selection");
+        assert_eq!(app.ui.action_studio_ui.seen, last);
+    }
+
+    #[test]
+    fn clicking_empty_area_clears_the_selection() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(panel.app().ui.action_studio_ui.selection.lead.is_some(), "a recorded entry is selected first");
+        panel.click_at(egui::pos2(150.0, 800.0));
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(app.ui.action_studio_ui.selection.lead, None, "the empty click clears the selection");
+        assert!(!app.ui.action_studio_ui.manual, "clearing hands back the default behaviour");
+    }
+
+    #[test]
+    fn deleting_the_selection_falls_back_to_the_last() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        let last = entry_ids(&panel.app(), "shape.rectangle").into_iter().max().unwrap();
+        assert_eq!(panel.app().ui.action_studio_ui.selection.lead, Some(last));
+        panel.click("Delete Selected Entries");
+        panel.frame();
+        let app = panel.app();
+        let first = entry_ids(&app, "shape.rectangle")[0];
+        assert_eq!(app.ui.action_studio_ui.selection.lead, Some(first), "losing the selection falls back to the last entry left");
+    }
+
+    #[test]
+    fn color_rows_paint_their_swatch() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "paint.setFill", json!({ "color": "#ff0000" }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(previews_of(&mut panel, Color::rgb(1.0, 0.0, 0.0)) >= 1, "the recorded colour paints a swatch");
+    }
+
+    #[test]
+    fn locked_color_rows_still_paint_their_swatch() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "paint.setFill", json!({ "color": "#ff0000" }));
+        let fill = entry_ids(&app, "paint.setFill")[0];
+        run(&mut app, "actionStudio.setLock", json!({ "id": fill, "lock": "full" }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(previews_of(&mut panel, Color::rgb(1.0, 0.0, 0.0)) >= 1, "a locked colour row still paints its swatch");
+    }
+
+    #[test]
+    fn hotkey_refuses_key_held_by_an_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
+        let mut action = craft::automation::actions::Action::new("Hold F9", Vec::new());
+        action.set = Some("Test".into());
+        crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
+        app.ui.actions.push(action).unwrap();
+        assert!(hotkey_conflict(&app, "F9").is_some(), "F9 held by an Action must be refused");
+        assert!(hotkey_conflict(&app, "F10").is_none(), "free F10 is allowed");
+    }
+
+    #[test]
+    fn hotkey_does_not_play_when_key_is_taken_by_an_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let entry = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.setHotkey", json!({ "id": entry, "hotkey": "F9" }));
+        // An action later claims F9: pressing F9 in the panel must not play the entry.
+        crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
+        let mut action = craft::automation::actions::Action::new("Hold F9", Vec::new());
+        action.set = Some("Test".into());
+        crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
+        app.ui.actions.push(action).unwrap();
+        let mut panel = Panel::new(app, show);
+        let key = |pressed| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        panel.frame_with(vec![key(true), key(false)]);
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 1, "F9 taken by an Action must not play the entry");
+    }
+
+    #[test]
+    fn effect_gear_button_keeps_selection_and_blocks_locked_entries() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": "stylize.dropShadow", "params": {} }));
+        let fx_id = entry_ids(&app, "effect.apply")[0];
+        let sel_before = app.session.active().unwrap().selection.clone();
+        let before = entries(&app);
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.click("Effect Settings…");
+        panel.frame();
+        {
+            let app = panel.app();
+            assert_eq!(app.session.active().unwrap().selection, sel_before, "clicking the gear preserves the selection");
+            assert_eq!(entries(&app), before, "opening Effect Settings is not recorded");
+            assert!(app.effect_dialogs.effect.is_some(), "clicking the gear opens the effect settings dialog");
+        }
+        // Fully locked effect entries disable the gear and clicking it opens no dialog.
+        {
+            let mut app = panel.app();
+            app.effect_dialogs.effect = None;
+            run(&mut app, "actionStudio.setLock", json!({ "id": fx_id, "lock": "full" }));
+        }
+        panel.frame();
+        assert!(!panel.enabled("Effect Settings…"), "gear is disabled on a fully locked entry");
+        let gear_pos = panel.rect("Effect Settings…").center();
+        panel.click_at(gear_pos);
+        panel.frame();
+        assert!(panel.app().effect_dialogs.effect.is_none(), "clicking the disabled gear opens no dialog");
+    }
+
+    #[test]
+    fn copying_a_color_code_keeps_the_entry() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "paint.setFill", json!({ "color": "#ff0000" }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.secondary_click("Fill");
+        panel.click_menu_item("Copy Color Code");
+        panel.frame();
+        let app = panel.app();
+        let params = app.session.active().unwrap().action_studio.find_entry(entry_ids(&app, "paint.setFill")[0]).unwrap().params.clone();
+        assert_eq!(params, json!({ "color": "#ff0000" }), "copying changes nothing");
+    }
+
+    #[test]
+    fn the_color_editor_uses_the_swatches_color_picker() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "paint.setFill", json!({ "color": "#ff0000" }));
+        let mut app = crate::testing::windowed(app);
+        let fill_id = entry_ids(&app, "paint.setFill")[0];
+        open_color_editor(&mut app, fill_id);
+        let picker_id = crate::dialogs::color_picker::open_picker(&app).expect("the Swatches Color Picker opens");
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker_id, "color", json!("#00ff00"))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, picker_id));
+        crate::dialogs::color_picker::pump(&mut app, &ctx);
+        assert!(crate::dialogs::color_picker::open_picker(&app).is_none(), "confirming closes the picker");
+        let params = app.session.active().unwrap().action_studio.find_entry(fill_id).unwrap().params.clone();
+        assert_eq!(params, json!({ "color": [0.0, 1.0, 0.0] }), "confirming writes the picked colour in its native model");
+        assert_eq!(entry_ids(&app, "paint.setFill").len(), 1, "no duplicate fill entry is recorded");
+    }
+
+    #[test]
+    fn effect_rows_offer_their_settings() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": "threeD.extrude", "params": {} }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        let name = {
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            flatten(&st.action_studio, &st.doc).into_iter().find(|r| r.effect.is_some()).map(|r| r.name).unwrap()
+        };
+        panel.secondary_click(&name);
+        assert!(panel.shows("Effect Settings…"), "a known effect offers its settings");
+    }
+
+    #[test]
+    fn hex_codes_parse_both_cases_with_or_without_a_hash() {
+        assert_eq!(parse_hex_color("#ff0000"), Some(Color32::from_rgb(255, 0, 0)));
+        assert_eq!(parse_hex_color("00FF00"), Some(Color32::from_rgb(0, 255, 0)));
+        assert_eq!(parse_hex_color("#0000ff"), Some(Color32::BLUE));
+        for bad in ["", "#fff", "#gggggg", "#ff00000", "red", "#ff00"] {
+            assert_eq!(parse_hex_color(bad), None, "{bad:?} is not a hex code");
+        }
+    }
+
+    #[test]
+    fn hex_codes_round_trip() {
+        assert_eq!(hex_of_color(Color32::from_rgb(255, 0, 0)), "#FF0000");
+        for code in ["#FF0000", "#00ff00", "#0000FF"] {
+            assert_eq!(hex_of_color(parse_hex_color(code).unwrap()), code.to_ascii_uppercase());
+        }
+    }
+
+    #[test]
+    fn color_rows_resolve_their_hex() {
+        let doc = Document::new(200.0, 200.0);
+        let swatch = entry_swatch("paint.setFill", &json!({ "color": "#ff0000" }), &doc).expect("a hex colour resolves");
+        assert_eq!(swatch.hex.as_str(), "#FF0000");
+        assert_eq!(swatch.color, Color32::from_rgb(255, 0, 0));
+        assert!(entry_swatch("paint.setFill", &json!({ "none": true }), &doc).is_none(), "none paints no swatch");
+        assert!(entry_swatch("object.rotate", &json!({ "angle": 5 }), &doc).is_none(), "a transform is no colour");
+    }
+
+    #[test]
+    fn effect_rows_open_settings_only_for_known_effects() {
+        assert_eq!(entry_effect("effect.apply", &json!({ "effect": "threeD.extrude" })), Some("threeD.extrude".to_string()));
+        assert_eq!(entry_effect("appearance.addEffect", &json!({ "effect": "stylize.dropShadow" })), Some("stylize.dropShadow".to_string()));
+        assert_eq!(entry_effect("object.vectorHalftone", &json!({})), Some("object.vectorHalftone".to_string()));
+        assert_eq!(entry_effect("effect.apply", &json!({ "effect": "missing.effect" })), None);
+        assert_eq!(entry_effect("paint.setFill", &json!({ "color": "#ff0000" })), None);
+    }
+
+    #[test]
+    fn effect_settings_edits_entry_in_place_and_halftone_reopens() {
+        use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
+        run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": effect, "params": { "frequency": 12.0 } }));
+        let entry_id = entry_ids(&app, "effect.apply")[0];
+        let count_before = entries(&app);
+        let stored_before = app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        // Open Effect Settings… for Vector Halftone: must seed with 12.0 and update in place on OK.
+        crate::dialogs::effect::open_for_action_studio(&mut app, entry_id, effect, stored_before).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialog_id = app.effect_dialogs.effect.as_ref().unwrap().id;
+        let shown = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(dialog_id).unwrap().fields().number("frequency"));
+        assert_eq!(shown, Some(12.0), "Vector Halftone reopens with the entry's recorded frequency");
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog_id, "frequency", json!(27.0))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(app.effect_dialogs.effect.is_none(), "OK closes the dialog");
+        assert_eq!(entries(&app), count_before, "Effect Settings… does not record a new entry");
+        let updated = app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        assert_eq!(updated["params"]["frequency"].as_f64(), Some(27.0), "entry params updated in place: {updated}");
+    }
+
+    #[test]
+    fn vector_halftone_command_reopens_and_updates_in_place() {
+        use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "object.vectorHalftone", json!({ "frequency": 15.0 }));
+        let entry_id = entry_ids(&app, "object.vectorHalftone")[0];
+        let count_before = entries(&app);
+        let stored_before = app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        crate::dialogs::halftone::open_for_action_studio(&mut app, entry_id, stored_before).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialog_id = app.effect_dialogs.halftone.as_ref().unwrap().id;
+        let shown = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(dialog_id).unwrap().fields().number("frequency"));
+        assert_eq!(shown, Some(15.0), "object.vectorHalftone reopens with its recorded frequency");
+        app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog_id, "frequency", json!(25.0))).unwrap();
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(app.effect_dialogs.halftone.is_none(), "OK closes the dialog");
+        assert_eq!(entries(&app), count_before, "updating Vector Halftone records no new entry");
+        let updated = app.session.active().unwrap().action_studio.find_entry(entry_id).unwrap().params.clone();
+        assert_eq!(updated["frequency"].as_f64(), Some(25.0), "entry params updated in place: {updated}");
+    }
+
+    #[test]
+    fn record_on_start_menu_item_toggles_pref() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        assert!(!app.session.prefs.action_studio_auto_record);
+        super::run(&mut app, "ui.actionStudio.recordOnStart", &json!({})).unwrap().unwrap();
+        assert!(app.session.prefs.action_studio_auto_record);
+        super::run(&mut app, "ui.actionStudio.recordOnStart", &json!({})).unwrap().unwrap();
+        assert!(!app.session.prefs.action_studio_auto_record);
+    }
+
+    #[test]
+    fn played_notice_formats_and_fades_with_ease_out() {
+        assert_eq!(played_notice_text(1), "1 item played");
+        assert_eq!(played_notice_text(3), "3 items played");
+        assert!((notice_alpha(0.0) - 1.0).abs() < 1e-6);
+        assert!(notice_alpha(1.0) > 0.0 && notice_alpha(1.0) < 0.5, "cubic ease-out at midpoint: {}", notice_alpha(1.0));
+        assert!((notice_alpha(PLAYED_NOTICE_SECS) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dragging_multiple_rows_preserves_their_order() {
+        let mut live = recording_live();
+        let a = live.record("a".into(), "a".into(), json!({})).unwrap();
+        let b = live.record("b".into(), "b".into(), json!({})).unwrap();
+        let c = live.record("c".into(), "c".into(), json!({})).unwrap();
+        let d = live.record("d".into(), "d".into(), json!({})).unwrap();
+        let rows = flatten(&live, &Document::new(200.0, 200.0));
+        // Drag [c, d] before a -> [c, d, a, b].
+        let mv = craft::ui::contract::ReorderMove { key: c, keys: vec![c, d], to: 0, copy: false, parent: None };
+        let mut sim = live.clone();
+        for (_, p) in move_commands(&live, &rows, &mv) {
+            sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize);
+        }
+        assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [c, d, a, b]);
+        // Drag [a, b] after d -> [c, d, a, b].
+        let mv = craft::ui::contract::ReorderMove { key: a, keys: vec![a, b], to: 2, copy: false, parent: None };
+        let mut sim = live.clone();
+        for (_, p) in move_commands(&live, &rows, &mv) {
+            sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize);
+        }
+        assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [c, d, a, b]);
+    }
+
+    #[test]
+    fn stepped_playback_advances_from_frame_loop_while_panel_is_hidden() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 10, "y": 10, "width": 20, "height": 20 }));
+        let rect_entry = entry_ids(&app, "shape.rectangle")[0];
+        let doc_key = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        let before = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        app.ui.action_playback.speed = PlaybackSpeed::Step;
+        app.ui.action_studio_ui.playing =
+            Some(LivePlaying { document: doc_key, entries: vec![rect_entry, rect_entry], next: 0, due: 0.0, pause_pending: false });
+        let ctx = app.ui_ctx.clone().unwrap();
+        // Run frame loop ticks without drawing the Action Studio panel.
+        advance_playback(&mut app, &ctx, 1.0);
+        advance_playback(&mut app, &ctx, 2.0);
+        assert!(app.ui.action_studio_ui.playing.is_none(), "stepped playback finishes while hidden");
+        let after = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        assert_eq!(after, before + 2, "both stepped entries played from frame loop");
+    }
+
+    #[test]
+    fn hotkeys_stay_silent_while_type_tool_or_dialog_has_keys() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let rect_entry = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.setHotkey", json!({ "id": rect_entry, "hotkey": "F9" }));
+        // Activate the Type tool and click on the canvas to start editing text so
+        // shortcuts::text_has_keys reports true.
+        app.run("tool.select", json!({ "tool": "type" })).unwrap();
+        let v = vectorcraft_engine::ViewInfo::default();
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Down, 100.0, 100.0), v).unwrap();
+        app.session.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Up, 100.0, 100.0), v).unwrap();
+        assert!(app.session.tool_wants_text(), "Type tool is actively editing text");
+        let before = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        let mut panel = Panel::new(app, show);
+        let key = |pressed| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        panel.frame_with(vec![key(true), key(false)]);
+        let after = panel.app().session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        assert_eq!(after, before, "hotkey does not fire while Type tool wants text keys");
+    }
+}

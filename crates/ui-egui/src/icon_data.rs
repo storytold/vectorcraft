@@ -37,6 +37,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-artboard", include_bytes!("../../../assets/icons/dc-artboard.svg")),
     ("dc-artboard-options", include_bytes!("../../../assets/icons/dc-artboard-options.svg")),
     ("dc-artboards", include_bytes!("../../../assets/icons/dc-artboards.svg")),
+    ("dc-blank", include_bytes!("../../../assets/icons/dc-blank.svg")),
     ("dc-blend", include_bytes!("../../../assets/icons/dc-blend.svg")),
     // PLAN: the two blend-align files are object-panels-w4's; the rows wait for them.
     ("dc-blend-align-page", include_bytes!("../../../assets/icons/dc-blend-align-page.svg")),
@@ -127,6 +128,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-line", include_bytes!("../../../assets/icons/dc-line.svg")),
     ("dc-line-cut", include_bytes!("../../../assets/icons/dc-line-cut.svg")),
     ("dc-list-view", include_bytes!("../../../assets/icons/dc-list-view.svg")),
+    ("dc-action-studio", include_bytes!("../../../assets/icons/dc-action-studio.svg")),
     ("dc-live-bucket", include_bytes!("../../../assets/icons/dc-live-bucket.svg")),
     ("dc-live-bucket-classic", include_bytes!("../../../assets/icons/dc-live-bucket-classic.svg")),
     ("dc-live-select", include_bytes!("../../../assets/icons/dc-live-select.svg")),

@@ -130,6 +130,9 @@ pub struct Prefs {
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// Action Studio panel menu › Record on Start (off by default): newly opened or created
+    /// documents begin with Action Studio recording active instead of paused.
+    pub action_studio_auto_record: bool,
     /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
     /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
@@ -1039,6 +1042,7 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,

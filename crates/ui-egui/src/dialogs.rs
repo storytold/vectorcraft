@@ -9,6 +9,7 @@ pub mod action_select_object;
 pub mod action_set_options;
 pub(crate) mod action_step;
 pub mod action_stop;
+pub mod action_studio_limit;
 pub(crate) mod actions;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;

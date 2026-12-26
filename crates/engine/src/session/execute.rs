@@ -645,21 +645,7 @@ impl Session {
             }
         }
         if let Some(open) = open {
-            self.open_undo_groups_in_new_documents(&open);
-            // Type is drawn in the composite fonts of the documents open now, an undone or opened
-            // document's included.
-            cmd::compositefonts::sync(self);
-            // A document the command brought back measured in other fonts (Undo, Redo, leaving
-            // symbol editing, New Document from State) is laid out in the fonts now, in those
-            // composite fonts, also where no frame polls for it (the automation interface), and
-            // before the active tool hears of the command below. The Type tool keeps its caret within
-            // the text that flowed; Undo and Redo place it by the text as it ends.
-            let relaid = self.poll_fonts_quietly().0;
-            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
-            // command included.
-            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
-                self.notify_text_tool("text.relayoutAfterCommand");
-            }
+            self.finish_opened_command(id, &open);
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
@@ -690,7 +676,13 @@ impl Session {
             } else {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
-                self.journal.push((id.to_string(), p));
+                self.journal.push((id.to_string(), p.clone()));
+                // The Action Studio list records what the journal records, into the document
+                // the command leaves in front, bound to this exact journal entry slot.
+                let live = self.record_action_studio(id, &p);
+                if let Some(slot) = self.journal.len().checked_sub(1) {
+                    self.journal.set_live(slot, live);
+                }
             }
         }
         if self.depth == 0 {
@@ -702,6 +694,26 @@ impl Session {
             self.notify_text_tool(id);
         }
         Ok(r)
+    }
+
+    /// Sync open undo groups, composite fonts, and font/plug-in relayout after a command leaves
+    /// documents open.
+    fn finish_opened_command(&mut self, id: &str, open: &[u64]) {
+        self.open_undo_groups_in_new_documents(open);
+        // Type is drawn in the composite fonts of the documents open now, an undone or opened
+        // document's included.
+        cmd::compositefonts::sync(self);
+        // A document the command brought back measured in other fonts (Undo, Redo, leaving
+        // symbol editing, New Document from State) is laid out in the fonts now, in those
+        // composite fonts, also where no frame polls for it (the automation interface), and
+        // before the active tool hears of the command below. The Type tool keeps its caret within
+        // the text that flowed; Undo and Redo place it by the text as it ends.
+        let relaid = self.poll_fonts_quietly().0;
+        // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+        // command included.
+        if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
+            self.notify_text_tool("text.relayoutAfterCommand");
+        }
     }
 
     /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em
@@ -745,7 +757,27 @@ impl Session {
     pub(crate) fn execute_step(&mut self, id: &str, params: &Value) -> Result<(Value, Value)> {
         let outer = (std::mem::take(&mut self.journal_note), self.note_depth);
         self.note_depth = self.depth + 1;
-        let r = self.execute(id, params);
+        let resolved;
+        let run_params = if self.replaying
+            && crate::cmd::actionstudio::EFFECT_TARGET_COMMANDS.contains(&id)
+            && params.get("params").and_then(|p| p.get("originRel")).is_some()
+        {
+            let mut p = params.clone();
+            crate::cmd::actionstudio::resolve_effect_origin(self, &mut p);
+            resolved = p;
+            &resolved
+        } else if self.replaying
+            && matches!(id, "object.scale" | "object.reflect" | "object.shear" | "object.transform")
+            && params.get("originRel").is_some()
+        {
+            let mut p = params.clone();
+            crate::cmd::actionstudio::resolve_transform_origin(self, id, &mut p);
+            resolved = p;
+            &resolved
+        } else {
+            params
+        };
+        let r = self.execute(id, run_params);
         let noted = self.noted(params);
         (self.journal_note, self.note_depth) = outer;
         Ok((r?, noted))
@@ -774,6 +806,188 @@ impl Session {
         let r = self.execute(id, params);
         self.set_replaying(outer);
         r
+    }
+
+    /// Commands the Action Studio list never records: selection changes (including
+    /// anchor picks), new documents, live-shape property edits, undo and redo, printing,
+    /// text edits, proxy toggles, and tool and export parameter settings. They journal (and
+    /// so undo and replay) as usual; they just leave no entry behind.
+    const ACTION_STUDIO_SILENT: [&str; 20] = [
+        "select.all",
+        "select.none",
+        "select.set",
+        "select.toggle",
+        "select.anchors",
+        "select.anchorsMany",
+        "object.setLiveShape",
+        "path.appendAnchor",
+        "path.curvature",
+        "path.curvatureEdit",
+        "path.split",
+        "file.new",
+        "edit.undo",
+        "edit.redo",
+        "edit.undoGroup.begin",
+        "edit.undoGroup.end",
+        "print.setup",
+        "file.print",
+        "paint.toggleActive",
+        "text.editRange",
+    ];
+
+    /// Whether a command id stays out of the Action Studio list: a silenced id, or a
+    /// parameter-settings command (`brush.options`, `pattern.options` and the like).
+    pub(crate) fn action_studio_silent(id: &str) -> bool {
+        Self::ACTION_STUDIO_SILENT.contains(&id) || id.ends_with(".options") || id.ends_with(".objectOptions") || id.ends_with(".settings")
+    }
+
+    /// Whether the active document is currently recording into Action Studio (not replaying
+    /// saved steps and not paused).
+    pub(crate) fn action_studio_recording(&self) -> bool {
+        !self.replaying && self.active().is_some_and(|st| !st.action_studio.recording_paused)
+    }
+
+    /// Record a journaled command in the active document's Action Studio list, named by its
+    /// command's label: what the journal block above and the preview commit both do.
+    /// Nothing is recorded while saved steps play, while paused, or for the Action Studio
+    /// commands, which are not journaled anyway. Returns the take-back target bound to the
+    /// journal slot.
+    pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
+        let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
+        if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
+            if is_xform {
+                self.rotate_pivot_rel = None;
+            }
+            return None;
+        }
+        // A PDF password is never recorded: an action does not keep PDF passwords either.
+        if Self::has_pdf_password(params) {
+            if is_xform {
+                self.rotate_pivot_rel = None;
+            }
+            return None;
+        }
+        let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
+        let (rec_id, recorded_params) = if id == "object.transform"
+            && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
+        {
+            ("object.rotate", rotated)
+        } else {
+            let mut recorded_params = params.clone();
+            // Record transform origins relative to the object instead of artboard coordinates,
+            // so playing them on another object acts about the equivalent relative point.
+            if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+                && let Some(obj) = recorded_params.as_object_mut()
+                && obj.remove("origin").is_some()
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+            {
+                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if id == "object.transform"
+                && params.get("ids").is_none_or(Value::is_null)
+                && params.get("anchors").and_then(Value::as_bool) != Some(true)
+                && let Some([rx, ry]) = rotate_rel
+                && let Some(obj) = recorded_params.as_object_mut()
+            {
+                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if id == "command.batch"
+                && let Some([rx, ry]) = rotate_rel
+                && let Some(steps) = recorded_params.get_mut("commands").and_then(Value::as_array_mut)
+            {
+                // Committed preview batches keep the pivot on the single transform step they ran.
+                let mut xform_indices = steps.iter().enumerate().filter_map(|(i, step)| {
+                    let cmd = step.get("command").and_then(Value::as_str)?;
+                    let _ = step.get("params").filter(|v| !v.is_null())?;
+                    matches!(cmd, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform").then_some(i)
+                });
+                if let Some(idx) = xform_indices.next()
+                    && xform_indices.next().is_none()
+                    && let Some(step) = steps.get_mut(idx)
+                {
+                    let cmd = step.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                    let step_p = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!({}));
+                    if cmd == "object.transform"
+                        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_p, Some([rx, ry]))
+                        && let Some(obj) = step.as_object_mut()
+                    {
+                        obj.insert("command".to_string(), Value::String("object.rotate".to_string()));
+                        obj.insert("params".to_string(), rotated);
+                    } else if cmd == "object.transform"
+                        && step_p.get("ids").is_none_or(Value::is_null)
+                        && step_p.get("anchors").and_then(Value::as_bool) != Some(true)
+                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
+                    {
+                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+                    } else if matches!(cmd.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+                        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
+                        && obj.remove("origin").is_some()
+                    {
+                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+                    }
+                }
+            } else if matches!(id, "effect.apply" | "appearance.addEffect")
+                && let Some(rel) = crate::cmd::actionstudio::relativize_effect_origin(self, &recorded_params)
+            {
+                recorded_params = rel;
+            }
+            (id, recorded_params)
+        };
+        // Coalesce repeated setter updates inside one open undo scope (e.g. dragging Opacity in
+        // Properties): take back the previous intermediate entry (restoring anything it evicted)
+        // before recording the latest value, so a drag leaves one entry and never pushes out old ones.
+        let coalesce_slot = self.active().and_then(|st| {
+            if !Self::is_coalescible_in_scope(rec_id) {
+                return None;
+            }
+            let g = st.undo_group.as_ref()?;
+            let min_slot = g.joined_scopes.last().map_or(0, |j| j.journal);
+            let &(prev_slot, None) = g.journal.last()? else { return None };
+            if prev_slot < min_slot {
+                return None;
+            }
+            let (prev_cmd, prev_params) = self.journal.get(prev_slot)?;
+            if prev_cmd != rec_id
+                || !Self::same_object_keys(prev_params, &recorded_params)
+                || prev_params.get("id") != recorded_params.get("id")
+                || prev_params.get("ids") != recorded_params.get("ids")
+            {
+                return None;
+            }
+            if rec_id == "effect.setParams"
+                && (prev_params.get("effect") != recorded_params.get("effect")
+                    || prev_params.get("index") != recorded_params.get("index")
+                    || prev_params.get("item") != recorded_params.get("item"))
+            {
+                return None;
+            }
+            Some(prev_slot)
+        });
+        if let Some(prev_slot) = coalesce_slot
+            && let Some(prev_tb) = self.journal.take_live(prev_slot)
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == prev_tb.doc_uid && st.reverts == prev_tb.reverts)
+        {
+            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&prev_tb.recorded);
+        }
+        let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
+        let st = self.active_mut()?;
+        let (doc_uid, reverts) = (st.uid, st.reverts);
+        let recorded = std::sync::Arc::make_mut(&mut st.action_studio).record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
+        Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
+    }
+
+    /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
+    /// `permissionsPassword` from export, or `password` from `file.place`).
+    pub(crate) fn has_pdf_password(params: &Value) -> bool {
+        match params {
+            Value::Object(m) => {
+                m.iter().any(|(k, v)| {
+                    matches!(k.as_str(), "openPassword" | "permissionsPassword" | "password") && v.as_str().is_some_and(|p| !p.is_empty())
+                }) || m.values().any(Self::has_pdf_password)
+            }
+            Value::Array(items) => items.iter().any(Self::has_pdf_password),
+            _ => false,
+        }
     }
 
     /// Whether [`Session::execute`] plays saved steps as [`Session::replay`] does. A frontend that
@@ -871,6 +1085,11 @@ impl Session {
         let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         self.journal.push((id.to_string(), params.clone()));
         self.journal_in_undo_groups(doc, &grouped, from);
+        // The final accepted command (with its file) is what Action Studio records.
+        let live = self.record_action_studio(id, params);
+        if let Some(slot) = self.journal.len().checked_sub(1) {
+            self.journal.set_live(slot, live);
+        }
         true
     }
 
@@ -882,7 +1101,14 @@ impl Session {
     pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
         let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
         self.journal.get(last).filter(|(entry, _)| entry == id)?;
-        let (_, params) = self.journal.pop_provisional()?;
+        let ((_, params), live) = self.journal.pop_provisional()?;
+        // Undo only the Action Studio entry bound to this exact journal slot and document
+        // version; never search other documents or touch a reverted document.
+        if let Some(take_back) = live
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
+        {
+            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&take_back.recorded);
+        }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
@@ -891,6 +1117,30 @@ impl Session {
             }
         }
         Some(params)
+    }
+
+    /// Commands whose repeated updates inside one undo scope (such as dragging a numeric field in
+    /// Properties) coalesce into a single Action Studio entry holding the final value.
+    fn is_coalescible_in_scope(id: &str) -> bool {
+        matches!(
+            id,
+            "object.setProps"
+                | "stroke.set"
+                | "stroke.setAdvanced"
+                | "paint.setFill"
+                | "paint.setStroke"
+                | "object.setLiveShape"
+                | "effect.setParams"
+                | "text.setStyle"
+                | "text.setPara"
+                | "text.setFrame"
+        )
+    }
+
+    /// Whether two JSON values are objects with the exact same set of top-level keys.
+    fn same_object_keys(a: &Value, b: &Value) -> bool {
+        let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false };
+        a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
     }
 
     /// `params` with the noted values added (see [`Session::note_journal`]).

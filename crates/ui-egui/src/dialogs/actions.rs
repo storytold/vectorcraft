@@ -392,6 +392,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     answered |= settle::<InsertMenuItemDialog>(app);
     answered |= settle::<SelectObjectDialog>(app);
     answered |= settle::<super::action_playback::PlaybackDialog>(app);
+    answered |= settle::<super::action_studio_limit::LiveLimitDialog>(app);
     answered |= settle::<BatchDialog>(app);
     answered |= take_stop_answer(app);
     edits::take_answers(app);

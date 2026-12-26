@@ -332,6 +332,68 @@ mod tests {
     }
 
     #[test]
+    fn hue_saturation_ok_applies_without_leaked_effect_key() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use serde_json::json;
+        use vectorcraft_doc::NodeId;
+
+        fn draw(app: &mut crate::VectorcraftApp, ui: &mut Ui) {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            super::super::host::pump(app, ui.ctx());
+        }
+
+        fn hue_of(app: &crate::VectorcraftApp, id: NodeId) -> f64 {
+            app.session
+                .active()
+                .unwrap()
+                .doc
+                .node(id)
+                .unwrap()
+                .appearance
+                .effects
+                .iter()
+                .find(|effect| effect.id == "adjust.hueSaturation")
+                .unwrap()
+                .params["hue"]
+                .as_f64()
+                .unwrap()
+        }
+
+        let mut app = crate::testing::windowed(crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let id = NodeId(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(800.0, 600.0));
+        panel.app().run("effect.dialog", json!({"effect": "adjust.hueSaturation", "item": null})).unwrap();
+        panel.frame();
+        panel.click_role("Hue", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("20");
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert!(panel.app().effect_dialogs.effect.is_none(), "Enter confirms Hue/Saturation and closes the dialog");
+        assert_eq!(hue_of(&panel.app(), id), 20.0);
+        let stored = panel
+            .app()
+            .session
+            .active()
+            .unwrap()
+            .doc
+            .node(id)
+            .unwrap()
+            .appearance
+            .effects
+            .iter()
+            .find(|effect| effect.id == "adjust.hueSaturation")
+            .unwrap()
+            .params
+            .clone();
+        assert!(stored.get("effect").is_none() && stored.get("sliders").is_none(), "no UI-only keys leak into effect params: {stored}");
+    }
+
+    #[test]
     fn points_escape_restores_the_curve_after_live_typing() {
         // The same body edits Curves in 255 levels and each Duotone tone in 100 levels.
         for levels in [255, 100] {

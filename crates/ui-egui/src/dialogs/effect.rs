@@ -89,6 +89,9 @@ pub(crate) struct Open {
     pub cx: EffectCx,
     /// Whether the Edit or Add New question is still open.
     asking: bool,
+    /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`:
+    /// OK updates that entry's params in place instead of recording a new effect command.
+    action_studio_entry: Option<(u64, u64, u64)>,
 }
 
 /// The interaction and preview last written by this opening.
@@ -210,6 +213,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         preview_owner: None,
         cx: EffectCx::new(app, id, false),
         asking: false,
+        action_studio_entry: None,
     };
     match p.get("index").and_then(Value::as_u64) {
         Some(k) => {
@@ -262,6 +266,9 @@ fn keep_warps_at(app: &VectorcraftApp, target: &mut Value, index: usize) {
 }
 
 /// Last Effect…: a new dialog of `effect` opened with the values it was last applied with.
+/// `params` is those values, or a recorded step's whole params (Action Studio's Effect Settings…
+/// passes those): an object under `params` unwraps to the effect's own values, so the step's
+/// `effect` and `ids` never become dialog fields that `effect.apply` would refuse.
 pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -> Result<Value, String> {
     vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
     check_target(app, effect)?;
@@ -279,8 +286,79 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         preview_owner: None,
         cx: EffectCx::new(app, effect, false),
         asking: false,
+        action_studio_entry: None,
     };
-    launch(app, open, defaults_of(effect), params.as_object().cloned().unwrap_or_default())
+    let seed = match params.get("params").and_then(Value::as_object) {
+        Some(inner) => inner.clone(),
+        None => {
+            let mut m = params.as_object().cloned().unwrap_or_default();
+            m.remove("effect");
+            m.remove("ids");
+            m
+        }
+    };
+    launch(app, open, defaults_of(effect), seed)
+}
+
+/// Action Studio › Effect Settings…: opens `effect` prefilled from the recorded entry's params.
+/// OK updates that entry via `actionStudio.setParams` instead of applying or recording a new step.
+pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, effect: &str, params: Value) -> Result<Value, String> {
+    vectorcraft_effects::effect_info(effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
+    let (doc_uid, reverts) = active_drawing(app).ok_or("no document open")?;
+    let open = Open {
+        id: DialogId::NULL,
+        opening: Arc::new(()),
+        source: Some((doc_uid, reverts)),
+        target: Value::Null,
+        edit_target: json!({}),
+        index: None,
+        item: None,
+        aligned: false,
+        opened: Map::new(),
+        preview: LivePreview::default(),
+        preview_owner: None,
+        cx: EffectCx::new(app, effect, true),
+        asking: false,
+        action_studio_entry: Some((doc_uid, reverts, entry_id)),
+    };
+    let seed = match params.get("params").and_then(Value::as_object) {
+        Some(inner) => inner.clone(),
+        None => {
+            let mut m = params.as_object().cloned().unwrap_or_default();
+            m.remove("effect");
+            m.remove("ids");
+            m
+        }
+    };
+    launch(app, open, defaults_of(effect), seed)
+}
+
+/// Update an Action Studio effect entry's stored params in place (no new entry or undo step).
+pub(super) fn update_action_studio_effect(
+    app: &mut VectorcraftApp,
+    entry_id: u64,
+    effect_id: &str,
+    edited: Map<String, Value>,
+    warp_style: Option<String>,
+) -> Result<(), String> {
+    let mut outer = app
+        .session
+        .active()
+        .and_then(|st| st.action_studio.find_entry(entry_id))
+        .and_then(|e| e.params.as_object().cloned())
+        .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+    if let Some(style) = warp_style
+        && super::warp_effect::is_warp(effect_id)
+    {
+        outer.insert("effect".to_string(), json!(format!("warp.{style}")));
+    }
+    let mut inner = outer.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+    inner.extend(edited);
+    let inner_val = Value::Object(inner);
+    let validated_id = outer.get("effect").and_then(Value::as_str).unwrap_or(effect_id);
+    vectorcraft_engine::cmd::validate_effect_params("effect.apply", validated_id, &inner_val).map_err(|e| e.to_string())?;
+    outer.insert("params".to_string(), inner_val);
+    app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(outer) })).map(|_| ())
 }
 
 /// The function returns target parameters and effects at `item` (an index or null).
@@ -363,6 +441,11 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
 pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
+    // Drop the slider table's custom row key only for the built-in adjustment dialogs that add it;
+    // plug-ins may declare parameters named `sliders` or `effect`.
+    if vectorcraft_plugins::effect::installed(id).is_none() && rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
+        params.remove(super::effect_adjust::SLIDERS_ROW);
+    }
     if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::resolution_of(&mut params);
     }
@@ -408,6 +491,9 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         if let Some(index) = open.index {
             record["index"] = json!(index);
         }
+        if let Some((_, _, entry_id)) = open.action_studio_entry {
+            record["actionStudioEntry"] = json!(entry_id);
+        }
         return super::three_d::open(app, &record);
     }
     let (baseline, shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
@@ -416,8 +502,9 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let fields = form::fields_of(&rows, &shown);
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));
-    // A new effect's dialog opens with the values it was last confirmed with; an edit shows the applied effect's.
-    let remember = if fresh { remember_key(&id) } else { None };
+    // A new effect's dialog opens with the values it was last confirmed with; an edit (or an
+    // Action Studio entry's Effect Settings…) shows the item's own values.
+    let remember = if fresh && open.action_studio_entry.is_none() { remember_key(&id) } else { None };
     // Free Distort's Reset puts the corners back on the box, wherever they were when it opened.
     let reset_to = (id == super::free_distort::FREE_DISTORT)
         .then(|| form::fields_of(&rows, &Map::from_iter([("corners".to_string(), json!(super::free_distort::IDENTITY))])));
@@ -471,6 +558,20 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
     if let Err(why) = open.check_source(app) {
         app.effect_dialogs.effect = Some(open);
         return Err(why);
+    }
+    if let Some((_, _, entry_id)) = open.action_studio_entry {
+        let rows = effect_params(&open.cx, &result.fields);
+        let mut edited = params_of_rows(&open.cx.id, &rows, &result.fields);
+        let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
+        if super::effect_params::loads_texture(&open.cx.id) {
+            edited.remove("texturePath");
+        }
+        if let Err(why) = update_action_studio_effect(app, entry_id, &open.cx.id, edited, style) {
+            app.effect_dialogs.effect = Some(open);
+            return Err(why);
+        }
+        open.cancel_preview(app);
+        return Ok(());
     }
     let (cmd, params) = command(&open, &result.fields);
     // An edit that sends nothing changes nothing and records no step: the preview rolls back.
@@ -923,6 +1024,28 @@ mod tests {
         set(&mut app, "fromArt", json!(false));
         ok(&mut app);
         assert_eq!(params(&app, last)["color"].as_str(), Some("#ff0000"), "the hidden Color is kept too");
+    }
+
+    /// Reopening Hue/Saturation from a recorded step's whole params (Action Studio's Effect
+    /// Settings… passes those) seeds the dialog with the step's effect values: the step's own
+    /// `effect` and `ids` must not become effect values that `effect.apply` refuses.
+    #[test]
+    fn open_last_unwraps_a_recorded_step_to_the_effect_values() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        super::open_last(&mut app, "adjust.hueSaturation", json!({"ids": [node], "effect": "adjust.hueSaturation", "params": {"hue": 15.0}}))
+            .unwrap();
+        assert_eq!(number(&mut app, "hue"), Some(15.0), "the dialog opens on the step's values");
+        set(&mut app, "saturation", json!(-10.0));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK applies the reopened effect");
+        let stored = params(&app, node);
+        assert_eq!((stored["hue"].as_f64(), stored["saturation"].as_f64()), (Some(15.0), Some(-10.0)));
+        assert!(
+            stored.get("effect").is_none() && stored.get("ids").is_none() && stored.get("params").is_none() && stored.get("sliders").is_none(),
+            "no step or UI-only keys leak into effect params: {stored}"
+        );
     }
 
     #[test]

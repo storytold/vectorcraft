@@ -31,7 +31,8 @@ use super::CommandSpec;
 use crate::{EngineError, Result, Session};
 
 /// Command ids a plug-in may never call, by their start: plug-ins, scripts and actions, files,
-/// documents and links, the clipboard, preferences, the view and the app, and the undo history.
+/// documents and links, the clipboard, preferences, the view and the app, the undo history and
+/// the Action Studio list.
 const DENIED_PREFIXES: &[&str] = &[
     "plugin.",
     "script.",
@@ -60,6 +61,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.redo",
     "edit.clearHistory",
     "history.",
+    "actionStudio.",
     "edit.copy",
     "edit.cut",
     "edit.paste",
