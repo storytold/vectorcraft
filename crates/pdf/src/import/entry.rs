@@ -49,6 +49,11 @@ pub(super) const PATTERN_REUSE: u32 = 16;
 /// are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
+/// How many path elements (about 60 bytes of retained anchors each) are charged as one object
+/// against [`MAX_OBJECTS`] (about 1 KB each): a page of two million objects can hold about 64
+/// million path elements, far more than any drawing of that size has.
+pub(super) const ELEMENTS_PER_OBJECT: usize = 32;
+
 /// Warning: the import reached [`MAX_OBJECTS`].
 pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
 

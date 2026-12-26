@@ -239,6 +239,15 @@ impl<'a> Device<'a> for Builder<'_> {
             return;
         }
         self.flush_text();
+        // A form drawn over and over repeats its paths: each drawing is charged for its anchors
+        // (an object per `ELEMENTS_PER_OBJECT`) before they are copied, on top of the object itself.
+        let cost = path.elements().len() / super::entry::ELEMENTS_PER_OBJECT;
+        let Some(left) = self.objects_left.checked_sub(cost) else {
+            self.objects_left = 0;
+            self.warn(super::entry::TOO_MANY_OBJECTS);
+            return;
+        };
+        self.objects_left = left;
         let overprint = self.path_overprint();
         if bp.elements().is_empty() {
             return;

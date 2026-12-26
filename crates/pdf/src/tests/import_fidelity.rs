@@ -4083,6 +4083,31 @@ fn a_form_drawn_over_and_over_stops_at_the_import_s_objects() {
     assert!(left_out(&cut), "{:?}", cut.warnings);
 }
 
+/// A form with one long path drawn over and over is charged for its path elements, not only one
+/// object a drawing: with the import's objects lowered, the drawings past the budget are left out
+/// with a warning (security: retained anchors were unbounded across drawings).
+#[test]
+fn a_long_path_drawn_over_and_over_is_charged_for_its_elements() {
+    let path: String = (0..320).map(|i| format!("{} {} l ", i % 20, i / 20)).collect();
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", &format!("0 0 m {path}f"));
+    let bytes = one_page(&"/F Do ".repeat(100), &format!("/XObject << /F {} 0 R >>", first_extra(1)), &[&form]);
+    let open_within = |limit: usize| {
+        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        r.unwrap()
+    };
+    let paths = |r: &ImportReport| all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+    let left_out = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("the rest were left out"));
+    let whole = open_within(10_000);
+    assert_eq!(paths(&whole), 100);
+    assert!(!left_out(&whole), "{:?}", whole.warnings);
+    // 100 drawings cost 100 objects and about 1000 more for their elements: 500 cannot hold them.
+    let cut = open_within(500);
+    assert!(paths(&cut) < 100 && paths(&cut) > 0, "{}", paths(&cut));
+    assert!(left_out(&cut), "{:?}", cut.warnings);
+}
+
 /// A colour that changes in step with the sampling grid along y only (one colour at every grid
 /// point) is still read along y, not as a flat gradient along x.
 #[test]
