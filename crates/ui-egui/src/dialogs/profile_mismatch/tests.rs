@@ -491,8 +491,8 @@ fn files_picked_together_keep_background_visibility_through_profile_confirmation
 }
 
 /// Color Settings change the open question while it is open: OK asks the question as it is now
-/// (another working space) instead of opening, and opens by the policy once there is no question
-/// (the working space is the file's profile). `tagged` (Wide Gamut RGB) asks with the settings in
+/// (another working space, or another profile under its name) instead of opening, and opens by the
+/// policy once there is no question (the working space is the file's profile). `tagged` (Wide Gamut RGB) asks with the settings in
 /// force, the working space sRGB.
 fn an_answer_waits_for_the_question_it_answers(app: &mut VectorcraftApp, tagged: &[u8]) {
     let docs = app.session.documents().len();
@@ -502,8 +502,25 @@ fn an_answer_waits_for_the_question_it_answers(app: &mut VectorcraftApp, tagged:
     answer_ok(app, id);
     assert_eq!(app.session.documents().len(), docs, "not opened under the old question");
     assert!(is_open::<ProfileMismatchDialog>(app), "asked again");
-    let working = app.pending_profile_open.as_ref().map(|p| p.asked["working"].clone());
-    assert_eq!(working, Some(json!(cms::canonical_name(cms::DISPLAY_P3))), "about the new working space");
+    let working = |app: &VectorcraftApp| app.pending_profile_open.as_ref().and_then(|p| p.file.question()).map(|q| q.working);
+    assert_eq!(working(app).as_deref(), Some(cms::canonical_name(cms::DISPLAY_P3)), "about the new working space");
+    // Another profile under the working space's name: asked again, in the same words.
+    const NAME: &str = "Swapped Working RGB";
+    let load = |builtin: &str| cms::register_icc(&cms::icc_bytes(builtin).unwrap(), Some(NAME.into())).unwrap();
+    load(cms::DISPLAY_P3);
+    app.run("edit.colorSettings", json!({ "rgb": NAME })).unwrap();
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(working(app).as_deref(), Some(NAME));
+    load(cms::PROPHOTO_RGB);
+    cms::set_active(&cms::working_settings()).unwrap();
+    app.status("");
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(app.ui.status, "Color Settings changed while the profile question was open. Choose again.");
+    assert_eq!(app.session.documents().len(), docs, "not opened with the profile that took its place");
+    assert!(is_open::<ProfileMismatchDialog>(app), "asked again");
+    assert_eq!(working(app).as_deref(), Some(NAME));
     app.run("edit.colorSettings", json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
     let id = open_id::<ProfileMismatchDialog>(app);
     answer_ok(app, id);
@@ -594,14 +611,13 @@ fn paste_asked_before_its_drawing_is_reverted(app: &mut VectorcraftApp) {
     assert!(app.pending_paste.is_none());
 }
 
-/// A drag of the art of the document assigned Display P3 into the active one asks as Paste does:
-/// Cancel drops nothing, and OK drops it as chosen. When the source document's profile changes while
-/// the question is open, OK drops nothing and asks again about the new profile. `count` counts the
-/// active document's objects.
-fn drop_asks_as_paste_does(app: &mut VectorcraftApp, count: impl Fn(&VectorcraftApp) -> usize) {
-    let p3 = Some(cms::DISPLAY_P3);
+/// A drag of the art of the document `source`, which has RGB colors and is assigned Display P3, into
+/// the active one asks as Paste does: Cancel drops nothing, and OK drops it as chosen. When the
+/// source document's profile changes while the question is open, OK drops nothing and asks again
+/// about the new profile. `count` counts the active document's objects.
+fn drop_asks_as_paste_does(app: &mut VectorcraftApp, source: u64, count: impl Fn(&VectorcraftApp) -> usize) {
     let docs = app.session.documents();
-    let at = docs.iter().position(|st| vectorcraft_engine::cmd::colormgmt::doc_profiles(&st.doc).0.as_deref() == p3).unwrap();
+    let at = docs.iter().position(|st| st.uid == source).unwrap();
     let source = &docs[at];
     let ids: Vec<u64> = source.doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
     let n = ids.len();
@@ -838,6 +854,7 @@ fn opening_and_pasting_ask_about_profiles() {
     answer_ok(&mut app, id);
     assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
     assert!(app.session.doc().unwrap().is_dirty(), "assigning changed the document");
+    let assigned = app.session.active().unwrap().uid;
 
     // Profile Mismatches: Ask When Pasting.
     app.run("edit.colorSettings", json!({"askMissingOpen": false, "askMismatchPaste": true})).unwrap();
@@ -859,7 +876,7 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
     a_drop_approval_does_not_copy_source_art_replaced_after_undo();
-    drop_asks_as_paste_does(&mut app, count);
+    drop_asks_as_paste_does(&mut app, assigned, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();
     let r = app.run("edit.paste", json!({})).unwrap();

@@ -412,8 +412,10 @@ impl Session {
         if self.in_interaction() {
             return Ok(none());
         }
-        // This document's last stamps; those of closed documents are dropped.
-        let open: HashSet<u64> = self.documents().iter().map(|d| d.uid).collect();
+        // This document's last stamps; those of documents closed for good are dropped. One that can
+        // be reopened keeps its own, so a file changed meanwhile is noticed once it is open again.
+        let open = self.documents().iter().map(|d| d.uid);
+        let open: HashSet<u64> = open.chain(self.closed_documents().iter().map(crate::ClosedDocument::uid)).collect();
         let mut before: HashMap<String, Stamp> = HashMap::new();
         self.link_stamps.retain(|(u, p), s| {
             if *u == uid {

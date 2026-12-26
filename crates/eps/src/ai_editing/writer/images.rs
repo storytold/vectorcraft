@@ -14,6 +14,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb};
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
+use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
 use super::copies::link_text;
 use super::{Writer, Xy};
@@ -39,9 +40,6 @@ pub(in crate::ai_editing) const IMAGE_DATA: &str = "copies of images past 512 MB
 const MAX_IMAGE_DATA: usize = 512 << 20;
 /// What ends the `XI` line before an image's samples.
 const RASTER_LEAD: &[u8] = b"\r\n";
-/// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
-/// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
-pub(crate) const OPAQUE_INK_KEY: &str = "VectorCraftOpaqueInk";
 
 /// The most pixels an image is written with: as many as the reader reads.
 pub(super) const MAX_PIXELS: u64 = 1 << 25;

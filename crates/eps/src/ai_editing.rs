@@ -94,7 +94,11 @@
 //!   clipping layer's clipping path is written the same way, last in the layer.
 //! - Opacity masks: an `AI9_Mask` entry in the object's `/ArtDictionary`, a `/Mask` dictionary
 //!   holding the mask's art between `X=` and `X+` on `%_` lines, `(Art) ,`, and `Clipping`,
-//!   `Inverted`, `Disabled` and `Linked` as `/Bool` entries.
+//!   `Inverted`, `Disabled` and `Linked` as `/Bool` entries. A layer's goes on one group that holds
+//!   all the layer's art, whose dictionary has `VectorCraftLayerMask` (`/Bool`, 1): the reader gives
+//!   the layer the mask and the art back, and other apps draw the masked group. The sublayers in that
+//!   group are groups with their layer settings in `VectorCraftSublayer` (`/String`), with a warning.
+//!   Both are entries of the format's own that others leave out.
 //! - Embedded images (§8): `%AI5_File:`, `%AI5_BeginRaster`, `() 1 XG`, the color space
 //!   (`/DeviceGray`, `/DeviceRGB` or `/DeviceCMYK`) with `XN`, `[matrix] w h 0 Xh`, `[matrix] 0 0
 //!   w h w h 8 type alpha flags 1 0 4 4 0 0` (type 1 gray, 3 RGB, 4 CMYK; alpha 1 with an alpha
@@ -170,11 +174,12 @@
 //!   linked to a graphic style is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
-//!   with nothing, or with its gradient fill; a group with its members; an instance's, mesh's,
+//!   with nothing, or with its bottom gradient fill; a group with its members; an instance's, mesh's,
 //!   blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
-//!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   blend filter), when their paint is solid colors and shown gradient fills, each of a gradient of
+//!   its own: the reader places each where the look has the gradient of its name.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
 //!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
@@ -287,8 +292,8 @@
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
 //! tiles and the placement of pattern swatches that flatten their pattern or whose numbers are too
-//! large or too small, opacity masks on layers and opacity masks nested too deep, and, on
-//! objects written without an art style, live effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
+//! large or too small, opacity masks nested too deep, and, on objects written without an art style, live
+//! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
@@ -339,7 +344,9 @@ use crate::ps;
 mod read_symbols;
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
+pub(crate) use vectorcraft_eps_read::ai_editing::{
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+};
 
 use writer::Writer;
 
@@ -390,32 +397,6 @@ const ART_FLAGS: &str = "0 0 0 1 0 0 1 0 0";
 const TARGET_RESOLUTION: u32 = 800;
 /// The gridlines' gray: VectorCraft's default grid color (200 of 255).
 const GRID_GRAY: f64 = 200.0 / 255.0;
-
-/// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
-pub(crate) const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
-
-/// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
-/// VectorCraft and the format's app, and holds no version number; the version is written on its
-/// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). In an older version's data the version number
-/// follows it. The reader reads the symbols of data with this creator ([`own_creator`]) at their own
-/// size, as [`export_ai_editing`] writes them on a large canvas.
-pub(crate) const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator"; // brand-ok: the creator line VectorCraft writes
-
-/// Is `creator` the creator line of data VectorCraft wrote: [`CREATOR_TEXT`], or it and a version
-/// number?
-pub(crate) fn own_creator(creator: &[u8]) -> bool {
-    creator.strip_prefix(CREATOR_TEXT.as_bytes()).is_some_and(|rest| matches!(rest, [] | [b' ', ..]))
-}
-
-/// The header comment (after the `%` the reader's lexer takes off) that marks VectorCraft's data
-/// whose pattern tiles' images are written about the canvas point of art space's origin, as
-/// Illustrator writes them. Data VectorCraft wrote without it has them in the tile's own space.
-pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
-
-/// The header comment (after the `%` the reader's lexer takes off) that marks an EPS's data whose
-/// template layers have the template flag. Data VectorCraft wrote without it can have them as dimmed
-/// layers that don't print.
-pub(crate) const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
 
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment

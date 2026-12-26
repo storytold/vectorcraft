@@ -15,6 +15,7 @@ mod canvas;
 pub(super) mod clip;
 mod clipboard;
 mod clipflavours;
+mod closed_documents;
 mod cmdsplit;
 mod colorcontrast;
 mod colorize;
@@ -149,7 +150,7 @@ mod variables;
 mod xform;
 
 include!("tests/support/shared/tests.rs");
-include!("tests/support/tests.rs");
+include!("tests/support/shared/tagged_ink.rs");
 
 /// An unknown command id or parameter key of 200,000 characters is answered without measuring
 /// its distance to every id and key: it takes no more character comparisons than one of 20.

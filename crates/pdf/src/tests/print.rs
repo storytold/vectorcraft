@@ -498,6 +498,51 @@ fn every_copy_on_a_sheet_draws_the_same_symbol_instances() {
     assert_eq!((left, p[0].1.len() - left), (3, 3), "one instance in each copy: {:?}", p[0].1);
 }
 
+/// Each copy on a sheet has an equal share of what the tiles of pattern fills may hold, so that every
+/// copy writes the same fills as tiles.
+#[test]
+fn every_copy_on_a_sheet_writes_the_same_pattern_tiles() {
+    // Two fills with a tile too large for a tiling pattern: the tile, a square and its four points.
+    let large = Paint::Pattern { pattern: "Large".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 40.0, 40.0), large.clone()), (Rect::new(50.0, 0.0, 90.0, 40.0), large)]);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0));
+    let art = Node::path(d.alloc_id(), square, Appearance::basic(rgb(1.0, 0.0, 0.0), Paint::None, 0.0));
+    let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(art)]) });
+    let set = PdfSettings::default();
+    let mut w = crate::export::Writer::new(&d, &set, "Copies", None, false).unwrap();
+    let mut ex = crate::export::Exporter::new(&d, &set);
+    // Room for three of the four fills: one in each copy.
+    ex.tile_work = vectorcraft_effects::TileWork::with_limit(20);
+    let copies = [craft_geom::Vec2::ZERO, craft_geom::Vec2::new(200.0, 0.0)];
+    let page = Rect::new(0.0, 0.0, 300.0, 100.0);
+    let sheet = crate::export::Sheet {
+        size: (300.0, 100.0),
+        unit: 1.0,
+        trim: page,
+        bleed: page,
+        view: craft_geom::Affine::IDENTITY,
+        window: None,
+        place: craft_geom::Affine::IDENTITY,
+        copies: &copies,
+        area: Rect::new(0.0, 0.0, 100.0, 100.0),
+        clip: false,
+        marks: None,
+        negative: false,
+        links: false,
+    };
+    w.page(&mut ex, &sheet).unwrap();
+    assert_eq!(ex.tile_work.left(), 20, "the next page has as much");
+    w.absorb(ex);
+    let (bytes, ..) = w.finish(&mut std::collections::HashSet::new(), false).unwrap();
+    let p = pages(&bytes);
+    // `doc` puts each rectangle below the one before, so the first is drawn last, as one color.
+    let flat = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 40.0, 40.0))).count();
+    let tile = |x: f64| p[0].1.iter().filter(|(r, _)| near(*r, Rect::new(x, 0.0, x + 90.0, 20.0))).count();
+    assert_eq!([flat(0.0), flat(200.0)], [1, 1], "{:?}", p[0].1);
+    assert_eq!([tile(0.0), tile(200.0)], [1, 1], "{:?}", p[0].1);
+}
+
 #[test]
 fn tiles_cover_the_artboard_with_overlap() {
     // 1000 × 700 on Letter tiles (612 × 792), 36 pt overlap: 2 × 1.
@@ -858,6 +903,94 @@ fn over_cyan(art: Vec<Node>) -> Document {
         d.insert(Some(layer), usize::MAX, n).unwrap();
     }
     d
+}
+
+/// A square of `fill` from `x` to `x + 20`, blending with `mode`.
+fn blending_square(id: u64, x: f64, fill: Paint, mode: BlendMode) -> Node {
+    let square = shapes::rectangle(Rect::new(x, 15.0, x + 20.0, 35.0));
+    let mut n = Node::path(vectorcraft_doc::NodeId(id), square, Appearance::basic(fill, Paint::None, 0.0));
+    n.blend = mode;
+    n
+}
+
+/// Whether the plate of `ink` has ink at `x`, 25 pt down, where it has either all of it or none.
+fn has_ink(d: &Document, ink: &str, x: u32) -> bool {
+    let set = settings(json!({"output": {"mode": "separations"}}));
+    let plate = crate::print::plate_document(d, &set, ink);
+    let gray = render_region(&plate, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(x, 25)[0];
+    assert!(!(10..=245).contains(&gray), "{ink} at {x}: {gray}");
+    gray < 10
+}
+
+/// #15089: the art has none of the spot ink, and white over white in these modes is solid ink.
+#[test]
+fn an_unused_spot_plate_is_empty_under_difference_and_exclusion() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let object = blending_square(900, 10.0, yellow.clone(), BlendMode::Difference);
+    let mut fill = blending_square(901, 40.0, yellow.clone(), BlendMode::Normal);
+    fill.appearance.fill_mut().unwrap().blend = BlendMode::Exclusion;
+    let member = blending_square(903, 70.0, yellow.clone(), BlendMode::Normal);
+    let mut group = Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(member)]);
+    group.blend = BlendMode::Exclusion;
+    let instance = NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut d = over_cyan(vec![object, fill, group, Node::new(vectorcraft_doc::NodeId(904), instance)]);
+    let art = Arc::new(blending_square(905, 100.0, yellow, BlendMode::Difference));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![art]));
+    for (x, what) in [(20, "an object"), (50, "a fill"), (80, "a group"), (110, "a symbol")] {
+        assert!(!has_ink(&d, "Ink", x), "{what}");
+    }
+    let set = settings(json!({"output": {"mode": "separations"}}));
+    let modes = |ink: &str| {
+        let plate = crate::print::plate_document(&d, &set, ink);
+        let symbol = plate.symbols.iter().find(|s| s.name == "Square").unwrap();
+        (symbol.art.blend, plate.patterns.iter().find(|p| p.name == "Tile").unwrap().art[0].blend)
+    };
+    assert_eq!(modes("Ink"), (BlendMode::Normal, BlendMode::Normal));
+    assert_eq!(modes("Cyan"), (BlendMode::Difference, BlendMode::Difference), "a process plate keeps the modes");
+}
+
+/// On a spot plate Difference is Normal: art without the ink knocks out the ink below it, unless it
+/// overprints. Multiply leaves the ink.
+#[test]
+fn art_in_difference_knocks_out_or_overprints_the_spot_ink_below_it() {
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let bar =
+        Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 50.0)), Appearance::basic(spot, Paint::None, 0.0));
+    let knocks_out = blending_square(901, 10.0, yellow.clone(), BlendMode::Difference);
+    let mut overprints = blending_square(902, 40.0, yellow.clone(), BlendMode::Normal);
+    let fill = overprints.appearance.fill_mut().unwrap();
+    fill.blend = BlendMode::Difference;
+    fill.overprint = true;
+    let multiplies = blending_square(903, 70.0, yellow, BlendMode::Multiply);
+    let d = over_cyan(vec![bar, knocks_out, overprints, multiplies]);
+    assert_eq!([20, 50, 80].map(|x| has_ink(&d, "Ink", x)), [false, true, true]);
+}
+
+/// The copies of symbols and patterns that isolating objects draw blend as Normal on a spot plate
+/// too, so an overprinting pattern in Difference leaves the spot ink below it in its group.
+#[test]
+fn isolating_objects_draw_symbols_and_patterns_in_difference_as_normal_on_a_spot_plate() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let bar =
+        Node::path(vectorcraft_doc::NodeId(903), shapes::rectangle(Rect::new(0.0, 20.0, 20.0, 80.0)), Appearance::basic(spot, Paint::None, 0.0));
+    let mut tiled = tiled_square(0.0);
+    tiled.appearance.fill_mut().unwrap().blend = BlendMode::Difference;
+    let mut group = Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(bar), Arc::new(tiled)]);
+    group.isolate = true;
+    let mut instance = Node::new(vectorcraft_doc::NodeId(904), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Default::default() });
+    instance.isolate = true;
+    let mut d = over_cyan(vec![group, instance]);
+    let mut yellow = overprinting_yellow(0.0);
+    yellow.appearance.fill_mut().unwrap().blend = BlendMode::Exclusion;
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(yellow)]));
+    let square = blending_square(905, 100.0, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), BlendMode::Difference);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square), dynamic: false });
+    assert!(has_ink(&d, "Ink", 10), "the pattern overprints the ink of its group");
+    let plate = plate_document(&d, &settings(json!({"output": {"mode": "separations"}})), "Ink");
+    let modes: Vec<_> = plate.symbols.iter().map(|s| s.art.blend).collect();
+    assert_eq!(modes, [BlendMode::Normal; 2], "the symbol and its copy");
 }
 
 #[test]
