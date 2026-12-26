@@ -33,12 +33,15 @@ use vectorcraft_doc::{
 use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
+use super::super::repeater::{refresh_stored_inline_wrap, stored_art_has_wrap};
 use super::super::textstyles::same_def;
+use super::super::textwrap::WrapRefreshBudget;
 use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, bad, unique_name};
 use super::Clipboard;
+use crate::session::remeasure_tree;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1109,7 +1112,7 @@ fn kinsoku_chars(s: &KinsokuSet) -> (&[char], &[char], &[char], &[String]) {
 }
 
 /// Is `ours` (a document definition's art) the art of `theirs` (a pasted one's) once that is
-/// relinked by `r`, whatever ids the objects of each have ([`same_but_ids`])? Graphic style links
+/// relinked by `r`, whatever ids the objects of each have ([`same_definition`])? Graphic style links
 /// don't count: they are relinked last.
 fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     let relinked = |r: &Relink, art: &[Arc<Node>]| -> Vec<Arc<Node>> {
@@ -1121,7 +1124,7 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
             })
             .collect()
     };
-    ours.len() == theirs.len() && same_but_ids(&relinked(&Relink::default(), ours), &relinked(r, theirs))
+    ours.len() == theirs.len() && same_definition(&relinked(&Relink::default(), ours), &relinked(r, theirs))
 }
 
 /// Art `art` of a definition of `d` with the names a paste into another document gives the sources of
@@ -1149,7 +1152,7 @@ fn brush_as_copied(d: &Document, b: &Brush) -> Brush {
 /// ([`same_art`])?
 fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Arc<Node>>) -> bool {
     match redrawn {
-        Some(art) => same_but_ids(&[unstyled(ours)], std::slice::from_ref(art)),
+        Some(art) => same_definition(&[unstyled(ours)], std::slice::from_ref(art)),
         None => same_art(r, std::slice::from_ref(ours), std::slice::from_ref(theirs)),
     }
 }
@@ -1174,9 +1177,34 @@ pub(in crate::cmd) fn same_but_ids(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     a == b || (a.len() == b.len() && (same(a, b) || same_once_fitted(a, b, same)))
 }
 
-/// Do graph designs `a` and `b` draw a column with the same art ([`same_but_ids`])?
+/// The art of a definition with its type measured and wrapped in the fonts now. A document's
+/// definitions are; a library's keep what the fonts gave when it was read or saved. `None` for art
+/// without a wrap object.
+pub(in crate::cmd) fn wrapped_now(art: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
+    let mut before = Document::new(1.0, 1.0);
+    before.patterns = vec![PatternDef::new("", art.to_vec())];
+    if !stored_art_has_wrap(&before) {
+        return None;
+    }
+    let mut now = before.clone();
+    for n in now.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        remeasure_tree(n);
+    }
+    // The inline graphics keep their sizes: the symbols they show are not here. Past the work limit
+    // the art keeps its shapes.
+    let _ = refresh_stored_inline_wrap(&before, &mut now, &mut WrapRefreshBudget::after_measurement());
+    now.patterns.pop().map(|p| p.art)
+}
+
+/// [`same_but_ids`] for the art of definitions: art with wrap objects is also the same once both are
+/// [`wrapped_now`].
+pub(in crate::cmd) fn same_definition(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    same_but_ids(a, b) || (a.len() == b.len() && wrapped_now(a).zip(wrapped_now(b)).is_some_and(|(a, b)| same_but_ids(&a, &b)))
+}
+
+/// Do graph designs `a` and `b` draw a column with the same art ([`same_definition`])?
 fn same_design(a: &GraphDesign, b: &GraphDesign) -> bool {
-    Arc::ptr_eq(&a.art, &b.art) || same_but_ids(std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
+    Arc::ptr_eq(&a.art, &b.art) || same_definition(std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
 }
 
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
@@ -2919,6 +2947,35 @@ mod tests {
         let NodeKind::Blend { children, spec } = &numbered.kind else { panic!("expected a blend") };
         assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id], "the matches name the renumbered keys");
         assert_eq!(spec.matches, vectorcraft_doc::blend::blend_matches(children, spec));
+    }
+
+    /// The outline that area type flows around doesn't tell definitions apart when a wrap object in the
+    /// art gives both the same one now. Its options do, and so does an outline without a wrap object in
+    /// the art.
+    #[test]
+    fn a_definition_is_the_same_with_other_wrap_outlines() {
+        use vectorcraft_doc::text::WrapShape;
+        use vectorcraft_doc::{NodeId, TextKind, TextObject, TextWrap};
+
+        let rect = |w: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, 10.0));
+        let art = |id: u64, width: f64, offset: f64, with_object: bool| {
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "word", Default::default());
+            text.kind = TextKind::Area { frame: rect(100.0) };
+            text.wrap = vec![WrapShape { path: rect(width), member_ends: vec![], wrap: TextWrap { offset, invert: false } }];
+            let text = NodeKind::Text(Box::new(text));
+            let mut children = vec![Arc::new(Node::new(NodeId(id + 1), text))];
+            if with_object {
+                let label = TextObject::point(craft_geom::Point::ZERO, "Label", Default::default());
+                let mut object = Node::new(NodeId(id + 2), NodeKind::Text(Box::new(label)));
+                object.extras_mut().wrap = Some(TextWrap::default());
+                children.push(Arc::new(object));
+            }
+            [Arc::new(Node::group(NodeId(id), children))]
+        };
+        assert!(same_definition(&art(1, 20.0, 6.0, true), &art(10, 30.0, 6.0, true)));
+        assert!(!same_definition(&art(1, 20.0, 6.0, true), &art(10, 20.0, 9.0, true)), "other options");
+        assert!(same_definition(&art(1, 20.0, 6.0, false), &art(10, 20.0, 6.0, false)));
+        assert!(!same_definition(&art(1, 20.0, 6.0, false), &art(10, 30.0, 6.0, false)), "no wrap object to make them from");
     }
 
     /// Brushes whose art differs in its ids only are the same; another shape is not.

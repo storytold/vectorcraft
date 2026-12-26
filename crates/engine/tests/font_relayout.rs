@@ -10,7 +10,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{
+    Document, FILE_FONT_MIME, FileFont, FileFonts, GraphDesign, ImageBlob, Node, NodeId, NodeKind, OpacityMask, Symbol, TextKind, TextObject,
+    WrapShape,
+};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
@@ -704,6 +707,164 @@ fn graph_design_type_is_measured_in_the_fonts_now() {
     }
     assert_eq!(texts.len(), 1);
     assert!(measured_now(&texts[0]));
+}
+
+/// Area type in `font` below a group with type in `family` that it wraps around → (the area type,
+/// the group).
+fn wrapped_stack(s: &mut Session, font: &str, family: &str) -> (u64, u64) {
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "font": font, "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    let label = id_of(&s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Wide words wide", "font": family, "size": 24})).unwrap());
+    s.execute("select.set", &json!({"ids": [label]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    (area, group)
+}
+
+/// Copies of the objects `ids` of `doc` as the art of a definition: a group.
+fn art_of(doc: &mut Document, ids: &[u64]) -> Arc<Node> {
+    let mut copies = vec![];
+    for id in ids {
+        let node = doc.node(NodeId(*id)).unwrap().clone();
+        copies.push(Arc::new(doc.reid(&node)));
+    }
+    Arc::new(Node::group(doc.alloc_id(), copies))
+}
+
+/// The shapes that the first area type in `roots` wraps around.
+fn first_wrap<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>) -> Vec<WrapShape> {
+    let mut found = None;
+    for root in roots {
+        root.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind
+                && matches!(t.kind, TextKind::Area { .. })
+            {
+                found.get_or_insert_with(|| t.wrap.clone());
+            }
+        });
+    }
+    found.expect("the art has area type")
+}
+
+/// The bounds of the one shape that the first area type in `roots` wraps around, in its own space.
+fn wrap_bounds<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>) -> craft_geom::Rect {
+    let wrap = first_wrap(roots);
+    assert_eq!(wrap.len(), 1);
+    wrap[0].path.bounds().unwrap()
+}
+
+/// Area type wraps around type measured again in the art of symbols, graph designs and patterns and
+/// in opacity masks, in that of an object and that of an object in a symbol, as it does on a layer:
+/// in an open document, on the clipboard and in a file opened later. The document stays saved, with
+/// no undo step.
+#[test]
+fn stored_text_wrap_follows_type_measured_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Stored Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, "Source Sans 3", FAMILY);
+    s.execute("object.pattern.make", &json!({"ids": [area, group], "name": "Tile", "edit": false})).unwrap();
+    let masked = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let instance = s
+        .edit("Store the art", |doc, _| {
+            let art = art_of(doc, &[area, group]);
+            doc.graph_designs.push(GraphDesign { name: "Bar".into(), art: art.clone() });
+            doc.node_mut(NodeId(masked)).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new((*art).clone(), true)));
+            let art_with_mask = art_of(doc, &[masked]);
+            doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
+            doc.symbols.push(Symbol { name: "Masked".into(), art: art_with_mask, dynamic: false });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?.0)
+        })
+        .unwrap();
+    let on_layer = |s: &Session| text(s, area).wrap[0].path.bounds().unwrap();
+    let mask_of = |n: &Node| n.extras().mask.as_ref().expect("the object has a mask").art.clone();
+    let stored = |d: &Document| {
+        let symbol = |name: &str| d.symbols.iter().find(|x| x.name == name).unwrap().art.clone();
+        [
+            ("symbol", wrap_bounds([&symbol("Card")])),
+            ("mask in a symbol", wrap_bounds([&mask_of(&symbol("Masked").children().unwrap()[0])])),
+            ("graph design", wrap_bounds([&d.graph_designs[0].art])),
+            ("pattern", wrap_bounds(&d.pattern("Tile").unwrap().art)),
+            ("mask", wrap_bounds([&mask_of(d.node(NodeId(masked)).unwrap())])),
+        ]
+    };
+    let close = |a: craft_geom::Rect, b: craft_geom::Rect| {
+        [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6)
+    };
+    let fallback = on_layer(&s);
+    s.execute("select.set", &json!({"ids": [masked, instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let steps = s.doc().unwrap().history.undo.len();
+    let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+
+    install(&mut s, FAMILY);
+    let own = on_layer(&s);
+    assert!(own.width() > fallback.width() + 1.0, "the face is wider than the fallback");
+    let st = s.doc().unwrap();
+    for (what, wrap) in stored(&st.doc) {
+        assert!(close(wrap, own), "{what}: {wrap:?} instead of {own:?}");
+    }
+    assert!(!st.is_dirty(), "measuring is not an edit");
+    assert_eq!(st.history.undo.len(), steps);
+
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&file).unwrap(), None);
+    for (what, wrap) in stored(&opened.doc().unwrap().doc) {
+        assert!(close(wrap, own), "opened, {what}: {wrap:?} instead of {own:?}");
+    }
+
+    let copied = s.clipboard.symbols.iter().find(|x| x.name == "Card").expect("the instance's symbol is copied");
+    let copied_mask = s.clipboard.nodes.iter().find(|n| n.extras().mask.is_some()).expect("the masked object is copied");
+    for (what, wrap) in [("symbol", wrap_bounds([&copied.art])), ("mask", wrap_bounds([&mask_of(copied_mask)]))] {
+        assert!(close(wrap, own), "copied, {what}: {wrap:?} instead of {own:?}");
+    }
+}
+
+/// Measuring type again leaves a symbol whose type and wrap objects measure the same as it is. Type
+/// in a symbol without its wrap object keeps the shape it was stored with, and type that did not wrap
+/// around an object of another layer does not wrap around it in the symbol made of both, there or in
+/// a file opened later.
+#[test]
+fn a_symbol_whose_wrap_does_not_change_is_kept() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Kept Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, FAMILY, FAMILY);
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let (other, other_group) = wrapped_stack(&mut s, "Source Sans 3", "Source Sans 3");
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "size": 12, "area": {"width": 400, "height": 400}});
+    let plain = id_of(&s.execute("text.create", &p).unwrap());
+    s.edit("Store the art", |doc, _| {
+        let same = art_of(doc, &[other, other_group]);
+        let alone = art_of(doc, &[area]);
+        let apart = art_of(doc, &[plain, group]);
+        doc.symbols.push(Symbol { name: "Same".into(), art: same, dynamic: false });
+        doc.symbols.push(Symbol { name: "Alone".into(), art: alone, dynamic: false });
+        doc.symbols.push(Symbol { name: "Apart".into(), art: apart, dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+    let art = |s: &Session, name: &str| s.doc().unwrap().doc.symbols.iter().find(|x| x.name == name).unwrap().art.clone();
+    let (same, alone) = (art(&s, "Same"), art(&s, "Alone"));
+    assert_eq!(first_wrap([&art(&s, "Apart")]).len(), 0);
+    let fallback = text(&s, area);
+    let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    install(&mut s, FAMILY);
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&file).unwrap(), None);
+    for s in [&s, &opened] {
+        assert_eq!(first_wrap([&art(s, "Apart")]).len(), 0);
+    }
+    assert!(Arc::ptr_eq(&art(&s, "Same"), &same), "the symbol was replaced");
+    let now = art(&s, "Alone");
+    assert!(!Arc::ptr_eq(&now, &alone), "its type is measured again");
+    assert_eq!(wrap_bounds([&now]), wrap_bounds([&alone]));
+    assert_ne!(text(&s, area).wrap, fallback.wrap, "on its layer the type wraps around the wider type");
 }
 
 /// A document in the back is measured in its own composite fonts, not in those of the front

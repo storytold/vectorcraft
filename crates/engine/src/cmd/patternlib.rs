@@ -13,7 +13,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, TileType};
 
 use super::Result;
 use super::clipboard::Clipboard;
-use super::clipboard::resources::{Imported, SwatchChoices, same_but_ids};
+use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
 use super::swatchlib::LibraryInfo;
 
 /// Names that swatches and patterns coming in under a numbered name skip, each with the library
@@ -339,7 +339,8 @@ pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Opti
     let copy = |n: &str| {
         n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
-    let mut found: Vec<&PatternDef> = d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && same_but_ids(&p.art, &def.art)).collect();
+    let mut found: Vec<&PatternDef> =
+        d.patterns.iter().filter(|p| copy(&p.name) && bare(p) == bare(def) && same_definition(&p.art, &def.art)).collect();
     found.sort_by_key(|p| p.name != name);
     found.first().map(|p| p.name.clone())
 }

@@ -27,7 +27,7 @@ use vectorcraft_doc::repeater::{
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name_in};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
 use vectorcraft_render::effects::{
     appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
@@ -606,6 +606,23 @@ fn definition_roots(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
 
 fn stored_patterns(doc: &Document) -> impl Iterator<Item = &PatternDef> {
     doc.patterns.iter().chain(doc.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()))
+}
+
+/// Whether any object in the art that [`refresh_stored_inline_wrap`] resolves has text wrap options.
+pub(crate) fn stored_art_has_wrap(doc: &Document) -> bool {
+    let mut found = false;
+    let mut look = |n: &Node| found |= n.extras().wrap.is_some();
+    for root in definition_roots(doc).chain(stored_patterns(doc).flat_map(|tile| tile.art.iter())) {
+        walk_with_masks(root, &mut look);
+    }
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                walk_with_masks(&mask.art, &mut look);
+            }
+        });
+    }
+    found
 }
 
 /// Inline measurement updates placed text children without resolving the text that wraps

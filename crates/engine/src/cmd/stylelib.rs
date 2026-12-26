@@ -15,6 +15,7 @@ use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_sty
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
+use super::clipboard::resources::wrapped_now;
 use super::menucmds::squash;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
@@ -174,6 +175,8 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
 }
 
 fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    let wrapped = wrapped_now(art);
+    let art = wrapped.as_deref().unwrap_or(art);
     copy_tile_art(&mut Document::new(1.0, 1.0), art).iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
 }
 
