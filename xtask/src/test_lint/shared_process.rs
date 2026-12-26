@@ -434,7 +434,7 @@ struct Import {
 }
 
 /// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
-fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+pub(super) fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
     let group = m[from..to].iter().position(|&c| c == b'{').map(|p| from + p);
     let text = norm_words(&m[from..group.unwrap_or(to)]);
     let (path, alias) = text.split_once(" as ").map_or((text.as_str(), None), |(path, alias)| (path, Some(alias)));

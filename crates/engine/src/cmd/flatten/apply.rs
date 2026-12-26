@@ -6933,7 +6933,7 @@ mod tests {
         );
         let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
         let expected_preview = reference.execute("flattener.preview", &params).unwrap();
-        reference.execute("object.flattenTransparency", &params).unwrap();
+        reference.execute("object.flattenTransparency", &json!({"ids": copies, "textToOutlines": true})).unwrap();
         let (mut actual, _, text) = fixture();
         let before = actual.doc().unwrap().doc.clone();
         let params = json!({"ids": [text], "textToOutlines": true, "highlight": "outlinedText"});
@@ -6948,7 +6948,7 @@ mod tests {
             assert!(region.get("id").is_none());
         }
         assert_eq!(actual.doc().unwrap().doc, before);
-        actual.execute("object.flattenTransparency", &params).unwrap();
+        actual.execute("object.flattenTransparency", &json!({"ids": [text], "textToOutlines": true})).unwrap();
         let region = Rect::new(0., 0., 300., 200.);
         let mut renderer = vectorcraft_render::Renderer::new();
         let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
