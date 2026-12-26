@@ -24,7 +24,7 @@ use crate::ai_editing::AiVersion;
 use crate::ai_ops::without_mixed_inks;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
-const MIXES_PAST_PIECE_BUDGET: &str = "stroke gradients omit the stops that show spot inks printed over each other when the stroke pieces can't hold all of them, in the editing data for other apps";
+const MIXES_PAST_PIECE_BUDGET: &str = "stroke gradients omit the stops that show spot inks printed over each other when the stroke pieces can't hold all of them, and those pieces are not linked to a gradient swatch, in the editing data for other apps";
 
 /// The most patches along the longer side of the box a freeform gradient's mesh covers, and the
 /// least size of one, in document units.

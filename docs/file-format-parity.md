@@ -430,8 +430,9 @@ private editing data. VectorCraft:
   on the spot plate, while the PDF pages can keep both the spot and process inks. In a Classic gradient, between a stop
   that mixes inks and one of another spot ink, stops are added where the colors of the two inks printed over each other
   differ from a plain mix of the two stops. The added stops are left out, with a warning, when the gradient would then
-  have more than 256 stops or the pieces of a stroke can't hold them. The stroke keeps its gradient if the pieces fit
-  without the added stops and is written as its average color otherwise. Opacity masks on
+  have more than 256 stops or the pieces of a stroke can't hold them. In the second case the stroke loses its link to a
+  gradient swatch, and it is written as its average color if its pieces can't hold the gradient without the added
+  stops either. Opacity masks on
   layers, the placement of pattern swatches that
   flatten their pattern to a line or a point or whose numbers are too large or too small, and the effects of objects written without an art style, other than geometry
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
