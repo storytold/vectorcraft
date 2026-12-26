@@ -589,7 +589,7 @@ fn the_characters_stay_type_beside_a_blended_blurred_fill() {
 
 #[test]
 fn over_budget_type_rows_stay_in_one_image_and_warn_about_blends() {
-    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, split_at};
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, rows_over_budget, split_at};
 
     let (mut d, mut n) = over_blue_square(true);
     n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
@@ -617,6 +617,20 @@ fn over_budget_type_rows_stay_in_one_image_and_warn_about_blends() {
     vectorcraft_doc::live::with_copy_room(1, || {
         let flat = crate::flatten_raster_effects(&d).unwrap();
         assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+    });
+
+    // A moved Rasterize image on the frame triggers staging and still shares the type's image.
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("type") };
+    t.type_path_paint.as_mut().unwrap().effects = vec![
+        Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true },
+    ];
+    vectorcraft_doc::live::with_copy_room(1, || {
+        assert!(rows_over_budget(&d, d.node(id).unwrap()));
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.node(id).unwrap().kind, NodeKind::Image(_)));
+        let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings, [BLENDS_LOST]);
     });
 }
 
@@ -673,8 +687,9 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
     }
 }
 
-/// A blur makes the edges of an opaque fill translucent, and type without fills of its own shows
-/// what is behind translucent characters: a Multiply Inner Glow blends with the art behind there.
+/// Feather and Gaussian Blur with positive radii make the edges of an opaque fill translucent, and
+/// type without fills of its own shows what is behind translucent characters. A Multiply Inner Glow
+/// blends with the art behind in both cases.
 #[test]
 fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
@@ -686,21 +701,30 @@ fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
         visible: true,
     };
     let warns = |d: &Document| export_pdf_with_report(d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST);
-    for soft in [true, false] {
-        let (mut d, mut n) = over_blue_square(false);
-        let own = if soft { vec![blur(), inner.clone()] } else { vec![inner.clone()] };
-        n.appearance.fill_mut().unwrap().effects = own;
-        add(&mut d, n);
-        assert_eq!(warns(&d), soft, "blurred: {soft}");
-
+    for effect in ["stylize.feather", "blur.gaussian"] {
+        for radius in [0, 4] {
+            for on_object in [false, true] {
+                let (mut d, mut n) = over_blue_square(false);
+                n.appearance.fill_mut().unwrap().effects.push(Effect { id: effect.into(), params: json!({"radius": radius}), visible: true });
+                if on_object {
+                    n.appearance.effects.push(inner.clone());
+                } else {
+                    n.appearance.fill_mut().unwrap().effects.push(inner.clone());
+                }
+                add(&mut d, n);
+                assert_eq!(warns(&d), radius > 0, "{effect}, radius {radius}, object {on_object}");
+            }
+        }
+    }
+    for translucent in [true, false] {
         let (mut d, mut n) = over_blue_square(true);
         let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
         let mut gradient = Gradient::default();
-        gradient.stops[0].opacity = if soft { 0.5 } else { 1.0 };
+        gradient.stops[0].opacity = if translucent { 0.5 } else { 1.0 };
         t.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
         n.appearance.effects = vec![inner.clone()];
         add(&mut d, n);
-        assert_eq!(warns(&d), soft, "translucent characters: {soft}");
+        assert_eq!(warns(&d), translucent, "translucent characters: {translucent}");
     }
 }
 

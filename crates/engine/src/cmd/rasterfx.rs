@@ -1049,23 +1049,26 @@ fn inner_glow_blends(n: &Node) -> bool {
     let blends = |fx: &RasterFx| matches!(fx, RasterFx::InnerGlow { mode, opacity, .. } if *mode != BlendMode::Normal && *opacity > 0.0);
     let see_through = |paint: &Paint| matches!(paint, Paint::Pattern { .. }) || effects::opaque_paint(paint).1.is_some();
     let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
+    // A positive blur or Feather radius leaves the fill or stroke translucent along its edges.
+    let soft_edges = |fx: &[RasterFx]| {
+        fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0))
+    };
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
         && effects::raster_effects(&n.appearance.effects).iter().any(blends)
     {
-        // An opaque fill covers all that the glow paints on, and a stroke does not.
+        // An opaque fill with hard edges covers all that the glow paints on, and a stroke does not.
+        let covers_glow = |i: &AppearanceItem| i.is_fill() && !translucent(i) && !soft_edges(&effects::raster_effects(i.effects()));
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
         let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.style.fill.is_none() && see_through(&r.style.fill)));
-        if (characters || rows.peek().is_some()) && rows.all(|i| !i.is_fill() || translucent(i)) {
+        if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
     }
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
             let fx = effects::raster_effects(i.effects());
-            // A blur or Feather leaves the fill or stroke translucent along its edges.
-            let soft = || fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { .. } | RasterFx::Feather { .. }));
-            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft())
+            effects::paints(i) && fx.iter().any(blends) && (translucent(i) || soft_edges(&fx))
         })
 }
 
@@ -1527,7 +1530,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         }
         return Some(prepared);
     }
-    if n.visible && imaged(n, report.which) && image_needs_frame(n) {
+    if n.visible && imaged(n, report.which) && (image_needs_frame(n) || (effects::has_painted_type_frame(n) && rows_over_budget(out, n))) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         return staged_image(out, n, v, report);
@@ -1641,8 +1644,10 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
 /// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
-/// effects after those ([`effects::placed_image_group`])? Type that becomes one image with its frame
-/// ([`image_needs_frame`]) does so before the geometry effects of the frame are applied.
+/// effects after those ([`effects::placed_image_group`])? Type that needs its frame for blending
+/// ([`image_needs_frame`]) also triggers staging before the frame's geometry effects are applied.
+/// Type over the outline-copy budget shares one image with its painted frame during staging,
+/// including when the frame's own moved image triggers staging.
 fn holds_stage(n: &Node) -> bool {
     effects::rasterize_stage(n).is_some()
         || effects::placed_image_group(n).is_some()
