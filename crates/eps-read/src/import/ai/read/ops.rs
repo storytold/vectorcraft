@@ -1047,7 +1047,7 @@ impl<'a> Reader<'a> {
         // out doesn't wait: its text slots tell.
         let of_type = slots > 0 || self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
-        let reads = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || of_type &&!st.reads_on_envelopes());
+        let reads = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || of_type && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
         let put_back = self.styles.get(&style).and_then(|st| with_member_looks(&mut self.member_looks, object, look, st, self.in_brush_art));
         let object = put_back.as_ref().map_or(object, |p| &p.group);
