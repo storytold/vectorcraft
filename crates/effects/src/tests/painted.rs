@@ -498,7 +498,11 @@ fn a_painted_effect_past_the_steps_left_is_not_run_for_its_swatches() {
         // A run that fails is listed by the document view it is made in.
         let runs = |left: u64| {
             let deferrals = vectorcraft_plugins::deferred::Deferrals::new();
-            let drawn = || deferrals.view(|| crate::try_whole_effects(|| reshape(None, &n, None).is_some()));
+            let evaluated = || match n.kind {
+                NodeKind::Group { .. } => crate::evaluate_container(None, &n),
+                _ => reshape(None, &n, None),
+            };
+            let drawn = || deferrals.view(|| crate::try_whole_effects(|| evaluated().is_some()));
             let drawn = vectorcraft_three_d::within_geometry_work(left, drawn);
             assert_eq!(drawn, Err(crate::IncompleteEffect), "{what} with {left} steps");
             deferrals.list().iter().any(|d| d.plugin.ends_with("stepsnodoc"))

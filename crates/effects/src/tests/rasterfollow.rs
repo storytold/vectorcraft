@@ -2957,9 +2957,9 @@ fn a_groups_own_fill_takes_its_geometry_effects_in_each_copy_that_carries_a_shad
         ("ellipse", ellipse(), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, 10.0), square_at(0.0, 0.0, 10.0)]),
         // Each square stands on a corner, about its own center.
         ("turn", transform(json!({"rotate": 45})), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, turned), square_at(0.0, 0.0, turned)]),
-        // The copy is 75..175 across and -25..75 down.
-        ("offset", offset(), vec![double(false)], vec![Rect::new(65.0, -35.0, 185.0, 85.0), square_at(0.0, 0.0, 10.0)]),
-        ("scaled offset", offset(), vec![double(true)], vec![Rect::new(55.0, -45.0, 195.0, 95.0), square_at(0.0, 0.0, 10.0)]),
+        // The copy is scaled about the square with its shadow: it is 70..170 across and -25..75 down.
+        ("offset", offset(), vec![double(false)], vec![Rect::new(60.0, -35.0, 180.0, 85.0), square_at(0.0, 0.0, 10.0)]),
+        ("scaled offset", offset(), vec![double(true)], vec![Rect::new(50.0, -45.0, 190.0, 95.0), square_at(0.0, 0.0, 10.0)]),
         ("later move", offset(), vec![by("moveH", 1), by("moveV", 0)], vec![square_at(100.0, 100.0, 10.0), square_at(0.0, 100.0, 10.0)]),
         (
             "copies of copies",
@@ -4029,16 +4029,17 @@ fn evaluated(n: &Node) -> Node {
 /// Crop Marks listed before a Transform effect that makes copies are drawn around each copy, moved,
 /// turned and scaled with it, on a path, a group, a layer and a Shaper group, drawn and baked, with
 /// or without a raster effect beside them. A shadow beside them, before or after them, is on the
-/// object in each copy and not on its marks. The copies are placed about the object without its
-/// marks. No marks are left around the whole art.
+/// object in each copy and not on its marks. The copies are placed about the object with its shadow
+/// and without its marks, so the shadow, 10 pt to the right, moves a copy that is turned or scaled by
+/// `beside`. No marks are left around the whole art.
 #[test]
 fn each_copy_of_a_transform_effect_carries_the_crop_marks_listed_before_it() {
     let cases = [
-        (json!({"moveH": 300, "copies": 2}), vec![(600.0, 1.0), (300.0, 1.0), (0.0, 1.0)], vec![(10.0, 0.0); 3]),
-        (json!({"rotate": 180, "moveH": 300, "copies": 1}), vec![(300.0, 1.0), (0.0, 1.0)], vec![(-10.0, 0.0), (10.0, 0.0)]),
-        (json!({"scaleH": 200, "scaleV": 200, "moveH": 300, "copies": 1}), vec![(300.0, 2.0), (0.0, 1.0)], vec![(20.0, 0.0), (10.0, 0.0)]),
+        (json!({"moveH": 300, "copies": 2}), vec![(600.0, 1.0), (300.0, 1.0), (0.0, 1.0)], 0.0, vec![(10.0, 0.0); 3]),
+        (json!({"rotate": 180, "moveH": 300, "copies": 1}), vec![(300.0, 1.0), (0.0, 1.0)], 10.0, vec![(-10.0, 0.0), (10.0, 0.0)]),
+        (json!({"scaleH": 200, "scaleV": 200, "moveH": 300, "copies": 1}), vec![(300.0, 2.0), (0.0, 1.0)], -5.0, vec![(20.0, 0.0), (10.0, 0.0)]),
     ];
-    for (params, places, offsets) in cases {
+    for (params, places, beside, offsets) in cases {
         for kind in ["path", "group", "layer", "shaper"] {
             for (listed, before) in [
                 ("marks first", vec![crop_marks(), shadow(10.0, 0.0, 0.0)]),
@@ -4060,7 +4061,8 @@ fn each_copy_of_a_transform_effect_carries_the_crop_marks_listed_before_it() {
                     .iter()
                     .map(|(x, k)| {
                         let r = Rect::new(0.0, 0.0, width, 50.0).inflate(width * (k - 1.0) / 2.0, 50.0 * (k - 1.0) / 2.0);
-                        framed(r + Vec2::new(*x, 0.0), *k)
+                        let x = if *x > 0.0 && listed != "marks alone" { x + beside } else { *x };
+                        framed(r + Vec2::new(x, 0.0), *k)
                     })
                     .collect();
                 let shadows = if listed == "marks alone" { vec![] } else { offsets.clone() };
@@ -4166,11 +4168,11 @@ fn copies_past_the_budget_each_keep_their_crop_marks() {
 }
 
 /// Clicks, Use Preview Bounds and the marks listed after the copies find the copies that are drawn:
-/// the marks on copies count against the limit on copied art there too. A path of 1,000 corners has
-/// more copies without its marks.
+/// the marks on copies count against the limit on copied art there too. A path of 1,990 corners has
+/// more copies without its marks: all 1,000 that an effect can make.
 #[test]
 fn copies_past_the_budget_are_measured_as_many_as_are_drawn() {
-    let corners = (0..1000).map(|i| Anchor::corner(Point::new(f64::from(i), if i % 2 == 0 { 0.0 } else { 20.0 }))).collect();
+    let corners = (0..1990).map(|i| Anchor::corner(Point::new(f64::from(i), if i % 2 == 0 { 0.0 } else { 20.0 }))).collect();
     let teeth = PathData::single(SubPath::new(corners, true));
     let effects = vec![crop_marks(), transform(json!({"moveV": 50, "copies": 5000}))];
     let mut d = Document::new(800.0, 800.0);
@@ -5285,16 +5287,23 @@ fn a_live_objects_copying_transform_leaves_its_members_shadows() {
 #[test]
 fn the_fills_in_a_live_objects_copies_move_as_they_do_without_its_shadow() {
     let paths = |effects: Vec<Effect>| {
-        let member = fill_square(415, vec![transform(json!({"moveH": 20, "strokes": true}))]);
+        let mut member = fill_square(415, vec![transform(json!({"moveH": 20, "strokes": true}))]);
+        // A stroke without a paint would be a path of its own in the art.
+        member.appearance.items.retain(crate::paints);
         let mut n = Node::new(NodeId(414), repeated_once(member));
         n.appearance.effects = effects;
         let mut out = vec![];
-        crate::reshape(None, &n, None).unwrap().walk(&mut |m| {
-            if matches!(m.kind, NodeKind::Path { .. }) {
-                assert!(m.appearance.has_drawn_fill(), "a copy without its fill: {:?}", m.appearance);
+        // Without a shadow the copies are one compound path, which has the fill of its paths.
+        let (mut filled, mut held) = (0, 0);
+        crate::reshape(None, &n, None).unwrap().walk(&mut |m| match &m.kind {
+            NodeKind::Path { .. } => {
+                filled += usize::from(m.appearance.has_drawn_fill());
                 out.extend(m.geometric_bounds());
             }
+            NodeKind::Compound { children, .. } if m.appearance.has_drawn_fill() => held += children.len(),
+            _ => {}
         });
+        assert_eq!(filled + held, out.len(), "a copy without its fill");
         out
     };
     let copied = || transform(json!({"rotate": 90, "copies": 1}));

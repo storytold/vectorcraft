@@ -290,11 +290,25 @@ fn an_effect_on_a_group_bends_a_symbol_in_a_mask_that_draws() {
 /// Envelopes and groups with effects inside one another all bend the symbol in the innermost one.
 #[test]
 fn a_symbol_stays_bent_in_five_envelopes_in_groups_with_effects() {
-    let doc = doc_with_square();
+    // An envelope measures an instance as the 20 pt square around the origin, which the art fills here.
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+    let art = Node::path(NodeId(102), shapes::rectangle(Rect::new(-9.0, -9.0, 9.0, 9.0)), look);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
     let nest = |group: &dyn Fn(Node) -> Node| (0..5).fold(instance(), |n, _| group(squeezed(n, bending())));
     let plain = bent_in(&doc, &nest(&|n| Node::group(NodeId(103), vec![Arc::new(n)])));
     assert!(painted(&plain).len() >= 2, "the fill and the outlined stroke");
     assert_moved(&bent_in(&doc, &nest(&|n| effected_group(103, vec![n]))), &plain, 0.0, "five groups with effects");
+}
+
+/// Symbol art far past the square that an envelope maps from grows with each envelope around it. Its
+/// paths are not cut into 64 times as many pieces by each of them.
+#[test]
+fn nested_envelopes_cut_art_past_a_symbols_square_into_a_bounded_number_of_pieces() {
+    let nested = (0..3).fold(instance(), |n, _| squeezed(n, EnvelopeOptions::default()));
+    let mut most = 0;
+    expand_live_deep(Some(&doc_with_square()), &nested).walk(&mut |n| most = most.max(n.path_data().map_or(0, |p| p.anchor_count())));
+    assert!(most > 4 && most <= 200_000, "{most} anchors");
 }
 
 /// A placed document of 400 by 400 pt that shows `art` with the symbols of `file`, read already.
@@ -479,9 +493,8 @@ fn an_effect_on_a_group_keeps_pattern_origins_in_mounted_art() {
     }
 }
 
-/// A live object in an envelope draws with its geometry and raster effects. Its 3D effect stays unless
-/// it is a placed document, and a Pathfinder effect stays when the 3D effect of a blend, an envelope
-/// or a repeat builds faces for it to combine.
+/// A live object in an envelope draws with its geometry, 3D and raster effects. A Pathfinder effect
+/// stays when the 3D effect of a blend, an envelope or a repeat builds faces for it to combine.
 #[test]
 fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
     let children = || vec![Arc::new(stroked()), Arc::new(stroked())];
@@ -492,7 +505,7 @@ fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
         ("envelope", squeezed(stroked(), EnvelopeOptions::default()).kind, faces),
         ("repeat", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 2.0, 2.0)), faces),
         ("intertwine", NodeKind::Intertwine { children: children() }, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
-        ("placed document", file.kind, &["distort.transform", "stylize.dropShadow"]),
+        ("placed document", file.kind, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
     ];
     for (name, kind, drawn) in kinds {
         let mut live = Node::new(NodeId(110), kind);
@@ -509,17 +522,25 @@ fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
     }
 }
 
-/// A group with a 3D effect in an envelope with Distort Appearance keeps all its effects in order on
-/// its bent art, so the geometry effect listed after the 3D effect still reshapes the solid.
+/// The effects of a group with a 3D effect in an envelope with Distort Appearance all apply in order
+/// before the envelope bends what they make, so the geometry effect listed after the 3D effect still
+/// reshapes the solid.
 #[test]
 fn a_group_with_a_3d_effect_in_an_envelope_keeps_its_effects_in_order() {
     let mut group = extruded(&Node::group(NodeId(103), vec![Arc::new(stroked())]), false);
     group.appearance.effects.push(moved(40.0));
     assert!(crate::bake_container_appearance(None, &group, true).is_none());
+    let solid = crate::solid_art_drawn_in(None, &group).expect("the solid, moved");
+    // An unpainted path around both gives them one box to bend from.
+    let frame = Node::path(NodeId(109), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default());
+    let squeezed = |n: Node, options| squeezed(Node::group(NodeId(111), vec![Arc::new(frame.clone()), Arc::new(n)]), options);
     let art = expand_live_deep(None, &squeezed(group, bending()));
     let mut ids = vec![];
     art.walk(&mut |c| ids.extend(c.appearance.effects.iter().map(|e| e.id.clone())));
-    assert_eq!(ids, [crate::EXTRUDE, "distort.transform"]);
+    assert!(ids.is_empty(), "{ids:?}");
+    let bent = expand_live_deep(None, &squeezed(solid, bending()));
+    assert!(painted(&bent).len() > 1, "the faces");
+    assert_moved(&art, &bent, 0.0, "the moved solid");
 }
 
 /// An Intertwine group that its Transform effect moves in an envelope draws there as a group with that
@@ -600,12 +621,13 @@ fn an_effect_on_a_group_moves_a_gradient_stroke_in_an_envelope_in_it() {
         assert!(painted(&plain).iter().any(|(_, stroke)| *stroke), "{mode:?}: the stroke stays one for the group's effect");
         assert_moved(&moved_art, &plain, 30.0, &format!("{mode:?}, the group's art"));
 
-        // The outer envelope makes the stroke gradient meshes, which lie where the stroke is.
+        // The outer envelope makes the stroke gradient meshes, which lie where the stroke is. They are
+        // clipped to its outline, and drawn as pieces of one color each.
         let meshes = |by: f64| {
             let mut bounds = vec![];
             bent_in(&doc, &group(by)).walk(&mut |n| {
-                if matches!(n.kind, NodeKind::Mesh(_)) {
-                    bounds.push(n.geometric_bounds().expect("a mesh"));
+                for art in n.children().into_iter().flatten().skip(1).filter(|_| n.clips()) {
+                    bounds.extend(painted(art).into_iter().map(|(b, _)| b));
                 }
             });
             bounds.into_iter().reduce(|a: Rect, b| a.union(b)).expect("the stroke's meshes")
@@ -1231,14 +1253,18 @@ fn a_pathfinder_effect_with_a_3d_effect_stays_on_the_art_of_an_object() {
     assert_eq!((carrying(&art), combining(&art)), (1, 1), "the 3D effect on the pattern fill");
 }
 
-/// A group in an envelope keeps its Pathfinder effect, which combines its members.
+/// The Pathfinder effect of a group in an envelope combines its members: with Distort Appearance before
+/// the envelope bends them, else on the bent art, which keeps it.
 #[test]
 fn a_pathfinder_effect_on_a_group_in_an_envelope_combines_its_members() {
     let doc = Document::new(400.0, 400.0);
     let united = with_effects(&two_squares(110), &[fx("pathfinder.add", json!({}))]);
-    let art = expand_live_deep(Some(&doc), &squeezed(united, bending()));
-    assert_eq!(combining(&art), 1);
-    assert_eq!(painted(&in_moved_group(&doc, art)).len(), 1, "one shape is left of the two squares");
+    for (options, kept) in [(EnvelopeOptions::default(), 1), (bending(), 0)] {
+        let art = expand_live_deep(Some(&doc), &squeezed(united.clone(), options));
+        assert_eq!(combining(&art), kept, "{options:?}");
+        let shapes = if kept == 0 { painted(&art).len() } else { painted(&in_moved_group(&doc, art)).len() };
+        assert_eq!(shapes, 1, "one shape is left of the two squares: {options:?}");
+    }
 }
 
 /// Outside an envelope too, the art that geometry effects make of one object is not combined by its

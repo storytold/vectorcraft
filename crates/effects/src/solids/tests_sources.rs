@@ -2344,6 +2344,8 @@ fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
     assert_faces(&front_faces(&d, &group), &expected, "before an instance of the document's symbol");
 
     let n = with(placed, EXTRUDE, json!({}));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
     let within = three_d_document(&d, [&n]);
     let named = patterns(&solid_art_in(Some(&within), &n).unwrap());
     assert_eq!(named.iter().map(String::as_str).collect::<Vec<_>>(), ["placed:solid-same-names/Tile"]);
@@ -2503,12 +2505,13 @@ fn a_placed_document_without_its_file_in_an_envelope_is_refused_by_name() {
         ("a file without art", empty, false),
     ];
     for (what, member, refused) in cases {
-        for id in [EXTRUDE, crate::REVOLVE] {
-            let mut n = with(arc(40, vec![square(), member.clone()]), id, json!({}));
+        // Revolve takes fewer steps around, which leaves room for the edges of bent pattern tiles.
+        for (id, params) in [(EXTRUDE, json!({})), (crate::REVOLVE, json!({"segments": 8}))] {
+            let mut n = with(arc(40, vec![square(), member.clone()]), id, params.clone());
             if let NodeKind::Envelope { options, .. } = &mut n.kind {
                 (options.distort_appearance, options.distort_pattern_fills) = (true, true);
             }
-            let result = validate_three_d_in(Some(&d), &n, id, &json!({}));
+            let result = validate_three_d_in(Some(&d), &n, id, &params);
             let named = result.as_ref().is_err_and(|e| e.contains("the placed document \"bent-missing.vectorcraft\": its file isn't read"));
             assert_eq!((result.is_err(), named), (refused, refused), "{id}: {what}: {result:?}");
             assert_eq!(art(&d, &n, id).is_none(), refused, "{id}: {what}");

@@ -3173,8 +3173,9 @@ fn an_instances_own_effect_reaches_an_intertwine_group_in_its_symbol() {
     assert_eq!(drawn(&hidden).1, 1, "a hidden one");
 }
 
-/// Under an instance's own effect, an Intertwine group in its symbol keeps its URL, knocks out no
-/// solids of its 3D effect, and is no operand of the compound shape that holds it.
+/// Under an instance's own effect, an Intertwine group in its symbol keeps its URL, knocks out none of
+/// its parts and no solids of its 3D effect, as it draws as one element whatever its Knockout Group
+/// is, and is no operand of the compound shape that holds it.
 #[test]
 fn an_intertwine_group_under_an_instances_effect_stays_what_it_is() {
     use vectorcraft_doc::Knockout;
@@ -3196,8 +3197,8 @@ fn an_intertwine_group_under_an_instances_effect_stays_what_it_is() {
         found.unwrap()
     };
     let url = Some("https://example.com/".to_string());
-    assert_eq!(kept(woven.clone()), (url.clone(), Knockout::On), "without effects");
-    assert_eq!(kept(with_effect(woven.clone(), scaled(50.0))), (url.clone(), Knockout::On), "with a Transform effect");
+    assert_eq!(kept(woven.clone()), (url.clone(), Knockout::Off), "without effects");
+    assert_eq!(kept(with_effect(woven.clone(), scaled(50.0))), (url.clone(), Knockout::Off), "with a Transform effect");
     assert_eq!(kept(with_effect(woven.clone(), effect(crate::solids::EXTRUDE, serde_json::json!({})))), (url, Knockout::Off), "with a solid");
 
     let mut shape = Node::group(NodeId(4), vec![Arc::new(square_at_100()), Arc::new(woven)]);
