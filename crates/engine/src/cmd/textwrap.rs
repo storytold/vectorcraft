@@ -1882,22 +1882,23 @@ mod tests {
     }
 
     /// The commands that take group `id` apart, with their params.
-    fn release_commands(id: u64) -> [(&'static str, serde_json::Value); 4] {
+    fn release_commands(id: u64) -> [(&'static str, serde_json::Value); 5] {
         [
             ("object.ungroup", json!({"includeClipGroups": true})),
+            ("addon.cleanup.deepUngroup", json!({"includeClipGroups": true})),
             ("addon.cleanup.releaseAll", json!({})),
             ("layer.releaseToLayers", json!({ "id": id })),
             ("layer.releaseToLayers", json!({"id": id, "build": true})),
         ]
     }
 
-    /// Ungroup, Release All Containers and Release to Layers give the text wrap options of a group to
-    /// its members, also to one that has other options, and the lines of the type below stay where they
-    /// were. Build gives them to each member in the lowest layer that holds it. A group without options
-    /// leaves the members theirs. One undo restores the group and the lines.
+    /// Ungroup, Deep Ungroup, Release All Containers and Release to Layers give the text wrap options of
+    /// a group to its members, also to one that has other options, and the lines of the type below stay
+    /// where they were. Build gives them to each member in the lowest layer that holds it. A group
+    /// without options leaves the members theirs. One undo restores the group and the lines.
     #[test]
     fn the_members_of_a_group_taken_apart_have_its_text_wrap() {
-        for case in 0..4 {
+        for case in 0..release_commands(0).len() {
             for (first, wrap) in [(None, Some(WRAP)), (Some(OTHER), Some(WRAP)), (Some(OTHER), None), (None, None)] {
                 let (mut s, t, plain) = type_page();
                 let members = [square(&mut s), beside(&mut s)];
@@ -1938,7 +1939,7 @@ mod tests {
     /// those it had in the group, so the lines stay where they were.
     #[test]
     fn the_clipping_path_of_a_clip_group_taken_apart_has_its_text_wrap() {
-        for case in 0..4 {
+        for case in 0..release_commands(0).len() {
             let (mut s, t, plain) = type_page();
             let art = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 40, "width": 300, "height": 200}))["id"].as_u64().unwrap();
             wrap_each(&mut s, &[(art, Some(OTHER))]);
@@ -2015,8 +2016,8 @@ mod tests {
         }
     }
 
-    /// Release All Containers on nested groups gives each object the options of the outermost group that
-    /// has some, which are the ones type uses. Ungroup gives them to the group inside.
+    /// Deep Ungroup and Release All Containers on nested groups give each object the options of the
+    /// outermost group that has some, which are the ones type uses. Ungroup gives them to the group inside.
     #[test]
     fn nested_groups_taken_apart_leave_the_outermost_text_wrap() {
         for outer in [Some(WRAP), None] {
@@ -2036,10 +2037,40 @@ mod tests {
             assert!(near(&lines(&s, t), &around), "{outer:?}: Ungroup");
             run(&mut s, "edit.undo", json!({}));
 
-            apply(&mut s, &[group], "addon.cleanup.releaseAll", &json!({}));
-            let all = paths.map(|id| (id, inside)).into_iter().chain(rest).collect();
-            assert_eq!(above_type(&s), (vec![paths[0], paths[1], last], all), "{outer:?}: Release All Containers");
-            assert!(near(&lines(&s, t), &around), "{outer:?}: Release All Containers");
+            for command in ["addon.cleanup.deepUngroup", "addon.cleanup.releaseAll"] {
+                apply(&mut s, &[group], command, &json!({}));
+                let all: Vec<_> = paths.map(|id| (id, inside)).into_iter().chain(rest).collect();
+                assert_eq!(above_type(&s), (vec![paths[0], paths[1], last], all), "{outer:?}: {command}");
+                assert!(near(&lines(&s, t), &around), "{outer:?}: {command}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// Deep Ungroup leaves a clip group inside a group whole, with the outer group's text wrap options and
+    /// its art as it was. With clip groups included, the clipping path has the options and the art none.
+    #[test]
+    fn deep_ungroup_gives_a_clip_group_inside_the_outer_text_wrap() {
+        for clips in [false, true] {
+            let (mut s, t, plain) = type_page();
+            let art = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 40, "width": 300, "height": 200}))["id"].as_u64().unwrap();
+            wrap_each(&mut s, &[(art, Some(OTHER))]);
+            let path = square(&mut s);
+            let clip = apply(&mut s, &[art, path], "object.clippingMask.make", &json!({})).unwrap();
+            let last = beside(&mut s);
+            let group = apply(&mut s, &[clip, last], "object.group", &json!({})).unwrap();
+            wrap_each(&mut s, &[(group, Some(WRAP))]);
+            let around = lines(&s, t);
+            assert_ne!(around, plain, "clips {clips}: before");
+
+            apply(&mut s, &[group], "addon.cleanup.deepUngroup", &json!({ "includeClipGroups": clips }));
+            let expected = if clips {
+                (vec![path, art, last], vec![(path, WRAP), (last, WRAP)])
+            } else {
+                (vec![clip, last], vec![(clip, WRAP), (art, OTHER), (last, WRAP)])
+            };
+            assert_eq!(above_type(&s), expected, "clips {clips}");
+            assert!(near(&lines(&s, t), &around), "clips {clips}: {:?} for {around:?}", lines(&s, t));
         }
     }
 

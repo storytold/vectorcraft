@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and type in every layer. One undo step → {ids}",
             has_doc,
             release
         ),

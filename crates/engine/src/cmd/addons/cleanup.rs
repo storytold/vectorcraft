@@ -11,6 +11,8 @@ mod text;
 
 pub use release::selection_has_releasable_container;
 
+use std::sync::Arc;
+
 use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
@@ -78,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deep Ungroup…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{includeClipGroups?: bool (false: clipping groups, and the art inside them, stay as they are; true: they are ungrouped too and their clipping paths become plain paths), ids?: [id…] (default: the selection)} ungroup every level of the groups among the objects, as one undo step when a group goes; each object keeps the opacity of the groups it was in; from the selection, locked and hidden groups stay whole; named by `ids`, the groups it names and the groups in the groups and layers it names are ungrouped even when locked or hidden (a named layer stays), but not those on a locked artboard, and their objects become hidden or locked when a group was; locked and hidden objects stay locked or hidden and are not selected → {ids (the objects selected: those left, or with no group to take apart the selection as it was), ungrouped (groups)}",
+            "{includeClipGroups?: bool (false: clipping groups, and the art inside them, stay as they are; true: they are ungrouped too and their clipping paths become plain paths), ids?: [id…] (default: the selection)} ungroup every level of the groups among the objects, as one undo step when a group goes; each object keeps the opacity of the groups it was in, and a shown one takes the text wrap options of the outermost group that has some (in a clipping group, the clipping path does and the art it clipped has none); from the selection, locked and hidden groups stay whole; named by `ids`, the groups it names and the groups in the groups and layers it names are ungrouped even when locked or hidden (a named layer stays), but not those on a locked artboard, and their objects become hidden or locked when a group was; locked and hidden objects stay locked or hidden and are not selected → {ids (the objects selected: those left, or with no group to take apart the selection as it was), ungrouped (groups)}",
             has_selection,
             deep_ungroup
         ),
@@ -317,19 +319,20 @@ fn ungroupable(n: &Node, clips: bool) -> bool {
 }
 
 /// `n` with every level of grouping Deep Ungroup takes apart removed, into `out`; `count` counts
-/// the groups. Members take on the opacity of the groups they were in, are hidden when one of them
-/// was hidden and locked when one of them was locked, and a clipping path becomes a plain path. A
-/// locked or hidden group stays whole unless `named`.
+/// the groups. Members take on the opacity of the groups they were in and the text wrap of the
+/// outermost one that has some ([`Node::members_with_text_wrap`]), are hidden when one of them was
+/// hidden and locked when one of them was locked, and a clipping path becomes a plain path. A locked
+/// or hidden group stays whole unless `named`.
 fn flatten(n: Node, clips: bool, named: bool, out: &mut Vec<Node>, count: &mut usize) {
     if !ungroupable(&n, clips) || (!named && (n.locked || !n.visible)) {
         out.push(n);
         return;
     }
-    let NodeKind::Group { children, clip } = &n.kind else { return };
+    let clip = n.clips();
     *count += 1;
-    for c in children {
-        let mut c = (**c).clone();
-        if *clip {
+    for c in n.members_with_text_wrap() {
+        let mut c = Arc::unwrap_or_clone(c);
+        if clip {
             c.set_clipping_path(false);
         }
         c.opacity *= n.opacity;
