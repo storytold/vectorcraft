@@ -5000,3 +5000,58 @@ fn a_calligraphic_stroke_draws_profile_steps_and_a_moved_start() {
     let (narrow, wide) = (reach(quarter), reach(three_quarters));
     assert!(near(narrow, 5.0, 0.2) && near(wide, 15.0, 0.2), "the widest point is a quarter past the profile's start: {narrow}, {wide}");
 }
+
+/// [`Brush::drawn_art`] gives the tiles of a Pattern brush that [`stroke_pieces`] makes pieces of: each
+/// tile has a color of its own here. All tiles count without a path or for a stroke with an effect.
+#[test]
+fn drawn_art_is_the_tiles_that_the_path_takes() {
+    let colors = [10, 60, 110, 160, 210].map(|gray| Color::rgb8(gray, gray, gray));
+    let tile = |i: usize| {
+        let look = Appearance::basic(Paint::solid(colors[i]), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, -2.0, 4.0, 2.0)), look)
+    };
+    let around = |points: [(f64, f64); 4]| {
+        let mut path = BezPath::new();
+        path.move_to(points[0]);
+        points[1..].iter().for_each(|p| path.line_to(*p));
+        path.close_path();
+        path
+    };
+    let clockwise = around([(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+    let counterclockwise = around([(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0)]);
+    let shallow = BezPath::from_svg("M0 0 L50 0 L100 5").unwrap();
+    let doc = Document::new(1.0, 1.0);
+    let auto = Some(CornerSource::AutoCentered);
+    for (corners, sources) in [([true, true], None), ([true, false], None), ([false, true], None), ([false, true], auto), ([true, false], auto)] {
+        let kind = BrushKind::Pattern(PatternBrush {
+            side: tile(0),
+            outer_corner: corners[0].then(|| tile(1)),
+            inner_corner: corners[1].then(|| tile(2)),
+            outer_source: sources,
+            inner_source: sources,
+            start: Some(tile(3)),
+            end: Some(tile(4)),
+            colorization: Colorization::None,
+            ..Default::default()
+        });
+        let brush = Brush { name: "Tiles".into(), kind };
+        for (what, path, ends) in [
+            ("line", &line(0.0, 0.0, 100.0, 0.0), true),
+            ("shallow bend", &shallow, true),
+            ("clockwise", &clockwise, false),
+            ("counterclockwise", &counterclockwise, false),
+        ] {
+            let what = format!("{what}, corners {corners:?}, {sources:?}");
+            let mut n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+            let numbers = |n: &Node| brush.drawn_art(n, &stroke(1.0), || n.stroke_path()).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+            let drawn = numbers(&n);
+            assert_eq!([3, 4].map(|i| drawn.contains(&i)), [ends; 2], "{what}: the start and the end");
+            let pieces = art_colors(&stroke_pieces(&doc, &brush, path, &stroke(1.0)));
+            let seen: Vec<usize> = (0..5).filter(|i| pieces.iter().any(|c| c.to_hex() == colors[*i].to_hex())).collect();
+            assert_eq!(drawn, seen, "{what}");
+            assert_eq!(brush.drawn_art(&n, &stroke(1.0), || None), brush.numbered_art(), "{what}, without a path");
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: json!({}), visible: true });
+            assert_eq!(numbers(&n).len(), brush.numbered_art().len(), "{what}, with an effect");
+        }
+    }
+}

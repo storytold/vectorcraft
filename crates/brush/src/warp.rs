@@ -320,6 +320,34 @@ pub fn closed_pattern_corners(bp: &BezPath) -> (bool, bool) {
     (outer, inner)
 }
 
+/// Which tiles [`pattern`] draws along `bp`, in the order of [`crate::Brush::art`]: the side, the outer
+/// and the inner corner, the start and the end. A tile counts also where the path is too short for it.
+pub(crate) fn drawn_pattern_tiles(pb: &PatternBrush, bp: &BezPath) -> [bool; 5] {
+    let mut drawn = [false; 5];
+    if !pattern_side_placeable(pb) {
+        return drawn;
+    }
+    let placeable = [true, false].map(|outer| pattern_corner_placeable(pb, outer));
+    let sources = [pb.outer_source, pb.inner_source];
+    for track in tracks(bp, TRACK_TOL).into_iter().filter(|track| track.len() > 1e-9) {
+        drawn[0] = true;
+        if !track.closed {
+            (drawn[3], drawn[4]) = (true, true);
+        }
+        for (index, _) in track.corner_positions() {
+            let (incoming, outgoing) = track.in_out(index);
+            let own = usize::from(turns_inside(incoming, outgoing));
+            // A corner without art of its own takes its source, made of the side, or else the other art.
+            if placeable[own] {
+                drawn[1 + own] = true;
+            } else if sources[own].is_none() && placeable[1 - own] {
+                drawn[2 - own] = true;
+            }
+        }
+    }
+    drawn
+}
+
 fn turns_inside(incoming: Vec2, outgoing: Vec2) -> bool {
     incoming.cross(outgoing) > 0.0
 }

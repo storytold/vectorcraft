@@ -48,7 +48,7 @@ impl<'a> Exporter<'a> {
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick().with_brush_art(),
+            symbols: doc.symbol_boxes().quick().with_brush_art().with_brush_check(vectorcraft_brush::is_brush),
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,

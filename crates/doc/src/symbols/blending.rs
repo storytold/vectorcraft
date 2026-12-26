@@ -14,7 +14,7 @@ use vectorcraft_color::BlendMode;
 use super::{Reads, SymbolBoxes};
 use crate::overprint::{DiscardWhite, darken_overprints};
 use crate::placed_document::{MAX_DEPTH, reads_revision};
-use crate::{AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer};
+use crate::{AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer, find_stored_brush};
 
 #[cfg(test)]
 thread_local! {
@@ -42,12 +42,14 @@ pub(super) enum Shown {
     Mounted(String),
 }
 
-/// What [`SymbolBoxes::in_file`] found, by the address of the file's document, how many files it is
-/// placed in, the brush asked about (`None`: the file's art) and the overprints that count
-/// ([`SymbolBoxes::darkened_overprints`]). Each answer comes with the document, held weakly so that
+/// Identifies a placed file answer by document address, nesting depth, optional brush name,
+/// overprint settings, and the address of the brush check, if any.
+type FileAnswerKey = (usize, usize, Option<String>, (bool, bool), Option<usize>);
+
+/// What [`SymbolBoxes::in_file`] found. Each answer comes with the document, held weakly so that
 /// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
 /// the files placed in that one.
-type FileAnswers = HashMap<(usize, usize, Option<String>, (bool, bool)), (Weak<Document>, Option<u64>, bool)>;
+type FileAnswers = HashMap<FileAnswerKey, (Weak<Document>, Option<u64>, bool)>;
 
 thread_local! {
     static FILE_ANSWERS: RefCell<FileAnswers> = RefCell::default();
@@ -97,21 +99,31 @@ fn shown_brush(s: &StrokeLayer) -> Option<Shown> {
     })
 }
 
-/// The art of the brush of `doc` named `name`: the first stored under that name that has art. The
-/// second and later brushes of one name are drawn as "Name 2", "Name 3"…, so a name that ends in a
-/// number and has no art of its own gives the art of all the later brushes stored under the name
-/// before the number.
-fn brush_art(doc: &Document, name: &str) -> Vec<Node> {
-    let entries = doc.unknown.get(BRUSHES).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let arts = |name: &str| -> Vec<Vec<Node>> {
-        let brushes = entries.iter().filter(|entry| entry.get("name").and_then(Value::as_str) == Some(name));
-        brushes.map(|brush| BRUSH_ART.iter().filter_map(|field| Node::deserialize(brush.get(*field)?).ok()).collect()).collect()
+/// Finds the art of the brush named `name`, counting entries whose art reads and that pass
+/// `is_brush` when a check is supplied ([`find_stored_brush`]).
+fn brush_art(doc: &Document, name: &str, is_brush: Option<fn(&Value) -> bool>) -> Vec<Node> {
+    let entries = doc.unknown.get(BRUSHES).and_then(Value::as_array);
+    let read = |entry: &Value| stored_brush_art(entry).filter(|_| is_brush.is_none_or(|check| check(entry)));
+    entries.and_then(|entries| find_stored_brush(entries, name, read)).unwrap_or_default()
+}
+
+/// Reads the stored brush art, including every tile of a Pattern brush. Returns `None` for an
+/// unknown brush type or unreadable art. Only the type and art fields are read.
+fn stored_brush_art(entry: &Value) -> Option<Vec<Node>> {
+    let fields: &[&str] = match entry.get("type").and_then(Value::as_str)? {
+        "scatter" | "art" => &BRUSH_ART[..1],
+        "pattern" => &BRUSH_ART[1..],
+        "calligraphic" | "bristle" => &[],
+        _ => return None,
     };
-    if let Some(art) = arts(name).into_iter().find(|art| !art.is_empty()) {
-        return art;
-    }
-    let repeated = name.rsplit_once(' ').filter(|(_, number)| number.parse::<u64>().is_ok());
-    repeated.map_or_else(Vec::new, |(base, _)| arts(base).into_iter().skip(1).flatten().collect())
+    // The first field of each type is never empty. The other tiles of a Pattern brush can be.
+    let art = fields.iter().enumerate().filter_map(|(i, field)| entry.get(*field).filter(|art| i == 0 || !art.is_null()));
+    art.map(|art| Node::deserialize(art).ok()).collect()
+}
+
+/// Takes the brushes out of what brush art shows: the strokes in it are drawn without their own.
+fn without_brushes(shows: &mut HashSet<Shown>) {
+    shows.retain(|shown| matches!(shown, Shown::Symbol(_) | Shown::Mounted(_)));
 }
 
 impl SymbolBoxes<'_> {
@@ -121,6 +133,13 @@ impl SymbolBoxes<'_> {
     /// own document is in the blend modes it is drawn with.
     pub fn with_darkened_files(mut self, on: bool) -> Self {
         self.darkens_files = on;
+        self
+    }
+
+    /// Uses `is_brush` to check which stored entries count when resolving brush names for blending.
+    pub fn with_brush_check(mut self, is_brush: fn(&Value) -> bool) -> Self {
+        self.is_brush = Some(is_brush);
+        self.blending.get_mut().clear();
         self
     }
 
@@ -170,12 +189,14 @@ impl SymbolBoxes<'_> {
         false
     }
 
-    /// Whether blending in the art of the brushes that `n`'s strokes draw with reaches the art below
-    /// `n` unless `n` isolates it, as [`Self::shown_art_blends`] counts it, but for the strokes without
-    /// paint or width, which draw no brush art.
-    pub fn brush_art_blends(&self, n: &Node) -> bool {
-        let mut painted = open_brushed_strokes(n).filter(|s| !s.paint.is_none() && s.width > 0.0);
-        painted.any(|s| shown_brush(s).is_some_and(|brush| self.art_blends(&brush)))
+    /// Whether blending in `art`, a tile of a brush that a stroke of this document draws with, reaches
+    /// the art below the stroke, as [`Self::shown_art_blends`] counts the tiles of a brush.
+    pub fn brush_tile_blends(&self, art: &Node) -> bool {
+        let mut shows = HashSet::new();
+        self.root_blends(art, &mut shows) || {
+            without_brushes(&mut shows);
+            shows.iter().any(|shown| self.art_blends(shown))
+        }
     }
 
     /// Whether blending in the art of the file placed as `p`, which this document has not mounted,
@@ -216,7 +237,8 @@ impl SymbolBoxes<'_> {
         if self.file_depth >= MAX_DEPTH {
             return false;
         }
-        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned), self.darkened_overprints());
+        let check = self.is_brush.map(|check| check as usize);
+        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned), self.darkened_overprints(), check);
         let revision = reads_revision();
         let holds = |at: Option<u64>| at.is_none_or(|at| at == revision);
         let known = FILE_ANSWERS.with_borrow(|kept| kept.get(&key).filter(|(_, at, _)| holds(*at)).map(|(_, _, blends)| *blends));
@@ -225,6 +247,7 @@ impl SymbolBoxes<'_> {
         }
         let _reads = doc.use_prepared_placed_reads();
         let mut file = doc.symbol_boxes().with_darkened_files(self.darkens_files);
+        file.is_brush = self.is_brush;
         file.brush_plate |= self.brush_plate;
         file.file_depth = self.file_depth + 1;
         let blends = answer(&file);
@@ -291,9 +314,8 @@ impl SymbolBoxes<'_> {
             // A mounted file that could not be read draws nothing.
             Shown::Mounted(key) => self.doc.mounted_file_art(key, self.darkens_files).is_some_and(|art| self.root_blends(&art, shows)),
             Shown::Brush(name) => {
-                let blends = brush_art(self.doc, name).iter().any(|art| self.root_blends(art, shows));
-                // The strokes in brush art are drawn without their own brushes.
-                shows.retain(|shown| matches!(shown, Shown::Symbol(_) | Shown::Mounted(_)));
+                let blends = brush_art(self.doc, name, self.is_brush).iter().any(|art| self.root_blends(art, shows));
+                without_brushes(shows);
                 blends
             }
             Shown::FileBrush(key, name) => {
@@ -538,10 +560,13 @@ mod tests {
         prime(p, Arc::new(vec![]), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
     }
 
-    /// Adds a brush named `name` with `art` in its field `field`.
+    /// Adds a brush named `name` with `art` in its field `field`: a Scatter brush for "art", and else a
+    /// Pattern brush.
     fn brush(d: &mut Document, name: &str, field: &str, art: &Node) {
+        let kind = if field == "art" { "scatter" } else { "pattern" };
         let mut entry = serde_json::Map::new();
         entry.insert("name".into(), name.into());
+        entry.insert("type".into(), kind.into());
         entry.insert(field.into(), serde_json::to_value(art).unwrap());
         let brushes = d.unknown.entry(BRUSHES).or_insert_with(|| Value::Array(vec![]));
         brushes.as_array_mut().unwrap().push(Value::Object(entry));
@@ -661,22 +686,44 @@ mod tests {
         }
     }
 
-    /// The second brush of a name is drawn as "Brush 2", unless a brush of that name is stored.
+    /// Of three brushes stored as "Ink" the later two are drawn as "Ink 2" and "Ink 3", or as "Ink 3" and
+    /// "Ink 4" next to a brush stored as "Ink 2". Only the last of them multiplies. An entry of that name
+    /// that is no brush takes no number.
     #[test]
-    fn a_repeated_brush_name_finds_the_art_of_the_later_brush() {
+    fn a_repeated_brush_name_finds_the_art_of_the_brush_with_its_number() {
         let mut d = Document::new(100.0, 100.0);
-        for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        d.unknown.insert(BRUSHES.into(), serde_json::json!([{ "name": "Ink", "type": "unknown" }]));
+        for blend in [BlendMode::Normal, BlendMode::Normal, BlendMode::Multiply] {
             let art = square(&mut d, blend);
-            brush(&mut d, "Brush", "art", &art);
+            brush(&mut d, "Ink", "art", &art);
         }
-        let [first, second, other] = ["Brush", "Brush 2", "Other 2"].map(|name| brushed(&mut d, name));
-        let boxes = d.symbol_boxes();
-        assert!(!first.blends_through_in(&boxes));
-        assert!(second.blends_through_in(&boxes));
-        assert!(!other.blends_through_in(&boxes));
+        let names = ["Ink", "Ink 1", "Ink 2", "Ink 3", "Ink 03", "Ink 4", "Other 3"];
+        let strokes = names.map(|name| brushed(&mut d, name));
+        let blending = |d: &Document| {
+            let boxes = d.symbol_boxes();
+            let blend = names.into_iter().zip(&strokes).filter(|(_, n)| n.blends_through_in(&boxes));
+            blend.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(blending(&d), ["Ink 3"]);
         let art = square(&mut d, BlendMode::Normal);
-        brush(&mut d, "Brush 2", "art", &art);
-        assert!(!second.blends_through_in(&d.symbol_boxes()));
+        brush(&mut d, "Ink 2", "art", &art);
+        assert_eq!(blending(&d), ["Ink 4"], "with an Ink 2 stored");
+    }
+
+    /// A rejected entry takes no number from the brushes stored under the same name.
+    #[test]
+    fn a_brush_check_skips_rejected_entries_when_numbering_brushes() {
+        let mut d = Document::new(100.0, 100.0);
+        for blend in [BlendMode::Normal, BlendMode::Normal, BlendMode::Multiply] {
+            let art = square(&mut d, blend);
+            brush(&mut d, "Ink", "art", &art);
+        }
+        d.unknown.get_mut(BRUSHES).unwrap()[0]["scale"] = "invalid".into();
+        let line = brushed(&mut d, "Ink 2");
+        let boxes = d.symbol_boxes();
+        assert!(!line.blends_through_in(&boxes));
+        let boxes = boxes.with_brush_check(|entry| entry.get("scale").is_none_or(Value::is_number));
+        assert!(line.blends_through_in(&boxes));
     }
 
     /// A stroke of a placed file's art draws with the file's brush, or with the document's own brush

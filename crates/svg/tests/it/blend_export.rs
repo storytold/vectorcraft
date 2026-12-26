@@ -1444,6 +1444,130 @@ fn groups_that_svg_isolates_report_the_lost_blend_modes_of_the_art_shown_in_them
     }
 }
 
+/// For paths drawn as stored, only open paths and type paths use the start tile. A hidden open
+/// member in a compound path contributes no start tile. Every tile counts in a symbol's art, and a
+/// malformed brush entry takes no number from the brushes stored under the same name.
+#[test]
+fn a_brush_tile_that_a_stroke_does_not_draw_reports_no_lost_blend_mode() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_doc::TextKind;
+
+    let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for (paths, open_member_visible, in_symbol, type_path, brush, lost) in [
+        (&[true][..], None, false, false, "Ink 2", false),
+        (&[false][..], None, false, false, "Ink 2", true),
+        (&[true, false][..], None, false, false, "Ink 2", true),
+        (&[false, true][..], None, false, false, "Ink 2", true),
+        (&[true][..], Some(false), false, false, "Ink 2", false),
+        (&[true][..], Some(true), false, false, "Ink 2", true),
+        (&[true][..], None, true, false, "Ink 2", true),
+        (&[false][..], None, true, false, "Ink 2", true),
+        (&[true][..], None, true, false, "Ink", false),
+        (&[true][..], None, false, true, "Ink 2", false),
+        (&[false][..], None, false, true, "Ink 2", true),
+    ] {
+        let mut d = Document::new(40.0, 40.0);
+        let (yellow, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [255; 3]));
+        let tile = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let (side, mut start) = (rect(&mut d, tile, [200, 0, 0]), rect(&mut d, tile, [0, 255, 255]));
+        start.blend = BlendMode::Multiply;
+        let kind = BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() });
+        let side = rect(&mut d, tile, [200, 0, 0]);
+        let plain = Brush { name: "Ink".into(), kind: BrushKind::Pattern(PatternBrush { side, ..Default::default() }) };
+        store(&mut d, &[plain.clone(), plain, Brush { name: "Ink".into(), kind }]);
+        d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap()[0]["scale"] = serde_json::json!("invalid");
+        add(&mut d, yellow);
+        for closed in paths {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some(brush.into());
+            let mut path = shapes::rectangle(Rect::new(5.0, 5.0, 35.0, 35.0));
+            path.subpaths[0].closed = *closed;
+            let art = if let Some(visible) = open_member_visible {
+                let closed = Node::path(d.alloc_id(), path, Appearance::default());
+                let open_path = shapes::line(Point::new(5.0, 20.0), Point::new(35.0, 20.0));
+                let mut open = Node::path(d.alloc_id(), open_path, Appearance::default());
+                open.visible = visible;
+                let kind = NodeKind::Compound { children: vec![closed.into(), open.into()], rule: craft_geom::FillRule::NonZero };
+                let mut compound = Node::new(d.alloc_id(), kind);
+                compound.appearance = look.into();
+                compound
+            } else if type_path {
+                let mut t = TextObject::point(Point::ZERO, "Type", CharStyle { size: 8.0, ..CharStyle::default() });
+                t.kind = TextKind::OnPath { path, start: 0.0, end: None };
+                t.type_path_paint = Some(Box::new(look));
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+            } else {
+                Node::path(d.alloc_id(), path, look)
+            };
+            let art = if in_symbol {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY })
+            } else {
+                art
+            };
+            let mut group = Node::group(d.alloc_id(), vec![art.into()]);
+            group.extras_mut().mask = Some(Box::new(OpacityMask::new(white.clone(), true)));
+            add(&mut d, group);
+        }
+        let (warnings, svg) = lost_blends(&d);
+        let want: &[&str] = if lost { &[warning] } else { &[] };
+        let case = format!("closed {paths:?}, open member visibility {open_member_visible:?}, in symbol {in_symbol}, type path {type_path}, {brush}");
+        assert_eq!(warnings, want, "{case}: {svg}");
+        assert_eq!(svg.contains("data-vc-blend-through"), lost, "{case}: {svg}");
+    }
+}
+
+/// A masked group loses the blend mode of the corner tile used by the flipped copy in a repeat.
+#[test]
+fn a_corner_tile_of_a_flipped_repeat_reports_a_lost_blend_mode() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, TileType};
+
+    let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for repeated in [false, true] {
+        let mut d = Document::new(40.0, 40.0);
+        let (yellow, white) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [255; 3]));
+        add(&mut d, yellow);
+        let tile = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let mut outer = rect(&mut d, tile, [0, 255, 255]);
+        outer.blend = BlendMode::Multiply;
+        let kind = BrushKind::Pattern(PatternBrush {
+            side: rect(&mut d, tile, [200, 0, 0]),
+            inner_corner: Some(rect(&mut d, tile, [200, 0, 0])),
+            outer_corner: Some(outer),
+            ..Default::default()
+        });
+        store(&mut d, &[Brush { name: "Ink".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.5);
+        look.stroke_mut().unwrap().brush = Some("Ink".into());
+        let path = BezPath::from_svg("M5 10 H15 V20 H5 Z").unwrap();
+        let art = Node::path(d.alloc_id(), PathData::from_bezpath(&path), look);
+        let art = if repeated {
+            let kind = RepeatKind::Grid {
+                h_spacing: 4.0,
+                v_spacing: 0.0,
+                rows: 1,
+                cols: 2,
+                grid_type: TileType::Grid,
+                flip_rows: false,
+                flip_cols: true,
+            };
+            Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![art.into()] }))
+        } else {
+            art
+        };
+        let mut group = Node::group(d.alloc_id(), vec![art.into()]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        add(&mut d, group);
+        let (warnings, svg) = lost_blends(&d);
+        let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+        let want: &[&str] = if repeated { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "repeated {repeated}: {svg}");
+    }
+}
+
 /// A Multiply stroke draws its brush art in an isolated group, so the blend mode of that art isn't lost
 /// when the group of an opacity mask takes the stroke's. The cyan art over the yellow is green, on the
 /// canvas and in the file opened again.

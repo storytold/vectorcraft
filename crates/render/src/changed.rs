@@ -120,8 +120,8 @@ impl crate::Renderer {
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
             let separates = crate::proof::separates(opts);
-            let old_symbols = before.symbol_boxes().with_darkened_files(separates);
-            let new_symbols = after.symbol_boxes().with_darkened_files(separates);
+            let old_symbols = before.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+            let new_symbols = after.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
             if self.children_blend(&old_symbols, &before.layers) != self.children_blend(&new_symbols, &after.layers) {
                 return Changed::Everything;
             }

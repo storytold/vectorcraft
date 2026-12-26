@@ -546,8 +546,8 @@ enum ArtOf {
     /// The file placed under that name as its key ([`vectorcraft_doc::PlacedDocument::key`]).
     File,
     /// The brush of that name, of the file placed under the key when there is one
-    /// ([`StrokeLayer::brush_placement`]).
-    Brush(Option<Arc<str>>),
+    /// ([`StrokeLayer::brush_placement`]), and the numbers of the tiles being checked.
+    Brush(Option<Arc<str>>, Vec<usize>),
 }
 
 /// The art of a symbol as an instance shows it, as far as its blend modes go, or that of a placed file or
@@ -731,14 +731,13 @@ fn shows_symbols(n: &Node) -> bool {
 /// Whether `n` shows art that [`Writer::search_symbol_art`] searches: that of a symbol, a placed file or
 /// a brush.
 fn shows_searched_art(n: &Node) -> bool {
-    shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_)) || open_brushed_strokes(n).next().is_some()
+    shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_)) || node_appearances(n).flat_map(open_brushed_strokes).next().is_some()
 }
 
-/// The strokes of `n` that draw brush art straight onto the art below. One that is translucent or has a
-/// blend mode draws its brush art in an isolated group.
-fn open_brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
-    let items = node_appearances(n).flat_map(|ap| &ap.items);
-    items.filter_map(|i| match i {
+/// The strokes of `look` that draw brush art straight onto the art below. One that is translucent or
+/// has a blend mode draws its brush art in an isolated group.
+fn open_brushed_strokes(look: &vectorcraft_doc::Appearance) -> impl Iterator<Item = &StrokeLayer> {
+    look.items.iter().filter_map(|i| match i {
         AppearanceItem::Stroke(s) if item_paints(i) && s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
         _ => None,
     })
@@ -1497,7 +1496,17 @@ impl Writer<'_> {
             let sole = if own && !shown.written { self.sole_blend(n) } else { None };
             return BlendsInside { any: own || shown.any, written: own || shown.written, sole, ..shown };
         };
-        let (clips, live) = (n.clips(), !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+        let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let changed = self.changed_paths.get() || live || !n.appearance.effects.is_empty() || n.extras().shaper.is_some();
+        let previous = self.changed_paths.replace(changed);
+        let found = self.blends_in_members(n, children, live);
+        self.changed_paths.set(previous);
+        found
+    }
+
+    /// The blend modes in the members of a container, with the brush tile rule for those members.
+    fn blends_in_members(&self, n: &Node, children: &[Arc<Node>], live: bool) -> BlendsInside {
+        let clips = n.clips();
         // The guides in it are not written. A clipping path can be one, and stays the first member.
         let in_file: Vec<Arc<Node>> =
             children.iter().enumerate().filter(|(i, c)| !c.is_guide() || (clips && *i == 0)).map(|(_, c)| c.clone()).collect();
@@ -1548,8 +1557,11 @@ impl Writer<'_> {
             found.knockout |= inner.knockout;
             found.masked |= inner.masked;
         };
-        if self.symbol_lookup.brush_art_blends(n) {
-            open_brushed_strokes(n).for_each(|s| add(self.brush_blends(s)));
+        for (index, look) in node_appearances(n).enumerate() {
+            let mut strokes = open_brushed_strokes(look).peekable();
+            let path = if index > 0 && n.appearance.effects.is_empty() && strokes.peek().is_some() { n.type_path_shape() } else { None };
+            let owner = path.as_ref().unwrap_or(n);
+            strokes.for_each(|s| add(self.brush_blends(owner, s)));
         }
         let by_kind = shows_symbols(n) || matches!(n.kind, NodeKind::PlacedDocument(_));
         if !by_kind || !self.symbol_lookup.shown_art_blends(n) {
@@ -1584,22 +1596,43 @@ impl Writer<'_> {
         self.art_blends(ShownArt::of(ArtOf::File, &p.key), art)
     }
 
-    /// The blend modes in the art of the brush that `s` draws with, that of all its tiles together, that
-    /// reach the art below the stroke ([`Self::art_blends`]).
-    fn brush_blends(&self, s: &StrokeLayer) -> BlendsInside {
+    /// The blend modes in the art of the brush that stroke `s` of `n` draws with, that of the tiles it
+    /// draws together, that reach the art below the stroke ([`Self::art_blends`]).
+    fn brush_blends(&self, n: &Node, s: &StrokeLayer) -> BlendsInside {
         let Some(name) = &s.brush else { return NO_BLENDS };
         let Some(brush) = self.brushes.stroke(self.doc, s) else { return NO_BLENDS };
+        let all = brush.numbered_art();
+        let found = self.brush_tiles_blend(name, s, &all);
+        if !found.written || self.all_brush_tiles_count() || !matches!(&brush.kind, vectorcraft_brush::BrushKind::Pattern(_)) {
+            return found;
+        }
+        let drawn = brush.drawn_art(n, s, || match &n.kind {
+            NodeKind::Compound { children, .. } => {
+                let paths: Vec<_> = visible_compound_paths(children).map(|(_, path)| path).collect();
+                Some(doc_path(&paths))
+            }
+            _ => n.stroke_path(),
+        });
+        if drawn.len() == all.len() { found } else { self.brush_tiles_blend(name, s, &drawn) }
+    }
+
+    /// The blend modes in the specified tiles that reach the art below the stroke.
+    fn brush_tiles_blend(&self, name: &str, s: &StrokeLayer, tiles: &[(usize, &Node)]) -> BlendsInside {
+        if tiles.is_empty() {
+            return NO_BLENDS;
+        }
+        let numbers = tiles.iter().map(|(i, _)| *i).collect();
         // Each tile is drawn whatever its own visibility, and its strokes without their own brushes.
         let art = || {
-            let tiles = brush.art().into_iter().map(|tile| {
-                let mut tile = tile.clone();
+            let tiles = tiles.iter().map(|(_, tile)| {
+                let mut tile = (*tile).clone();
                 tile.visible = true;
                 vectorcraft_brush::colorize(&mut tile, vectorcraft_brush::Colorization::None, &Paint::None);
                 Arc::new(tile)
             });
             Arc::new(Node::group(vectorcraft_doc::NodeId(u64::MAX), tiles.collect()))
         };
-        self.art_blends(ShownArt::of(ArtOf::Brush(s.brush_placement.clone()), name), art)
+        self.art_blends(ShownArt::of(ArtOf::Brush(s.brush_placement.clone(), numbers), name), art)
     }
 
     /// The blend modes in the art of the symbol named `name`, as instance `inst` shows it or as an inline
@@ -1652,23 +1685,29 @@ impl Writer<'_> {
         self.blend_search.borrow_mut().as_mut()?.take_next()
     }
 
+    /// Whether blend detection counts every tile of a brush.
+    fn all_brush_tiles_count(&self) -> bool {
+        self.changed_paths.get() || self.blend_search.borrow().is_some()
+    }
+
     /// [`Self::blends_in`] of `a`, kept for a container. What rests on symbol art that a search is not
     /// done with can lack blend modes, so the search keeps that ([`BlendSearch::inside`]).
     fn blends_of(&self, a: &Arc<Node>) -> BlendsInside {
         if !a.is_container() {
             return self.blends_in(a);
         }
-        let key = Arc::as_ptr(a) as usize;
+        let address = Arc::as_ptr(a) as usize;
+        let key = (address, self.all_brush_tiles_count());
         if let Some((_, known)) = self.blends_inside.borrow().get(&key) {
             return *known;
         }
-        if let Some(known) = self.blend_search.borrow_mut().as_mut().and_then(|search| search.read_inside(key)) {
+        if let Some(known) = self.blend_search.borrow_mut().as_mut().and_then(|search| search.read_inside(address)) {
             return known;
         }
         let reads = self.blend_search.borrow().as_ref().map(|search| search.reads);
         let found = self.blends_in(a);
         if let Some(search) = self.blend_search.borrow_mut().as_mut().filter(|search| reads != Some(search.reads)) {
-            search.inside.insert(key, (a.clone(), found));
+            search.inside.insert(address, (a.clone(), found));
         } else {
             self.blends_inside.borrow_mut().insert(key, (a.clone(), found));
         }
@@ -2931,13 +2970,10 @@ impl Writer<'_> {
                 self.shape_with_path_data(n, path_data, basic, &[path], paint);
             }
             NodeKind::Compound { children, rule } => {
-                let paths: Vec<&PathData> = children
-                    .iter()
-                    .filter(|c| c.visible)
-                    .filter_map(|c| {
-                        let path = c.path_data().filter(|p| !p.is_empty())?;
-                        stroke::note_baked_lobe_fallback(c);
-                        Some(path)
+                let paths: Vec<&PathData> = visible_compound_paths(children)
+                    .map(|(child, path)| {
+                        stroke::note_baked_lobe_fallback(child);
+                        path
                     })
                     .collect();
                 if paths.is_empty() {
@@ -3229,6 +3265,11 @@ impl Writer<'_> {
         }
         Some(id)
     }
+}
+
+/// The visible, nonempty member paths that SVG paints as a compound path.
+fn visible_compound_paths(children: &[Arc<Node>]) -> impl Iterator<Item = (&Node, &PathData)> {
+    children.iter().filter(|child| child.visible).filter_map(|child| Some((child.as_ref(), child.path_data().filter(|p| !p.is_empty())?)))
 }
 
 /// A shape's paths as one path (document space).
@@ -3587,12 +3628,41 @@ mod path_format_tests {
         Ok(())
     }
 
-    /// The objects that an export of `doc` looks at in its searches of symbol art. What it looks at while it
-    /// writes the art, copied for each instance with overrides, is left out.
+    /// The objects an export of `doc` looks at when searching named art for blend modes.
     fn symbol_blend_visits(doc: &Document) -> usize {
         SYMBOL_BLEND_VISITS.with(|count| count.set(0));
         crate::export(doc, &crate::ExportOptions::default());
         SYMBOL_BLEND_VISITS.with(std::cell::Cell::get)
+    }
+
+    /// Open and closed paths can share the search of a Pattern brush without blend modes.
+    #[test]
+    fn a_pattern_brush_without_blends_is_searched_once_for_different_paths() {
+        use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+
+        let visits = |second_closed| {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0));
+            let side = Node::path(doc.alloc_id(), tile.clone(), Appearance::default_art());
+            let start = Node::path(doc.alloc_id(), tile, Appearance::default_art());
+            let kind = BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() });
+            store(&mut doc, &[Brush { name: "Ink".into(), kind }]);
+            let layer = Some(doc.layers[0].id);
+            for (closed, x) in [(true, 10.0), (second_closed, 50.0)] {
+                let mut path = shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0));
+                path.subpaths[0].closed = closed;
+                let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Ink".into());
+                let stroke = Node::path(doc.alloc_id(), path, look);
+                let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                let stroke = stroke.with_mask(Some(Box::new(OpacityMask::new(mask, false))));
+                doc.insert(layer, usize::MAX, stroke).unwrap();
+            }
+            symbol_blend_visits(&doc)
+        };
+        let closed = visits(true);
+        assert!(closed > 0, "the brush art is searched");
+        assert_eq!(visits(false), closed, "the open path shares the brush search with the closed path");
     }
 
     /// The objects looked at for blend modes in an export of a translucent instance of the last of

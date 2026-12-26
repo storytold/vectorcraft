@@ -743,6 +743,29 @@ impl Brush {
         }
     }
 
+    /// Returns the brush art with the tile numbers used by [`Self::drawn_art`].
+    pub fn numbered_art(&self) -> Vec<(usize, &Node)> {
+        if let BrushKind::Pattern(p) = &self.kind {
+            let tiles = [Some(&p.side), p.outer_corner.as_ref(), p.inner_corner.as_ref(), p.start.as_ref(), p.end.as_ref()];
+            tiles.into_iter().enumerate().filter_map(|(i, tile)| Some((i, tile?))).collect()
+        } else {
+            self.art().into_iter().enumerate().collect()
+        }
+    }
+
+    /// The numbered brush tiles that `stroke` of `n` can draw. For a Pattern brush, `path` supplies
+    /// the outline when the stroke's path is drawn as stored. Closed paths use no start or end tiles,
+    /// and paths without corners use no corner tiles. All tiles count when no path is supplied,
+    /// the stroke follows a mounted path or has dashes, or the object or stroke has effects.
+    pub fn drawn_art(&self, n: &Node, stroke: &StrokeLayer, path: impl FnOnce() -> Option<BezPath>) -> Vec<(usize, &Node)> {
+        let BrushKind::Pattern(p) = &self.kind else { return self.numbered_art() };
+        let follows_path =
+            n.appearance.effects.is_empty() && stroke.effects.is_empty() && stroke.dash.is_none() && n.extras().mounted_stroke_path.is_none();
+        let path = if follows_path { path() } else { None };
+        let drawn = path.map_or([true; 5], |path| warp::drawn_pattern_tiles(p, &path));
+        self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
+    }
+
     /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
     /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
     pub fn has_art(&self) -> bool {
@@ -1306,43 +1329,15 @@ fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::Pla
     placements
 }
 
+/// Returns whether [`Brush::from_json`] can read the stored entry.
+pub fn is_brush(entry: &serde_json::Value) -> bool {
+    Brush::from_json(entry.clone()).is_ok()
+}
+
 fn stored_brush(doc: &Document, name: &str) -> Option<Brush> {
     let Some(raw) = doc.unknown.get(DOC_KEY) else { return defaults().iter().find(|b| b.name == name).cloned() };
-    let entries = raw.as_array()?;
-    fn named<'a>(entries: &'a [serde_json::Value], name: &'a str) -> impl Iterator<Item = &'a serde_json::Value> {
-        entries.iter().filter(move |entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
-    }
-    if let Some(brush) = named(entries, name).find_map(|entry| Brush::from_json(entry.clone()).ok()) {
-        return Some(brush);
-    }
-    // Only duplicate names can resolve to a name absent from the stored entries.
-    let (base, suffix) = name.rsplit_once(' ')?;
-    let number = suffix.parse::<u64>().ok()?;
-    if number < 2 || suffix != number.to_string() {
-        return None;
-    }
-    let mut reserved = std::collections::HashSet::new();
-    for entry in entries {
-        let Some(suffix) = entry.get("name").and_then(serde_json::Value::as_str).and_then(|name| name.strip_prefix(base)?.strip_prefix(' ')) else {
-            continue;
-        };
-        if let Ok(n) = suffix.parse::<u64>()
-            && (2..=number).contains(&n)
-            && suffix == n.to_string()
-            && !reserved.contains(&n)
-            && Brush::from_json(entry.clone()).is_ok()
-        {
-            reserved.insert(n);
-        }
-    }
-    let mut duplicates = named(entries, base).filter_map(|entry| Brush::from_json(entry.clone()).ok()).skip(1);
-    for n in (2..=number).filter(|n| !reserved.contains(n)) {
-        let brush = duplicates.next()?;
-        if n == number {
-            return Some(Brush { name: name.to_owned(), ..brush });
-        }
-    }
-    None
+    let brush = vectorcraft_doc::find_stored_brush(raw.as_array()?, name, |entry| Brush::from_json(entry.clone()).ok())?;
+    Some(Brush { name: name.to_owned(), ..brush })
 }
 
 fn stored_library(doc: &Document) -> Vec<Brush> {

@@ -9,12 +9,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{PathData, Point, Rect};
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
-    AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes, TextObject,
-    TextRun,
+    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, StrokeLayer,
+    SymbolBoxes, TextObject, TextRun,
 };
 
 use super::jpeg::{self, ColorModel};
@@ -478,8 +479,9 @@ pub(crate) fn export_within(
         let mut base = doc.clone();
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
-        let boxes = doc.symbol_boxes();
-        let symbols = blending_symbols(doc, &boxes);
+        let boxes = doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush);
+        let brushes = BrushBlends::default();
+        let symbols = blending_symbols(doc, &boxes, &brushes);
         let mut parts = Parts {
             r,
             base,
@@ -497,6 +499,7 @@ pub(crate) fn export_within(
             split: false,
             symbols,
             boxes: &boxes,
+            brushes: &brushes,
             placed: RefCell::default(),
             lost: vec![],
             art: vec![],
@@ -704,6 +707,8 @@ struct Parts<'a> {
     symbols: HashSet<String>,
     /// The boxes of the exported document, which keep what they found of its placed files and brushes.
     boxes: &'a SymbolBoxes<'a>,
+    /// The brushes of the exported document.
+    brushes: &'a BrushBlends,
     /// The type laid out for its inline graphics.
     placed: RefCell<PlacedInlines>,
     /// Objects written as pixels that no longer blend with the art below.
@@ -769,7 +774,7 @@ impl Parts<'_> {
             self.background(bg)?;
         }
         for l in &doc.layers {
-            self.add(l)?;
+            self.add(l, false)?;
         }
         if background.is_some() {
             self.keep_background_apart()?;
@@ -804,13 +809,13 @@ impl Parts<'_> {
     }
 
     /// Node `n` (a top-level layer, or a part of one that gets records of its own) and its parts.
-    fn add(&mut self, n: &Node) -> Result<(), String> {
+    fn add(&mut self, n: &Node, changed_paths: bool) -> Result<(), String> {
         // Templates and guides aren't artwork.
         if n.is_template() || n.is_guide() || !(n.visible || self.o.hidden_layers) {
             return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
-        self.add_parts(n)?;
+        self.add_parts(n, changed_paths)?;
         if !drawn(n) {
             // Nothing in it shows: it is below nothing, and blends with nothing.
             self.below.truncate(below);
@@ -820,7 +825,7 @@ impl Parts<'_> {
     }
 
     /// [`Self::add`] of a node that is written.
-    fn add_parts(&mut self, n: &Node) -> Result<(), String> {
+    fn add_parts(&mut self, n: &Node, changed_paths: bool) -> Result<(), String> {
         let (hidden, opacity) = (!n.visible, opacity_byte(n.opacity));
         if self.o.preserve_text
             && let Some(t) = psd_type::editable(n)
@@ -834,13 +839,15 @@ impl Parts<'_> {
         }
         let hidden_layers = self.o.hidden_layers;
         let per_object = self.o.max_editability && splits(n);
-        let inner = self.inner(n);
-        let blending = members(n, self.blending(), &|_| false).count;
+        let by = self.blending(changed_paths);
+        let inner = self.inner(n, by);
+        let blending = members(n, by, &|_| false).count;
         // On a page that is a knockout group, art blends only with what its layer holds: that layer
         // stays whole.
         let fits = self.apart + blending <= self.most_apart && (blending == 0 || !self.base.page_knockout);
         // A layer with a blend mode of its own blends as a whole either way, so its type stays type.
-        let typed = self.o.preserve_text && holds_type(n, self.blending(), hidden_layers);
+        let typed = self.o.preserve_text && holds_type(n, by, hidden_layers);
+        let changed_paths = by.in_group(n).changed_paths;
         let split = per_object || fits && (typed || inner.over && !inner.lost);
         self.split |= split && !per_object && blending > 0;
         // A group in normal blending that isn't isolated lets its layers blend with what is below it.
@@ -854,18 +861,19 @@ impl Parts<'_> {
             self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) })?;
             if per_object {
                 for c in children {
-                    self.add(c)?;
+                    self.add(c, changed_paths)?;
                 }
             } else {
                 // The art between type layers and objects that blend with the art below stays
                 // together, one pixel layer per stretch.
                 let mut stretch: Vec<Arc<Node>> = vec![];
                 for c in children {
-                    let blends = self.blends_over(c);
-                    if blends || self.o.preserve_text && type_layer(c, self.blending(), hidden_layers) {
+                    let by = self.blending(changed_paths);
+                    let blends = self.blends_over(c, by);
+                    if blends || self.o.preserve_text && type_layer(c, by, hidden_layers) {
                         self.add_stretch(n, std::mem::take(&mut stretch))?;
                         self.apart += usize::from(blends);
-                        self.add(c)?;
+                        self.add(c, changed_paths)?;
                     } else {
                         stretch.push(c.clone());
                     }
@@ -884,19 +892,27 @@ impl Parts<'_> {
     }
 
     /// The blending inside `n` ([`inner`]), over the layers written so far.
-    fn inner(&self, n: &Node) -> Inner {
+    fn inner(&self, n: &Node, by: Blending) -> Inner {
         let symbols = self.base.symbol_boxes();
-        inner(n, self.blending(), &|c| self.over(&symbols, c))
+        inner(n, by, &|c| self.over(&symbols, c))
     }
 
-    fn blending(&self) -> Blending<'_> {
-        Blending { doc: &self.base, symbols: &self.symbols, boxes: self.boxes, placed: &self.placed, in_symbol: false }
+    fn blending(&self, changed_paths: bool) -> Blending<'_> {
+        Blending {
+            doc: &self.base,
+            symbols: &self.symbols,
+            boxes: self.boxes,
+            brushes: self.brushes,
+            placed: &self.placed,
+            in_symbol: false,
+            changed_paths,
+        }
     }
 
     /// Does child `c` of a group that is split blend, itself or something inside it, with a layer
     /// written so far?
-    fn blends_over(&self, c: &Node) -> bool {
-        drawn(c) && (c.blend != BlendMode::Normal && self.over(&self.base.symbol_boxes(), c) || self.inner(c).over)
+    fn blends_over(&self, c: &Node, by: Blending) -> bool {
+        drawn(c) && (c.blend != BlendMode::Normal && self.over(&self.base.symbol_boxes(), c) || self.inner(c, by).over)
     }
 
     /// Does `n` paint in `region` where a layer written so far paints (judged by their bounds)?
@@ -1041,15 +1057,50 @@ struct Blending<'a> {
     symbols: &'a HashSet<String>,
     /// What tells whether the art of its placed files and brushes blends.
     boxes: &'a SymbolBoxes<'a>,
+    /// The brushes its strokes draw with.
+    brushes: &'a BrushBlends,
     /// The type in it laid out so far.
     placed: &'a RefCell<PlacedInlines>,
     /// The art is a symbol's, which its instances can scale.
     in_symbol: bool,
+    /// Stroke paths can differ from the stored paths when this art is drawn.
+    changed_paths: bool,
+}
+
+impl Blending<'_> {
+    /// The blend search context for the members of group or layer `n`.
+    fn in_group(self, n: &Node) -> Self {
+        Self { changed_paths: self.changed_paths || !n.appearance.effects.is_empty() || n.extras().shaper.is_some(), ..self }
+    }
 }
 
 /// The runs whose inline graphics the layout places, by the address of their type in the exported
 /// document, which stays as it is during the export ([`inline_blends`]).
 type PlacedInlines = HashMap<*const TextObject, Vec<usize>>;
+
+/// The placement and the name by which a stroke names its brush.
+type BrushName = (Option<Arc<str>>, String);
+
+/// Resolves brushes and caches blend detection for each tile by the brush placement and name on the stroke.
+#[derive(Default)]
+struct BrushBlends {
+    lookup: BrushLookup,
+    tiles: RefCell<HashMap<BrushName, HashSet<usize>>>,
+}
+
+impl BrushBlends {
+    /// Whether any tile drawn by the stroke blends with the art below it.
+    fn stroke_blends(&self, n: &Node, stroke: &StrokeLayer, boxes: &SymbolBoxes, changed_paths: bool) -> bool {
+        let Some(name) = &stroke.brush else { return false };
+        let Some(brush) = self.lookup.stroke(boxes.document(), stroke) else { return false };
+        let mut cache = self.tiles.borrow_mut();
+        let tiles = cache.entry((stroke.brush_placement.clone(), name.clone())).or_insert_with(|| {
+            brush.numbered_art().into_iter().filter_map(|(number, tile)| boxes.brush_tile_blends(tile).then_some(number)).collect()
+        });
+        let path = || if changed_paths { None } else { n.stroke_path() };
+        !tiles.is_empty() && brush.drawn_art(n, stroke, path).into_iter().any(|(number, _)| tiles.contains(&number))
+    }
+}
 
 /// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
 /// already written.
@@ -1069,6 +1120,7 @@ fn inner(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
 /// `n`.
 fn members(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
     let mut found = Inner::default();
+    let by = by.in_group(n);
     for c in parts(n).unwrap_or_default().iter().filter(|c| drawn(c)) {
         let own = c.blend != BlendMode::Normal;
         let inside = inner(c, by, over);
@@ -1085,7 +1137,8 @@ fn members(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
 /// `hidden` (Include Hidden Layers) writes it.
 fn holds_type(n: &Node, by: Blending, hidden: bool) -> bool {
     let Some(children) = n.children().filter(|_| splits(n)) else { return false };
-    children.iter().any(|c| type_layer(c, by, hidden)) && !members(n, by, &|_| false).lost
+    let inside = by.in_group(n);
+    children.iter().any(|c| type_layer(c, inside, hidden)) && !members(n, by, &|_| false).lost
 }
 
 /// Is child `c` written as a type layer, or as a group holding one ([`holds_type`])? A hidden child
@@ -1136,15 +1189,17 @@ fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
 /// does, and a painted stroke with a brush when the brush's art does.
 fn blends_through(n: &Node, by: Blending) -> bool {
     let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
-    let painted_brush = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) && effects::paints(i);
-    let brushed = |n: &Node| n.appearance.items.iter().any(painted_brush) && by.boxes.brush_art_blends(n);
-    let inside = |c: &Node| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
+    let inside = |c: &Node, by| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
     match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some() || brushed(n),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some() || brush_blends(n, &n.appearance, by),
         NodeKind::Text(t) => {
+            let type_path = |path: Node| {
+                let owner = if n.appearance.effects.is_empty() { &path } else { n };
+                path.appearance.items.iter().any(|i| item_blends(&path, i)) || brush_blends(owner, &path.appearance, by)
+            };
             items().next().is_some()
-                || brushed(n)
-                || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)) || brushed(&path))
+                || brush_blends(n, &n.appearance, by)
+                || n.type_path_shape().is_some_and(type_path)
                 || inline_blends(t, by)
         }
         NodeKind::PlacedDocument(p) => {
@@ -1164,12 +1219,27 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             // as one area in its own fills and strokes, unless they are too many to combine.
             let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
-            members.any(|c| inside(c)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
+            let by = by.in_group(n);
+            members.any(|c| inside(c, by)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
                 || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
-        _ => n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c))),
+        _ => {
+            let by = Blending { changed_paths: true, ..by };
+            n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c, by)))
+        }
     }
+}
+
+/// Does the brush art that the painted strokes of `look` draw blend? `n` supplies the stroke path
+/// and its object effects. A stroke that is translucent or has a blend mode draws its brush art in
+/// an isolated group. Art that no stroke draws doesn't count ([`vectorcraft_brush::Brush::drawn_art`]).
+fn brush_blends(n: &Node, look: &Appearance, by: Blending) -> bool {
+    let mut brushed = look.items.iter().filter(|i| effects::paints(i)).filter_map(|i| match i {
+        AppearanceItem::Stroke(s) if s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
+        _ => None,
+    });
+    brushed.any(|s| by.brushes.stroke_blends(n, s, by.boxes, by.changed_paths))
 }
 
 /// Does an inline graphic of type `t` blend? Only the ones the layout places are drawn: one past
@@ -1195,12 +1265,12 @@ fn inline_blends(t: &TextObject, by: Blending) -> bool {
 
 /// The symbols of `doc` whose art blends with what is below an instance of them, directly or
 /// through the symbols in it.
-fn blending_symbols(doc: &Document, boxes: &SymbolBoxes) -> HashSet<String> {
+fn blending_symbols(doc: &Document, boxes: &SymbolBoxes, brushes: &BrushBlends) -> HashSet<String> {
     let mut found = HashSet::new();
     let placed = RefCell::default();
     // Until a round finds no more: symbols nest, and a damaged file may nest them in a circle.
     loop {
-        let by = Blending { doc, symbols: &found, boxes, placed: &placed, in_symbol: true };
+        let by = Blending { doc, symbols: &found, boxes, brushes, placed: &placed, in_symbol: true, changed_paths: true };
         let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, by);
         let more: Vec<String> = doc.symbols.iter().filter(|s| !found.contains(&s.name) && blends(&s.art)).map(|s| s.name.clone()).collect();
         if more.is_empty() {

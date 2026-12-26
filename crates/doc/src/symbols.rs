@@ -299,6 +299,8 @@ pub struct SymbolBoxes<'a> {
     /// Whether blending in the art of each symbol and brush checked so far reaches the art below what
     /// shows it ([`Self::art_blends`]).
     blending: RefCell<HashMap<blending::Shown, bool>>,
+    /// Checks whether an entry can be read as a brush when numbering brushes of the same name.
+    is_brush: Option<fn(&serde_json::Value) -> bool>,
     /// How many files the document is placed in, for the boxes [`Self::in_file`] makes.
     file_depth: usize,
     /// Whether an answer about blending came from a file placed in the document
@@ -609,6 +611,7 @@ impl Document {
             depth_objects: Cell::new(0),
             outlined_layers: RefCell::default(),
             blending: RefCell::default(),
+            is_brush: None,
             file_depth: 0,
             reads_files: Cell::new(false),
             darkens_files: false,

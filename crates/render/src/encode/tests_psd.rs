@@ -1218,6 +1218,107 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     assert!(export_lost(&preview, PsdOptions::default()).1.is_empty(), "a file that is not read draws no blend mode");
 }
 
+/// For paths and type paths drawn as stored, only open paths use the start tile. A malformed entry
+/// takes no number from the two brushes stored under the same name.
+#[test]
+fn blending_in_a_brush_tile_that_no_stroke_draws_is_not_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, CharStyle, NodeKind, TextKind, TextObject};
+
+    for (closed, type_path, want) in [(true, false, None), (false, false, Some("Shading")), (true, true, None), (false, true, Some("Shading"))] {
+        let doc = shaded(|b| {
+            let (side, start) = (grey(b, "Side"), multiply(grey(b, "Start")));
+            let kind = BrushKind::Pattern(PatternBrush { side, start: Some(start), ..Default::default() });
+            let plain = Brush { name: "Ink".into(), kind: BrushKind::Pattern(PatternBrush { side: grey(b, "Plain"), ..Default::default() }) };
+            store(&mut b.doc, &[plain.clone(), plain, Brush { name: "Ink".into(), kind }]);
+            b.doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap()[0]["scale"] = serde_json::json!("invalid");
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1);
+            look.stroke_mut().unwrap().brush = Some("Ink 2".into());
+            let mut path = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0));
+            path.subpaths[0].closed = closed;
+            let n = if type_path {
+                let mut t = TextObject::point(craft_geom::Point::ZERO, "Type", CharStyle { size: 8.0, ..CharStyle::default() });
+                t.kind = TextKind::OnPath { path, start: 0.0, end: None };
+                t.type_path_paint = Some(Box::new(look));
+                Node::new(b.alloc(), NodeKind::Text(Box::new(t)))
+            } else {
+                Node::path(b.alloc(), path, look)
+            };
+            b.add(n);
+        });
+        let lost = export_lost(&doc, PsdOptions::default()).1;
+        assert_eq!(lost, want.into_iter().collect::<Vec<&str>>(), "closed {closed}, type path {type_path}");
+    }
+}
+
+/// An instance that stretches its symbol turns a shallow bend into a corner, and the corner tile that
+/// the brush then draws multiplies.
+#[test]
+fn blending_in_a_corner_tile_of_a_stretched_symbol_is_reported() {
+    use craft_geom::{Affine, BezPath, PathData};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, NodeKind, Symbol};
+
+    let doc = shaded(|b| {
+        let side = grey(b, "Side");
+        let inner_corner = Some(multiply(grey(b, "Corner")));
+        let kind = BrushKind::Pattern(PatternBrush { side, inner_corner, ..Default::default() });
+        store(&mut b.doc, &[Brush { name: "Ink".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1);
+        look.stroke_mut().unwrap().brush = Some("Ink".into());
+        let path = BezPath::from_svg("M10 3 L25 1 L40 3").unwrap();
+        let art = Arc::new(Node::path(b.alloc(), PathData::from_bezpath(&path), look));
+        b.doc.symbols.push(Symbol { name: "Bend".into(), art, dynamic: false });
+        let n = Node::new(b.alloc(), NodeKind::SymbolInstance { symbol: "Bend".into(), xf: Affine::scale_non_uniform(1.0, 10.0) });
+        b.add(n);
+    });
+    assert_eq!(export_lost(&doc, PsdOptions::default()).1, ["Shading"]);
+}
+
+/// The flipped copy in a repeat uses the multiplying corner tile that the source path skips.
+#[test]
+fn blending_in_a_corner_tile_of_a_flipped_repeat_is_reported() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, NodeKind, RepeatKind, RepeatSpec, TileType};
+
+    for repeated in [false, true] {
+        let doc = shaded(|b| {
+            let kind = BrushKind::Pattern(PatternBrush {
+                side: grey(b, "Side"),
+                inner_corner: Some(grey(b, "Inner")),
+                outer_corner: Some(multiply(grey(b, "Outer"))),
+                ..Default::default()
+            });
+            store(&mut b.doc, &[Brush { name: "Ink".into(), kind }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.05);
+            look.stroke_mut().unwrap().brush = Some("Ink".into());
+            let path = BezPath::from_svg("M5 10 H15 V20 H5 Z").unwrap();
+            let art = Node::path(b.alloc(), PathData::from_bezpath(&path), look);
+            let art = if repeated {
+                let kind = RepeatKind::Grid {
+                    h_spacing: 4.0,
+                    v_spacing: 0.0,
+                    rows: 1,
+                    cols: 2,
+                    grid_type: TileType::Grid,
+                    flip_rows: false,
+                    flip_cols: true,
+                };
+                Node::new(b.alloc(), NodeKind::Repeat(RepeatSpec { kind, source: vec![art.into()] }))
+            } else {
+                art
+            };
+            b.add(art);
+        });
+        let want: &[&str] = if repeated { &["Shading"] } else { &[] };
+        assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "repeated {repeated}");
+    }
+}
+
 /// An object's fill with a blend mode is reported only when the object paints it: a fill of None or
 /// at no opacity paints nothing on any object, and an image's fill needs an effect that gives it a
 /// shape.
