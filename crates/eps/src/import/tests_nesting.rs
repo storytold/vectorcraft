@@ -8,7 +8,7 @@ use super::tests::{all, eps};
 use super::{Affine, Dsc, Rect, import, run_within, tests_cid};
 
 /// The operator that runs the procedure, and a program whose `f` runs itself through it.
-const THROUGH: [(&str, &str); 30] = [
+const THROUGH: &[(&str, &str)] = &[
     ("a name", "/f { f } def f"),
     ("exec", "/f { /f load exec } def f"),
     ("if", "/f { true { f } if } def f"),
