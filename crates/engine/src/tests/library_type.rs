@@ -8,72 +8,14 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{
-    Appearance, AreaFit, CharStyle, Document, GraphDesign, InlineArt, Justify, Node, NodeId, NodeKind, OpacityMask, ParaStyle, PatternDef, Symbol,
-    TextKind, TextObject, TextRun,
+    Appearance, AreaFit, CharStyle, Document, GraphDesign, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol, TextKind, TextObject,
+    TextRun,
 };
 
 use crate::cmd::typecmd::MEASURED;
 use crate::*;
 
-/// Narrow letters: the estimate for type without a layout is about twice as wide as they are.
-const NARROW: &str = "illicit illicit";
-
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    s
-}
-
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
-    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
-}
-
-fn doc(s: &Session) -> &Document {
-    &s.doc().unwrap().doc
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
-
-/// Point type `text` in a font the app holds, without a layout.
-fn type_object(text: &str) -> TextObject {
-    let style = CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..CharStyle::default() };
-    TextObject::point(Point::ZERO, text, style)
-}
-
-fn node(id: u64, t: TextObject) -> Arc<Node> {
-    Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
-}
-
-fn text_of(n: &Node) -> &TextObject {
-    match &n.kind {
-        NodeKind::Text(t) => t,
-        other => panic!("not type: {other:?}"),
-    }
-}
-
-/// The bytes of a file holding a document that `fill` filled.
-fn file(fill: impl FnOnce(&mut Document)) -> Vec<u8> {
-    let mut d = Document::new(200.0, 200.0);
-    fill(&mut d);
-    vectorcraft_format::save_file(&d)
-}
-
-/// A symbol of each name of `objects` holding that type, loaded into `s` as a library from a file
-/// named after the first one's text → the library's id.
-fn symbol_library(s: &mut Session, objects: Vec<(String, TextObject)>) -> Value {
-    let name = objects[0].1.plain_text().lines().next().unwrap().to_string();
-    let symbols = objects.into_iter().enumerate().map(|(i, (name, t))| Symbol { name, art: node(1000 + i as u64, t), dynamic: false });
-    load_symbols(s, &name, symbols.collect())
-}
-
-/// `symbols` loaded into `s` as a library from a file named `name` → the library's id.
-fn load_symbols(s: &mut Session, name: &str, symbols: Vec<Symbol>) -> Value {
-    let name = format!("{name}.vectorcraft");
-    let bytes = file(|d| d.symbols.extend(symbols));
-    run(s, "symbol.loadLibrary", json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "name": name}))["library"].clone()
-}
+include!("support/library_type.rs");
 
 /// Add pattern `name`, a tile of type, and its swatch to `d`.
 fn push_pattern(d: &mut Document, name: &str) {
@@ -136,14 +78,6 @@ fn only_the_library_symbols_added_are_laid_out_and_each_once() {
     assert_eq!(doc(&s).symbols.len(), 3);
 }
 
-/// Auto Size area type `text`, in a frame 150 points high that was not fitted to it.
-fn unfitted_label(text: &str) -> TextObject {
-    let mut t = type_object(text);
-    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 180.0, 150.0)) };
-    t.area.fit = AreaFit::AutoHeight;
-    t
-}
-
 /// Comparing a library's symbol with others of its name lays out no type when they differ in more
 /// than the height of an Auto Size frame.
 #[test]
@@ -179,55 +113,6 @@ fn a_library_symbol_whose_frame_was_fitted_is_not_added_twice() {
     assert_eq!((undo_len(&s), doc(&s).symbols.len()), (steps, 1));
 }
 
-/// Fitting a frame scales it about its top edge, which can round that edge.
-#[test]
-fn library_symbols_with_frames_at_any_height_are_not_added_twice() {
-    let mut s = session();
-    let labels = (0..32).map(|i| {
-        let top = 0.1 + 33.3 * f64::from(i);
-        let mut t = unfitted_label(NARROW);
-        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, top, 190.0, top + 284.26)) };
-        (format!("Label {i}"), t)
-    });
-    let lib = symbol_library(&mut s, labels.collect());
-    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
-    assert_eq!(first["added"].as_array().unwrap().len(), 32, "{first}");
-    let steps = undo_len(&s);
-    let again = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
-    assert_eq!((&again["added"], &again["existing"]), (&json!([]), &first["added"]), "{again}");
-    assert_eq!((undo_len(&s), doc(&s).symbols.len()), (steps, 32));
-}
-
-/// Area type `text` with Block on, in a frame 180 points wide its lines were not sized to.
-fn unfitted_block(text: &str) -> TextObject {
-    let mut t = type_object(text);
-    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 180.0, 150.0)) };
-    t.dynamic_text = true;
-    t
-}
-
-/// Adds every symbol of library `lib` again: each is one the document has, and nothing changes.
-fn assert_all_are_known(s: &mut Session, lib: &Value, names: &Value) {
-    let (steps, symbols) = (undo_len(s), doc(s).symbols.clone());
-    let again = run(s, "symbol.addFromLibrary", json!({"library": lib}));
-    assert_eq!((&again["added"], &again["existing"]), (&json!([]), names), "{again}");
-    assert_eq!(undo_len(s), steps);
-    assert_eq!(doc(s).symbols, symbols);
-}
-
-/// Block gives each line a size of its own, which splits the run the library has.
-#[test]
-fn a_library_symbol_with_block_type_is_not_added_twice() {
-    let mut s = session();
-    let lib = symbol_library(&mut s, vec![("Label".into(), unfitted_block("illicit\nillicit illicit"))]);
-    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
-    assert_eq!(first["added"], json!(["Label"]), "{first}");
-    let sizes: Vec<f64> = text_of(&doc(&s).symbols[0].art).runs.iter().map(|r| r.style.size).collect();
-    assert_eq!(sizes.len(), 2, "{sizes:?}");
-    assert!(sizes[0] > sizes[1] + 1.0, "the short line is larger: {sizes:?}");
-    assert_all_are_known(&mut s, &lib, &first["added"]);
-}
-
 /// Comparing Block type lays it out only when the characters are the same but for what Block sets.
 #[test]
 fn block_type_of_another_look_is_told_apart_without_laying_it_out() {
@@ -243,26 +128,6 @@ fn block_type_of_another_look_is_told_apart_without_laying_it_out() {
         assert_eq!(MEASURED.take(), ["illicit\nillicit illicit"], "{name}: laid out once, as it is added");
         assert_eq!(r["added"], json!([name]), "{r}");
     }
-}
-
-/// A file can hold fewer paragraph styles than paragraphs, and laying the type out fills them in.
-#[test]
-fn a_library_symbol_whose_paragraph_styles_were_filled_in_is_not_added_twice() {
-    let mut s = session();
-    let mut t = type_object("illicit\nillicit");
-    t.paras = vec![ParaStyle { justify: Justify::Center, ..t.para.clone() }];
-    let lib = symbol_library(&mut s, vec![("Label".into(), t)]);
-    let first = run(&mut s, "symbol.addFromLibrary", json!({"library": lib}));
-    assert_eq!(first["added"], json!(["Label"]), "{first}");
-    assert_eq!(text_of(&doc(&s).symbols[0].art).paras.len(), 2);
-    assert_all_are_known(&mut s, &lib, &first["added"]);
-}
-
-/// `t` with an inline graphic of symbol `symbol` after its first run.
-fn showing(mut t: TextObject, symbol: &str) -> TextObject {
-    let style = t.runs[0].style.clone();
-    t.runs.insert(1, TextRun::inline(InlineArt::new(symbol), style));
-    t
 }
 
 /// An inline graphic takes its size from its symbol, so the type around it is laid out when the
@@ -361,12 +226,6 @@ fn a_library_graphic_styles_pattern_has_its_type_laid_out() {
     let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": lib, "name": "Lettered"}));
     assert_eq!(r["existing"], json!(["Lettered"]), "{r}");
     assert_eq!(doc(&s).patterns.len(), 1);
-}
-
-/// Symbol "Bar": a bar about six times as wide as it is high.
-fn bar(id: u64) -> Symbol {
-    let art = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::default_art());
-    Symbol { name: "Bar".into(), art: Arc::new(art), dynamic: false }
 }
 
 /// The inline graphics in the tile of a library graphic style's pattern take the size of the
@@ -486,15 +345,6 @@ fn type_in_an_opacity_mask_is_laid_out_with_the_object_it_masks() {
     assert_laid_out(text_of(&mask.art));
 }
 
-/// Runs `document.patch` with `p` on the document as it is.
-fn patch(s: &mut Session, mut p: Value) {
-    let base = run(s, "document.inspect", json!({}));
-    for key in ["uid", "revision", "identity"] {
-        p[key] = base[key].clone();
-    }
-    run(s, "document.patch", p);
-}
-
 /// The tile of a new pattern has room for a symbol the same patch brings, shown inline in its type.
 #[test]
 fn a_patched_patterns_tile_holds_the_symbol_its_type_shows_inline() {
@@ -512,30 +362,30 @@ fn a_patched_patterns_tile_holds_the_symbol_its_type_shows_inline() {
     let tile = d.patterns[0].tile;
     assert!(wide > 80.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
     let mut fitted = d.patterns[0].clone();
-    fitted.fit_tile_to_art();
+    fitted.fit_tile_to_art(d);
     assert_eq!(tile, fitted.tile);
 }
 
-/// The same with a symbol between the two that is sent before the one its own type shows: the tile
-/// is as large as the pattern's art is once the edit has ended.
+/// Size Tile to Art without new art fits the tile to the stored art's own type once it is laid out
+/// around a symbol, shown inline, that the same patch makes wider. The type is laid out once.
 #[test]
-fn a_patched_patterns_tile_holds_a_symbol_sent_before_the_one_it_shows() {
+fn a_patched_symbol_shown_inline_in_stored_art_widens_the_tile() {
     let mut s = session();
-    let bar = serde_json::to_value(&*bar(5000).art).unwrap();
-    let label = serde_json::to_value(&*node(5001, showing(type_object("a"), "Bar"))).unwrap();
-    let row = serde_json::to_value(&*node(5002, showing(type_object("b"), "Label"))).unwrap();
-    let symbols = json!([{"name": "Label", "art": label}, {"name": "Bar", "art": bar}]);
-    patch(&mut s, json!({"symbols": symbols, "patterns": [{"name": "Rows", "art": [row]}]}));
+    let small = serde_json::to_value(&*bar(5000).art).unwrap();
+    let row = serde_json::to_value(&*node(5001, showing(type_object("a"), "Bar"))).unwrap();
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": small}], "patterns": [{"name": "Rows", "art": [row]}]}));
+    let before = doc(&s).pattern("Rows").unwrap().tile.width();
+    let wide = Node::path(NodeId(5002), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 10.0)), Appearance::default_art());
+    let wide = serde_json::to_value(wide).unwrap();
+    MEASURED.with_borrow_mut(Vec::clear);
+    patch(&mut s, json!({"symbols": [{"name": "Bar", "art": wide}], "patterns": [{"name": "Rows", "sizeTileToArt": true}]}));
+    assert_eq!(MEASURED.take(), ["a\u{fffc}"]);
     let d = doc(&s);
-    let size = d.inline_art_bounds("Label").unwrap();
-    assert_eq!(text_of(&d.patterns[0].art[0]).runs[1].inline.as_ref().unwrap().bounds, Some(size));
-    // The graphic is as high as the type's size, 20 points.
-    let wide = 20.0 * size.width() / size.height();
-    let tile = d.patterns[0].tile;
-    assert!(wide > 60.0 && tile.width() > wide, "{tile:?} around a graphic {wide} wide");
-    let mut fitted = d.patterns[0].clone();
-    fitted.fit_tile_to_art();
-    assert_eq!(tile, fitted.tile);
+    let rows = d.pattern("Rows").unwrap();
+    assert!(rows.tile.width() > before + 50.0, "{} from {before}", rows.tile.width());
+    let mut fitted = rows.clone();
+    fitted.fit_tile_to_art(d);
+    assert_eq!(rows.tile, fitted.tile, "the size of the art once the edit has ended");
 }
 
 /// The definitions `document.patch` brings hold type without a layout, and a new pattern's tile
@@ -553,6 +403,6 @@ fn patched_symbols_and_patterns_have_their_type_laid_out() {
     lay_out_again(&mut s);
     assert_eq!((&doc(&s).symbols, &doc(&s).patterns), (&symbols, &patterns));
     let mut fitted = patterns[0].clone();
-    fitted.fit_tile_to_art();
+    fitted.fit_tile_to_art(doc(&s));
     assert_eq!(patterns[0].tile, fitted.tile, "the tile is the laid out type's size");
 }
