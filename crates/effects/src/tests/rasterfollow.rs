@@ -1178,6 +1178,40 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
     assert_eq!(members(&copied).len(), 0);
 }
 
+/// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
+/// except with an effect of the stroke that cuts to the outline of what it paints: on a path of its
+/// own that effect would cut the stroke to the path. The image of a fill moves with such an effect
+/// too, as a fill paints its path.
+#[test]
+fn a_stroke_cut_to_its_own_outline_has_no_moved_image() {
+    let rasterize = |params| fx(crate::RASTERIZE, params);
+    let turn = || transform(json!({"rotate": 30}));
+    let mut hidden = fx("stylize.feather", json!({"radius": 2}));
+    hidden.visible = false;
+    let cases = [
+        (vec![rasterize(json!({}))], true),
+        (vec![rasterize(json!({})), hidden], true),
+        (vec![rasterize(json!({"clippingMask": true}))], false),
+        (vec![rasterize(json!({})), fx("stylize.feather", json!({"radius": 2}))], false),
+        (vec![rasterize(json!({})), fx("stylize.innerGlow", json!({}))], false),
+    ];
+    for (own, moves) in cases {
+        for stroke in [true, false] {
+            let object_turns = filled(vec![own.clone()], vec![turn()]);
+            let item_turns = filled(vec![own.iter().cloned().chain([turn()]).collect()], vec![]);
+            for mut n in [object_turns, item_turns] {
+                if stroke {
+                    let effects = std::mem::take(n.appearance.items[0].effects_mut());
+                    let mut layer = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+                    layer.effects = effects;
+                    n.appearance.items = vec![AppearanceItem::Stroke(layer)];
+                }
+                assert_eq!(!members(&n).is_empty(), moves || !stroke, "stroke {stroke}: {own:?}");
+            }
+        }
+    }
+}
+
 /// The fills and strokes of one object place their images within the one limit of 4004 draws, the
 /// draws of the raster effects around them counted: the images past it stay as they were. An object
 /// marked as drawn no times by the images around it counts as drawn once.

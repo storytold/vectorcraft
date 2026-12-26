@@ -35,6 +35,7 @@ craft-cdr = { workspace = true, features = ["synth"] }
 craft-zip = { workspace = true, features = ["lenient"] }
 
 vectorcraft-engine-test-support = { workspace = true }
+vectorcraft-apischema = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-cad = { workspace = true }
 vectorcraft-color = { workspace = true }
