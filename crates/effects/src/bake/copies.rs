@@ -14,8 +14,8 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::{
-    DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
-    needs_own_bake,
+    DROPPED_NODES, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects,
+    needs_bake, needs_own_bake,
 };
 use crate::adjust::adjust_noting_images;
 use crate::group::{has_plain_group_paint, paints};
@@ -259,6 +259,12 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
     total
 }
 
+/// Are the copies made in `art`, the art of an opacity mask, counted for that art alone
+/// ([`with_copied_anchor_limit`]), and not with an object around it?
+pub(super) fn counts_alone(art: &Node) -> bool {
+    !INSIDE.get() && COUNTING.with(|c| c.borrow().is_some()) && copies_art(art)
+}
+
 /// The images that a bake has added to a document ([`noting_images`]).
 struct AddedImages {
     /// Where the document is, to tell it from others that are baked meanwhile. Only compared.
@@ -308,6 +314,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     }
     let _inside = Inside::enter();
+    let _masks = FreshMasks::enter();
     let Some((object, room, limit)) = counting(|c| {
         let object = c.next(n.id);
         (object, c.room(object), c.limit)
@@ -326,7 +333,10 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
     d.take_back_ids(first_id);
     spent.put_back();
-    let (plain, plain_images) = noting_images(d, |d| without_copies(|| bake(d)));
+    let (plain, plain_images) = {
+        let _masks = FreshMasks::enter();
+        noting_images(d, |d| without_copies(|| bake(d)))
+    };
     // Both are counted with the images of both: a key is made from the content of its image.
     let whole_images: HashSet<String> = images.keys().cloned().collect();
     d.images.extend(images);

@@ -95,9 +95,11 @@ fn export_scoped(
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
     // Hidden layers and objects are written when the options keep them; layers that do not print
-    // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
+    // always are. SVG Tiny files hold no opacity masks. `native` (Preserve Editing) is the document
+    // as it is, with its live effects.
     let hidden = opts.hidden_layers;
-    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
+    let masks = opts.profile != Profile::Tiny12;
+    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let unique = opts.object_ids == ObjectIds::Unique;
@@ -269,6 +271,8 @@ fn write(
         observe_image,
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
+        around_stretch: 1.0,
+        fine_clips: 0,
         stroke_space: StrokeSpace::Placed,
         stroke_first: false,
         exact_type: false,
@@ -554,9 +558,11 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests: one
-    /// whose patterns were cut at the depth limit serves only the depth it was written at.
-    patterns: HashMap<String, Vec<(String, PatternNesting)>>,
+    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
+    /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
+    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
+    /// ([`Self::fine_clips`]).
+    patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
@@ -641,6 +647,12 @@ struct Writer<'a> {
     /// The placement of the instances written out as their own art around the current art, relative
     /// to the current definition. Art placed before it is written starts again from identity.
     stroke_instance_xf: Affine,
+    /// How much the patterns and the groups of scaled type around the current art enlarge it, which
+    /// [`Self::xf`] leaves out: clips outside strokes are as fine as both ask for.
+    around_stretch: f64,
+    /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
+    /// (SVG Tiny).
+    fine_clips: usize,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// Whether the characters being written have their stroke under their fill.

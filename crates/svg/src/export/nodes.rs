@@ -1234,8 +1234,14 @@ impl Writer<'_> {
                     let image = matches!(w.shape, WrittenShape::Stroke { .. }) && pixel_gradient(&s.paint, false).is_some();
                     let region = image.then(|| Self::image_stroke_region(s, placed.as_ref(), plan_xf, &mut bp, paths, rule)).flatten();
                     let sided = w.side.filter(|_| region.is_none());
-                    let d = sided.map_or("", |_| path_data(self));
-                    let side = self.side_attr(sided, d, rule, w.reach(s, bounds.unwrap_or_default()));
+                    let side = sided.map_or_else(String::new, |side| {
+                        let shape = &*bp.get_or_insert_with(|| doc_path(paths));
+                        // Type's bounds leave out an underline under trailing spaces.
+                        let shape_box = craft_geom::kurbo::Shape::bounding_box(shape);
+                        let reach = w.reach(s, bounds.map_or(shape_box, |b| b.union(shape_box)));
+                        let d = path_data(self);
+                        self.side_attr(side, (shape, d), rule, reach)
+                    });
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
                     let (paint_stroke, paint_from_local, paint_box) = self.written_stroke_paint(s, placed.as_ref(), bounds, plan_xf);
@@ -1703,7 +1709,8 @@ impl Writer<'_> {
     /// is a picture of its own. The mask's flags name that group, so import leaves it out.
     fn mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
         let backdrop = !m.clip || m.invert;
-        let isolated = backdrop && self.blends_with_backdrop(&m.art);
+        let drawn = m.drawn_art();
+        let isolated = backdrop && self.blends_with_backdrop(&drawn);
         let mid = self.fresh_id("mask");
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // nor shares masks with the object.
@@ -1712,7 +1719,7 @@ impl Writer<'_> {
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // Nothing is below the art on the canvas.
         self.wrapped = true;
-        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&m.art));
+        let art = self.detached_picture(2 + usize::from(isolated), |w| w.node(&drawn));
         self.wrapped = false;
         self.shared_masks = shared_masks;
         self.knockout = knockout;

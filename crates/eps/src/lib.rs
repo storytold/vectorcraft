@@ -294,7 +294,8 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     }
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    // The page holds pattern tiles, and leaves opacity masks out.
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: true, ..Default::default() };
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);

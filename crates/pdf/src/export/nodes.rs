@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::{MaskId, OpacityMask};
 
 use crate::tags::Tagging;
@@ -1536,10 +1537,13 @@ impl Exporter<'_> {
             .filter(|t| t.determinant().abs() > 0.0)
             .map_or(page, |t| t.inverse().transform_rect_bbox(page));
         overprint.draw_non_contour(self, s, &st.paint, |ex, s| {
+            let around = ex.around_stretch;
             if let Some(transform) = transform {
                 s.push_transform(transform);
+                ex.around_stretch *= max_stretch(crate::surface::affine(*transform));
             }
             ex.stroke_path(s, (bp, path), r, st, bounds, overprint, page);
+            ex.around_stretch = around;
             if transform.is_some() {
                 s.pop();
             }
@@ -1698,10 +1702,15 @@ impl Exporter<'_> {
                 pushes += 1;
             }
             Some(StrokeAlign::Outside) => {
-                // Clip to everything outside the path: a frame around all the stroke reaches
-                // (miter spikes included) plus the path, even-odd.
-                let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
-                outside.extend(bp.iter());
+                // Clip to everything outside the path, in a frame around all the stroke reaches
+                // (miter spikes included). Type's bounds leave out an underline under trailing
+                // spaces.
+                let reach = w.reach(st, bounds.union(bp.bounding_box()));
+                let stretch = self.around_stretch * max_stretch(self.tile_placement);
+                let (outside, exact) = stroke::outside_clip(bp, r, reach.inflate(1.0, 1.0), stretch);
+                if !exact {
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
+                }
                 if let Some(p) = to_path(s, &outside) {
                     self.push_clip(s, (&outside, &p), krilla::paint::FillRule::EvenOdd, page);
                     pushes += 1;

@@ -1078,13 +1078,13 @@ fn needs(n: &Node, which: Which) -> bool {
     n.visible && needs_shown(n, which)
 }
 
-/// [`needs`] of the root of a symbol's art, which instances draw whatever its own visibility
-/// ([`root_shown`]).
+/// [`needs`] of the root of a symbol's art or of an opacity mask's, which is drawn whatever its own
+/// visibility ([`root_shown`]).
 fn needs_shown(n: &Node, which: Which) -> bool {
     !matches!(n.kind, NodeKind::Layer { template: true, .. })
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
+            || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs_shown(&m.art, which))
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
@@ -1180,14 +1180,33 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
 }
 
 /// The art of `n`'s opacity mask with its raster effects as images. A disabled mask is not drawn
-/// and keeps its art as it is.
+/// and keeps its art as it is, as do the masks in SVG Tiny, which has none: they take nothing from
+/// what the Repeaters in tiles may generate. The hidden root of a mask's art is drawn, and stays
+/// hidden.
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
+    if matches!(report.which, Which::Pixel { filters: false, .. }) {
+        return;
+    }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = walk(out, &m.art, report)
+        && let Some(art) = walk_baked(out, &m.drawn_art(), report)
     {
-        m.art = Arc::new(art);
+        m.art = Arc::new(Node { visible: m.art.visible, ..art });
     }
+}
+
+/// [`walk`] for `art` of an opacity mask or a pattern's tile, with its geometry effects baked first,
+/// as those of the layers are: writers bake them too, which would reshape an object but not the
+/// image made for it. A mask in a symbol's art keeps them live: an instance that scales the art does
+/// not scale what they do. So do the tiles of a pattern that nothing drawn uses, so that the Repeaters
+/// in them take nothing from what those in the others may generate.
+fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Option<Node> {
+    if !needs(art, report.which) {
+        return None;
+    }
+    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
+    let Some(baked) = baked else { return walk(out, art, report) };
+    Some(walk(out, &baked, report).unwrap_or(baked))
 }
 
 /// `n` with its raster effects (and its members' and its opacity mask's) as images, `None` when it
@@ -1407,13 +1426,17 @@ fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenRepor
 }
 
 /// The art of `n`'s opacity mask with [`staged`] applied; `true` when it changed. A disabled mask
-/// keeps its art as it is.
+/// keeps its art as it is, as do the masks in SVG Tiny, which has none. The hidden root of a mask's art
+/// is drawn, and stays hidden.
 fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
+    if matches!(report.which, Which::Pixel { filters: false, .. }) {
+        return false;
+    }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = staged(out, &m.art, report)
+        && let Some(art) = staged(out, &m.drawn_art(), report)
     {
-        m.art = Arc::new(art);
+        m.art = Arc::new(Node { visible: m.art.visible, ..art });
         return true;
     }
     false
@@ -1563,6 +1586,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
     }
+    report.keeps_live = true;
     for i in 0..out.symbols.len() {
         if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| walk(&mut out, &a, report))
             && let Some(s) = out.symbols.get_mut(i)
@@ -1570,10 +1594,17 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
             s.art = Arc::new(art);
         }
     }
+    // SVG Tiny has no masks.
+    let painted = effects::drawn_patterns(&out, !matches!(which, Which::Pixel { filters: false, .. }));
     for i in 0..out.patterns.len() {
-        if let Some(art) = out.patterns.get(i).map(|p| p.art.clone()).and_then(|a| walk_all(&mut out, &a, report))
-            && let Some(p) = out.patterns.get_mut(i)
-        {
+        let Some(mut art) = out.patterns.get(i).map(|p| p.art.clone()).filter(|a| any(a)) else { continue };
+        report.keeps_live = out.patterns.get(i).is_none_or(|p| !painted.contains(&p.name));
+        for n in &mut art {
+            if let Some(m) = walk_baked(&mut out, n, report) {
+                *n = Arc::new(m);
+            }
+        }
+        if let Some(p) = out.patterns.get_mut(i) {
             p.art = art;
         }
     }

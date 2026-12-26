@@ -165,12 +165,19 @@ thread_local! {
     /// against [`Placing::most_nodes`] before more art is baked. Given back only with an attempt that
     /// is discarded ([`copies::counted`]).
     static DROPPED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many symbol instances [`bake_node`] has left as they are because the objects counted for
+    /// one export had no room for their art, or it draws too deep: the same art baked elsewhere can
+    /// have them baked ([`baked_mask_art`]).
+    static LEFT_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How deep the object [`bake_node`] is baking sits in the tree it returns: a top-level layer
     /// is 1 deep.
     static LEVEL: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
     /// Whether [`bake_node`] is baking inside an object the export does not write ([`unwritten`]),
     /// where no instance is placed.
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the objects looked at are members of a blend, whose steps can show the hidden ones
+    /// ([`unwritten`]).
+    static IN_BLEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`bake_node`] is baking the clipping path of a clip group or clipping layer, where
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are.
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -275,7 +282,7 @@ impl Drop for Written {
 }
 
 /// Whether art shows, for the count of [`group_effects_left_out`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Shows {
     /// Neither the art nor an object around it is hidden.
     Visible,
@@ -325,12 +332,36 @@ impl Drop for RepeaterBudget {
     }
 }
 
-/// Sets [`IN_REPEATER`] until it is dropped.
+/// `f` run with [`IN_BLEND`] set to `inside`.
+fn with_blend<T>(inside: bool, f: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            IN_BLEND.with(|c| c.set(self.0));
+        }
+    }
+    let _before = Before(IN_BLEND.with(|c| c.replace(inside)));
+    f()
+}
+
+/// `f` run for the members of `n`: inside a blend when `n` is one with steps, which can show hidden
+/// members, or is in one.
+fn for_members<T>(n: &Node, f: impl FnOnce() -> T) -> T {
+    with_blend(IN_BLEND.with(std::cell::Cell::get) || shows_hidden_members(n, false), f)
+}
+
+/// Sets [`IN_REPEATER`] until it is dropped. The mask art kept for the Repeater before it is
+/// forgotten: one that did not fit was baked without its live objects, and so was that art.
 struct InRepeater;
 
 impl InRepeater {
     fn enter() -> Self {
         IN_REPEATER.with(|c| c.set(true));
+        PLACING.with(|p| {
+            if let Some(p) = p.borrow().as_ref() {
+                p.masks.borrow_mut().retain(|key, _| !key.in_repeater);
+            }
+        });
         Self
     }
 }
@@ -654,7 +685,7 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
             && (written.clear || n.opacity > 0.0)
             && (is_undistorted_group(n)
                 || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
-                || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
+                || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&symbol_overrides::root_shown(&m.art), written))))
     }
     let art = crate::live::expand_live_deep_marked(doc, n, placed);
     let copies = if is_undistorted_group(&art) {
@@ -677,6 +708,11 @@ pub fn is_undistorted_group(n: &Node) -> bool {
 /// objects, for tests of what a writer does with the ones that do not fit.
 #[doc(hidden)]
 pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    within_allowance(limit, f).0
+}
+
+/// [`with_repeater_allowance`], with what is left of `limit`.
+fn within_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> (T, usize) {
     struct Outer(Option<usize>);
     impl Drop for Outer {
         fn drop(&mut self) {
@@ -684,7 +720,8 @@ pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
         }
     }
     let _outer = Outer(REPEATER_LEFT.with(|c| c.replace(Some(limit))));
-    f()
+    let out = f();
+    (out, REPEATER_LEFT.with(|c| c.get()).unwrap_or_default())
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
@@ -874,12 +911,91 @@ struct Placing {
     /// How deep the document's symbols and patterns draw, for the instances and pattern paints
     /// left in placed art.
     heights: vectorcraft_doc::depth::DrawnHeights,
-    /// The hidden layers and layers that do not print that the export writes.
+    /// The hidden layers and layers that do not print that the export writes, and whether it writes
+    /// the art of masks and tiles.
     layers: WrittenLayers,
+    /// The art of the opacity masks baked so far ([`baked_mask_art`]).
+    masks: std::cell::RefCell<HashMap<MaskKey, BakedMask>>,
+    /// Whether the art of each opacity mask looked at so far is baked ([`Placing::bakes_mask`]), by the
+    /// address of the art. The art is kept so that its address stays its own.
+    live_masks: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
+    /// Whether the tiles of patterns are being baked. An export that leaves masks out has no art of theirs.
+    in_tiles: std::cell::Cell<bool>,
 }
 
-/// The layers and objects an exporter writes besides the shown, printing ones
-/// ([`bake_document_placing_symbols`]). Template layers are never written.
+/// The art of an opacity mask, and what baking it depends on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MaskKey {
+    /// The address of the art.
+    art: usize,
+    /// How many symbol instances deep it is baked ([`INSTANCE_DEPTH`]).
+    instances: usize,
+    /// Whether that is in the copies of a distorted Repeater ([`IN_REPEATER`]).
+    in_repeater: bool,
+    /// Whether the distorted Repeaters in it stay live ([`NoRepeaters`]).
+    no_repeaters: bool,
+    /// Whether it is in an object that draws nothing ([`Place::Undrawn`]), where its Repeaters are not
+    /// charged.
+    undrawn: bool,
+    /// Whether the groups in it that lose their effects count ([`group_effects_left_out`]).
+    shows: Shows,
+}
+
+impl MaskKey {
+    /// `art` where it is baked now.
+    fn here(art: &Arc<Node>) -> Self {
+        Self {
+            art: Arc::as_ptr(art) as usize,
+            instances: INSTANCE_DEPTH.get(),
+            in_repeater: IN_REPEATER.get(),
+            no_repeaters: REPEATER_LEFT.get() == Some(0),
+            undrawn: PLACE.get() == Place::Undrawn,
+            shows: SHOWS.get(),
+        }
+    }
+}
+
+/// The art of an opacity mask that [`baked_mask_art`] baked, for the other objects with that mask.
+struct BakedMask {
+    /// The art before it was baked, kept so that its address stays its own.
+    _source: Arc<Node>,
+    /// The art baked, `None` when baking leaves it as it is.
+    art: Option<Arc<Node>>,
+    /// How deep the art was baked ([`LEVEL`]).
+    level: usize,
+    /// The objects placed for the symbol instances in it ([`PLACED_NODES`]).
+    placed: u64,
+    /// The objects of the symbol art baked for the instances inside other instances' art
+    /// ([`NESTED_NODES`]).
+    nested: u64,
+    /// What its distorted Repeaters generated ([`REPEATER_LEFT`]).
+    generated: usize,
+    /// The groups in it that lost their effects ([`group_effects_left_out`]).
+    effects_lost: u64,
+}
+
+/// Forgets the art of the opacity masks baked so far ([`Placing::masks`]) until it is dropped, for a
+/// bake that can be discarded or that leaves copies out: that art is not for the objects after it.
+struct FreshMasks(HashMap<MaskKey, BakedMask>);
+
+impl FreshMasks {
+    fn enter() -> Self {
+        Self(Self::replace(HashMap::new()))
+    }
+
+    fn replace(masks: HashMap<MaskKey, BakedMask>) -> HashMap<MaskKey, BakedMask> {
+        PLACING.with(|p| p.borrow().as_ref().map(|p| p.masks.replace(masks))).unwrap_or_default()
+    }
+}
+
+impl Drop for FreshMasks {
+    fn drop(&mut self) {
+        Self::replace(std::mem::take(&mut self.0));
+    }
+}
+
+/// The layers and objects an exporter writes besides the shown, printing ones, and whether it writes
+/// the art of masks and tiles ([`bake_document_placing_symbols`]). Template layers are never written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WrittenLayers {
     /// Hidden layers (written turned off, as PDF layers and DXF write them).
@@ -889,6 +1005,12 @@ pub struct WrittenLayers {
     /// Hidden objects other than layers (written hidden, as SVG writes them when it keeps hidden
     /// layers).
     pub hidden_objects: bool,
+    /// The art of opacity masks, whose live effects are baked then. An export that leaves masks out
+    /// does not spend what distorted Repeaters may generate on them. The symbol instances in masks
+    /// are placed either way.
+    pub masks: bool,
+    /// The art of pattern tiles, baked then for the patterns that the written art uses.
+    pub tiles: bool,
 }
 
 impl WrittenLayers {
@@ -908,10 +1030,16 @@ impl WrittenLayers {
     }
 }
 
-/// Does the export leave `n` and everything in it out ([`WrittenLayers::leave_out`]), while
-/// [`bake_document_placing_symbols`] bakes?
+/// [`WrittenLayers::leave_out`] of the export for which [`bake_document_placing_symbols`] bakes. `None`
+/// outside it.
+fn left_out(n: &Node) -> Option<bool> {
+    PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.leave_out(n)))
+}
+
+/// Does the export leave `n` and everything in it out ([`left_out`])? A hidden object in a blend does
+/// not count ([`IN_BLEND`]): the export writes the blend's steps, which can show it.
 fn unwritten(n: &Node) -> bool {
-    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.leave_out(n)))
+    left_out(n) == Some(true) && (matches!(n.kind, NodeKind::Layer { .. }) || !IN_BLEND.get())
 }
 
 /// Does the export write some hidden layers or other hidden objects ([`WrittenLayers`])? False in a bake
@@ -922,11 +1050,10 @@ fn writes_hidden() -> bool {
 
 /// Does `n` draw nothing outside a blend, so that a bake leaves it and everything in it out of what
 /// distorted Repeaters may generate? An object at 0% opacity and what the export does not write
-/// ([`unwritten`]). A bake that places no symbols does not know what its caller writes, so it leaves
+/// ([`left_out`]). A bake that places no symbols does not know what its caller writes, so it leaves
 /// out all hidden objects and layers: they take nothing from the shown art.
 fn undrawn(n: &Node) -> bool {
-    let left_out = if PLACING.with(|p| p.borrow().is_some()) { unwritten(n) } else { !n.visible };
-    left_out || n.opacity <= 0.0
+    left_out(n).unwrap_or(!n.visible) || n.opacity <= 0.0
 }
 
 /// Can `baked`, the baked art of a placed instance, take the instance's place [`LEVEL`] deep,
@@ -945,21 +1072,38 @@ fn placed_fits(baked: &Node, spent: u64, dropped: u64) -> Option<u64> {
     })
 }
 
-/// The names of the symbols of `d` whose art needs baking ([`needs_bake`]), and of those whose art
-/// holds an instance of one of them at any depth, in the art of enabled opacity masks too.
-fn drawn_symbols(d: &Document) -> HashSet<String> {
-    fn used(n: &Node, names: &mut Vec<String>) {
+/// The names of the symbols of `d` whose art needs baking ([`needs_bake`], and when the export of
+/// `layers` writes masks, in the art of the enabled opacity masks it writes too), and of those whose
+/// art holds an instance of one of them at any depth, in the art of enabled opacity masks too.
+fn drawn_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
+    // Objects can share a mask, also inside one they share: the art of each is looked into once.
+    type Seen = HashSet<*const Node>;
+    /// `shown`: `n` is drawn also when it is hidden, as the root of a symbol's or mask's art and what
+    /// the steps of a blend (`in_blend`) can show are.
+    fn live_mask(n: &Node, shown: bool, in_blend: bool, layers: WrittenLayers, seen: &mut Seen) -> bool {
+        if !shown && layers.leave_out(n) {
+            return false;
+        }
+        let mask = n.extras().mask.as_ref().filter(|m| !m.disabled && seen.insert(Arc::as_ptr(&m.art)));
+        if mask.is_some_and(|m| needs_bake(&m.art) || live_mask(&m.art, true, false, layers, seen)) {
+            return true;
+        }
+        let in_blend = in_blend || shows_hidden_members(n, false);
+        n.children().is_some_and(|ch| ch.iter().any(|c| live_mask(c, in_blend, in_blend, layers, seen)))
+    }
+    fn used(n: &Node, names: &mut Vec<String>, seen: &mut Seen) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             names.push(symbol.clone());
         }
-        if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-            used(&m.art, names);
+        if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && seen.insert(Arc::as_ptr(&m.art))) {
+            used(&m.art, names, seen);
         }
         for c in n.children().into_iter().flatten() {
-            used(c, names);
+            used(c, names, seen);
         }
     }
-    symbols_drawing(d, needs_bake, used)
+    let live = |art: &Node| needs_bake(art) || (layers.masks && live_mask(art, true, false, layers, &mut Seen::new()));
+    symbols_drawing(d, live, |art, names| used(art, names, &mut Seen::new()))
 }
 
 /// The names of the symbols of `d` whose art shows a distorted Repeater
@@ -1003,23 +1147,273 @@ fn symbols_drawing(d: &Document, own: impl Fn(&Node) -> bool, used: impl Fn(&Nod
     }
 }
 
-/// Does `n`'s subtree hold an instance of a symbol that [`bake_document_placing_symbols`] replaces
-/// by its placed art, in the art of its enabled opacity masks too? False outside it, and for
-/// objects the export does not write ([`unwritten`]).
-fn holds_placed_symbol(n: &Node) -> bool {
-    placed_symbol_in(n, true)
+/// Does `n`'s subtree hold what only [`bake_document_placing_symbols`] bakes: an instance of a symbol
+/// that it replaces by its placed art, in the art of enabled opacity masks too, or, when the export
+/// writes masks, such a mask whose art needs baking? False outside it, and for objects the export
+/// does not write ([`unwritten`]).
+fn holds_export_art(n: &Node) -> bool {
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !UNWRITTEN.with(|c| c.get()) && p.bakes_in(n, true)))
 }
 
-/// [`holds_placed_symbol`], with the art of `n`'s own opacity mask left out unless `own_mask`
-/// (the art of the masks inside `n` is always looked into).
-fn placed_symbol_in(n: &Node, own_mask: bool) -> bool {
-    fn walk(n: &Node, symbols: &HashSet<String>, own_mask: bool) -> bool {
-        !unwritten(n)
-            && (matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.contains(symbol))
-                || (own_mask && !n.is_ruler_guide() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && walk(&m.art, symbols, true)))
-                || n.children().is_some_and(|ch| ch.iter().any(|c| walk(c, symbols, true))))
+/// [`holds_export_art`] in the members of `n` and as an instance, its own opacity mask left out (the
+/// art of the masks inside `n` is looked into).
+fn holds_export_art_in_members(n: &Node) -> bool {
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !UNWRITTEN.with(|c| c.get()) && p.bakes_in(n, false)))
+}
+
+/// Does [`bake_document_placing_symbols`] bake the art of `n`'s own opacity mask? False outside it.
+fn bakes_own_mask(n: &Node) -> bool {
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !UNWRITTEN.with(|c| c.get()) && !unwritten(n) && p.bakes_mask(n)))
+}
+
+impl Placing {
+    /// [`holds_export_art`] in a written object, with `n`'s own opacity mask left out unless
+    /// `own_mask`.
+    fn bakes_in(&self, n: &Node, own_mask: bool) -> bool {
+        (!self.symbols.is_empty() || self.layers.masks)
+            && !unwritten(n)
+            && (matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.contains(symbol))
+                || (own_mask && self.bakes_mask(n))
+                || n.children().is_some_and(|ch| for_members(n, || ch.iter().any(|c| self.bakes_in(c, true)))))
     }
-    !UNWRITTEN.with(|c| c.get()) && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty() && walk(n, &p.symbols, own_mask)))
+
+    /// Is the art of `n`'s opacity mask baked? A disabled mask and a ruler guide's mask are not. The
+    /// root of a mask's art is drawn even when it is hidden, by an export that writes masks. One that
+    /// does not bakes none in tiles, so that they take nothing from what distorted Repeaters may
+    /// generate.
+    fn bakes_mask(&self, n: &Node) -> bool {
+        if self.in_tiles.get() && !self.layers.masks {
+            return false;
+        }
+        let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide()) else { return false };
+        let key = Arc::as_ptr(&m.art) as usize;
+        if let Some((_, baked)) = self.live_masks.borrow().get(&key) {
+            return *baked;
+        }
+        let art = if self.layers.masks { symbol_overrides::root_shown(&m.art) } else { m.art.clone() };
+        let baked = with_blend(false, || (self.layers.masks && !unwritten(&art) && needs_bake(&art)) || self.bakes_in(&art, true));
+        self.live_masks.borrow_mut().insert(key, (m.art.clone(), baked));
+        baked
+    }
+
+    /// The art baked for `key` before, for one more object with that mask, with the objects placed
+    /// and generated for it counted again: `Some(None)` when baking leaves it as it is. `None` when
+    /// it has not been baked, or the counts have no room for it, or it was baked less deep than here
+    /// with symbol art placed in it, which could draw too deep here.
+    fn mask_again(&self, key: MaskKey) -> Option<Option<Arc<Node>>> {
+        let masks = self.masks.borrow();
+        let m = masks.get(&key)?;
+        let placed = PLACED_NODES.with(|c| c.get()).saturating_add(m.placed);
+        if m.placed > 0 && (m.level < LEVEL.with(|c| c.get()) || placed.saturating_add(DROPPED_NODES.with(|c| c.get())) > self.most_nodes) {
+            return None;
+        }
+        let nested = NESTED_NODES.get().saturating_add(m.nested);
+        if m.nested > 0 && !nested_has_room(nested) {
+            return None;
+        }
+        let left = REPEATER_LEFT.with(|c| c.get()).unwrap_or_default().checked_sub(m.generated)?;
+        NESTED_NODES.set(nested);
+        GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + m.effects_lost));
+        PLACED_NODES.with(|c| c.set(placed));
+        REPEATER_LEFT.with(|c| c.set(c.get().map(|_| left)));
+        Some(m.art.clone())
+    }
+}
+
+/// `art`, the art of an opacity mask, baked (`None` = unchanged). Objects that share a mask, as the
+/// parts a clipping path paints do, share the baked art, so writers still tell that they share it
+/// ([`vectorcraft_doc::OpacityMask::shared_by`]) and masks nested in one another are not baked for
+/// each part again. Art baked with an instance left out for its size or depth is not kept, and neither
+/// is art whose copies count for each object that has the mask ([`copies::counts_alone`]). A hidden root
+/// is baked as the shown one that a mask draws, and stays hidden.
+fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
+    let placing = PLACING.with(|p| p.borrow().clone())?;
+    let alone = copies::counts_alone(art);
+    let key = MaskKey::here(art);
+    if !alone && let Some(baked) = placing.mask_again(key) {
+        return baked;
+    }
+    let left = || REPEATER_LEFT.get().unwrap_or_default();
+    let (placed, nested, left_out) = (PLACED_NODES.get(), NESTED_NODES.get(), LEFT_OUT.get());
+    let (generating, lost) = (left(), GROUP_EFFECTS_LOST.get());
+    let baked = with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art))).map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
+    if !alone && LEFT_OUT.get() == left_out {
+        let kept = BakedMask {
+            _source: art.clone(),
+            art: baked.clone(),
+            level: LEVEL.get(),
+            placed: PLACED_NODES.get().saturating_sub(placed),
+            nested: NESTED_NODES.get().saturating_sub(nested),
+            generated: generating.saturating_sub(left()),
+            effects_lost: GROUP_EFFECTS_LOST.get().saturating_sub(lost),
+        };
+        placing.masks.borrow_mut().insert(key, kept);
+    }
+    baked
+}
+
+/// Run `f` for the tiles of patterns ([`Placing::in_tiles`]).
+fn baking_tiles<T>(f: impl FnOnce() -> T) -> T {
+    let set = |on: bool| PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.in_tiles.replace(on)));
+    let before = set(true);
+    let out = f();
+    set(before);
+    out
+}
+
+/// The patterns of `d` whose tiles [`bake_document_placing_symbols`] bakes, each by its place in the
+/// document with how deep its tiles draw: those that the written art uses and whose art needs it,
+/// when the export writes tiles. The one to bake first is the last: the one whose tiles draw the
+/// least deep.
+fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
+    let Some(layers) = PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers)).filter(|l| l.tiles) else { return vec![] };
+    let mut seen = HashSet::new();
+    // The first of two patterns of one name is the one drawn.
+    let first = d.patterns.iter().enumerate().filter(|(_, p)| seen.insert(p.name.as_str()));
+    let live = first.filter(|(_, p)| p.art.iter().any(|n| needs_bake(n) || holds_export_art(n)));
+    let live: Vec<(usize, &str)> = baking_tiles(|| live.map(|(i, p)| (i, p.name.as_str())).collect());
+    if live.is_empty() {
+        return vec![];
+    }
+    let levels = drawn_levels(d, layers.masks);
+    let mut tiles: Vec<(usize, usize)> = live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect();
+    tiles.sort_by_key(|&(i, level)| std::cmp::Reverse((level, i)));
+    tiles
+}
+
+/// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
+/// draws, at the deepest use of each, up to [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`]. Tiles nested
+/// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. What objects
+/// at 0% opacity use is not drawn and does not count, except in a blend. A pattern in a symbol's art
+/// counts as used also when its instances replace the paint. `masks`: whether the art of enabled
+/// opacity masks is written. The art of brushes is stored outside the document's trees, as `brushes` in
+/// [`Document::unknown`], where any text can be such a name: those count as used
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
+fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
+    use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
+    use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    /// Whether an object is drawn when it is hidden.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Hidden {
+        LeftOut,
+        /// The root of a symbol's art and of a mask's is.
+        Root,
+        /// So is what a blend holds: its steps can show it.
+        InBlend,
+    }
+    /// How deep art draws, and in how many tiles one inside another.
+    #[derive(Clone, Copy)]
+    struct At {
+        level: usize,
+        tiles: u32,
+    }
+    impl At {
+        fn deeper(self, by: usize) -> Self {
+            Self { level: self.level + by, ..self }
+        }
+
+        /// Was the art not in `seen` yet as deep as this, in as few tiles or fewer? Takes it in there
+        /// then. Each depth counts: less deep art can draw what the depth limit leaves out of it where it
+        /// is deeper.
+        fn adds_to<K: Eq + std::hash::Hash>(self, seen: &mut HashMap<K, Vec<Self>>, key: K) -> bool {
+            let places = seen.entry(key).or_default();
+            if places.iter().any(|at| at.level == self.level && at.tiles <= self.tiles) {
+                return false;
+            }
+            places.push(self);
+            true
+        }
+    }
+    // What is left to look at, with where it draws. Art is looked at once for each depth it draws at,
+    // and again only in fewer tiles.
+    type Left<'a> = Vec<(&'a Node, At, Hidden)>;
+    let mut arts: HashMap<(bool, &str), &[Arc<Node>]> = HashMap::new();
+    for s in &d.symbols {
+        arts.entry((false, s.name.as_str())).or_insert(std::slice::from_ref(&s.art));
+    }
+    for p in &d.patterns {
+        arts.entry((true, p.name.as_str())).or_insert(&p.art);
+    }
+    let mut stack: Left<'a> = d.layers.iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
+    let mut levels: HashMap<(bool, &'a str), Vec<At>> = HashMap::new();
+    let mut drawn = |stack: &mut Left<'a>, pattern: bool, name: &'a str, at: At| {
+        let at = At { tiles: at.tiles + u32::from(pattern), ..at };
+        if at.level > MAX_DRAWN_DEPTH || at.tiles > MAX_TILE_DEPTH {
+            return;
+        }
+        if let Some(art) = arts.get(&(pattern, name))
+            && at.adds_to(&mut levels, (pattern, name))
+        {
+            let hidden = if pattern { Hidden::LeftOut } else { Hidden::Root };
+            stack.extend(art.iter().map(|n| (&**n, at, hidden)));
+        }
+    };
+    let brush = At { level: MAX_DEPTH, tiles: 0 };
+    let mut values: Vec<&serde_json::Value> = d.unknown.get("brushes").into_iter().collect();
+    while let Some(v) = values.pop() {
+        match v {
+            serde_json::Value::String(name) => [false, true].into_iter().for_each(|pattern| drawn(&mut stack, pattern, name.as_str(), brush)),
+            serde_json::Value::Array(a) => values.extend(a),
+            serde_json::Value::Object(o) => values.extend(o.values()),
+            _ => {}
+        }
+    }
+    let mut masked: HashMap<*const Node, Vec<At>> = HashMap::new();
+    while let Some((n, at, hidden)) = stack.pop() {
+        if n.is_ruler_guide() || (hidden == Hidden::LeftOut && (unwritten(n) || n.opacity <= 0.0)) {
+            continue;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            drawn(&mut stack, false, symbol.as_str(), at.deeper(1));
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| drawn(&mut stack, false, i.symbol.as_str(), at.deeper(1)));
+        }
+        let in_blend = hidden == Hidden::InBlend;
+        let members = if shows_hidden_members(n, in_blend) { Hidden::InBlend } else { Hidden::LeftOut };
+        // Hidden fills and strokes and strokes without a width are not written, except that the steps
+        // of a blend can show them. In the order of `node_paints`: the object's own, those of the
+        // characters and those of a type path.
+        let any = in_blend || members == Hidden::InBlend;
+        let (runs, type_path) = match &n.kind {
+            NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+            _ => (&[][..], &[][..]),
+        };
+        let characters = runs.iter().flat_map(|r| [true, r.style.has_stroke()]);
+        let written = n.appearance.items.iter().map(paints).chain(characters).chain(type_path.iter().map(paints)).chain(std::iter::repeat(true));
+        let own = node_paints(n).zip(written).filter(|(_, written)| any || *written).map(|(paint, _)| paint);
+        for paint in own.chain(override_paints(n)) {
+            if let Paint::Pattern { pattern, .. } = paint {
+                drawn(&mut stack, true, pattern.as_str(), at.deeper(1));
+            }
+        }
+        // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
+        let (children, clip) = match &n.kind {
+            NodeKind::Repeat(r) => {
+                let clipped = matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped);
+                (r.repeated(), r.boundary().filter(|_| clipped))
+            }
+            _ => (n.children().map_or(&[][..], Vec::as_slice), None),
+        };
+        stack.extend(children.iter().map(|c| (&**c, at.deeper(1), members)));
+        // Objects can share a mask, also inside one they share.
+        for (n, at) in std::iter::once((n, at.deeper(1))).chain(clip.map(|c| (&**c, at.deeper(2)))) {
+            let Some(m) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) else { continue };
+            if at.adds_to(&mut masked, Arc::as_ptr(&m.art)) {
+                stack.push((&*m.art, at, Hidden::Root));
+            }
+        }
+    }
+    levels.into_iter().filter_map(|(art, places)| Some((art, places.iter().map(|at| at.level).max()?))).collect()
+}
+
+/// The names of the patterns that the art of `d` paints with, hidden objects included, by way of the
+/// symbols and patterns it uses too. `masks`: also the art of enabled opacity masks. Any pattern that
+/// a brush names counts, and those only in tiles nested past
+/// [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] or in objects at 0% opacity do not.
+pub fn drawn_patterns(d: &Document, masks: bool) -> HashSet<String> {
+    drawn_levels(d, masks).into_keys().filter(|(pattern, _)| *pattern).map(|(_, name)| name.to_owned()).collect()
 }
 
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
@@ -1049,6 +1443,7 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
         None => art.count_with_masks() as u64,
     };
     if PLACED_NODES.with(|c| c.get()).saturating_add(DROPPED_NODES.with(|c| c.get())).saturating_add(most) > most_nodes {
+        LEFT_OUT.with(|c| c.set(c.get() + 1));
         return None;
     }
     let placed = if clip { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
@@ -1082,6 +1477,7 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
         return Some(baked);
     }
     PLACED_NODES.with(|c| c.set(spent));
+    LEFT_OUT.with(|c| c.set(c.get() + 1));
     DROPPED_NODES.with(|c| c.set(c.get().saturating_add(baked.count_with_masks() as u64)));
     None
 }
@@ -1102,8 +1498,8 @@ fn capture_baked_lobes<T>(bake: impl FnOnce() -> T) -> (T, bool) {
 }
 
 /// `n` with its geometry effects evaluated (`None` = unchanged), and the art of its enabled opacity
-/// mask baked one level deeper when it holds instances that [`bake_document_placing_symbols`]
-/// places ([`holds_placed_symbol`]), so the mask masks with the art the instances draw. The art is
+/// mask baked one level deeper when [`bake_document_placing_symbols`] bakes that ([`bakes_own_mask`]),
+/// so the mask masks with the art its effects and symbol instances draw. The art is
 /// baked only while the object baked from `n` still carries `n`'s mask art; art already baked
 /// with `n`'s recolored or placed form is not baked again. A ruler guide's mask stays as it is. The
 /// instances left in the art of an instance drawn with its own effects
@@ -1132,7 +1528,7 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
         return None;
     }
     let out = bake_object(d, n);
-    let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide() && !unwritten(n) && holds_placed_symbol(&m.art)) else {
+    let Some(mask) = n.extras().mask.as_ref().filter(|_| bakes_own_mask(n)) else {
         return out;
     };
     let changed = out.is_some();
@@ -1141,8 +1537,8 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
         return changed.then_some(out);
     };
     let _place = AtPlace::enter_mask(n);
-    let Some(art) = with_clipping_path(false, || one_deeper(|| bake_node(d, &mask.art))) else { return changed.then_some(out) };
-    slot.art = Arc::new(art);
+    let Some(art) = with_clipping_path(false, || one_deeper(|| baked_mask_art(d, &mask.art))) else { return changed.then_some(out) };
+    slot.art = art;
     Some(out)
 }
 
@@ -1317,8 +1713,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     let place = AtPlace::enter(n);
     // A cancelled export leaves the rest of the document as it is: the caller drops the result.
     // A ruler guide draws nothing and stays as it is, last in its layer.
-    // An object whose own mask's art alone holds placed instances stays as it is here.
-    if n.is_ruler_guide() || !(needs_bake(n) || placed_symbol_in(n, false)) || vectorcraft_doc::cancel::is_cancelled() {
+    // An object with nothing to bake but its own mask's art stays as it is here.
+    if n.is_ruler_guide() || !(needs_bake(n) || holds_export_art_in_members(n)) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
     // A distorted Repeater is charged once, whichever of its effects is baked first below.
@@ -1415,6 +1811,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             let spent = before.saturating_add(count);
             let dropped = NESTED_DROPPED.with(|c| c.get());
             if INSTANCE_DEPTH.with(|c| c.get()) >= vectorcraft_doc::depth::MAX_DEPTH || spent.saturating_add(dropped) > crate::SYMBOL_ART_MAX_NODES {
+                LEFT_OUT.with(|c| c.set(c.get() + 1));
                 return None;
             }
             NESTED_NODES.with(|c| c.set(spent));
@@ -1476,6 +1873,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             let spent = before.saturating_add(baked.count() as u64);
             if spent.saturating_add(NESTED_DROPPED.with(|c| c.get())) > crate::SYMBOL_ART_MAX_NODES {
                 NESTED_NODES.with(|c| c.set(before));
+                LEFT_OUT.with(|c| c.set(c.get() + 1));
                 NESTED_DROPPED.with(|c| c.set(c.get().saturating_add(baked.count() as u64)));
                 return None;
             }
@@ -1536,7 +1934,7 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     if faces && crate::group::reshapes_three_d_members(n) {
         for c in m.children_mut().into_iter().flatten().skip(usize::from(n.clips())) {
             FACES.set(true);
-            if let Some(baked) = one_deeper(|| bake_node(d, c)) {
+            if let Some(baked) = for_members(n, || one_deeper(|| bake_node(d, c))) {
                 *c = Arc::new(baked);
             }
         }
@@ -1565,10 +1963,10 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
                         fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
                         Some(a)
                     });
-                    applied.or_else(|| one_deeper(|| bake_node(d, c)))
+                    applied.or_else(|| for_members(n, || one_deeper(|| bake_node(d, c))))
                 })
             } else {
-                one_deeper(|| bake_node(d, c))
+                for_members(n, || one_deeper(|| bake_node(d, c)))
             };
             baked.map_or_else(|| c.clone(), Arc::new)
         })
@@ -2676,6 +3074,16 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     crate::drawing_three_d_members(false, || bake_node(doc, n))
 }
 
+/// [`bake_art`] for one of many pieces of art whose distorted Repeaters share what they may
+/// generate: `left`, at first [`vectorcraft_doc::live::MAX_GENERATED`], is less by what those of
+/// `n` generated. One that does not fit stays live.
+pub fn bake_art_within(doc: &mut Document, n: &Node, left: &mut usize) -> Option<Node> {
+    let limit = REPEATER_LEFT.with(|c| c.get()).map_or(*left, |outer| outer.min(*left));
+    let (baked, rest) = within_allowance(limit, || bake_art(doc, n));
+    *left = rest;
+    baked
+}
+
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
 /// (live geometry effects, color adjustments and the rest [`needs_bake`] counts, in its own art or
 /// in the art of the symbols it places) replaced by that art as the instance places it, baked
@@ -2687,7 +3095,10 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
 /// the hidden layers, layers that do not print and hidden objects that the exporter writes.
 /// Instances the export does not write (template layers, and the hidden objects and layers
 /// `layers` leaves out, with what is in them) stay as they are, and so do instances in a clipping
-/// path, which add nothing to the region. The symbols' own art is left as it is.
+/// path, which add nothing to the region. The symbols' own art is left as it is. When `layers` tells
+/// that the exporter writes the art of opacity masks and pattern tiles, that of the enabled masks and
+/// of the patterns that the written art uses is baked too, the tiles after the layers, out of the same
+/// allowances.
 pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: WrittenLayers) -> Option<Document> {
     bake(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)))
 }
@@ -2786,7 +3197,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
 fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, faces: &[bool]) -> Option<Document> {
     let placed = doc.with_placed_art();
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
-        let symbols = drawn_symbols(&placed);
+        let symbols = drawn_symbols(&placed, layers);
         // Only placed art is measured.
         let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
         // Also those that show one in a placed document only, which are not among the symbols above.
@@ -2797,7 +3208,8 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
                 symbol_ids.insert(n.id);
             });
         }
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers }
+        let (masks, live_masks, in_tiles) = Default::default();
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers, masks, live_masks, in_tiles }
     });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
@@ -2810,7 +3222,7 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
         CLIPPING_PATH.with(|c| c.replace(false)),
     );
     let _repeaters = RepeaterBudget::enter();
-    if !placed.layers.iter().any(|l| needs_bake(l) || holds_placed_symbol(l)) {
+    if !placed.layers.iter().any(|l| needs_bake(l) || holds_export_art(l)) && tiles_to_bake(&placed).is_empty() {
         return match placed {
             std::borrow::Cow::Owned(d) => Some(d),
             std::borrow::Cow::Borrowed(_) => None,
@@ -2835,7 +3247,44 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
     };
     let layers = crate::drawing_three_d_members(false, || layers.iter().map(&mut bake_layer).collect());
     d.layers = layers;
+    // The patterns that the baked layers use: an effect can add or drop a use of one.
+    // The outer ones come first: once baked, they can draw the tiles in them deeper, which counts for
+    // the symbol art placed in those.
+    let places = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty()));
+    let mut tiles = tiles_to_bake(&d);
+    let mut done = HashSet::new();
+    while let Some((i, level)) = tiles.pop() {
+        if !done.insert(i) {
+            continue;
+        }
+        let Some(art) = d.patterns.get(i).map(|p| p.art.clone()) else { continue };
+        LEVEL.with(|c| c.set(level));
+        let mut bake_tile = |n: &Arc<Node>| bake_node(&mut d, n).map(Arc::new).unwrap_or_else(|| n.clone());
+        let baked: Vec<Arc<Node>> = baking_tiles(|| crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect()));
+        // Only art that draws other tiles can change how deep those draw.
+        let again = places
+            && art.iter().zip(&baked).any(|(old, new)| !Arc::ptr_eq(old, new) && [old, new].into_iter().any(|n| draws_tiles(n, &mut HashSet::new())));
+        if let Some(p) = d.patterns.get_mut(i) {
+            p.art = baked;
+        }
+        if again {
+            tiles = tiles_to_bake(&d);
+        }
+    }
     Some(d)
+}
+
+/// Can the art of `n` draw pattern tiles: with a pattern of its own, or as the art of a symbol? The
+/// art of the masks in `seen` was looked into before, as objects can share a mask.
+fn draws_tiles(n: &Node, seen: &mut HashSet<*const Node>) -> bool {
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    let own = matches!(n.kind, NodeKind::SymbolInstance { .. })
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
+    if own || n.extras().mask.as_ref().is_some_and(|m| seen.insert(Arc::as_ptr(&m.art)) && draws_tiles(&m.art, seen)) {
+        return true;
+    }
+    n.children().is_some_and(|ch| ch.iter().any(|c| draws_tiles(c, seen)))
 }
 
 #[cfg(test)]

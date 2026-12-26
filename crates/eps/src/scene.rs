@@ -36,12 +36,6 @@ const MAX_STEPS: usize = 1024;
 const MIN_BAND: f64 = 0.25;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
-/// Most pairs of contours compared to tell whether a shape's contours overlap.
-const MAX_CONTOUR_PAIRS: usize = 1 << 22;
-/// Most pairs of lines compared to tell whether a shape's contours cross themselves.
-const MAX_LINE_PAIRS: usize = 1 << 26;
-/// Smallest longer side a shape is united at (points).
-const UNITED_SIZE: f64 = 1000.0;
 
 const TRANSPARENCY: &str =
     "transparency (opacity, blending modes, opacity masks, see-through gradients) is written opaque: EPS has none, flatten it first";
@@ -349,115 +343,6 @@ fn paints_area(p: &Paint) -> bool {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
-}
-
-/// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
-/// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
-/// over a letter) or one crosses itself (the middle of a five-pointed star drawn in one stroke),
-/// even-odd would count what is covered twice as outside, so such a shape is united first.
-/// The flag is false when the union could not be made or verified; the clip then takes the
-/// unverified union, or without one the shape as it is. `stretch` is how many times as large as here
-/// the clip is drawn.
-pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect, stretch: f64) -> (BezPath, bool) {
-    let mut outside = frame.to_path(0.1);
-    if rule != FillRule::NonZero || !(contours_overlap(shape, MAX_CONTOUR_PAIRS) || crosses_itself(shape, MAX_LINE_PAIRS)) {
-        outside.extend(shape.iter());
-        return (outside, true);
-    }
-    let united = united(shape, stretch);
-    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
-    (outside, united.is_some_and(|(_, verified)| verified))
-}
-
-/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
-/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
-/// object) is united enlarged, and one drawn `stretch` times as large at that size or larger.
-fn united(shape: &BezPath, stretch: f64) -> Option<(BezPath, bool)> {
-    let b = shape.bounding_box();
-    let scale = (UNITED_SIZE / b.width().max(b.height())).max(stretch).max(1.0);
-    if !scale.is_finite() {
-        return None;
-    }
-    let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
-    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
-    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
-    let verified = checked.is_some();
-    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
-    out.apply_affine(Affine::scale(1.0 / scale));
-    (!out.elements().is_empty()).then_some((out, verified))
-}
-
-/// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
-/// runs against the contour it is in.) Past `max_pairs` compared pairs they are taken to overlap.
-pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
-    let mut contours: Vec<(f64, Rect)> = PathData::from_bezpath(shape)
-        .subpaths
-        .into_iter()
-        .map(|sp| {
-            let contour = PathData::new(vec![sp]).to_bezpath();
-            (contour.area(), contour.bounding_box())
-        })
-        .collect();
-    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
-    let mut pairs = 0;
-    contours.iter().enumerate().any(|(i, (area, a))| {
-        contours.iter().skip(i + 1).take_while(|(_, b)| b.x0 < a.x1).any(|(other, b)| {
-            pairs += 1;
-            pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
-        })
-    })
-}
-
-/// Does a contour of `shape`, closed as a fill closes it, cross or touch itself? Its curves are
-/// compared as lines that keep to within 1/10,000 of the shape's size. Past `max_pairs` compared
-/// pairs of lines it is taken to.
-pub(crate) fn crosses_itself(shape: &BezPath, max_pairs: usize) -> bool {
-    let b = shape.bounding_box();
-    let tolerance = b.width().max(b.height()) * 1e-4;
-    if !(tolerance > 0.0 && tolerance.is_finite()) {
-        return false;
-    }
-    let mut contours: Vec<Vec<Point>> = vec![];
-    kurbo::flatten(shape, tolerance, |el| match el {
-        kurbo::PathEl::MoveTo(p) => contours.push(vec![p]),
-        kurbo::PathEl::LineTo(p) => {
-            if let Some(contour) = contours.last_mut()
-                && contour.last() != Some(&p)
-            {
-                contour.push(p);
-            }
-        }
-        _ => {}
-    });
-    let mut pairs = 0;
-    contours.iter_mut().any(|points| {
-        while points.len() > 1 && points.first() == points.last() {
-            points.pop();
-        }
-        let count = points.len();
-        let ends = points.iter().zip(points.iter().cycle().skip(1));
-        let mut lines: Vec<(usize, kurbo::Line)> = ends.map(|(a, b)| kurbo::Line::new(*a, *b)).enumerate().collect();
-        lines.sort_unstable_by(|(_, a), (_, b)| a.p0.x.min(a.p1.x).total_cmp(&b.p0.x.min(b.p1.x)));
-        lines.iter().enumerate().any(|(k, (i, a))| {
-            let right = a.p0.x.max(a.p1.x);
-            lines.iter().skip(k + 1).take_while(|(_, b)| b.p0.x.min(b.p1.x) <= right).any(|(j, b)| {
-                pairs += 1;
-                let apart = i.abs_diff(*j);
-                // Neighbors meet at the point they share.
-                pairs > max_pairs || (apart > 1 && apart + 1 < count && lines_meet(*a, *b))
-            })
-        })
-    })
-}
-
-/// Do lines `a` and `b` cross or touch?
-fn lines_meet(a: kurbo::Line, b: kurbo::Line) -> bool {
-    // Whether both ends of `line` lie strictly on one side of the line through `through`.
-    let beside = |through: kurbo::Line, line: kurbo::Line| {
-        let side = |p: Point| (through.p1 - through.p0).cross(p - through.p0);
-        side(line.p0) * side(line.p1) > 0.0
-    };
-    overlaps(a.bounding_box(), b.bounding_box()) && !beside(a, b) && !beside(b, a)
 }
 
 /// The colorant name spot swatch `name` of `doc` is written under: its own name, except that `All`
@@ -1431,9 +1316,9 @@ impl<'a> Scene<'a> {
             }
             Some(StrokeAlign::Outside) => {
                 // Everything outside the path, in a frame around all the stroke reaches.
-                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0), max_stretch(self.placed));
+                let (outside, exact) = stroke::outside_clip(bp, rule, reach.inflate(1.0, 1.0), max_stretch(self.placed));
                 if !exact {
-                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
+                    self.warn(stroke::OUTSIDE_CLIP_INEXACT);
                 }
                 self.line("q");
                 self.push_path(&outside);

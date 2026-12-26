@@ -56,6 +56,125 @@ fn an_aligned_character_stroke_is_clipped_to_its_side_of_the_glyphs() {
     }
 }
 
+/// The boxes of the underline and strikethrough bars of `t`, in the document.
+fn bars(t: &TextObject) -> Vec<craft_geom::Rect> {
+    use craft_geom::kurbo::Shape;
+    let db = vectorcraft_text::FontDb::global();
+    vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t)
+        .iter()
+        .map(|(_, bar)| t.xf.transform_rect_bbox(bar.bounding_box()))
+        .collect()
+}
+
+/// Check the colors of points of `d` on the canvas and in its exported PDF.
+#[track_caller]
+fn assert_drawn_and_written(d: &Document, points: &[(Point, [u8; 4])]) {
+    let back = import(&export(d, &PdfOptions::default()).unwrap()).unwrap();
+    for (name, d) in [("canvas", d), ("PDF", &back)] {
+        let img = vectorcraft_testkit::raster::render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 4.0);
+        for (p, want) in points {
+            let got = img.pixel((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            assert!(vectorcraft_testkit::raster::channel_diff(got, *want) < 24, "{name} at {p:?}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+/// Where a strikethrough crosses a letter, a stroke outside the type leaves the fill clear, as on
+/// the canvas: a stroke of the characters and one of the type object itself.
+#[test]
+fn an_outside_stroke_stays_off_where_a_strikethrough_crosses_a_letter() {
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let fill = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), strikethrough: true, ..CharStyle::default() };
+    let characters = CharStyle { stroke: blue.clone(), stroke_width: 6.0, stroke_align: StrokeAlign::Outside, ..fill.clone() };
+    let object = StrokeLayer { align: StrokeAlign::Outside, ..StrokeLayer::new(blue, 6.0) };
+    for (style, items) in [(characters, vec![]), (fill, vec![AppearanceItem::Stroke(object)])] {
+        let t = TextObject::point(Point::new(60.0, 150.0), "I", style);
+        let bars = bars(&t);
+        assert_eq!(bars.len(), 1, "a strikethrough");
+        // The middle of the bar is in the stem of the letter, and the stroke runs around its end.
+        let (crossing, beside) = (bars[0].center(), Point::new(bars[0].x0 - 3.0, bars[0].center().y));
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance.items = items;
+        d.insert(d.default_layer(), 0, n).unwrap();
+        assert_drawn_and_written(&d, &[(crossing, RED), (beside, BLUE)]);
+    }
+}
+
+/// The clip outside parts too thin to unite at their own size is exact when a pattern or the type's
+/// transform enlarges them.
+#[test]
+fn the_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
+    use craft_geom::{Affine, Rect, shapes};
+    let inexact = |mut d: Document, n: Node| {
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
+        warnings.iter().any(|w| w == vectorcraft_doc::stroke_geometry::OUTSIDE_CLIP_INEXACT)
+    };
+    for (scale, want) in [(1.0, true), (100.0, false)] {
+        // Bars that cross in the middle of a 100 pt tile.
+        let mut cross = shapes::rectangle(Rect::new(0.0, 49.9998, 100.0, 50.0002));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(49.9998, 0.0, 50.0002, 100.0)).subpaths);
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+        look.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        let mut d = Document::new(80.0, 80.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), cross, look);
+        let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(art)]);
+        tile.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        d.patterns.push(tile);
+        let xf = Affine::translate((40.0, 40.0)) * Affine::scale(scale) * Affine::translate((-50.0, -50.0));
+        let fill = vectorcraft_doc::Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf }, Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), fill);
+        assert_eq!(inexact(d, square), want, "a tile drawn {scale} times as large");
+    }
+    for (scale, want) in [(1.0, true), (200.0, false)] {
+        // A strikethrough 0.0005 pt thick crosses two letters 100 pt apart.
+        let style = CharStyle {
+            size: 0.01,
+            tracking: 1e7,
+            strikethrough: true,
+            stroke: Paint::solid(Color::BLACK),
+            stroke_width: 0.001,
+            stroke_align: StrokeAlign::Outside,
+            ..Default::default()
+        };
+        let mut t = TextObject::point(Point::new(60.0, 150.0), "II", style);
+        t.xf *= Affine::scale(scale);
+        let mut d = Document::new(200.0, 200.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        assert_eq!(inexact(d, n), want, "type drawn {scale} times as large");
+    }
+}
+
+/// An underline reaches under trailing spaces, past the type's bounds: a stroke outside the type is
+/// drawn around it there, and leaves its fill clear.
+#[test]
+fn an_outside_stroke_reaches_an_underline_under_trailing_spaces() {
+    let style = CharStyle {
+        size: 60.0,
+        fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke_width: 6.0,
+        stroke_align: StrokeAlign::Outside,
+        stroke_join: LineJoin::Round,
+        underline: true,
+        ..CharStyle::default()
+    };
+    let t = TextObject::point(Point::new(20.0, 100.0), "I        ", style);
+    let bars = bars(&t);
+    assert_eq!(bars.len(), 1, "an underline");
+    let type_box = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    assert!(type_box.x1 + 20.0 < bars[0].x1, "the underline passes the type's bounds: {:?}, {type_box:?}", bars[0]);
+    let (inside, below) = (Point::new(bars[0].x1 - 10.0, bars[0].center().y), Point::new(bars[0].x1 - 10.0, bars[0].y1 + 3.0));
+    let mut d = Document::new(200.0, 200.0);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    assert_drawn_and_written(&d, &[(inside, RED), (below, BLUE)]);
+}
+
 /// Type whose own brushed stroke has no paint is written without its brush art, for each kind of
 /// brush that draws art of its own.
 #[test]
