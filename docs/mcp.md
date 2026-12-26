@@ -13209,8 +13209,9 @@ Taking that source apart is refused in the same way when nothing left in its pla
 `addon.type.releasePath`, `livePaint.expand`, `imageTrace.expand`, `shaper.expand`, and the release commands of
 compound paths, clipping masks, compound shapes, repeats, envelopes, Live Paint, Image Trace, Intertwine and Shaper
 Groups. So are `addon.arrange.replace` and `symbol.replace` when what takes the source's place has another name.
-`addon.cleanup.check` and `addon.cleanup.fix` leave out a needless group, clip group or compound path that the Repeater
-places by name, unless what is left has that name. Deleting the source is allowed, and the Repeater then draws no copies.
+`addon.cleanup.check` and `addon.cleanup.fix` leave out a needless group, clip group or compound path in the Repeater
+when unwrapping it would change which shapes the Repeater can place, or the box it fits to an area. Deleting the last
+source is allowed, and the Repeater then draws no copies.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.

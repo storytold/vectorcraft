@@ -219,12 +219,20 @@ fn tile_repeater(s: &mut Session, sources: &[NodeId]) -> NodeId {
 
 /// A Template Repeater with one area, named `area_name`, and `sources` as its shapes.
 fn one_area_repeater(s: &mut Session, area_name: &str, sources: &[NodeId]) -> NodeId {
+    turned_area_repeater(s, area_name, sources, 0.0)
+}
+
+/// [`one_area_repeater`] with its grid turned by `angle` degrees.
+fn turned_area_repeater(s: &mut Session, area_name: &str, sources: &[NodeId], angle: f64) -> NodeId {
     let boundary = rect(s, 0.0, 0.0, 80.0, 40.0);
     let area = rect(s, 150.0, 0.0, 20.0, 20.0);
     name(s, area, area_name);
     let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
     let ids: Vec<u64> = sources.iter().chain([&boundary, &template]).map(|id| id.0).collect();
-    let params = json!({"ids": ids, "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false});
+    let params = json!({
+        "ids": ids, "boundary": boundary.0, "geometry": "template", "templateId": template.0,
+        "clipped": false, "angle": angle
+    });
     id_of(&s.execute("object.repeater.make", &params).unwrap())
 }
 
@@ -450,6 +458,58 @@ fn a_group_that_a_template_places_is_not_a_needless_group() {
     let doc = &s.doc().unwrap().doc;
     assert_eq!(doc.parent_of(art), Some(outer));
     assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+/// A horizontal line has no height on the page, and has one along the axes of a turned Repeater, which
+/// can place it.
+#[test]
+fn a_group_around_a_source_that_a_turned_template_can_place_is_needless() {
+    let mut s = session();
+    let line = id_of(&s.execute("path.create", &json!({"d": "M200 0 L240 0"})).unwrap());
+    let group = id_of(&s.execute("object.group", &json!({"ids": [line.0]})).unwrap());
+    name(&mut s, line, "Tile");
+    name(&mut s, group, "Tile");
+    let outer = turned_area_repeater(&mut s, "Tile", &[group], 45.0);
+    select(&mut s, &[group]);
+    let params = json!({"kinds": ["needlessGroups"], "scope": "selection"});
+    assert_eq!(s.execute("addon.cleanup.fix", &params).unwrap()["total"], 1);
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(group).is_none());
+    assert_eq!(doc.parent_of(line), Some(outer));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+/// Outside the Repeater each group is needless. In it, unwrapping one would change the copies: the
+/// Repeater would place one of the clipped shapes by its own box, or a shape it did not place before.
+#[test]
+fn a_group_whose_unwrapping_changes_a_templates_copies_is_not_needless() {
+    let total = |s: &mut Session, group: NodeId, kind: &str| {
+        select(s, &[group]);
+        s.execute("addon.cleanup.check", &json!({"kinds": [kind], "scope": "selection"})).unwrap()["total"].clone()
+    };
+    for shapes in [1, 2] {
+        let mut s = session();
+        let arts: Vec<NodeId> = [200.0, 220.0].iter().take(shapes).map(|x| rect(&mut s, *x, 0.0, 10.0, 10.0)).collect();
+        let clip = rect(&mut s, 190.0, -10.0, 50.0, 30.0);
+        let members: Vec<NodeId> = arts.iter().copied().chain([clip]).collect();
+        select(&mut s, &members);
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        name(&mut s, arts[0], "Tile");
+        name(&mut s, group, "Tile");
+        assert_eq!(total(&mut s, group, "needlessClipGroups"), 1, "{shapes} clipped");
+        tile_repeater(&mut s, &[group]);
+        assert_eq!(total(&mut s, group, "needlessClipGroups"), 0, "{shapes} clipped");
+    }
+
+    let mut s = session();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let group = id_of(&s.execute("object.group", &json!({"ids": [art.0]})).unwrap());
+    name(&mut s, art, "Tile");
+    let source = rect(&mut s, 200.0, 50.0, 20.0, 10.0);
+    name(&mut s, source, "Tile");
+    assert_eq!(total(&mut s, group, "needlessGroups"), 1);
+    tile_repeater(&mut s, &[group, source]);
+    assert_eq!(total(&mut s, group, "needlessGroups"), 0);
 }
 
 #[test]
