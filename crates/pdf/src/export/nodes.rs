@@ -38,6 +38,10 @@ fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
         if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled && masks.insert(address(&m.art))) {
             left.push((&*m.art, true));
         }
+        // A compound path paints its members' shapes with its own fills and strokes.
+        if matches!(n.kind, NodeKind::Compound { .. }) {
+            continue;
+        }
         let in_blend = matches!(n.kind, NodeKind::Blend { .. });
         left.extend(n.children().into_iter().flatten().map(|c| (&**c, c.visible || in_blend)));
     }
@@ -1613,12 +1617,13 @@ impl Exporter<'_> {
         let Some((mut enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, placement, area) else { return false };
         let back = Affine::scale(enlarged.scale.recip());
         let space = text_xf * back;
-        // A tiling pattern stays one when it is enlarged: whole periods bring it near 0 there.
+        // Whole periods bring a pattern near 0 in the enlarged space. One that is a tiling pattern in
+        // text space and not there is written in text space.
         if let (Paint::Pattern { pattern, xf: own }, Paint::Pattern { xf, .. }) = (&st.paint, &mut enlarged.stroke.paint)
-            && let Some(def) = self.doc.pattern(pattern).filter(|def| super::paint::writes_tiling(def, *own))
+            && let Some(def) = self.doc.pattern(pattern)
         {
             *xf = self.near_tiling(ctm(s) * space, *xf, def.period());
-            if !super::paint::writes_tiling(def, *xf) {
+            if super::paint::writes_tiling(def, *own) && !super::paint::writes_tiling(def, *xf) {
                 return false;
             }
         }
@@ -2555,6 +2560,13 @@ mod tests {
         assert!(shows_stroke(&d, &group(true)));
         assert!(!shows_stroke(&d, &group(false)));
         assert!(!shows_stroke(&d, &line(false)));
+        // A compound path paints with its own look, not with that of its members.
+        let compound = |look| {
+            let kind = NodeKind::Compound { children: vec![Arc::new(line(true))], rule: craft_geom::FillRule::NonZero };
+            Node { appearance: look, ..Node::new(NodeId(5), kind) }
+        };
+        assert!(!shows_stroke(&d, &compound(Appearance::default().into())));
+        assert!(shows_stroke(&d, &compound(line(true).appearance)));
         let masked = |disabled| {
             let mut n = Node::group(NodeId(3), vec![]);
             n.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(line(true), true) }));
