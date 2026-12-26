@@ -137,19 +137,19 @@ fn create_new_set_names_a_set_that_recordings_go_into() {
     crate::dialogs::action_set_options::open_new(&mut app);
     set_dialog::<SetOptionsDialog>(&mut app, "name", json!("Print"));
     confirm_dialog::<SetOptionsDialog>(&mut app).unwrap();
-    assert_eq!((set_names(&app), counts(&app)), (vec!["Default Actions".to_string(), "Print".into()], vec![6, 0]));
+    assert_eq!((set_names(&app), counts(&app)), (vec!["Default Actions".to_string(), "Print".into()], vec![7, 0]));
     assert_eq!(current_set(&app).as_deref(), Some("Print"), "the new set is current");
     let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
     app.run(START_RECORDING, json!({})).unwrap();
     app.run("shape.rectangle", rect.clone()).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
-    assert_eq!(counts(&app), [6, 1], "recorded into the new set");
+    assert_eq!(counts(&app), [7, 1], "recorded into the new set");
     assert_eq!(action_names(&app, 1), ["Action 1"], "numbered within its set");
     select_set(&mut app, "Default Actions");
     app.run(START_RECORDING, json!({})).unwrap();
     app.run("shape.rectangle", rect).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
-    assert_eq!(counts(&app), [7, 1], "recorded into the set made current");
+    assert_eq!(counts(&app), [8, 1], "recorded into the set made current");
     let saved = serde_json::to_value(&app.ui).unwrap();
     let mut restored = new_app();
     restored.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap();
@@ -437,7 +437,7 @@ fn reset_append_adds_the_built_in_set_with_a_free_number_and_keeps_the_rest() {
     assert_eq!(current_set(&app), None);
     assert_eq!(app.run(RESET, json!({"mode": "append"})).unwrap(), json!({"changed": true, "mode": "append", "set": 3}));
     assert_eq!(set_names(&app), ["Default Actions", "Mine", "Default Actions 3", "Default Actions 2"]);
-    assert_eq!(counts(&app), [5, 2, 0, 6], "the sets there were stay as they were, the built-in actions are added");
+    assert_eq!(counts(&app), [6, 2, 0, 7], "the sets there were stay as they were, the built-in actions are added");
     let names: Vec<&str> = app.ui.actions.actions().iter().map(|action| action.name.as_str()).collect();
     assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len(), "every action has a name of its own: {names:?}");
     assert_eq!(current_set(&app), None, "still no current set");
@@ -643,7 +643,7 @@ fn new_action_asks_for_a_name_and_set_and_records_into_the_new_action() {
     );
     assert_eq!(fields, (Some("Mine".to_string()), json!("Action 3"), json!(0), json!("")), "the current set, a free name, no key or color");
     cancel_dialog::<NewActionDialog>(&mut app);
-    assert_eq!(counts(&app), [6, 2, 0], "Cancel adds nothing");
+    assert_eq!(counts(&app), [7, 2, 0], "Cancel adds nothing");
     assert_eq!(recording_set(&app), None, "and records nothing");
     crate::dialogs::action_new::open(&mut app).unwrap();
     set_dialog::<NewActionDialog>(&mut app, "set", json!(2));
@@ -657,7 +657,7 @@ fn new_action_asks_for_a_name_and_set_and_records_into_the_new_action() {
     app.run(STOP_RECORDING, json!({})).unwrap();
     let commands: Vec<String> = steps(&app, 2, 0).into_iter().map(|(c, _)| c).collect();
     assert_eq!(commands, ["shape.rectangle"], "the recorded steps, in the new action");
-    assert_eq!(counts(&app), [6, 2, 1], "Stop adds no other action");
+    assert_eq!(counts(&app), [7, 2, 1], "Stop adds no other action");
     app.run(NEW_ACTION, json!({"set": 2, "name": "Empty"})).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
     assert_eq!(action_names(&app, 2), ["Box", "Empty"]);
@@ -688,7 +688,7 @@ fn new_action_refuses_bad_params_and_adds_nothing() {
             assert_eq!(app.run(NEW_ACTION, json!({"set": 1, "name": "A", "key": key, "cmd": cmd})).unwrap_err(), want);
         }
     }
-    assert_eq!(counts(&app), [6, 2, 0], "nothing added");
+    assert_eq!(counts(&app), [7, 2, 0], "nothing added");
     assert_eq!(recording_set(&app), None, "nothing recording");
     // The dialog follows its set down, and closes with it.
     crate::dialogs::action_new::open(&mut app).unwrap();
@@ -707,7 +707,7 @@ fn new_action_refuses_bad_params_and_adds_nothing() {
     assert_eq!(app.run(NEW_ACTION, json!({"set": 0, "name": "B"})).unwrap_err(), "an action is already recording");
     assert_eq!(crate::dialogs::action_new::open(&mut app).unwrap_err(), "an action is already recording");
     assert!(!crate::dialogs::action_new::can_open(&app));
-    assert_eq!(counts(&app), [7], "one action added");
+    assert_eq!(counts(&app), [8], "one action added");
     app.run(STOP_RECORDING, json!({})).unwrap();
     app.ui.actions.clear_all();
     assert_eq!(crate::dialogs::action_new::open(&mut app).unwrap_err(), "no such action set");

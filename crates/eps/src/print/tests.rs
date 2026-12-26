@@ -538,6 +538,33 @@ fn separations_screens_flatness_negatives_and_tiles() {
     assert!(print(&[PrintPage { size: (f64::NAN, 1.0), ..page(&d, None) }], &[0], &job).is_err());
 }
 
+/// A composite job of an RGB document shows both ends of a gradient from a spot ink defined in RGB
+/// to an RGB color as RGB colors, with a warning. One from the ink to a CMYK color keeps the ink.
+/// The gradient is in the art, then in the page's marks.
+#[test]
+fn composite_jobs_show_the_rgb_colors_of_spot_gradients() {
+    let orange = Color::rgb(1.0, 0.5, 0.0);
+    let (rgb, cmyk) = (Color::rgb(0.2, 0.7, 0.4), Color::cmyk(0.6, 0.0, 0.0, 0.0));
+    for (other, keeps, in_marks) in [(rgb, false, false), (cmyk, true, false), (rgb, false, true), (cmyk, true, true)] {
+        let mut d = Document::new(200.0, 100.0);
+        d.swatches.push(Swatch { name: "Job Ink".into(), paint: Paint::solid(orange), global: true, spot: true });
+        let ink = GradientStop { swatch: Some("Job Ink".into()), ..GradientStop::new(0.0, orange) };
+        let g = Gradient::new(GradientKind::Linear, vec![ink, GradientStop::new(1.0, other)]);
+        let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)), look);
+        if !in_marks {
+            d.insert(Some(d.layers[0].id), 0, n.clone()).unwrap();
+        }
+        let out = print(&[page(&d, in_marks.then_some(&n))], &[0], &PrintJob { level: Level::Three, ..PrintJob::default() }).unwrap();
+        let ps = text(&out);
+        let what = format!("{other:?}, in the marks: {in_marks}: {:?}\n{ps}", out.warnings);
+        assert_eq!(ps.contains("/DeviceN [/Cyan (Job Ink) cvn ]"), keeps, "{what}");
+        assert_eq!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 0.5 0] /C1 [0.2 0.7 0.4]"), !keeps, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("without the spot ink") && w.contains("composite print jobs")), !keeps, "{what}");
+        assert!(!out.warnings.iter().any(|w| w.contains("written in CMYK")), "{what}");
+    }
+}
+
 /// A 200 × 100 pt CMYK document with spot swatch `Ink` (100% K): a rectangle over the whole page
 /// painted `under`, when there is one, then `art`.
 fn over(under: Option<Paint>, art: &[Node]) -> Document {
@@ -1133,6 +1160,498 @@ fn ruby_prints_as_outlines_where_the_canvas_draws_it() {
         }
         vectorcraft_testkit::raster::assert_similar(&outlined, &shown, 24.0, 0.002);
     }
+}
+
+/// Type shown through the job's fonts prints its underline and strikethrough bars as paths, where
+/// type printed as outlines has them.
+#[test]
+fn underline_and_strikethrough_print_with_the_jobs_fonts() {
+    let style = CharStyle {
+        font_family: vectorcraft_text::FALLBACK_FAMILY.into(),
+        size: 24.0,
+        fill: Paint::solid(Color::BLACK),
+        underline: true,
+        strikethrough: true,
+        ..CharStyle::default()
+    };
+    // Wide spaces: the middle of a bar is clear of the letters.
+    let t = TextObject::point(Point::new(20.0, 60.0), "I        I", style);
+    let middles = crate::tests::bar_middles(&t);
+    assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+    let mut d = Document::new(200.0, 100.0);
+    let layer = d.layers[0].id;
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(layer), 0, n).unwrap();
+    for fonts in [PrintFonts::Outlines, PrintFonts::Subset, PrintFonts::Complete] {
+        let out = print(&[page(&d, None)], &[0], &fonts_job(fonts)).unwrap();
+        assert_eq!(text(&out).contains("> show"), fonts != PrintFonts::Outlines, "{fonts:?}: the letters show through the font");
+        // The artboard's corner is 36 pt into the sheet.
+        let img = render_region(&crate::import(&out.bytes).unwrap().document, Rect::new(36.0, 36.0, 236.0, 136.0), 4.0);
+        for p in &middles {
+            let got = img.over_white((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            let lightest = got.into_iter().max().unwrap();
+            assert!(lightest < 64, "{fonts:?}: a bar's middle is black: {got:?}");
+        }
+    }
+}
+
+/// `d` as the print plan lays it out for In-RIP Separations with the output settings `output`,
+/// written at `level` on a page of its artboard's size.
+fn in_rip(d: &Document, output: serde_json::Value, level: Level) -> EpsOutput {
+    let mut settings = serde_json::json!({"output": {"mode": "inRipSeparations"}});
+    for (key, value) in output.as_object().unwrap() {
+        settings["output"][key] = value.clone();
+    }
+    let settings = serde_json::from_value(settings).unwrap();
+    let plan = vectorcraft_pdf::plan(d, &vectorcraft_pdf::PrintOptions { settings, postscript: true, ..Default::default() }).unwrap();
+    let ink =
+        |i: &vectorcraft_pdf::PrintInk| DeviceInk { name: i.name.clone(), spot: i.spot, print: i.print, frequency: i.frequency, angle: i.angle };
+    let sheet = PrintPage {
+        size: (200.0, 100.0),
+        place: Affine::IDENTITY,
+        negative: plan.sheets[0].negative,
+        ..page(&plan.doc, plan.sheets[0].marks.as_ref())
+    };
+    let job = PrintJob { level, device_inks: plan.device_inks.iter().map(ink).collect(), ..PrintJob::default() };
+    print(&[sheet], &[0], &job).unwrap()
+}
+
+/// What `ps` writes between its only `true op` and the `false op` after it.
+fn overprinted(ps: &str) -> &str {
+    assert_eq!(ps.matches("true op\n").count(), 1, "{ps}");
+    ps.split_once("true op\n").and_then(|(_, rest)| rest.split_once("false op\n")).unwrap().0
+}
+
+/// Fill `fill` set to overprint, over a page of 100% cyan.
+fn over_cyan(fill: Paint) -> Document {
+    let mut art = overprinting(fill, Paint::None);
+    art.appearance.items.retain(|it| !matches!(it.paint(), Paint::None));
+    over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[art])
+}
+
+#[test]
+fn an_in_rip_page_asks_the_device_for_its_plates_and_screens() {
+    let d = over(Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), &[]);
+    let output = serde_json::json!({"inks": [{"name": "Magenta", "print": false}, {"name": "Ink", "frequency": 120.0, "angle": 30.0}]});
+    let out = in_rip(&d, output.clone(), Level::Three);
+    let ps = text(&out);
+    let request = "/PageSize [200 100]\n/Separations true /ProcessColorModel /DeviceCMYK\n/SeparationColorNames [(Ink) cvn]\n\
+                   /SeparationOrder [/Cyan\n/Yellow\n/Black\n(Ink) cvn]\n >> setpagedevice";
+    assert!(ps.contains(request), "{ps}");
+    assert!(ps.contains(&format!("<< /HalftoneType 5\n/Cyan << /HalftoneType 1 /Frequency 60 /Angle 15 /SpotFunction {SPOT_FUNCTION} >>\n")), "{ps}");
+    let spot = format!("(Ink) cvn << /HalftoneType 1 /Frequency 120 /Angle 30 /SpotFunction {SPOT_FUNCTION} /TransferFunction {{}} >>\n");
+    let default = format!("/Default << /HalftoneType 1 /Frequency 60 /Angle 45 /SpotFunction {SPOT_FUNCTION} /TransferFunction {{}} >>\n");
+    assert!(ps.contains(&spot) && ps.contains(&format!("{default}>> sethalftone\n")), "{ps}");
+    assert!(!ps.contains("%%PlateColor") && !ps.contains("setscreen"), "one composite page: {ps}");
+    let written = ["\n%%Page: ", "\nshowpage\n", "\n0.5 0 0 0 k\n"].map(|part| ps.matches(part).count());
+    assert_eq!(written, [1, 1, 1], "one page paints the art once: {ps}");
+    assert!(out.setting_notes.is_empty(), "{:?}", out.setting_notes);
+    // A Level 2 device can lack the list of the plates to make.
+    let notes = in_rip(&d, output, Level::Two).setting_notes;
+    assert!(notes.iter().any(|n| n.contains("might separate the inks set not to print")), "{notes:?}");
+    assert!(in_rip(&d, serde_json::json!({}), Level::Two).setting_notes.is_empty(), "every ink prints");
+    // A composite job asks for nothing.
+    let plain = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
+    assert!(!plain.contains("/Separations") && !plain.contains("sethalftone"), "{plain}");
+}
+
+#[test]
+fn a_spot_ink_named_all_has_a_name_of_its_own_in_an_in_rip_request() {
+    let mut d = Document::new(200.0, 100.0);
+    d.swatches.push(Swatch { name: "All".into(), paint: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), global: true, spot: true });
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("/SeparationColorNames [(All Spot) cvn]") && ps.contains("\n(All Spot) cvn << /HalftoneType 1"), "{ps}");
+}
+
+#[test]
+fn spot_inks_named_like_halftone_keys_keep_their_screens_on_an_in_rip_page() {
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let named = |name: &str| Swatch { name: name.into(), paint: paint.clone(), global: true, spot: true };
+    let fill = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some("Default".into()), tint: 1.0 };
+    let mut d = over(Some(fill), &[]);
+    d.swatches.clear();
+    d.swatches.extend(["Default", "HalftoneType", "HalftoneName", "HalftoneName Spot"].map(named));
+    let output = serde_json::json!({"inks": [{"name": "Default", "frequency": 120.0, "angle": 30.0}]});
+    let ps = text(&in_rip(&d, output, Level::Three));
+    let names = "/SeparationColorNames [(Default Spot) cvn\n(HalftoneType Spot) cvn\n(HalftoneName Spot 2) cvn\n(HalftoneName Spot) cvn]";
+    assert!(ps.contains(names), "{ps}");
+    let screens = [("Default Spot", 120, 30), ("HalftoneType Spot", 60, 45), ("HalftoneName Spot 2", 60, 45)];
+    for (name, frequency, angle) in screens {
+        assert!(ps.contains(&format!("\n({name}) cvn << /HalftoneType 1 /Frequency {frequency} /Angle {angle} ")), "{name}: {ps}");
+    }
+    assert!(ps.contains("[/Separation (Default Spot) cvn"), "the art is in the ink the request names: {ps}");
+    // A composite page has no halftone dictionary, so the ink keeps its name.
+    let plain = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
+    assert!(plain.contains("[/Separation (Default) cvn"), "{plain}");
+}
+
+#[test]
+fn a_canceled_in_rip_page_stops_between_the_plates_of_its_images() {
+    use std::{cell::RefCell, rc::Rc};
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let mut d = over(None, &[]);
+    for (key, amount) in [("first", 11), ("second", 97)] {
+        let plate = |name: &str, cmyk| InkPlate { name: name.into(), cmyk, data: vec![amount, 192] };
+        let plates = vec![plate("Cyan", [1.0, 0.0, 0.0, 0.0]), plate("Black", [0.0, 0.0, 0.0, 1.0])];
+        d.images.insert(key.into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
+        let im = ImageObject {
+            key: key.into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+    }
+    let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+    let job = PrintJob { device_inks: vec![black], ..PrintJob::default() };
+    let (token, steps) = (CancelToken::new(), Rc::new(RefCell::new(Vec::new())));
+    let sink: ProgressSink = {
+        let (token, steps) = (token.clone(), steps.clone());
+        Rc::new(move |_, _, what| {
+            steps.borrow_mut().push(what.to_string());
+            token.cancel();
+        })
+    };
+    let out = scope(&token, Some(sink), || print(&[page(&d, None)], &[0], &job));
+    assert!(out.is_err(), "a canceled job writes no file");
+    assert_eq!(*steps.borrow(), ["Reading image plates"], "no plate is read after the first");
+}
+
+#[test]
+fn an_in_rip_negative_inverts_every_ink() {
+    let ps = text(&in_rip(&over(None, &[]), serde_json::json!({"image": "negative"}), Level::Three));
+    let paper = "{1 exch sub} settransfer [/Separation /All /DeviceCMYK {dup dup dup}] setcolorspace 0 setcolor\n0 0 200 100 rectfill\n";
+    assert!(ps.contains(paper), "{ps}");
+    // Cyan, Magenta, Yellow, Black, Ink and the default screen.
+    assert_eq!(ps.matches("/TransferFunction {1 exch sub} >>").count(), 6, "{ps}");
+    assert!(!ps.contains("settransfer 1 g"), "{ps}");
+}
+
+#[test]
+fn an_in_rip_page_writes_process_colors_in_cmyk_and_keeps_spot_inks() {
+    let fill = |x: f64, paint: Paint| {
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.5), swatch: Some("Ink".into()), tint: 0.5 };
+    let d = over(None, &[fill(10.0, Paint::solid(Color::Gray { k: 0.25 })), fill(40.0, spot)]);
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("\n0 0 0 0.25 k\n") && ps.contains("\nVCsp0 setcolorspace 0.5 setcolor\n"), "{ps}");
+    // As process, the spot ink prints its tint of black and has no plate.
+    let ps = text(&in_rip(&d, serde_json::json!({"spotsToProcess": true}), Level::Three));
+    assert!(ps.contains("\n0 0 0 0.5 k\n") && !ps.contains("VCsp0"), "{ps}");
+    assert!(ps.contains("/SeparationColorNames []"), "{ps}");
+    // Marks in gray go to the Black plate too.
+    let marks = fill(70.0, Paint::solid(Color::Gray { k: 0.75 }));
+    let job = PrintJob {
+        device_inks: vec![DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 }],
+        ..PrintJob::default()
+    };
+    let ps = text(&print(&[page(&over(None, &[]), Some(&marks))], &[0], &job).unwrap());
+    assert!(ps.contains("\n0 0 0 0.75 k\n"), "{ps}");
+}
+
+#[test]
+fn overprinting_process_art_on_an_in_rip_page_paints_only_its_inks() {
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    for (level, space) in [(Level::Three, "/VCdn0 [/DeviceN [/Black ] /DeviceCMYK"), (Level::Two, "/VCdn0 [/Separation /Black /DeviceCMYK")] {
+        let ps = text(&in_rip(&over_cyan(black.clone()), serde_json::json!({}), level));
+        assert!(ps.contains(space), "{ps}");
+        let art = overprinted(&ps);
+        assert!(art.starts_with("VCdn0 setcolorspace 1 setcolor\n") && !art.contains(" k\n"), "{art}");
+        assert!(ps.contains("\n1 0 0 0 k\n"), "art that knocks out stays in DeviceCMYK: {ps}");
+    }
+    // Two inks at Level 2: one drawing in each.
+    let ps = text(&in_rip(&over_cyan(Paint::solid(Color::cmyk(0.0, 0.5, 0.25, 0.0))), serde_json::json!({}), Level::Two));
+    let art = overprinted(&ps);
+    assert!(art.contains("VCdn0 setcolorspace 0.5 setcolor\n") && art.contains("VCdn1 setcolorspace 0.25 setcolor\n"), "{art}");
+    // White knocks out with Discard White Overprint, on by default. Without it, white puts no ink down.
+    let mut white = over_cyan(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    let ps = text(&in_rip(&white, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("\n0 0 0 0 k\n") && !ps.contains("true op"), "{ps}");
+    white.setup.discard_white_overprint = false;
+    let ps = text(&in_rip(&white, serde_json::json!({}), Level::Three));
+    assert_eq!(overprinted(&ps), "", "{ps}");
+    assert!(!ps.contains("\n0 0 0 0 k\n"), "{ps}");
+    // Overprint Black marks black fills in the printed copy.
+    let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), Appearance::basic(black, Paint::None, 0.0));
+    let d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[art]);
+    assert!(!text(&in_rip(&d, serde_json::json!({}), Level::Three)).contains("true op"));
+    let ps = text(&in_rip(&d, serde_json::json!({"overprintBlack": true}), Level::Three));
+    assert!(overprinted(&ps).starts_with("VCdn0 setcolorspace 1 setcolor\n"), "{ps}");
+}
+
+#[test]
+fn an_overprinting_gradient_on_an_in_rip_page_paints_each_of_its_inks_alone() {
+    let across = GradientGeom { start: Point::new(30.0, 50.0), end: Point::new(170.0, 50.0), aspect: 1.0, focal: None };
+    let stops = [(0.0, Color::cmyk(0.6, 0.3, 0.0, 0.0)), (1.0, Color::cmyk(0.0, 0.3, 0.0, 0.0))];
+    let ps = text(&in_rip(&over_cyan(gradient(GradientKind::Linear, &stops, across, GradientSpread::Pad)), serde_json::json!({}), Level::Three));
+    let art = overprinted(&ps);
+    assert_eq!(art.matches("shfill").count(), 2, "Cyan and Magenta: {art}");
+    assert!(art.contains("VCdn0") && art.contains("VCdn1") && !art.contains("/DeviceCMYK"), "{art}");
+    assert!(ps.contains("/VCdn0 [/Separation /Cyan ") && ps.contains("/VCdn1 [/Separation /Magenta "), "{ps}");
+    // A gradient of white puts no ink down.
+    let white = [(0.0, Color::cmyk(0.0, 0.0, 0.0, 0.0)), (1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))];
+    let ps = text(&in_rip(&over_cyan(gradient(GradientKind::Linear, &white, across, GradientSpread::Pad)), serde_json::json!({}), Level::Three));
+    assert!(!overprinted(&ps).contains("shfill"), "{ps}");
+    // Cyan to a spot ink: in the process ink, then in the spot ink, not in the DeviceN space of both.
+    let spot = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 1.0)) };
+    let mut mixed = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::cmyk(0.6, 0.0, 0.0, 0.0)), spot]));
+    mixed.geom = Some(across);
+    let ps = text(&in_rip(&over_cyan(Paint::Gradient(Box::new(mixed))), serde_json::json!({}), Level::Three));
+    let art = overprinted(&ps);
+    assert!(ps.contains("/VCdn0 [/DeviceN ") && ps.contains("/VCdn1 [/Separation /Cyan "), "{ps}");
+    assert_eq!(art.matches("shfill").count(), 2, "{art}");
+    assert!(art.contains("VCdn1") && art.contains("VCsp0") && !art.contains("VCdn0"), "{art}");
+}
+
+/// The samples of the one image of `out`, a page written at Level 3, as CMYK pixels.
+fn cmyk_pixels(out: &EpsOutput) -> Vec<[u8; 4]> {
+    let ps = text(out);
+    assert!(ps.contains("/DeviceCMYK setcolorspace"), "{ps}");
+    let samples = ps::inflate(&crate::tests::image_data(&ps), 1 << 28).unwrap();
+    let (pixels, rest) = samples.as_chunks::<4>();
+    assert!(!pixels.is_empty() && rest.is_empty());
+    pixels.to_vec()
+}
+
+#[test]
+fn a_black_contour_gradient_on_an_in_rip_page_is_an_image_in_black_ink() {
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.0, 1.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))];
+    let mut art = overprinting(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops)))), Paint::None);
+    art.appearance.items.retain_mut(|it| {
+        *it.overprint_mut() = false;
+        !matches!(it.paint(), Paint::None)
+    });
+    let pixels = cmyk_pixels(&in_rip(&over(None, &[art]), serde_json::json!({}), Level::Three));
+    // The samples of clear pixels are the key color of the mask.
+    let drawn: Vec<_> = pixels.into_iter().filter(|p| *p != [255, 0, 255, 0]).collect();
+    assert!(drawn.iter().any(|p| p[3] > 200) && drawn.iter().any(|p| p[3] < 55), "{} pixels", drawn.len());
+    for p in &drawn {
+        assert_eq!(p[..3], [0, 0, 0]);
+    }
+}
+
+/// Every ink of the image of a contour gradient between two spot inks, black included, is that of
+/// the two printed over each other; the inks mix evenly once both print in process colors.
+#[test]
+fn a_contour_gradient_between_two_spot_inks_on_an_in_rip_page_prints_them_over_each_other() {
+    let (ochre, moss) = ([0.0, 0.2, 0.8, 0.8], [1.0, 0.0, 1.0, 1.0]);
+    let color = |[c, m, y, k]: [f32; 4]| Color::cmyk(c, m, y, k);
+    let stop = |offset, name: &str, ink| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color(ink)) };
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Contour, vec![stop(0.0, "Ochre", ochre), stop(1.0, "Moss", moss)]));
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let art = Node::path(NodeId(0), rect, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+    let mut d = over(None, &[art]);
+    d.raster_effects_ppi = 144.0;
+    for (name, ink) in [("Ochre", ochre), ("Moss", moss)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color(ink)), global: true, spot: true });
+    }
+    for (mode, to_process) in
+        [(vectorcraft_doc::ColorMode::Cmyk, false), (vectorcraft_doc::ColorMode::Rgb, false), (vectorcraft_doc::ColorMode::Cmyk, true)]
+    {
+        d.color_mode = mode;
+        let pixels = cmyk_pixels(&in_rip(&d, serde_json::json!({"spotsToProcess": to_process}), Level::Three));
+        assert!(pixels.iter().any(|p| (100..=155).contains(&p[0])), "samples halfway between the inks");
+        for p in pixels {
+            // Only the second ink has cyan, all of it: its amount is the mix position.
+            let v = f32::from(p[0]) / 255.0;
+            let want = [0, 1, 2, 3].map(|i| {
+                let (a, b) = (ochre[i] * (1.0 - v), moss[i] * v);
+                let amount = if to_process { a + b } else { 1.0 - (1.0 - a) * (1.0 - b) };
+                (amount * 255.0).round() as u8
+            });
+            assert!(p.iter().zip(&want).all(|(p, w)| p.abs_diff(*w) <= 4), "{mode:?}, to process {to_process}: {p:?}, not {want:?}");
+        }
+    }
+}
+
+#[test]
+fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let black = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64, 192] };
+    let gold = InkPlate { name: "Gold".into(), cmyk: [0.0, 0.2, 1.0, 0.0], data: vec![0, 255] };
+    let placed = |plates: Vec<InkPlate>| {
+        let mut d = over(None, &[]);
+        d.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
+        let im = ImageObject {
+            key: "dcs".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        d
+    };
+    let written = |plates: Vec<InkPlate>| {
+        let out = in_rip(&placed(plates), serde_json::json!({}), Level::Three);
+        (cmyk_pixels(&out), out.warnings.iter().any(|w| w.contains("spot plates of placed DCS files")))
+    };
+    assert_eq!(written(vec![black.clone()]), (vec![[0, 0, 0, 64], [0, 0, 0, 192]], false));
+    // A spot plate prints in process colors over them, with a warning.
+    assert_eq!(written(vec![black.clone(), gold]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], true));
+    // One with a swatch prints in the color the document's conversion gives the swatch.
+    let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
+    let mut d = placed(vec![black, ink]);
+    let cyan = |n: &mut Node| n.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(cyan, None));
+    let device = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+    let out = print(&[page(&d, None)], &[0], &PrintJob { device_inks: vec![device], ..PrintJob::default() }).unwrap();
+    assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 64], [255, 0, 0, 192]]);
+}
+
+/// Without Preserve CMYK Numbers the image is separated again into the inks of a fill of its color.
+#[test]
+fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let ink = [200u8, 30, 90, 40];
+    let color = ink.map(|v| f32::from(v) / 255.0);
+    let fill = Appearance::basic(Paint::solid(Color::cmyk(color[0], color[1], color[2], color[3])), Paint::None, 0.0);
+    let mut d = over(None, &[Node::path(NodeId(0), shapes::rectangle(Rect::new(100.0, 10.0, 120.0, 20.0)), fill)]);
+    let fill = d.layers[0].children().unwrap()[0].id;
+    let samples = [ink, [0, 0, 0, 255]].concat();
+    d.images.insert("photo".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, samples).unwrap()).unwrap());
+    let im = ImageObject {
+        key: "photo".into(),
+        width: 2,
+        height: 1,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+
+    let written = |preserve: bool| {
+        let color = serde_json::json!({"profile": vectorcraft_color::cms::GENERIC_CMYK, "preserveNumbers": preserve});
+        let settings: vectorcraft_pdf::PrintSettings =
+            serde_json::from_value(serde_json::json!({"color": color, "output": {"mode": "inRipSeparations"}})).unwrap();
+        let options = vectorcraft_pdf::PrintOptions { settings: settings.clone(), postscript: true, ..Default::default() };
+        let plan = vectorcraft_pdf::plan(&d, &options).unwrap();
+        let Some(Color::Cmyk { c, m, y, k }) = plan.doc.node(fill).unwrap().appearance.fill_paint().color() else { panic!("a CMYK fill") };
+        let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+        let job = PrintJob { device_inks: vec![black], separate_cmyk_images: !preserve, ..PrintJob::default() };
+        let out = vectorcraft_pdf::in_separation_spaces(&plan.doc, &settings, || print(&[page(&plan.doc, None)], &[0], &job)).unwrap();
+        (cmyk_pixels(&out), [c, m, y, k].map(|v| (v * 255.0).round() as u8))
+    };
+    assert_eq!(written(true), (vec![ink, [0, 0, 0, 255]], ink));
+    let (pixels, fill) = written(false);
+    assert_ne!(fill, ink, "the fill is separated again");
+    assert_eq!((pixels.len(), pixels[0].len()), (2, 4));
+    // The image is converted through a table.
+    assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
+}
+
+#[test]
+fn a_registration_gradient_stop_on_an_in_rip_page_prints_on_every_plate() {
+    let registration = GradientStop {
+        swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()),
+        tint: 0.5,
+        ..GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.0, 1.0))
+    };
+    let stops = vec![registration, GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(GradientGeom { start: Point::new(30.0, 50.0), end: Point::new(170.0, 50.0), aspect: 1.0, focal: None });
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let art = Node::path(NodeId(0), rect, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+    let mut d = over(None, &[art]);
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ]") && ps.contains("0.5 0.5 0.5 0.5 0.5"), "{ps}");
+    // A spot ink named like a process ink has no plate of its own: the four process plates.
+    d.swatches.retain(|s| s.name != "Cyan");
+    d.swatches.iter_mut().find(|s| s.name == "Ink").unwrap().name = "Cyan".into();
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(!ps.contains("/DeviceN") && ps.contains("0.5 0.5 0.5 0.5"), "{ps}");
+}
+
+#[test]
+fn brush_art_on_an_in_rip_page_is_converted_from_the_paint_the_stroke_was_given() {
+    let mut d = over(None, &[]);
+    let brush = vectorcraft_brush::find(&d, "3 pt. Round").unwrap();
+    let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(magenta), 1.0);
+    let stroke = look.stroke_mut().unwrap();
+    stroke.brush = Some(brush.name.clone());
+    stroke.plate_source = Some(Box::new(Paint::solid(cyan)));
+    vectorcraft_brush::store(&mut d, &[brush]);
+    let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+    d.insert(d.default_layer(), 0, line).unwrap();
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+    let black = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
+    let job = PrintJob { device_inks: vec![black], ..PrintJob::default() };
+    let ps = text(&print(&[page(&d, None)], &[0], &job).unwrap());
+    assert!(ps.contains("\n1 0 0 0 k\n") && !ps.contains("0 1 0 0 k"), "{ps}");
+}
+
+#[test]
+fn an_overprinting_brushed_stroke_on_an_in_rip_page_overprints_with_its_art() {
+    let brushed = |color: Color| {
+        let mut d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[]);
+        let brush = vectorcraft_brush::find(&d, "3 pt. Round").unwrap();
+        let mut look = Appearance::basic(Paint::None, Paint::solid(color), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some(brush.name.clone());
+        stroke.overprint = true;
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        d.insert(d.default_layer(), usize::MAX, line).unwrap();
+        text(&in_rip(&d, serde_json::json!({}), Level::Three))
+    };
+    let ps = brushed(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    assert!(ps.contains("true op\nVCdn0 setcolorspace 1 setcolor\n") && !ps.contains("\n0 0 0 1 k\n"), "{ps}");
+    // White art knocks out with Discard White Overprint, on by default.
+    let ps = brushed(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    assert!(ps.contains("\n0 0 0 0 k\n") && !ps.contains("true op"), "{ps}");
+}
+
+#[test]
+fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discard_white_overprint() {
+    let square = |size: f64, color: Color| {
+        let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        std::sync::Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+    };
+    let tile = vec![square(10.0, Color::cmyk(0.0, 1.0, 0.0, 0.0)), square(4.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))];
+    let mut d = over_cyan(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Dots", tile));
+    let magenta = "VCdn0 setcolorspace 1 setcolor\n";
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains(magenta) && ps.contains("false op\n0 0 0 0 k\n"), "{ps}");
+    // Each fill with its color and whether it overprints. `q` and `Q`, around each tile, save and
+    // restore both.
+    let (mut state, mut saved, mut fills) = (("", false), vec![], vec![]);
+    for line in ps.lines() {
+        match line {
+            "q" => saved.push(state),
+            "Q" => state = saved.pop().unwrap(),
+            "true op" => state.1 = true,
+            "false op" => state.1 = false,
+            "f" => fills.push(state),
+            l if l.ends_with(" k") || l.ends_with(" setcolor") => state.0 = l,
+            _ => {}
+        }
+    }
+    // The page's cyan, then the two squares of each tile: overprinting is on again for the next one.
+    assert_eq!(fills.first(), Some(&("1 0 0 0 k", false)), "{ps}");
+    let tiles = &fills[1..];
+    assert!(tiles.len() > 2 && tiles.chunks(2).all(|t| t == [(magenta.trim_end(), true), ("0 0 0 0 k", false)]), "{fills:?}");
+    d.setup.discard_white_overprint = false;
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");
 }
 
 /// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,

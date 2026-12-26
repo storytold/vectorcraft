@@ -705,6 +705,7 @@ proptest! {
 // ---- Date ----
 
 proptest! {
+    // test-lint: allow only-weak a fuzz test: any text gives a date or an invalid one, and the script never fails
     #[test]
     fn arbitrary_date_strings_never_panic(text in "[0-9TZ:.+ ,()a-zA-Z-]{0,32}") {
         let mut realm = Realm::new();
