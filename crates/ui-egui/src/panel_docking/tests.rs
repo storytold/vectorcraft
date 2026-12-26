@@ -2342,7 +2342,7 @@ fn a_float_of_a_workspace_keeps_its_saved_height() {
     let start = floating_size("imageTrace").y;
     let mut h = tall_trace_harness();
     h.app.run("window.panel.float", json!({"panel": "imageTrace", "x": 200, "y": 100, "width": 260, "height": start})).unwrap();
-    h.app.run("window.workspace.new", json!({"name": "Tracing"})).unwrap();
+    h.app.run("window.workspace.new", json!({"name": "My Traces"})).unwrap();
     let saved = float_rect(&h, "imageTrace");
     share_a_window_with_stroke(&mut h);
     h.app.run("window.panel.float", json!({"panel": "imageTrace"})).unwrap();
