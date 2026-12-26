@@ -749,6 +749,183 @@ fn a_save_for_an_older_version_keeps_the_template_sublayers_of_placed_files() {
     assert_eq!(older(&mut s), [1; 3], "the art, symbol and pattern of the file found again");
 }
 
+/// The warnings of output that shows one or two placed documents, or one linked image, by their
+/// previews.
+const PLACED_AS_PREVIEW: &str =
+    "1 placed document output as its preview: its file can't be found, or changed since it was read (relink or update it)";
+const TWO_PLACED_AS_PREVIEWS: &str =
+    "2 placed documents output as their previews: their files can't be found, or changed since they were read (relink or update them)";
+const IMAGE_AS_PREVIEW: &str = "1 linked image output as its preview: its source is missing, unreadable, or has changed (relink or update it)";
+
+/// A reopened document in `dir` that places two files and links an image, without the files `lost`
+/// of `one.vectorcraft`, `two.vectorcraft` and `photo.png`.
+fn reopened_without(dir: &Folder, lost: &[&str]) -> Session {
+    let mut s = session();
+    for name in ["one.vectorcraft", "two.vectorcraft"] {
+        let card = dir.file(name);
+        star_source(&card, &card);
+        place(&mut s, &card);
+    }
+    let photo = dir.file("photo.png");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    crate::tests_links::place(&mut s, &photo);
+    let parent = dir.file("parent.vectorcraft");
+    save(&mut s, &parent);
+    for name in lost {
+        std::fs::remove_file(dir.file(name)).unwrap();
+    }
+    open(&mut s, &parent);
+    s
+}
+
+/// A native save says how many placed documents the file holds only as their previews: for a version
+/// without placed documents and with Include Linked Files, which names linked images too. Without
+/// Include Linked Files a linked image keeps its link and preview whether or not its file is found.
+#[test]
+fn a_native_save_warns_of_placed_documents_it_holds_only_as_previews() {
+    const ONE: &str = "one.vectorcraft";
+    const TWO: &str = "two.vectorcraft";
+    const PHOTO: &str = "photo.png";
+    let older = vectorcraft_format::PLACED_SINCE - 1;
+    let newest = vectorcraft_format::LIVE_STAR_SINCE;
+    let cases = [
+        (vec![], json!([]), json!([])),
+        (vec![ONE], json!([PLACED_AS_PREVIEW]), json!([PLACED_AS_PREVIEW])),
+        (vec![ONE, TWO], json!([TWO_PLACED_AS_PREVIEWS]), json!([TWO_PLACED_AS_PREVIEWS])),
+        (vec![PHOTO], json!([]), json!([IMAGE_AS_PREVIEW])),
+        (vec![ONE, PHOTO], json!([PLACED_AS_PREVIEW]), json!([IMAGE_AS_PREVIEW, PLACED_AS_PREVIEW])),
+    ];
+    for (i, (lost, linked_only, included)) in cases.into_iter().enumerate() {
+        let dir = Folder::new(&format!("placed-save-warns-{i}"));
+        let mut s = reopened_without(&dir, &lost);
+        for (version, include_linked, want) in
+            [(older, false, &linked_only), (older, true, &included), (newest, true, &included), (newest, false, &json!([]))]
+        {
+            let p = json!({"format": "vectorcraft", "version": version, "includeLinked": include_linked});
+            let out = s.execute("document.serialize", &p).unwrap();
+            assert_eq!(&out["warnings"], want, "without {lost:?}, {p}");
+        }
+    }
+}
+
+/// The other ways to a native file give the warning too: a save written to a path as it is encoded
+/// and a template. The open document keeps its placed object.
+#[test]
+fn native_saves_to_a_path_and_templates_warn_of_placed_documents_saved_as_previews() {
+    let dir = Folder::new("placed-save-path-warns");
+    let mut s = reopened_without(&dir, &["one.vectorcraft"]);
+    for (command, file) in [("file.saveCopy", "copy.vectorcraft"), ("file.saveAsTemplate", "a.vctemplate"), ("document.save", "own.vectorcraft")] {
+        let p = json!({"path": dir.file(file), "version": vectorcraft_format::PLACED_SINCE - 1});
+        let r = s.execute(command, &p).unwrap();
+        assert_eq!(r["warnings"], json!([PLACED_AS_PREVIEW]), "{command}");
+        assert!(s.doc().unwrap().doc.has_placed(), "{command}");
+    }
+}
+
+/// Two artboards place copies of one file. When one copy is gone, the whole document's file gets the
+/// art from the other, and the separate file of the artboard without it holds the preview: the save
+/// names that artboard.
+#[test]
+fn a_save_of_separate_artboards_warns_of_a_placed_document_missing_on_one() {
+    let dir = Folder::new("placed-save-artboards");
+    let (first, second, parent) = (dir.file("first.vectorcraft"), dir.file("second.vectorcraft"), dir.file("parent.vectorcraft"));
+    star_source(&first, "placed-save-artboards");
+    write(&second, &std::fs::read(&first).unwrap());
+    let mut s = session();
+    let on_first = place(&mut s, &first);
+    let r = s.execute("file.place", &json!({"path": second, "at": [600, 100]})).unwrap();
+    let on_second = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(placed(&s, on_first).key, placed(&s, on_second).key);
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 200, "height": 200})).unwrap();
+    save(&mut s, &parent);
+    std::fs::remove_file(&first).unwrap();
+    open(&mut s, &parent);
+    let artboards = &s.doc().unwrap().doc.artboards;
+    assert_eq!(artboards.len(), 2);
+    let [on_first, on_second] = [0, 1].map(|b| format!("the file of artboard {} “{}”: {PLACED_AS_PREVIEW}", b + 1, artboards[b].name));
+    let mut warnings = |separate: bool| {
+        let p = json!({"version": vectorcraft_format::PLACED_SINCE - 1, "separateArtboards": separate});
+        s.execute("file.saveCopy", &p).unwrap()["warnings"].clone()
+    };
+    assert_eq!(warnings(false), json!([]), "the other copy gives the art");
+    assert_eq!(warnings(true), json!([on_first]));
+    std::fs::remove_file(&second).unwrap();
+    assert_eq!(warnings(true), json!([PLACED_AS_PREVIEW, on_first, on_second]));
+}
+
+/// A placed file found again whose own linked image is missing: a save for an older version keeps that
+/// link with its preview, and with Include Linked Files says that the image's file isn't there.
+#[test]
+fn a_native_save_warns_of_images_missing_in_a_placed_file_only_with_include_linked_files() {
+    let dir = Folder::new("placed-save-nested-image");
+    let (photo, card, parent) = (dir.file("photo.png"), dir.file("card.vectorcraft"), dir.file("parent.vectorcraft"));
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut inner = session();
+    crate::tests_links::place(&mut inner, &photo);
+    save(&mut inner, &card);
+    let mut s = session();
+    place(&mut s, &card);
+    save(&mut s, &parent);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &parent);
+    for (include_linked, want) in [(false, json!([])), (true, json!([IMAGE_AS_PREVIEW]))] {
+        let p = json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1, "includeLinked": include_linked});
+        assert_eq!(s.execute("document.serialize", &p).unwrap()["warnings"], want, "{p}");
+    }
+}
+
+/// A `.ai` file warns once of a placed document whose file is missing when its pages or its editing
+/// copy show the preview, and with Include Linked Files also when it holds only the native document.
+#[test]
+fn an_ai_file_warns_once_of_a_placed_document_whose_file_is_missing() {
+    let dir = Folder::new("placed-ai-warns-once");
+    let mut s = reopened_without(&dir, &["one.vectorcraft"]);
+    for (pdf_compatible, editing_data, include_linked, want) in [
+        (true, true, true, 1),
+        (true, false, true, 1),
+        (true, false, false, 1),
+        (false, true, true, 1),
+        (false, true, false, 1),
+        (false, false, true, 1),
+        (false, false, false, 0),
+    ] {
+        let p = json!({"format": "ai", "pdfCompatible": pdf_compatible, "editingData": editing_data, "includeLinked": include_linked});
+        let out = s.execute("document.serialize", &p).unwrap();
+        let warned = out["warnings"].as_array().unwrap().iter().filter(|w| **w == PLACED_AS_PREVIEW).count();
+        assert_eq!(warned, want, "{p}: {}", out["warnings"]);
+    }
+}
+
+/// A `.ai` file warns once for each placed document with a missing linked image.
+#[test]
+fn an_ai_file_warns_for_each_placed_document_with_a_missing_linked_image() {
+    let dir = Folder::new("placed-ai-two-missing-images");
+    let wide = dir.file("missing-ai-wide.png");
+    let tall = dir.file("missing-ai-tall.png");
+    let parent = dir.file("missing-ai-image-parent.vectorcraft");
+    let mut s = session();
+    for (photo, name, width, height, color) in
+        [(&wide, "missing-ai-wide.vectorcraft", 600, 300, RED), (&tall, "missing-ai-tall.vectorcraft", 300, 700, BLUE)]
+    {
+        let card = dir.file(name);
+        write(photo, &crate::tests_links::png(width, height, color));
+        let mut inner = session();
+        crate::tests_links::place(&mut inner, photo);
+        save(&mut inner, &card);
+        place(&mut s, &card);
+    }
+    save(&mut s, &parent);
+    std::fs::remove_file(&wide).unwrap();
+    std::fs::remove_file(&tall).unwrap();
+    open(&mut s, &parent);
+    for pdf_compatible in [false, true] {
+        let p = json!({"format": "ai", "pdfCompatible": pdf_compatible, "editingData": false, "includeLinked": true});
+        let out = s.execute("document.serialize", &p).unwrap();
+        let warned = out["warnings"].as_array().unwrap().iter().filter(|w| **w == IMAGE_AS_PREVIEW).count();
+        assert_eq!(warned, 2, "{p}: {}", out["warnings"]);
+    }
+}
+
 /// Output warns about a missing file that a placed file links in an ordinary sublayer of a group with
 /// a fill, and not about one linked in a template sublayer there, which it does not draw.
 #[test]
