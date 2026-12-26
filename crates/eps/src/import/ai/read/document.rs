@@ -2063,6 +2063,7 @@ impl<'a> Reader<'a> {
         self.paint_symbol_frames();
         self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
+        self.settle_waiting_groups();
         self.finish_perspective();
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {

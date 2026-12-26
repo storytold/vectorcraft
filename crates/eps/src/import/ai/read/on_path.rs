@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::objects_on_path::{Member, ObjectsOnPath, attachable_path};
 
 use super::containers::has_text_slot;
-use super::{Affine, Document, NodeId, NodeKind, Obj, Point, Reader, V};
+use super::{Affine, Document, Node, NodeId, NodeKind, Obj, Point, Reader, V};
 
 /// The constraint name of an Objects on Path record.
 pub(crate) const NAME: &str = "Adobe Align On Path"; // brand-ok: the record's name in the files
@@ -53,6 +53,23 @@ pub(super) struct OnPath {
     /// The objects with each `Persistent ID`.
     ids: HashMap<String, Vec<NodeId>>,
     tags: HashMap<NodeId, Tag>,
+}
+
+impl OnPath {
+    /// Whether a record may name `group`, going by its objects alone: one is the path, and another has
+    /// its place along it and its angle. [`apply`] matches the records once the whole file is read, and
+    /// only with groups. By then an object that no record can name, the commented copy of a text object,
+    /// may have gone.
+    pub(super) fn may_be_group(&self, group: &Node) -> bool {
+        let NodeKind::Group { children, clip: false } = &group.kind else { return false };
+        children.iter().any(|c| self.tags.get(&c.id).is_some_and(|tag| tag.key_path)) && children.iter().any(|c| self.may_be_member(c.id))
+    }
+
+    /// Whether a record may name object `id` as one along the path of an Objects on Path group: it has
+    /// its place there and its angle.
+    pub(super) fn may_be_member(&self, id: NodeId) -> bool {
+        self.tags.get(&id).is_some_and(|tag| tag.order.is_some() && tag.angle.is_some())
+    }
 }
 
 /// The first number of entry `key`.

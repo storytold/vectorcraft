@@ -1863,8 +1863,9 @@ impl<'a> Reader<'a> {
     /// The opacity mask of a layer of `children`, clipped or not (`clip`), whose art is one group that
     /// VectorCraft marked as all of it ([`LayerMark::Art`]): the group's objects take its place, and the
     /// layer clips as the group did. `None`, leaving the group as it is, when the layer holds more than
-    /// the group, when the group has settings of its own besides the mask or the file refers to it, and
-    /// when something in it wasn't read, which the group is known by.
+    /// the group, when the group has settings of its own besides the mask or the file refers to it, when
+    /// something in it wasn't read, which the group is known by, and while it may be an Objects on Path
+    /// group ([`Self::waits_for_records`]).
     fn layer_mask(&mut self, children: &mut Vec<Arc<Node>>, clip: &mut bool) -> Option<Box<vectorcraft_doc::OpacityMask>> {
         let [group] = children.as_slice() else { return None };
         if *clip
@@ -1874,21 +1875,43 @@ impl<'a> Reader<'a> {
             || (self.hidden_ids.contains(&group.id) && !self.in_mask())
             || self.type_clips.contains_key(&group.id)
             || self.unread.any_in(group)
+            || self.waits_for_records(group, LayerMark::Art)
         {
             return None;
         }
-        let group = Arc::unwrap_or_clone(children.pop()?);
-        let mask = group.extras().mask.clone();
-        if let NodeKind::Group { children: members, clip: clips } = group.kind {
-            (*children, *clip) = (members, clips);
+        take_masked_art(children, clip)
+    }
+
+    /// Whether `group`, which `mark` says stands for a layer's art or for a sublayer, may be an Objects
+    /// on Path group ([`super::on_path::OnPath::may_be_group`]) or an object along the path of one, which
+    /// can't be a layer. Such a group stays a group until the whole file is read
+    /// ([`Self::settle_waiting_groups`]). No record names the art of an opacity mask, a symbol or a
+    /// pattern.
+    fn waits_for_records(&mut self, group: &Node, mark: LayerMark) -> bool {
+        let tagged = self.on_path.may_be_group(group) || self.on_path.may_be_member(group.id);
+        let waits = tagged && self.symbol.is_none() && self.pattern.is_none() && !self.in_mask();
+        if waits {
+            self.waiting_groups.insert(group.id, mark);
         }
-        mask
+        waits
+    }
+
+    /// The groups that waited for the Objects on Path records ([`Self::waits_for_records`]) and that
+    /// none of them made an Objects on Path group, or an object of one, give their layer its mask and art,
+    /// or become sublayers.
+    pub(super) fn settle_waiting_groups(&mut self) {
+        if self.waiting_groups.is_empty() {
+            return;
+        }
+        for layer in &mut self.doc.layers {
+            settle_waiting_in(layer, &self.waiting_groups, false);
+        }
     }
 
     /// Make the groups that stand for sublayers ([`LayerMark::Sublayer`]) sublayers, among `members` and
     /// in the groups and layers there. A color that isn't one of the presets is the first one. A group
     /// that clips by its type, and one that something in it wasn't read, which is known by the group,
-    /// stay groups.
+    /// stay groups, and one that may be an Objects on Path group waits ([`Self::waits_for_records`]).
     fn sublayers(&mut self, members: &mut [Arc<Node>]) {
         for member in members {
             if !matches!(member.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
@@ -1896,18 +1919,11 @@ impl<'a> Reader<'a> {
             }
             let n = Arc::make_mut(member);
             self.sublayers(n.children_mut().map(Vec::as_mut_slice).unwrap_or_default());
-            let Some(LayerMark::Sublayer((color, template, printable, preview, dim))) = self.layer_marks.remove(&n.id) else { continue };
-            if self.type_clips.contains_key(&n.id) || self.unread.any_in(n) {
+            let Some(LayerMark::Sublayer(settings)) = self.layer_marks.remove(&n.id) else { continue };
+            if self.type_clips.contains_key(&n.id) || self.unread.any_in(n) || self.waits_for_records(n, LayerMark::Sublayer(settings)) {
                 continue;
             }
-            let NodeKind::Group { children, clip } = &mut n.kind else { continue };
-            let (children, clip) = (std::mem::take(children), *clip);
-            let color = match color {
-                LayerColor::Preset(i) if usize::from(i) >= vectorcraft_doc::LAYER_COLORS.len() => LayerColor::Preset(0),
-                color => color,
-            };
-            n.kind = NodeKind::Layer { color, template, printable, children, clip, preview, dim_images: dim.map(|d| d.min(100)) };
-            n.name.get_or_insert_with(|| "Layer".into());
+            make_sublayer(n, settings);
         }
     }
 
@@ -3639,6 +3655,60 @@ fn only_masked(group: &Node) -> bool {
         && group.appearance.items.is_empty()
         && group.appearance.effects.is_empty()
         && extras == vectorcraft_doc::NodeExtras::default()
+}
+
+/// Put the objects of the one group in `children` in its place, the layer they are in clipping (`clip`)
+/// as the group did. Returns the group's opacity mask.
+fn take_masked_art(children: &mut Vec<Arc<Node>>, clip: &mut bool) -> Option<Box<vectorcraft_doc::OpacityMask>> {
+    let group = Arc::unwrap_or_clone(children.pop()?);
+    let mask = group.extras().mask.clone();
+    if let NodeKind::Group { children: members, clip: clips } = group.kind {
+        (*children, *clip) = (members, clips);
+    }
+    mask
+}
+
+/// Make group `n` a sublayer with the settings of [`LayerMark::Sublayer`].
+fn make_sublayer(n: &mut Node, (color, template, printable, preview, dim): (LayerColor, bool, bool, bool, Option<u8>)) {
+    let NodeKind::Group { children, clip } = &mut n.kind else { return };
+    let (children, clip) = (std::mem::take(children), *clip);
+    let color = match color {
+        LayerColor::Preset(i) if usize::from(i) >= vectorcraft_doc::LAYER_COLORS.len() => LayerColor::Preset(0),
+        color => color,
+    };
+    n.kind = NodeKind::Layer { color, template, printable, children, clip, preview, dim_images: dim.map(|d| d.min(100)) };
+    n.name.get_or_insert_with(|| "Layer".into());
+}
+
+/// [`Reader::settle_waiting_groups`] for `member` and what is in it: the groups of `waiting`. With
+/// `on_path`, `member` is right in an Objects on Path group.
+fn settle_waiting_in(member: &mut Arc<Node>, waiting: &HashMap<NodeId, LayerMark>, on_path: bool) {
+    if !matches!(member.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return;
+    }
+    let n = Arc::make_mut(member);
+    let holds_path = n.extras().objects_on_path.is_some();
+    for child in n.children_mut().into_iter().flatten() {
+        settle_waiting_in(child, waiting, holds_path);
+    }
+    let mut mask = None;
+    if let NodeKind::Layer { children, clip, .. } = &mut n.kind
+        && let [group] = children.as_slice()
+        && !*clip
+        && matches!(waiting.get(&group.id), Some(LayerMark::Art))
+        && only_masked(group)
+    {
+        mask = take_masked_art(children, clip);
+    }
+    if mask.is_some() {
+        n.extras_mut().mask = mask;
+    }
+    if let Some(LayerMark::Sublayer(settings)) = waiting.get(&n.id)
+        && !holds_path
+        && !on_path
+    {
+        make_sublayer(n, *settings);
+    }
 }
 
 /// `kids` with the members of each plain group among them in the group's place, at any depth.
