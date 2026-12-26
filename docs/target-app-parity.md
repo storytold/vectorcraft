@@ -1301,7 +1301,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- script object model: members that report "not available yet", such as assigning some color classes to text, `loadAction`, and members of the page item, text and layer classes;
+- script object model: members that report "not available yet", such as assigning some color classes to a spot's `color`, `loadAction`, and members of the page item, text and layer classes;
 
 - AppleScript opens, saves, exports and closes documents and runs scripts, but it does not reach the art inside a document, and there is no VBScript host;
 

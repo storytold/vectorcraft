@@ -20,8 +20,8 @@
 //! any other paint gives white. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>),
 //! a `GradientColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/>) and a
 //! `PatternColor` (the `patterns` module) can be assigned to the `fillColor` and `strokeColor` of a
-//! path or of text, to a document's `defaultFillColor` and `defaultStrokeColor` and to a swatch's
-//! `color`.
+//! path, of text or of a character or paragraph style, to a document's `defaultFillColor` and
+//! `defaultStrokeColor` and to a swatch's `color`.
 
 use std::rc::Rc;
 
@@ -31,9 +31,9 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{Link, current, num, patterns, text};
 
-/// The classes whose objects [`assigned`] refuses as not available yet. The colors of paths, text
-/// and swatches and the default colors of a document take them before [`assigned`] runs; a spot's
-/// `color` and the colors of character and paragraph styles do not.
+/// The classes whose objects [`assigned`] refuses as not available yet. The colors of paths, text,
+/// character and paragraph styles and swatches and the default colors of a document take them
+/// before [`assigned`] runs; a spot's `color` does not.
 const LATER: &[&str] = &["GradientColor", "SpotColor", "PatternColor"];
 
 /// The components of each color class, with the value `new` gives them.

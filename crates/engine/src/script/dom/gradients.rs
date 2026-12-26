@@ -28,13 +28,15 @@
 //!   color; an `RGBColor` in a CMYK document is stored as CMYK. `midPoint` is 13 to 87, and
 //!   `rampPoint` and `opacity` are 0 to 100; another value throws a `RangeError`. A midpoint past
 //!   that range, which a file can hold, moves into it when the gradient's type or stops change.
-//! - The `gradient` of a `GradientColor` read from an object, a swatch or the default colors names
-//!   the gradient swatch it was painted with, and is null when the document does not have it; one
-//!   read from a character or paragraph style always has a null `gradient`.
+//! - The `gradient` of a `GradientColor` read from an object, a swatch, a character or paragraph
+//!   style or the default colors names the gradient swatch it was painted with, and is null when the
+//!   document does not have it.
 //!   Assigning a `GradientColor` whose `gradient` is null throws; one that was never given a
 //!   `gradient` stands for the default gradient, from white to black. The angle, origin and other
-//!   placement members of a `GradientColor` are not read or written, and a path or text that draws
-//!   the gradient already keeps it at the angle and place it has.
+//!   placement members of a `GradientColor` are not read or written, and a path, text or style that
+//!   draws the gradient already keeps it at the angle and place it has. A style given another
+//!   gradient fits it to each type object that uses the style, without the aspect ratio its swatch
+//!   was saved with, as a default color does.
 
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{insert_stop, move_stop, remove_stop};

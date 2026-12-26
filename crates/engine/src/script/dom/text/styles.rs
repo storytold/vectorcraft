@@ -26,14 +26,15 @@
 //! - A style that sets a font family and no font style has a `textFont` in the font style its type
 //!   has from the styles under it. Setting `textFont` to another font drops the font version,
 //!   PostScript name and Variable Font settings the style had for its old one.
-//! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do,
-//!   except that a `SpotColor`, `GradientColor` or `PatternColor` reads without the `Spot`, `Gradient`
-//!   or `Pattern` it names, and assigning one throws an error that says it is not available yet. A
-//!   style that sets no color reads `undefined` and leaves the text's own, or the Normal style's
-//!   where `applyTo` clears overrides; one set to a `NoColor` takes the paint away. A `strokeColor`
-//!   that gives the style another color also gives a style whose `strokeWeight` is not set, or is
-//!   0, the Normal style's weight (for a paragraph style the Normal paragraph style's, where it sets
-//!   one), or 1 point where that is 0 too.
+//! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do, a
+//!   `SpotColor`, `GradientColor` or `PatternColor` of the style's document among them. The `matrix`
+//!   of a style's `PatternColor` places the pattern in the type that uses the style, about the
+//!   type's own origin (the `patterns` module), and a gradient fits each type object. A style that
+//!   sets no color reads `undefined` and leaves the text's own, or the Normal style's where
+//!   `applyTo` clears overrides; one set to a `NoColor` takes the paint away. A `strokeColor` that
+//!   gives the style another color also gives a style whose `strokeWeight` is not set, or is 0, the
+//!   Normal style's weight (for a paragraph style the Normal paragraph style's, where it sets one),
+//!   or 1 point where that is 0 too.
 //! - `applyTo(text, clearingOverrides)` takes a text range, a text frame, or the characters, words
 //!   or paragraphs of one, in the style's document. A character style styles exactly that text and
 //!   changes nothing on an empty range; a paragraph style styles every paragraph the text touches.
@@ -58,13 +59,15 @@ use vectorcraft_doc::{CharStyle, Document, Shared, TextObject, TextStyleDef};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{
-    ATTRS, Answer, Attr, Doc, Host, Link, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, attr_type, class, colors, command, doc_of, doc_ref,
-    float, font_ref, function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of,
-    styles_in, text, text_of, this_range, typename_of, usize_of, whole_span, with_doc,
+    ATTRS, Answer, Attr, Doc, Host, Link, Linked, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, attr_type, class, colors, command, doc_of,
+    doc_ref, float, font_ref, function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve,
+    span_of, styles_in, text, text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
 use crate::DocState;
 use crate::cmd::newart::stored_color_in;
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, font_selectors, style_attrs, style_definition};
+use crate::script::dom::links::style_paint;
+use crate::script::dom::resources::style_color;
 use crate::script::dom::{Described, returns, typed};
 
 /// The error of a style object whose style is gone.
@@ -461,11 +464,12 @@ fn paint_of(m: &Map<String, Value>, key: &str) -> Option<Paint> {
     m.get(key).and_then(|v| Paint::deserialize(v).ok())
 }
 
-fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
+/// What reading `attr` of a style of `doc` that sets the character attributes `m` gives.
+fn char_value(h: &Host, doc: Doc, attr: Attr, m: &Map<String, Value>) -> Answer {
     let n = |k: &str| m.get(k).and_then(Value::as_f64).map_or(Data::Undefined, num);
     let b = |k: &str| m.get(k).and_then(Value::as_bool).map_or(Data::Undefined, Data::Bool);
-    let color = |k: &str| paint_of(m, k).map_or(Data::Undefined, |p| colors::of_paint(&p));
-    match attr {
+    let color = |k: &str| paint_of(m, k).map_or(Ok(Data::Undefined), |p| style_color(h, doc, &p));
+    Ok(match attr {
         Attr::Size => n("size"),
         Attr::Leading => n("leading"),
         Attr::AutoLeading => match m.get("leading") {
@@ -484,10 +488,10 @@ fn char_value(h: &Host, attr: Attr, m: &Map<String, Value>) -> Data {
             Some(family) => font_ref(h, family, m.get("font_style").and_then(Value::as_str).unwrap_or("Regular")),
             None => Data::Undefined,
         },
-        Attr::FillColor => color("fill"),
-        Attr::StrokeColor => color("stroke"),
+        Attr::FillColor => color("fill")?,
+        Attr::StrokeColor => color("stroke")?,
         Attr::StrokeWeight => n("stroke_width"),
-    }
+    })
 }
 
 /// The `typename` of a style's `characterAttributes`, which throws once the style is gone.
@@ -519,7 +523,7 @@ fn read_char(h: &Host, a: &[Data], attr: Attr) -> Answer {
         let (family, face) = font_name(h, &style, &m);
         return Ok(font_ref(h, &family, &face));
     }
-    Ok(char_value(h, attr, &m))
+    char_value(h, style.doc, attr, &m)
 }
 
 /// Redefines the style with `attrs`, unless they are what it has.
@@ -534,19 +538,30 @@ fn redefine(h: &Host, style: &Style, old: &Map<String, Value>, attrs: Map<String
 }
 
 /// `fillColor = …` and `strokeColor = …`: sets the paint `key` (`fill` or `stroke`) of `style` to
-/// the color object `v`, an RGB color as the style's document stores it. A new stroke color
-/// also gives a style whose weight is not set, or is 0, the Normal style's weight (for a paragraph
-/// style the Normal paragraph style's, where it sets one), or 1 point where that is 0 too.
+/// the color object `v`, an RGB color as the style's document stores it.
 fn write_color(h: &Host, style: &Style, old: &Map<String, Value>, key: &str, name: &str, v: &Data) -> Answer {
+    let now = paint_of(old, key);
+    if let Some(color) = Linked::assigned(h, style.doc, v)? {
+        let Some(params) = color.style_params(h, style.doc, now.as_ref().unwrap_or(&Paint::None))? else { return Ok(Data::Undefined) };
+        // The style's document is made active once for both the paint and the style.
+        return on_doc(h, style.doc.uid, true, |h| write_paint(h, style, old, key, &style_paint(h, &params)?));
+    }
     let color = colors::assigned(v, name)?;
     let store = |c: Color| with_doc(h, style.doc, |_, st| stored_color_in(&st.doc, c));
-    if paint_of(old, key).is_some_and(|now| colors::unchanged(v, color, &now, store)) {
+    if now.is_some_and(|now| colors::unchanged(v, color, &now, store)) {
         return Ok(Data::Undefined);
     }
+    write_paint(h, style, old, key, &color.map_or(Paint::None, |c| Paint::solid(store(c))))
+}
+
+/// Sets the paint `key` (`fill` or `stroke`) of `style` to `paint`. A new stroke
+/// also gives a style whose weight is not set, or is 0, the Normal style's weight (for a paragraph
+/// style the Normal paragraph style's, where it sets one), or 1 point where that is 0 too.
+fn write_paint(h: &Host, style: &Style, old: &Map<String, Value>, key: &str, paint: &Paint) -> Answer {
     let mut attrs = old.clone();
-    attrs.insert(key.to_string(), json!(color.map_or(Paint::None, |c| Paint::solid(store(c)))));
+    attrs.insert(key.to_string(), json!(paint));
     let weight = |m: &Map<String, Value>| m.get("stroke_width").and_then(Value::as_f64).filter(|w| *w != 0.0);
-    if key == "stroke" && color.is_some() && weight(old).is_none() {
+    if key == "stroke" && !paint.is_none() && weight(old).is_none() {
         let normal = with_doc(h, style.doc, |_, st| {
             let para = style_definition(&st.doc, true, NORMAL_PARA).filter(|_| style.para).and_then(|def| weight(&def.chars));
             para.or_else(|| weight(&style_attrs(&st.doc, false, NORMAL_CHAR)?))
@@ -562,7 +577,7 @@ fn write_char(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         Attr::FillColor => return write_color(h, &style, &old, "fill", name, arg(a, 1)),
         Attr::StrokeColor => return write_color(h, &style, &old, "stroke", name, arg(a, 1)),
         // A number the style has is kept, also one a file or a command gave it past the script's range.
-        _ if matches!(arg(a, 1), Data::Number(_)) && *arg(a, 1) == char_value(h, attr, &old) => return Ok(Data::Undefined),
+        _ if matches!(arg(a, 1), Data::Number(_)) && *arg(a, 1) == char_value(h, style.doc, attr, &old)? => return Ok(Data::Undefined),
         _ => {}
     }
     // `autoLeading = false` keeps the leading auto leading gives the style's size in a paragraph

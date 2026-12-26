@@ -19,10 +19,12 @@
 //!   throws an error that says to use `matrix`.
 //! - The `matrix` of a color read from text places the pattern on the page too, whatever moved or
 //!   turned the text.
-//! - The `pattern` of a `PatternColor` read from an object or from the default colors is null when the
-//!   document does not have the pattern; one read from a character or paragraph style always has a
-//!   null `pattern` and no `matrix`. Assigning a `PatternColor` whose `pattern` is null or was never
-//!   given throws.
+//! - A character or paragraph style has no place on the page, so the `matrix` of a color of a style
+//!   places the pattern in the type that uses the style, with Y up about the type's own origin (point
+//!   type's anchor), and moves, turns and scales with that type.
+//! - The `pattern` of a `PatternColor` read from an object, from a character or paragraph style or
+//!   from the default colors is null when the document does not have the pattern. Assigning a
+//!   `PatternColor` whose `pattern` is null or was never given throws.
 //! - A swatch holds its pattern without a placement, so `Swatch.color` keeps the `pattern` of the
 //!   color and not its `matrix`.
 
@@ -69,9 +71,13 @@ pub(super) fn new_color() -> Outcome<Data> {
 }
 
 /// The script's document origin, the bottom-left corner of the first artboard, on the page of `doc`.
-fn origin(h: &Host, doc: Doc) -> Outcome<Point> {
+pub(super) fn origin(h: &Host, doc: Doc) -> Outcome<Point> {
     with_doc(h, doc, |_, st| frame(st).map(|f| f.to_document(Coords::Document, [0.0, 0.0])))
 }
+
+/// The point the `matrix` of a style's `PatternColor` is about: the origin of the type that uses the
+/// style.
+pub(super) const TYPE_ORIGIN: Point = Point::ORIGIN;
 
 /// The transformation `xf` of the page (Y down) as a matrix (Y up) about `o`, which [`on_page`]
 /// turns back.
@@ -84,10 +90,10 @@ fn in_script(xf: Affine, o: Point) -> Matrix {
     [a, 0.0 - b, 0.0 - c, d, at.x - o.x, o.y - at.y]
 }
 
-/// The `PatternColor` that reading a paint of `pattern` (a `Pattern`, or null) placed by `xf` in
-/// `doc` gives.
-pub(super) fn read_color(h: &Host, doc: Doc, pattern: Data, xf: Affine) -> Outcome<Data> {
-    pattern_color(Some(pattern), in_script(xf, origin(h, doc)?))
+/// The `PatternColor` that reading a paint of `pattern` (a `Pattern`, or null) placed by `xf` gives,
+/// its `matrix` about `o`: the document's [`origin`], or [`TYPE_ORIGIN`] for the paint of a style.
+pub(super) fn read_color(pattern: Data, xf: Affine, o: Point) -> Outcome<Data> {
+    pattern_color(Some(pattern), in_script(xf, o))
 }
 
 /// The `pattern` and the `matrix` of `d` when it is a `PatternColor`, else `None`. Another placement
@@ -115,24 +121,24 @@ pub(super) fn parts(d: &Data) -> Outcome<Option<(&Data, Matrix)>> {
 /// The params `paint.setFill` and `paint.setStroke` take to paint with the pattern `name` of `doc`
 /// placed by `m`, or `None` when the paint `now` is that already.
 pub(super) fn paint_params(h: &Host, doc: Doc, name: &str, m: Matrix, now: &Paint) -> Outcome<Option<Value>> {
-    paint_params_in(h, doc, name, m, now, Affine::IDENTITY)
+    Ok(paint_params_in(name, m, now, Affine::IDENTITY, origin(h, doc)?))
 }
 
-/// [`paint_params`] for a paint in text or page coordinates. Returns `None` when the pattern
-/// matches and the placement agrees in page or script coordinates, or in both spaces after
-/// allowing for rounding in the text-to-page round trip.
-pub(super) fn paint_params_in(h: &Host, doc: Doc, name: &str, m: Matrix, now: &Paint, space: Affine) -> Outcome<Option<Value>> {
-    let o = origin(h, doc)?;
+/// [`paint_params`] for a paint `now` that `space` maps to the coordinates of `m`, a matrix about
+/// `o` (the document's [`origin`], or [`TYPE_ORIGIN`] for the paint of a style). Returns `None` when
+/// the pattern matches and the placement agrees in page or script coordinates, or in both spaces
+/// after allowing for rounding in the text-to-page round trip.
+pub(super) fn paint_params_in(name: &str, m: Matrix, now: &Paint, space: Affine, o: Point) -> Option<Value> {
     let to = on_page(m, o);
     if let Paint::Pattern { pattern, xf } = now
         && pattern == name
     {
         let at = space * *xf;
         if at.is_finite() && to.is_finite() && (at == to || in_script(at, o) == m || same_placement(space, *xf, to, at)) {
-            return Ok(None);
+            return None;
         }
     }
-    Ok(Some(placed(name, to)))
+    Some(placed(name, to))
 }
 
 /// `paint`, which lies in a space `space` maps to the page, with its pattern placed on the page.

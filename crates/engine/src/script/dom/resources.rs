@@ -78,6 +78,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::{self, Swatch};
 use vectorcraft_color::{Color, GradientPaint, GradientStop, Paint};
@@ -1051,10 +1052,22 @@ fn swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 /// Spot, whose `gradient` names the Gradient that `paint` is linked to and whose `pattern` names the
 /// Pattern it draws.
 pub(super) fn paint_color(h: &Host, doc: Doc, paint: &Paint) -> Answer {
+    paint_color_about(h, doc, paint, None)
+}
+
+/// [`paint_color`] for the paint of a character or paragraph style of `doc`, whose pattern lies in
+/// the type that uses the style.
+pub(super) fn style_color(h: &Host, doc: Doc, paint: &Paint) -> Answer {
+    paint_color_about(h, doc, paint, Some(patterns::TYPE_ORIGIN))
+}
+
+/// [`paint_color`], a pattern's `matrix` about `o`, or about the document's origin when it is `None`.
+fn paint_color_about(h: &Host, doc: Doc, paint: &Paint, o: Option<Point>) -> Answer {
     if let Paint::Pattern { pattern, xf } = paint {
         let held = with_doc(h, doc, |_, st| exists(&st.doc, Kind::Pattern, pattern));
         let pattern = if held { resource_ref(h, doc.uid, Kind::Pattern, pattern)? } else { Data::Null };
-        return patterns::read_color(h, doc, pattern, *xf);
+        let o = o.map_or_else(|| patterns::origin(h, doc), Ok)?;
+        return patterns::read_color(pattern, *xf, o);
     }
     let color = colors::of_paint(paint);
     let link = match paint {

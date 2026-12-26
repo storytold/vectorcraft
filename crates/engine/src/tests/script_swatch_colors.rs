@@ -2,9 +2,9 @@
 //! document's default fill and stroke, and the paint objects of `text.setRangeStyle` and
 //! `appearance.setNewArt` they run.
 
-use craft_geom::Affine;
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, GradientKind, Paint};
+use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::{TextObject, TextRun};
 
 use crate::*;
@@ -455,6 +455,248 @@ fn bad_colors_on_text_and_defaults_throw_and_change_nothing() {
             assert_eq!((runs(&s, id), s.new_art()), (before.clone(), new_art.clone()), "{target}: {color}");
         }
     }
+}
+
+/// The document's lists of character and of paragraph styles.
+const STYLES: [&str; 2] = ["characterStyles", "paragraphStyles"];
+/// Where a style given [`DOTS`] puts the pattern in the type that uses it, with Y down.
+const IN_TYPE: [f64; 6] = [2.0, 0.0, 0.0, 2.0, 5.0, -7.0];
+
+/// Each class on a character or a paragraph style paints the text in the style, in one undo step,
+/// and reads back with its own resource.
+#[test]
+fn styles_take_and_give_spot_gradient_and_pattern_colors() {
+    for list in STYLES {
+        for (member, fill) in [("fillColor", true), ("strokeColor", false)] {
+            for (color, names) in [
+                (INK, json!(["SpotColor", "Spot", "Ink"])),
+                (DAWN, json!(["GradientColor", "Gradient", "Dawn"])),
+                (DOTS, json!(["PatternColor", "Pattern", "Dots"])),
+            ] {
+                let (mut s, id) = doc_with("abc");
+                log(&mut s, &format!("var d = app.activeDocument; d.{list}.add('X').applyTo(d.textFrames[0].textRange);"));
+                let (plain, steps) = (runs(&s, id), undo_steps(&s));
+                let set = format!("var d = app.activeDocument, a = d.{list}.getByName('X').characterAttributes, c; {color} a.{member} = c;");
+                let read = format!("var g = a.{member}, k = g.spot || g.gradient || g.pattern; vc.log([g.typename, k.typename, k.name]);");
+                assert_eq!(log(&mut s, &format!("{set} {read}")), vec![names.clone()], "{list}.{member}");
+                assert_eq!(undo_steps(&s), steps + 1, "{list}.{member}: {names} is one undo step");
+                let painted = runs(&s, id);
+                assert_eq!(painted.len(), 1, "{list}.{member}: {names}");
+                let paint = side(&painted[0], fill);
+                let drawn = match names[0].as_str() {
+                    Some("SpotColor") => is_ink(paint, 0.4),
+                    Some("GradientColor") => is_dawn(paint),
+                    _ => dots_at(paint, Affine::IDENTITY, IN_TYPE),
+                };
+                assert!(drawn, "{list}.{member}: the text is drawn with {paint:?}");
+                if !fill {
+                    assert_eq!(painted[0].style.stroke_width, 1.0, "{list}: a style without a weight gets 1 pt");
+                }
+                // The color the style has changes nothing, made again or read from it.
+                log(&mut s, &format!("{set} a.{member} = a.{member};"));
+                assert_eq!(undo_steps(&s), steps + 1, "{list}.{member}: no step for the {names} it has");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(runs(&s, id), plain, "{list}.{member}: one Undo takes the {names} away");
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(runs(&s, id), painted, "{list}.{member}: Redo puts the {names} back");
+            }
+        }
+    }
+}
+
+/// The matrix of a style's pattern reads back as it was given, and type in the style draws the
+/// pattern at that place from its own origin, also type that is turned on the page.
+#[test]
+fn a_pattern_on_a_style_lies_in_the_type_that_uses_it() {
+    let read = |of: &str| format!("var m = {of}.fillColor.matrix; vc.log([m.mValueA, m.mValueB, m.mValueC, m.mValueD, m.mValueTX, m.mValueTY]);");
+    for list in STYLES {
+        let (mut s, id) = doc_with("abc");
+        let set = format!("var d = app.activeDocument, x = d.{list}.add('X'), a = x.characterAttributes, c; {DOTS} a.fillColor = c;");
+        let apply = "x.applyTo(d.textFrames[0].textRange);";
+        let out = log(&mut s, &format!("{set} {apply} {} {}", read("a"), read("d.textFrames[0].textRange")));
+        // The type starts at (20, 100) on a page 300 pt tall.
+        assert_eq!(out, vec![json!([2, 0, 0, 2, 5, 7]), json!([2, 0, 0, 2, 25, -393])], "{list}");
+        assert!(dots_at(&runs(&s, id)[0].style.fill, Affine::IDENTITY, IN_TYPE), "{list}: {:?}", runs(&s, id)[0].style.fill);
+
+        let (mut s, id) = doc_with("abc");
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 33})).unwrap();
+        assert_ne!(type_of(&s, id).xf.as_coeffs()[1], 0.0, "the type is turned");
+        log(&mut s, &format!("{set} {apply}"));
+        assert!(dots_at(&runs(&s, id)[0].style.fill, Affine::IDENTITY, IN_TYPE), "{list}: {:?}", runs(&s, id)[0].style.fill);
+    }
+}
+
+/// `new GradientColor()` without a `gradient` gives a style the default gradient, linked to no swatch.
+#[test]
+fn a_gradient_color_without_a_gradient_gives_a_style_the_default_one() {
+    for list in STYLES {
+        let (mut s, id) = doc_with("abc");
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, x = d.{list}.add('X'), a = x.characterAttributes; x.applyTo(d.textFrames[0].textRange);\
+                 a.fillColor = new GradientColor(); vc.log([a.fillColor.typename, a.fillColor.gradient]);"
+            ),
+        );
+        assert_eq!(out, vec![json!(["GradientColor", null])], "{list}");
+        let after = runs(&s, id);
+        let Paint::Gradient(g) = &after[0].style.fill else { panic!("{list}: no gradient") };
+        assert_eq!((g.swatch.as_deref(), g.gradient.kind), (None, GradientKind::Linear), "{list}");
+        let steps = undo_steps(&s);
+        log(&mut s, &format!("app.activeDocument.{list}.getByName('X').characterAttributes.fillColor = new GradientColor();"));
+        assert_eq!(undo_steps(&s), steps, "{list}");
+    }
+}
+
+/// The stroke a style has, assigned again, keeps the style's weight of 0, and another one gives it 1 pt.
+#[test]
+fn a_style_keeps_a_zero_weight_under_the_stroke_it_has() {
+    for list in STYLES {
+        let (mut s, _) = doc_with("abc");
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, a = d.{list}.add('X').characterAttributes, c; {INK} a.strokeColor = c; vc.log(a.strokeWeight);\
+                 a.strokeWeight = 0; a.strokeColor = c; vc.log(a.strokeWeight); {DAWN} a.strokeColor = c; vc.log(a.strokeWeight);"
+            ),
+        );
+        assert_eq!(out, vec![json!(1), json!(0), json!(1)], "{list}");
+    }
+}
+
+/// A style of a document in the back takes the resources of that document, which stays in the back.
+#[test]
+fn a_style_of_a_document_in_the_back_takes_its_own_resources() {
+    let mut s = doc();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let front = s.active_index();
+    for list in STYLES {
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.documents[1], a = d.{list}.add('X').characterAttributes, b = d.{list}.add('Y').characterAttributes, c;\
+                 {INK} a.fillColor = c; {DAWN} a.strokeColor = c; {DOTS} b.fillColor = c;\
+                 vc.log([a.fillColor.spot.name, a.strokeColor.gradient.name, b.fillColor.pattern.name, b.fillColor.matrix.mValueTY]);"
+            ),
+        );
+        assert_eq!(out, vec![json!(["Ink", "Dawn", "Dots", 7])], "{list}");
+    }
+    assert_eq!(s.active_index(), front);
+    let styles: Vec<[usize; 2]> = s.documents().iter().map(|d| [d.doc.char_styles.len(), d.doc.para_styles.len()]).collect();
+    assert_eq!(styles, vec![[2, 2], [0, 0]]);
+}
+
+#[test]
+fn bad_colors_on_styles_throw_and_change_nothing() {
+    let mut s = doc();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    add_resources(&mut s);
+    let id = NodeId(s.execute("text.create", &json!({"x": 20, "y": 100, "text": "abc", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    let given = STYLES.map(|list| format!("x = d.{list}.add('X'); x.characterAttributes.fillColor = c; x.applyTo(d.textFrames[0].textRange);"));
+    log(&mut s, &format!("var d = app.activeDocument, x, c; {INK} {}", given.concat()));
+    let now = |s: &Session| {
+        let d = &s.active().unwrap().doc;
+        (d.char_styles.clone(), d.para_styles.clone(), runs(s, id), undo_steps(s))
+    };
+    let before = now(&s);
+    let far = "c = new PatternColor(); c.pattern = d.patterns.getByName('Dots'); c.matrix.mValueA = 1e-305; c.matrix.mValueTX = 10000;";
+    for (color, want) in BAD.iter().copied().chain([(far, "`patternMatrix` must be")]) {
+        for list in STYLES {
+            for member in ["fillColor", "strokeColor"] {
+                let set = format!("d.{list}.getByName('X').characterAttributes.{member} = c;");
+                let e = failure(&mut s, &format!("var d = app.activeDocument, other = app.documents[1], c; {color} {set}"));
+                assert!(e.contains(want), "{list}.{member}: {color} {e}");
+                assert_eq!(now(&s), before, "{list}.{member}: {color}");
+            }
+        }
+    }
+}
+
+/// A stop that mixes a spot ink with process plates has the color of the mix, and a style given the
+/// gradient swatch draws that color, not the spot's tint. The gradient's stroke assigned again
+/// keeps a weight of 0.
+#[test]
+fn styles_keep_the_color_of_a_gradient_stop_with_process_plates() {
+    let mut s = doc();
+    let d = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let ink = d.global_color("Ink").unwrap();
+    let Paint::Gradient(g) = &mut d.swatch_mut("Dawn").unwrap().paint else { panic!("Dawn is not a gradient") };
+    let stop = &mut g.gradient.stops[0];
+    stop.swatch = Some("Ink".into());
+    stop.tint = 0.4;
+    stop.plates = Some([0.0, 0.3, 0.5, 0.0]);
+    assert_ne!(stop.color, ink.tinted(stop.tint));
+    let expected = stop.clone();
+
+    for list in STYLES {
+        let set = format!("a = d.{list}.add('X').characterAttributes; {DAWN} a.strokeColor = c; a.strokeWeight = 0; a.strokeColor = a.strokeColor;");
+        assert_eq!(log(&mut s, &format!("var d = app.activeDocument, a, c; {set} vc.log(a.strokeWeight);")), vec![json!(0)], "{list}");
+    }
+    let d = &s.active().unwrap().doc;
+    for (list, attrs) in [("characterStyles", &d.char_styles[0].attrs), ("paragraphStyles", &d.para_styles[0].char_attrs)] {
+        let Paint::Gradient(g) = serde_json::from_value::<Paint>(attrs["stroke"].clone()).unwrap() else { panic!("{list}: no gradient") };
+        assert_eq!(g.gradient.stops.len(), 2, "{list}");
+        assert_eq!(g.gradient.stops[0], expected, "{list}");
+    }
+
+    // A tint out of range, which a file can give a stop, is refused.
+    let d = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let Paint::Gradient(g) = &mut d.swatch_mut("Dawn").unwrap().paint else { panic!("Dawn is not a gradient") };
+    g.gradient.stops[0].tint = 1.5;
+    for list in STYLES {
+        let e = failure(&mut s, &format!("var d = app.activeDocument, c; {DAWN} d.{list}.getByName('X').characterAttributes.fillColor = c;"));
+        assert!(e.contains("must be from 0 to 1"), "{list}: {e}");
+    }
+}
+
+/// A style takes a gradient swatch with a stop linked to a swatch the document does not have, as
+/// text does. A gradient given without its swatch has its links checked.
+#[test]
+fn styles_keep_a_gradient_swatch_stop_linked_to_a_deleted_swatch() {
+    let mut s = doc();
+    let d = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let paint = &mut d.swatch_mut("Dawn").unwrap().paint;
+    let Paint::Gradient(g) = paint else { panic!("Dawn is not a gradient") };
+    g.gradient.kind = GradientKind::Freeform;
+    let points = vec![
+        FreeformPoint::new(Point::new(20.0, 100.0), g.gradient.stops[0].color),
+        FreeformPoint::new(Point::new(40.0, 100.0), g.gradient.stops[1].color),
+    ];
+    g.freeform = Some(Freeform { points, ..Freeform::default() });
+    // Without its place, the gradient has stops at the ends and keeps the swatch link.
+    g.gradient.stops[0].offset = 0.25;
+    g.gradient.stops[0].swatch = Some("Ink".into());
+    let stored = g.gradient.stops.clone();
+    let Paint::Gradient(mut unlinked) = crate::cmd::gradient::unplaced(paint) else { panic!("Dawn is not a gradient") };
+    assert_ne!(unlinked.gradient.stops, stored);
+    assert_eq!(unlinked.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+    unlinked.swatch = None;
+    s.execute("swatch.delete", &json!({"name": "Ink", "unlink": false})).unwrap();
+    assert!(s.active().unwrap().doc.swatch("Ink").is_none());
+
+    log(
+        &mut s,
+        &format!(
+            "var d = app.activeDocument, c; {DAWN} d.characterStyles.add('X').characterAttributes.fillColor = c;\
+             d.paragraphStyles.add('X').characterAttributes.fillColor = c;"
+        ),
+    );
+    let before = Arc::clone(&s.active().unwrap().doc);
+    for (list, attrs) in [("characterStyles", &before.char_styles[0].attrs), ("paragraphStyles", &before.para_styles[0].char_attrs)] {
+        let Paint::Gradient(g) = serde_json::from_value::<Paint>(attrs["fill"].clone()).unwrap() else { panic!("{list}: no gradient") };
+        assert_eq!(g.swatch.as_deref(), Some("Dawn"), "{list}");
+        assert_eq!(g.gradient.stops, unlinked.gradient.stops, "{list}");
+    }
+
+    let steps = undo_steps(&s);
+    let params = json!({"name": "X", "attrs": {"fill": Paint::Gradient(unlinked)}});
+    let error = s.execute("charStyle.setAttrs", &params).unwrap_err().to_string();
+    assert!(error.contains("no swatch `Ink`"), "{error}");
+    let after = &s.active().unwrap().doc;
+    assert_eq!(after.char_styles, before.char_styles);
+    assert_eq!(after.para_styles, before.para_styles);
+    assert_eq!(undo_steps(&s), steps);
 }
 
 /// Each class as the default fill and stroke reads back, paints the next path drawn and records no

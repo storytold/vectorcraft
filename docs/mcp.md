@@ -6637,8 +6637,11 @@ through `$`:
   followed by the panel's order. A name is trimmed and must then have 1 to 256 characters and no control characters.
   An attribute a style does not set reads `undefined`, and setting one changes text in the style where it had the
   style's old value. A character style's `fillColor` and `strokeColor` take and give the color objects a text range's
-  do, except that a `SpotColor`, `GradientColor` or `PatternColor` reads without the `Spot`, `Gradient` or `Pattern` it
-  names and cannot be assigned yet. A style that sets no color
+  do, a `SpotColor`, `GradientColor` or `PatternColor` with its `Spot`, `Gradient` or `Pattern`, one of the style's
+  document, among them. The `matrix` of a style's `PatternColor` places the pattern in the type that uses the style, with
+  Y up from the type's own origin (where point type starts), and the pattern moves, turns and scales with that type. The
+  `matrix` of the text's own color gives the place on the page. A gradient given to a style fits each type object that
+  uses the style, without the aspect ratio its swatch was saved with. A style that sets no color
   leaves the color the text has when `clearingOverrides` is false; when it is true, the text takes the Normal style's
   color, or the default color where that style sets none. A style set to a `NoColor` takes the paint away. A
   `strokeColor` that gives the style another color also gives a style whose `strokeWeight` is not set, or is 0, the

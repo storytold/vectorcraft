@@ -1,5 +1,6 @@
-//! The `SpotColor`, `GradientColor` and `PatternColor` a script assigns to type or to the default
-//! fill and stroke of a document, checked, with the paint each stands for, as the help pages
+//! The `SpotColor`, `GradientColor` and `PatternColor` a script assigns to type, to a character or
+//! paragraph style or to the default fill and stroke of a document, checked, with the paint each
+//! stands for, as the help pages
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/> and
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/PatternColor/> describe them.
@@ -12,6 +13,8 @@ use vectorcraft_js::{Data, HostError};
 use super::matrix::Matrix;
 use super::resources::{assigned_gradient, assigned_pattern, assigned_spot};
 use super::{Doc, Host, colors, gradients, patterns, with_doc};
+use crate::cmd::gradient::unplaced;
+use crate::cmd::paint_from;
 
 /// A `SpotColor`, a `GradientColor` or a `PatternColor`, with the name of the resource it uses.
 pub(super) enum Linked {
@@ -53,7 +56,24 @@ impl Linked {
                 let same = gradients::draws(h, doc, name.as_deref(), now);
                 Ok((!same).then(|| name.as_ref().map_or_else(gradients::default_paint, |name| json!({"swatch": name}))))
             }
-            Self::Pattern { name, matrix } => patterns::paint_params_in(h, doc, name, *matrix, now, space),
+            Self::Pattern { name, matrix } => Ok(patterns::paint_params_in(name, *matrix, now, space, patterns::origin(h, doc)?)),
         }
     }
+
+    /// The params [`style_paint`] takes to give a character or paragraph style of `doc` this color,
+    /// or `None` when the style's paint `now` is that already. A pattern is placed in the type that
+    /// uses the style ([`patterns::TYPE_ORIGIN`]).
+    pub(super) fn style_params(&self, h: &Host, doc: Doc, now: &Paint) -> std::result::Result<Option<Value>, HostError> {
+        match self {
+            Self::Pattern { name, matrix } => Ok(patterns::paint_params_in(name, *matrix, now, Affine::IDENTITY, patterns::TYPE_ORIGIN)),
+            Self::Spot { .. } | Self::Gradient(_) => self.params(h, doc, now, Affine::IDENTITY),
+        }
+    }
+}
+
+/// The paint a style of the active document stores for `params` ([`Linked::style_params`]). Many
+/// type objects share it, so a gradient holds no vector and no aspect ratio and fits each of them.
+pub(super) fn style_paint(h: &Host, params: &Value) -> std::result::Result<Paint, HostError> {
+    let paint = paint_from(&h.session.borrow(), params).map_err(|e| HostError::Error(e.to_string()))?;
+    Ok(paint.map_or(Paint::None, |p| unplaced(&p)))
 }
