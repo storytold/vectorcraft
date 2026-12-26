@@ -1185,6 +1185,38 @@ fn clipping_piece_error(error: super::flatten::SeparateClippingPiecesError, on_p
     EngineError::Other(message.into())
 }
 
+/// The objects among `art` that hold no type.
+fn art_without_type(d: &Document, mut art: Vec<NodeId>) -> Vec<NodeId> {
+    art.retain(|id| {
+        let mut outlines = true;
+        if let Some(n) = d.node(*id) {
+            n.walk(&mut |c| outlines &= !matches!(c.kind, NodeKind::Text(_)));
+        }
+        outlines
+    });
+    art
+}
+
+/// Type `n`, whose paint is now art of its own, goes on clipping unpainted as object `clip`. With
+/// geometry effects of its own (`reshaped`), off a plane, it keeps them for its run paths to carry live.
+fn clip_unpainted(d: &mut Document, n: &Node, clip: NodeId, reshaped: bool, on_plane: bool) -> Result<()> {
+    let unpainted = if !reshaped {
+        without_paint(n)
+    } else if !on_plane && n.projection().is_none() {
+        // An Outline Stroke effect goes on taking the settings of the type's strokes.
+        let mut unstroked = n.only_fills();
+        let mut items = std::mem::take(&mut unstroked.appearance.items);
+        items.retain(|i| !i.is_fill());
+        let mut unpainted = without_paint(&unstroked);
+        (unpainted.appearance.items, unpainted.appearance.effects) = (items, n.appearance.effects.clone());
+        unpainted
+    } else {
+        return Ok(());
+    };
+    *d.node_mut(clip).ok_or(EngineError::NoNode(n.id))? = Node { id: clip, ..unpainted };
+    Ok(())
+}
+
 /// Outline `texts`, type among the selected `roots` and what they hold, in one undo step. The other
 /// roots stay selected, with the outlines in place of the type.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
@@ -1227,16 +1259,11 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             // copies of the type there are outlined too.
             let outlined = |id: NodeId| id == tid || queued.contains(&id);
             if let Some(parts) = super::flatten::separate_clipping_pieces(d, tid, &outlined).map_err(|error| clipping_piece_error(error, on_plane))? {
-                for id in parts.art {
-                    let mut frames = true;
-                    d.node(id).into_iter().for_each(|n| n.walk(&mut |c| frames &= !matches!(c.kind, NodeKind::Text(_))));
-                    if frames {
-                        out.push(id);
-                        if selected.contains(&tid) {
-                            new_sel.push(id);
-                        }
-                    }
+                let art = art_without_type(d, parts.art);
+                if selected.contains(&tid) {
+                    new_sel.extend(&art);
                 }
+                out.extend(art);
                 queued.insert(tid);
                 queue.push_front((tid, seed, preserved_runs));
                 for (source, copy) in parts.copies {
@@ -1259,19 +1286,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 .map_err(|_| EngineError::Other(if on_plane { INCOMPLETE_PLANE_OUTLINES } else { INCOMPLETE_CLIPPING_OUTLINES }.into()))?;
             if let Some(parts) = parts {
                 let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
-                // The type goes on clipping unpainted, outlined below; with geometry effects of
-                // its own, off a plane, it keeps them for its run paths to carry live.
-                if !reshaped {
-                    *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
-                } else if !on_plane && n.projection().is_none() {
-                    // An Outline Stroke effect goes on taking the settings of the type's strokes.
-                    let mut unstroked = n.only_fills();
-                    let (mut items, effects) = (std::mem::take(&mut unstroked.appearance.items), n.appearance.effects.clone());
-                    items.retain(|i| !i.is_fill());
-                    let mut clip = Node { id: parts.id, ..without_paint(&unstroked) };
-                    (clip.appearance.items, clip.appearance.effects) = (items, effects);
-                    *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = clip;
-                }
+                clip_unpainted(d, &n, parts.id, reshaped, on_plane)?;
                 for id in parts.painted.iter().map(|p| p.id).chain([parts.id]).rev() {
                     if selected.contains(&tid) {
                         selected.insert(id);
