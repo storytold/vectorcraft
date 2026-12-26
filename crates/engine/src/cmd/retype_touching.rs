@@ -177,6 +177,8 @@ pub(super) fn read_with_near(
     near: Option<&mut Near>,
     faces: impl FnOnce() -> Vec<Arc<FontFace>>,
 ) -> Result<(Vec<Touching>, bool)> {
+    #[cfg(test)]
+    super::reading_starts();
     let (cuts, mut truncated) = read_cuts(s, room, None, near, faces)?;
     let mut out: Vec<Touching> = cuts
         .into_iter()

@@ -504,8 +504,8 @@ pub struct Session {
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
-    /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
-    /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
+    /// The matches a [`cmd::RetypeSearch`] made and the installed fonts it found, until the next
+    /// `type.retype`, `type.retypeFonts` or `type.retypeScan` takes them ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
     /// Whether a click or drag of the place cursor asks the frontend to place its file
     /// ([`UiRequest::Place`]) instead of running `file.place`: the desktop app sets it to read the

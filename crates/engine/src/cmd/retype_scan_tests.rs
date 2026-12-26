@@ -554,6 +554,7 @@ fn image_bounds(s: &Session, id: NodeId) -> Rect {
 /// Shapes traced for one area are not taken for another, or for the whole image.
 #[test]
 fn a_hand_off_is_for_its_area() {
+    use super::super::installed::{Ask, Matches};
     let mut s = session();
     let p = json!({"x": 40, "y": 100, "text": "R", "size": 36, "font": "Source Sans 3", "style": "Regular"});
     let text = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
@@ -565,11 +566,13 @@ fn a_hand_off_is_for_its_area() {
     let params = json!({"installed": false, "area": area});
     let run = crate::cmd::RetypeRun::prepare(&s, "type.retypeScan", &params).unwrap().unwrap();
     let area = super::area_param(&params).unwrap();
-    run.search().run().unwrap().hand_in(&mut s);
-    assert!(super::super::installed::traced_in(&mut s, &[id], 128, None).is_none(), "the whole image is traced again");
-    run.search().run().unwrap().hand_in(&mut s);
-    let (pieces, ..) = super::super::installed::traced_in(&mut s, &[id], 128, area).unwrap();
-    assert_eq!(pieces.len(), 1);
+    let mut read = |area| {
+        run.search().run().unwrap().hand_in(&mut s);
+        super::super::installed::read(&mut s, FontDb::global(), &[id], None, &Ask::Fonts { area })
+    };
+    assert!(read(None).is_none(), "the whole image is traced again");
+    let Some(Matches::Fonts(ranked)) = read(area) else { panic!("the shapes in the area are taken") };
+    assert_eq!(ranked.pieces.len(), 1);
 }
 
 #[test]

@@ -1294,10 +1294,12 @@ fn traced_image_cache_is_single_use_and_rejects_changed_inputs() {
             _ => {}
         }
         let roots = super::selected_roots(&s).unwrap_or_default();
-        let threshold = if change == "threshold" { 0 } else { 128 };
-        let traced = super::installed::traced(&mut s, &roots, threshold);
-        assert_eq!(traced.is_some(), change == "none", "{change}");
-        assert!(super::installed::traced(&mut s, &roots, threshold).is_none(), "consumed once");
+        let params = if change == "threshold" { json!({"threshold": 0}) } else { json!({}) };
+        let ask = super::installed::Ask::Type(super::Asked::new(&params).unwrap());
+        let db = super::FontDb::global();
+        let read = super::installed::read(&mut s, db, &roots, None, &ask);
+        assert_eq!(read.is_some(), change == "none", "{change}");
+        assert!(super::installed::read(&mut s, db, &roots, None, &ask).is_none(), "consumed once");
     }
 }
 

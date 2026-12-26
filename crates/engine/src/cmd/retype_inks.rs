@@ -378,6 +378,8 @@ pub(super) fn read(
     cuts: touching::Room,
     faces: impl FnOnce() -> Vec<Arc<FontFace>>,
 ) -> Result<OtherInk> {
+    #[cfg(test)]
+    super::reading_starts();
     let (all, mut cuts) = (others.len(), cuts);
     let room = cuts.take(all);
     let cut = room < all;

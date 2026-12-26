@@ -13,13 +13,12 @@ use std::f64::consts::PI;
 
 use kurbo::{Affine, BezPath, Rect, Shape as _};
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::is_plain;
 
 use super::super::{CommandSpec, Result, Session, bad, cmd};
-use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, RankedPieces, rank_pieces, ranking, script_param};
-use super::{Piece, selected_pieces};
+use super::fonts::{DEFAULT_COUNT, Hit, MAX_COUNT, Ranked, RankedPieces, ranked_selection, ranking, script_param};
+use super::Piece;
 
 const C: &str = "type.retypeScan";
 
@@ -406,21 +405,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let area = area_param(p)?;
     let script = script_param(C, p)?;
     let search_installed = super::installed::wanted(C, p)?;
-    let roots = super::selected_roots(s)?;
-    let threshold = super::image::threshold_param(C, &Value::Null)?;
-    let traced = super::installed::traced_in(s, &roots, threshold, area);
-    let handed = super::installed::handed(s, script);
-    let d = &s.doc()?.doc;
-    let has_image = roots.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
-    let (pieces, truncated) = match traced {
-        Some((pieces, truncated, _)) => (pieces, truncated),
-        None if has_image || area.is_some() => {
-            let (pieces, truncated, _) = super::retype_pieces_in(d, &roots, Some(threshold), area)?;
-            (pieces, truncated)
-        }
-        None => selected_pieces(s)?,
-    };
-    let RankedPieces { pieces, from, mut ranked, installed: found, limited } = rank_pieces(db, d, pieces, script, search_installed, handed, area)?;
+    let RankedPieces { pieces, from, mut ranked, installed: found, limited } = ranked_selection(s, db, script, search_installed, area)?;
     ranked.retain(Ranked::listed);
     ranked.sort_by(|a, b| {
         let of = |r: &Ranked| (r.hits().len(), r.hits().iter().map(|h| h.residual).sum::<f64>() / r.hits().len().max(1) as f64);
@@ -444,7 +429,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
             "more": more,
         })).collect::<Vec<_>>(),
         "shapes": pieces.len(),
-        "truncated": truncated || limited,
+        "truncated": limited,
         "installed": found.json(),
     }))
 }
