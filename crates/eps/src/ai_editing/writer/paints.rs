@@ -30,6 +30,8 @@ pub(in crate::ai_editing) const CONIC: &str =
     "conic gradients are written as linear gradients along their vector, with the same stops, in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_LINKS: &str =
     "gradient stops linked to global process colors are written as their colors in the editing data for other apps";
+pub(in crate::ai_editing) const STOP_MIXES: &str = "gradient stops that mix a spot ink with process inks are written in process colors as they look, without their spot ink, in the editing data for other apps";
+pub(in crate::ai_editing) const MIXES_PAST_LIMIT: &str = "gradients omit the stops that show spot inks printed over each other when adding all of them would exceed the 256-stop limit, in the editing data for other apps";
 /// The length of a linear gradient's caps (`Bc`): the canvas's side.
 const CAP: f64 = super::super::CANVAS_SIZE as f64;
 
@@ -399,11 +401,13 @@ impl Writer<'_> {
     pub(in crate::ai_editing) fn reserve_swatch_gradients(&mut self) {
         let doc = self.doc;
         for sw in doc.swatches_iter() {
-            // As `swatch_paint` writes it.
+            // As `swatch_paint` writes it: without a placement ([`unplaced_gradient`]), and with the
+            // stops that mix a spot ink with process inks in process colors.
             if let Paint::Gradient(g) = &sw.paint
                 && !self.gradients.has_name(&sw.name)
                 && let Some(gradient) = unplaced_gradient(&g.gradient)
             {
+                let gradient = self.mixed_ink_ramps.get(doc, &gradient).map_or(gradient, |(process, _)| process);
                 self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
@@ -522,7 +526,22 @@ impl Writer<'_> {
             self.warn(GRADIENT_SHAPES);
             return Paint::solid(average(&g.gradient));
         }
+        if let Some(process) = self.without_mixed_inks(&g.gradient) {
+            g.gradient = process;
+        }
         Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..g }))
+    }
+
+    /// `g` with its stops that mix a spot ink with process inks in process colors
+    /// ([`ai_ops::without_mixed_inks`]), with a warning ([`STOP_MIXES`]), and another
+    /// ([`MIXES_PAST_LIMIT`]) when the stops it needs don't all fit. `None` when it has no such stop.
+    pub(super) fn without_mixed_inks(&mut self, g: &Gradient) -> Option<Gradient> {
+        let (process, left_out) = self.mixed_ink_ramps.get(self.doc, g)?;
+        self.warn(STOP_MIXES);
+        if left_out {
+            self.warn(MIXES_PAST_LIMIT);
+        }
+        Some(process)
     }
 
     /// The warnings for gradient `g`, mixed by the Perceptual method or around the hue wheel,
@@ -1083,6 +1102,8 @@ impl Writer<'_> {
         if g.is_spread() {
             self.warn(SPREAD);
         }
+        // Stops that mix a spot ink with process inks are in process colors.
+        let held = self.without_mixed_inks(&held).unwrap_or(held);
         let name = self.define_gradient(&held, swatch);
         let focal = if written_radial(g.kind) { "0 0 0 0 Bh\n" } else { "" };
         Some(format!("Bb\n{focal}2 {} 0 0 {} 1 1 0 0 1 0 0 1 Bg\n0 BB\n", ps::bytes(name.as_bytes()), super::images::precise(angle)))

@@ -79,7 +79,8 @@ pub(super) use images::{
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
-    MAX_TILE_CHECKS, SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, free_gradient_name, written_name,
+    MAX_TILE_CHECKS, MIXES_PAST_LIMIT, SCANNED_DEFINITIONS, STOP_LINKS, STOP_MIXES, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, free_gradient_name,
+    written_name,
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
@@ -462,6 +463,8 @@ pub(super) struct Writer<'a> {
     canvas: Affine,
     /// The gradient definitions, in the order they are first used.
     gradients: paints::GradientDefs,
+    /// The gradients whose stops mix a spot ink with process inks, in process colors.
+    mixed_ink_ramps: ai_ops::MixedInkRamps,
     /// The number the next new gradient definition's name tries first (1 is `Gradient`).
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
@@ -779,6 +782,7 @@ impl<'a> Writer<'a> {
             tile_grad_space: Affine::translate((-origin.0, origin.1)),
             canvas: Affine::new([1.0, 0.0, 0.0, -1.0, origin.0, origin.1]) * to_art,
             gradients: paints::GradientDefs::default(),
+            mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
             next_gradient: 1,
             patterns: paints::PatternDefs::default(),
             pattern_forms: RefCell::default(),
@@ -2705,9 +2709,9 @@ impl<'a> Writer<'a> {
     }
 
     /// The pieces of the stroke `st` of `path` with brush `b` of `doc`. Those of a brush with art of
-    /// its own are made only as far as there is room for them, with a warning past that, and `None` is given when
-    /// they are left out before any is made: there is no room for the group they go in, or for the
-    /// anchors of their art ([`Self::copy_in_room`]). `None` is given without a warning where the
+    /// its own are made only as far as there is room for them, with a warning past that, and
+    /// `None` is given when they are left out before any is made: there is no room for the group they
+    /// go in, or for the anchors of their art ([`Self::copy_in_room`]). `None` is given without a warning where the
     /// region the art is cut to has nothing left, so that none would show.
     fn brush_pieces(&mut self, doc: &Document, b: &vectorcraft_brush::Brush, path: &PathData, st: &StrokeLayer) -> Option<Vec<Node>> {
         if !b.has_art() {

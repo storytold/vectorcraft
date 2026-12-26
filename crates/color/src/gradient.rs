@@ -631,7 +631,7 @@ impl Gradient {
     }
     /// [`Self::sample_keep_model`] for many points in no order, as [`Self::sampler`] prepares the
     /// stops once.
-    fn sampler_keep_model(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
+    pub fn sampler_keep_model(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
         let reach = StopReach::new(&self.stops);
         move |t| {
             reach.sample_with(&self.stops, t, &|a, b, v| match self.method {

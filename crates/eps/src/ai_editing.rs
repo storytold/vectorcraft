@@ -546,8 +546,9 @@ const MAX_LINK_RETRIES: usize = 8;
 /// patterns only graphic styles use; false after such a retry. Graphic styles with pattern fills
 /// whose names are in `refused` are left out. When such a style has no room and a later one of its
 /// name that an object is linked to is written in its place, the data is written again
-/// with the name refused, so that the object keeps its link. When art was left out and objects were written with styles that the list then has no place for, the data is written again
-/// without those links, which the reader drops, so that the art takes their room. Both happen up to
+/// with the name refused, so that the object keeps its link. When art was left out and objects were
+/// written with styles that the list then has no place for, the data is written again without
+/// those links, which the reader drops, so that the art takes their room. Both happen up to
 /// [`MAX_LINK_RETRIES`] times in all, and what is written again is kept only when it leaves no art
 /// out.
 fn export_held_inner(
