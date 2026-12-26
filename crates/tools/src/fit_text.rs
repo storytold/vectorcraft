@@ -20,7 +20,9 @@ use vectorcraft_doc::fitted_text::{FittedPath, contours, fitted, nearest_contour
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::objects_on_path::{Held, held};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_text::{FitAt, FontDb, LIGATURE_TRACKING_LIMITS, Side, fit_to_path, layout, side_of, spacing_scale, upright_spacing_scale};
+use vectorcraft_text::{
+    FitAt, FontDb, LIGATURE_TRACKING_LIMITS, Side, fit_to_path, layout, ligatures_suppressed_by, side_of, spacing_scale, upright_spacing_scale,
+};
 
 use crate::builder::is_live_group;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -326,7 +328,7 @@ pub struct TrackingDrag {
     text: TextObject,
     arc: ArcPath,
     /// [`tracking_weights`] of the text, measured when a drag first needs them.
-    weights: OnceLock<(f64, f64)>,
+    weights: OnceLock<([f64; 2], f64)>,
     /// Where the handle stands along the type path.
     at: f64,
     /// Where the press was along it.
@@ -441,9 +443,17 @@ impl TrackingDrag {
             Side::Center => 2.0 * moved,
             Side::End => -moved,
         };
-        let (em, now) = *self.weights.get_or_init(|| tracking_weights(&self.text));
-        let tracking = ((now + longer) / em).round().clamp(TRACKING.0, TRACKING.1);
-        tracking.is_finite().then_some(tracking)
+        let ([kept, dropped], now) = *self.weights.get_or_init(|| tracking_weights(&self.text));
+        let to = now + longer;
+        if !to.is_finite() || ![kept, dropped].iter().all(|em| em.is_finite() && *em > 0.0) {
+            return None;
+        }
+        // The nearest tracking that keeps ligatures, and the nearest that drops them.
+        let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+        let within = (to / kept).round().clamp(tight, loose);
+        let past = (to / dropped).round();
+        let past = if to > 0.0 { past.max(loose + 1.0) } else { past.min(tight - 1.0) }.clamp(TRACKING.0, TRACKING.1);
+        Some(if (within * kept - to).abs() <= (past * dropped - to).abs() { within } else { past })
     }
 
     /// The handle on the text as it is `now`.
@@ -462,17 +472,18 @@ impl TrackingDrag {
     }
 }
 
-/// The total tracking weight and current tracking distance in text space. Tracking goes after each
-/// cluster of characters that are drawn together, such as a letter with its marks.
-fn tracking_weights(text: &TextObject) -> (f64, f64) {
+/// The total tracking weights, with a tracking that keeps standard ligatures and one that drops them, and
+/// the current tracking distance in text space. Tracking goes after each cluster of characters that are
+/// drawn together, such as a ligature or a letter with its marks.
+fn tracking_weights(text: &TextObject) -> ([f64; 2], f64) {
     // The drag gives all of the text one tracking, which joins clusters that trackings of their own keep
-    // apart and drops ligatures.
-    let mut tracked = text.clone();
-    tracked.runs.iter_mut().for_each(|r| r.style.tracking = LIGATURE_TRACKING_LIMITS.1 + 1.0);
-    let (em, _) = cluster_weights(&tracked);
-    let first = text.runs.first().map_or(0.0, |r| r.style.tracking);
-    let now = if text.runs.iter().all(|r| r.style.tracking == first) { em * first } else { cluster_weights(text).1 };
-    (em, now)
+    // apart.
+    let em = |tracking: f64| {
+        let mut tracked = text.clone();
+        tracked.runs.iter_mut().for_each(|r| r.style.tracking = tracking);
+        cluster_weights(&tracked).0
+    };
+    ([em(0.0), em(LIGATURE_TRACKING_LIMITS.1 + 1.0)], cluster_weights(text).1)
 }
 
 /// The weight of the clusters of `text` with its own tracking, and the distance that tracking adds.
@@ -486,7 +497,8 @@ fn cluster_weights(text: &TextObject) -> (f64, f64) {
         room += 4.0 * size * spacing_scale(&r.style, false).max(upright_spacing_scale(&r.style));
     }
     let own_scale = |r: &TextRun| text.vertical && upright_spacing_scale(&r.style) != 1.0;
-    if text.runs.iter().all(|r| r.text.is_ascii() && !own_scale(r)) {
+    let no_ligatures = |r: &TextRun| r.style.features.is_empty() && ligatures_suppressed_by(r.style.tracking);
+    if text.runs.iter().all(|r| r.text.is_ascii() && no_ligatures(r) && !own_scale(r)) {
         return base;
     }
 
@@ -811,6 +823,21 @@ mod tests {
             t.runs = vec![TextRun::new("q", style(letter)), TextRun::new("\u{301}", style(mark))];
             let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
             assert_eq!(drag.tracking(drag.grab + 10.0), Some(600.0), "{letter} {mark}");
+        }
+    }
+
+    /// A ligature is tracked once, and its letters each once the tracking drops it.
+    #[test]
+    fn a_ligature_is_tracked_once_until_the_tracking_drops_it() {
+        let (mut d, _, text) = fitted_doc();
+        let (selection, paint) = (select(text), paint());
+        // At 20 pt a glyph takes 0.02 pt for each unit of tracking, and more than 55 units drop the ligature.
+        for (from, longer, expected) in [(50.0, -1.0, 0.0), (50.0, 0.1, 55.0), (50.0, 3.0, 100.0), (100.0, 2.0, 150.0), (100.0, -3.0, 50.0)] {
+            let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("text") };
+            let style = vectorcraft_doc::CharStyle { font_family: "Source Serif 4".into(), size: 20.0, tracking: from, ..t.first_style() };
+            t.runs = vec![TextRun::new("fi", style)];
+            let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
+            assert_eq!(drag.tracking(drag.grab + longer), Some(expected), "{from} {longer}");
         }
     }
 
