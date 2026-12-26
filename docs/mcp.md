@@ -10985,8 +10985,9 @@ on OK. Cancel restores the original artwork.
 ## Overprint
 
 Each fill and stroke (and each character's fill and stroke) can overprint: its inks print over the inks below instead
-of knocking them out. `object.setOverprint {fill?, stroke?, item?, ids?}` sets it (groups set their contents, type its
-characters too; `item` aims at one appearance item; without `item`, `fill` on a grayscale or 1-bit image colorized by
+of knocking them out. `object.setOverprint {fill?, stroke?, item?, aligned?, ids?}` sets it (groups set their contents, type its
+characters too; `item` aims at one appearance item, and with `aligned: true` at the equal item of each other object;
+without `item`, `fill` on a grayscale or 1-bit image colorized by
 `paint.setFill` sets whether its color overprints) and `attributes.info {ids?}` reads it back (`null` where the
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
 it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). A colorized

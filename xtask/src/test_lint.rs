@@ -174,9 +174,9 @@
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
 //! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
-//!   every command refuses ([`command_params`]). `cargo xtask command-params` reports each hit of the
-//!   workspace, and the parameters that the code of a command reads and its text does not list
-//!   ([`command_reads`]).
+//!   every command refuses, or to an effect that does not take it ([`command_params`]).
+//!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
+//!   of a command reads and its text does not list ([`command_reads`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -275,6 +275,7 @@ mod default_swatch;
 mod document_date;
 mod dropped_frame;
 mod dropped_parse;
+mod effect_params;
 mod empty_maximum;
 mod export_date;
 mod fill_presence;
@@ -777,15 +778,16 @@ impl Hit {
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
-/// titles of the collapsible sections with whether each starts open, the parameters each command
-/// lists, and by crate the limits of a thread with the functions that work on another one.
+/// titles of the collapsible sections with whether each starts open, the parameters that commands and
+/// effects take with the functions of other files that run a command, and by crate the limits of a
+/// thread with the functions that work on another one.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
-    pub params: HashMap<String, BTreeSet<String>>,
+    pub params: command_params::Known,
     pub threads: thread_limit::Threads,
 }
 
@@ -876,7 +878,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let params = command_params::listed(&sources);
+        let params = command_params::Known::of(&sources, &sources, &|path| command_reads::source_of(&sources, path));
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
@@ -916,9 +918,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
     let beside = read_all(root, &helper_files)?;
-    // A test of any crate can run a command, so the commands are read wherever the change is.
-    let commands: Vec<String> = files.iter().filter(|p| command_specs::declares(p)).cloned().collect();
-    let params = command_params::listed(&read_all(root, &commands)?);
+    let sources = read_all(root, &present)?;
+    // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
+    let declaring: Vec<String> = files.iter().filter(|p| command_specs::declares(p) || effect_params::declares(p)).cloned().collect();
+    let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
@@ -943,7 +946,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
     let (mut counted, mut older) = (vec![], 0usize);
-    let sources = read_all(root, &present)?;
     let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
     for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
