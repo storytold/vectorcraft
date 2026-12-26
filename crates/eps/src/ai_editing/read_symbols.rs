@@ -10,11 +10,12 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 /// Show the symbols of the document again in place of their copies in `doc`, which is baked, and take
 /// out the copies that nothing shows then. A copy whose baked art draws otherwise than its symbol's
-/// stays for the instances that show it, and so does a copy that shows such a copy: a blend in the art
-/// places its steps otherwise without a template layer it holds, for example. `copies`: the names of
-/// the symbols by the names of their copies. `source`: the document before it had copies. `styled`: the
-/// objects kept as they were before baking, each with the art it is in. Returns the names of the copies
-/// taken out.
+/// stays for the instances that show it: a blend in the art places its steps otherwise without a template
+/// layer it holds, for example. So does a copy when, in one place of their art, one of it and its symbol
+/// shows such a copy and the other shows the symbol of that one. Art that the editing data does not hold
+/// ([`Tree::is_written`]) keeps no copy. `copies`: the names of the symbols by the names of their copies.
+/// `source`: the document before it had copies. `styled`: the objects kept as they were before baking,
+/// each with the art it is in. Returns the names of the copies taken out.
 pub(super) fn join<'a>(
     doc: &mut Document,
     source: &Document,
@@ -23,13 +24,10 @@ pub(super) fn join<'a>(
 ) -> HashSet<String> {
     let mut names = Names { of: copies.iter().map(|(copy, name)| (copy.as_str(), name.as_str())).collect(), copies, sources: repeat_sources(source) };
     let differing = differing(doc, &names);
+    // Every copy, those that stay included, goes from the art that is not written.
+    names.put_back_roots(doc, |tree| !tree.is_written());
     names.of.retain(|copy, _| !differing.contains(*copy));
-    let changed: Vec<Option<Arc<Node>>> = doc.art_roots().zip(trees(doc)).map(|(root, tree)| names.put_back(root, tree)).collect();
-    for (root, new) in doc.art_roots_mut().zip(changed) {
-        if let Some(new) = new {
-            *root = new;
-        }
-    }
+    names.put_back_roots(doc, |tree| tree.is_written());
     let mut styled: Vec<(Tree, &mut Arc<Node>)> = styled.collect();
     for (tree, n) in &mut styled {
         if let Some(new) = names.put_back(n, *tree) {
@@ -57,6 +55,18 @@ pub(super) enum Tree<'a> {
     Other,
 }
 
+impl Tree<'_> {
+    /// Whether the editing data can hold instances that are in this art, or their art. It holds a graph
+    /// design only when that is made of paths ([`crate::ai_graph::Designs::art`]), and neither the pattern
+    /// being edited as it was nor mounted art.
+    fn is_written(self) -> bool {
+        match self {
+            Tree::Layers | Tree::Symbol(_) | Tree::Pattern(_) => true,
+            Tree::Design(_) | Tree::Other => false,
+        }
+    }
+}
+
 /// The art that each of [`Document::art_roots`] is, in the same order.
 fn trees(doc: &Document) -> impl Iterator<Item = Tree<'_>> {
     let layers = doc.layers.iter().map(|_| Tree::Layers);
@@ -81,6 +91,17 @@ struct Names<'a> {
 }
 
 impl Names<'_> {
+    /// [`Self::put_back`] for each of [`Document::art_roots`] of `doc` whose [`Tree`] is `wanted`.
+    fn put_back_roots(&self, doc: &mut Document, wanted: impl Fn(Tree) -> bool) {
+        let put_back = |(root, tree): (&Arc<Node>, Tree)| if wanted(tree) { self.put_back(root, tree) } else { None };
+        let changed: Vec<Option<Arc<Node>>> = doc.art_roots().zip(trees(doc)).map(put_back).collect();
+        for (root, new) in doc.art_roots_mut().zip(changed) {
+            if let Some(new) = new {
+                *root = new;
+            }
+        }
+    }
+
     /// `n`, which is in the art `tree`, with the symbols in place of their copies in every instance in
     /// it, or `None` when nothing changes. A source of a repeat that had no name of its own loses the one
     /// that [`Document::read_symbols_apart`] gave it.
@@ -175,8 +196,16 @@ fn arts_by_name(doc: &Document) -> HashMap<&str, &Arc<Node>> {
     arts
 }
 
+/// The symbols of the instances in `n`, in the order that [`each_symbol`] finds them.
+fn symbols_in(n: &Node) -> Vec<&str> {
+    let mut found = vec![];
+    each_symbol(n, &mut |symbol| found.push(symbol));
+    found
+}
+
 /// The copies in `names` whose art in `doc` is not that of their symbols, and those that show one of
-/// these at any depth.
+/// these, at any depth, where the art of their symbols shows another symbol. One that both show in the
+/// same places makes no difference between them.
 fn differing(doc: &Document, names: &Names) -> HashSet<String> {
     let arts = arts_by_name(doc);
     let mut found: Vec<&str> = vec![];
@@ -186,15 +215,18 @@ fn differing(doc: &Document, names: &Names) -> HashSet<String> {
             found.push(copy);
             continue;
         };
-        each_symbol(art, &mut |symbol| {
-            if names.of.contains_key(symbol) {
-                holders.entry(symbol).or_default().push(copy);
-            }
-        });
         // The symbol's own art shows copies too, in the instances that an appearance in it reads.
         let (joined, own_joined) = (names.put_back(art, Tree::Symbol(copy)), names.put_back(own, Tree::Symbol(name)));
         if !same_art(joined.as_deref().unwrap_or(art), own_joined.as_deref().unwrap_or(own)) {
             found.push(copy);
+            continue;
+        }
+        // Both have the same instances in the same order. Two that show different symbols show a symbol
+        // and its copy, and are the same only when that copy goes.
+        for (shown, own_shown) in symbols_in(art).into_iter().zip(symbols_in(own)).filter(|(shown, own_shown)| shown != own_shown) {
+            for symbol in [shown, own_shown].into_iter().filter(|symbol| names.of.contains_key(*symbol)) {
+                holders.entry(symbol).or_default().push(copy);
+            }
         }
     }
     let mut differing = HashSet::new();
