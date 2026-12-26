@@ -1973,8 +1973,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
             let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) =
-                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts));
+            let (img, warnings) = with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),

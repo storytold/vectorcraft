@@ -511,10 +511,9 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     // previews saved for them, the artboard's color behind the art and no editing layer), with the
     // notes it gives.
     let base = super::links::LinkBase::of(s.doc()?);
-    let (rendered, warnings) =
-        super::rasterfx::with_png_export_warnings(doc, base, artboard, None, |full| {
-            vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts)
-        });
+    let (rendered, warnings) = super::rasterfx::with_png_export_warnings(doc, base, artboard, None, |full| {
+        vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts)
+    });
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
     let rendered = rendered.to_straight();

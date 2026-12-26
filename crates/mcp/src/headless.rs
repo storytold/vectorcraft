@@ -412,8 +412,7 @@ impl Headless {
         // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
         let base = LinkBase::of(st);
         let renderer = &mut self.renderer;
-        let (img, warnings) =
-            with_png_export_warnings(&doc, base, idx, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts));
+        let (img, warnings) = with_png_export_warnings(&doc, base, idx, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
