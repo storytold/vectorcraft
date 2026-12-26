@@ -91,10 +91,23 @@ fn is_one_drawing(form: &El) -> bool {
 }
 
 /// Can nothing other than drawings be placed of `form`, whose namespaces are read, or of the forms of
-/// alternate content in it?
+/// alternate content in it that can be taken?
 fn only_drawings(form: &El) -> bool {
     form.elements().all(|c| match c.name.as_str() {
-        "mc:AlternateContent" => forms(c).filter(|form| is_read(form)).all(only_drawings),
+        "mc:AlternateContent" => {
+            let mut found = 0;
+            for form in forms(c).filter(|form| can_be_taken(form)) {
+                if is_read(form) && !only_drawings(form) {
+                    return false;
+                }
+                found += drawings(form).unwrap_or_default();
+                // An empty form is taken when it is the first.
+                if found == 0 {
+                    break;
+                }
+            }
+            true
+        }
         "w:sym" | "w16se:symEx" => false,
         _ => !always_read(c),
     })

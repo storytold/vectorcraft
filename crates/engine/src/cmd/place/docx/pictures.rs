@@ -1067,9 +1067,10 @@ pub(super) fn shown_in_other_parts(doc: &El) -> bool {
 
 /// Can a picture in `body` decide whether a text box ([`Drawings::first`]), or a reference to a note or
 /// a field character ([`super::alternate`]), is read? One in a form can when the text box, reference or
-/// field character is in a later form and no form up to the picture's has one: the text boxes of the
-/// first form that has any are placed whatever its pictures are, and a form with a reference or a field
-/// character is taken whatever they are. A picture that fills a shape decides on these two, but not on a
+/// field character is in a later form and no form up to the picture's is sure to have one: the text
+/// boxes of the first form that has any are placed whatever its pictures are, and a form with a
+/// reference or a field character is taken whatever they are. One in alternate content of a run in that
+/// form isn't sure to be read. A picture that fills a shape decides on these two, but not on a
 /// text box ([`Found::settles_boxes`]). What a text box holds is in drawings of its own. The forms of a
 /// run that are never taken decide on nothing; those in a drawing are all read.
 pub(super) fn decide_references(body: &El) -> bool {
@@ -1082,6 +1083,8 @@ pub(super) fn decide_references(body: &El) -> bool {
         text_box: bool,
         /// A reference to a note or a field character, in a run of the text.
         reference: bool,
+        /// One of these last two is read whichever form of alternate content in a run is taken.
+        settled: bool,
     }
     /// What `n`, which is in a drawing or not (`drawing`), holds; None: a picture in it decides on such
     /// a text box, reference or field character.
@@ -1107,7 +1110,7 @@ pub(super) fn decide_references(body: &El) -> bool {
             let next = held(c, drawing)?;
             // The forms are the children, in their order.
             let decides = (all.picture && next.text_box) || ((all.picture || all.fill) && next.reference);
-            if alternate && !all.text_box && !all.reference && decides {
+            if alternate && !all.settled && decides {
                 return None;
             }
             all = Holds {
@@ -1115,13 +1118,16 @@ pub(super) fn decide_references(body: &El) -> bool {
                 fill: all.fill || next.fill,
                 text_box: all.text_box || next.text_box,
                 reference: all.reference || next.reference,
+                settled: all.settled || next.settled,
             };
         }
         match n.name.as_str() {
-            "w:txbxContent" => Some(Holds { text_box: true, ..Holds::default() }),
-            "w:footnoteReference" | "w:endnoteReference" | "w:fldChar" => Some(Holds { reference: true, ..Holds::default() }),
+            "w:txbxContent" => Some(Holds { text_box: true, settled: true, ..Holds::default() }),
+            "w:footnoteReference" | "w:endnoteReference" | "w:fldChar" => Some(Holds { reference: true, settled: true, ..Holds::default() }),
             // Its forms aren't in the order of its children.
             "w:object" if all.picture && all.text_box => None,
+            // Another form can be the one taken.
+            "mc:AlternateContent" if !drawing => Some(Holds { settled: false, ..all }),
             _ => Some(all),
         }
     }

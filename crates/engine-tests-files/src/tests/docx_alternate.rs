@@ -265,9 +265,13 @@ fn a_filled_shape_takes_its_text_box_from_a_form_in_a_form() {
         let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &fill), fallback(&later)]))), &[]);
         assert_eq!((t.plain_text(), warnings), (format!("{ART}\nBox"), vec![BOXES.to_string()]), "{later}");
     }
-    let later = nested(&[text("A"), text_box].concat());
+    let later = nested(&[text("A"), text_box.clone()].concat());
     let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &fill), fallback(&later)]))), &[]);
     assert_eq!((t.plain_text(), warnings), (ART.to_string(), vec![]));
+    // Text next to the fill, in a form that isn't taken, doesn't make it a form of something else.
+    let first = [fill, alternate(&[choice("wps", ""), fallback(&text("A"))])].concat();
+    let (t, warnings) = placed(&paragraph(&run(&alternate(&[choice("wps", &first), fallback(&text_box)]))), &[]);
+    assert_eq!((t.plain_text(), warnings), (format!("{ART}\nBox"), vec![BOXES.to_string()]));
 }
 
 /// Forms of runs, paragraphs, table rows and cells are read as those in a run are, in text boxes and

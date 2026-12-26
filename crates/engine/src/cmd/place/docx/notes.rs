@@ -580,6 +580,10 @@ mod tests {
         for image in [&image[..], b"damaged"] {
             assert_eq!(referred_when(false, &field, image), ([false, true], true));
         }
+        // So does one next to a form with a reference that isn't taken.
+        let nested = field.replacen(picture, &format!("{picture}{}", forms("", reference)), 1);
+        assert_eq!(referred(&nested, &image), ([false, true], true));
+        assert_eq!(referred(&nested, b"damaged"), ([false, false], true));
         // The pictures of the theme or of picture bullets could keep that picture out.
         assert_eq!(referred_when(false, &forms(picture, boxed), &image), ([true, false], true));
         // A picture that fills a shape shows with the text boxes of the next form.
