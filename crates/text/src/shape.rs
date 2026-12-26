@@ -14,6 +14,7 @@ use kurbo::Shape;
 use skrifa::MetadataProvider;
 use skrifa::charmap::Charmap;
 use skrifa::instance::Size;
+use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
 use vectorcraft_doc::{CharStyle, Digits, InlineArt, TextRun};
 
@@ -118,6 +119,10 @@ pub(crate) struct SGlyph {
     pub cursive: bool,
     /// Hyphenation language of this glyph's source run (text in no language only uses user exceptions).
     pub hyphen_language: crate::hyphen::Language,
+    /// The face and glyph of a hyphen added after this glyph when its own face maps neither `-`
+    /// nor U+2010. `None` when its face maps either character, no face provides a drawable hyphen,
+    /// or a line cannot break after this glyph with an added hyphen.
+    pub hyphen: Option<(Arc<FontFace>, u32)>,
 }
 
 /// Does `script` join its letters (a cursive script, whose neighbouring glyphs touch)?
@@ -270,13 +275,54 @@ impl SGlyph {
 
 pub(crate) const SOFT_HYPHEN: char = '\u{00AD}';
 
-/// A visible hyphen in the face and size of `g`, placed at the end of `g`'s cluster (zero source
-/// length) for a line broken inside a word.
+/// The nonzero glyph ID that `face` maps to `-` or U+2010, in that order.
+fn hyphen_gid(face: &FontFace) -> Option<u32> {
+    ['-', '\u{2010}'].into_iter().map(|c| face.glyph_for(c)).find(|&id| id != 0)
+}
+
+/// If `face` maps neither `-` nor U+2010, find a drawable hyphen. Try its own soft hyphen first,
+/// then the glyph for `-` and U+2010 in their respective style-matched fallback faces.
+pub(crate) fn find_hyphen(db: &FontDb, face: &Arc<FontFace>) -> Option<(Arc<FontFace>, u32)> {
+    if hyphen_gid(face).is_some() {
+        return None;
+    }
+    let draws = |face: &FontFace, gid| {
+        gid != 0
+            && (db.glyph_colour(face, gid, Color::BLACK.into(), None).is_some()
+                || db.glyph_image(face, gid).is_some()
+                || !db.outline(face, gid).elements().is_empty())
+    };
+    let gid = face.glyph_for(SOFT_HYPHEN);
+    if draws(face, gid) {
+        return Some((Arc::clone(face), gid));
+    }
+    ['-', '\u{2010}'].into_iter().find_map(|c| {
+        let fallback = db.fallback_for_style(c, face.id(), face.weight, face.italic)?;
+        let gid = fallback.glyph_for(c);
+        draws(&fallback, gid).then_some((fallback, gid))
+    })
+}
+
+/// The face and glyph of a hyphen added after `g`: its own face's mapped hyphen or its cached
+/// drawable hyphen.
+pub(crate) fn hyphen_source(g: &SGlyph) -> Option<(&Arc<FontFace>, u32)> {
+    hyphen_gid(&g.face).map(|gid| (&g.face, gid)).or_else(|| g.hyphen.as_ref().map(|(face, gid)| (face, *gid)))
+}
+
+/// A visible hyphen in the size of `g` and the face of [`hyphen_source`], placed at the end of `g`'s
+/// cluster (zero source length) for a line broken inside a word. Without a face that has a hyphen
+/// it is glyph 0 with no advance, which the layout doesn't draw.
 pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
-    let gid = ['-', '\u{2010}', SOFT_HYPHEN].into_iter().map(|c| g.face.glyph_for(c)).find(|&id| id != 0).unwrap_or(0);
     let mut h = g.clone();
-    h.gid = gid;
-    h.adv = g.face.advance(gid) * g.sx;
+    (h.gid, h.adv) = (0, 0.0);
+    if let Some((face, gid)) = hyphen_source(g) {
+        // The glyph's scale holds its face's units per em.
+        let units = g.face.upem / face.upem;
+        (h.sx, h.sy) = (g.sx * units, g.sy * units);
+        h.gid = gid;
+        h.adv = face.advance(gid) * h.sx;
+        h.face = face.clone();
+    }
     h.tracking = 0.0;
     h.spacing = 0.0;
     h.dx = 0.0;
@@ -1738,6 +1784,7 @@ fn inline_glyph(
         upright: false,
         cursive: false,
         hyphen_language: crate::hyphen::Language::None,
+        hyphen: None,
     }
 }
 
@@ -2291,6 +2338,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             upright: false,
             cursive,
             hyphen_language,
+            hyphen: None,
         });
         // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
         // complete, along the line. In vertical type a glyph that stands upright is measured down

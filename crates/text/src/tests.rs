@@ -20,6 +20,7 @@ mod fit;
 mod glyph_alternates;
 mod hang;
 mod harakat;
+mod hyphen_face;
 mod inline;
 mod joiners;
 mod justify;

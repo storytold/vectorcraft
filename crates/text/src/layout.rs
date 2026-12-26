@@ -1,5 +1,6 @@
 //! Line breaking and glyph placement for point, area and on-path type.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,8 +20,8 @@ use crate::hyphen::points_for;
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
-    Punct, SGlyph, Tcy, cap_x_heights, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs, soft_line_start,
-    style_metrics, upright_spacing_scale,
+    Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
+    soft_line_start, style_metrics, upright_spacing_scale,
 };
 use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
 
@@ -129,7 +130,7 @@ fn takes_cell(g: &SGlyph) -> bool {
 /// an upright character in vertical type that stands it upright too, it has a cell of its own.
 fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     let mut h = crate::shape::hyphen_glyph(g);
-    if h.upright && stands_upright(&h) {
+    if h.gid != 0 && h.upright && stands_upright(&h) {
         let (cell, across) = (upright_cell(&h), h.adv);
         h.dx = (cell - across) * 0.5;
         h.adv = cell;
@@ -198,6 +199,8 @@ struct Ctx<'a> {
     inlines: Vec<Option<&'a InlineArt>>,
     /// The face of each run (parallel to `runs`), looked up once ([`run_face`]).
     faces: Vec<std::cell::OnceCell<Option<Arc<FontFace>>>>,
+    /// The resolved hyphen face and glyph for each source face ID ([`Self::find_hyphens`]).
+    hyphens: HashMap<u32, Option<(Arc<FontFace>, u32)>>,
     default: CharStyle,
     opts: &'a LayoutOptions,
     /// Vertical type: lines are laid out as horizontal lines in line space, upright glyphs turned
@@ -283,6 +286,16 @@ impl Ctx<'_> {
         shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, levels, &mut v);
         self.finish_shaping(&mut v, |g| self.style_at(g.byte));
         v
+    }
+
+    /// Set [`SGlyph::hyphen`] on soft hyphens and, with `hyphenate`, all non-inline glyphs.
+    /// Resolve the drawable hyphen for each source face once per layout.
+    fn find_hyphens(&mut self, hyphenate: bool, sg: &mut [SGlyph]) {
+        let db = self.db;
+        for g in sg.iter_mut().filter(|g| g.inline.is_none() && (hyphenate || g.is_soft_hyphen())) {
+            let found = self.hyphens.entry(g.face.id()).or_insert_with(|| find_hyphen(db, &g.face));
+            g.hyphen = found.clone();
+        }
     }
 
     /// Set shaped glyphs `v` as the type sets them: in vertical type, tate-chu-yoko (by the size
@@ -857,6 +870,7 @@ mod emit_kashida_mark_last {
             upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
+            hyphen: None,
         }) else {
             eprintln!("SKIPPED: emit_kashida_mark_last; face has no tatweel");
             return;
@@ -876,6 +890,7 @@ mod emit_kashida_mark_last {
             set_runs: Vec::new(),
             inlines: vec![None, None],
             faces: vec![std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            hyphens: HashMap::new(),
             default: letter.clone(),
             opts: &opts,
             vertical: false,
@@ -928,6 +943,7 @@ mod emit_kashida_mark_last {
             upright: false,
             cursive: true,
             hyphen_language: crate::hyphen::Language::English,
+            hyphen: None,
         };
         assert_ne!(g.run, 0, "precondition: absorbing glyph has mark run ≠ cluster-start run");
         assert_eq!(cx.style_at(g.byte).fill, letter.fill, "precondition: cluster start is letter paint");
@@ -951,6 +967,7 @@ mod emit_kashida_mark_last {
             set_runs: Vec::new(),
             inlines: vec![None, None],
             faces: vec![std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            hyphens: HashMap::new(),
             default: letter.clone(),
             opts: &opts,
             vertical: false,

@@ -14,7 +14,7 @@ use super::{
     is_word_space, kashida, mark_word_ends, style_metrics,
 };
 use crate::justify::is_format_control;
-use crate::shape::{keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
+use crate::shape::{hyphen_source, keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
 use std::cell::Cell;
 
 mod mojikumi;
@@ -335,6 +335,10 @@ fn prepare_paragraph<'a, 'text>(
     let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(&pr));
     let rtl = is_rtl(bidi.as_ref(), para.direction);
     let mut sg = cx.shape_para(pr.clone(), bidi.as_ref(), para);
+    // The lines of area type alone break inside words.
+    if regions.is_some() {
+        cx.find_hyphens(para.hyphenate, &mut sg);
+    }
     // Thai, Lao, Khmer and Myanmar break lines between words, not at spaces.
     mark_word_ends(text.get(pr.clone()).unwrap_or_default(), pr.start, &mut sg);
     // Korean breaks between words, unless Korean Line Break Anywhere lets it break between syllables.
@@ -800,7 +804,8 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
             hanging: t.optical_margin || paragraph.para.roman_hanging,
         };
         let Some(position) = place_flow_line(cx, pen, &mut placement) else { return false };
-        hyphen_run = if position.hyph && position.end > index { hyphen_run + 1 } else { 0 };
+        hyphen_run =
+            if position.hyph && position.end > index && hyphen_source(&paragraph.sg[position.end - 1]).is_some() { hyphen_run + 1 } else { 0 };
         pen.pending = 0.0;
         let geometry = prepare_line_geometry(cx, t, &mut paragraph, position, index);
         let justification = justify_flow_line(cx, &paragraph, &geometry);
@@ -865,12 +870,14 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     while trimmed > index && (sg[trimmed - 1].is_space() || sg[trimmed - 1].ch == '\u{2028}') {
         trimmed -= 1;
     }
-    let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
+    // A soft hyphen that no face has a hyphen for ends its line without one.
+    let hyphenated = position.hyph && position.end > index;
+    let hyphen = hyphenated.then(|| hyphen_glyph(&sg[position.end - 1])).filter(|h| h.gid != 0);
     let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
     let last = trimmed.checked_sub(1).filter(|&k| k >= index);
     let mut end_trim = last.map_or(0.0, |k| {
         if paragraph.custom_pairs.is_some() {
-            line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphen.is_some())
+            line_end_credit(&paragraph.line_end, paragraph.custom_pairs.as_deref(), k, hyphenated)
         } else if rules.trims_line_end() {
             line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k, cx.vertical)
         } else {
@@ -1019,7 +1026,13 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         // Spaces at a wrap: the paragraph goes on.
         Some(_) => position.end < n,
     };
-    let aligned_end = trimmed
+    // A soft hyphen the line wraps at without a drawn hyphen is not its last character.
+    let shown = if tail.is_empty() && position.end < n {
+        sg.get(index..trimmed).and_then(|line| line.iter().rposition(|g| !g.is_soft_hyphen())).map_or(trimmed, |k| index + k + 1)
+    } else {
+        trimmed
+    };
+    let aligned_end = shown
         .checked_sub(1)
         .and_then(|k| sg.get(k))
         .filter(|g| trimmed > index && !g.level.is_rtl() && !cx.vertical && !paragraph.rtl && hyphen.is_none() && hang.is_none() && opt_r == 0.0);

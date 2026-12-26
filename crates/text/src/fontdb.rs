@@ -482,6 +482,57 @@ mod race_tests {
     }
 }
 
+#[cfg(test)]
+mod no_hyphen_tests {
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    use super::*;
+
+    /// When no font has a hyphen, a line may still end at a soft hyphen, with nothing drawn and no
+    /// room left there, and automatic hyphenation breaks no word.
+    #[test]
+    fn type_has_no_hyphen_and_no_gap_when_no_font_has_one() {
+        const FAMILY: &str = "Lonely Sans";
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(crate::test_fonts::limited_font(FAMILY, "LonelySans-Regular", "internatolz ").expect("the test font builds")), 1);
+        db.set_system_fallback(false);
+        db.write_faces().retain(|f| f.family == FAMILY);
+        let point = |text: &str| {
+            let style = CharStyle { font_family: FAMILY.into(), size: 20.0, ..CharStyle::default() };
+            TextObject::point(kurbo::Point::ZERO, text, style)
+        };
+        // Wide enough for "internationa", one letter past the hyphenation point after "internation".
+        let area = |text: &str, hyphenate: bool, tracking: f64| {
+            let mut t = point(text);
+            t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 105.0, 300.0).to_path(0.1)) };
+            t.xf = kurbo::Affine::IDENTITY;
+            t.para.justify = vectorcraft_doc::Justify::Center;
+            t.para.hyphenate = hyphenate;
+            t.runs[0].style.tracking = tracking;
+            crate::layout(&db, &t)
+        };
+        let soft = area("internation\u{AD}alization", true, 0.0);
+        assert_eq!(soft.lines.len(), 2, "{:?}", soft.lines);
+        assert_eq!(soft.lines[0].end, "internation\u{AD}".len(), "the line ends at the soft hyphen");
+        assert!(!soft.glyphs.iter().any(|g| g.len == 0), "no hyphen is drawn at the soft hyphen");
+        let word = &crate::layout(&db, &point("internation")).lines[0];
+        let (width, want) = (soft.lines[0].x1 - soft.lines[0].x0, word.x1 - word.x0);
+        assert!((width - want).abs() < 1e-6, "no gap at the soft hyphen: {width} against {want}");
+        // The tracking after the last letter (25/1000 of a 20 pt em) stays out of an aligned line.
+        let tracked = area("internation\u{AD}alization", true, 25.0);
+        let trailing: Vec<f64> = tracked.lines.iter().map(|l| l.trailing).collect();
+        assert_eq!(trailing.len(), 2);
+        assert!((trailing[0] - 0.5).abs() < 1e-9, "the line that ends at the soft hyphen: {trailing:?}");
+        // Automatic hyphenation: the word breaks where it does with Hyphenate off.
+        let [on, off] = [true, false].map(|hyphenate| area("internationalization", hyphenate, 0.0));
+        let ends = |l: &crate::TextLayout| l.lines.iter().map(|l| l.end).collect::<Vec<_>>();
+        assert_eq!(ends(&off), ["internationa".len(), "internationalization".len()]);
+        assert_eq!(ends(&on), ends(&off));
+        assert!(!on.glyphs.iter().any(|g| g.len == 0), "automatic hyphenation draws no hyphen");
+    }
+}
+
 #[cfg(all(test, feature = "bundled-fonts"))]
 mod bundled_catalog_tests {
     use super::*;

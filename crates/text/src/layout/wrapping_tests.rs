@@ -51,6 +51,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             upright: false,
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
+            hyphen: None,
         })
         .collect()
 }
@@ -146,6 +147,7 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
                 set_runs: Vec::new(),
                 inlines: vec![None],
                 faces: vec![std::cell::OnceCell::new()],
+                hyphens: HashMap::new(),
                 default: style.clone(),
                 opts: &opts,
                 vertical: false,
@@ -2431,6 +2433,30 @@ fn custom_mojikumi_fixed_pairs_do_not_supply_push_in_squeeze() {
     assert_eq!(end(&[]), 3);
     assert_eq!(end(&[Some(0.0), Some(0.0), None, None]), 1);
     assert_eq!(end(&[Some(1.0), Some(1.0), None, None]), 3);
+}
+
+/// A hyphen from another face is as large as the type, also when the two faces have different units
+/// per em.
+#[test]
+fn a_hyphen_from_another_face_is_set_at_the_size_of_the_type() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").to_vec());
+    let font = crate::test_fonts::limited_font("Nohyphen Sans", "NohyphenSans-Regular", "A").expect("the test font builds");
+    assert_eq!(db.add_font(font), 1);
+    let own = db.face("Nohyphen Sans", "Regular").unwrap();
+    let other = db.face("Inter", "Regular").unwrap();
+    assert_eq!(other.family, "Inter");
+    assert_ne!(own.units_per_em(), other.units_per_em(), "the faces have different units");
+    let mut glyph = synthetic_glyphs(&[(0, 1, 10.0, 'A')]).remove(0);
+    glyph.sx = 20.0 / own.units_per_em();
+    glyph.sy = glyph.sx;
+    glyph.face = own;
+    glyph.hyphen = Some((Arc::clone(&other), other.glyph_for('-')));
+    let hyphen = crate::shape::hyphen_glyph(&glyph);
+    let scale = 20.0 / other.units_per_em();
+    assert_eq!((hyphen.face.id(), hyphen.gid), (other.id(), other.glyph_for('-')));
+    assert!((hyphen.sx - scale).abs() < 1e-12 && (hyphen.sy - scale).abs() < 1e-12, "{} {}", hyphen.sx, hyphen.sy);
+    assert!((hyphen.adv - other.advance(hyphen.gid) * scale).abs() < 1e-9, "{}", hyphen.adv);
 }
 
 #[test]

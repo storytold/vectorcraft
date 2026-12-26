@@ -4,7 +4,7 @@ use super::region::Region;
 use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
 use super::{
-    Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
+    Affine, BezPath, CharStyle, Ctx, FontDb, HashMap, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
     VerticalAlign, keep_lone_ligature_carets,
 };
 
@@ -710,6 +710,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         db,
         text: &text,
         faces,
+        hyphens: HashMap::new(),
         runs,
         set_runs,
         inlines,
