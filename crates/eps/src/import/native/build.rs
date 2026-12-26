@@ -376,14 +376,16 @@ fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId
     restyled.into_iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, area)| area).collect()
 }
 
-/// The boxes of `doc`'s symbol instances `ids`, measured by their symbols' art. An instance that draws
-/// nothing on the page ([`ai::undrawn`]) has none.
+/// The boxes of `doc`'s symbol instances `ids`, measured by their symbols' art and cut to the clipping
+/// paths round them ([`ai::clipped_box`]). An instance that draws nothing on the page ([`ai::undrawn`])
+/// has none.
 fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
     if ids.is_empty() {
         return vec![];
     }
     let (symbols, undrawn) = (doc.symbol_boxes(), ai::undrawn(doc));
-    ids.iter().filter(|id| !undrawn.contains(id)).filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+    let shown = ids.iter().filter(|id| !undrawn.contains(id));
+    shown.filter_map(|id| ai::clipped_box(doc, *id, doc.node(*id)?.visual_bounds_with(&symbols)?)).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -4314,8 +4316,9 @@ mod candidate_tests {
     /// The boxes left out of the comparison for symbol instances read with their art style are those
     /// of the art their symbols draw where they place it; an id the document lost has none, and
     /// neither has an instance in a hidden group or layer, or in one at 0% opacity. In a knockout group,
-    /// art at 0% opacity still hides what is below it, and keeps its box. The looks of other objects and
-    /// linked images' placeholders are left out as instances are.
+    /// art at 0% opacity still hides what is below it, and keeps its box, but not in a group in it whose
+    /// own knockout is off. The looks of other objects and linked images' placeholders are left out as
+    /// instances are. A box is cut to the clipping paths round its instance.
     #[test]
     fn an_instances_box_is_its_symbols_art_placed() {
         let mut doc = Document::new(100.0, 100.0);
@@ -4353,6 +4356,27 @@ mod candidate_tests {
         assert_eq!(left_out(&doc), (0, 0, 0));
         (doc.node_mut(layer).unwrap().opacity, doc.node_mut(layer).unwrap().visible) = (1.0, false);
         assert_eq!(left_out(&doc), (0, 0, 0));
+
+        // GUARDS: an instance at 0% opacity in a group with its knockout off left its box out.
+        doc.node_mut(layer).unwrap().visible = true;
+        doc.node_mut(group).unwrap().opacity = 1.0;
+        doc.node_mut(inner).unwrap().opacity = 0.0;
+        assert_eq!(left_out(&doc), (2, 4, 2));
+        doc.node_mut(group).unwrap().knockout = vectorcraft_doc::Knockout::Off;
+        assert_eq!(left_out(&doc), (1, 2, 1));
+
+        // GUARDS: an instance left all of its box out, past the clipping path round it.
+        doc.node_mut(inner).unwrap().opacity = 1.0;
+        for (clip, cut) in [(Rect::new(0.0, 0.0, 40.0, 100.0), Some(40.0)), (Rect::new(60.0, 0.0, 90.0, 100.0), None)] {
+            let mut doc = doc.clone();
+            let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(clip), Default::default());
+            doc.insert(Some(group), 0, path).unwrap();
+            if let NodeKind::Group { clip, .. } = &mut doc.node_mut(group).unwrap().kind {
+                *clip = true;
+            }
+            let right: Vec<f64> = super::instance_boxes(&doc, &[inner]).iter().map(|b| b.x1).collect();
+            assert_eq!(right, Vec::from_iter(cut));
+        }
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,

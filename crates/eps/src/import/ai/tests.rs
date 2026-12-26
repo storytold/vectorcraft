@@ -13139,6 +13139,10 @@ fn a_symbol_instance_takes_a_style_of_effects() {
     assert_eq!((effects, a[0].opacity), (vec!["stylize.dropShadow"], 0.6));
     // Its look holds the instance, whose area is left out of the comparison with the page.
     assert_eq!(r.restyled_instances, [a[0].id]);
+    // GUARDS: the look left out a box of a size that no art has: it was measured without the symbol's.
+    assert_eq!(r.restyled, []);
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", false))));
+    assert_eq!((r.restyled_instances.len(), r.restyled.len()), (1, 1), "a look drawn as a path has its box");
 
     let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
     let a = art(&r.doc);
@@ -13164,7 +13168,7 @@ fn styled_objects_in_a_hidden_layer_leave_no_area_out() {
     let shown = layer(&art_of);
     let hidden = shown.replacen("\n1 1 1 1 0 0 1", "\n0 1 1 1 0 0 1", 1);
     assert_ne!(shown, hidden);
-    for (layer, visible, left_out) in [(shown, true, (1, 2)), (hidden, false, (0, 0))] {
+    for (layer, visible, left_out) in [(shown, true, (1, 1)), (hidden, false, (0, 0))] {
         let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer));
         assert_eq!(r.doc.layers[0].visible, visible);
         let effects: Vec<usize> = art(&r.doc).iter().map(|n| n.appearance.effects.len()).collect();
@@ -13183,7 +13187,7 @@ fn styled_objects_in_a_hidden_group_leave_no_area_out() {
     let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
     let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped;
     for (open, close) in [("u\n", "U\n"), ("q\n", "Q\n"), ("u\nu\n", "U\nU\n")] {
-        for (hide, visible, left_out) in [("0 Xw\n", true, (1, 3)), ("1 Xw\n", false, (0, 0))] {
+        for (hide, visible, left_out) in [("0 Xw\n", true, (1, 2)), ("1 Xw\n", false, (0, 0))] {
             let body = layer(&format!("0 Ae\n{hide}{open}0 Xw\n{art_of}{close}"));
             let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
             assert_eq!(art(&r.doc)[0].visible, visible, "{hide}{open}");
@@ -13205,12 +13209,12 @@ fn objects_in_a_group_at_0_percent_opacity_draw_nothing() {
     let grouped = format!("0 Ae\nu\n{square}U\n{}1 (Shadow) XW\n", on_hidden_lines(&format!("0 Ae\nu\n{square}U\n")));
     let image = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "");
     let art_of = styled_instance("Shadow", true) + &styled_square("Shadow") + &grouped + &image;
-    for (opacity, drawn) in [("0", 0), ("0.5", 5)] {
+    for (opacity, drawn) in [("0", 0), ("0.5", 4)] {
         let body = layer(&format!("0 Ae\nu\n{art_of}U\n0 {opacity} 0 2 0 Xy\n0 0 Xd\n6 () XW\n"));
         let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &body));
         let areas = r.restyled.iter().chain(&r.placeholders).map(|(id, _)| *id);
         let ids: Vec<_> = areas.chain(r.restyled_instances.iter().copied()).collect();
-        assert_eq!((r.restyled.len(), r.placeholders.len(), r.restyled_instances.len()), (3, 1, 1), "{opacity}");
+        assert_eq!((r.restyled.len(), r.placeholders.len(), r.restyled_instances.len()), (2, 1, 1), "{opacity}");
         assert!(ids.iter().all(|id| r.doc.node(*id).is_some()), "{opacity}: {ids:?}");
         let undrawn = undrawn(&r.doc);
         assert_eq!(ids.iter().filter(|id| !undrawn.contains(id)).count(), drawn, "{opacity}");

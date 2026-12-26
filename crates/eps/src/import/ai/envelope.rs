@@ -1561,7 +1561,7 @@ pub(crate) fn undrawn(doc: &Document) -> BTreeSet<NodeId> {
         if undrawn {
             out.insert(n.id);
         }
-        let knocks_out = knocks_out || n.knockout == Knockout::On;
+        let knocks_out = n.knocks_out(knocks_out);
         n.children().into_iter().flatten().for_each(|c| walk(c, undrawn, knocks_out, out));
     }
     let mut out = BTreeSet::new();
@@ -1687,7 +1687,7 @@ pub(super) fn can_go(holder: &Node, at: usize) -> bool {
 
 /// What the boxes of the clipping paths round object `id` of `doc` leave of `bounds`, or `None` when
 /// they leave nothing.
-fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
+pub(crate) fn clipped_box(doc: &Document, id: NodeId, bounds: Rect) -> Option<Rect> {
     let (mut inner, mut left) = (id, bounds);
     while let Some((Some(outer), at, _)) = doc.position(inner) {
         let clip = doc.node(outer).filter(|n| at > 0 && n.clips()).and_then(|n| n.children()?.first()?.geometric_bounds());

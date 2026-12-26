@@ -1111,7 +1111,7 @@ impl<'a> Reader<'a> {
             });
             // A look in a hidden layer or group draws nothing on the page.
             let look_shows = containers_show && !hidden && look.visible;
-            let left_out = look.visual_bounds().filter(|_| look_shows && object.visible);
+            let left_out = look_box(&object, &look).filter(|_| look_shows && object.visible);
             if let Some(b) = left_out {
                 self.restyled.push((object.id, b));
             }
@@ -2007,6 +2007,23 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
     });
     let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
     WeighedStroke::new(object, appearance, at, width)
+}
+
+/// The box of `look`, the drawn look of `object`. That of a symbol instance is measured without the
+/// instances in it, whose size is known only with their symbols' art: the box of `object` itself is left
+/// out for them ([`note_instance`]).
+fn look_box(object: &Node, look: &Node) -> Option<Rect> {
+    fn without_instances(n: &Node) -> Option<Node> {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return None;
+        }
+        let mut n = n.clone();
+        if let Some(children) = n.children_mut() {
+            *children = children.iter().filter_map(|c| without_instances(c).map(Arc::new)).collect();
+        }
+        Some(n)
+    }
+    if matches!(object.kind, NodeKind::SymbolInstance { .. }) { without_instances(look)?.visual_bounds() } else { look.visual_bounds() }
 }
 
 /// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
