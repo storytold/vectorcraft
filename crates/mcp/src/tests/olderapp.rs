@@ -140,8 +140,8 @@ fn a_group_named_with_its_member_flips_about_the_page_center_in_an_older_app() {
 
 /// The older app keeps its own center where that is the page center already, or where the bounds it
 /// reports are not what it transforms about: a box that is not turned, a guide or an anchor selected,
-/// Use Preview Bounds or Measure Type by Glyph Bounds, or a drag in progress. The scale runs once after the refusal, with no
-/// `origin`, and the answer warns of the center unless the box is not turned.
+/// Use Preview Bounds or Measure Type by Glyph Bounds, or a drag in progress. The scale runs once
+/// after the refusal, with no `origin`, and the answer warns of the center unless the box is not turned.
 #[test]
 fn an_older_app_keeps_its_own_center_when_the_reported_bounds_do_not_give_it() {
     type Prepare = fn(&mut Server, u64);
