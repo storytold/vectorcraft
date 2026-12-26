@@ -201,9 +201,15 @@ pub(super) fn set(app: &mut VectorcraftApp, on: bool) {
     // (An Image Trace object is traced again by the caller.)
     if let Some((doc, id)) = target.object.filter(|_| !target.is_trace) {
         // The panel shows the same box for this picture, also after a preset with a setting of its own.
-        if let Some(params) = app.ui.image_trace_panel.shown.params.as_object_mut() {
+        // It leaves the object it showed first, so the preset's setting does not come back over this one later.
+        let list = presets(app);
+        let mut shown = std::mem::take(&mut app.ui.image_trace_panel.shown);
+        let changes: Vec<_> = app.session.trace_preset_changes_since(0).collect();
+        super::sync_with_object(&mut shown, &target, &list.presets, &changes);
+        if let Some(params) = shown.params.as_object_mut() {
             params.remove("enlarge");
         }
+        app.ui.image_trace_panel.shown = shown;
         crate::trace_runs::set_enlarge(app, doc, id, on);
     }
 }

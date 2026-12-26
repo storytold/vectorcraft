@@ -59,21 +59,25 @@ impl Model {
         kept.clone()
     }
 
-    /// The model's file where a download puts it, in any of the model folders.
-    fn on_this_computer(&self) -> Option<PathBuf> {
-        let file = self.route.weights()?;
-        let folders = self.folders.list().ok()?;
-        let places = folders.iter().map(|folder| Path::new(&folder.path).join(&file.folder).join(&file.filename));
-        places.into_iter().find(|path| std::fs::metadata(path).is_ok_and(|found| found.is_file() && found.len() == file.size_bytes))
+    /// The files that have the model's name and size where a download puts it, in the order of the model folders. Any
+    /// of them can be damaged. A folder is looked at once its turn comes.
+    fn on_this_computer(&self) -> impl Iterator<Item = PathBuf> {
+        let file = self.route.weights();
+        self.folders.list().unwrap_or_default().into_iter().filter_map(move |folder| {
+            let file = file?;
+            let path = Path::new(&folder.path).join(&file.folder).join(&file.filename);
+            let found = std::fs::metadata(&path).ok()?;
+            (found.is_file() && found.len() == file.size_bytes).then_some(path)
+        })
     }
 
-    /// The model, downloaded first when no folder has it and it `may_download`.
+    /// The model, from the first folder with a good file. Downloaded first when no folder has one and it `may_download`.
     fn ready(&self, may_download: bool, report: &(dyn Fn(EnlargeStep) -> bool + Sync)) -> Result<Arc<Enlarger>, EnlargeError> {
         let reading = || if report(EnlargeStep::Enlarging { done: 0, total: 0 }) { Ok(()) } else { Err(EnlargeError::Stopped) };
         if let Some(model) = self.loaded() {
             return Ok(model);
         }
-        if let Some(weights) = self.on_this_computer() {
+        for weights in self.on_this_computer() {
             reading()?;
             if let Some(model) = self.load(&weights) {
                 return Ok(model);
@@ -144,13 +148,21 @@ impl PictureEnlarger for Model {
         let small =
             Picture { width: picture.width as usize, height: picture.height as usize, channels: 4, samples: Samples::Eight(picture.rgba.clone()) };
         let made = model.enlarge(&small, &cancel, &mut |step| tell(step.done, step.total));
-        match made {
-            Ok(large) => image(large).ok_or(EnlargeError::Failed),
-            Err(_) if cancel.load(Ordering::Relaxed) => Err(EnlargeError::Stopped),
-            Err(error) => {
-                log::warn!("AI Enlarge: the picture was not enlarged: {error}");
-                Err(EnlargeError::Failed)
-            }
+        finished(made, cancel.load(Ordering::Relaxed))
+    }
+}
+
+/// What the model `made`, unless a report asked to stop: the last one can, after which the model still hands over its
+/// picture.
+fn finished<E: std::fmt::Display>(made: Result<Picture, E>, stopped: bool) -> Result<TraceImage, EnlargeError> {
+    if stopped {
+        return Err(EnlargeError::Stopped);
+    }
+    match made {
+        Ok(large) => image(large).ok_or(EnlargeError::Failed),
+        Err(error) => {
+            log::warn!("AI Enlarge: the picture was not enlarged: {error}");
+            Err(EnlargeError::Failed)
         }
     }
 }
@@ -214,10 +226,48 @@ mod tests {
         let path = folder.join(&file.filename);
         let made = std::fs::File::create(&path).unwrap();
         made.set_len(file.size_bytes - 1).unwrap();
-        assert_eq!(model.on_this_computer(), None);
+        assert_eq!(model.on_this_computer().next(), None);
         made.set_len(file.size_bytes).unwrap();
-        assert_eq!(model.on_this_computer(), Some(path));
+        assert_eq!(model.on_this_computer().collect::<Vec<_>>(), [path]);
         assert!(matches!(model.ready(false, &|_| true), Err(EnlargeError::NoModel)));
+    }
+
+    /// A damaged file does not hide the file of a later folder: each is read until one is good.
+    #[test]
+    fn the_file_of_a_later_folder_is_read_after_a_damaged_one() {
+        let (model, dir) = model();
+        let second = dir.path().join("second");
+        std::fs::create_dir(&second).unwrap();
+        model.folders.add(&second, None).unwrap();
+        let file = model.route.weights().unwrap().clone();
+        let mut paths = vec![];
+        for folder in model.folders.list().unwrap() {
+            let folder = PathBuf::from(&folder.path).join(&file.folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join(&file.filename);
+            std::fs::File::create(&path).unwrap().set_len(file.size_bytes).unwrap();
+            paths.push(path);
+        }
+        assert_eq!(paths.len(), 2);
+        assert_eq!(model.on_this_computer().collect::<Vec<_>>(), paths);
+        let read = AtomicUsize::new(0);
+        let report = |step| {
+            assert_eq!(step, EnlargeStep::Enlarging { done: 0, total: 0 });
+            read.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        assert!(matches!(model.ready(false, &report), Err(EnlargeError::NoModel)));
+        assert_eq!(read.into_inner(), 2);
+    }
+
+    /// The last progress report can ask to stop after the model has made its picture.
+    #[test]
+    fn a_picture_made_after_the_cancel_is_not_taken() {
+        let made = || Ok::<_, String>(Picture { width: 1, height: 1, channels: 4, samples: Samples::Eight(vec![7; 4]) });
+        assert_eq!(finished(made(), true), Err(EnlargeError::Stopped));
+        assert_eq!(finished(made(), false), Ok(TraceImage { width: 1, height: 1, rgba: vec![7; 4] }));
+        assert_eq!(finished(Err("stopped"), true), Err(EnlargeError::Stopped));
+        assert_eq!(finished(Err("broken"), false), Err(EnlargeError::Failed));
     }
 
     #[test]
