@@ -286,7 +286,7 @@ pub fn family_style(name: &str) -> (String, String) {
 /// `28-Days-Later-Regular` gives `28 Days Later` and `Regular`. A name with no such part splits at
 /// its hyphen when it has just one (`MyriadPro-BoldCond`); otherwise the whole name is the family,
 /// in Regular (`Black-Ops-One` is Black Ops One). The family's hyphens become spaces.
-fn split_name(name: &str) -> (String, String) {
+pub(super) fn split_name(name: &str) -> (String, String) {
     let one_hyphen = || name.find('-').filter(|_| name.matches('-').count() == 1);
     let (family, style) = match vectorcraft_pdf::style_split(name).or_else(one_hyphen) {
         Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
@@ -492,7 +492,7 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = (&*name != ".notdef").then(|| named_char(0, &name).unwrap_or('\u{2022}'));
+                        let ch = (&*name != ".notdef").then(|| any_char(&name).unwrap_or('\u{2022}'));
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap: one code, in a copy of the composite font.
                         let named = self.holding_codes(&[0], |it| {
@@ -824,6 +824,17 @@ impl Interp<'_> {
         d.insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         // Found again only once it is whole.
         let font = DictRef::new(d);
+        // A longer name isn't read when the font sets type.
+        if font_name(k).is_some() && super::symbol::has_encoding(&text) {
+            // Looking the font up, and about 200 names, each with text of its own.
+            self.spend(300)?;
+            self.alloc(256 * 64)?;
+            if let Some(encoding) = super::symbol::encoding(&text) {
+                let mut font = font.borrow_mut();
+                font.insert(Key::name("Encoding"), encoding);
+                font.insert(Key::name(super::symbol::BUILT_IN), key.obj());
+            }
+        }
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
     }
@@ -926,11 +937,14 @@ impl Interp<'_> {
 
     /// The character each code of `s` stands for in the current font (one found by name, whose
     /// program isn't in the file): the one its glyph name says (the standard encodings by their
-    /// codes' names), else the code read as Latin-1.
+    /// codes' names; Symbol's and ITC Zapf Dingbats' names as [`super::symbol`] lists them), else the
+    /// code read as Latin-1.
     fn named_chars(&self, s: &[u8]) -> Vec<char> {
         let Some(font) = self.g.font.clone() else { return s.iter().map(|b| char::from(*b)).collect() };
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
+        // Symbol and ITC Zapf Dingbats show nothing for the codes their encoding leaves out.
+        let left_out = super::symbol::left_out(&f);
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
@@ -940,8 +954,9 @@ impl Interp<'_> {
                     name = Rc::from(standard_name(code, iso));
                 }
                 match &*name {
+                    ".notdef" if left_out.is_some_and(|gaps| gaps[usize::from(code)]) => '\0',
                     ".notdef" => char::from(code),
-                    n => named_char(code, n).unwrap_or(char::from(code)),
+                    n => named_char(code, n).or_else(|| super::symbol::char_named(n)).unwrap_or(char::from(code)),
                 }
             })
             .collect()
@@ -2274,7 +2289,8 @@ impl Interp<'_> {
                 continue;
             }
             // A CID stands for no character (its code is only the CID's low byte).
-            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), glyph_char) };
+            let by_code = || code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}');
+            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(by_code, glyph_char) };
             if c != '\u{2022}' {
                 text.push(c);
             }
@@ -2337,7 +2353,8 @@ impl Interp<'_> {
             return Ok(Vec2::ZERO);
         }
         // Set as type in the descendant's font, under the composite font's matrix.
-        let c = g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
+        // `show` reads the code through the descendant's encoding.
+        let c = g.name.as_deref().map_or(char::from(g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
         let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
         let sized = self.transformed(&g.font, g.outer)?;
         let held = font_bytes(&g.font);
@@ -2755,48 +2772,44 @@ const TRACKING: std::ops::RangeInclusive<f64> = -1000.0..=10000.0;
 /// at ([`Interp::file_cmap_split`]).
 const MAX_CMAP_NAME: usize = 128;
 
-/// The glyph names of the standard, Windows-1252 and Mac Roman encodings that type can be set by,
-/// with their characters ([`named_char`]).
+/// The glyph names of the standard, Windows-1252, Mac Roman, Symbol and ITC Zapf Dingbats encodings
+/// that type can be set by, with their characters.
 static READ_NAMES: std::sync::LazyLock<Vec<(&str, char)>> = std::sync::LazyLock::new(|| {
     use skrifa::raw::ps::encoding::PredefinedEncoding;
     let standard = (0x20u8..=0xff).map(|c| PredefinedEncoding::Standard.name(c));
-    let mut names: Vec<_> = standard.chain(crate::latin::names()).filter(|n| *n != ".notdef").collect();
+    let mut names: Vec<_> = standard.chain(crate::latin::names()).chain(super::symbol::names()).filter(|n| *n != ".notdef").collect();
     names.sort_unstable();
     names.dedup();
-    names.into_iter().filter_map(|n| Some((n, named_char(0, n)?))).collect()
+    names.into_iter().filter_map(|n| Some((n, any_char(n)?))).collect()
 });
 
-/// The names of [`READ_NAMES`] that the Symbol font has (PLRM 3rd ed., Appendix E).
-const SYMBOL_GLYPHS: &str = "space exclam numbersign percent ampersand parenleft parenright plus comma period slash zero one two three four five six \
-                             seven eight nine colon semicolon less equal greater question bracketleft bracketright underscore braceleft bar \
-                             braceright Euro lessequal fraction infinity florin degree plusminus greaterequal multiply partialdiff bullet divide \
-                             notequal approxequal ellipsis logicalnot product summation integral radical lozenge Omega Delta mu pi";
+/// The character glyph name `name` says ([`named_char`]), also one of Symbol or ITC Zapf Dingbats.
+fn any_char(name: &str) -> Option<char> {
+    named_char(0, name).or_else(|| super::symbol::char_named(name))
+}
 
 /// Which of [`READ_NAMES`] a font can have, by its name: Symbol and dingbats fonts have no Latin
-/// letters, whatever font stands in for them.
+/// letters, whatever font stands in for them. `Own` has the font's table in [`super::symbol`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum GlyphNames {
     Any,
-    Symbol,
+    Own(&'static str),
     Dingbats,
 }
 
 impl GlyphNames {
     fn of(font: &str) -> Self {
-        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
-        if family == "symbol" {
-            Self::Symbol
-        } else if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) {
-            Self::Dingbats
-        } else {
-            Self::Any
+        if let Some(table) = super::symbol::table(font) {
+            return Self::Own(table);
         }
+        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
+        if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) { Self::Dingbats } else { Self::Any }
     }
 
     fn has(self, glyph: &str) -> bool {
         match self {
             Self::Any => true,
-            Self::Symbol => SYMBOL_GLYPHS.split(' ').any(|n| n == glyph),
+            Self::Own(table) => super::symbol::has_glyph(table, glyph),
             Self::Dingbats => glyph == "space",
         }
     }
@@ -2843,10 +2856,11 @@ const MAX_TYPE42: usize = 16;
 
 /// The character code `code` of font `f` stands for: its glyph name's, or the code read as
 /// Latin-1 when the font names no glyph for it (a font found by name, whose program isn't run).
-fn code_char(f: &Dict, code: u8) -> char {
+/// `None` for a name that says no character and a code Symbol or ITC Zapf Dingbats leaves out.
+fn code_char(f: &Dict, code: u8) -> Option<char> {
     match &*glyph_name(f, code) {
-        ".notdef" => char::from(code),
-        name => glyph_char(name),
+        ".notdef" => super::symbol::left_out(f).is_none_or(|gaps| !gaps[usize::from(code)]).then_some(char::from(code)),
+        name => named_char(code, name).or_else(|| super::symbol::char_named(name)),
     }
 }
 
