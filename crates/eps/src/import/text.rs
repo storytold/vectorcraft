@@ -2,6 +2,7 @@
 //! type in the app's font of that name, sized and turned as the font matrix and the current
 //! transform say.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use std::sync::Arc;
@@ -1071,7 +1072,7 @@ impl Interp<'_> {
     /// font kept from the file for their family and style, when that family isn't installed and
     /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
     /// one that font has for it, `None` not kept (the family is available, the type draws nothing
-    /// or is drawn apart, or a glyph can't be read).
+    /// or is drawn apart, or a glyph for a visible character has unsupported outlines or can't be read).
     fn keep_file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain]) -> Res<Option<bool>> {
         if self.g.paint.is_none() || self.g.null || self.out.apart > 0 {
             return Ok(None);
@@ -1082,17 +1083,20 @@ impl Interp<'_> {
         if family.is_empty() || db.find_family(&family).is_some_and(|name| db.has_installed_family(&name) || db.composite_font(&name).is_some()) {
             return Ok(None);
         }
-        let mut file = Vec::with_capacity(glyphs.len());
-        for g in glyphs {
-            let Some(ch) = g.ch.filter(|c| !c.is_control()) else { continue };
-            let Some((outline, advance)) = data.glyph(g.gid) else { return Ok(None) };
-            self.spend(data.take_work())?;
-            // Ems, y up, onto thousandths of an em.
-            file.push(FileGlyph { ch, outline: Affine::scale(1000.0) * outline, advance: advance * 1000.0 });
-        }
-        if file.is_empty() {
+        if let Embedded::TrueType(font) = data
+            && glyphs.iter().any(|g| g.gid != 0 && g.ch.is_some_and(|ch| !ch.is_control()) && !font.drawn(g.gid))
+        {
+            self.out.warn(OTHER_OUTLINES);
             return Ok(None);
         }
+        let mut held = 0;
+        let file = match self.file_glyphs(data, glyphs, &mut held) {
+            Ok(Some(file)) => file,
+            none => {
+                self.unalloc(held);
+                return none.map(|_| None);
+            }
+        };
         let postscript = match name.split_once('+') {
             Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest.to_string(),
             _ => name.clone(),
@@ -1102,12 +1106,40 @@ impl Interp<'_> {
         let info = || FileFontInfo { family: family.clone(), style: style.clone(), postscript, ascent, descent, fs_type };
         let font = self.out.file_glyphs.font(&family, &style, info);
         if !self.out.file_glyphs.fits(font, &file) {
+            self.unalloc(held);
             return Ok(Some(false));
         }
         for g in file {
-            self.out.file_glyphs.add(font, g);
+            let bytes = std::mem::size_of_val(g.outline.elements());
+            if !self.out.file_glyphs.add(font, g) {
+                self.unalloc(bytes);
+            }
         }
         Ok(Some(true))
+    }
+
+    /// The glyphs of the characters that codes `glyphs` in font program `data` stand for, each
+    /// character and glyph once; `None` when there is none or one can't be read. `held` goes up by
+    /// the bytes of the compact outlines, which are counted against the memory limit.
+    fn file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain], held: &mut usize) -> Res<Option<Vec<FileGlyph>>> {
+        let mut file = vec![];
+        let mut read = HashSet::new();
+        for g in glyphs {
+            let Some(ch) = g.ch.filter(|c| !c.is_control()) else { continue };
+            if !read.insert((ch, g.gid)) {
+                continue;
+            }
+            let Some((mut outline, advance)) = self.carried_glyph(data, g.gid, Draw::Fill)? else { return Ok(None) };
+            self.spend_outline(outline.elements().len())?;
+            let bytes = std::mem::size_of_val(outline.elements());
+            self.alloc(bytes)?;
+            *held += bytes;
+            // Ems, y up, onto thousandths of an em. The stored path has room for just its elements.
+            outline.apply_affine(Affine::scale(1000.0));
+            let outline = craft_geom::BezPath::from_vec(outline.elements().to_vec());
+            file.push(FileGlyph { ch, outline, advance: advance * 1000.0 });
+        }
+        Ok((!file.is_empty()).then_some(file))
     }
 
     /// The codes `codes` (each standing for some of its characters, or none) shown in the current
@@ -1341,9 +1373,7 @@ impl Interp<'_> {
         let mut text = String::new();
         let mut pen = at;
         for (i, (g, &code)) in glyphs.iter().zip(s).enumerate() {
-            let glyph = data.glyph(g.gid);
-            self.spend(data.take_work())?;
-            if let Some(outline) = glyph.map(|o| o.0) {
+            if let Some((outline, _)) = self.carried_glyph(data, g.gid, Draw::Fill)? {
                 self.type42_paint(outline, pen, f1, Draw::Fill)?;
             }
             let d = spacing.advance(i, i64::from(code), f1 * Point::new(g.width, 0.0) - f1 * Point::ZERO);
@@ -1366,6 +1396,29 @@ impl Interp<'_> {
         // Measuring a glyph reads its outline too, so `stringwidth` in a loop pays for it.
         self.spend_outline(outline.elements().len())?;
         self.paint_outline(outline, at, fm, paint)
+    }
+
+    /// Glyph `gid` of font program `data`: its outline and advance width, in ems (y up), or `None`
+    /// when it can't be read. Unsupported TrueType outlines are empty and warn when a nonzero
+    /// glyph needs its outline.
+    /// What reading it goes through is counted against the operation budget:
+    /// a TrueType glyph's components and points before it is drawn ([`super::type42::glyph_ops`]),
+    /// since its outline doesn't show the components that draw nothing, and the bytes of a Type 1
+    /// glyph's charstrings after they are run. The outline's own elements are counted by
+    /// [`Self::spend_outline`].
+    pub(super) fn carried_glyph(&mut self, data: &Embedded, gid: u32, draw: Draw) -> Res<Option<(craft_geom::BezPath, f64)>> {
+        if let Embedded::TrueType(font) = data
+            && gid != 0
+        {
+            if font.drawn(gid) {
+                self.spend(super::type42::glyph_ops(&font.data, gid, self.ops_left()))?;
+            } else if draw != Draw::No {
+                self.out.warn(OTHER_OUTLINES);
+            }
+        }
+        let glyph = data.glyph(gid);
+        self.spend(data.take_work())?;
+        Ok(glyph)
     }
 
     /// Count a glyph outline of `elements` path elements against the operation budget.
@@ -1415,9 +1468,7 @@ impl Interp<'_> {
             let (_, f1) = self.font()?;
             let mut pen = self.user_point()?;
             for g in &glyphs {
-                let glyph = data.glyph(g.gid);
-                self.spend(data.take_work())?;
-                if let Some((outline, _)) = glyph {
+                if let Some((outline, _)) = self.carried_glyph(&data, g.gid, Draw::Path)? {
                     self.type42_paint(outline, pen, f1, Draw::Path)?;
                 }
                 pen += f1 * Point::new(g.width, 0.0) - f1 * Point::ZERO;
@@ -1556,12 +1607,12 @@ pub(super) struct CShowFont {
 
 /// What drawing a glyph does with it.
 #[derive(Clone, Copy, PartialEq)]
-enum Draw {
-    /// Fills it (`show`).
+pub(super) enum Draw {
+    /// Uses its outline for fill (`show`), including when keeping it in the file's font.
     Fill,
     /// Adds its outline to the current path (`charpath`).
     Path,
-    /// Only measures it (`stringwidth`).
+    /// Reads the glyph for measurement (`stringwidth`) or checks that it exists.
     No,
 }
 
@@ -1853,12 +1904,12 @@ impl Interp<'_> {
     /// A missing CID can use named fallback text or a base font's `.notdef` glyph.
     fn resolve_cid_notdef(&mut self, g: &mut Mapped, notdef_font: Option<&Obj>, notdef_name: &Rc<str>) -> Res<()> {
         let Some((cid, _)) = &g.cid else { return Ok(()) };
-        if matches!(&g.text, Some((Some(_), _))) && self.cid_glyph(&g.font, *cid)?.is_some() {
+        if matches!(&g.text, Some((Some(_), _))) && self.cid_glyph(&g.font, *cid, Draw::No)?.is_some() {
             g.text = None;
         } else if g.text.is_none()
             && let Some(Obj::Dict(d)) = notdef_font
             && !d.borrow().contains_key(&Key::name("CIDFontType"))
-            && self.cid_glyph(&g.font, *cid)?.is_none()
+            && self.cid_glyph(&g.font, *cid, Draw::No)?.is_none()
         {
             g.font = d.clone();
             g.code = 0;
@@ -1898,6 +1949,10 @@ impl Interp<'_> {
                 (super::predefined_cmap::unread_codes(&cmap, s), false)
             }
         };
+        // Control codes are the same characters in the stand-in.
+        if read && s.iter().any(|b| !b.is_ascii_control()) && super::predefined_cmap::read_by_near(&cmap) {
+            self.out.warn(NEAR_CMAP);
+        }
         let Some(mut named) = self.named_cid_font()? else { return Ok(None) };
         let mut chars = decoded.text.chars();
         for &(code, n) in &decoded.codes {
@@ -2261,7 +2316,7 @@ impl Interp<'_> {
             let f = g.font.borrow();
             if units(&f) == 1.0 { g.outer * font_matrix(&f, 1.0) } else { g.outer * font_matrix(&f, 0.001) * Affine::scale(units(&f)) }
         };
-        if let Some((outline, advance)) = self.type42_glyph(&g.font, g.code, g.name.as_deref())? {
+        if let Some((outline, advance)) = self.type42_glyph(&g.font, g.code, g.name.as_deref(), paint)? {
             self.type42_paint(outline, at, fm, paint)?;
             return Ok(fm * Point::new(advance, 0.0) - fm * Point::ZERO);
         }
@@ -2310,20 +2365,20 @@ impl Interp<'_> {
     /// A CID with no glyph or known character draws nothing, an em wide.
     fn cid_glyph_at<'a>(&mut self, g: &'a Mapped, cid: u32, notdef: Option<&'a (DictRef, u32)>, at: Point, paint: Draw) -> Res<(Vec2, &'a DictRef)> {
         let mut font = &g.font;
-        let mut glyph = self.cid_glyph(font, cid)?;
+        let mut glyph = self.cid_glyph(font, cid, paint)?;
         if glyph.is_none()
             && let Some((other, cid)) = notdef
         {
-            glyph = self.cid_glyph(other, *cid)?;
+            glyph = self.cid_glyph(other, *cid, paint)?;
             if glyph.is_none() {
-                glyph = self.cid_glyph(other, 0)?;
+                glyph = self.cid_glyph(other, 0, paint)?;
             }
             if glyph.is_some() {
                 font = other;
             }
         }
         if glyph.is_none() {
-            glyph = self.cid_glyph(font, 0)?;
+            glyph = self.cid_glyph(font, 0, paint)?;
         }
         let (em, fm) = {
             let f = font.borrow();
@@ -2346,7 +2401,7 @@ impl Interp<'_> {
 
     /// Glyph `code` (or the glyph named `name`) of font `font` from the font program it carries
     /// (a Type 42 or Type 1 font): its outline and width in ems, or `None` when it carries none.
-    fn type42_glyph(&mut self, font: &DictRef, code: u8, name: Option<&str>) -> Res<Option<(craft_geom::BezPath, f64)>> {
+    fn type42_glyph(&mut self, font: &DictRef, code: u8, name: Option<&str>, draw: Draw) -> Res<Option<(craft_geom::BezPath, f64)>> {
         let Some(data) = self.embedded(font)? else { return Ok(None) };
         let standard = font.borrow().get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
         let gid = match name {
@@ -2356,13 +2411,10 @@ impl Interp<'_> {
             }
             None => type42_code(&font.borrow(), &data, code, standard).1,
         };
-        // Reading the font's character map (once) visits each of its mappings; running a Type 1
-        // glyph's charstrings is paid for by their bytes.
+        // Reading the font's character map (once) visits each of its mappings.
         self.spend(data.take_work())?;
         self.spend(64)?;
-        let glyph = data.glyph(gid);
-        self.spend(data.take_work())?;
-        Ok(glyph)
+        self.carried_glyph(&data, gid, draw)
     }
 
     /// The codes of `s` in the current font when it is a font that carries its font program (a
@@ -2450,7 +2502,12 @@ impl Interp<'_> {
         self.spend_bytes(bytes)?;
         self.spend((elements / 16) as u64)?;
         // Fonts whose data can't be read are kept too, so they are copied only once.
-        let data = super::type42::font_data(&sfnts.borrow()).map(|d| Rc::new(super::type42::Font::new(d)));
+        let mut data = super::type42::font_data(&sfnts.borrow());
+        if data.as_ref().is_some_and(|d| super::type42::too_many_tables(d)) {
+            self.out.warn(TOO_MANY_TABLES);
+            data = None;
+        }
+        let data = data.map(|d| Rc::new(super::type42::Font::new(d)));
         if let Some(d) = &data
             && !self.type42_counted.contains(&sfnts)
         {
@@ -2760,6 +2817,13 @@ pub(super) const NEAR_CMAP: &str = "type in a CMap that VectorCraft doesn't have
 
 /// The warning for codes of a predefined CMap whose CIDs VectorCraft doesn't have, shown as the notdef glyph.
 pub(super) const UNMAPPED_CMAP: &str = "characters in a CMap that VectorCraft doesn't have are shown as missing glyphs";
+
+/// The warning for a TrueType font in the file past [`super::type42::MAX_TABLES`].
+pub(super) const TOO_MANY_TABLES: &str =
+    "a font in the file that lists more than 256 tables wasn't read: its type may show in another font or be left out";
+
+/// The warning for a font in the file whose glyphs aren't TrueType outlines ([`super::type42::Font::drawn`]).
+pub(super) const OTHER_OUTLINES: &str = "some glyph outlines in the file cannot be drawn, so those glyphs may show in another font or be left out";
 
 /// Most Type 42 fonts whose TrueType data is kept between glyphs.
 const MAX_TYPE42: usize = 16;

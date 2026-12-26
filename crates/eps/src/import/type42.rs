@@ -6,7 +6,10 @@
 //! name maps to its glyph index through `CharStrings`.
 
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlineGlyphFormat, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::raw::tables::glyf::{Glyf, Glyph};
+use skrifa::raw::tables::loca::Loca;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 
@@ -17,6 +20,10 @@ use super::obj::Obj;
 
 /// Most bytes of TrueType data a Type 42 font may carry.
 pub(super) const MAX_FONT: usize = 32 << 20;
+
+/// Most tables a Type 42 font's TrueType font may list. Reading a glyph looks up several tables,
+/// and each lookup can go through the whole list. VectorCraft's own limit.
+pub(super) const MAX_TABLES: u16 = 256;
 
 /// The TrueType font of a Type 42 font's `sfnts` strings, or `None` when an element isn't a
 /// string or the font would be larger than [`MAX_FONT`].
@@ -32,6 +39,13 @@ pub(super) fn font_data(sfnts: &[Obj]) -> Option<Vec<u8>> {
         data.extend_from_slice(s.get(..len).unwrap_or_default());
     }
     Some(data)
+}
+
+/// Whether TrueType font `data` lists more than [`MAX_TABLES`] tables. The number of tables follows
+/// the four-byte version (OpenType specification, "Table Directory":
+/// <https://learn.microsoft.com/en-us/typography/opentype/spec/otff#table-directory>).
+pub(super) fn too_many_tables(data: &[u8]) -> bool {
+    data.get(4..6).and_then(|b| b.try_into().ok()).map_or(0, u16::from_be_bytes) > MAX_TABLES
 }
 
 /// What [`font_data`] visits for `sfnts`: the elements up to the first that isn't a string, and
@@ -57,8 +71,8 @@ pub(super) struct Font {
     /// a custom `post` name is found by scanning the names before it, so each glyph is looked
     /// up once.
     names: RefCell<HashMap<u32, Option<char>>>,
-    /// The character-map mappings visited reading `chars`, not yet counted against the
-    /// operation budget (see [`Self::take_char_map_work`]).
+    /// The work reading the character map did that is not yet counted against the operation
+    /// budget (see [`Self::take_char_map_work`]).
     work: Cell<u64>,
 }
 
@@ -67,7 +81,14 @@ impl Font {
         Self { data, chars: OnceCell::new(), names: RefCell::new(HashMap::new()), work: Cell::new(0) }
     }
 
-    /// The work reading the character map did since last asked (mappings visited).
+    /// Whether [`glyph`] draws glyph `gid`: a `glyf` outline, not glyph 0 or a glyph that the
+    /// font's `VARC` table draws.
+    pub fn drawn(&self, gid: u32) -> bool {
+        FontRef::new(&self.data).is_ok_and(|font| in_glyf(&font, gid))
+    }
+
+    /// The work reading the character map did since last asked: one operation for each mapping
+    /// visited, and one for each 16 of its subtables gone through to look a character up.
     pub fn take_char_map_work(&self) -> u64 {
         self.work.take()
     }
@@ -110,6 +131,9 @@ impl Font {
     /// The glyph the font's character map gives `c`.
     pub fn gid_of(&self, c: char) -> Option<u32> {
         let font = FontRef::new(&self.data).ok()?;
+        // Each lookup goes through the list of subtables for the one to read.
+        let subtables = font.cmap().map_or(0, |cmap| cmap.encoding_records().len());
+        self.work.set(self.work.get().saturating_add(subtables as u64 / 16));
         font.charmap().map(c).map(|g| g.to_u32()).filter(|g| *g != 0)
     }
 }
@@ -128,8 +152,92 @@ pub(super) fn post_name_char(name: &str) -> Option<char> {
     (c != '\u{2022}' || name == "bullet").then_some(c).filter(|c| is_char(*c))
 }
 
+/// Most composite glyphs inside one another in a glyph the font reader (`skrifa`) draws.
+const MAX_DEPTH: u32 = 32;
+/// Most components with an outline in a glyph the font reader draws.
+const MAX_PARTS: usize = 2048;
+/// Most points in a glyph the font reader draws.
+const MAX_POINTS: usize = 65_535;
+
+/// The operations that reading glyph `gid` of TrueType font `data` counts for: one for each
+/// component the glyph and its components list, also those without an outline, and one for each 4
+/// points and contours of its simple glyphs, counted again for each composite glyph they are in,
+/// which places them again. Known before the glyph is drawn, and also for a glyph that can't be
+/// drawn: the count goes through the components as the font reader does and ends where that ends,
+/// or as soon as it passes `most`.
+pub(super) fn glyph_ops(data: &[u8], gid: u32, most: u64) -> u64 {
+    if gid == 0 {
+        return 0;
+    }
+    let Ok(font) = FontRef::new(data) else { return 0 };
+    let (Ok(loca), Ok(glyf)) = (font.loca(None), font.glyf()) else { return 0 };
+    let mut reading = Reading { loca, glyf, parts: 0, points: 0, work: 0, most: most.saturating_mul(4) };
+    if let Some(found) = reading.loca.get(GlyphId::new(gid), &reading.glyf)
+        && let Some(glyph) = found.glyph()
+    {
+        reading.count(glyph, 0);
+    }
+    reading.work.div_ceil(4)
+}
+
+/// A glyph whose data is being counted ([`glyph_ops`]).
+struct Reading<'a> {
+    loca: Loca<'a>,
+    glyf: Glyf<'a>,
+    /// Components with an outline so far.
+    parts: usize,
+    /// Points so far.
+    points: usize,
+    /// Quarters of an operation so far.
+    work: u64,
+    /// The quarters of an operation past which the count ends.
+    most: u64,
+}
+
+impl Reading<'_> {
+    /// Counts `glyph`, which is inside `depth` composite glyphs: whether the count goes on after it.
+    fn count(&mut self, glyph: &Glyph, depth: u32) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        match glyph {
+            Glyph::Simple(simple) => {
+                let points = simple.num_points();
+                self.points += points;
+                self.work += (points + simple.end_pts_of_contours().len()) as u64 * u64::from(depth + 1);
+                self.points <= MAX_POINTS && self.work <= self.most
+            }
+            Glyph::Composite(composite) => {
+                // The font reader counts the components before it reads any of them. One more than
+                // there is work left for ends the count.
+                let left = usize::try_from(self.most.saturating_sub(self.work) / 4 + 1).unwrap_or(usize::MAX);
+                self.work += 4 * composite.component_glyphs_and_flags().take(left).count() as u64;
+                if self.work > self.most {
+                    return false;
+                }
+                for (component, _) in composite.component_glyphs_and_flags() {
+                    let Some(found) = self.loca.get(component.into(), &self.glyf) else { return false };
+                    let Some(part) = found.glyph() else { continue };
+                    self.parts += 1;
+                    if self.parts > MAX_PARTS || !self.count(part, depth + 1) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Whether glyph `gid` of `font` is drawn from its `glyf` table ([`Font::drawn`]).
+fn in_glyf(font: &FontRef, gid: u32) -> bool {
+    let varc = font.varc().and_then(|varc| varc.coverage());
+    gid != 0 && font.glyf().is_ok() && !varc.is_ok_and(|coverage| coverage.get(GlyphId::new(gid)).is_some())
+}
+
 /// Glyph `gid` of TrueType font `data`: its outline and advance width, in ems (y up), or `None`
-/// when the font can't be read.
+/// when the font can't be read. Outlines come from `glyf`. Glyph zero and glyphs covered by
+/// `VARC` keep their advance width and draw nothing.
 pub(super) fn glyph(data: &[u8], gid: u32) -> Option<(BezPath, f64)> {
     let font = FontRef::new(data).ok()?;
     let upem = f64::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
@@ -138,22 +246,32 @@ pub(super) fn glyph(data: &[u8], gid: u32) -> Option<(BezPath, f64)> {
     }
     let id = GlyphId::new(gid);
     let mut pen = Pen(BezPath::new(), 1.0 / upem);
-    if gid != 0
-        && let Some(g) = font.outline_glyphs().get(id)
+    if in_glyf(&font, gid)
+        && let Some(g) = OutlineGlyphCollection::with_format(&font, OutlineGlyphFormat::Glyf).and_then(|glyphs| glyphs.get(id))
     {
         // A glyph that can't be drawn draws nothing; its width still moves the next one.
         let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen);
     }
-    let advance = font.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(id).map_or(0.0, f64::from) / upem;
-    Some((pen.0, if advance.is_finite() { advance } else { 0.0 }))
+    Some((pen.0, advance_units(&font, id) / upem))
 }
 
 /// The advance width of glyph `gid` of TrueType font `data`, in ems (0 when it can't be read).
 pub(super) fn advance(data: &[u8], gid: u32) -> f64 {
     let Ok(font) = FontRef::new(data) else { return 0.0 };
     let upem = f64::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
-    let w = font.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(GlyphId::new(gid)).map_or(0.0, f64::from) / upem;
+    let w = advance_units(&font, GlyphId::new(gid)) / upem;
     if w.is_finite() { w } else { 0.0 }
+}
+
+/// The advance width of glyph `id` of `font` in font units, 0 for a glyph the font doesn't have. The
+/// `hmtx` table alone gives it: the font shows at its default instance, whose widths a variable
+/// font's other tables don't change.
+fn advance_units(font: &FontRef, id: GlyphId) -> f64 {
+    let glyphs = font.maxp().map_or(0, |maxp| u32::from(maxp.num_glyphs()));
+    if id.to_u32() >= glyphs {
+        return 0.0;
+    }
+    font.hmtx().ok().and_then(|hmtx| hmtx.advance(id)).map_or(0.0, f64::from)
 }
 
 /// A pen drawing an outline scaled from font units to ems.
