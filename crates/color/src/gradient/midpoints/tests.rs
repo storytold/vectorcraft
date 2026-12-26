@@ -141,11 +141,13 @@ fn repeated_runs_keep_their_inks() {
     };
     let (straightened, tints) = runs(vec![linked(0.0, "Gold"), paper(0.3), linked(0.6, "Gold"), paper(1.0)]);
     assert!(!straightened, "the tints follow the curve");
+    assert!(tints.stops.len() > 4, "the runs have stops of their own: {}", tints.stops.len());
     assert!(tints.stops.iter().all(|s| s.swatch.is_some() || s.color == Color::WHITE), "a stop lost its ink");
     let middle = tints.stops.iter().find(|s| (s.offset - 0.0024).abs() < 1e-6).expect("a stop at the first midpoint");
     assert!((middle.tint - 0.5).abs() < 1e-6 && middle.swatch.as_deref() == Some("Gold"), "{middle:?}");
     let (straightened, two) = runs(vec![linked(0.0, "Gold"), linked(0.3, "Leaf"), linked(0.6, "Gold"), linked(1.0, "Leaf")]);
     assert!(straightened, "300 midpoints between two inks");
+    assert!(two.stops.len() > 4, "the runs have stops of their own: {}", two.stops.len());
     assert!(two.stops.iter().all(|s| s.swatch.is_some()) && two.stops[0].midpoint == 0.8, "{:?}", two.stops[0]);
 }
 
@@ -195,5 +197,6 @@ fn inks_follow_the_curve() {
     let mixed = |g: &Gradient| g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
     // The curve has gone 0.1161 of the way at 0.5.
     let (got, want) = (mixed(&g).sample(0.5).0.to_rgb(), mixed(&even).sample(0.1161).0.to_rgb());
+    assert_eq!((got.len(), want.len()), (3, 3), "red, green and blue");
     assert!(got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) < 0.006, "{got:?} is not {want:?}");
 }
