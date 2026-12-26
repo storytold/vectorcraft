@@ -295,7 +295,7 @@ fn type_a_reader_sets_differently_keeps_its_fill_on_outlines() {
         t.para.composer = composer;
     };
     type Change<'a> = &'a dyn Fn(&mut TextObject);
-    let cases: [(&str, bool, bool, Change); 25] = [
+    let cases: [(&str, bool, bool, Change); _] = [
         ("as it is", false, true, &|_| {}),
         ("fewer tspans", true, true, &|_| {}),
         ("fewer tspans, justified", true, false, &|t| t.para.justify = Justify::JustifyLeft),
