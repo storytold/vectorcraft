@@ -661,6 +661,12 @@ impl<'a> Writer<'a> {
         };
         let text = &self.html[self.at..self.at + len];
         if !raw {
+            // In XML, a whole CDATA section is the field's text.
+            if self.pass == Pass::KeepSlash && is_section(text.trim()) {
+                self.out.push_str(text);
+                self.at += len;
+                return Ok(());
+            }
             return self.text(text);
         }
         if self.raw || (name == "xmp" && text.contains(['<', '&'])) {
@@ -692,6 +698,11 @@ impl<'a> Writer<'a> {
         self.at += len;
         Ok(())
     }
+}
+
+/// Whether `text` is one CDATA section.
+fn is_section(text: &str) -> bool {
+    text.strip_prefix("<![CDATA[").and_then(|section| section.split_once("]]>")).is_some_and(|(_, after)| after.is_empty())
 }
 
 /// Whether the content of the element `name` of the namespace `space`, which `tag` opens, is HTML although the element is
@@ -827,6 +838,7 @@ mod tests {
             "<p><b><div>x</div></b></p>",
             "<a id=\"b\"/>c",
             "<!-- a - b --><![CDATA[a < b]]><?php echo 1 > 2 ?>",
+            "<textarea><![CDATA[a < b]]></textarea>",
             "<script type=\"text/javascript\">//<![CDATA[\nif (a < b && c) x();\n//]]></script>",
             "<script>if (a &lt; b) f();</script>",
             "<iframe src=\"a.html\"><p>No frames</p></iframe>",
@@ -900,6 +912,8 @@ mod tests {
             ("<!-- &nbsp; -->&nbsp;", "<!-- &nbsp; -->&#160;"),
             // Elements that hold text only.
             ("<textarea><b>&eacute;</textarea>", "<textarea>&lt;b>&#233;</textarea>"),
+            ("<textarea><!-- <![CDATA[ --></textarea>", "<textarea>&lt;!-- &lt;![CDATA[ --></textarea>"),
+            ("<textarea><![CDATA[a]]></textarea><br>", "<textarea>&lt;![CDATA[a]]&gt;</textarea><br />"),
             ("<script>if (a < b && c) x();</script>", "<script>/*<![CDATA[*/if (a < b && c) x();/*]]>*/</script>"),
             ("<style><!-- p { color: red } --></style>", "<style>/*<![CDATA[*/<!-- p { color: red } -->/*]]>*/</style>"),
             ("<script>a()</SCRIPT>", "<script>a()</script>"),
