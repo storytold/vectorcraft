@@ -308,8 +308,8 @@ impl<'a> SessionTool<'a> {
         tool_enter(&mut self.app(), mods, self.view)
     }
 
-    /// Enter places Rearrange waiting for its click: at the pointer over the canvas, else at the first selected
-    /// artboard's top-left → whether one was waiting. The Enter that confirmed its dialog is not taken.
+    /// Enter places Rearrange waiting for its click: at the pointer over the canvas, else with the first selected
+    /// artboard staying where it is → whether one was waiting. The Enter that confirmed its dialog is not taken.
     fn place_rearrange(&self) -> bool {
         use crate::dialogs::rearrange_artboards as rearrange;
         let mut app = self.app();
