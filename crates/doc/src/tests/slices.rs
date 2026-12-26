@@ -240,3 +240,18 @@ proptest! {
         }
     }
 }
+
+/// Many columns of cuts that start and end at different heights leave many spans that continue
+/// from one band to the next: each is matched to the slice above it by its left edge, and the
+/// slices still cover exactly what the cuts leave.
+#[test]
+fn auto_slices_match_many_continuing_spans() {
+    let n = 1500;
+    let cut: Vec<Rect> = (0..n).map(|i| Rect::new(4.0 * i as f64 + 1.0, i as f64, 4.0 * i as f64 + 2.0, i as f64 + 600.0)).collect();
+    let region = Rect::new(0.0, 0.0, 4.0 * n as f64, n as f64 + 600.0);
+    let autos = auto_slices(region, &cut);
+    assert!(!autos.is_empty() && autos.len() < 10_000, "{}", autos.len());
+    let area = |r: &Rect| r.width() * r.height();
+    let covered: f64 = autos.iter().map(area).sum::<f64>() + cut.iter().map(area).sum::<f64>();
+    assert!((covered - area(&region)).abs() < 1e-3, "{covered} of {}", area(&region));
+}

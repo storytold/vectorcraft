@@ -368,22 +368,30 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
         if region.x1 - x > EPS {
             free.push((x, region.x1));
         }
-        // Spans continuing an open slice extend it; the others close.
+        // Spans continuing an open slice extend it; the others close. The open slices are in
+        // left-to-right order and do not overlap, so the one a span continues is found by its
+        // left edge, not by looking at every open slice for every span.
         let mut next = Vec::with_capacity(free.len());
+        let mut continued = vec![false; open.len()];
         for (a, b) in free {
             if done.len() + open.len() + next.len() >= MAX_AUTO_SLICES {
                 break;
             }
-            match open.iter().position(|r: &Rect| (r.x0 - a).abs() <= EPS && (r.x1 - b).abs() <= EPS) {
+            let from = open.partition_point(|r: &Rect| r.x0 < a - EPS);
+            let found = (from..open.len())
+                .take_while(|&i| open[i].x0 <= a + EPS)
+                .find(|&i| !continued[i] && (open[i].x1 - b).abs() <= EPS && (open[i].x0 - a).abs() <= EPS);
+            match found {
                 Some(i) => {
-                    let mut r = open.swap_remove(i);
+                    continued[i] = true;
+                    let mut r = open[i];
                     r.y1 = y1;
                     next.push(r);
                 }
                 None => next.push(Rect::new(a, y0, b, y1)),
             }
         }
-        done.append(&mut open);
+        done.extend(open.iter().zip(&continued).filter(|(_, c)| !**c).map(|(r, _)| *r));
         open = next;
         // Crossing strips make a cell of every crossing: the layout stops, short, past a bound.
         if done.len() + open.len() >= MAX_AUTO_SLICES {
