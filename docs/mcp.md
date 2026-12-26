@@ -2982,11 +2982,12 @@ A raster file in the SVG's folder or its subfolders that an `<feImage>` links to
 a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
 the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
 raster images or pass these limits is left out, with `warnings`.
-Each reason an `<image>` is left out gives one of the `warnings`: a damaged data URL or one of a type that isn't read, a
-TIFF with more pixels than may be decoded, an SVG image that can't be read or has no size, and a file linked from an
-embedded SVG image. A TIFF, and an image its orientation turns, is converted, and left out when its pixels can't be read
-(a linked one becomes a placeholder). Any other raster image whose pixels can't be read is kept, with a warning. One
-with `visibility="hidden"` gives that warning too and is not imported. Import checks a limited amount of pixels of these
+Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
+one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
+size, and a file linked from an embedded SVG image. A TIFF, and an image its orientation turns, is converted, and left out when its pixels can't be read
+(a linked one becomes a placeholder). So is a raster image whose size can't be read. Any other raster image whose pixels
+can't be read is kept, with a warning. An image with `visibility="hidden"` is not imported, without a warning when it can
+be read, and with the warning of a shown one when it or its pixels can't. Import checks a limited amount of pixels of these
 other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
 others give no warning.
 A color import can't read
