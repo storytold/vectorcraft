@@ -752,7 +752,9 @@ fn removing_a_role_from_a_stale_mark_or_line_clears_the_kept_role() {
         redraw(&mut s, id);
         let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
         assert_eq!(drawn.len(), targets.len());
-        assert!(role_strokes(&drawn).iter().all(|(name, overprint)| name.is_empty() && !overprint));
+        let strokes = role_strokes(&drawn);
+        assert_eq!(strokes.len(), targets.len());
+        assert!(strokes.iter().all(|(name, overprint)| name.is_empty() && !overprint));
         assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == color));
     }
 }
@@ -907,7 +909,9 @@ fn removing_a_role_keeps_a_shown_roles_color_ahead_of_stale_strokes() {
         let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
         assert_eq!(drawn.len(), targets.len());
         assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == Paint::solid(color)));
-        assert!(role_strokes(&drawn).iter().all(|(name, overprint)| name.is_empty() && !overprint));
+        let strokes = role_strokes(&drawn);
+        assert_eq!(strokes.len(), targets.len());
+        assert!(strokes.iter().all(|(name, overprint)| name.is_empty() && !overprint));
     }
 }
 
