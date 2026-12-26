@@ -652,9 +652,12 @@ fn button_groups(ui: &mut Ui, groups: &[&[(&'static str, Button)]]) {
     });
 }
 
-/// Ends Hide Options, which takes away the Distribute Spacing row and its Push Together buttons.
-pub(super) fn show_options(app: &mut VectorcraftApp) {
+/// Ends Hide Options, which takes away the Distribute Spacing row and its Push Together buttons; returns whether it was
+/// on.
+pub(super) fn show_options(app: &mut VectorcraftApp) -> bool {
+    let hidden = part_hidden(app, HIDE_OPTIONS);
     set_part_hidden(app, HIDE_OPTIONS, false);
+    hidden
 }
 
 /// The rows of the Align panel's menu.

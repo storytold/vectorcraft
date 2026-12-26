@@ -63,6 +63,20 @@ pub(super) fn toolbar_double(ui: &UiState, panel: &str) -> bool {
     crate::panel_docking::column_of(crate::panel_docking::layout_of(ui), panel).is_some_and(|(_, column)| column.steps == Some(2))
 }
 
+/// Refuses params with a key that is not in `keys`, naming the key, and params that are not an object. Null counts as no
+/// params.
+pub(crate) fn only_params(p: &Value, keys: &[&str]) -> Result<(), String> {
+    match p {
+        Value::Null => Ok(()),
+        Value::Object(o) => match o.keys().find(|k| !keys.contains(&k.as_str())) {
+            Some(key) if keys.is_empty() => Err(format!("unknown parameter `{key}`; the command takes no parameters")),
+            Some(key) => Err(format!("unknown parameter `{key}`; the command takes: {}", keys.join(", "))),
+            None => Ok(()),
+        },
+        got => Err(format!("the params must be an object, not {got}")),
+    }
+}
+
 /// An optional `{key?: bool}` param: none when it is omitted or null (the commands then toggle).
 pub(crate) fn opt_bool(p: &Value, key: &str) -> Result<Option<bool>, String> {
     match p.get(key) {
@@ -430,7 +444,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // preferences share one value.
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
-            crate::prefs_dialog::set_by_command(app, "usePreciseCursors", on).map(|()| json!(on))
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "usePreciseCursors", on)).map(|()| json!(on))
         }
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
@@ -439,7 +453,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("the web version makes no automatic saves".into()));
             }
             let on = !app.session.prefs.save_to_file_automatically;
-            crate::prefs_dialog::set_by_command(app, "saveToFileAutomatically", on).map(|()| json!(on))
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "saveToFileAutomatically", on)).map(|()| json!(on))
         }
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),

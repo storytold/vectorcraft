@@ -2291,9 +2291,11 @@ fn open_popover(app: &mut VectorcraftApp, i: usize, opener: egui::Rect) {
     gradient_stop::open_at(app, i, Anchor::Opener(opener));
 }
 
-/// Ends Hide Options, which takes away the Type row.
-pub(super) fn show_options(app: &mut VectorcraftApp) {
+/// Ends Hide Options, which takes away the Type row; returns whether it was on.
+pub(super) fn show_options(app: &mut VectorcraftApp) -> bool {
+    let hidden = part_hidden(app, HIDE_OPTIONS);
     set_part_hidden(app, HIDE_OPTIONS, false);
+    hidden
 }
 
 /// The panel menu's rows, in the reference panel's order; each row is a `ui.gradient.*` command

@@ -196,8 +196,33 @@ fn showing_the_controls_ends_hide_options() {
     }
 }
 
-/// `on` sets the state, a value that is not a boolean is an error that changes nothing, and each command is listed in
-/// Keyboard Shortcuts with no key.
+/// The status bar says that the controls came or went, also when they come back by ending Hide Options. A call that
+/// changes nothing leaves the status as it was.
+#[test]
+fn a_change_is_said_in_the_status_bar() {
+    const KEPT: &str = "Saved";
+    for case in cases() {
+        let mut app = (case.app)();
+        let said = |app: &mut VectorcraftApp, on: bool| {
+            app.status(KEPT);
+            app.run(case.id, json!({"on": on})).unwrap();
+            app.ui.status.clone()
+        };
+        assert_eq!(said(&mut app, false), KEPT, "{}: hidden already", case.id);
+        let shown = said(&mut app, true);
+        assert_eq!(said(&mut app, true), KEPT, "{}: shown already", case.id);
+        let hidden = said(&mut app, false);
+        assert!(shown != KEPT && hidden != KEPT && shown != hidden, "{}: {shown} / {hidden}", case.id);
+        if let Some((hide, params)) = &case.hide_options {
+            said(&mut app, true);
+            app.run(hide, params.clone()).unwrap();
+            assert_eq!(said(&mut app, true), shown, "{}: ending Hide Options shows them again", case.id);
+        }
+    }
+}
+
+/// `on` sets the state, a value that is not a boolean and a parameter the command does not take are errors that change
+/// nothing, and each command is listed in Keyboard Shortcuts with no key.
 #[test]
 fn each_command_takes_on_and_is_listed_in_keyboard_shortcuts() {
     use crate::shortcut_editor as ed;
@@ -207,8 +232,15 @@ fn each_command_takes_on_and_is_listed_in_keyboard_shortcuts() {
             assert_eq!(app.run(case.id, params.clone()), Ok(json!(on)), "{} {params}", case.id);
             assert_eq!(crate::menus::flip_state(&app, case.id), Some(on), "{} {params}", case.id);
         }
-        assert_eq!(app.run(case.id, json!({"on": "no"})), Err("`on` must be true or false".into()), "{}", case.id);
-        assert_eq!(crate::menus::flip_state(&app, case.id), Some(true), "{}", case.id);
+        for (params, error) in [
+            (json!({"on": "no"}), "`on` must be true or false"),
+            (json!({"onn": false}), "unknown parameter `onn`; the command takes: on"),
+            (json!({"on": false, "panel": "align"}), "unknown parameter `panel`; the command takes: on"),
+            (json!([false]), "the params must be an object, not [false]"),
+        ] {
+            assert_eq!(app.run(case.id, params.clone()), Err(error.into()), "{} {params}", case.id);
+            assert_eq!(crate::menus::flip_state(&app, case.id), Some(true), "{} {params}", case.id);
+        }
         let entry = ed::entry(case.id).unwrap_or_else(|| panic!("{} is listed", case.id));
         assert_eq!((entry.label, entry.group), (format!("Show {}", case.name), case.group.to_owned()));
         assert_eq!(ed::default_of(case.id), None, "{}", case.id);

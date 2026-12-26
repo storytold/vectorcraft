@@ -2480,6 +2480,17 @@ fn precise_cursors_command_toggles_the_preference() {
     assert!(!app.session.prefs.use_precise_cursors);
 }
 
+/// The commands that switch a preference and take no parameters refuse one and leave the preference as it is.
+#[test]
+fn the_preference_toggles_refuse_parameters() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    for id in ["view.preciseCursors", "file.saveToFileAutomatically"] {
+        assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
+    }
+    assert!(!app.session.prefs.use_precise_cursors);
+    assert!(!app.session.prefs.save_to_file_automatically);
+}
+
 /// The command is listed in Edit › Keyboard Shortcuts without a key and takes one the user types; with the
 /// key it is the command that runs.
 #[test]

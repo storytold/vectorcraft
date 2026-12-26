@@ -27,21 +27,58 @@ struct OptionRow {
     /// The preference the command writes.
     key: &'static str,
     shown: fn(&Prefs) -> bool,
-    /// Ends Hide Options in the panels where it keeps the controls out of sight.
-    reveal: fn(&mut VectorcraftApp),
+    /// Ends Hide Options in the panels where it keeps the controls out of sight; returns whether it was on in one.
+    reveal: fn(&mut VectorcraftApp) -> bool,
+    /// What the status bar says once the command has shown the controls, and once it has hidden them.
+    said: [&'static str; 2],
 }
 
 const ROWS: [OptionRow; 5] = [
-    OptionRow { id: CONTOUR_GRADIENT, key: "showContourGradient", shown: |p| p.show_contour_gradient, reveal: super::gradient::show_options },
-    OptionRow { id: OUTSIDE_EDGES, key: "alignOutsideEdges", shown: |p| p.align_outside_edges, reveal: |_| {} },
-    OptionRow { id: PUSH_TOGETHER, key: "alignPushTogether", shown: |p| p.align_push_together, reveal: super::align::show_options },
-    OptionRow { id: EAST_ASIAN, key: "showEastAsianOptions", shown: |p| p.show_east_asian_options, reveal: show_type_options },
-    OptionRow { id: INDIC, key: "showIndicOptions", shown: |p| p.show_indic_options, reveal: show_type_options },
+    OptionRow {
+        id: CONTOUR_GRADIENT,
+        key: "showContourGradient",
+        shown: |p| p.show_contour_gradient,
+        reveal: super::gradient::show_options,
+        said: [
+            tl_later!("The Type row of the Gradient panel shows the contour gradient type."),
+            tl_later!("The Type row of the Gradient panel shows the contour gradient type only for art that has a contour gradient."),
+        ],
+    },
+    OptionRow {
+        id: OUTSIDE_EDGES,
+        key: "alignOutsideEdges",
+        shown: |p| p.align_outside_edges,
+        reveal: |_| false,
+        said: [tl_later!("The Align panel shows the outside edge buttons."), tl_later!("The Align panel hides the outside edge buttons.")],
+    },
+    OptionRow {
+        id: PUSH_TOGETHER,
+        key: "alignPushTogether",
+        shown: |p| p.align_push_together,
+        reveal: super::align::show_options,
+        said: [tl_later!("The Align panel shows the Push Together buttons."), tl_later!("The Align panel hides the Push Together buttons.")],
+    },
+    OptionRow {
+        id: EAST_ASIAN,
+        key: "showEastAsianOptions",
+        shown: |p| p.show_east_asian_options,
+        reveal: show_type_options,
+        said: [tl_later!("The East Asian type options are shown."), tl_later!("The East Asian type options are hidden.")],
+    },
+    OptionRow {
+        id: INDIC,
+        key: "showIndicOptions",
+        shown: |p| p.show_indic_options,
+        reveal: show_type_options,
+        said: [tl_later!("The Indic type options are shown."), tl_later!("The Indic type options are hidden.")],
+    },
 ];
 
-fn show_type_options(app: &mut VectorcraftApp) {
+fn show_type_options(app: &mut VectorcraftApp) -> bool {
+    let hidden = app.ui.character_hide_options || app.ui.paragraph_hide_options;
     app.ui.character_hide_options = false;
     app.ui.paragraph_hide_options = false;
+    hidden
 }
 
 /// Is `id` the command of one of the rows?
@@ -60,14 +97,20 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
     Some(set(app, row, params))
 }
 
+/// Shows or hides the controls of `row`. A change is reported in the status bar, a live region, since the controls are
+/// away from the menu, the key or the palette that ran the command. A call that changes nothing reports nothing, and any
+/// parameter but `on` is an error that changes nothing.
 fn set(app: &mut VectorcraftApp, row: &OptionRow, params: &Value) -> Result<Value, String> {
+    crate::menus::only_params(params, &["on"])?;
     let shown = (row.shown)(&app.session.prefs);
     let on = crate::menus::opt_bool(params, "on")?.unwrap_or(!shown);
     if on != shown {
         crate::prefs_dialog::set_by_command(app, row.key, on)?;
     }
-    if on {
-        (row.reveal)(app);
+    let revealed = on && (row.reveal)(app);
+    if on != shown || revealed {
+        let [now_shown, now_hidden] = row.said;
+        app.status(if on { now_shown } else { now_hidden });
     }
     Ok(json!(on))
 }

@@ -73,6 +73,12 @@ pub(crate) fn flip_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
     flip(id).map(|f| (f.3)(app))
 }
 
+/// The two English labels of item `id` of [`FLIPS`], each naming what choosing the item does: the one while its state is
+/// on (Hide Rulers), then the one while it is off (Show Rulers). `None` for any other item.
+pub(crate) fn flip_actions(id: &str) -> Option<[&'static str; 2]> {
+    flip(id).map(|&(_, on, off, _)| [on, off])
+}
+
 /// The label item `id` of [`FLIPS`] shows now.
 fn flip_label(app: &VectorcraftApp, id: &str) -> Option<String> {
     flip(id).map(|&(_, on, off, state)| {
