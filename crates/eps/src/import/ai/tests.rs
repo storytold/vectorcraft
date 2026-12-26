@@ -5,6 +5,7 @@ use std::sync::Arc;
 use kurbo::{Affine, Point, Rect};
 use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, PatternDef, Unit};
 use vectorcraft_testkit::raster::{diff, render_artboard};
@@ -1123,15 +1124,18 @@ fn shortened_inks_returns_none_for_our_header_over_the_custom_color_limit() {
         header.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
     }
     let data = format!("{header}%%EndComments\n");
-    let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default()).unwrap();
-    assert_eq!(inks.len(), 1);
-    assert_eq!(inks.get(&full[..127]), Some(&full));
+    for name_limit in [NameLimit::POSTSCRIPT, NameLimit::PDF] {
+        let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default(), name_limit).unwrap();
+        assert_eq!(inks.len(), 1);
+        assert_eq!(inks.get(&full[..127]), Some(&full));
+    }
 
     header.push_str(&format!("%%+ 1 0 0 0 (Ink {limit})\n%%EndComments\n"));
-    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default()).is_none());
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
 
     let other = header.replacen(creator, "Another Program", 1);
-    assert_eq!(super::shortened_inks(other.as_bytes(), NameEncoding::default()), Some(std::collections::HashMap::new()));
+    let inks = super::shortened_inks(other.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT);
+    assert_eq!(inks, Some(std::collections::HashMap::new()));
 }
 
 #[test]
@@ -1140,7 +1144,7 @@ fn shortened_inks_returns_none_for_our_header_with_an_unreadable_custom_color_na
     let unreadable = "v".repeat(5000);
     let full = "v".repeat(128);
     let header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({unreadable})\n%%+ 0 1 0 0 ({full})\n%%EndComments\n");
-    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default()).is_none());
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
 }
 
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the

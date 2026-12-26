@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::entry::MAX_PDF14_REAL;
@@ -270,6 +271,7 @@ impl Exporter<'_> {
     /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
+        self.note_long_ink(name);
         let alt = match self.rgb_spots.iter().find(|(n, _)| *n == ink) {
             Some(&(_, [r, g, b])) => krilla::color::RegularColor::Rgb(rgb::Color::new(r, g, b)),
             None => krilla::color::RegularColor::Cmyk(cmyk::Color::new_f32(full[0], full[1], full[2], full[3])),
@@ -310,8 +312,12 @@ impl Exporter<'_> {
 
     /// The colorant name spot swatch `name` is written under: its own name, except that `All`
     /// (every plate in PDF) and `None` (no plate) become `All Spot` and `None Spot`, numbered
-    /// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches.
+    /// `All Spot 2`, `All Spot 3`, … past the names of the document's spot swatches. A name past
+    /// [`NameLimit::PDF`] is cut to it, and numbered when another ink has the cut name.
     fn colorant_name(&self, name: &str) -> String {
+        if let Some(shortened) = self.shortened_inks.get(name) {
+            return shortened;
+        }
         if name != "All" && name != "None" {
             return name.to_string();
         }
@@ -323,6 +329,14 @@ impl Exporter<'_> {
             n += 1;
         }
         colorant
+    }
+
+    /// Note that the file has a color space of spot swatch `name`, for the warning about a name past
+    /// [`NameLimit::PDF`] ([`Exporter::long_inks`]).
+    pub(super) fn note_long_ink(&mut self, name: &str) {
+        if !NameLimit::PDF.fits(name) {
+            self.long_inks.insert(name.to_string());
+        }
     }
 
     /// A solid paint, in the Separation colour space at its tint when it's linked to a spot swatch
@@ -470,6 +484,9 @@ impl Exporter<'_> {
             self.warn("gradients whose spot inks can't share a DeviceN color space are exported without the spot inks");
             return None;
         };
+        for (name, _) in &spots {
+            self.note_long_ink(name);
+        }
         // Make coverage only as its shading color is produced. Undrawn stops and
         // zero tints contribute nothing, even when another stop names their ink.
         let coverage = |i: usize| -> Vec<f32> {

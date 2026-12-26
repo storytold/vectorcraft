@@ -1,4 +1,5 @@
-//! Spot inks whose names are longer than a PostScript name can be (127 bytes).
+//! Spot inks whose names are longer than a PostScript name (127 bytes) or a line of the header
+//! comments (255 characters) holds.
 
 use super::*;
 
@@ -29,9 +30,39 @@ fn long_ink_names_are_shortened_alike_in_every_color_space_and_the_header() {
 /// The 127th byte of the name is inside a character, which is left out whole.
 #[test]
 fn a_long_ink_name_is_cut_between_two_characters() {
-    let d = spot_and_plain_doc(&"é".repeat(70), GOLD, 1.0);
+    let start = "v".repeat(126);
+    let d = spot_and_plain_doc(&format!("{start}é"), GOLD, 1.0);
     let ps = text(&export(&d, &opts(&d), None, None).unwrap());
-    assert!(ps.contains(&format!("[/Separation ({}) cvn ", r"\303\251".repeat(63))), "{ps}");
+    assert!(ps.contains(&format!("[/Separation ({start}) cvn ")), "{ps}");
+}
+
+/// Accented letters take eight characters each of a line, and four values of six characters are the
+/// most an ink's color takes: the names are shortened to the line though they are within 127 bytes.
+#[test]
+fn header_lines_with_long_escaped_names_and_titles_hold_255_characters() {
+    let accents = "é".repeat(30);
+    let long = [format!("{accents}A"), format!("{accents}B")];
+    let ink = Color::cmyk(0.1234, 0.2345, 0.3456, 0.4567);
+    let mut d = spot_gradient_doc(vec![spot_stop(0.0, &long[0], ink, 1.0), spot_stop(1.0, &long[1], ink, 1.0)]);
+    d.swatches.extend(long.each_ref().map(|name| spot_swatch(name, ink)));
+    let options = opts(&d);
+    let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let out = export(&d, &EpsOptions { title: "é".repeat(200), editing: Some(editing), ..options }, None, None).unwrap();
+    let ps = text(&out);
+    let (header, _) = ps.split_once("%%EndComments\n").unwrap();
+    let past: Vec<&str> = header.lines().filter(|l| l.len() > 255 || !l.is_ascii()).collect();
+    assert!(past.is_empty(), "{past:?}");
+    let e = r"\303\251";
+    assert!(header.contains(&format!("%%Title: ({})\n", e.repeat(30))), "{header}");
+    let written = [e.repeat(25), format!("{} 2", e.repeat(24))];
+    let colors = format!("%%CMYKCustomColor: 0.1234 0.2345 0.3456 0.4567 ({})\n%%+ 0.1234 0.2345 0.3456 0.4567 ({})\n", written[0], written[1]);
+    assert!(header.contains(&colors), "{header}");
+    assert!(ps.contains(&format!("[/DeviceN [({}) cvn ({}) cvn ]", written[0], written[1])), "the program names the header's inks: {ps}");
+    let warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains("a line of PostScript's header comments")).collect();
+    assert_eq!(warnings.len(), 2, "one warning an ink: {:?}", out.warnings);
+    // The editing data has the full names.
+    let read = import_trusting(&out.bytes, true, true).unwrap();
+    assert_eq!(spot_inks(&read.document), ["Gold Ink", "Leaf Ink", long[0].as_str(), long[1].as_str()], "{:?}", read.warnings);
 }
 
 #[test]

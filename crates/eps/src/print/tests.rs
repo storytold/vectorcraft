@@ -1289,6 +1289,58 @@ fn spot_inks_with_long_names_have_one_shortened_name_each_on_an_in_rip_page() {
     assert!(shortened[0].contains(&format!("`{stem}`")) && shortened[1].contains(&format!("`{numbered}`")), "{shortened:?}");
 }
 
+/// A plate's comment names its ink as it is while that is a 7-bit line of up to 255 characters, and
+/// as a string cut to such a line otherwise.
+#[test]
+fn a_plate_color_comment_is_a_7_bit_line_of_255_characters() {
+    let e = r"\303\251";
+    for (name, written) in [
+        ("Gold (matte)".to_string(), "Gold (matte)".to_string()),
+        ("Two\r\nlines".to_string(), r"(Two\015\012lines)".to_string()),
+        ("v".repeat(241), "v".repeat(241)),
+        ("v".repeat(242), format!("({})", "v".repeat(239))),
+        ("(Gold)".to_string(), r"(\(Gold\))".to_string()),
+        ("é".to_string(), format!("({e})")),
+        ("é".repeat(100), format!("({})", e.repeat(29))),
+    ] {
+        let d = doc();
+        let sheet = PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) };
+        let ps = text(&print(&[sheet], &[0], &PrintJob::default()).unwrap());
+        let line = ps.lines().find(|l| l.starts_with("%%PlateColor: ")).unwrap();
+        assert_eq!(line, format!("%%PlateColor: {written}"));
+        assert!(line.len() <= 255, "{line}");
+    }
+    // Inks whose names are shortened to the same string are told apart.
+    let d = doc();
+    let accents = "é".repeat(30);
+    let names = [format!("{accents}A"), format!("{accents}B")];
+    let sheets = names.each_ref().map(|name| PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) });
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    let lines: Vec<&str> = ps.lines().filter_map(|l| l.strip_prefix("%%PlateColor: ")).collect();
+    assert_eq!(lines, [format!("({})", e.repeat(29)), format!("({} 2)", e.repeat(28))]);
+    let comments = "PostScript's plate comments";
+    let warning = |end: &str, short: &str| {
+        format!("the spot ink name ending in `{end}` is longer than a line of {comments} holds and is shortened to `{short}`")
+    };
+    let end = "é".repeat(11);
+    let expected = [warning(&format!("{end}A"), &"é".repeat(29)), warning(&format!("{end}B"), &format!("{} 2", "é".repeat(28)))];
+    let plate_warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains(comments)).cloned().collect();
+    assert_eq!(plate_warnings, expected);
+    assert_eq!(print(&sheets, &[0, 1, 0, 1], &PrintJob::default()).unwrap().warnings, out.warnings);
+    // So is one shortened to the name of an ink that is written as it is.
+    let names = ["v".repeat(242), "v".repeat(239)];
+    let sheets = names.each_ref().map(|name| PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) });
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    let lines: Vec<&str> = ps.lines().filter_map(|l| l.strip_prefix("%%PlateColor: ")).collect();
+    assert_eq!(lines, [format!("({} 2)", "v".repeat(227)), names[1].clone()]);
+    let plate_warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains(comments)).cloned().collect();
+    assert_eq!(plate_warnings, [warning(&"v".repeat(24), &format!("{} 2", "v".repeat(227)))]);
+    let out = print(&sheets, &[1], &PrintJob::default()).unwrap();
+    assert!(out.warnings.iter().all(|w| !w.contains(comments)), "{:?}", out.warnings);
+}
+
 #[test]
 fn spot_inks_named_like_halftone_keys_keep_their_screens_on_an_in_rip_page() {
     let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));

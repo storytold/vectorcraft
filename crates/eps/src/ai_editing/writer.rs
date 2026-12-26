@@ -3215,8 +3215,8 @@ impl<'a> Writer<'a> {
     }
 
     /// The spot color swatches, with their full colors' CMYK equivalents (as the palette writes
-    /// them), for the header: those of [`crate::colorants::ink_names`], in its order. Tints of other
-    /// swatches are among them, as a PostScript page writes each as an ink of its own.
+    /// them), for the header: those of [`vectorcraft_doc::ink_names::ink_names`], in its order. Tints
+    /// of other swatches are among them, as a page writes each as an ink of its own.
     pub(super) fn spot_swatches(&self) -> Vec<(String, [f32; 4])> {
         let intent = self.cms.settings().intent;
         self.doc

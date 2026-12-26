@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::ink_names::NameLimit;
 
 use crate::PageFonts;
-use crate::colorants::may_be_shortened;
 
 use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
@@ -51,7 +51,7 @@ pub(in super::super) fn layered(
     // custom colors the private data's header may lack.
     let private = matches!(data, Ok(Cow::Owned(_)));
     if private && let Ok(d) = data.as_deref() {
-        restore_page_ink_names(&mut visible, d, names);
+        restore_page_ink_names(&mut visible, d, names, NameLimit::POSTSCRIPT);
     }
     let read = |d: &[u8]| match (private, program_page) {
         (true, _) => ai::read_beside(d, true, ps, true, names),
@@ -86,15 +86,27 @@ pub(in super::super) fn layered(
 /// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
 const MAX_RESTORED_NAMES: usize = 256 << 20;
 
-/// Give the spot inks of `page` the full names the private data `data` has for them
-/// ([`restore_ink_names`]). If the custom color list fills up or a name cannot be read, the inks
-/// keep their names and a warning appears if a spot ink's name may be shortened.
-fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncoding) {
-    if let Some(inks) = ai::shortened_inks(data, names) {
+/// Give the spot inks of `page`, whose names the file's page shortens to `limit`, the full names the
+/// private data `data` has for them ([`restore_ink_names`]). If the custom color list fills up or a
+/// name cannot be read, the inks keep their names and a warning appears if a spot ink's name may be
+/// shortened.
+fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncoding, limit: NameLimit) {
+    if !page.document.swatches_iter().any(|s| s.spot && limit.may_be_shortened(&s.name)) {
+        return;
+    }
+    if let Some(inks) = ai::shortened_inks(data, names, limit) {
         restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
-    } else if page.document.swatches_iter().any(|s| s.spot && may_be_shortened(&s.name)) {
+    } else {
         page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
     }
+}
+
+/// The document `visible` of a PDF part and its `warnings`, its spot inks with the full names that
+/// the editing data `data` has for them ([`restore_page_ink_names`]).
+fn with_ink_names(visible: Document, warnings: Vec<String>, data: &[u8], names: ai::NameEncoding) -> (Document, Vec<String>) {
+    let mut page = Imported { document: visible, warnings, preview: false, line_strokes: HashMap::new() };
+    restore_page_ink_names(&mut page, data, names, NameLimit::PDF);
+    (page.document, page.warnings)
 }
 
 /// Give the spot inks of `page` whose names `inks` lists (shortened → full, [`ai::shortened_inks`])
@@ -316,6 +328,7 @@ pub fn layered_ai_with_mismatch(
             return Ok((visible, warnings, false, false));
         }
     };
+    let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
@@ -1377,7 +1390,7 @@ mod ink_name_tests {
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
     use vectorcraft_doc::{Appearance, PatternDef};
 
-    use super::{Arc, Document, HashMap, Imported, MAX_RESTORED_NAMES, Node, Rect, ai, restore_ink_names, restore_page_ink_names};
+    use super::{Arc, Document, HashMap, Imported, MAX_RESTORED_NAMES, NameLimit, Node, Rect, ai, restore_ink_names, restore_page_ink_names};
 
     const FULL: &str = "Full name";
 
@@ -1455,7 +1468,7 @@ mod ink_name_tests {
         for spot in [true, false] {
             let (mut page, _) = page();
             page.document.swatches.push(Swatch { name: short.into(), paint: Paint::solid(Color::gray(0.2)), global: true, spot });
-            restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default());
+            restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
             assert_eq!(swatches(&page), ["Cut", "Plain", short]);
             if spot {
                 assert_eq!(page.warnings, [warning]);
@@ -1465,7 +1478,7 @@ mod ink_name_tests {
         }
 
         let (mut page, _) = page();
-        restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default());
+        restore_page_ink_names(&mut page, data.as_bytes(), ai::NameEncoding::default(), NameLimit::POSTSCRIPT);
         assert_eq!(swatches(&page), ["Cut", "Plain"]);
         assert!(page.warnings.is_empty());
     }

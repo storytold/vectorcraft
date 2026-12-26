@@ -2,8 +2,8 @@ use craft_geom::Point;
 
 use super::entry::RgbInCmyk;
 use super::{
-    Affine, Arc, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, Node, NormalizedF32, Path,
-    PathBuilder, PathEl, Rect, Shape, Standard, Surface, cmyk, krilla, luma, rgb,
+    Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
+    NormalizedF32, Path, PathBuilder, PathEl, Rect, Shape, ShortenedNames, Standard, Surface, cmyk, krilla, luma, rgb,
 };
 
 pub(super) use crate::surface::xf;
@@ -64,6 +64,8 @@ impl<'a> Exporter<'a> {
             knockout: doc.page_knockout,
             lab_spots: vec![],
             rgb_spots: vec![],
+            shortened_inks: ShortenedNames::new(doc, NameLimit::PDF),
+            long_inks: BTreeSet::new(),
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
             flattened: false,

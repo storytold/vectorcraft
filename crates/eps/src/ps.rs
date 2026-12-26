@@ -2,6 +2,7 @@
 //! the data encodings images and embedded data use (ASCII85, run-length, Flate).
 
 use craft_geom::{Affine, BezPath, FillRule, PathEl, Point};
+use vectorcraft_doc::ink_names::NameLimit;
 
 pub(crate) use craft_ps::write::{
     LineCap, LineJoin, ShadingKind, bytes, deflate, inflate, matrix, num, push_image_array_ref, push_inline_image, push_line_style, push_num,
@@ -21,6 +22,17 @@ VCdict begin
 /op {setoverprint} bd
 end
 ";
+
+/// The most characters of a comment line, without its line end (Document Structuring Conventions,
+/// version 3.0, section 3).
+pub(crate) const MAX_COMMENT: usize = 255;
+
+/// The comment line `key` with `text` as its string, without the line end: `text` is cut between two
+/// characters to a line of [`MAX_COMMENT`].
+pub(crate) fn comment(key: &str, text: &str) -> String {
+    let limit = NameLimit { bytes: usize::MAX, escaped: MAX_COMMENT.saturating_sub(key.len() + 2) };
+    format!("{key}{}", string(limit.cut(text)))
+}
 
 /// Decimals numbers are written with where the art isn't enlarged, as [`num`] writes them.
 pub(crate) const PLACES: u32 = 4;

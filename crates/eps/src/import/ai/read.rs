@@ -154,6 +154,7 @@ use vectorcraft_color::gradient::Gradient;
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::cmyk::Inks;
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, ColorMode, CustomArrowhead, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor,
     LineCap, LineJoin, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PatternDef, StrokeLayer, Unit,
@@ -552,11 +553,11 @@ pub(super) fn read_with_styles_left(data: &[u8], left: usize) -> Result<Box<Stru
     read.map_err(|unread| unread.error)
 }
 
-/// Returns a map from shortened PostScript spot ink names to full names. Returns an empty map for
+/// Returns a map from spot ink names shortened to `limit` to full names. Returns an empty map for
 /// another program's data and `None` when we leave out custom colors because the list fills up or
 /// we cannot read a name.
 #[inline(never)]
-pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap<String, String>> {
+pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding, limit: NameLimit) -> Option<HashMap<String, String>> {
     let header = Reader::header_of(data, names);
     if !header.symbols_own_size {
         return Some(HashMap::new());
@@ -565,7 +566,7 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap
         return None;
     }
     let inks = header.custom_colors.iter().map(|n| n.name.as_str());
-    Some(crate::colorants::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
+    Some(limit.shortened(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
 }
 
 /// The spot inks that the header of the editing data `data` lists, when VectorCraft wrote it: those
@@ -589,7 +590,7 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     with_known_black(|mode| {
         let mut header = Reader::header_of(ps, names);
         if !header.custom_colors.is_empty()
-            && let Some(shortened) = shortened_inks(data, names)
+            && let Some(shortened) = shortened_inks(data, names, NameLimit::POSTSCRIPT)
         {
             header.custom_colors.retain(|n| !shortened.contains_key(&n.name));
         }
