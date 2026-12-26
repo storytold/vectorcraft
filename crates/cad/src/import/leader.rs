@@ -29,6 +29,9 @@ const LEADER_TOLERANCES: &str = "the tolerances of multileaders are left out";
 const TEXT_FRAMES: &str = "frames around multileader text are left out";
 const TEXT_UNDERLINES: &str = "lines under multileader text are left out";
 const MANY_LEADER_ATTRIBS: &str = "the blocks of multileaders are limited to 100,000 attributes in all";
+// The limits of `MLeader::read`.
+const MANY_LEADER_POINTS: &str = "multileaders are limited to 256 leaders, 4,096 lines and 100,000 points each";
+const MANY_LEADER_VALUES: &str = "multileaders are limited to 4,096 attribute values each";
 
 /// The most attributes the blocks of all the multileaders of a file have together: each copies its
 /// definition.
@@ -228,6 +231,10 @@ impl Converter {
             if more.breaks {
                 self.warn(LEADER_BREAKS);
             }
+            // A leader or line past the limits takes its points with it.
+            if more.points > m.roots.iter().flat_map(|r| &r.lines).map(Vec::len).sum::<usize>() {
+                self.warn(MANY_LEADER_POINTS);
+            }
             let size = m.context_arrow_size.or(m.arrow_size).unwrap_or(0.0);
             let mut lead = Lead::new(Head::new(&refs, more.arrow), size, kind == 2);
             for root in &m.roots {
@@ -294,6 +301,9 @@ impl Converter {
         }
         let turn = m.context_block_rotation.or(m.block_rotation).unwrap_or(0.0);
         let cell = Affine::translate(at.to_vec2()) * Affine::rotate(turn) * Affine::scale_non_uniform(sx, sy);
+        if more.values > m.attribs.len() {
+            self.warn(MANY_LEADER_VALUES);
+        }
         let mut attribs = vec![];
         let mut seen = HashSet::new();
         for (handle, value) in &m.attribs {
@@ -337,6 +347,9 @@ impl Converter {
 /// The points of each line of `root`, from its arrowhead to the content. `straight` lines end in
 /// the dogleg, drawn once: from the landing towards the content. Where it is not drawn, the lines
 /// run to its far end instead of the landing.
+///
+/// A group 291 of 0 on the entity turns the dogleg off (`DogLegged`, <https://help.autodesk.com/cloudhelp/2015/ENU/AutoCAD-ActiveX/files/GUID-D178C870-993B-4A19-8906-9A0CAFF3373E.htm>).
+/// Group 290 does not.
 fn root_lines(m: &MLeader, root: &LeaderRoot, straight: bool) -> impl Iterator<Item = Vec<Point>> {
     let along = root.direction.map_or(Vec2::ZERO, |d| point(d).to_vec2());
     let length = along.hypot();
@@ -384,6 +397,12 @@ struct More {
     line_looks: bool,
     /// Group 345, one for each group 94 (the index of a line): the arrowheads of single lines.
     line_arrows: Vec<Option<u64>>,
+    /// How many points the lines have in the file: `MLeader` keeps up to its limits.
+    points: usize,
+    /// How many attribute values (group 302) the file has, each after its definition (group 330).
+    values: usize,
+    /// A definition waits for its value.
+    defined: bool,
 }
 
 /// The part of a MULTILEADER a group belongs to: the parts use the same codes.
@@ -401,8 +420,11 @@ impl More {
         let mut m =
             More { line_color: by_block, text_color: by_block, block_color: by_block, lineweight: model::Lineweight::ByBlock, ..More::default() };
         let opens = |t: &Tag, s: &str| t.str_ref().is_some_and(|v| v.trim_start().starts_with(s));
+        // As `MLeader::read`: after the `AcDbMLeader` marker or, without one, the last marker.
+        let marker = |t: &Tag| t.code == 100 && t.str_ref().is_some_and(|s| s.trim() == "AcDbMLeader");
+        let start = tags.iter().position(marker).or_else(|| tags.iter().rposition(|t| t.code == 100)).map_or(0, |i| i + 1);
         let mut part = Part::Entity;
-        for t in tags.iter().take_while(|t| t.code < 1000) {
+        for t in tags.iter().skip(start) {
             part = match (part, t.code) {
                 (Part::Entity, 300) if opens(t, "CONTEXT_DATA") => Part::Context,
                 (Part::Context, 302) if opens(t, "LEADER") => Part::Leader,
@@ -423,6 +445,8 @@ impl More {
     fn take(&mut self, part: Part, code: i32, t: &Tag) {
         match (part, code) {
             (Part::Entity, 91) => self.line_color = raw_color(t.i64()),
+            (Part::Entity, 330) => self.defined = model::parse_handle(&t.str()).is_some_and(|h| h != 0),
+            (Part::Entity, 302) => self.values += usize::from(std::mem::take(&mut self.defined)),
             (Part::Entity, 171) => self.lineweight = model::Lineweight::from_dxf(t.i64()),
             (Part::Entity, 292) => self.frame = t.i64() != 0,
             (Part::Entity, 341) => self.linetype = model::parse_handle(&t.str()),
@@ -432,6 +456,7 @@ impl More {
             (Part::Context, 90) => self.text_color = raw_color(t.i64()),
             (Part::Context, 93) => self.block_color = raw_color(t.i64()),
             (Part::Context, 304) => self.text = t.str(),
+            (Part::Line, 10) => self.points += 1,
             (Part::Line, 93) => self.line_looks |= t.i64() != 0,
             (Part::Line, 11) | (Part::Leader, 12) => self.breaks = true,
             _ => {}

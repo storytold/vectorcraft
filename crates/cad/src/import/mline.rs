@@ -20,6 +20,7 @@ const BAD_MULTILINES: &str = "multilines whose points or lines are missing are l
 const MANY_LINES: &str = "multilines are limited to 16 lines each";
 const LONG_NAMES: &str = "multilines whose layer and linetype names take more than 256 MB in all are left out";
 const CUT_FILLS: &str = "the fills of multilines with cuts in them come in uncut";
+const MISSING_STYLES: &str = "multilines whose style is missing come in as plain lines";
 
 /// Style flags: the fill, the joints, then the caps of the start (the same ones of the end are 16
 /// times larger).
@@ -60,6 +61,9 @@ impl Converter {
             return vec![];
         }
         self.mline_names = names;
+        if style.is_none() && (m.style_handle.is_some() || !m.style.trim().is_empty()) {
+            self.warn(MISSING_STYLES);
+        }
         let looks: Vec<Props> = (0..count).map(|i| element_props(style, i, own)).collect();
         // The lines from one side to the other.
         let offset = |i: usize| vertices.first().and_then(|v| v.element_params.get(i)?.first()).copied().unwrap_or(0.0);

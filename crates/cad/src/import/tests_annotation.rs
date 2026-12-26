@@ -1099,6 +1099,30 @@ fn the_attributes_of_multileaders_are_limited() {
     assert!(warned(&r, "attributes in all"), "{:?}", r.warnings);
 }
 
+#[test]
+fn a_multileader_past_its_limits_is_reported() {
+    // Leaders of one line each: 256 are kept. With splines (2) and without lines (0) too.
+    let root = [&TWO_LINES[..12], &[(303, "}")]].concat();
+    for (leaders, kind, over) in [(256, "1", false), (257, "1", true), (257, "2", true), (257, "0", false)] {
+        let e = [NOTE, &root.repeat(leaders), &[(301, "}"), (170, kind), (172, "2")]].concat();
+        let r = Parts::entities(&e).open();
+        assert_eq!(warned(&r, "256 leaders"), over, "{leaders} of type {kind}: {:?}", r.warnings);
+    }
+    // Values for one attribute: 4,096 are kept. An application's groups before the multileader's
+    // own hold no value.
+    let (tables, blocks) = tag_block(1);
+    for (values, over) in [(4_096, false), (4_097, true)] {
+        let mut e = block_note(1);
+        let value = e.split_off(e.len() - 4);
+        e.splice(2..2, [(102, "{APP"), (330, "C0"), (302, "note"), (102, "}")].map(|(c, v)| (c, v.to_string())));
+        e.extend([(1001, "APP"), (1000, "note")].map(|(c, v)| (c, v.to_string())));
+        e.extend(std::iter::repeat_n(value, values).flatten());
+        let r = owned_drawing(&tables, &blocks, &e);
+        assert_eq!(words(&texts(&r.document)), ["No 0"]);
+        assert_eq!(warned(&r, "4,096 attribute values"), over, "{values}: {:?}", r.warnings);
+    }
+}
+
 // ---------- multilines ----------
 
 /// A red multiline of style `Wall` through (0, 0), (100, 0) and (200, 0), its two lines 5 above and
@@ -1127,13 +1151,35 @@ fn wall_style(flags: &'static str) -> Tags {
 
 #[test]
 fn a_multiline_is_its_parallel_lines() {
-    let r = Parts::entities(&wall(false, "1")).open();
+    // It names no style.
+    let mut e = wall(false, "1");
+    e.retain(|t| t.0 != 2);
+    let r = Parts::entities(&e).open();
     let rails = parts(&r.document);
     let [above, below] = &rails[..] else { panic!("{} parts", rails.len()) };
     assert_extent(&r.document, above, (0.0, 200.0), (5.0, 5.0));
     assert_extent(&r.document, below, (0.0, 200.0), (-5.0, -5.0));
-    assert_eq!((stroke(above), stroke(below)), (RED, RED), "without its style, in its own color");
+    assert_eq!((stroke(above), stroke(below)), (RED, RED), "without a style, in its own color");
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_multiline_whose_style_is_missing_is_plain_lines_with_a_warning() {
+    // A style of its name (2) or handle (340) that the drawing does not define.
+    let handle_only = wall(false, "1").into_iter().map(|t| if t.0 == 2 { (340, "D9") } else { t }).collect();
+    for e in [wall(false, "1"), handle_only] {
+        let r = Parts::entities(&e).open();
+        let rails = parts(&r.document);
+        assert_eq!(rails.iter().map(|n| stroke(n)).collect::<Vec<_>>(), [RED, RED]);
+        assert!(warned(&r, "whose style is missing"), "{:?}", r.warnings);
+    }
+    // The name finds the style that the handle does not.
+    let mut p = Parts::entities(&wall(false, "1"));
+    p.entities.push((340, "D9"));
+    p.objects = wall_style("0");
+    let r = p.open();
+    assert_eq!(stroke(&parts(&r.document)[0]), GREEN);
+    assert!(!warned(&r, "whose style is missing"), "{:?}", r.warnings);
 }
 
 #[test]
