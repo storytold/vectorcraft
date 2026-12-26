@@ -156,10 +156,16 @@ pub const DROPPED_PATH: &str = "-from-";
 /// not keep it, or loses it when its art is placed (`anchor_missing_relative` of vectorcraft-engine).
 /// `preview` is the hash of the preview's bytes. The link then has only the file's name, so the key
 /// keeps apart files of one name from different folders. The case of a classic Mac OS path or one on a
-/// Windows drive does not count. An image gets another key when its file is read.
+/// Windows drive does not count, nor does which slash the latter is written with. An image gets another
+/// key when its file is read.
 pub fn dropped_path_key(preview: &str, stored_path: &str) -> String {
-    let any_case = path_separators(stored_path) == [':'] || on_windows_drive(stored_path);
-    let path = if any_case { stored_path.to_lowercase() } else { stored_path.to_string() };
+    let path = if on_windows_drive(stored_path) {
+        stored_path.to_lowercase().replace('/', "\\")
+    } else if path_separators(stored_path) == [':'] {
+        stored_path.to_lowercase()
+    } else {
+        stored_path.to_string()
+    };
     format!("{preview}{DROPPED_PATH}{}", hash_bytes(path.as_bytes()))
 }
 

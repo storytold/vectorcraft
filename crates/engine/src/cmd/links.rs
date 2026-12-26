@@ -85,7 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Relink",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes; missing files of one name that a drawing keeps in different folders are different files) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
+            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes; missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
             has_doc,
             relink
         ),
@@ -1624,18 +1624,7 @@ fn recover_output_image(
     let proxy_bytes = proxy.map(|p| p.as_slice());
     let sidecars = !original.plate_files().is_empty();
     let saved_dcs = proxy_bytes.is_some_and(fileio::has_dcs_identity);
-    let unread_original = check != OutputImageCheck::Alternate
-        && !saved_dcs
-        && proxy_bytes.is_some_and(|preview| {
-            unread_preview_key(link, preview).is_some_and(|preview_key| {
-                matches_image_key(key, &preview_key)
-                    // A path that a computer of another system did not know, and this one does.
-                    || matches_image_key(key, &dropped_path_key(&hash_bytes(preview), &link.path))
-                    || (svg_link_key(key)
-                        && vectorcraft_doc::links::missing_placeholder().is_some_and(|placeholder| placeholder == preview)
-                        && matches_image_key(key, &format!("img-{}", &preview_key[3..])))
-            })
-        });
+    let unread_original = check != OutputImageCheck::Alternate && !saved_dcs && proxy_bytes.is_some_and(|preview| is_unread_key(key, link, preview));
     if !unread_original
         && (check != OutputImageCheck::Original || sidecars || saved_dcs)
         && !matches_output_image(key, link, original, blob, proxy_bytes)
@@ -1720,13 +1709,52 @@ pub(super) fn unread_preview_key(link: &LinkInfo, preview: &[u8]) -> Option<Stri
         .then(|| format!("{}-{}", hash_bytes(preview), hash_bytes(link.path.as_bytes())))
 }
 
-/// The hash of the stored path in a key of [`dropped_path_key`], before any copy numbers.
+/// Whether `key` is that of an image with `preview` whose `link` to the file at its path has never been
+/// read.
+fn is_unread_key(key: &str, link: &LinkInfo, preview: &[u8]) -> bool {
+    unread_preview_key(link, preview).is_some_and(|preview_key| {
+        let hash = hash_bytes(preview);
+        matches_image_key(key, &preview_key)
+            // A path that a computer of another system did not know, and this one does.
+            || matches_image_key(key, &dropped_path_key(&hash, &link.path))
+            // The file beside the drawing, in place of one at a path that this system does not know.
+            || dropped_path(key).is_some_and(|stored| {
+                matches_image_key(key, &format!("{hash}{DROPPED_PATH}{stored}{ANCHORED}{}", hash_bytes(link.path.as_bytes())))
+            })
+            || (svg_link_key(key)
+                && vectorcraft_doc::links::missing_placeholder().is_some_and(|placeholder| placeholder == preview)
+                && matches_image_key(key, &format!("img-{}", &preview_key[3..])))
+    })
+}
+
+/// Stands in a key of [`dropped_path_key`] before the hash of the path that
+/// [`anchor_missing_relative`] gave the link.
+const ANCHORED: &str = "-at-";
+
+/// The key for `path`, to which [`anchor_missing_relative`] moves `link`, of an image with the key
+/// `key` whose file has never been read. It keeps apart files of one name beside different drawings,
+/// and still tells which stored path was dropped. `None`: the key does not come from the link's path.
+fn anchored_key(key: &str, link: &LinkInfo, path: &str) -> Option<String> {
+    let dropped = !unread_source(link, key)?.is_empty();
+    let (made, copies) = key.split_at(key.find(' ').unwrap_or(key.len()));
+    let at = hash_bytes(path.as_bytes());
+    if dropped {
+        let stored = made.split_once(ANCHORED).map_or(made, |(stored, _)| stored);
+        return Some(format!("{stored}{ANCHORED}{at}{copies}"));
+    }
+    let preview = made.strip_suffix(&hash_bytes(link.path.as_bytes()))?.strip_suffix('-')?;
+    Some(format!("{preview}-{at}{copies}"))
+}
+
+/// The hash of the stored path in a key of [`dropped_path_key`] or an [`anchored_key`] made from one,
+/// before any copy numbers.
 fn dropped_path(key: &str) -> Option<&str> {
     let made = key.split(' ').next()?;
     let (preview, path) = made.split_once(DROPPED_PATH)?;
+    let (path, at) = path.split_once(ANCHORED).map_or((path, None), |(path, at)| (path, Some(at)));
     // As `hash_bytes` writes them.
     let hash = |part: &str| part.strip_prefix("img").is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    (hash(preview) && hash(path) && matches_image_key(key, made)).then_some(path)
+    (hash(preview) && hash(path) && at.is_none_or(hash) && matches_image_key(key, made)).then_some(path)
 }
 
 /// Which file at its path a link that has never been read means: the [`dropped_path`] of its `key`,
@@ -3552,6 +3580,7 @@ fn set_found_paths(d: &mut Document, base: LinkBase) {
 /// that path under `base`'s folder, so the link still looks for its file there once the art is
 /// placed into a document in another folder. The path relative to the document is used only when
 /// the primary path names no place on this system (`C:\art\file.tif` off Windows, for example).
+/// An image that has never been read gets the [`anchored_key`] for its new path.
 pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
     if base.doc.is_none() {
         return;
@@ -3573,6 +3602,24 @@ pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
         d.visit_images(|_, im| im.link.iter().for_each(&mut look));
         d.visit_placed(|_, p| look(&p.link));
         if !anchored.is_empty() {
+            let mut keys = BTreeMap::new();
+            d.update_images(
+                |im| im.link.as_ref().is_some_and(|l| anchored.contains_key(&key(l))),
+                |im| {
+                    let Some(link) = &mut im.link else { return };
+                    let Some(path) = anchored.get(&key(link)) else { return };
+                    if let Some(new) = anchored_key(&im.key, link, path) {
+                        keys.insert(new.clone(), std::mem::replace(&mut im.key, new));
+                    }
+                    link.path.clone_from(path);
+                },
+            );
+            for (new, old) in keys {
+                if let Some(blob) = d.images.get(&old).filter(|_| !d.images.contains_key(&new)).cloned() {
+                    d.images.insert(new, blob);
+                }
+            }
+            // The placed documents.
             d.update_links(|l| {
                 if let Some(path) = anchored.get(&key(l)) {
                     l.path = path.clone();
@@ -3893,14 +3940,19 @@ fn read_relinked_images(link: &LinkInfo, img: Option<RasterImage>, images: Relin
 fn other_instances(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     // Missing files that a drawing stored in different folders can be linked to one path.
     let mut files: BTreeMap<&str, BTreeSet<Option<&str>>> = BTreeMap::new();
+    // One missing file of drawings in different folders is linked to a path in each folder. Files that
+    // are there now can differ.
+    let missing = |link: &LinkInfo| found_at(link.path.clone()).is_none();
+    let mut dropped = BTreeSet::new();
     for (link, key, _) in ids.iter().filter_map(|id| stored(doc, *id).and_then(linked)) {
-        files.entry(&link.path).or_default().insert(unread_source(link, key));
+        let source = unread_source(link, key);
+        files.entry(&link.path).or_default().insert(source);
+        dropped.extend(source.filter(|source| !source.is_empty() && missing(link)));
     }
     let same_file = |link: &LinkInfo, key: &str| {
-        files.get(link.path.as_str()).is_some_and(|sources| {
-            let source = unread_source(link, key);
-            source.is_none() || sources.contains(&None) || sources.contains(&source)
-        })
+        let source = unread_source(link, key);
+        source.is_some_and(|source| dropped.contains(source) && missing(link))
+            || files.get(link.path.as_str()).is_some_and(|sources| source.is_none() || sources.contains(&None) || sources.contains(&source))
     };
     let mut given: BTreeSet<NodeId> = ids.iter().copied().collect();
     let mut more = vec![];
@@ -5914,7 +5966,7 @@ mod tests {
         for (one, other, same) in [
             ("Disk:Art:logo.tif", "disk:art:logo.tif", true),
             (r"C:\Art\logo.tif", r"c:\art\logo.tif", true),
-            ("C:/Art/logo.tif", "c:/art/logo.tif", true),
+            ("C:/Art/logo.tif", r"c:\art\logo.tif", true),
             (r"C:\one\logo.tif", r"C:\two\logo.tif", false),
             ("//server/Art/logo.tif", "//server/art/logo.tif", false),
             (r"Art\logo.tif", r"art\logo.tif", false),
@@ -5936,6 +5988,51 @@ mod tests {
             let file = found_at(path.clone()).unwrap();
             let read = recover_output_image(&key, &link, file, Some(&preview), OutputImageCheck::VerifyOriginal, &mut OutputImageCache::new());
             assert_eq!(read.map(|image| image.unread), unread.then_some(true), "{key}");
+        }
+    }
+
+    /// Two placed drawings each link to a missing `logo.png` of their own, by its name or by a path that
+    /// this system does not know. Once the files are there, each picture outputs its own.
+    #[test]
+    fn output_takes_the_file_beside_each_placed_drawing() {
+        let dir = Folder::new("output-anchored");
+        let preview = Arc::new(vectorcraft_doc::links::see_through_placeholder().unwrap());
+        let hash = hash_bytes(&preview);
+        for made in [format!("{hash}-{}", hash_bytes(b"logo.png")), dropped_path_key(&hash, "Disk:art:logo.png")] {
+            let [one, two] = ["one", "two"].map(|folder| {
+                let path = dir.file(&format!("{folder}-logo.png"));
+                let mut d = Document::new(100.0, 100.0);
+                let layer = d.default_layer();
+                d.images.insert(made.clone(), ImageBlob { proxy: Some(preview.clone()), bytes: preview.clone(), ..ImageBlob::png(vec![]) });
+                let im = ImageObject {
+                    key: made.clone(),
+                    width: 40,
+                    height: 20,
+                    xf: Affine::IDENTITY,
+                    link: Some(LinkInfo { relative: Some("logo.png".into()), ..LinkInfo::new("logo.png") }),
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                let id = d.alloc_id();
+                d.insert(layer, 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+                anchor_missing_relative(&mut d, LinkBase::file(Some(&dir.file(&format!("{folder}/mark.fh9")))));
+                let mut found = vec![];
+                d.visit_images(|_, im| found.push(im.clone()));
+                let [im] = found.as_slice() else { panic!("{} images", found.len()) };
+                assert_eq!(d.images[&im.key].bytes, preview);
+                let link = im.link.clone().unwrap();
+                assert!(Path::new(&link.path).ends_with(format!("{folder}/logo.png")), "{}", link.path);
+                write(&path, &png(4, 2, RED));
+                for check in [OutputImageCheck::Original, OutputImageCheck::VerifyOriginal] {
+                    let file = found_at(path.clone()).unwrap();
+                    let read = recover_output_image(&im.key, &link, file, Some(&preview), check, &mut OutputImageCache::new());
+                    assert_eq!(read.map(|image| image.unread), Some(true), "{}", im.key);
+                }
+                im.key.clone()
+            });
+            assert_ne!(one, two, "each picture has a stored image of its own");
+            assert_eq!(dropped_path(&one), dropped_path(&made));
+            assert_eq!(dropped_path(&two), dropped_path(&made));
         }
     }
 

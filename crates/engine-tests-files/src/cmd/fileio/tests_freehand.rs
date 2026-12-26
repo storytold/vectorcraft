@@ -340,6 +340,29 @@ fn relinking_all_instances_keeps_apart_files_of_one_name_from_different_folders(
     }
 }
 
+/// The missing picture of a drawing in each of two folders is looked for beside its drawing, but both
+/// have the same stored path.
+#[test]
+fn relinking_all_instances_takes_one_missing_file_of_drawings_in_two_folders() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-two-folders");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    for folder in ["one", "two"] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        let drawing = write_linked(dir.join(folder).join("mark.fh9"), "logo.png");
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+    }
+    let paths: std::collections::BTreeSet<_> = linked_images(&s).into_iter().map(|image| image.link.unwrap().path).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    let mut ids = vec![];
+    s.doc().unwrap().doc.visit_images(|n, _| ids.push(n.id.0));
+    let other = dir.join("other.png");
+    write_picture(&other);
+    s.execute("links.relink", &json!({"ids": [ids[0]], "path": other.to_string_lossy(), "scope": "all"})).unwrap();
+    let widths: Vec<_> = linked_images(&s).iter().map(|image| image.width).collect();
+    assert_eq!(widths, [3; 4]);
+}
+
 /// A picture that was missing when its drawing was placed and one read since then are linked to one path.
 #[test]
 fn relinking_all_instances_takes_a_missing_picture_and_one_read_later() {
