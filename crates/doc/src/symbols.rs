@@ -533,15 +533,20 @@ pub(crate) fn outside_inputs() -> OutsideInputs {
 /// What the art boxes and nesting depths of a document's symbols depend on: each symbol's name and
 /// art, the symbols' 9-slice guides (which symbols' art holds instances placed through guides), what
 /// boxes depend on outside the document ([`OutsideInputs`]), the symbols' natural sizes (how far
-/// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), and which symbols are
-/// variants of others (the area of a Template Repeater that draws an instance,
-/// [`crate::repeater_template::template_name_in`]). Each symbol's art is held by a weak pointer.
-/// While a weak pointer to an art's allocation is held, nothing else can be at that address, and the
-/// art can't be changed in place (`Arc::make_mut` moves it), so art changed in any way no longer
-/// matches, as in the cache of `Document::inline_cycles`.
+/// the strokes of inline graphics reach, [`SymbolBoxes::inline_outset`]), which symbols are variants
+/// of others (the area of a Template Repeater that draws an instance,
+/// [`crate::repeater_template::template_name_in`]), and the patterns of a document with 9-slice
+/// guides, with whether open paths are drawn without their fills (whether the guides cut a path
+/// filled with a pattern or place it whole, [`SymbolBoxes::draws_symbol_art`]). The art of each
+/// symbol and of each pattern's tile is held by a weak pointer. While a weak pointer to an art's
+/// allocation is held, nothing else can be at that address, and the art can't be changed in place
+/// (`Arc::make_mut` moves it), so art changed in any way no longer matches, as in the cache of
+/// `Document::inline_cycles`.
 #[derive(Clone)]
 pub(crate) struct KeptKey {
     symbols: Vec<(String, std::sync::Weak<Node>)>,
+    patterns: Vec<(String, Vec<Weak<Node>>)>,
+    open_fills_hidden: bool,
     guides: Option<serde_json::Value>,
     placed_guides: Arc<BTreeMap<String, crate::SymbolNineSlice>>,
     sizes: Option<serde_json::Value>,
@@ -554,9 +559,18 @@ impl KeptKey {
     /// The key of the document's 9-slice guides.
     const GUIDES: &str = crate::symbol_nine_slice::SYMBOL_NINE_SLICE;
 
+    /// The patterns that boxes of `doc` depend on: none without 9-slice guides, so hovering in such a
+    /// document does not look through its patterns.
+    fn patterns(doc: &Document) -> &[crate::PatternDef] {
+        let guided = doc.unknown.contains_key(Self::GUIDES) || !doc.placed_reads.symbol_guides.is_empty();
+        if guided { &doc.patterns } else { &[] }
+    }
+
     pub(crate) fn of(doc: &Document, inputs: OutsideInputs) -> Self {
         KeptKey {
             symbols: doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect(),
+            patterns: Self::patterns(doc).iter().map(|p| (p.name.clone(), p.art.iter().map(Arc::downgrade).collect())).collect(),
+            open_fills_hidden: doc.hides_open_fills() || doc.setup.dont_fill_open_paths,
             guides: doc.unknown.get(Self::GUIDES).cloned(),
             placed_guides: doc.placed_reads.symbol_guides.clone(),
             sizes: doc.unknown.get(SYMBOL_SIZES).cloned(),
@@ -566,11 +580,16 @@ impl KeptKey {
         }
     }
 
-    /// Does this describe `doc`'s symbols as they are now, with inputs `inputs`?
+    /// Does this describe `doc`'s symbols and patterns as they are now, with inputs `inputs`?
     pub(crate) fn is_of(&self, doc: &Document, inputs: OutsideInputs) -> bool {
         self.inputs == inputs
             && self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)) && *name == s.name)
+            && self.patterns.len() == Self::patterns(doc).len()
+            && self.patterns.iter().zip(Self::patterns(doc)).all(|((name, art), p)| {
+                *name == p.name && art.len() == p.art.len() && art.iter().zip(&p.art).all(|(a, b)| std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)))
+            })
+            && self.open_fills_hidden == (doc.hides_open_fills() || doc.setup.dont_fill_open_paths)
             && self.guides.as_ref() == doc.unknown.get(Self::GUIDES)
             && self.placed_guides == doc.placed_reads.symbol_guides
             && self.sizes.as_ref() == doc.unknown.get(SYMBOL_SIZES)
@@ -582,6 +601,13 @@ impl KeptKey {
         self.inputs == other.inputs
             && self.symbols.len() == other.symbols.len()
             && self.symbols.iter().zip(&other.symbols).all(|((n, a), (m, b))| a.ptr_eq(b) && n == m)
+            && self.patterns.len() == other.patterns.len()
+            && self
+                .patterns
+                .iter()
+                .zip(&other.patterns)
+                .all(|((n, a), (m, b))| n == m && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.ptr_eq(b)))
+            && self.open_fills_hidden == other.open_fills_hidden
             && self.guides == other.guides
             && self.placed_guides == other.placed_guides
             && self.sizes == other.sizes
@@ -764,8 +790,9 @@ impl Document {
     /// [`Self::symbol_boxes`] that start with the art boxes, nesting depths and name index measured
     /// by the last such boxes made on this thread for the same symbols, and keep theirs for the next
     /// ones when dropped. The measurements are made again when a symbol's name or art, the symbols'
-    /// 9-slice guides or natural sizes, which symbols are variants of others, the inputs of the live
-    /// geometry effects of clipping paths, or what envelopes measure type by have changed since.
+    /// 9-slice guides or natural sizes, which symbols are variants of others, a pattern's name or tile
+    /// art, whether open paths are drawn without their fills, the inputs of the live geometry effects
+    /// of clipping paths, or what envelopes measure type by have changed since.
     /// Measurements for the last [`KEPT_SETS`] sets of symbols are kept.
     pub(crate) fn kept_symbol_boxes(&self) -> KeptBoxes<'_> {
         self.kept_boxes(false)
@@ -5496,6 +5523,41 @@ mod tests {
     }
 
     #[test]
+    fn kept_measurements_depend_on_pattern_tiles_and_open_fills() {
+        let mut d = ten_symbols();
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        d.patterns.push(crate::PatternDef::new("Fill", vec![Arc::new(tile)]));
+        let inputs = ((0, false), None);
+        // Only 9-slice guides place art by what a pattern draws.
+        let unguided = KeptKey::of(&d, inputs);
+        let mut empty = d.clone();
+        empty.pattern_mut("Fill").unwrap().art.clear();
+        assert!(unguided.patterns.is_empty() && unguided.is_of(&empty, inputs), "no guides");
+        d.set_symbol_nine_slice("S 0", Some(crate::SymbolNineSlice::default()));
+        let key = KeptKey::of(&d, inputs);
+        assert!(key.is_of(&d, inputs));
+        assert!(key.is_of(&d.clone(), inputs));
+
+        let mut replaced = d.clone();
+        let tile = rect(&mut replaced, Rect::new(0.0, 0.0, 20.0, 10.0), 0.0);
+        replaced.pattern_mut("Fill").unwrap().art = vec![Arc::new(tile)];
+        assert!(!key.is_of(&replaced, inputs), "the tile art was replaced");
+        assert!(!key.same(&KeptKey::of(&replaced, inputs)), "the keys describe different tiles");
+
+        let mut changed = d.clone();
+        Arc::make_mut(&mut changed.pattern_mut("Fill").unwrap().art[0]).name = Some("Renamed tile member".into());
+        assert!(!key.is_of(&changed, inputs), "a tile member changed");
+
+        let mut added = d.clone();
+        let tile = Arc::clone(&d.pattern("Fill").unwrap().art[0]);
+        added.patterns.push(crate::PatternDef::new("Added", vec![tile]));
+        assert!(!key.is_of(&added, inputs), "a pattern was added");
+
+        d.setup.dont_fill_open_paths = true;
+        assert!(!key.is_of(&d, inputs), "the open fill setting changed");
+    }
+
+    #[test]
     fn hit_tests_with_a_locked_artboard_measure_each_symbols_art_once() {
         use crate::hit::{self, HitOptions};
         let mut d = ten_symbols();
@@ -6323,6 +6385,44 @@ mod tests {
                 assert!(near(got, *drawn), "case {i}: {got:?}, not {drawn:?}");
             }
         }
+    }
+
+    /// The kept box of a Mirror Repeat of a row is measured again when the tile of a pattern in the
+    /// symbol it repeats starts to draw symbol art.
+    #[test]
+    fn kept_boxes_of_turned_repeats_follow_the_tiles_of_patterns() {
+        let mut d = Document::new(400.0, 200.0);
+        let tile = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Tile", vec![tile.clone()]);
+        d.patterns.push(crate::PatternDef::new("Fill", vec![Arc::new(tile)]));
+        let mut patterned = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        patterned.appearance.set_fill(Paint::Pattern { pattern: "Fill".into(), xf: Affine::IDENTITY });
+        let frame = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Patterned", vec![patterned, frame]);
+        d.set_symbol_nine_slice("Patterned", Some(crate::SymbolNineSlice::default()));
+
+        let source = instance(&mut d, "Patterned", Affine::scale_non_uniform(3.0, 1.0));
+        let mut row = RepeatSpec::grid(vec![Arc::new(source)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut row.kind else { panic!("expected a Grid") };
+        (*rows, *cols) = (1, 2);
+        let row = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(row)));
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(1000.0, 5.0) }, source: vec![row] };
+        let id = d.alloc_id();
+        let mut node = Node::new(id, NodeKind::Repeat(mirror));
+        node.extras_mut().slice = Some(Box::default());
+        let layer = d.layers.first().map(|l| l.id);
+        d.insert(layer, usize::MAX, node).unwrap();
+        let before = d.object_slices();
+        assert_eq!(before.len(), 1);
+
+        let stamp = instance(&mut d, "Tile", Affine::IDENTITY);
+        d.pattern_mut("Fill").unwrap().art = vec![Arc::new(stamp)];
+        let after = d.object_slices();
+        let fresh = d.node(id).unwrap().visual_bounds_with(&d.symbol_boxes()).unwrap();
+        assert_eq!(after, vec![(id, fresh)]);
+        // A path cut at the guides starts at x 5. The middle cell places the whole path at x -15.
+        assert!((before[0].1.x0 - 5.0).abs() < 1e-6, "{before:?}");
+        assert!((fresh.x0 + 15.0).abs() < 1e-6, "{fresh:?}");
     }
 
     /// The instance in the clipping path adds nothing to the clip region, and an override that takes

@@ -71,7 +71,8 @@ impl KeptArtBounds {
     /// fonts. Everything is measured when it changes.
     ///
     /// A group or layer with paint or a clipping path of its own is measured whole when something
-    /// in it changes. Symbol instances are measured when the document's symbols change.
+    /// in it changes. Symbol instances are measured when the document's symbols, patterns, or
+    /// Don't Fill Open Paths setting changes.
     pub fn measure(&mut self, doc: &Document, fonts: u64) -> Option<Rect> {
         let inputs = outside_inputs();
         let outside = (fonts, inputs);

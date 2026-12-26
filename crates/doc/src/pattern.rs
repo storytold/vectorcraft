@@ -1546,6 +1546,9 @@ struct NestedCount<'a> {
     drawn_bounds: RefCell<HashMap<WarpBoundsKey, Option<Rect>>>,
     /// Whether this walk measures the copies of one Repeat within [`MAX_DRAWN_COPIES_WORK`].
     follows_copies: bool,
+    /// Whether a layout whose work is refused makes no placements because the walk discards its
+    /// result. Other walks still place a Grid, Radial or Mirror to estimate bounds.
+    stops_when_refused: bool,
     charge_layout: Option<&'a dyn Fn(u64) -> Option<()>>,
 }
 
@@ -1572,8 +1575,18 @@ impl<'a> NestedCount<'a> {
             turned_excess: RefCell::default(),
             drawn_bounds: RefCell::default(),
             follows_copies: false,
+            stops_when_refused: false,
             charge_layout,
         }
+    }
+
+    /// This walk, which makes no placements for a layout whose work is refused.
+    fn stopping_when_refused(mut self) -> Self {
+        self.stops_when_refused = true;
+        if let Some(geometry) = &mut self.geometry_counts {
+            geometry.stops_when_refused = true;
+        }
+        self
     }
 
     /// A walk that measures the copies of one Repeat, charged to `charge`. It shares the symbol art
@@ -3088,8 +3101,9 @@ impl RepeatSpec {
             }
             kind => {
                 let total = kind.count();
-                // A walk that follows the copies falls back to the layout's box when its work runs out.
-                if count.charge(total.min(kept) as u64).is_none() && count.follows_copies {
+                // A walk that follows the copies falls back to the layout's box when its work runs out,
+                // and the result of one that stops is not used. The others estimate from the copies.
+                if count.charge(total.min(kept) as u64).is_none() && (count.follows_copies || count.stops_when_refused) {
                     return None;
                 }
                 let copies = repeat_transform_prefix(kind, bounds, kept);
@@ -3491,8 +3505,10 @@ impl RepeatSpec {
     /// nested Template or symbol. `None` too when `symbols` charge for layouts and run out of work.
     fn template_copies(&self, symbols: &SymbolBoxes<'_>) -> Option<(TemplateSources<'_>, Vec<RepeatInstance>)> {
         let charge = |work| symbols.charge_repeat_measurement(work);
-        let count = NestedCount::with_charge(Some(symbols.document()), symbols.charges_layouts().then_some(&charge));
-        self.template_copies_in(&count.with_template_symbols(Some(symbols)))
+        let count = NestedCount::with_charge(Some(symbols.document()), symbols.charges_layouts().then_some(&charge))
+            .with_template_symbols(Some(symbols))
+            .stopping_when_refused();
+        self.template_copies_in(&count)
     }
 
     /// [`Self::template_copies`] with nested layouts counted by `count`.
@@ -3641,7 +3657,9 @@ impl RepeatSpec {
         if ran_out() {
             return None;
         }
-        let count = NestedCount::with_charge(Some(symbols.document()), charges.then_some(&charge)).with_template_symbols(Some(symbols));
+        let count = NestedCount::with_charge(Some(symbols.document()), charges.then_some(&charge))
+            .with_template_symbols(Some(symbols))
+            .stopping_when_refused();
         if self.individual_grid().is_some_and(|grid| !grid.clipped) {
             let (bounds, interrupted) = self.budget_source_bounds(count.geometry());
             let kept = self.kept(&count, count.nodes(self.repeated()));
@@ -3749,7 +3767,7 @@ impl RepeatSpec {
         // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
         // for layout with the Repeats in the art of nested symbols.
         let layout = symbols.layout_boxes();
-        let count = NestedCount::with_charge(Some(symbols.document()), charge).with_template_symbols(Some(&*layout));
+        let count = NestedCount::with_charge(Some(symbols.document()), charge).with_template_symbols(Some(&*layout)).stopping_when_refused();
         let ran_out = || charge.is_some() && symbols.geometric_work_limit_hit();
         let mut measured = HashMap::new();
         let mut bounds = None;
@@ -8259,8 +8277,9 @@ mod tests {
         assert!(measured.inflate(1e-9, 1e-9).contains_rect(drawn) && drawn.inflate(1e-9, 1e-9).contains_rect(measured), "{measured:?} {drawn:?}");
     }
 
-    /// Once laying out copies has run out of work, none of them is measured. Fitting the sources that
-    /// the areas of a Template name takes work before the sources are measured.
+    /// Once laying out copies has run out of work, none of them is measured, and a Grid whose work is
+    /// refused makes no placements. Fitting the sources that the areas of a Template name takes work
+    /// before the sources are measured.
     #[test]
     fn copies_are_not_measured_once_their_layout_runs_out_of_work() {
         let doc = Document::new(100.0, 100.0);
@@ -8284,8 +8303,17 @@ mod tests {
             let limited = doc.symbol_boxes().with_exact_geometry();
             limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 5000).unwrap();
             measured.set(0);
+            GENERATED_PLACEMENTS.with(|n| n.set(0));
             assert_eq!(repeat.charged_copy_reach(&limited, reach), None, "{what}");
+            assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), 0, "{what} made placements after a refused charge");
             assert_eq!(measured.get(), 0, "{what}");
+            if matches!(repeat.kind, RepeatKind::Grid { .. }) {
+                let limited = doc.symbol_boxes().with_exact_geometry();
+                limited.charge_repeat_measurement(crate::MAX_SYMBOL_NODES - 5000).unwrap();
+                GENERATED_PLACEMENTS.with(|n| n.set(0));
+                assert_eq!(repeat.copies_bounds(|| repeat.source_bounds(), &limited), None);
+                assert_eq!(GENERATED_PLACEMENTS.with(Cell::get), 0, "copies_bounds made placements after a refused charge");
+            }
         }
     }
 
