@@ -1493,10 +1493,31 @@ impl Writer<'_> {
         };
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => add(self.symbol_blends(symbol, Some(n))),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|g| add(self.symbol_blends(&g.symbol, None))),
+            NodeKind::Text(t) => {
+                let drawn = self.drawn_inline_runs(n.id, t).into_iter().filter_map(|run| t.runs.get(run)?.inline.as_ref());
+                drawn.for_each(|g| add(self.symbol_blends(&g.symbol, None)));
+            }
             _ => {}
         }
         found
+    }
+
+    /// The runs of `t`, the type of object `id`, whose inline graphics are written if they have one, by
+    /// index, as [`Self::text_node`] lays the type out: not those past the end of its frame or path. The
+    /// type is laid out for this once.
+    fn drawn_inline_runs(&self, id: vectorcraft_doc::NodeId, t: &vectorcraft_doc::TextObject) -> Vec<usize> {
+        if matches!(t.kind, vectorcraft_doc::TextKind::Point) {
+            return (0..t.runs.len()).collect();
+        }
+        if let Some((_, runs)) = self.inline_runs.borrow().get(&id).filter(|(of, _)| of == t) {
+            return runs.clone();
+        }
+        let db = vectorcraft_text::FontDb::global();
+        let resolved = self.doc.inline_resolved(t);
+        let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
+        let runs: Vec<usize> = lay.inlines.iter().map(|ig| ig.run).collect();
+        self.inline_runs.borrow_mut().insert(id, (t.clone(), runs.clone()));
+        runs
     }
 
     /// The blend modes in the art of the symbol named `name`, as instance `inst` shows it or as an inline

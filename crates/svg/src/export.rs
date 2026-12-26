@@ -255,6 +255,7 @@ fn write(
         blends_inside: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
+        inline_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -608,6 +609,8 @@ struct Writer<'a> {
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
     /// The search of symbol art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
+    /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
+    inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
