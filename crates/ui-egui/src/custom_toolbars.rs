@@ -938,7 +938,7 @@ pub(crate) fn command_looks(app: &mut VectorcraftApp, ui: &egui::Ui, id: u32) ->
 }
 
 /// How many cells of the rail the footer of a toolbar with the command buttons `looks` takes: its icon buttons and the
-/// + button. The second value is whether the footer holds nothing else, so it can stand in one row with the tools; a
+/// `+` button. The second value is whether the footer holds nothing else, so it can stand in one row with the tools; a
 /// button that shows text or a slot number takes a line of its own.
 pub(crate) fn footer_cells(looks: &[CommandLook]) -> (usize, bool) {
     let icons = looks.iter().filter(|look| look.is_cell()).count();

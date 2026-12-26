@@ -78,6 +78,21 @@ fn make_puts_the_objects_in_an_intertwine_group_drawn_as_before() {
     assert!(blue(&r, 50, 30) && blue(&r, 50, 70), "B is in front at both crossings until an area is arranged");
 }
 
+/// Members named by `ids` keep their stacking order, each once, whatever order the list has.
+#[test]
+fn make_with_ids_keeps_the_stacking_order() {
+    for picked in [&[0, 1][..], &[1, 0], &[1, 0, 1]] {
+        let mut s = session();
+        let (a, b) = rings(&mut s);
+        let ids: Vec<u64> = picked.iter().map(|&i: &usize| [a, b][i].0).collect();
+        let g = id_of(&s.execute("object.intertwine.make", &json!({"ids": ids})).unwrap());
+        let members: Vec<NodeId> = s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(members, [a, b], "ids {ids:?}");
+        let r = render(&s);
+        assert!(blue(&r, 50, 30) && blue(&r, 50, 70), "ids {ids:?}: B stays in front at both crossings");
+    }
+}
+
 #[test]
 fn clicking_an_overlap_brings_the_object_below_to_the_front_there_only() {
     let mut s = session();

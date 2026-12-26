@@ -7,6 +7,22 @@ use vectorcraft_doc::NodeId;
 use crate::VectorcraftApp;
 use crate::tests_synthetic::key_frame;
 
+/// The right Alt key counts for a chord by its state at the chord's place, whatever it does later in the pass.
+#[test]
+fn right_alt_state_at_the_chord() {
+    let chord = Some(2);
+    for (name, changes, place, down_after, expected) in [
+        ("held from before the pass", vec![], chord, true, true),
+        ("pressed before the chord", vec![(0, true)], chord, true, true),
+        ("pressed and released before the chord", vec![(0, true), (1, false)], chord, false, false),
+        ("pressed after the chord", vec![(3, true)], chord, true, false),
+        ("released after the chord", vec![(3, false)], chord, false, true),
+        ("no chord place", vec![(0, true)], None, true, true),
+    ] {
+        assert_eq!(super::RightAlt { as_ctrl_alt: true, changes, down_after }.held_at(place), expected, "{name}");
+    }
+}
+
 /// What egui reports for the command key: Cmd on a Mac, Ctrl elsewhere. The keymap reads a
 /// Mac's Ctrl as a key of its own, so Ctrl+L there is not Cmd+L.
 fn cmd() -> Modifiers {
@@ -2340,6 +2356,37 @@ fn brackets_size_the_blob_brush_and_the_eraser() {
     app.select_tool("rectangle");
     key_frame(&mut app, &ctx, vec![text("[")]);
     assert_eq!(app.session.paint.stroke_width, 3.0);
+}
+
+/// Typed `[` and `]` step the stroke weight with the Paintbrush (#1661), and Cmd+] still brings the selection forward.
+#[test]
+fn brackets_step_the_stroke_weight_with_the_paintbrush() {
+    let mut app = new_app();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.session.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    let text = |t: &str| egui::Event::Text(t.into());
+    let ctx = ready(&mut app);
+    app.select_tool("paintbrush");
+    // The tool takes its keys from the first frame that shows it.
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, vec![text("]")]);
+    key_frame(&mut app, &ctx, vec![text("]")]);
+    assert_eq!(app.session.paint.stroke_width, 5.0);
+    key_frame(&mut app, &ctx, vec![text("[")]);
+    assert_eq!(app.session.paint.stroke_width, 4.0);
+
+    let mut square = |x: i32| {
+        let r = app.session.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let (back, front) = (square(10), square(20));
+    app.session.execute("select.set", &json!({"ids": [back.0]})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::CloseBracket, cmd()));
+    let doc = &app.session.active().unwrap().doc;
+    let order: Vec<NodeId> = doc.layers[0].children().unwrap().iter().map(|n| n.id).filter(|id| [back, front].contains(id)).collect();
+    assert_eq!(order, [front, back], "Bring Forward");
+    assert_eq!(doc.node(back).unwrap().appearance.stroke_width(), 4.0, "the weight stays");
 }
 
 /// A typed `[` reaches the Quick Pen while a press drags a sharp-corner arc.

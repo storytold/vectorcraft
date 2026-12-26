@@ -140,10 +140,13 @@ fn render_page_preview(
     white: bool,
 ) -> Option<Arc<egui::ColorImage>> {
     let region = doc.artboards.first()?.rect;
-    let px = PREVIEW_PX * pixels_per_point as f64;
-    let scale = px / region.width().max(region.height()).max(1.0);
+    let scale = preview_scale(region, pixels_per_point);
     let img = renderer.render_region_words(doc, region, scale, white);
     Some(Arc::new(crate::canvas::color_image_owned(img)))
+}
+
+pub(super) fn preview_scale(region: craft_geom::Rect, pixels_per_point: f32) -> f64 {
+    PREVIEW_PX * f64::from(pixels_per_point) / region.width().max(region.height()).max(1.0)
 }
 
 /// Everything the dialog asks and shows: the form's value, and what an OK needs to open or place the file.

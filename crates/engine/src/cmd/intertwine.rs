@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Intertwine"],
             None,
-            "{ids?: two or more objects (default: the selection)} put the objects in an Intertwine group and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
+            "{ids?: two or more objects (in any order; default: the selection)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
             has_selection,
             make
         ),
@@ -117,7 +117,7 @@ fn refused(d: &Document, n: &Node) -> Option<&'static str> {
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.intertwine.make";
     let roots = match p.get("ids") {
-        Some(_) => super::edit::roots_of(&s.doc()?.doc, checked_ids_param(s, p, "ids", C)?),
+        Some(_) => super::edit::roots_in_paint_order(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => selected_roots(s)?,
     };
     if roots.len() < 2 {

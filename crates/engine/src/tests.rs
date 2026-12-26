@@ -15,6 +15,7 @@ mod canvas;
 pub(super) mod clip;
 mod clipboard;
 mod clipflavours;
+mod closed_documents;
 mod cmdsplit;
 mod colorcontrast;
 mod colorize;
