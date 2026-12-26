@@ -23,6 +23,7 @@ use super::width::{corner_outline, flatten, starts_along};
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
     note_trimmed_outline, outline_by, plain_outline, profile_outline, stroke_pieces, trim_key, trims_inner_lobes, width_outline_untrimmed,
+    with_enlarged_lobe_cutoff,
 };
 
 /// Flattening/fitting tolerance of written and outlined strokes (document points).
@@ -785,6 +786,15 @@ pub struct TooComplex;
 /// cannot be completed. A stroke that paints no area returns an empty path.
 pub fn try_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, TooComplex> {
     region_by(path, rule, st, trims_inner_lobes(), false, &clean, &clip_region).map(|(region, _)| region)
+}
+
+/// [`try_outline_region`] for a stroke that `placed` places, as close to the stroke there as
+/// [`outline_region_placed`] makes it. Of a stroke without a width profile, the inner lobes that it loses at
+/// its own size are trimmed.
+pub fn try_outline_region_placed(path: &PathData, rule: FillRule, st: &StrokeLayer, placed: Affine) -> Result<PathData, TooComplex> {
+    let Some((large, st, back)) = enlarged(&path.to_bezpath(), st, placed) else { return try_outline_region(path, rule, st) };
+    let region = with_enlarged_lobe_cutoff(max_stretch(placed), || try_outline_region(&PathData::from_bezpath(&large), rule, &st))?;
+    Ok(region.transformed(back))
 }
 
 /// Apply the alignment Boolean, preserving the distinction between failure and an empty region.

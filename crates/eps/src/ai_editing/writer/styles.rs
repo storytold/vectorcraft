@@ -820,31 +820,14 @@ impl Writer<'_> {
     /// is older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
-            return self.brush_filter(s, st, visible);
+            return self.brush_filter(s, st, visible, closed);
         }
         if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (!self.version.holds(15) && st.profile.is_some()) {
             return None;
         }
-        let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
+        let rotated = match &st.profile {
             None => None,
-            Some(p) => {
-                let ps = st.profile_start_norm();
-                if ps == 0.0 {
-                    Some(Cow::Borrowed(p))
-                } else {
-                    match closed {
-                        Some(true) => {
-                            let shifted = p.shifted_by(ps);
-                            if shifted.points.len() > 1024 {
-                                return None;
-                            }
-                            Some(Cow::Owned(shifted))
-                        }
-                        Some(false) => Some(Cow::Borrowed(p)),
-                        None => return None,
-                    }
-                }
-            }
+            Some(p) => Some(path_profile(st, p, closed)?),
         };
         let ops = self.color_ops(&st.paint, true);
         basic(s, "Stroke Style Filter", false, visible);
@@ -854,24 +837,9 @@ impl Writer<'_> {
         ai_ops::line_style(s, st);
         s.push_str("0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n");
         if let Some(p) = &rotated {
-            // Written in full: ends are told apart from a smooth seam by whether they have the width
-            // of the curve through the other points, and rounding could take them on or off it.
-            let array = |s: &mut String, key: &str, values: &mut dyn Iterator<Item = f64>| {
-                s.push_str("/Array :");
-                for v in values {
-                    s.push(' ');
-                    if v.is_finite() {
-                        let _ = write!(s, "{v}");
-                    } else {
-                        ps::push_num(s, v);
-                    }
-                    s.push_str(" /Real ,");
-                }
-                let _ = writeln!(s, " ; {} ,", ps::bytes(key.as_bytes()));
-            };
-            array(s, "BSVariableWidthTValuesArray", &mut p.points.iter().map(|q| q.0));
-            array(s, "BSLeftWidthsArray", &mut p.points.iter().map(|q| q.1));
-            array(s, "BSRightWidthsArray", &mut p.points.iter().map(|q| q.2));
+            real_array(s, "BSVariableWidthTValuesArray", p.points.iter().map(|q| q.0));
+            real_array(s, "BSLeftWidthsArray", p.points.iter().map(|q| q.1));
+            real_array(s, "BSRightWidthsArray", p.points.iter().map(|q| q.2));
         }
         s.push_str(END_BASIC);
         Some(())
@@ -1288,7 +1256,7 @@ impl Writer<'_> {
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
             .filter(|t| object_reads(doc, orig, t, &mut self.styles.parsed))
-            .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts)))
+            .filter(|t| !brushed || (self.shades_as_drawn(orig) && self.brushed_style_reads(t, parts, orig)))
             .filter(|t| !compared || draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left));
         let Some(text) = text else {
             if let Some(mark) = saved.0 {
@@ -2037,6 +2005,48 @@ impl Writer<'_> {
     }
 }
 
+/// Width profile `p` of stroke `st` along its path, from the path's start. `closed`: whether the
+/// path's subpaths are closed (`None`: some are). `None` for a profile that starts elsewhere on a path
+/// with open and closed subpaths, or that takes more points than the reader reads.
+pub(super) fn path_profile<'a>(
+    st: &StrokeLayer,
+    p: &'a vectorcraft_doc::WidthProfile,
+    closed: Option<bool>,
+) -> Option<Cow<'a, vectorcraft_doc::WidthProfile>> {
+    let start = st.profile_start_norm();
+    match closed {
+        _ if start == 0.0 => Some(Cow::Borrowed(p)),
+        Some(true) => Some(p.shifted_by(start)).filter(|p| p.points.len() <= 1024).map(Cow::Owned),
+        Some(false) => Some(Cow::Borrowed(p)),
+        None => None,
+    }
+}
+
+/// The width profile of brushed stroke `st`: `None` without one, and for one as wide as the stroke all
+/// along, to within what the reader takes for that: the brush draws the same without it, and the reader
+/// reads it as none.
+pub(super) fn varying_profile(st: &StrokeLayer) -> Option<&vectorcraft_doc::WidthProfile> {
+    let full = |w: f64| (w - 1.0).abs() < 1e-9;
+    st.profile.as_ref().filter(|p| !p.points.iter().all(|q| full(q.1) && full(q.2)))
+}
+
+/// Array `key` of a filter's dictionary. The numbers are written in full: a profile's ends are told
+/// apart from a smooth seam by whether they have the width of the curve through the other points, and
+/// rounding could take them on or off it.
+pub(super) fn real_array(s: &mut String, key: &str, values: impl Iterator<Item = f64>) {
+    s.push_str("/Array :");
+    for v in values {
+        s.push(' ');
+        if v.is_finite() {
+            let _ = write!(s, "{v}");
+        } else {
+            ps::push_num(s, v);
+        }
+        s.push_str(" /Real ,");
+    }
+    let _ = writeln!(s, " ; {} ,", ps::bytes(key.as_bytes()));
+}
+
 /// The deepest opacity mask whose objects are tried with their art styles again after a cut
 /// ([`Writer::with_style`]).
 const MAX_RETRY_NEST: u32 = 2;
@@ -2205,11 +2215,11 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// style. A group
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
 /// ([`may_lose_strokes`]): Divide and Outline can leave out the pieces of art with no fill, as the
-/// filter's `ExtractUnpainted` is on, the value the reader reads. Type takes any style without
-/// Pathfinder effects that has a fill, a stroke or an effect, with its characters where the style
-/// has them. A Free Distort that would draw another outline once reopened ([`distorts_apart`]) is
-/// read as it is on type only, which stays type with a warning ([`Writer::with_style`]). `parsed`
-/// holds the texts already parsed.
+/// filter's `ExtractUnpainted` is on, the value the reader reads. [`Writer::brushed_style_reads`]
+/// checks a brushed stroke's own brush settings. Type takes any style without Pathfinder effects that
+/// has a fill, a stroke or an effect, with its characters where the style has them. A Free Distort
+/// that would draw another outline once reopened ([`distorts_apart`]) is read as it is on type only,
+/// which stays type with a warning ([`Writer::with_style`]). `parsed` holds the texts already parsed.
 fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     if !matches!(n.kind, NodeKind::Text(_)) && distorts_apart(&n.appearance) {
         return false;
@@ -2242,8 +2252,27 @@ fn object_reads(doc: &Document, n: &Node, text: &str, parsed: &mut Parsed) -> bo
         read.appearance.contents_index = n.appearance.contents_index;
     }
     let colors = in_document_colors(doc, &n.appearance);
-    let expected = appearance_in_path_coords(&colors, node_closure(n));
+    let mut expected = appearance_in_path_coords(&colors, node_closure(n));
+    leave_out_brush_settings(&mut expected);
     same_appearance(&read.appearance, &expected)
+}
+
+/// Take the settings of their own off the brushed strokes of `ap`, and a profile that doesn't vary the
+/// width: without one, the brush draws the same whether it would follow one and wherever that starts.
+fn leave_out_brush_settings(ap: &mut Cow<'_, Appearance>) {
+    if !ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())) {
+        return;
+    }
+    for item in &mut ap.to_mut().items {
+        if let AppearanceItem::Stroke(s) = item
+            && s.brush.is_some()
+        {
+            s.brush_options.clear();
+            if varying_profile(s).is_none() {
+                (s.profile, s.profile_start, s.brush_uses_width_profile) = (None, 0.0, false);
+            }
+        }
+    }
 }
 
 /// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws

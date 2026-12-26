@@ -1,7 +1,7 @@
 //! Strokes enlarged for a writer: when one is, and what is decided at the stroke's own size.
 
-use craft_geom::FillRule;
 use craft_geom::hit::fill_contains;
+use craft_geom::{FillRule, PathData};
 use kurbo::{Affine, BezPath, Point, Rect, Shape};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
@@ -56,6 +56,19 @@ fn the_area_of_a_tiny_stroke_is_outlined_at_the_size_it_is_shown_at() {
     // A 10 pt square under a 2 pt stroke with mitered corners: 12 by 12 outside, 8 by 8 inside.
     let area = area.unwrap().to_bezpath();
     assert!((area.area().abs() - 80.0).abs() < 0.1, "{}", area.area());
+}
+
+/// The outline made for a stroke's placed size is in the stroke's own coordinates.
+#[test]
+fn a_region_made_for_its_placed_size_keeps_the_strokes_shape() {
+    let line = BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::ZERO), kurbo::PathEl::LineTo(Point::new(10.0, 0.0))]);
+    let round = StrokeLayer { cap: crate::LineCap::Round, ..black(2.0) };
+    for placed in [Affine::IDENTITY, Affine::scale(0.5), Affine::scale_non_uniform(100.0, 3.0)] {
+        let region = super::try_outline_region_placed(&PathData::from_bezpath(&line), FillRule::NonZero, &round, placed).unwrap().to_bezpath();
+        let b = region.bounding_box();
+        assert!((b.x0 + 1.0).abs() < 0.01 && (b.x1 - 11.0).abs() < 0.01 && (b.height() - 2.0).abs() < 0.01, "{b:?}");
+        assert!((region.area().abs() - 20.0 - std::f64::consts::PI).abs() < 0.05, "{}", region.area());
+    }
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub(crate) use outline::{
 pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, contour_region_placed, for_writer, for_writer_placed, is_plain, is_plain_along,
     is_plain_along_placed, outline_region, outline_region_placed, outline_region_untrimmed, placed_width_scale, trimmed_stroke_hit,
-    trimmed_stroke_hit_segment, try_outline_region, written_region,
+    trimmed_stroke_hit_segment, try_outline_region, try_outline_region_placed, written_region,
 };
 #[cfg(test)]
 pub(crate) use outline::{PROBE_SPLITS, WINDING_EDGES, WINDING_STRETCHES};

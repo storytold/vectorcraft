@@ -1046,9 +1046,10 @@ impl Reader<'_> {
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
-/// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
-/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
+/// array, no Transform's copies, no path drawn with its brush, no colors and no group with drawn
+/// looks put back in it against a drawn look, and it finds no area that a compound path with type
+/// clips to, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`], [`super::super::brush::ChecksLeft`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
 /// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
 /// in a symbol.
@@ -1842,8 +1843,8 @@ impl<'a> Reader<'a> {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
-        let settings_unread = brush::settings_unread(&drafts, &self.brush_art);
-        let (lib, left_out) = brush::finish_brushes(drafts, &self.brush_art, self.brush_order.as_deref());
+        let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
+        let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         for (name, art) in &self.brush_art {
             if used.contains(&art.id) {

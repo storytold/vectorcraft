@@ -1151,21 +1151,29 @@ fn output_bounds_hold_the_brush_art_a_transform_effect_scales_after_the_placemen
 }
 
 /// Past the first 4,096 placements, a symbol instance whose Transform effect keeps the stroke weights
-/// has room for an art brush with Scale Proportionately, which widens as its path gets longer.
+/// has room for an art brush with Scale Proportionately, which widens as its path gets longer. The
+/// scale is the brush's or the stroke's own.
 #[test]
 fn output_bounds_hold_a_proportional_art_brush_a_transform_effect_widens_after_the_placement_budget() {
-    let (mut d, n) = nib_instance();
-    let (black, clear) = (Paint::solid(Color::BLACK), Paint::None);
-    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -50.0, 10.0, 50.0)), Appearance::basic(black, clear, 0.0));
-    let art = vectorcraft_brush::ArtBrush { art: square, scale: vectorcraft_brush::ArtScale::Proportional, ..Default::default() };
-    let mut lib = vectorcraft_brush::library(&d);
-    lib.push(vectorcraft_brush::Brush { name: "Grows".into(), kind: vectorcraft_brush::BrushKind::Art(art) });
-    vectorcraft_brush::store(&mut d, &lib);
-    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().brush = Some("Grows".into());
-    let (alone, b) = transformed_bounds(d, n, serde_json::json!({"scaleH": 500, "scaleV": 500}), false);
-    // The art is 200 pt wide on the 20 pt line, and 1,000 pt wide on the 100 pt line the effect draws.
-    assert!(alone.width() >= 990.0, "by itself: {alone:?}");
-    assert!(b.x0 <= alone.x0 + 0.5 && b.x1 >= alone.x1 - 0.5, "{b:?} leaves out part of {alone:?}");
+    use vectorcraft_brush::ArtScale;
+    for (scale, own) in [(ArtScale::Proportional, None), (ArtScale::default(), Some(ArtScale::Proportional))] {
+        let (mut d, n) = nib_instance();
+        let (black, clear) = (Paint::solid(Color::BLACK), Paint::None);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -50.0, 10.0, 50.0)), Appearance::basic(black, clear, 0.0));
+        let art = vectorcraft_brush::ArtBrush { art: square, scale, ..Default::default() };
+        let mut lib = vectorcraft_brush::library(&d);
+        lib.push(vectorcraft_brush::Brush { name: "Grows".into(), kind: vectorcraft_brush::BrushKind::Art(art) });
+        vectorcraft_brush::store(&mut d, &lib);
+        let stroke = Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Grows".into());
+        if let Some(own) = own {
+            stroke.brush_options.insert(vectorcraft_brush::ART_SCALE.into(), serde_json::json!(own));
+        }
+        let (alone, b) = transformed_bounds(d, n, serde_json::json!({"scaleH": 500, "scaleV": 500}), false);
+        // The art is 200 pt wide on the 20 pt line, and 1,000 pt wide on the 100 pt line the effect draws.
+        assert!(alone.width() >= 990.0, "{own:?} by itself: {alone:?}");
+        assert!(b.x0 <= alone.x0 + 0.5 && b.x1 >= alone.x1 - 0.5, "{own:?}: {b:?} leaves out part of {alone:?}");
+    }
 }
 
 /// Past the first 4,096 placements, a Transform effect that leaves the strokes of a symbol instance at
