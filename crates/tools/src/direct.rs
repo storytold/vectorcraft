@@ -1544,18 +1544,18 @@ fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
     Some(SegmentHit { si, seg, t, curved: a.has_out() || b.has_in(), past_hidden })
 }
 
-/// Does a press at `p` on a segment hold the same point on the art `shown` and on the art there is
-/// `now` ([`edge_still_held`]), also where that point is one past a hidden part of the path?
+/// Checks whether a press at `p` grabs the same point on the same segment in `shown` and `now`.
+/// If a nearer part of the path is hidden, the grab uses the nearest visible point on the segment.
+/// Otherwise it uses the point from [`held_on_path`].
 fn segment_still_held(shown: &ToolContext, now: &ToolContext, p: Point) -> bool {
-    let past_hidden = |cx: &ToolContext| {
-        let leaf = hit_test(cx.doc, p, cx.selection_hit_options())?.leaf;
-        segment_at(cx, compound_part_hit(cx.doc, leaf, p, cx.pick_tol()).unwrap_or(leaf), p)?.past_hidden
+    let held = |cx: &ToolContext| {
+        let mut h = hit_test(cx.doc, p, cx.selection_hit_options())?;
+        h.leaf = compound_part_hit(cx.doc, h.leaf, p, cx.pick_tol()).unwrap_or(h.leaf);
+        let segment = segment_at(cx, h.leaf, p)?;
+        let grab = segment.past_hidden.or_else(|| held_on_path(cx, &h, p))?;
+        Some(((h.leaf, segment.si, segment.seg), grab))
     };
-    edge_still_held(shown, now, p)
-        && match (past_hidden(shown), past_hidden(now)) {
-            (Some(was), Some(is)) => was.distance(is) <= now.tol(0.01),
-            (was, is) => was.is_none() && is.is_none(),
-        }
+    held(shown).zip(held(now)).is_some_and(|((was, a), (is, b))| was == is && a.distance(b) <= now.tol(0.01))
 }
 
 /// Whether a stroke of path `id`, or of the compound path it is a part of, paints `p` itself.

@@ -268,12 +268,12 @@ fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
         let (mut d, _, clip, art) = doc_with_masked_square();
         d.node_mut(clip).unwrap().locked = true;
         // The mask ends at x = 500, just short of the second segment.
-        let line = |y: f64| {
-            let points = [Point::new(420.0, y), Point::new(500.5, y), Point::new(500.5, 420.0)];
+        let line = |y: f64, right: f64| {
+            let points = [Point::new(420.0, y), Point::new(right, y), Point::new(right, 420.0)];
             let stroked = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), width);
             Node::path(art, PathData::single(craft_geom::SubPath::polyline(&points, false)), stroked)
         };
-        *d.node_mut(art).unwrap() = line(452.0);
+        *d.node_mut(art).unwrap() = line(452.0, 500.5);
         let (s, p) = (Selection::default(), paint());
         let c = cx(&d, &s, &p);
         let at = Point::new(x, y);
@@ -286,15 +286,36 @@ fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
         };
         assert_eq!(down, vec![taken], "at {at:?} with a stroke {width} pt wide");
         if segment == Some(0) {
-            // Held by the pointer once an edit has moved the shown segment away.
-            let mut moved = d.clone();
-            *moved.node_mut(art).unwrap() = line(453.0);
-            for (now, held) in [(&d, Point::new(499.0, 452.0)), (&moved, at)] {
+            // Held by the pointer once an edit has moved the shown segment away, and by the same
+            // point where the edit moved only the hidden one, a little or out of reach.
+            let shown = Point::new(499.0, 452.0);
+            for (y, right, held) in [(452.0, 500.5, shown), (453.0, 500.5, at), (452.0, 500.75, shown), (452.0, 510.0, shown)] {
+                let mut now = d.clone();
+                *now.node_mut(art).unwrap() = line(y, right);
                 let mut tool = DirectSelectionTool::new(false);
-                tool.press_shown(&c, &cx(now, &s, &p), &press);
+                tool.press_shown(&c, &cx(&now, &s, &p), &press);
                 let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
-                assert!(grab.distance(held) < 1e-3, "{grab:?}");
+                assert!(grab.distance(held) < 1e-3, "{grab:?} with the art at y {y}, its hidden segment at x {right}");
             }
+            // The first segment moves away and the third segment crosses the original grab point.
+            let mut now = d.clone();
+            let points = [Point::new(420.0, 440.0), Point::new(500.5, 440.0), Point::new(500.5, 452.0), Point::new(420.0, 452.0)];
+            *now.node_mut(art).unwrap().path_data_mut().unwrap() = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let mut tool = DirectSelectionTool::new(false);
+            tool.press_shown(&c, &cx(&now, &s, &p), &press);
+            let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
+            assert_eq!(grab, at, "a different segment crosses the original grab point");
+
+            // Held by the pointer where the edit also makes the mask end between it and the shown
+            // segment, which hides that segment.
+            let mut now = d.clone();
+            *now.node_mut(art).unwrap() = line(452.0, 510.0);
+            let above = craft_geom::shapes::rectangle(Rect::new(400.0, 400.0, 500.0, 451.0));
+            *now.node_mut(clip).unwrap().path_data_mut().unwrap() = above;
+            let mut tool = DirectSelectionTool::new(false);
+            tool.press_shown(&c, &cx(&now, &s, &p), &press);
+            let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
+            assert_eq!(grab, at, "the segment pressed no longer shows");
         }
     }
 }
