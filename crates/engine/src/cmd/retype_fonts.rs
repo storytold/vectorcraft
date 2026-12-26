@@ -86,6 +86,29 @@ pub(super) struct Ranked {
     residual: f64,
     /// Whether some shape matched a glyph of it that is not a combining mark.
     character: bool,
+    /// Its match with each of those shapes.
+    hits: Vec<Hit>,
+}
+
+/// One shape's match with a font.
+pub(super) struct Hit {
+    /// The shape: the address of its path, as [`Hit::address`] gives it.
+    pub(super) shape: usize,
+    /// The leftover distance of the closest glyph.
+    pub(super) residual: f64,
+    /// Whether it matches a glyph that is not a combining mark.
+    pub(super) character: bool,
+    /// Whether it matches a letter's or a digit's glyph.
+    pub(super) letter: bool,
+    /// The turns, radians, at which glyphs that are not combining marks fit it.
+    pub(super) angles: Vec<f64>,
+}
+
+impl Hit {
+    /// Which of the compared shapes `path` is: one path is one shape, so its address tells.
+    pub(super) fn address(path: &BezPath) -> usize {
+        std::ptr::from_ref(path).addr()
+    }
 }
 
 impl Ranked {
@@ -94,9 +117,30 @@ impl Ranked {
         &self.face
     }
 
+    /// Its match with each shape it matched.
+    pub(super) fn hits(&self) -> &[Hit] {
+        &self.hits
+    }
+
+    /// Whether some shape matched a glyph of it that is not a combining mark: a font that matches
+    /// only as marks is not listed.
+    pub(super) fn listed(&self) -> bool {
+        self.character
+    }
+
     fn mean(&self) -> f64 {
         self.residual / self.matched.max(1) as f64
     }
+}
+
+/// How two fonts rank, each with how many shapes it matches and the mean leftover distance: the one
+/// that matches more shapes first, then the closest, then by family and style.
+pub(super) fn ranking(a: (&FontFace, usize, f64), b: (&FontFace, usize, f64)) -> std::cmp::Ordering {
+    b.1.cmp(&a.1)
+        .then(a.2.total_cmp(&b.2))
+        .then_with(|| a.0.family.to_lowercase().cmp(&b.0.family.to_lowercase()))
+        .then_with(|| a.0.style.to_lowercase().cmp(&b.0.style.to_lowercase()))
+        .then(a.0.id().cmp(&b.0.id()))
 }
 
 /// The `count` param: how many fonts to list.
@@ -111,15 +155,16 @@ pub(super) fn count_param(p: &Value) -> Result<usize> {
     }
 }
 
-/// The `script` param: the script whose fonts and characters are compared (none for every one).
-pub(super) fn script_param(p: &Value) -> Result<Option<Script>> {
+/// The `script` param of `command`: the script whose fonts and characters are compared (none for
+/// every one).
+pub(super) fn script_param(command: &str, p: &Value) -> Result<Option<Script>> {
     match p.get("script") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_str() {
             Some("all") => Ok(None),
             Some("roman") => Ok(Some(Script::Roman)),
             Some("japanese") => Ok(Some(Script::Japanese)),
-            _ => Err(bad("type.retypeFonts", "`script` must be all, roman or japanese")),
+            _ => Err(bad(command, "`script` must be all, roman or japanese")),
         },
     }
 }
@@ -237,26 +282,36 @@ fn rank(shapes: &[&BezPath], ranked: &mut Vec<Ranked>, matches: impl Fn(&BezPath
     for shape in shapes {
         // A shape can fit several glyphs or poses of one font: it counts once for the font, at its
         // closest fit.
-        let mut best: Vec<(Arc<FontFace>, f64, bool)> = vec![];
+        let mut best: Vec<(Arc<FontFace>, Hit)> = vec![];
         for m in matches(shape) {
             let character = !vectorcraft_text::retype::is_combining_mark(m.ch);
-            match best.iter_mut().find(|(f, _, _)| f.id() == m.face.id()) {
-                Some(b) => {
-                    b.1 = b.1.min(m.residual);
-                    b.2 |= character;
+            let at = match best.iter().position(|(f, _)| f.id() == m.face.id()) {
+                Some(at) => at,
+                None => {
+                    best.push((m.face.clone(), Hit { shape: Hit::address(shape), residual: m.residual, character, letter: false, angles: vec![] }));
+                    best.len() - 1
                 }
-                None => best.push((m.face, m.residual, character)),
+            };
+            if let Some((_, hit)) = best.get_mut(at) {
+                hit.residual = hit.residual.min(m.residual);
+                hit.character |= character;
+                hit.letter |= character && m.ch.is_alphanumeric();
+                if character {
+                    hit.angles.push(m.angle);
+                    hit.angles.extend(m.alts.iter().map(|p| p.angle));
+                }
             }
         }
         matched.push(!best.is_empty());
-        for (face, residual, character) in best {
+        for (face, hit) in best {
             match ranked.iter_mut().find(|r| r.face.id() == face.id()) {
                 Some(r) => {
                     r.matched += 1;
-                    r.residual += residual;
-                    r.character |= character;
+                    r.residual += hit.residual;
+                    r.character |= hit.character;
+                    r.hits.push(hit);
                 }
-                None => ranked.push(Ranked { face, matched: 1, residual, character }),
+                None => ranked.push(Ranked { face, matched: 1, residual: hit.residual, character: hit.character, hits: vec![hit] }),
             }
         }
     }
@@ -282,7 +337,7 @@ pub(super) fn retype_fonts(s: &mut Session, p: &Value) -> Result<Value> {
 fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     const C: &str = "type.retypeFonts";
     let count = count_param(p)?;
-    let script = script_param(p)?;
+    let script = script_param("type.retypeFonts", p)?;
     let search_installed = super::installed::wanted(C, p)?;
     let roots = super::selected_roots(s)?;
     let threshold = super::image::threshold_param(C, &Value::Null)?;
@@ -302,14 +357,7 @@ fn retype_fonts_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     // A font whose glyphs match the shapes only as combining marks would retype none of them, as
     // type.retype starts no line with a mark: it is not listed.
     ranked.retain(|r| r.character);
-    ranked.sort_by(|a, b| {
-        b.matched
-            .cmp(&a.matched)
-            .then(a.mean().total_cmp(&b.mean()))
-            .then_with(|| a.face.family.to_lowercase().cmp(&b.face.family.to_lowercase()))
-            .then_with(|| a.face.style.to_lowercase().cmp(&b.face.style.to_lowercase()))
-            .then(a.face.id().cmp(&b.face.id()))
-    });
+    ranked.sort_by(|a, b| ranking((&a.face, a.matched, a.mean()), (&b.face, b.matched, b.mean())));
     let more = ranked.len() > count;
     ranked.truncate(count);
     Ok(json!({

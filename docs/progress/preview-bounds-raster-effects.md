@@ -19,12 +19,10 @@ envelope or repeat is measured with the raster effects on the steps, bent art an
 type on a path with those on the type's frame or path, also when the type clips a group and in a symbol's art.
 A raster effect on a fill or stroke of type in a blend, a repeat or a symbol's art adds reach where the type is drawn as
 outlines: on type with a geometry effect, a 3D effect other than Revolve or a perspective, in a group with a geometry
-effect, a 3D effect or a Pathfinder effect that cuts its members, in a Repeater with a distorted boundary, and when the blend or repeat, or a
-symbol instance whose art holds it, has a perspective or an effect of its own other than Crop Marks and Vector Halftone.
+effect, a 3D effect or a Pathfinder effect that cuts its members, in a Repeater with a distorted boundary, and when the blend or repeat, or an
+Intertwine group or symbol instance that holds the type, has a perspective or an effect of its own other than Crop Marks and Vector Halftone.
 A geometry or raster effect on the symbol instance's fill or stroke also outlines the type. An envelope always
-draws its type as outlines. An Intertwine group is measured with its raster effects in an envelope, which draws them, and
-outside one only when it has Vector Halftone, a color adjustment or a 3D effect, which draw the group with its other
-effects. The copies of a Repeater that clips them add no reach past its boundary, or past the shape a distorted boundary
+draws its type as outlines. An Intertwine group is measured with its raster effects. The copies of a Repeater that clips them add no reach past its boundary, or past the shape a distorted boundary
 takes, and the Repeater's own effects still do. One object is measured in several passes when it holds Rasterize images on
 white, SVG filters or Radial Blurs. In one pass, evaluating the blends, envelopes and repeats makes at most 131,072
 objects, not counting those with a geometry or 3D effect or a perspective of their own, and the art of at most 4,096
@@ -37,5 +35,5 @@ Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph 
 without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
 change the art separately. A 100 pt square with a Drop Shadow at X and Y
 Offset 7 pt and Blur 5 pt measures 112 pt. [Create drop shadows](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html)
-describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`, `crates/engine/src/tests/typeglyphbounds.rs`
+describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`, `crates/engine-tests-files/src/tests/typeglyphbounds.rs`
 and, against the painted pixels, `crates/render/src/tests/previewbounds.rs`.

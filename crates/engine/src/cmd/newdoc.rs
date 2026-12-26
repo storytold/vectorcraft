@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Profile Defaults",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions. Linked objects whose look differs from the old definition keep their look, and lose the link only when the profile changes the Default Graphic Style. Text in the other character styles takes profile attributes that its character style and its paragraph's style leave unset, where the text's own value matches the value given by its old styles. Text in [Normal Character Style] likewise keeps, as its overrides, the values that differ from what its old styles gave. Text whose font changes does not keep its own font version, PostScript name or fontAxes. If the old styles set no language, text in the document's language and text in English: USA both take a language that the profile starts to set. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
             has_doc,
             apply_defaults
         ),
@@ -535,10 +535,13 @@ impl DocSettings {
     /// origin and mode, transparency grid, document setup (bleed, background and Align New Objects
     /// to Pixel Grid stay these settings'), assigned color profiles, raster effects settings (the
     /// resolution stays these settings') and print settings, in these settings' color mode (the
-    /// profile's colors converted as Document Color Mode converts them). The profile's art,
-    /// layers and artboards are left out: the document has one empty layer.
+    /// profile's colors converted as Document Color Mode converts them, through the color settings
+    /// of the new document whatever document is in front: the profile's assigned color profiles, or
+    /// the working spaces where it has none). The profile's art, layers and artboards are left out:
+    /// the document has one empty layer.
     pub fn document_from_profile(&self, mut profile: Document) -> Document {
-        convert_profile_to_mode(&mut profile, self.color_mode);
+        let own = super::colormgmt::doc_cms(&profile);
+        vectorcraft_color::cms::with_active(own, || convert_profile_to_mode(&mut profile, self.color_mode));
         let profile_next_id = profile.peek_next_id();
         let profile_normal_color = profile.normal_char_default_color;
         let mut d = self.document();
@@ -1033,7 +1036,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         settings.name = "Custom".into();
     }
     let (profile, profile_error) = match settings.profile.as_deref() {
-        Some(name) => match s.read_profile(name) {
+        Some(name) => match s.read_profile(name, false) {
             Ok(p) => (p, None),
             Err(e @ EngineError::Cancelled) => return Err(e),
             Err(e) => (None, Some(e.to_string())),
@@ -1250,8 +1253,9 @@ impl Session {
     /// carries that can't be used: `None` when it has no file (the shipped profile, the defaults),
     /// the reason when the request being served may not read it, or its file is a link or a folder,
     /// can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native document VectorCraft
-    /// reads.
-    fn read_profile(&self, name: &str) -> Result<Option<ReadProfile>> {
+    /// reads. Its linked files are read with its own color settings, which a new document made from it
+    /// has too, or with those of the document in front when what is read goes `into_front`.
+    fn read_profile(&self, name: &str, into_front: bool) -> Result<Option<ReadProfile>> {
         let Some(path) = self.profile_path(name) else { return Ok(None) };
         let file = path.to_string_lossy().to_string();
         // Checked before the file is looked for, so a request that may not read the folder learns
@@ -1277,11 +1281,17 @@ impl Session {
         // The color profiles the file carries are installed where missing, as opening it installs
         // them, so the new document's assigned profiles draw and are saved with it.
         let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes)?;
+        super::fileio::wait_for_native_type_fonts(&doc);
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
         crate::file_access::app_folder_read(|| {
-            super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
+            let base = super::links::LinkBase::file(Some(&file));
+            if into_front {
+                super::links::resolve(&mut doc, base, false, false);
+            } else {
+                super::links::resolve_in_own_colors(&mut doc, base, false, false);
+            }
         });
         vectorcraft_doc::cancel::check()?;
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
@@ -1390,7 +1400,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newProfiles.applyDefaults";
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let mode = s.doc()?.doc.color_mode;
-    let (mut src, warnings) = match s.read_profile(name) {
+    let (mut src, warnings) = match s.read_profile(name, true) {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),
@@ -1427,8 +1437,10 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         let attrs = if attrs.is_empty() {
             attrs
         } else {
-            super::textstyles::stored_style_attrs(d, false, &attrs)
+            let normal = super::textstyles::StyleAttrs { attrs, chars: Default::default() };
+            super::textstyles::stored_style_attrs(d, false, &normal)
                 .ok_or_else(|| bad(C, format!("the {name} profile's [Normal Character Style] has attributes charStyle.new does not take")))?
+                .attrs
         };
         let new = GraphicStyle { appearance, ..look.clone() };
         match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {

@@ -45,7 +45,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks};
+pub use plates::{InklessImages, document_inks, in_separation_spaces, print_inks, with_own_mask_art};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
@@ -699,7 +699,10 @@ impl Placing {
         self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
         self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
-        g.appearance.effects = n.appearance.effects.clone();
+        g.take_effects_as_group(n);
+        if vectorcraft_effects::builds_solid(n) {
+            g.knockout = vectorcraft_doc::Knockout::Off;
+        }
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.budget = left;
         Some(g)
@@ -1421,6 +1424,38 @@ mod repeater_review_tests {
         }
     }
 
+    /// The group that separations make of a repainting Repeater leaves out the Repeater's visible
+    /// Pathfinder effect and keeps the hidden one. A real group around a Repeater keeps its effect.
+    #[test]
+    fn separations_do_not_combine_a_repeaters_art_by_its_pathfinder_effect() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, Effect, RepeatKind, RepeatSpec};
+
+        let effect = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let effects = vec![effect("pathfinder.add", true), effect("pathfinder.divide", false)];
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(square(doc.alloc_id()))], Arc::new(square(doc.alloc_id())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("Repeater") };
+        grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        let repeater = |doc: &mut Document| Node::new(doc.alloc_id(), NodeKind::Repeat(repeat.clone()));
+
+        let member = Arc::new(repeater(&mut doc));
+        let objects = [repeater(&mut doc), Node::group(doc.alloc_id(), vec![member])];
+        let ids = objects.map(|mut n| {
+            n.appearance.effects = effects.clone();
+            let id = n.id;
+            doc.insert(doc.default_layer(), usize::MAX, n).unwrap();
+            id
+        });
+
+        assert!(!place_repainted_instances(&mut doc, false).placement_limited);
+        let [placed, group] = ids.map(|id| doc.node(id).unwrap());
+        assert!(matches!(placed.kind, NodeKind::Group { .. }), "the art is placed");
+        assert_eq!(placed.appearance.effects, effects[1..]);
+        assert_eq!(group.appearance.effects, effects, "a real group");
+    }
+
     #[test]
     fn separations_place_only_definitions_reached_from_printed_art() {
         use craft_geom::{Point, shapes};
@@ -1563,6 +1598,38 @@ mod repeater_review_tests {
         assert!(PlacementDepth::of(&doc).deepest(&doc, &expanded, 1) > MAX_DRAWN_DEPTH, "the fourth inline branch is too deep in isolation");
         assert!(!place_repainted_instances(&mut doc, true).placement_limited, "the printed layer already used one inline expansion");
         assert!(matches!(doc.symbols[index].art.kind, NodeKind::Group { .. }), "the Repeater was placed for separations");
+    }
+
+    /// The solids of a 3D effect on a Repeater placed for separations never knock each other out,
+    /// as on the canvas. Without a visible 3D effect the group keeps the Repeater's setting.
+    #[test]
+    fn a_placed_repeaters_solids_never_knock_each_other_out() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, Knockout, RepeatKind, RepeatSpec};
+
+        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let shape = |id, size| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+            let (mark, boundary) = (shape(doc.alloc_id(), 5.0), shape(doc.alloc_id(), 20.0));
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(mark)], Arc::new(boundary));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("Repeater") };
+            grid.clipped = false;
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            let id = doc.alloc_id();
+            let mut repeat = Node::new(id, NodeKind::Repeat(spec));
+            repeat.knockout = Knockout::On;
+            let mut effect = vectorcraft_effects::new_effect(vectorcraft_effects::EXTRUDE, &serde_json::json!({})).unwrap();
+            effect.visible = visible;
+            repeat.appearance.effects.push(effect);
+            doc.insert(doc.default_layer(), usize::MAX, repeat).unwrap();
+
+            assert!(!place_repainted_instances(&mut doc, true).placement_limited);
+            let group = doc.node(id).unwrap();
+            assert!(matches!(group.kind, NodeKind::Group { .. }), "{:?}", group.kind);
+            assert_eq!(group.appearance.effects.len(), 1);
+            assert_eq!(group.knockout, want, "3D effect visible: {visible}");
+        }
     }
 
     #[test]

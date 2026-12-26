@@ -1,0 +1,50 @@
+[package]
+name = "vectorcraft-font"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft's font compiler: glyph outlines and font settings to TrueType, OpenType, WOFF, WOFF2, UFO and SVG fonts"
+
+[lints]
+workspace = true
+
+[features]
+# Glyphs from a list, for the engine's tests of fonts.
+test-access = []
+
+[dependencies]
+brotli = { version = "9.1", default-features = false, features = ["std"] }
+craft-font-cff2 = { workspace = true }
+craft-font-cmap = { workspace = true }
+craft-font-color = { workspace = true }
+craft-font-features = { workspace = true }
+craft-font-metrics = { workspace = true }
+craft-geom = { workspace = true }
+craft-pathops = { workspace = true }
+# The code pages that a font's OS/2 table names.
+encoding_rs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ttf-parser = "0.25.1"
+unicode-bidi = "0.3.18"
+unicode-normalization = "0.1.26"
+unicode-script = "0.5"
+url = "2.5.8"
+vectorcraft-color = { workspace = true }
+vectorcraft-svg = { workspace = true }
+vectorcraft-text = { workspace = true }
+vectorcraft-zip = { workspace = true }
+web-time = "1"
+write-fonts = "0.48.1"
+
+[dev-dependencies]
+craft-xml = { workspace = true }
+harfrust = { workspace = true }
+kurbo = { workspace = true }
+skrifa = { workspace = true }
+vectorcraft-doc = { workspace = true }
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-font = { path = ".", features = ["test-access"] }
+vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }

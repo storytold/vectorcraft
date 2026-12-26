@@ -18,7 +18,7 @@ use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::select::{handle_cursor, matrix_json, scaled_box_size, screen_handle, selection_box};
+use crate::select::{corner_travel, handle_cursor, matrix_json, past_mark, scaled_box_size, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +78,9 @@ struct Drag {
     /// The selection's bounding box at the press, turned with the selection.
     bx: OrientedBox,
     start: Point,
+    /// How far the pressed handle, or the corner a rotation was pressed by, lies from where the press found it
+    /// ([`Tool::press_shown`]): the drag keeps that offset.
+    offset: Vec2,
     began: bool,
     /// Whether strokes or effects put the visual box (Use Preview Bounds) off the geometric one
     /// along x and y; true where it was not measured, with no size marked at the press.
@@ -283,7 +286,7 @@ impl FreeTransformTool {
             }
             Op::Scale(h) => {
                 // Scaled in the box's own frame, then turned back onto the page.
-                let mut a = scale_for_drag(bx.rect, h, bx.to_local(p), shift, m.alt);
+                let mut a = scale_for_drag(bx.rect, h, bx.to_local(p + d.offset), shift, m.alt);
                 if let Some(t) = &self.targets {
                     // Margins that don't scale with the box leave it off the marked size: they can only
                     // in proportion, and only those that scale. A size of 0 is not snapped to.
@@ -303,9 +306,10 @@ impl FreeTransformTool {
             }
             Op::Rotate => {
                 let level = self.level.as_ref();
-                let (a, deg) = rotate_for_drag_ticked(bx.center(), d.start, p, shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
+                let (from, to) = (d.start + d.offset, p + d.offset);
+                let (a, deg) = rotate_for_drag_ticked(bx.center(), from, to, shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, bx.center(), d.start, p);
+                self.guides = rotation_ticks(cx, bx.center(), from, to);
                 self.guides.extend(level.map(|l| l.overlays(cx, bx.center(), deg)).unwrap_or_default());
                 a
             }
@@ -329,6 +333,27 @@ impl Tool for FreeTransformTool {
         self.drag.is_some_and(|d| d.began)
     }
 
+    /// The press takes the box as `shown`; its drag works on the box there is `now`.
+    fn press_shown(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let out = self.pointer(shown, ev);
+        if let Some(d) = &mut self.drag
+            && let Some(new) = selection_box(now)
+        {
+            if let Some(h) = d.op.handle() {
+                d.offset = new.to_doc() * h.pos(new.rect) - d.bx.to_doc() * h.pos(d.bx.rect);
+                self.targets = Some(PointSnap::scaling_selection(now).by_matrix());
+                d.margins = margins(now, &new);
+                d.in_proportion = in_proportion(now, &new, d.margins);
+            }
+            if matches!(d.op, Op::Rotate) {
+                d.offset = corner_travel(&d.bx, &new, ev.pos);
+                self.level = LevelSnap::begin(now, false);
+            }
+            d.bx = new;
+        }
+        out
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
@@ -340,7 +365,7 @@ impl Tool for FreeTransformTool {
                     self.level = if matches!(op, Op::Rotate) { LevelSnap::begin(cx, false) } else { None };
                     let margins = if op.handle().is_some() { margins(cx, &bx) } else { [true; 2] };
                     let in_proportion = if op.handle().is_some() { in_proportion(cx, &bx, margins) } else { [false; 2] };
-                    self.drag = Some(Drag { op, bx, start: p, began: false, margins, in_proportion });
+                    self.drag = Some(Drag { op, bx, start: p, offset: Vec2::ZERO, began: false, margins, in_proportion });
                 }
                 vec![]
             }
@@ -413,7 +438,7 @@ impl Tool for FreeTransformTool {
         }
         o.extend(self.guides.iter().cloned());
         if let Some((p, t)) = &self.measure {
-            o.push(Overlay::Measure { p: *p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: t.clone() });
+            o.push(Overlay::Measure { p: past_mark(cx, *p), text: t.clone() });
         }
         o
     }

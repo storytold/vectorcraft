@@ -946,18 +946,19 @@ impl CharStyle {
 }
 
 impl crate::Document {
-    /// The superscript, subscript and small caps proportions of the character styles, kept to the
-    /// ranges `document.setup` takes, as [`CharStyle::keep_scripts_in_range`] keeps the type's.
+    /// The superscript, subscript and small caps proportions of the character styles, and of the
+    /// character attributes of paragraph styles, kept to the ranges `document.setup` takes, as
+    /// [`CharStyle::keep_scripts_in_range`] keeps the type's.
     pub(crate) fn keep_style_scripts_in_range(&mut self) {
-        // Character styles store the attributes they set by their serialized names.
-        for def in self.char_styles.iter_mut() {
-            if let Some(v) = def.attrs.get_mut("position")
+        // Styles store the attributes they set by their serialized names.
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(self.para_styles.iter_mut().map(|s| &mut s.char_attrs)) {
+            if let Some(v) = attrs.get_mut("position")
                 && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
                 && p.in_range() != p
             {
                 *v = serde_json::to_value(p.in_range()).unwrap_or(serde_json::Value::Null);
             }
-            if let Some(v) = def.attrs.get_mut("small_caps")
+            if let Some(v) = attrs.get_mut("small_caps")
                 && let Some(size) = v.as_f64()
                 && small_caps_in_range(size) != size
             {
