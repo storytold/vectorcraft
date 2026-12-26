@@ -1297,16 +1297,7 @@ mod tests {
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientStop};
     use vectorcraft_doc::{Appearance, NodeId};
 
-    fn contour_path() -> Node {
-        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-        let paint =
-            GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(gradient) };
-        Node::path(
-            NodeId(1),
-            shapes::rectangle(Rect::new(60.0, 60.0, 160.0, 160.0)),
-            Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0),
-        )
-    }
+    include!("../../tests/support/cmd/flatten/compose/tests.rs");
 
     /// A blue square inside `levels` groups, each over a red square and set up by `tweak`,
     /// composited where they all overlap: the color and how many times a group's contents were
@@ -1888,21 +1879,5 @@ mod tests {
         assert_eq!(px(100.0), 0.25);
         assert!(px(8000.0) > 2.0, "{} pt", px(8000.0));
         assert_eq!(effects_grid(&[], Rect::new(0.0, 0.0, 8000.0, 8000.0), fine), fine);
-    }
-
-    #[test]
-    fn contour_container_preview_bounds_measure_visible_fill_on_members() {
-        let mut child = contour_path();
-        let mut group = Node::group(NodeId(2), vec![]);
-        group.appearance = child.appearance.clone();
-        child.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
-        let plain = child.visual_bounds().unwrap();
-        let measured = group.visual_of_measured_members([(&child, Some(plain))].into_iter(), None).unwrap();
-        assert!(measured.x0 < plain.x0 - 15.0, "{measured:?}");
-        assert_eq!(child.painted_by_container(&group.appearance, None), Some(measured));
-        let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut group.appearance.items[0] else { panic!("expected a fill") };
-        fill.visible = false;
-        assert_eq!(group.visual_of_measured_members([(&child, Some(plain))].into_iter(), None), Some(plain));
-        assert!(child.painted_by_container(&group.appearance, None).is_none());
     }
 }
