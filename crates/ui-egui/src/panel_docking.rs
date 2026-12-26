@@ -33,7 +33,7 @@ use craft::ui::patterns::dock::DockArea;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::drag;
-use craft::ui::runtime::env::{Env, PaneEdge, RevealEdge, ShellCx};
+use craft::ui::runtime::env::{BodyMode, Env, PaneEdge, RevealEdge, ShellCx};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
@@ -97,6 +97,8 @@ pub(crate) struct Runtime {
     shell: Option<ShellCx>,
     /// A queued chrome toggle must reach the shell before a capture reads its visibility.
     visibility_pending: bool,
+    /// The queued chrome toggles hold a Tab, which may hide the bars in the next pass ([`note_tab`]).
+    tab_pending: bool,
     /// What the dock reads of the panels, kept up to date by [`refresh_specs`].
     specs: Tracked<Specs>,
     /// The tool rails of the layout, which Shift+Tab keeps shown, kept up to date by [`refresh_specs`].
@@ -302,6 +304,40 @@ pub(crate) fn show_panels(app: &mut VectorcraftApp) {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
         invalidate_visibility(app);
     }
+}
+
+/// Shows the main window's Control bar and toolbars, and the panels with them, where Tab or Full Screen Mode hides the
+/// bars; nothing while the bars show. A Tab still queued may hide them, so then it always asks.
+pub(crate) fn show_bars(app: &mut VectorcraftApp) {
+    let pending = app.dock_rt.tab_pending;
+    let toggles: &[ChromeToggle] = if app.ui.screen_mode().body_only() {
+        if !pending && app.dock_rt.shell.as_ref().is_some_and(tab_reveals) {
+            return;
+        }
+        // One Tab would hide the bars if a queued one shows them. After the first two toggles the panels differ from
+        // the bars, and there Tab always shows both.
+        &[ChromeToggle::ShowPanels, ChromeToggle::PanelsKeepTools, ChromeToggle::Panels]
+    } else {
+        if !pending && !tab_hidden(app) {
+            return;
+        }
+        &[ChromeToggle::ShowPanels]
+    };
+    let Some(ctx) = &app.ui_ctx else { return };
+    for toggle in toggles {
+        request_chrome_toggle(ctx, egui::ViewportId::ROOT, *toggle);
+    }
+    invalidate_visibility(app);
+}
+
+/// Whether Tab shows the bars of `shell`, which shows the body only. Shift+Tab flips the docks against that reveal.
+fn tab_reveals(shell: &ShellCx) -> bool {
+    shell.body_mode() == BodyMode::Only && shell.dock_visible(PaneEdge::Top) != shell.dock_flipped()
+}
+
+/// A Tab that the next shell pass applies was queued: until then [`show_bars`] does not trust the last pass.
+pub(crate) fn note_tab(app: &mut VectorcraftApp) {
+    app.dock_rt.tab_pending = true;
 }
 
 /// A command queued a visibility change that the next shell pass will apply.
@@ -2144,6 +2180,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.shell = shell.cloned();
     app.dock_rt.floating_visible = Some((app.ui.screen_mode, shell.is_none_or(|shell| shell.panels_hidden() || shell.floating_visible())));
     app.dock_rt.visibility_pending = false;
+    app.dock_rt.tab_pending = false;
     let ctx = ui.ctx().clone();
     if std::mem::take(&mut app.dock_rt.release_keys) {
         focus::release_keyboard(&ctx);

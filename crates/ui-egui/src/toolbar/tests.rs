@@ -2282,6 +2282,102 @@ fn with_no_document_the_paint_controls_under_the_tools_are_dimmed() {
     }
 }
 
+/// The Width tool's options are in the Control bar: they select the tool and show a hidden bar and its Tool Options
+/// group. With no document, whose bar has no options, nothing changes.
+#[test]
+fn the_width_tools_options_show_the_control_bar() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui.control_bar = false;
+    app.ui.control_bar_hidden_groups = ["opacity", "toolOptions"].map(String::from).into();
+    assert_eq!(app.run("tool.options", json!({ "tool": "width" })), Err("no document".to_string()));
+    assert!(!app.ui.control_bar);
+    app.run("file.new", json!({ "width": 200, "height": 200 })).unwrap();
+    assert_eq!(app.run("tool.options", json!({ "tool": "width" })), Ok(json!({ "controlBar": true })));
+    assert_eq!(app.session.tool_id(), "width");
+    assert!(app.ui.control_bar, "the hidden bar shows");
+    assert_eq!(app.ui.control_bar_hidden_groups, ["opacity".to_string()].into(), "the other hidden group stays hidden");
+
+    app.select_tool("selection");
+    app.ui.screen_mode = 3;
+    let error = "the Control bar can't be shown in Presentation Mode";
+    assert_eq!(app.run("tool.options", json!({ "tool": "width" })), Err(error.to_string()));
+    assert_eq!(app.session.tool_id(), "selection");
+}
+
+/// The Width tool's options show the Control bar that Tab hid, also when the window has not drawn since that Tab.
+#[test]
+fn the_width_tools_options_show_the_bar_tab_hid() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    app.run("file.new", json!({ "width": 200, "height": 200 })).unwrap();
+    app.run("window.dock", json!({})).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(crate::panel_docking::tab_hidden(&app));
+    app.run("tool.options", json!({ "tool": "width" })).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(!crate::panel_docking::tab_hidden(&app));
+
+    app.run("window.dock", json!({})).unwrap();
+    app.run("tool.options", json!({ "tool": "width" })).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(!crate::panel_docking::tab_hidden(&app), "the queued Tab does not hide the bar");
+
+    app.run("window.panels", json!({})).unwrap();
+    app.run("tool.options", json!({ "tool": "width" })).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert!(!crate::panel_docking::panels_shown(&app), "a queued Shift+Tab still hides the panels, since it leaves the bar shown");
+}
+
+/// Show or Hide Panels from a menu, which the framework runs itself, hides the bars in the next frame; the Width tool's
+/// options run before it leave the Control bar shown.
+#[test]
+fn the_width_tools_options_show_the_bar_a_menus_tab_would_hide() {
+    use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, FireSource};
+    for options in [false, true] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        settled(&mut app, &ctx, 0.0, 900.0);
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 900.0)));
+        let raw = egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() };
+        crate::testing::part_frame(&mut app, &ctx, raw, |app, ui| {
+            commands::fire(ui.ctx(), CommandRef::new(ChromeCommand::TogglePanels.id()), FireSource::Menu);
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        assert!(!crate::panel_docking::tab_hidden(&app), "the bars hide in the next frame");
+        if options {
+            app.run("tool.options", json!({ "tool": "width" })).unwrap();
+        }
+        settled(&mut app, &ctx, 2.0, 900.0);
+        assert_eq!(crate::panel_docking::tab_hidden(&app), !options);
+    }
+}
+
+/// Full Screen Mode hides the Control bar: the Width tool's options show it with their switch, also while Shift+Tab shows
+/// the panels, and running them again leaves it shown.
+#[test]
+fn the_width_tools_options_show_the_bar_in_full_screen() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let switch = |nodes: &[Node]| nodes.iter().any(|node| node.label() == Some("Start Arrow"));
+    for panels in [false, true] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.select_tool("width");
+        app.run("view.screenMode", json!({ "mode": 2 })).unwrap();
+        assert!(!switch(&settled(&mut app, &ctx, 0.0, 900.0)), "the mode hides the bar");
+        if panels {
+            app.run("window.panels", json!({})).unwrap();
+            assert!(!switch(&settled(&mut app, &ctx, 1.0, 900.0)), "Shift+Tab shows the panels alone");
+        }
+        for (time, run) in [(2.0, "first"), (3.0, "second")] {
+            app.run("tool.options", json!({ "tool": "width" })).unwrap();
+            assert!(switch(&settled(&mut app, &ctx, time, 900.0)), "the {run} run, panels shown before: {panels}");
+        }
+        assert_eq!(app.ui.screen_mode, 2, "the mode stays");
+    }
+}
+
 /// A double click on a tool button shows the error of options that can't open, such as the Artboard tool's with no
 /// document; a tool without options shows nothing.
 #[test]

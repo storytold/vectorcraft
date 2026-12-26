@@ -2523,6 +2523,57 @@ fn precise_cursors_command_is_not_an_edit() {
     assert_eq!(steps(&app), before);
 }
 
+/// The commands of the Pen, Curvature and Scissors switches turn the switch the other way, return whether it is on and
+/// are checked by it. They make no undo step, refuse parameters, and take a shortcut under Window › Control.
+#[test]
+fn tool_switch_commands_turn_their_preference() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let none = json!({});
+    let id = "penOptions.autoAddDelete";
+    assert_eq!(checked(&app, id, &none), Some(true), "on by default");
+    assert_eq!(app.run(id, json!({})).unwrap(), json!(false));
+    assert!(app.session.prefs.disable_auto_add_delete, "the preference holds the opposite");
+    assert_eq!(checked(&app, id, &none), Some(false));
+    assert_eq!(app.run(id, json!({})).unwrap(), json!(true), "a second run turns it on");
+    assert!(!app.session.prefs.disable_auto_add_delete);
+
+    let id = "scissorsOptions.nearestCutPoint";
+    assert!(app.run(id, json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(!app.session.prefs.highlight_nearest_scissors_cut, "a refused command changes nothing");
+    assert_eq!(app.run(id, json!({})).unwrap(), json!(true));
+    assert!(app.session.prefs.highlight_nearest_scissors_cut);
+
+    let st = app.session.active().unwrap();
+    assert!(st.history.undo.is_empty() && !st.is_dirty(), "a preference is no edit of the document");
+    let entry = crate::shortcut_editor::entry(id).expect("listed in the editor");
+    assert_eq!((entry.label.as_str(), entry.group.as_str()), ("Scissors Tool: Show Nearest Cut Point", "Window › Control"));
+}
+
+/// The commands that turn a preference the other way ask the host to save it, and an open Preferences window shows it.
+#[test]
+fn preference_commands_update_an_open_preferences_window() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    crate::prefs_dialog::open(&mut app, None);
+    for (id, key) in [
+        ("view.preciseCursors", "usePreciseCursors"),
+        ("file.saveToFileAutomatically", "saveToFileAutomatically"),
+        ("penOptions.rubberBand", "penRubberBand"),
+        ("penOptions.autoAddDelete", "disableAutoAddDelete"),
+        ("curvatureOptions.rubberBand", "curvatureRubberBand"),
+        ("scissorsOptions.nearestCutPoint", "highlightNearestScissorsCut"),
+    ] {
+        let before = app.session.prefs.to_json()[key].clone();
+        app.take_prefs_changed();
+        app.run(id, json!({})).unwrap();
+        let now = app.session.prefs.to_json()[key].clone();
+        assert_ne!(now, before, "{id}");
+        assert_eq!(crate::prefs_dialog::fields(&app).unwrap()[key], now, "{id}: the window shows it");
+        assert!(app.take_prefs_changed(), "{id}: the host is asked to save it");
+    }
+}
+
 /// Selection & Anchor Display › Zoom to Selection (#394): Zoom In and Zoom Out bring the
 /// selection to the middle; off, they keep the view's centre.
 #[test]

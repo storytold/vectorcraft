@@ -149,6 +149,22 @@ fn a_tools_option_opens_the_tools_options() {
     assert_eq!(after, [Some("Checks".to_string()), Some("Checks".to_string())]);
 }
 
+/// The Width tool's setting is a switch in the Control bar: its result selects the tool and shows the bar.
+#[test]
+fn the_width_tools_setting_leads_to_the_control_bar() {
+    let mut app = listing();
+    app.ui.control_bar = false;
+    let built = built_for(&app);
+    let id = "tool:width#Start Arrow";
+    assert_eq!(label(&built, id), "Start Arrow, in Width Tool Options");
+    assert!(ranked(&built, "start arrow").iter().any(|found| found == id));
+    let found = ranked(&built, "show a start arrow with the width tool");
+    assert!(found.iter().any(|found| found == "tool:width"), "the preference's own name finds the tool: {found:?}");
+    pick(&mut app, &built, id);
+    assert_eq!(app.session.tool_id(), "width", "{}", app.ui.status);
+    assert!(app.ui.control_bar);
+}
+
 /// A dialog whose menu item says only "Options…" is named by its heading, and the generic parameter dialog's settings
 /// are the parameters its menu item gives.
 #[test]
