@@ -164,6 +164,9 @@ const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os
 /// The open Preferences window: the framework's page state, the draft being edited and the dialogs it opened.
 pub struct PrefsWindow {
     state: PreferencesState,
+    /// The search field held text when the running pass began: the pages then list the settings kept in the tools' own
+    /// options too ([`model::MOVED`]).
+    searching: bool,
     draft: SettingsDraft,
     /// The automatic thread count read on open and when Automatic Render Threads is turned off.
     automatic_threads: i64,
@@ -411,6 +414,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     let script_access = script_access::load(app);
     let mut w = PrefsWindow {
         state: PreferencesState::default(),
+        searching: false,
         opened: draft.clone(),
         source,
         draft,
@@ -445,6 +449,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
+    w.searching = !w.state.search.trim().is_empty();
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
@@ -455,6 +460,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             .show(ui, &mut live)
     };
     w.state = state;
+    if w.searching == w.state.search.trim().is_empty() {
+        // The pages were built before the search began or ended.
+        ui.ctx().request_repaint();
+    }
     if let Some(page) = w.go_to.take() {
         w.state.selected = page.to_string();
         // A search would keep the page it found in view.
@@ -656,6 +665,19 @@ pub(crate) fn inspect_options(app: &VectorcraftApp) -> Option<Value> {
 /// The id of the options dialog a row opened over the window; `None` when none is open.
 pub(crate) fn options_id(app: &VectorcraftApp) -> Option<DialogId> {
     app.prefs.as_ref()?.options_id()
+}
+
+/// Whether the options dialog open over the window has a Reset to run; `None` when none is open.
+pub(crate) fn can_reset_options(app: &VectorcraftApp) -> Option<bool> {
+    let w = app.prefs.as_ref()?;
+    Some(w.nested.can_reset_by_id(w.options_id()?))
+}
+
+/// Resets the options dialog open over the window. `None` when none is open, `Some(false)` when it has nothing to reset.
+pub(crate) fn reset_options(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<bool> {
+    let w = app.prefs.as_mut()?;
+    let id = w.options_id()?;
+    Some(w.nested.reset_by_id(ctx, id))
 }
 
 /// Whether an options dialog is still over Preferences, including while its accepted OK closes it.

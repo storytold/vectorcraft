@@ -1236,7 +1236,12 @@ const KEYED: &[(&str, &[&str])] = &[
 
 /// The labels of the tool options dialogs' settings, as the dialogs write them: (tool id, labels). Their results open
 /// the dialog as a double-click on the tool does ([`opening`]).
-const TOOL_OPTIONS: &[(&str, &[&str])] = &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"])];
+const TOOL_OPTIONS: &[(&str, &[&str])] = &[
+    (vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"]),
+    ("arc", &["Ease Arc Ends Toward the Chord"]),
+    ("ellipse", &["Keep Ellipses with Other Anchor Counts Live"]),
+    ("paintbrush", &["Paintbrush Click Draws a Dot"]),
+];
 
 /// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
 pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = String> {
@@ -1292,9 +1297,15 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         found.add(command, Some(heading), DIALOG_ORDER, names);
     }
     for (tool, labels) in TOOL_OPTIONS {
-        let heading = |lang| in_language(lang, || crate::dialogs::tool_options::title(tool));
+        let title = || {
+            if crate::dialogs::shapes::OPTION_TOOLS.contains(tool) {
+                crate::dialogs::shapes::options_title(tool)
+            } else {
+                crate::dialogs::tool_options::title(tool)
+            }
+        };
         let names = labels.iter().map(|label| in_both(lang, label));
-        found.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
+        found.add(&format!("tool:{tool}"), Some((in_language(Lang::EN, title), in_language(lang, title))), DIALOG_ORDER, names);
     }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {

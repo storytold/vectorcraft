@@ -149,6 +149,23 @@ fn a_tools_option_opens_the_tools_options() {
     assert_eq!(after, [Some("Checks".to_string()), Some("Checks".to_string())]);
 }
 
+/// The settings in the Arc's, the Ellipse's and the Paintbrush's options open them.
+#[test]
+fn settings_in_the_drawing_tools_dialogs_lead_to_them() {
+    for (id, name, field) in [
+        ("tool:arc#Ease Arc Ends Toward the Chord", "Ease Arc Ends Toward the Chord, in Arc Segment Tool Options", "easeEnds"),
+        ("tool:ellipse#Keep Ellipses with Other Anchor Counts Live", "Keep Ellipses with Other Anchor Counts Live, in Ellipse Tool Options", "live"),
+        ("tool:paintbrush#Paintbrush Click Draws a Dot", "Paintbrush Click Draws a Dot, in Paintbrush Tool Options", "clickDrawsDot"),
+    ] {
+        let mut app = listing();
+        let built = built_for(&app);
+        assert_eq!(label(&built, id), name);
+        pick(&mut app, &built, id);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the tool's options opened");
+        assert_eq!(dialog.fields.unwrap()[field], json!(false));
+    }
+}
+
 /// A dialog whose menu item says only "Options…" is named by its heading, and the generic parameter dialog's settings
 /// are the parameters its menu item gives.
 #[test]

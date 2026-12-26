@@ -13,6 +13,8 @@ use crate::VectorcraftApp;
 /// What the object dialogs keep between frames. Held OK records are `app.held`, not here.
 #[derive(Default)]
 pub(crate) struct ObjectDialogs {
+    /// The preferences that switches of the tools' dialogs follow.
+    pub(super) kept: super::tool_options::KeptPreferences,
     /// The open Move, Rotate, Scale, Reflect or Shear dialog's preview record.
     pub transform: Option<transform::Open>,
     /// The open Transform Each dialog's preview record.

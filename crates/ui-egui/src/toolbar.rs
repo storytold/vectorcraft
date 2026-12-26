@@ -884,8 +884,8 @@ fn not_under_home(app: &VectorcraftApp, id: &str) -> Result<(), String> {
 /// tool's fits the artboard in the window, the Zoom tool's shows it at 100%, the Rotate, Scale,
 /// Reflect and Shear tools' are their Object › Transform dialogs, the selection tools' are the
 /// Move dialog, and the Pencil, Paintbrush, Smooth, Blob Brush, Eraser, Shape Builder and Objects
-/// on Path tools' are their Tool Options, as are the Line Segment, Arc, Rectangular Grid and Polar Grid tools'
-/// ([`crate::dialogs::shapes::open_options`]), the Circle tool's ([`crate::dialogs::circle_options::open`]) and the
+/// on Path tools' are their Tool Options, as are the Line Segment, Arc, Rectangular Grid, Polar Grid and Ellipse
+/// tools' ([`crate::dialogs::shapes::open_options`]), the Circle tool's ([`crate::dialogs::circle_options::open`]) and the
 /// Curvature Circle tool's ([`crate::dialogs::curvature_circle_options::open`]). The Type on a Path and Vertical Type on a Path
 /// tools' are Type on a Path Options for the selected type on a path. Of the add-ons' tools, the
 /// Anchor Eraser Brush, Extend Path and Tangent Circle tools' are their options dialogs; the Corner
@@ -939,8 +939,8 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         "shapeBuilder" | "fillArea" => Ok(crate::dialogs::shape_builder_options::open(app)),
         // The Objects on Path tool: the Pivot and Rotate of the objects it attaches next.
         "objectsOnPath" => Ok(crate::dialogs::objects_on_path_options::open(app)),
-        // The Line Segment, Arc and grid tools: their Tool Options, the options of their next
-        // drag and click.
+        // The Line Segment, Arc, grid and Ellipse tools: their Tool Options, the options of their
+        // next drag and click.
         _ if crate::dialogs::shapes::OPTION_TOOLS.contains(&tool) => crate::dialogs::shapes::open_options(app, tool),
         // The Circle tool: what it shows while a circle is drawn, where its anchors go and how
         // the third point is placed.
@@ -1034,7 +1034,7 @@ pub(crate) fn double_click_options(app: &mut VectorcraftApp, tool: &str) {
 }
 
 /// Whether [`open_options`] opens a dialog of `tool`'s own options that needs no selection: the Liquify, freehand,
-/// Symbolism, Line Segment, Arc and grid tools' Tool Options, and those of the Circle, Curvature Circle, Three-Point
+/// Symbolism, Line Segment, Arc, grid and Ellipse tools' Tool Options, and those of the Circle, Curvature Circle, Three-Point
 /// Arc, Flare, Eyedropper, Blend, Perspective Grid, Dimension, Select by Path, Live Paint, Shape Builder, Fill Area and
 /// Objects on Path tools, of the add-on tools that have them and of the plug-ins' tools that declare parameters. The
 /// tools whose options are a panel, a view command, an Object › Transform dialog or a dialog of the selection are left

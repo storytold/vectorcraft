@@ -1,4 +1,4 @@
-//! General › Keep Ellipses with Other Anchor Counts Live (`keepEllipseAnchorsLive`). With it on, an
+//! Ellipse dialog › Keep Ellipses with Other Anchor Counts Live (`keepEllipseAnchorsLive`). With it on, an
 //! ellipse of another anchor count than 4 is live: it has pie angles and pie widgets, and its pie
 //! keeps the count on the arc. Off (the default), it is a plain path.
 
