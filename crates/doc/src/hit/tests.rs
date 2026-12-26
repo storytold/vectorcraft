@@ -7170,8 +7170,12 @@ fn ancestor_clip_lines_keep_only_common_visible_portions() {
     assert_eq!(visible.len(), 1);
     assert!(visible[0].start().distance(Point::new(20.0, 50.0)) < 1e-6);
     assert!(visible[0].end().distance(Point::new(50.0, 50.0)) < 1e-6, "the triangular mask cuts inside its bounds");
+    let ranges = clips.shown_ranges(&across);
+    let [(from, to)] = ranges[..] else { panic!("one range: {ranges:?}") };
+    assert!((from - 40.0 / 140.0).abs() < 1e-6 && (to - 70.0 / 140.0).abs() < 1e-6, "where the piece is on the line: {ranges:?}");
     assert!(clips.clip_segment(line((60.0, 60.0), (80.0, 80.0))).is_empty());
     let inside = line((25.0, 10.0), (40.0, 20.0));
+    assert_eq!(clips.shown_ranges(&inside), [WHOLE_SEGMENT]);
     assert_eq!(clips.clip_segment(inside), [inside], "a line that shows whole is unchanged");
     let mut empty = Node::group(NodeId(2), vec![]);
     empty.extras_mut().clip_intersect = true;
@@ -7291,6 +7295,30 @@ fn a_segment_along_a_masks_edge_shows_and_one_that_touches_does_not() {
     let same = edges[0];
     assert_eq!(round.clip_segment(same), [same]);
     assert_eq!(round.clip_segment(same.reverse()), [same.reverse()]);
+}
+
+/// A curve that crosses a straight edge of a mask a quarter, half and three quarters of the way along is
+/// cut at the crossings, and so is a line that crosses a curved edge of a mask there.
+#[test]
+fn a_segment_that_meets_a_masks_edge_at_even_steps_is_cut_there() {
+    let wave = CubicBez::new((0.0, -96.0), (100.0 / 3.0, 416.0 / 3.0), (200.0 / 3.0, -416.0 / 3.0), (100.0, 96.0));
+    let corners = [(-20.0, -200.0), (20.0, -200.0), (20.0, 0.0), (120.0, 0.0), (120.0, 200.0), (-20.0, 200.0)].map(Point::from);
+    let straight = masked_by(PathData::single(craft_geom::SubPath::polyline(&corners, true)));
+    let mut sides = craft_geom::SubPath::polyline(&[wave.p0, wave.p3, Point::new(100.0, 300.0), Point::new(0.0, 300.0)], true);
+    sides.anchors[0].h_out = wave.p1;
+    sides.anchors[1].h_in = wave.p2;
+    let curved = masked_by(PathData::single(sides));
+    let line = PathSeg::Line(Line::new((0.0, 0.0), (100.0, 0.0)));
+    let cases = [
+        (straight.shown_ranges(&PathSeg::Cubic(wave)), vec![(0.0, 0.2), (0.25, 0.5), (0.75, 1.0)]),
+        (curved.shown_ranges(&line), vec![(0.0, 0.25), (0.5, 0.75)]),
+    ];
+    for (shown, expected) in cases {
+        assert_eq!(shown.len(), expected.len(), "{shown:?}");
+        for (a, b) in shown.iter().zip(&expected) {
+            assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "{shown:?} for {expected:?}");
+        }
+    }
 }
 
 /// The hole of a clipping path with an inner contour hides what lies in it, but not its edge.
