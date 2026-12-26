@@ -1291,6 +1291,16 @@ The dialog converts `size` to those settings when it saves. `file.saveForWeb.bro
 temporary folder and opens it in the default browser (desktop). Both return the export's `warnings`, and the status bar
 shows them as Save As shows a save's notes.
 
+`ui.dialog.set {field: "outputSettingsOpen", value: true}` on that dialog presses Output Settings…, which opens
+`webOutputSettings` over it. Its fields are the keys of `outputSettings` of `document.exportForWeb`, on the remembered
+values. OK remembers them (`webExport.settings`) for Save…, Preview in Browser and Optimize to File Size…, and they
+stay remembered when Save for Web is then canceled; a value the export cannot use keeps the dialog open. Under read
+roots, a confirm of `webOutputSettings` with a new `backgroundImage` file outside them is refused, and so is one of Save
+for Web that would save a page with such a background or write to a `path` outside the write roots; the dialog stays
+open. A save that a request asks for stays within the request's roots until its files are written. Preview in Browser
+warns that it does not show a background given by a path from the page's folder. The web build has no `copyBackground`
+row: its page refers to the background image by the path or URL given.
+
 PSD Options: Export As… with the PSD format (`file.exportAs {format: "psd"}`, then the save dialog) opens `psdOptions`:
 the raster rows of PNG Options (`ppi`, `background`, `antiAlias`), then `colorModel` (`rgb`, `cmyk`, `gray`; a CMYK
 document starts on `cmyk`), `layers` (true: Write Layers; false: Flat Image, whose background list starts at White),

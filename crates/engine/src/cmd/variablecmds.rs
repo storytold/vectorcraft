@@ -34,7 +34,7 @@ mod library;
 
 pub use csv::utf16_order_without_mark;
 use csv::{MAX_GRAPH_CSV, dataset_export, dataset_import};
-pub(crate) use library::{give_svg_library, svg_library};
+pub(crate) use library::{give_svg_library, percent_decoded, svg_library};
 use library::{load_library, save_library};
 
 /// The longest variable or dataset name, in characters (names arrive from MCP and files).

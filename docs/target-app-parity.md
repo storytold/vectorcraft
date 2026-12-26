@@ -1263,7 +1263,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the Save for Web Output Settings dialog: HTML formatting, slice and file naming, background and saving files
+- in Save for Web's Output Settings: tables instead of CSS for the slices, image maps, and saving and loading the settings as files
 
 <a id="parity-area-export-for-screens-asset-export-slices-save-for-web-basis"></a>
 

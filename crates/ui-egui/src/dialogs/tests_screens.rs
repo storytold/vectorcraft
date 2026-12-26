@@ -1378,7 +1378,7 @@ impl Window {
     }
 
     /// Clicks the control of `role` named `label`.
-    fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
+    pub(super) fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
         let at = self.at(app, label, role);
         self.click(app, at);
         self.run(app, vec![]);

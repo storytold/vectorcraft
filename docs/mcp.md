@@ -1255,7 +1255,8 @@ the suite) keep the agent to the folders you give it:
   (`fontsFolder`, `pluginsFolder`, `scratchPrimary`, `scratchSecondary`, `recoveryFolder`, `templatesFolder`) as
   `null`; an empty folder and the scratch disk choices `Startup` and `None` stay. In `prefs.get {}` and
   `prefs.reset`, an export preset in `screenExportPresets` leaves out its `folder` when the folder is outside the
-  read roots, and the preset stays. The preferences themselves are not changed.
+  read roots, and the preset stays. `backgroundImage` is empty in `webExportSettings` and `webExportPresets` when it
+  names a file outside the read roots. The preferences themselves are not changed.
 - `document.inspect` (`inspect_document`) gives `path` as null when the document's file is outside the read roots.
   `document.json` names a linked image or placed file outside them by its file name alone in the link's `path`, and
   leaves out the link's `relative`, `size` and `modified`. This covers the art of the brushes in `unknown.brushes`
@@ -21859,6 +21860,52 @@ after a Windows device name such as `aux` (`slices: selected` writes the selecte
 `<stem>.html` placing them, with each slice's URL, target, alt text and status message, and No Image / HTML Text cells.
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
 couldn't be decoded and is missing from the image; the files are written all the same.
+
+`outputSettings` holds the dialog's Output Settings: how the page is written, the names of the files and the page's
+background. The defaults write the page described above.
+
+- HTML: `xhtml` (default false) writes XHTML 1.0 Transitional, with lowercase, quoted and closed tags and an `alt` on
+  every image, whatever the next keys say. A slice's own HTML is written as given, so it has to be valid XHTML itself.
+  `tagCase` and `attributeCase` are `lower` (default) or `upper`.
+  `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
+  without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
+  `spaces8`; `lineEndings` is `lf` (default), `crlf` or `cr`; `encoding` is `utf8` (default) or `latin1`, which writes
+  the characters ISO 8859-1 has no byte for as numeric references and starts an XHTML page with an XML declaration that
+  names the encoding. `comments: true` marks where the exported image
+  starts and ends (default false), and `zeroMargins: false` leaves the browser's own body margins (default true).
+- Slices: `positions` is where the CSS that places the slices is: `inline` (default, in each `style` attribute), `id` or
+  `class` (in the style sheet). `sliceName` is a name pattern for slices without a name of their own.
+- Background: `pageView: background` (default `image`) repeats the whole image behind an empty page, without slices.
+  `backgroundImage` is a GIF, JPEG, PNG, SVG, WebP, AVIF or BMP file, or a URL, repeated behind the art.
+  `copyBackground` (default true) copies a file of at most 64 MB, given by its whole path, into the images folder;
+  false reads no file, and the page refers to it: a whole path becomes a `file:` URL, which only this computer opens,
+  and a relative path is read from the page's folder. An address that starts with `//` is a URL on every system, so a
+  file on a Windows network share is given with backslashes; without a host (`///`) or with `localhost` it names a file
+  of this computer, which is never copied. `backgroundColor` is `none` (default), `matte`, `white`, `black` or `"#rrggbb"`.
+- Files: `fileName` is a name pattern for the slice images and the image beside a page, and `imagesFolder` (default
+  `images`, at most 255 bytes) is the one folder they go to; an empty name puts them beside the page.
+
+The name patterns take the tokens Export for Screens' names take: `<document>`, `<name>`, `<index>`, `####`, `<format>`,
+`YYYYMMDD` and the others. `<scale>` and `<suffix>` are empty here, also when `percent` changes the image size. An empty
+pattern keeps the names described above, and names that come out the same are
+numbered. A name a pattern makes is cut to 200 bytes. `sliceName`, `fileName` and `imagesFolder` also name sliced
+images without a page; the rest applies to the page. A key that is not in this list, a pattern or folder name over 100
+characters, a folder that is not one safe folder name or has the page's own name, a color or file type that cannot be used, a background file
+to copy that cannot be read, a background file that an exported image would replace, and characters in a slice's own
+script or style sheet (or its `xmp`, `iframe`, `noembed`, `noframes` or CDATA text) that `latin1` cannot hold are errors, and nothing is written.
+A script or style tag in a comment or an attribute counts as one. A page without images is written at `path` itself.
+Automation confined to read roots gets settings without a `backgroundImage` file outside them. It cannot give one to
+`webExport.settings` or a preset, and an export that uses one is refused. The settings show a
+relative path unless it leads out of the page's folder, and an export checks the file it names from the page's folder.
+`webExport.settings` remembers the keys given and keeps the others. A preset saved in the dialog holds the output
+settings, for `document.exportForWeb {preset}`; picking a preset in the dialog keeps the ones Output Settings
+remembers. The help page describes the dialog
+(https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=383); the names of the keys, their
+defaults and the limits are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"document.exportForWeb","params":{"path":"/tmp/page.html","output":"html","outputSettings":{"xhtml":true,"indent":"spaces2","fileName":"<document>-##","imagesFolder":"art","backgroundColor":"#f4f4f4"}}}}
+```
 
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
 `document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog's
