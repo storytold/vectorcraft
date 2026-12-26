@@ -41,6 +41,32 @@ fn doc_with(n: Node) -> Document {
 }
 
 #[test]
+fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
+    for (darkened, rasterize) in [(false, false), (true, false), (false, true)] {
+        let mut n = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.opacity, fill.blend, fill.darkened) = (0.5, BlendMode::Multiply, darkened);
+        if rasterize {
+            fill.effects.push(fx(crate::RASTERIZE, json!({"background": "white"})));
+        }
+
+        let n = hoist_transparency(n);
+        let fill = n.appearance.fill().unwrap();
+        if darkened || rasterize {
+            assert!(n.has_default_transparency());
+            assert_eq!((fill.opacity, fill.blend), (0.5, BlendMode::Multiply));
+        } else {
+            assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply));
+            assert_eq!((fill.opacity, fill.blend), (1.0, BlendMode::Normal));
+        }
+    }
+}
+
+#[test]
 fn plain_documents_are_not_copied() {
     let mut d = Document::new(100.0, 100.0);
     let id = d.alloc_id();
@@ -2821,6 +2847,75 @@ fn distorted_repeaters_under_an_effect_share_the_allowance() {
         let out = with_repeater_allowance(2 * cost, || bake(&d, None)).unwrap();
         assert!(!holds_live(out.node(NodeId(910)).unwrap()), "{what}: both fit");
     }
+}
+
+/// The groups and layers evaluated before the raster effects of an export have limits of their own on
+/// distorted Repeaters and nested symbol art, and leave the bake after them its own.
+#[test]
+fn groups_evaluated_before_raster_effects_have_limits_of_their_own() {
+    restore_nested((3, 4));
+    let inside = before_raster(|| {
+        let limits = (nested_counts(), REPEATER_LEFT.get());
+        restore_nested((7, 8));
+        REPEATER_LEFT.set(Some(1));
+        limits
+    });
+    assert_eq!(inside, ((0, 0), Some(vectorcraft_doc::live::MAX_GENERATED)));
+    assert_eq!((nested_counts(), REPEATER_LEFT.get()), ((3, 4), None));
+    restore_nested((0, 0));
+}
+
+/// A group whose second distorted Repeater does not fit is not evaluated before the raster effects of
+/// an export, which warns of it, and what the first one took stays charged for the groups after it.
+#[test]
+fn a_group_refused_before_raster_effects_keeps_its_repeater_work_charged() {
+    let group = |repeaters: &[u64]| {
+        let mut g = Node::group(NodeId(900), repeaters.iter().map(|id| Arc::new(distorted_repeater(*id))).collect());
+        g.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+        g
+    };
+    let (one, two) = (group(&[901]), group(&[901, 911]));
+    let cost = repeater_cost(&doc_with(one.clone()), &one);
+    assert!(cost > 1);
+
+    let limit = cost + cost / 2;
+    let (d, lost) = (doc_with(two.clone()), group_effects_left_out());
+    let (art, left) = with_repeater_allowance(limit, || (drawn_container_before_raster(&d, &two), REPEATER_LEFT.get().unwrap()));
+    assert!(art.is_none(), "only one of the Repeaters fits");
+    assert!(left < limit, "{left} of {limit} left");
+    assert_eq!(group_effects_left_out() - lost, 1);
+}
+
+/// A group whose geometry effects draw its members is evaluated before the raster effects of an export,
+/// but not with a 3D effect or Vector Halftone.
+#[test]
+fn groups_with_solids_or_a_halftone_are_not_evaluated_before_raster_effects() {
+    let drawn = |ids: &[&str]| {
+        let mut g = Node::group(NodeId(900), vec![]);
+        g.appearance.effects = ids.iter().map(|id| fx(id, json!({}))).collect();
+        draws_members(&g)
+    };
+    assert!(drawn(&["path.offsetPath"]));
+    assert!(!drawn(&[]));
+    for id in [crate::solids::EXTRUDE, crate::revolve::REVOLVE, crate::addons::halftone::HALFTONE] {
+        assert!(!drawn(&["path.offsetPath", id]), "{id}");
+    }
+}
+
+/// A group with Crop Marks becomes a group of itself and the marks before the raster effects of an
+/// export, and keeps its other effects for its own evaluation.
+#[test]
+fn a_group_with_crop_marks_has_its_marks_beside_it_before_raster_effects() {
+    let member = Node::path(NodeId(901), shapes::rectangle(Rect::new(40.0, 40.0, 80.0, 60.0)), Appearance::default_art());
+    let mut g = Node::group(NodeId(900), vec![Arc::new(member)]);
+    g.appearance.effects = vec![fx("path.offsetPath", json!({"offset": 10.0})), fx("cropMarks", json!({}))];
+    let d = doc_with(g.clone());
+
+    let art = before_raster(|| drawn_container_before_raster(&d, &g)).unwrap();
+    let [object, marks] = art.children().unwrap().as_slice() else { panic!("the group and its marks") };
+    assert_eq!(object.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["path.offsetPath"]);
+    assert_eq!(object.children().unwrap().len(), 1);
+    assert!(marks.children().is_some_and(|lines| !lines.is_empty()));
 }
 
 /// A group, layer or compound shape whose distorted Repeater does not fit still has its own fill

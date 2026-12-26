@@ -2072,11 +2072,18 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
         }
 }
 
+/// Does `item` draw anything: does it paint ([`paints`]), or is it a stroke of no weight with an
+/// effect of its own that creates pixels without painted input, such as a Rasterize on white
+/// ([`AppearanceItem::paints_without_input`]) or an SVG filter that can be read?
+pub fn draws(item: &AppearanceItem) -> bool {
+    paints(item) || (item.paints_without_input() && crate::raster::paints_without_input(item.effects()))
+}
+
 /// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
-/// paint, or does it stand for an open path that a vector file holds unpainted
+/// draw ([`draws`]), or does it stand for an open path that a vector file holds unpainted
 /// ([`vectorcraft_doc::open_fills::OpenFill::Outline`])?
 pub(crate) fn makes_piece(item: &AppearanceItem) -> bool {
-    paints(item) || matches!(item, AppearanceItem::Fill(f) if matches!(f.open, open_fills::OpenFill::Outline { .. }))
+    draws(item) || matches!(item, AppearanceItem::Fill(f) if matches!(f.open, open_fills::OpenFill::Outline { .. }))
 }
 
 /// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
@@ -2508,7 +2515,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             // What the live members draw and the other members share one total of placed art.
             let _total = PlacedTotal::enter();
             // The live members with their own effects, then the other members with theirs.
-            m = crate::reshape::outlined_members(doc, &m);
+            m = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &m));
             members_as_drawn(doc, &mut m);
         }
         // An effect that can close an open subpath runs on the members before the group's own fills
@@ -2622,7 +2629,9 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         let bounds = crate::reshape::clip_bounds(&m);
         charges.take_back();
         // The members went through the effects once already, and the budgets were charged for it.
-        let closed = before_effects.map(|(m, refusals)| vectorcraft_doc::live::without_second_charge(refusals, || closed_shapes(doc, n, m)));
+        let closed = before_effects.map(|(m, refusals)| {
+            vectorcraft_doc::live::without_second_charge(refusals, || crate::member_images::without_places(|| closed_shapes(doc, n, m)))
+        });
         let painted = |i: &AppearanceItem| match &closed {
             Some(closed) if open_fills::fills_only_closed(i) => {
                 // Settled before the effects, which can open a closed subpath too (Dashes).
@@ -2675,7 +2684,7 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
 fn combine_members(doc: Option<&Document>, m: &mut Node) {
     drop_shaper_sources(m);
     let hook = |c: &Node| member_art(doc, c);
-    let result = pathfinder_children(doc, m, Some(&hook)).unwrap_or_default();
+    let result = crate::member_images::without_places(|| pathfinder_children(doc, m, Some(&hook))).unwrap_or_default();
     let replaced = cuts_members(m);
     if let Some(ch) = m.children_mut() {
         *ch = result;
@@ -2714,7 +2723,7 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
         let _later = crate::raster::LaterGroups::enter(n);
         // What the live members draw and the other members share one total of placed art.
         let _total = PlacedTotal::enter();
-        source = crate::reshape::outlined_members(doc, &source);
+        source = crate::member_images::without_places(|| crate::reshape::outlined_members(doc, &source));
         members_as_drawn(doc, &mut source);
     }
     (m, guides, source)
@@ -3155,16 +3164,18 @@ fn holds_live(n: &Node) -> bool {
 /// its visibility. `None` when the calls running have no more members to visit
 /// ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Option<Node> {
-    let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
-    let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
-    let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
-    as_painted(|| members_as_drawn(doc, &mut holder));
-    if DrawnFrame::spent() && holds_undrawn(&holder) {
-        return None;
-    }
-    let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
-    drawn.visible = mask.art.visible;
-    Some(drawn)
+    crate::member_images::without_places(|| {
+        let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
+        let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
+        let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);
+        as_painted(|| members_as_drawn(doc, &mut holder));
+        if DrawnFrame::spent() && holds_undrawn(&holder) {
+            return None;
+        }
+        let mut drawn = Arc::unwrap_or_clone(holder.children_mut()?.pop()?);
+        drawn.visible = mask.art.visible;
+        Some(drawn)
+    })
 }
 
 /// Replace the art of the opacity mask of `n` by the art it draws ([`drawn_mask`]). `false` when that
