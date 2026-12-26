@@ -5,6 +5,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
 
 use super::*;
+use crate::solids::members;
 
 fn square(x: f64, y: f64, size: f64) -> PathData {
     let mut b = BezPath::new();
@@ -860,6 +861,33 @@ fn later_transforms_measure_the_drawn_band_and_not_the_puff() {
     for (x, from) in [(wire.x0, plain.x0), (wire.x1, plain.x1)] {
         assert!((x - (c.x + (from - c.x) / 4.0)).abs() < 0.01, "{wire:?}");
     }
+}
+
+/// A Transform effect in art that a placement turned scales the lines about the corner of the art
+/// turned back: the drawn band's corner, or that of the lines once an effect took the whole band away.
+#[test]
+fn a_later_transform_of_turned_art_finds_its_corner_on_the_drawn_band() {
+    let turn = craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let check = |mut n: Node, measured: &[PathData], what: &str| {
+        let turned_back: Vec<PathData> = measured.iter().map(|p| p.transformed(turn.inverse())).collect();
+        let corner = turn * bounds(&turned_back).origin();
+        let plain = bounds(&single(&n));
+        let [a, b, c, d, ..] = turn.as_coeffs();
+        let half = json!({"scaleH": 50.0, "scaleV": 50.0, "reference": 0, "referenceMap": [a, b, c, d]});
+        n.appearance.effects.push(crate::new_effect("distort.transform", &half).unwrap());
+        let wire = bounds(&single(&n));
+        for (got, from, at) in
+            [(wire.x0, plain.x0, corner.x), (wire.x1, plain.x1, corner.x), (wire.y0, plain.y0, corner.y), (wire.y1, plain.y1, corner.y)]
+        {
+            assert!((got - (at + (from - at) / 2.0)).abs() < 0.01, "{what}: {plain:?} about {corner:?} gives {wire:?}");
+        }
+    };
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    let mut n = stroked(ROTATE, square(100.0, 100.0, 100.0), Paint::None, &flat);
+    check(n.clone(), &three_d_wireframe_in(None, &n).unwrap(), "the drawn band");
+    n.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({"offset": -6.0})).unwrap());
+    let lines = single(&n);
+    check(n, &lines, "the lines");
 }
 
 /// An inner contour that runs the same way as the outer one is a stroke of its own.

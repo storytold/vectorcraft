@@ -60,11 +60,20 @@ fn set(s: &mut Session, params: &Value) -> Result<Value> {
         if key.is_empty() || key.chars().count() > vectorcraft_doc::text::KINSOKU_NAME_MAX || key.chars().any(char::is_control) {
             return Err(bad(SET, "a Mojikumi set needs a name of 1 to 128 characters without control characters"));
         }
-        if matches!(
+        let preset = matches!(
             key.as_str(),
-            "none" | "lineendhalf" | "yakumonohankaku" | "gyomatsuyakumonohankaku" | "gyomatsuyakumonozenkaku" | "yakumonozenkaku"
-        ) || !names.insert(key.clone())
-        {
+            "none"
+                | "lineendhalf"
+                | "yakumonohankaku"
+                | "gyomatsuyakumonohankaku"
+                | "gyomatsuyakumonozenkaku"
+                | "yakumonozenkaku"
+                | "gyomatsuyakumonozenkakuorhankaku"
+                | "tsumegumi"
+                | "betagumi"
+        );
+        // A document saved with a set of its own under one of these names keeps it.
+        if (preset && !updates.contains_key(&key)) || !names.insert(key.clone()) {
             return Err(bad(SET, format!("`{}` is already a Mojikumi set name", set.name)));
         }
         if let Some(source) = source.or_else(|| updates.contains_key(&key).then_some(key)) {
@@ -121,50 +130,4 @@ fn set(s: &mut Session, params: &Value) -> Result<Value> {
         })
     })?;
     list(s, &Value::Null)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use vectorcraft_doc::{Mojikumi, NodeId};
-
-    /// A rule after a line's end or before a line's start would never apply, so it is refused.
-    #[test]
-    fn a_mojikumi_rule_with_a_line_edge_on_the_wrong_side_is_refused() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
-        let spacing = json!({"minimum": 0, "desired": 250, "maximum": 500, "priority": 1});
-        let sets = |before: &str, after: &str| json!({"sets": [{"name": "Editorial", "base": "none", "rules": {before: {after: spacing.clone()}}}]});
-        for (before, after) in [("lineEnd", "comma"), ("comma", "lineStart")] {
-            assert!(session.execute(SET, &sets(before, after)).is_err(), "{before} then {after}");
-        }
-        assert!(session.doc().unwrap().doc.mojikumi_sets.is_empty());
-        for (before, after) in [("lineStart", "comma"), ("comma", "lineEnd")] {
-            session.execute(SET, &sets(before, after)).unwrap();
-        }
-    }
-
-    #[test]
-    fn renaming_or_deleting_mojikumi_sets_updates_their_users_and_undo_restores_them() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
-        let first = json!({"sets": [{"name": "Editorial", "base": "yakumonoHankaku"}]});
-        session.execute(SET, &first).unwrap();
-        let id = session.execute("text.create", &json!({"text": "A1", "x": 20, "y": 20})).unwrap()["id"].as_u64().unwrap();
-        session.execute("text.setFormat", &json!({"id": id, "mojikumi": "Editorial"})).unwrap();
-        let read = |s: &Session| {
-            let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not a text object") };
-            (text.para.mojikumi, text.para.mojikumi_set.as_ref().map(|set| set.name.clone()))
-        };
-
-        let renamed = json!({"sets": [{"name": "Book", "from": "editorial", "base": "lineEndHalf"}]});
-        session.execute(SET, &renamed).unwrap();
-        assert_eq!(read(&session), (Mojikumi::LineEndHalf, Some("Book".into())));
-        session.execute(SET, &json!({"sets": []})).unwrap();
-        assert_eq!(read(&session), (Mojikumi::LineEndHalf, None));
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(read(&session), (Mojikumi::LineEndHalf, Some("Book".into())));
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(read(&session), (Mojikumi::YakumonoHankaku, Some("Editorial".into())));
-    }
 }

@@ -400,6 +400,234 @@ fn a_ligature_has_no_alternates_in_context() {
     assert_eq!(alone.default, g('l'));
 }
 
+/// An Arabic letter with a vowel mark is found by its own glyph, not the mark's, and the ligature a
+/// feature makes of it and the next letter is offered over the letters and the mark.
+#[test]
+fn a_letter_with_a_mark_is_offered_its_ligature() {
+    use crate::test_fonts::{lam_alef_family, lam_alef_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(lam_alef_font(b"dlig").expect("the test font builds"));
+    let text = TextObject::point(Point::ZERO, "\u{0644}\u{064E}\u{0627}", style(lam_alef_family(b"dlig"), &[]));
+    let found = alternates_in_context(&db, &text, 0).expect("the lam");
+    assert_eq!((found.default, found.current), (g('l'), g('l')));
+    let offered: Vec<_> = found.alternates.into_iter().map(|a| (a.gid, a.change)).collect();
+    assert_eq!(offered, [(g('H'), Some(FeatureChange { bytes: 0..6, changes: vec!["dlig".to_string()] }))]);
+}
+
+/// The glyphs offered are those of the character's own paragraph: the lam-alef ligature is offered
+/// in a paragraph whose composer shapes Arabic, and not in one with a Standard composer, which sets
+/// it glyph by glyph even with the feature on, whichever of the two comes first.
+#[test]
+fn a_ligature_is_offered_only_where_the_paragraphs_composer_shapes_the_text() {
+    use crate::test_fonts::{lam_alef_family, lam_alef_font};
+    use vectorcraft_doc::{Composer, ParaStyle};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(lam_alef_font(b"dlig").expect("the test font builds"));
+    let family = lam_alef_family(b"dlig");
+    let word = "\u{0644}\u{0627}";
+    let second = word.len() + 1;
+    for (composers, shaped, unshaped) in
+        [([Composer::EveryLine, Composer::StandardEveryLine], 0, second), ([Composer::StandardEveryLine, Composer::EveryLine], second, 0)]
+    {
+        let text = |features: &[&str]| {
+            let mut t = TextObject::point(Point::ZERO, &format!("{word}\n{word}"), style(family, features));
+            t.set_paragraph_styles(composers.map(|composer| ParaStyle { composer, ..ParaStyle::default() }).to_vec());
+            t
+        };
+        let offered = |byte| {
+            let found = alternates_in_context(&db, &text(&[]), byte).expect("the lam");
+            (found.default, found.alternates.into_iter().map(|a| (a.gid, a.change)).collect::<Vec<_>>())
+        };
+        let change = FeatureChange { bytes: shaped..shaped + word.len(), changes: vec!["dlig".to_string()] };
+        assert_eq!(offered(shaped), (g('l'), vec![(g('H'), Some(change))]), "{composers:?}");
+        assert_eq!(offered(unshaped), (g('l'), vec![]), "{composers:?}");
+        let drawn = layout(&db, &text(&["dlig"])).glyphs;
+        let at = |byte| drawn.iter().find(|glyph| glyph.byte == byte && glyph.len > 0).map(|glyph| glyph.gid);
+        assert_eq!((at(shaped), at(unshaped)), (Some(g('H')), Some(g('l'))), "{composers:?}: what the feature draws");
+    }
+}
+
+/// [`crate::test_fonts::substitutions_in_text_font`] in a font database of its own.
+fn in_text_db() -> FontDb {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::substitutions_in_text_font().expect("the test font builds"));
+    db
+}
+
+/// `text` in the font of [`in_text_db`], its characters from byte `start` to `end` with `features`.
+fn in_text(text: &str, (start, end): (usize, usize), features: &[&str]) -> TextObject {
+    let family = crate::test_fonts::SUBSTITUTIONS_IN_TEXT_FAMILY;
+    let mut t = TextObject::point(Point::ZERO, text, style(family, &[]));
+    edit::style_range(&mut t.runs, start, end, |st| *st = style(family, features));
+    t
+}
+
+/// The default glyph of the character at `byte` of `text` and what ligature and contextual
+/// substitutions offer for it, as (glyph, feature tag, bytes, changes).
+type InText = (u32, Vec<(u32, String, usize, Vec<String>)>);
+fn offered_in_text(db: &FontDb, text: &TextObject, byte: usize) -> InText {
+    let found = alternates_in_context(db, text, byte).expect("a character");
+    let offered = found.alternates.into_iter().map(|a| {
+        let change = a.change.expect("found by setting the text");
+        (a.gid, a.apply.expect("a feature draws it"), change.bytes.len(), change.changes)
+    });
+    (found.default, offered.collect())
+}
+
+/// The features whose glyphs depend on the text: standard and discretionary ligatures and contextual
+/// alternates, then the stylistic sets with a contextual or ligature lookup. A font whose
+/// substitutions all replace one glyph has none.
+#[test]
+fn the_gsub_reader_lists_the_features_that_depend_on_the_text() {
+    let face = in_text_db().face(crate::test_fonts::SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    assert_eq!(face.text_features(), [*b"liga", *b"dlig", *b"calt", *b"ss03", *b"ss04", *b"ss05"]);
+    assert!(face.substitutions(g('a')).is_empty(), "the a's glyphs come from contexts alone");
+    assert!(db().face(JOINING_ALTERNATES_FAMILY, "Regular").expect("the test face").text_features().is_empty());
+}
+
+/// A ligature a feature makes of the character and the next one is offered on its first character,
+/// for both characters, and the separate glyph on each character of a ligature that is drawn.
+#[test]
+fn ligatures_are_alternates_of_their_first_character_and_can_be_taken_apart() {
+    let db = in_text_db();
+    let offer = |c, tag: &str, len| (g(c), tag.to_string(), len, vec![tag.to_string()]);
+    let plain = in_text("fia", (0, 0), &[]);
+    assert_eq!(offered_in_text(&db, &plain, 0), (g('f'), vec![offer('W', "dlig", 2)]));
+    assert_eq!(offered_in_text(&db, &plain, 1), (g('i'), vec![]), "the i only ends the ligature");
+    let joined = in_text("fia", (0, 2), &["dlig"]);
+    assert_eq!(offered_in_text(&db, &joined, 0), (g('W'), vec![offer('f', "-dlig", 1)]));
+    assert_eq!(offered_in_text(&db, &joined, 1), (g('W'), vec![offer('i', "-dlig", 1)]));
+    // The font joins the f and the i first when all three have the feature.
+    assert_eq!(offered_in_text(&db, &in_text("jfi", (0, 0), &[]), 0), (g('j'), vec![offer('R', "dlig", 2)]));
+    // Standard ligatures are on by default.
+    let standard = in_text("cb", (0, 0), &[]);
+    assert_eq!(offered_in_text(&db, &standard, 0), (g('V'), vec![offer('c', "-liga", 1)]));
+    let apart = in_text("cb", (0, 1), &["-liga"]);
+    assert_eq!(offered_in_text(&db, &apart, 0), (g('c'), vec![offer('V', "liga", 2)]));
+    // A ligature both features make comes apart with both off.
+    let both = in_text("gi", (0, 2), &["dlig"]);
+    let off = vec!["-liga".to_string(), "-dlig".to_string()];
+    assert_eq!(offered_in_text(&db, &both, 0), (g('T'), vec![(g('g'), "-liga -dlig".into(), 1, off)]));
+}
+
+/// The characters of a ligature that `dlig` makes keep their stylistic set, and a character with a
+/// mark on it is taken out of a ligature together with the mark.
+#[test]
+fn a_change_keeps_stylistic_sets_and_takes_marks_with_the_character() {
+    let db = in_text_db();
+    let joined = in_text("fia", (0, 3), &["ss03"]);
+    assert_eq!(offered_in_text(&db, &joined, 0).1, vec![(g('W'), "dlig".to_string(), 2, vec!["dlig".to_string()])]);
+    // In a longer word than the part that is looked at, the bytes are still those of the text.
+    let long = format!("{}fi{}", "o".repeat(40), "o".repeat(40));
+    let found = alternates_in_context(&db, &in_text(&long, (0, 0), &[]), 40).expect("the f");
+    let change = found.alternates.first().and_then(|a| a.change.clone());
+    assert_eq!(change, Some(FeatureChange { bytes: 40..42, changes: vec!["dlig".to_string()] }));
+    // No single character is `b` with an acute, so the mark stays a glyph of its own.
+    let marked = in_text("cb\u{301}", (0, 0), &[]);
+    assert_eq!(offered_in_text(&db, &marked, 1), (g('V'), vec![(g('b'), "-liga".to_string(), 3, vec!["-liga".to_string()])]));
+}
+
+/// A letter with a combining mark has the letter's alternates. Where a ligature joins the two, each
+/// alternate is offered with a change that takes the ligature apart, and drawing it leaves the mark
+/// a glyph of its own. An alternate of the joined glyph that no feature of a style draws is not
+/// offered, since a glyph choice would draw the mark a second time.
+#[test]
+fn a_letter_joined_with_its_mark_is_offered_the_letters_alternates() {
+    let db = in_text_db();
+    // No single character is `q` or `h` with an acute.
+    let word = "q\u{301}";
+    let joined = in_text(word, (0, 0), &[]);
+    let salt = vec!["-liga".to_string(), "salt".to_string()];
+    let offered = vec![(g('S'), "-liga salt".to_string(), 3, salt), (g('q'), "-liga".to_string(), 3, vec!["-liga".to_string()])];
+    assert_eq!(offered_in_text(&db, &joined, 0), (g('Q'), offered));
+    let glyphs = layout(&db, &in_text(word, (0, 3), &["-liga", "salt"])).glyphs;
+    assert_eq!(gids(&glyphs), [g('S'), g('\u{301}')], "the change draws the alternate and the mark");
+    // With the ligature off already, the alternate needs its own feature alone.
+    let offer = |c, tag: &str| (g(c), tag.to_string(), 3, vec![tag.to_string()]);
+    assert_eq!(offered_in_text(&db, &in_text(word, (0, 3), &["-liga"]), 0), (g('q'), vec![offer('S', "salt"), offer('Q', "liga")]));
+    // A ligature with the mark that both features make comes apart with both off.
+    let both = in_text("h\u{301}", (0, 3), &["dlig"]);
+    let off = vec!["-liga".to_string(), "-dlig".to_string()];
+    assert_eq!(offered_in_text(&db, &both, 0), (g('H'), vec![(g('h'), "-liga -dlig".to_string(), 3, off)]));
+}
+
+/// A stylistic set's ligature is not the default glyph of its characters: from each of them, the
+/// change back to the separate glyphs turns the set off on both. With no such feature on there is
+/// nothing to change back.
+#[test]
+fn a_stylistic_sets_ligature_is_reset_on_all_its_characters() {
+    let db = in_text_db();
+    let joined = in_text("xdi", (1, 3), &["ss04"]);
+    let reset = Some(FeatureChange { bytes: 1..3, changes: vec!["-ss04".to_string()] });
+    let d = alternates_in_context(&db, &joined, 1).expect("the d");
+    assert_eq!((d.default, d.current, d.reset), (g('d'), g('U'), reset.clone()));
+    let i = alternates_in_context(&db, &joined, 2).expect("the i");
+    assert_eq!((i.default, i.current, i.reset), (g('i'), g('U'), reset.clone()));
+    // Another alternate feature of the characters stays when it does not draw the glyph.
+    let more = in_text("xdi", (1, 3), &["ss03", "ss04"]);
+    assert_eq!(alternates_in_context(&db, &more, 1).expect("the d").reset, reset);
+    assert_eq!(alternates_in_context(&db, &in_text("xdi", (0, 0), &[]), 1).expect("the d").reset, None);
+    // Where two features of the d keep its default glyph from being drawn, both go. Another set stays,
+    // on the d too or on the i alone.
+    let changes = vec!["-ss04".to_string(), "-ss05".to_string()];
+    let reset = Some(FeatureChange { bytes: 1..3, changes });
+    for on_d in [&["ss04", "ss05"][..], &["ss03", "ss04", "ss05"]] {
+        let mut two = in_text("ydi", (1, 3), on_d);
+        edit::style_range(&mut two.runs, 2, 3, |st| st.features = vec!["ss03".to_string(), "ss04".to_string()]);
+        let d = alternates_in_context(&db, &two, 1).expect("the d");
+        assert_eq!((d.default, d.current, d.reset), (g('d'), g('U'), reset.clone()), "{on_d:?}");
+    }
+}
+
+/// One character drawn with an alternate is changed back by turning off the set that draws it alone:
+/// another set on it stays on.
+#[test]
+fn a_single_characters_reset_keeps_its_other_sets() {
+    let db = in_text_db();
+    let d = alternates_in_context(&db, &in_text("ydi", (1, 2), &["ss03", "ss05"]), 1).expect("the d");
+    let reset = Some(FeatureChange { bytes: 1..2, changes: vec!["-ss05".to_string()] });
+    assert_eq!((d.default, d.current, d.reset), (g('d'), g('G'), reset));
+    // Where only a glyph choice hides the default glyph, every set stays on.
+    let face = db.face(crate::test_fonts::SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    for sets in [&["ss03"][..], &["ss03", "ss04"]] {
+        let mut chosen = in_text("xd", (1, 2), sets);
+        edit::style_range(&mut chosen.runs, 1, 2, |st| st.glyph_alternate = Some(face.choice('d', g('G'))));
+        let d = alternates_in_context(&db, &chosen, 1).expect("the d");
+        let reset = Some(FeatureChange { bytes: 1..2, changes: vec![] });
+        assert_eq!((d.default, d.current, d.reset), (g('d'), g('G'), reset), "{sets:?}");
+    }
+}
+
+/// A style that lists as many features as shaping reads is offered a ligature all the same: the
+/// change is tried on the entries that shaping uses, as it is applied.
+#[test]
+fn a_full_list_of_features_is_offered_a_ligature() {
+    let db = in_text_db();
+    let full = in_text("fi", (0, 2), &["tnum"; crate::MAX_STYLE_FEATURES]);
+    assert_eq!(offered_in_text(&db, &full, 0), (g('f'), vec![(g('W'), "dlig".to_string(), 2, vec!["dlig".to_string()])]));
+    let listed = |tags: &[&str]| crate::shaped_features(&tags.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+    assert_eq!(listed(&["ss01", "tnum", "zzzz", "-ss01", "clig"]), ["tnum", "-ss01", "clig"]);
+}
+
+/// The glyphs of contextual lookups are offered where the context matches: each value of a
+/// stylistic set that draws another glyph (its first can give the default one, or several a glyph
+/// that is offered already), and for contextual alternates the form without them and back.
+#[test]
+fn contextual_substitutions_are_alternates_where_the_context_matches() {
+    let db = in_text_db();
+    let offer = |c, tag: &str| (g(c), tag.to_string(), 1, vec![tag.to_string()]);
+    let set = in_text("ax", (0, 0), &[]);
+    assert_eq!(offered_in_text(&db, &set, 0), (g('a'), vec![offer('D', "ss03=2"), offer('E', "ss03=3"), offer('F', "ss05=4")]));
+    assert_eq!(offered_in_text(&db, &in_text("ay", (0, 0), &[]), 0), (g('a'), vec![]), "no context matches");
+    let contextual = in_text("ab", (0, 0), &[]);
+    assert_eq!(offered_in_text(&db, &contextual, 0), (g('C'), vec![offer('a', "-calt")]));
+    let off = in_text("ab", (0, 1), &["-calt"]);
+    assert_eq!(offered_in_text(&db, &off, 0), (g('a'), vec![offer('C', "calt")]));
+    // Another alternate feature of the character is turned off with the change.
+    let salt = in_text("ax", (0, 1), &["salt"]);
+    assert_eq!(offered_in_text(&db, &salt, 0).1[0], (g('D'), "ss03=2".into(), 1, vec!["-salt".to_string(), "ss03=2".to_string()]));
+}
+
 /// A word is shaped as one piece (to 256 characters each side of the selected one), the selected
 /// character found in it by its offset: a letter deep in a long word and the letters next to a
 /// space, a line feed or a line separator each get the form their place in their own word gives.
@@ -430,16 +658,76 @@ fn the_probe_finds_the_character_in_its_word_across_a_long_word_and_breaks() {
 
 /// A word of alternates longer than the candidates tried (512) leaves the features after it
 /// untried: `aalt`'s 512 values use them all, so `salt`'s glyph is listed but no feature is applied
-/// for it.
+/// for it. Values that leave no glyph at all count too.
 #[test]
 fn the_candidates_tried_are_capped() {
     use crate::test_fonts::{CAPPED_CANDIDATES_FAMILY, capped_candidates_font};
+    let listed = |emptied, text, byte| {
+        let db = FontDb::with_font_dirs(vec![]);
+        db.add_font(capped_candidates_font(emptied).expect("the test font builds"));
+        let text = TextObject::point(Point::ZERO, text, style(CAPPED_CANDIDATES_FAMILY, &[]));
+        let found = alternates_in_context(&db, &text, byte).expect("the a");
+        found.alternates.into_iter().map(|a| (a.gid, a.apply)).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(false, "xay", 1), [(g('b'), Some("aalt".to_string())), (g('c'), None)]);
+    let emptied = listed(true, "a", 0);
+    assert!(emptied.contains(&(g('c'), None)), "{emptied:?}");
+}
+
+/// The trials for ligatures and contextual forms end at 256: of 20 stylistic sets that each give
+/// the `a` 16 glyphs, the first 16 use them all, and the swash after the sets is not found. A
+/// character the sets give nothing is offered it.
+#[test]
+fn the_trials_for_contextual_forms_are_capped() {
+    use crate::test_fonts::{LIMITED_SEARCH_FAMILY, LIMITED_SEARCH_FIRST, layouts_on_this_thread, limited_search_font};
     let db = FontDb::with_font_dirs(vec![]);
-    db.add_font(capped_candidates_font().expect("the test font builds"));
-    let face = db.face(CAPPED_CANDIDATES_FAMILY, "Regular").expect("the test face");
-    let found = alternates_in_context(&db, &TextObject::point(Point::ZERO, "xay", style(CAPPED_CANDIDATES_FAMILY, &[])), 1).expect("the a");
-    let listed: Vec<(u32, Option<String>)> = found.alternates.iter().map(|a| (a.gid, a.apply.clone())).collect();
-    assert_eq!(listed, [(face.glyph_for('b'), Some("aalt".to_string())), (face.glyph_for('c'), None)]);
+    db.add_font(limited_search_font().expect("the test font builds"));
+    let text = |s: &str| TextObject::point(Point::ZERO, s, style(LIMITED_SEARCH_FAMILY, &[]));
+    let before = layouts_on_this_thread();
+    let found = alternates_in_context(&db, &text("xa"), 1).expect("the a");
+    let layouts = layouts_on_this_thread() - before;
+    // The trials, and up to seven settings for the glyph drawn now, the default one and the reset.
+    assert!((256..=263).contains(&layouts), "{layouts}");
+    let first = u32::from(LIMITED_SEARCH_FIRST);
+    let listed: Vec<u32> = found.alternates.iter().map(|a| a.gid).collect();
+    assert_eq!(listed, (first..first + 256).collect::<Vec<_>>());
+    assert_eq!(found.alternates.last().and_then(|a| a.apply.as_deref()), Some("ss16=16"));
+    assert_eq!(offered_in_text(&db, &text("xc"), 1), (g('c'), vec![(g('W'), "swsh".to_string(), 1, vec!["swsh".to_string()])]));
+}
+
+/// A contextual form is looked for among the 32 characters on each side of the selected one: a form
+/// that needs the 32nd is offered, and one that needs the 33rd is not, though the feature draws it.
+#[test]
+fn a_contextual_form_is_looked_for_in_the_characters_near_the_selected_one() {
+    use crate::test_fonts::{LIMITED_SEARCH_FAMILY, limited_search_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(limited_search_font().expect("the test font builds"));
+    for between in [31, 32] {
+        let o = "o".repeat(between);
+        for (word, byte) in [(format!("e{o}x"), 0), (format!("x{o}e"), 1 + between)] {
+            let mut text = TextObject::point(Point::ZERO, word.as_str(), style(LIMITED_SEARCH_FAMILY, &[]));
+            let near = if between == 31 { vec![(g('D'), "swsh".to_string(), 1, vec!["swsh".to_string()])] } else { vec![] };
+            assert_eq!(offered_in_text(&db, &text, byte), (g('e'), near), "{word}");
+            edit::style_range(&mut text.runs, byte, byte + 1, |st| st.features = vec!["swsh".to_string()]);
+            let drawn: Vec<u32> = layout(&db, &text).glyphs.iter().filter(|glyph| glyph.byte == byte).map(|glyph| glyph.gid).collect();
+            assert_eq!(drawn, [g('D')], "the font draws it in {word}");
+        }
+    }
+}
+
+/// Where a vowel sign is drawn before its consonant, the first glyph of the two is the sign's: what
+/// ligatures make of that glyph is not offered for the consonant.
+#[test]
+fn a_consonant_drawn_after_its_vowel_sign_is_not_offered_the_signs_ligature() {
+    use crate::test_fonts::{MATRA_FAMILY, matra_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(matra_font().expect("the test font builds"));
+    let ki = |features: &[&str]| TextObject::point(Point::ZERO, "\u{0915}\u{093F}", style(MATRA_FAMILY, features));
+    let drawn = |text: &TextObject| layout(&db, text).glyphs.iter().map(|glyph| glyph.gid).collect::<Vec<_>>();
+    assert_eq!(drawn(&ki(&[])), [g('i'), g('a')], "the sign, then the consonant");
+    assert_eq!(drawn(&ki(&["ss01"])), [g('U')], "the font joins them");
+    let found = alternates_in_context(&db, &ki(&[]), 0).expect("the consonant");
+    assert_eq!((found.default, found.alternates), (g('i'), vec![]));
 }
 
 /// A feature on a one-byte character (Latin) reaches that character: the range of a feature is

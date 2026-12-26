@@ -141,6 +141,26 @@ fn a_letter_of_a_joined_word_keeps_the_word_joined() {
     assert!(text.runs.iter().all(|r| r.style.glyph_alternate.is_none()), "a feature draws it, not a glyph choice");
 }
 
+/// The row offers a ligature on its first character, and a pick draws both characters with it as one undo step. The row then
+/// offers the separate glyph, which takes the ligature apart.
+#[test]
+fn the_row_offers_a_ligature_and_takes_it_apart() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, source_sans_gid, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let g = |c| u32::from(source_sans_gid(c).expect("a glyph"));
+    let (mut app, id) = editing("fia", false);
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY})).unwrap();
+    select(&mut app, 0, 1);
+    let undo = undo_steps(&app);
+    for (step, offer, drawn) in [(1, 'W', vec![g('W'), g('a')]), (2, 'f', vec![g('f'), g('i'), g('a')])] {
+        assert_eq!(offered(&mut app), Some((vec![g(offer)], false)));
+        let found = glyphs::on_canvas(&mut app).expect("offered");
+        found.pick(&mut app, 0);
+        assert_eq!(undo_steps(&app), undo + step, "status: {}", app.ui.status);
+        assert_eq!(glyph_ids(&app, &id), drawn);
+    }
+}
+
 /// [`side`]: under horizontal type, over it when the task bar lies under the character's column; on the physical right of
 /// vertical type (`End` under LTR, `Start` under RTL), the opposite side when the task bar lies there.
 #[test]

@@ -44,6 +44,8 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Preferences.prototype.removePreference", "app.preferences.removePreference(k);", "preferences"),
     ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
     ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
+    ("Document.prototype.exportPerspectiveGridPreset", "app.activeDocument.exportPerspectiveGridPreset(f);", "filesWritten"),
+    ("Document.prototype.importPerspectiveGridPreset", "app.activeDocument.importPerspectiveGridPreset(f);", "preferences"),
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
@@ -58,9 +60,9 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// the open documents; `Document.close` closes a document, and saves it to its own file only when it
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
-/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
-/// grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
-/// `showPresets` of `Application`, throw "not available yet". Reading a preference changes nothing,
+/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given.
+/// `loadColorSettings` and `showPresets` of `Application` throw "not available yet". The workspace methods change the app's workspaces, as Window ›
+/// Workspace does, and write no file the script names. Reading a preference changes nothing,
 /// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
 /// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
@@ -105,7 +107,8 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
          CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
-         GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
+         Gradient Gradients GradientStop GradientStops GradientType \
+         GraphicStyle GraphicStyles GroupItem GroupItems KnockoutState Layer Layers PageItem PageItems PathItem PathItems PathPoint \
          PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
          PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
          StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint \
@@ -116,11 +119,11 @@ const INSIDE: &[(&str, &str)] = &[
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut deleteWorkspace \
-         deleteWorkspace= documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
+         documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
          getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix isSingularMatrix loadAction \
          loadAction= loadColorSettings loadColorSettings= open paste PPDFileList preferences printPresetsList printerList \
-         redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection selection= selectTool \
-         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString \
+         redo redraw resetWorkspace saveWorkspace selection selection= selectTool \
+         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace textFonts toString \
          typename undo unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
     ),
     ("Preferences.", "prototype"),
@@ -144,8 +147,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
-         exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPerspectiveActivePlane gradients gradients= \
-         graphicStyles groupItems height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= \
+         fullName getPageItemFromUuid getPerspectiveActivePlane gradients graphicStyles groupItems height hidePerspectiveGrid \
          layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
          rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
          setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
@@ -160,8 +162,8 @@ const INSIDE: &[(&str, &str)] = &[
         "Layer.prototype.",
         "artworkKnockout artworkKnockout= blendingMode blendingMode= color color= compoundPathItems constructor \
          dimPlacedImages dimPlacedImages= groupItems hasSelectedArtwork hasSelectedArtwork= isIsolated layers locked \
-         locked= move name name= opacity opacity= pageItems parent pathItems placedItems placedItems= preview \
-         preview= printable printable= rasterItems rasterItems= remove sliced sliced= symbolItems symbolItems= textFrames \
+         locked= move name name= opacity opacity= pageItems parent pathItems placedItems preview \
+         preview= printable printable= rasterItems remove sliced sliced= symbolItems textFrames \
          toString typename visible visible= zOrder zOrderPosition",
     ),
     ("Layers.", "prototype"),
@@ -169,8 +171,8 @@ const INSIDE: &[(&str, &str)] = &[
     ("GroupItem.", "prototype"),
     (
         "GroupItem.prototype.",
-        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems placedItems= \
-         rasterItems rasterItems= symbolItems symbolItems= textFrames",
+        "clipped clipped= compoundPathItems constructor groupItems pageItems pathItems placedItems rasterItems \
+         symbolItems textFrames",
     ),
     ("GroupItems.", "prototype"),
     ("GroupItems.prototype.", "add constructor createFromFile getByName index length parent removeAll toString typename"),
@@ -195,11 +197,11 @@ const INSIDE: &[(&str, &str)] = &[
     ("PageItem.", "prototype"),
     (
         "PageItem.prototype.",
-        "artworkKnockout artworkKnockout= blendingMode blendingMode= bringInPerspective bringInPerspective= constructor \
+        "artworkKnockout artworkKnockout= blendingMode blendingMode= bringInPerspective constructor \
          controlBounds duplicate editable geometricBounds height height= hidden hidden= isIsolated isIsolated= layer left \
          left= locked locked= move name name= note note= opacity opacity= parent pixelAligned pixelAligned= position \
          position= remove resize rotate selected selected= sliced sliced= tags toString top top= transform translate \
-         typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
+         typename uRL uRL= uuid visibilityVariable visibilityVariable= visibleBounds \
          width width= wrapInside wrapInside= wrapOffset wrapOffset= wrapped wrapped= zOrder zOrderPosition",
     ),
     ("PlacedItems.", "prototype"),
@@ -256,13 +258,22 @@ const INSIDE: &[(&str, &str)] = &[
          rightDirection= selected selected= toString typename",
     ),
     ("Swatches.", "prototype"),
-    ("Swatches.prototype.", "add constructor getByName getSelected getSelected= index length parent removeAll typename"),
+    ("Swatches.prototype.", "add constructor getByName getSelected index length parent removeAll typename"),
     ("Swatch.", "prototype"),
     ("Swatch.prototype.", "color color= constructor name name= parent remove typename"),
     ("Spots.", "prototype"),
     ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Spot.", "prototype"),
     ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("Gradients.", "prototype"),
+    ("Gradients.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Gradient.", "prototype"),
+    ("Gradient.prototype.", "constructor gradientStops name name= parent remove type type= typename"),
+    ("GradientStops.", "prototype"),
+    ("GradientStops.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("GradientStop.", "prototype"),
+    ("GradientStop.prototype.", "color color= constructor midPoint midPoint= opacity opacity= parent rampPoint rampPoint= remove typename"),
+    ("GradientType.", "LINEAR RADIAL"),
     ("SwatchGroups.", "prototype"),
     ("SwatchGroups.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("SwatchGroup.", "prototype"),
@@ -305,6 +316,7 @@ const INSIDE: &[(&str, &str)] = &[
          TransparencyGridNone TransparencyGridOrange TransparencyGridPurple TransparencyGridRed",
     ),
     ("ElementPlacement.", "INSIDE PLACEAFTER PLACEATBEGINNING PLACEATEND PLACEBEFORE"),
+    ("KnockoutState.", "DISABLED ENABLED INHERITED Unknown"),
     ("PathPointSelection.", "ANCHORPOINT LEFTDIRECTION LEFTRIGHTPOINT NOSELECTION RIGHTDIRECTION"),
     ("PerspectiveGridPlaneType.", "GRIDFLOORPLANETYPE GRIDLEFTPLANETYPE GRIDRIGHTPLANETYPE INVALIDGRIDPLANETYPE"),
     ("PerspectiveGridType.", "InvalidPerspectiveGridType OnePointPerspectiveGridType ThreePointPerspectiveGridType TwoPointPerspectiveGridType"),
@@ -495,7 +507,7 @@ const INSIDE: &[(&str, &str)] = &[
     // The text classes and their enumerations.
     (
         "",
-        "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
+        "CaseChangeType CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
          ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
          TextFrames TextOrientation TextRange TextType Words",
     ),
@@ -506,33 +518,41 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints insertionPoints= kind lines lines= matrix matrix= nextFrame nextFrame= opticalAlignment \
+         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textRanges= textSelection \
-         textSelection= words",
+         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
     ),
     ("TextRange.", "prototype"),
     (
         "TextRange.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
-         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
-         duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes characterOffset \
+         characterOffset= characterStyles characters constructor contents contents= deSelect \
+         duplicate end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
-         horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
-         paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
+         horizontalScale= insertionPoints justification justification= kerning kerning= leading leading= \
+         leftIndent leftIndent= length length= lines move paragraphAttributes paragraphStyles \
+         paragraphs parent remove rightIndent rightIndent= rotation rotation= select size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
          strokeWeight strokeWeight= textFont textFont= textRanges \
-         textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         textSelection tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
     ("Characters.", "prototype"),
-    ("Characters.prototype.", "add addBefore constructor length parent typename"),
+    ("Characters.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("Words.", "prototype"),
-    ("Words.prototype.", "add addBefore constructor length parent typename"),
+    ("Words.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("Paragraphs.", "prototype"),
-    ("Paragraphs.prototype.", "add addBefore constructor length parent typename"),
+    ("Paragraphs.prototype.", "add addBefore constructor index length parent removeAll typename"),
+    ("", "InsertionPoint InsertionPoints Lines TextRanges"),
+    ("Lines.", "prototype"),
+    ("Lines.prototype.", "constructor index length parent removeAll typename"),
+    ("InsertionPoints.", "prototype"),
+    ("InsertionPoints.prototype.", "constructor index length parent typename"),
+    ("InsertionPoint.", "prototype"),
+    ("InsertionPoint.prototype.", "characters constructor lines paragraphs parent story textRanges typename words"),
+    ("TextRanges.", "prototype"),
+    ("TextRanges.prototype.", "constructor index length parent removeAll typename"),
     ("CharacterAttributes.", "prototype"),
     (
         "CharacterAttributes.prototype.",
@@ -560,10 +580,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("ParagraphStyles.", "prototype"),
     ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("ParagraphStyle.", "prototype"),
-    (
-        "ParagraphStyle.prototype.",
-        "applyTo characterAttributes characterAttributes= constructor name name= paragraphAttributes parent remove typename",
-    ),
+    ("ParagraphStyle.prototype.", "applyTo characterAttributes constructor name name= paragraphAttributes parent remove typename"),
     ("ParagraphStyleAttributes.", "prototype"),
     (
         "ParagraphStyleAttributes.prototype.",
@@ -574,6 +591,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("TextFonts.prototype.", "constructor getByName index length parent typename"),
     ("TextFont.", "prototype"),
     ("TextFont.prototype.", "constructor family name parent style typename"),
+    ("CaseChangeType.", "LOWERCASE SENTENCECASE TITLECASE UPPERCASE"),
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
@@ -583,28 +601,37 @@ const INSIDE: &[(&str, &str)] = &[
     ("Story.", "prototype"),
     (
         "Story.prototype.",
-        "characters constructor insertionPoints insertionPoints= length lines lines= paragraphs parent textFrames textRange \
-         textRanges textRanges= textSelection textSelection= typename words",
+        "characters constructor insertionPoints length lines paragraphs parent textFrames textRange \
+         textRanges textSelection typename words",
     ),
     ("StoryRange.", "prototype"),
     (
         "StoryRange.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
+         contents contents= deSelect duplicate end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
-         getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
-         length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
-         paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         getTextRunLength= horizontalScale horizontalScale= insertionPoints kerning kerning= leading leading= \
+         length length= lines move paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         paragraphs parent remove rotation rotation= select size size= start start= story strikeThrough \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
-    ("StoryCharacters.prototype.", "constructor length parent typename"),
+    ("StoryCharacters.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("StoryWords.", "prototype"),
-    ("StoryWords.prototype.", "constructor length parent typename"),
+    ("StoryWords.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("StoryParagraphs.", "prototype"),
-    ("StoryParagraphs.prototype.", "constructor length parent typename"),
+    ("StoryParagraphs.prototype.", "add addBefore constructor index length parent removeAll typename"),
+    ("", "StoryInsertionPoint StoryInsertionPoints StoryLines StoryTextRanges"),
+    ("StoryLines.", "prototype"),
+    ("StoryLines.prototype.", "constructor index length parent removeAll typename"),
+    ("StoryInsertionPoints.", "prototype"),
+    ("StoryInsertionPoints.prototype.", "constructor index length parent typename"),
+    ("StoryInsertionPoint.", "prototype"),
+    ("StoryInsertionPoint.prototype.", "characters constructor lines paragraphs parent story textRanges typename words"),
+    ("StoryTextRanges.", "prototype"),
+    ("StoryTextRanges.prototype.", "constructor index length parent removeAll typename"),
     // Variables and data sets. `importVariables` reads the library file it is given. `PageItem`'s
     // `visibilityVariable` is in its row above.
     ("", "Dataset Datasets Variable VariableKind Variables"),
@@ -712,6 +739,7 @@ fn every_name_that_reaches_outside_has_its_checker_id() {
 /// [`DirectiveName::from_name`] reads only the directives in [`DirectiveName::ALL`].
 fn directive_line(d: DirectiveName) -> &'static str {
     match d {
+        DirectiveName::Engine => "#engine library",
         DirectiveName::Include => "#include \"lib.jsxinc\"",
         DirectiveName::IncludePath => "#includepath \"lib\"",
         DirectiveName::Script => "#script Tidy",

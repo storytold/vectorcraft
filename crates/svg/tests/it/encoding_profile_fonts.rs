@@ -170,6 +170,73 @@ fn tiny_has_no_filters_masks_symbols_or_style_sheets() {
     assert!(back.symbols.is_empty(), "the instance came back as art");
 }
 
+/// Clipping paths, patterns and type on a path stay in an SVG Tiny 1.2 file as SVG 1.1 writes
+/// them, each kind with one warning, and other art gives none of these warnings.
+#[test]
+fn tiny_warns_about_clipping_paths_patterns_and_type_on_a_path() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{NodeId, PatternDef, StrokeAlign, TextKind};
+    let basic = |fill: Paint, stroke: Paint| Appearance::basic(fill, stroke, 6.0);
+    let square = |at: f64, ap: Appearance| Node::path(NodeId(0), shapes::rectangle(Rect::new(at, at, at + 40.0, at + 40.0)), ap);
+    let black = || Paint::solid(Color::BLACK);
+    let clipped = |d: &mut Document| {
+        let (mut clip, mut art) = (square(10.0, basic(Paint::None, Paint::None)), square(30.0, basic(black(), Paint::None)));
+        (clip.id, art.id) = (d.alloc_id(), d.alloc_id());
+        add(d, Node::new(NodeId(0), NodeKind::Group { children: vec![clip.into(), art.into()], clip: true }));
+    };
+    let aligned = |align: StrokeAlign| {
+        move |d: &mut Document| {
+            let mut n = square(10.0, basic(Paint::None, black()));
+            n.appearance.stroke_mut().unwrap().align = align;
+            add(d, n);
+        }
+    };
+    let conic = |d: &mut Document| {
+        let gradient = Gradient { kind: GradientKind::Conic, ..Gradient::default() };
+        add(d, square(10.0, basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None)));
+    };
+    let patterned = |d: &mut Document| {
+        let mut tile = square(0.0, basic(black(), Paint::None));
+        tile.id = d.alloc_id();
+        d.patterns.push(PatternDef::new("Tiles", vec![tile.into()]));
+        for at in [10.0, 80.0] {
+            add(d, square(at, basic(Paint::Pattern { pattern: "Tiles".into(), xf: Affine::translate((at, 0.0)) }, Paint::None)));
+        }
+    };
+    let on_path = |d: &mut Document| {
+        let mut n = text(Point::new(0.0, 0.0), &[("Path", style("Source Sans 3", "Regular"))]);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = TextKind::OnPath { path: shapes::line(Point::new(10.0, 50.0), Point::new(200.0, 90.0)), start: 0.0, end: None };
+        }
+        add(d, n);
+    };
+    let plain = |d: &mut Document| {
+        add(d, square(10.0, basic(black(), black())));
+        add(d, text(Point::new(20.0, 120.0), &[("Line", style("Source Sans 3", "Regular"))]));
+    };
+    let (inside, outside) = (aligned(StrokeAlign::Inside), aligned(StrokeAlign::Outside));
+    type Build<'a> = &'a dyn Fn(&mut Document);
+    let cases: [(&str, Build, &str, &[&str]); 7] = [
+        ("a clip group", &clipped, "<clipPath", &["clipping paths"]),
+        ("an inside stroke", &inside, "<clipPath", &["clipping paths"]),
+        ("an outside stroke", &outside, "<clipPath", &["clipping paths"]),
+        ("a conic gradient", &conic, "<clipPath", &["clipping paths"]),
+        ("two pattern fills", &patterned, "<pattern", &["patterns"]),
+        ("type on a path", &on_path, "<textPath xlink:href=", &["type on a path"]),
+        ("a square and a line of type", &plain, "<text", &[]),
+    ];
+    for (what, build, tag, kinds) in cases {
+        let mut d = Document::new(300.0, 200.0);
+        build(&mut d);
+        let tiny = export_full(&d, &ExportOptions { profile: Profile::Tiny12, ..Default::default() }, None);
+        assert!(tiny.svg.contains(tag), "{what}: {}", tiny.svg);
+        let missing = |w: &String| Some(w.strip_prefix("SVG Tiny 1.2 has no ")?.split(':').next()?.to_string());
+        assert_eq!(tiny.warnings.iter().filter_map(missing).collect::<Vec<_>>(), kinds, "{what}");
+        let full = export_full(&d, &ExportOptions::default(), None);
+        assert!(!full.warnings.iter().any(|w| w.contains("SVG Tiny")), "{what}: {:?}", full.warnings);
+    }
+}
+
 /// The fonts a file embeds: (font-family, weight, the font file).
 fn embedded(svg: &str) -> Vec<(String, u16, Vec<u8>)> {
     let css = svg.replace("&quot;", "\"");
@@ -327,6 +394,25 @@ fn font_licences_are_respected() {
     assert!(o.setting_notes.iter().any(|w| w.contains("Wholed Sans 3") && w.contains("whole")), "{:?}", o.setting_notes);
 }
 
+/// The own fill of unpainted type goes on the text when its font is embedded, and stays on the glyph
+/// outlines when the font was to be embedded and can't, or draws the type without the kerning that a
+/// subset leaves out.
+#[test]
+fn an_own_fill_stays_on_outlines_without_its_font() {
+    for (family, fs_type) in [("Banned Sans 3", 0x0002), ("Allows Sans 3", 0)] {
+        vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
+    }
+    for (family, chars, live) in [("Banned Sans 3", "HHH", false), ("Allows Sans 3", "HHH", true), ("Allows Sans 3", "AVA", false)] {
+        let mut n = text(Point::new(20.0, 60.0), &[(chars, CharStyle { fill: Paint::None, ..style(family, "Regular") })]);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, n);
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") && o.svg.contains("#ff0000"), "{family}, {chars}: {}", o.svg);
+        assert_eq!(o.svg.contains("<path"), !live, "{family}, {chars}: {:?}: {}", o.warnings, o.svg);
+    }
+}
+
 /// The family of the fonts only a document carries: no machine has it.
 const CARRIED: &str = "Zyxwvu Carried Blocks";
 
@@ -424,6 +510,52 @@ fn embedding_a_carried_font_keeps_its_type_live_where_the_font_can_be_embedded()
     }
 }
 
+/// A font that can only be embedded whole and is refused is left out of the SVG: type in a carried
+/// font, and bidirectional type in any font, is outlined for it. Left-to-right type in an installed
+/// font stays live, and so does all of it with the font allowed.
+#[test]
+fn type_that_needs_a_font_left_out_of_the_file_is_outlined() {
+    let folder = "Refusd Sans 3";
+    vectorcraft_text::FontDb::global().add_font(licensed_font(folder, 0x0100));
+    assert!(vectorcraft_text::FontDb::global().has_family(folder));
+    let rtl = |st: CharStyle| CharStyle { char_direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..st };
+    let carried = |st: CharStyle| carried_doc(carried_blocks(Some(0x0100)), &[("abab", st)], |_| {});
+    let installed = |st: CharStyle| {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[("abab", st)]));
+        d
+    };
+    for (name, d, why) in [
+        ("carried", carried(style(CARRIED, "Regular")), Some("type in a font only the document carries")),
+        ("carried, right to left", carried(rtl(style(CARRIED, "Regular"))), Some("type in a font only the document carries")),
+        ("installed, right to left", installed(rtl(style(folder, "Regular"))), Some("bidirectional text")),
+        ("installed", installed(style(folder, "Regular")), None),
+    ] {
+        let export = |check: fn(&vectorcraft_text::FontFace) -> bool| {
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None)
+        };
+        let allowed = export(|_| true);
+        assert!(allowed.svg.contains("<text") && embedded(&allowed.svg).len() == 1, "{name}: {:?}: {}", allowed.warnings, allowed.svg);
+        let refused = export(|_| false);
+        assert!(embedded(&refused.svg).is_empty(), "{name}: {}", refused.svg);
+        assert_eq!(refused.svg.contains("<text"), why.is_none(), "{name}: {:?}: {}", refused.warnings, refused.svg);
+        let scope = |w: &&String| w.contains("can only be embedded whole, and its file is outside the allowed read scope");
+        let warnings: Vec<_> = refused.warnings.iter().filter(scope).collect();
+        assert!(warnings.len() == 1 && why.is_none_or(|why| warnings[0].starts_with(why)), "{name}: {:?}", refused.warnings);
+    }
+    // A font the license keeps out of the file has the same effect on bidirectional type, and one that
+    // may be subset needs no whole file.
+    for (family, fs_type, live) in [("Forbid Sans 3", 0x0002, false), ("Subset Sans 3", 0, true)] {
+        vectorcraft_text::FontDb::global().add_font(licensed_font(family, fs_type));
+        let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(|_| false));
+        let o =
+            export_full(&installed(rtl(style(family, "Regular"))), &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+        assert!(o.svg.contains("<text") == live && embedded(&o.svg).len() == usize::from(live), "{family}: {:?}: {}", o.warnings, o.svg);
+        assert_ne!(live, o.warnings.iter().any(|w| w.contains("license doesn't allow embedding")), "{family}: {:?}", o.warnings);
+    }
+}
+
 /// Edited type no longer takes the carried font, and type that Outline Text or another reason
 /// already writes as outlines says nothing of the font.
 #[test]
@@ -441,8 +573,10 @@ fn only_live_type_drawn_in_a_carried_font_is_outlined_for_it() {
     let vertical = carried_doc(carried_blocks(None), &[("abab", carried.clone())], |t| t.vertical = true);
     let mut rtl = carried.clone();
     rtl.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
-    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |_| {});
     let line = shapes::line(Point::new(0.0, 0.0), Point::new(200.0, 40.0));
+    let rtl = carried_doc(carried_blocks(None), &[("abab", rtl)], |t| {
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: line.clone(), start: 0.0, end: None };
+    });
     let bracketed = carried_doc(carried_blocks(None), &[("abab", carried)], |t| {
         t.kind = vectorcraft_doc::TextKind::OnPath { path: line, start: 0.0, end: Some(0.9) };
     });

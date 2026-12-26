@@ -26,10 +26,12 @@ use vectorcraft_doc::repeater::{
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
-use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
+use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name_in};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, reshaped_clip_outline};
+use vectorcraft_render::effects::{
+    appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
+};
 
 use super::textwrap::WrapRefreshBudget;
 
@@ -204,7 +206,7 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
         .iter()
         .filter(|node| node.visible && !node.is_clipping_path())
         .filter_map(|node| {
-            let (name, bounds) = (template_name(node)?, node.geometric_bounds_with(&symbols)?);
+            let (name, bounds) = (template_name_in(node, Some(doc))?, node.geometric_bounds_with(&symbols)?);
             (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| TemplateArea { name: name.to_owned(), bounds })
         })
         .collect();
@@ -504,7 +506,9 @@ fn same_backdrop_pattern(old: &PatternDef, current: &PatternDef) -> bool {
 
 fn boundary_distortion(boundary: &Node) -> Option<Box<BoundaryDistortion>> {
     let outline = reshaped_clip_outline(boundary)?.map(|(path, rule)| (PathData::from_bezpath(&path), rule));
-    let effects = boundary.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
+    let mut pinned = boundary.clone();
+    pin_transforms(&mut pinned);
+    let effects = pinned.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
     Some(Box::new(BoundaryDistortion { outline, effects }))
 }
 
@@ -684,7 +688,14 @@ fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRef
     Ok(updated.map(Arc::new))
 }
 
-fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+/// Resolve Text Wrap in stored art `art`, `before` with some of its objects changed. The art stays as
+/// it is when none of those is a wrap object or area type.
+pub(crate) fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    if same_stored_wrap_inputs(before, &art) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+}
+
+/// Does stored art `art` have the very wrap objects and area type that `before` has?
+pub(crate) fn same_stored_wrap_inputs(before: &Arc<Node>, art: &Arc<Node>) -> bool {
     fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
         if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
             root.children().map_or(&[][..], Vec::as_slice)
@@ -692,7 +703,7 @@ fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut Wr
             std::slice::from_ref(root)
         }
     }
-    if vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(&art)) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+    vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(art))
 }
 
 fn refresh_stored_backdrops(

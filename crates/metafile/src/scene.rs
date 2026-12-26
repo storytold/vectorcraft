@@ -13,7 +13,9 @@ use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{
+    AppearanceItem, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes,
+};
 use vectorcraft_effects::stroke;
 
 use craft_metafile::write::Image;
@@ -46,6 +48,11 @@ const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all 
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
 const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shape for each part of the tile";
+const OVERLAPPING_IMAGES: &str = "the opacity of overlapping images or gradients in one object is applied to each of them";
+const KNOCKOUT: &str = "knockout groups, and distorted images with clear pixels, are written without their knockout";
+const NESTED: &str = "symbols nested more than 8 deep are left out, and brush strokes that deep are written plain";
+/// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
+pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
 /// A stroke whose outline could not be filled was drawn with the original pen settings.
 const STROKE_PEN: &str = "a stroke whose outline could not be filled was written with a plain pen";
 /// How far (points) art may lie past a convex clip, or a pattern's art past its tile, and still
@@ -54,8 +61,15 @@ const INSIDE_TOL: f64 = 1e-6;
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
-/// The warning about how distorted images are written.
-pub(crate) const DISTORTED_IMAGES_NOTE: &str = DISTORTED_IMAGES;
+/// The warnings about how images are written, which don't apply where images are left out.
+pub(crate) const IMAGE_NOTES: [&str; 1] = [DISTORTED_IMAGES];
+
+/// Whether a picture written with `warning` shows the art as it looks: type written as outlines and
+/// patterns written as their tiles are drawn the same. Any other warning counts as a difference that
+/// can be seen, an image that can't be decoded included: the renderer reads larger ones.
+pub(crate) fn keeps_look(warning: &str) -> bool {
+    [TEXT_OUTLINES, PATTERN_TILES, PATTERN_SHAPES].contains(&warning)
+}
 
 /// A stroke as a pen draws it.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +148,32 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// Whether two images of `ops` may cover the same place, by their boxes (clips not considered).
+/// More than [`MAX_COMPARED_IMAGES`] count as overlapping.
+pub(crate) fn images_overlap(ops: &[Op]) -> bool {
+    let mut boxes: Vec<Rect> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Image { image, xf, .. } => Some(xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)))),
+            _ => None,
+        })
+        .take(MAX_COMPARED_IMAGES + 1)
+        .collect();
+    if boxes.len() > MAX_COMPARED_IMAGES {
+        return true;
+    }
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    boxes.iter().enumerate().any(|(i, a)| {
+        let mut beside = boxes.iter().skip(i + 1).take_while(|b| b.x0 + INSIDE_TOL < a.x1);
+        beside.any(|b| a.y0 + INSIDE_TOL < b.y1 && b.y0 + INSIDE_TOL < a.y1)
+    })
+}
+
+/// Whether an image of `ops` has a pixel that is not opaque.
+fn images_have_clear_pixels(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Image { image, .. } if image.rgba.iter().skip(3).step_by(4).any(|a| *a < u8::MAX)))
+}
+
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
@@ -170,13 +210,16 @@ pub(crate) struct Scene<'a> {
     outline_pen: bool,
     ops: Vec<Op>,
     warnings: Vec<String>,
-    /// Decoded images by key (`None`: can't be decoded, left out).
-    images: HashMap<String, Option<Arc<Image>>>,
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    /// Decoded images by key and the color they are written in ([`ImageColor::key`]), if a fill
+    /// gives them one (`None`: can't be decoded, left out).
+    images: HashMap<(String, Option<String>), Option<Arc<Image>>>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
     nest: u32,
+    /// Pattern tiles being written inside one another.
+    pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
     tiles_left: usize,
     /// Pixels of gradient images left to write ([`MAX_GRADIENT_PIXELS`]).
@@ -211,9 +254,10 @@ impl<'a> Scene<'a> {
             ops: vec![],
             warnings: vec![],
             images: HashMap::new(),
-            brushes: None,
+            brushes: Default::default(),
             opacity: 1.0,
             nest: 0,
+            pattern_depth: 0,
             tiles_left: MAX_TILES,
             gradient_px_left: MAX_GRADIENT_PIXELS,
             whole_tiles: false,
@@ -305,7 +349,7 @@ impl<'a> Scene<'a> {
                 Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => {
                     if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
                         let (doc, mut left) = (self.doc, self.look_left);
-                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
                         let draws = vectorcraft_effects::art_draws(doc, n, false, &mut left, &mut art);
                         self.look_left = left;
                         self.cropped += usize::from(draws);
@@ -320,7 +364,7 @@ impl<'a> Scene<'a> {
             return;
         }
         stroke::note_baked_lobe_fallback(n);
-        let (painted, cropped) = (self.painted, self.cropped);
+        let (first, painted, cropped) = (self.ops.len(), self.painted, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         let raster = self.raster;
@@ -343,7 +387,7 @@ impl<'a> Scene<'a> {
                 self.shape(n, &bp, *rule);
             }
             NodeKind::Text(_) => {
-                if let Some(o) = vectorcraft_effects::outline_text(n) {
+                if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                     self.node(&o, true);
                     if self.painted > painted {
                         self.warn(TEXT_OUTLINES);
@@ -364,13 +408,17 @@ impl<'a> Scene<'a> {
                 }
                 Some(xf) => {
                     self.warn(DISTORTED_IMAGES);
-                    self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() });
+                    self.image(n, &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() });
                 }
-                None => self.image(&self.doc.shown_image(n, im)),
+                None => self.image(n, &self.doc.shown_image(n, im)),
             },
+            NodeKind::SymbolInstance { symbol, .. } if self.nest >= MAX_NEST => {
+                if self.symbols.symbol(symbol).is_some() {
+                    self.warn(NESTED);
+                }
+            }
             NodeKind::SymbolInstance { symbol, xf } => {
                 if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
                     && let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n)
                     && let Some(art) =
                         if self.clips { self.doc.place_symbol_art(symbol, &art, *xf) } else { self.doc.place_symbol_art_unclipped(symbol, &art, *xf) }
@@ -403,6 +451,37 @@ impl<'a> Scene<'a> {
         self.opacity = opacity;
         self.raster = raster;
         self.note_losses(n, self.painted > painted, self.cropped > cropped);
+        self.note_group_losses(n, first, self.painted - painted);
+    }
+
+    /// Warn when the writer draws the parts of `n`, `painted` of them from operation `first` on,
+    /// one over another where the renderer first makes one picture of them: a see-through object
+    /// whose images show through one another, and a knockout group.
+    fn note_group_losses(&mut self, n: &Node, first: usize, painted: usize) {
+        // An element at 0% opacity is left out, but it still cuts its shape out of the art below it.
+        let cut = painted > 0
+            && n.knockout == Knockout::On
+            && n.children().is_some_and(|c| Node::knockout_elements(c).iter().any(|c| self.is_clear(c.opacity) && !c.knockout_shape));
+        if painted < 2 && !cut {
+            return;
+        }
+        self.note_overlapping_images(n.opacity, first);
+        // The overlapping pieces of a distorted image are a knockout group too.
+        if n.knockout == Knockout::On
+            && !self.warned(KNOCKOUT)
+            && (vectorcraft_doc::blend::knockout_shows(n) || self.ops.get(first..).is_some_and(images_have_clear_pixels))
+        {
+            self.warn(KNOCKOUT);
+        }
+    }
+
+    /// Warn when images written from operation `first` on, as one object, fill or stroke at
+    /// `opacity`, show through one another. Paths are written opaque, with their own warning, and a
+    /// format without clips writes images opaque too.
+    fn note_overlapping_images(&mut self, opacity: f32, first: usize) {
+        if self.clips && opacity < OPAQUE && !self.warned(OVERLAPPING_IMAGES) && self.ops.get(first..).is_some_and(images_overlap) {
+            self.warn(OVERLAPPING_IMAGES);
+        }
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
@@ -462,7 +541,7 @@ impl<'a> Scene<'a> {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) {
             let (doc, mut left) = (self.doc, self.look_left);
-            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
             let draw = vectorcraft_effects::raster_effects_draw(doc, n, painted || cropped, &mut left, &mut art);
             self.look_left = left;
             if draw {
@@ -525,35 +604,42 @@ impl<'a> Scene<'a> {
                     self.flat_fill(bp, rule, paint, opacity);
                 }
             }
-            Paint::Pattern { pattern, xf } if self.clips && self.nest < MAX_NEST && self.tiles_left > 0 && self.doc.pattern(pattern).is_some() => {
-                let doc = self.doc;
+            Paint::Pattern { pattern, xf }
+                if self.clips && self.doc.pattern(pattern).is_some_and(|def| def.nests_too_deep(*xf, self.pattern_depth)) =>
+            {
+                self.stand_in_fill(bp, rule, pattern, opacity, vectorcraft_doc::pattern::NESTED_WARNING);
+            }
+            Paint::Pattern { pattern, xf }
+                if self.clips
+                    && self.nest < MAX_NEST
+                    && self.tiles_left > 0
+                    && let Some(def) = self.doc.pattern(pattern) =>
+            {
                 let area = bp.bounding_box().intersect(self.region);
-                let def = doc.pattern(pattern);
-                let offsets = def.map(|def| def.offsets_placed(*xf, area)).unwrap_or_default();
-                let count = offsets.len().saturating_mul(def.map_or(0, |def| shown_art(def).count()));
+                let offsets = def.offsets_placed(*xf, area);
+                let count = offsets.len().saturating_mul(shown_art(def).count());
                 if count > self.tiles_left {
                     self.tiles_left = 0;
                     return self.stand_in_fill(bp, rule, pattern, opacity, TOO_MANY_TILES);
                 }
                 // One fill past the limit takes nothing from what the others have left.
-                if offsets.is_empty() && doc.pattern(pattern).is_some_and(|def| def.exceeds_tile_limit(*xf, area)) {
+                if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                     return self.stand_in_fill(bp, rule, pattern, opacity, DENSE_PATTERNS);
                 }
                 self.tiles_left -= count;
                 let mut tiles: Vec<Tile<'_>> = Vec::with_capacity(count);
-                if let Some(def) = def {
-                    for o in offsets {
-                        let m = *xf * def.instance_xf(o);
-                        tiles.extend(shown_art(def).map(|art| (m, art)));
-                    }
+                for o in offsets {
+                    let m = *xf * def.instance_xf(o);
+                    tiles.extend(shown_art(def).map(|art| (m, art)));
                 }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = def.filter(|def| tiles_apart(def)).map(|def| shown_art(def).count());
-                let (outer, painted) = (self.opacity, self.painted);
+                let per_tile = tiles_apart(def).then(|| shown_art(def).count());
+                let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
+                self.pattern_depth += 1;
                 let merged = if let Some(per_tile) = per_tile {
                     self.try_merge_tiles(&tiles, per_tile)
                 } else {
@@ -562,12 +648,14 @@ impl<'a> Scene<'a> {
                     self.whole_tiles = whole;
                     false
                 };
+                self.pattern_depth -= 1;
                 self.nest -= 1;
                 if self.painted > painted {
                     self.warn(if merged { PATTERN_SHAPES } else { PATTERN_TILES });
                 }
                 self.ops.push(Op::Unclip);
                 self.opacity = outer;
+                self.note_overlapping_images(opacity, first);
             }
             Paint::Pattern { pattern, .. } => {
                 let used_up = self.clips && self.nest < MAX_NEST && self.tiles_left == 0 && self.doc.pattern(pattern).is_some();
@@ -579,11 +667,9 @@ impl<'a> Scene<'a> {
 
     /// The paint that stands in for pattern `name` where its tiles aren't written: gray for a missing
     /// one and for art without a color to take. `None` for art that paints nothing.
-    fn stand_in(&mut self, name: &str) -> Option<vectorcraft_doc::StandIn> {
+    fn stand_in(&self, name: &str) -> Option<vectorcraft_doc::StandIn> {
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        let brushed = |st: &StrokeLayer| st.brush.as_deref().is_some_and(|name| brushes.iter().any(|b| b.name == name));
-        let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &brushed));
+        let found = doc.pattern(name).and_then(|def| def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some()));
         Some(found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))))).filter(|found| !found.paint.is_none())
     }
 
@@ -743,13 +829,17 @@ impl<'a> Scene<'a> {
             && self.nest < MAX_NEST
             && let Some(art) = self.brush_art(bp, st)
         {
-            let opacity = self.opacity;
+            let (first, opacity) = (self.ops.len(), self.opacity);
             self.opacity *= st.opacity.clamp(0.0, 1.0);
             self.nest += 1;
             art.iter().for_each(|piece| self.node(piece, true));
             self.nest -= 1;
             self.opacity = opacity;
+            self.note_overlapping_images(st.opacity, first);
             return;
+        }
+        if self.nest >= MAX_NEST && self.brushes.stroke(self.doc, st).is_some() {
+            self.warn(NESTED);
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
         // filled. So is one in a tile that is stretched or slanted, which no round pen draws.
@@ -790,20 +880,16 @@ impl<'a> Scene<'a> {
         self.paint(Op::Stroke { path: bp.clone(), pen });
     }
 
-    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
-    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
-        let (doc, name) = (self.doc, st.brush.as_deref()?);
-        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
-    }
-
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        let b = self.brushes.stroke(doc, st)?;
+        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
-    /// A placed image, decoded once per image.
-    fn image(&mut self, im: &ImageObject) {
-        let Some(img) = self.decoded(im) else { return };
+    /// Image `im` of node `n`, decoded once for each color it is written in ([`ImageColor`]).
+    fn image(&mut self, n: &Node, im: &ImageObject) {
+        let color = ImageColor::of(self.doc, n, im);
+        let Some(img) = self.decoded(im, color) else { return };
         let (dw, dh) = (f64::from(img.width), f64::from(img.height));
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)) / dw, f64::from(im.height.max(1)) / dh);
         let (img, xf) = match self.crop.flatten() {
@@ -817,11 +903,12 @@ impl<'a> Scene<'a> {
         self.paint(Op::Image { image: img, xf, opacity: self.opacity.clamp(0.0, 1.0) });
     }
 
-    /// Image `im`'s pixels (scaled down to what a metafile stores), `None` with a warning when it
-    /// has none or can't be decoded.
-    fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
-        let key = im.key.as_str();
-        if let Some(i) = self.images.get(key).cloned() {
+    /// Image `im`'s pixels in `color`, or in their own colors without one, in sRGB, converted from
+    /// the profile it embeds, as a metafile carries none (scaled down to what a metafile stores).
+    /// `None` with a warning when it has none or can't be decoded.
+    fn decoded(&mut self, im: &ImageObject, color: Option<ImageColor>) -> Option<Arc<Image>> {
+        let key = (im.key.clone(), color.map(ImageColor::key));
+        if let Some(i) = self.images.get(&key).cloned() {
             // Warnings can be cut back after an image was decoded (a pattern's tiles written
             // again), so a cached failure reports itself again.
             if i.is_none() {
@@ -831,16 +918,88 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
-            .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
+            .and_then(|b| match color {
+                Some(color) => color.pixels(b),
+                None => {
+                    let i = vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok()?;
+                    image::RgbaImage::from_raw(i.width(), i.height(), vectorcraft_doc::source_icc::shown_rgba8(&i))
+                }
+            })
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)
             .map(Arc::new);
         if img.is_none() {
             self.warn(UNDECODED);
         }
-        self.images.insert(key.to_string(), img.clone());
+        self.images.insert(key, img.clone());
         img
+    }
+}
+
+/// The color a fill gives an image ([`vectorcraft_doc::NodeExtras::colorize`]).
+#[derive(Clone, Copy, Debug)]
+struct ImageColor {
+    color: Color,
+    /// The image's white pixels are paper white instead of clear ([`Node::colorize_opaque`]), also
+    /// where the canvas draws them clear ([`Node::colorize_clear_on_screen`]), as in every export.
+    opaque: bool,
+}
+
+impl ImageColor {
+    /// The color image node `n` of `doc` is drawn in, `im` being the image it shows; `None` when
+    /// it shows its own colors, as a preview that doesn't take the paint does
+    /// ([`ImageBlob::takes_colorize`]).
+    fn of(doc: &Document, n: &Node, im: &ImageObject) -> Option<Self> {
+        let color = n.extras().colorize.as_deref()?.color()?;
+        doc.image_blob(im).is_none_or(ImageBlob::takes_colorize).then(|| Self { color, opaque: n.colorize_opaque() })
+    }
+
+    /// A key that tells apart the colors that give an image different pixels.
+    fn key(self) -> String {
+        format!("{self:?}")
+    }
+
+    /// The pixels of `blob` in this color, as a raster export draws them: each as opaque as it is
+    /// dark, or with [`Self::opaque`] in the tint its darkness gives, with its own alpha. The
+    /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
+    /// embeds. `None` when the image can't be decoded.
+    fn pixels(self, blob: &ImageBlob) -> Option<image::RgbaImage> {
+        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
+        // Not turned upright, as the canvas reads the pixels.
+        let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+        let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
+        let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
+        // Pixels that can't be converted stay as they are, as on the canvas.
+        let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
+            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
+            // dark tones that a profile spreads apart.
+            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
+                let mut deep = img.to_rgba16();
+                let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                deep.into_iter().map(|v| (v >> 8) as u8).collect()
+            }
+            Some(profile) => {
+                let mut rgba = img.to_rgba8();
+                let _converted = rgba_in_srgb(rgba.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
+                rgba
+            }
+            None => img.to_rgba8(),
+        };
+        let pixels = rgba.as_chunks_mut::<4>().0;
+        let full = rgb_of(&self.color);
+        // The color is tinted in its own model, then converted, once for each darkness.
+        let tints: Option<[[u8; 3]; 256]> = self.opaque.then(|| std::array::from_fn(|dark| rgb_of(&self.color.tinted(dark as f32 / 255.0))));
+        for p in pixels {
+            let [r, g, b, a] = *p;
+            let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+            let dark = (255.0 - luma).clamp(0.0, 255.0);
+            let ([r, g, b], a) = match &tints {
+                Some(tints) => (tints.get(dark.round() as usize).copied().unwrap_or(full), a),
+                None => (full, (dark * f32::from(a) / 255.0).round() as u8),
+            };
+            *p = [r, g, b, a];
+        }
+        image::RgbaImage::from_raw(w, h, rgba)
     }
 }
 

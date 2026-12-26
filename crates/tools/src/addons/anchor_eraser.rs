@@ -76,6 +76,10 @@ impl Tool for AnchorEraserTool {
         true
     }
 
+    fn reads_pen(&self) -> bool {
+        self.pressure
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.at = Some(ev.pos);
         match ev.kind {
@@ -226,7 +230,9 @@ mod tests {
         let mut t = AnchorEraserTool::default();
         t.set_option("size", &json!(40));
         t.set_option("tolerance", &json!(500));
+        assert!(!t.reads_pen(), "without the pressure");
         t.set_option("pressure", &json!(true));
+        assert!(t.reads_pen());
         assert_eq!(t.options(), json!({"size": 40.0, "tolerance": 100.0, "pressure": true}));
         let mut down = ev(PointerKind::Down, 10.0, 10.0);
         down.pressure = 0.5;
