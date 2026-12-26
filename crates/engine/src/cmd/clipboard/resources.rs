@@ -1841,11 +1841,10 @@ impl Clipboard {
 
     /// The used global and spot colours whose name `d` gives another one: (pasted, document).
     pub(super) fn conflicts<'a, 'd>(&'a self, d: &'d Document, used: &Used) -> Vec<(&'a Swatch, &'d Swatch)> {
-        let Some(names) = used.names.get(&Res::Swatch) else { return vec![] };
-        let ours = d.swatches_named(names);
-        self.swatches
-            .iter()
-            .filter(|w| is_base(w))
+        let bases: Vec<&Swatch> = self.swatches.iter().filter(|w| is_base(w) && used.has(Res::Swatch, &w.name)).collect();
+        let ours = d.swatches_named(bases.iter().map(|w| w.name.as_str()));
+        bases
+            .into_iter()
             .filter_map(|w| Some((w, *ours.get(w.name.as_str())?)))
             .filter(|(w, t)| is_base(t) && (t.paint != w.paint || t.spot != w.spot))
             .collect()
@@ -3378,8 +3377,35 @@ mod tests {
         let pasted: Vec<Swatch> = (0..N).map(|i| gray(&format!("Ink{}", i + N / 2), 0.9)).collect();
         let before = vectorcraft_doc::swatches::swatch_scans();
         paste_swatches(&mut d, pasted, &SwatchChoices::default(), false);
-        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, 0);
+        // One pass finds the conflicts.
+        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, N);
         assert_eq!(d.swatches.len(), N + N / 2);
+    }
+
+    /// Only the global and spot swatches the objects use are looked for among the document's, up to
+    /// the last one found.
+    #[test]
+    fn swatch_conflicts_compare_no_more_swatches_than_needed() {
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches = (0..100).map(|i| gray(&format!("Ink{i}"), 0.1)).collect::<Vec<_>>().into();
+        let mut used = Used::default();
+        used.names.entry(Res::Swatch).or_default().extend(["Ink1", "Ink3", "Ink5", "Sky"].map(String::from));
+        // The conflicts of `swatches` and how many of the document's were compared.
+        let conflicts = |swatches: Vec<Swatch>| {
+            let clip = Clipboard { swatches, ..Clipboard::default() };
+            let before = vectorcraft_doc::swatches::swatch_scans();
+            let names: Vec<String> = clip.conflicts(&d, &used).into_iter().map(|(w, _)| w.name.clone()).collect();
+            (names, vectorcraft_doc::swatches::swatch_scans() - before)
+        };
+        let process = Swatch { global: false, ..gray("Ink1", 0.9) };
+        assert_eq!(conflicts(vec![]), (vec![], 0));
+        // A process swatch, and a global one that no object uses.
+        assert_eq!(conflicts(vec![process.clone(), gray("Ink2", 0.9)]), (vec![], 0));
+        assert_eq!(conflicts(vec![process, gray("Ink3", 0.9)]), (vec!["Ink3".to_string()], 4));
+        // The same color is no conflict.
+        assert_eq!(conflicts(vec![gray("Ink5", 0.9), gray("Ink3", 0.1)]), (vec!["Ink5".to_string()], 6));
+        // The document has no such swatch.
+        assert_eq!(conflicts(vec![gray("Sky", 0.9)]), (vec![], 100));
     }
 
     /// Every numbered name a raster plate's swatch can get is found near it, shortened ones included.

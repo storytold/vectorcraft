@@ -7,7 +7,7 @@
 //! those links (and colours) wherever art and swatches hold them, copying only the nodes that
 //! change; [`Document::map_paints`] replaces whole paints of any kind in the same places.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -18,15 +18,15 @@ use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
 #[cfg(any(test, feature = "swatch-scans"))]
 thread_local! {
-    /// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-    /// name on this thread.
+    /// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+    /// [`Document::swatch_name_taken`] have compared by name on this thread.
     static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-/// name on this thread, for other crates' tests that count how much work their lookups by name do (the
-/// `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches up to the one it finds, or all of
-/// them for a name the document does not hold.
+/// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+/// [`Document::swatch_name_taken`] have compared by name on this thread, for other crates' tests that count how much
+/// work their lookups by name do (the `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches
+/// up to the one it finds (the last one, for several names), or all of them for a name the document does not hold.
 #[cfg(any(test, feature = "swatch-scans"))]
 #[doc(hidden)]
 pub fn swatch_scans() -> usize {
@@ -51,19 +51,24 @@ impl Document {
         });
         found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
-    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches. A name the
-    /// document has no swatch for is left out.
-    pub fn swatches_named(&self, names: &BTreeSet<String>) -> HashMap<&str, &Swatch> {
+    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches that ends at the
+    /// last one looked for. A name the document has no swatch for is left out.
+    pub fn swatches_named<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> HashMap<&str, &Swatch> {
+        let mut wanted: HashSet<&str> = names.into_iter().collect();
         let mut found: HashMap<&str, &Swatch> = HashMap::new();
-        if names.is_empty() {
-            return found;
+        let mut swatches = self.swatches_iter();
+        while !wanted.is_empty()
+            && let Some(w) = swatches.next()
+        {
+            #[cfg(any(test, feature = "swatch-scans"))]
+            SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+            // Only the first swatch of a name is found by it.
+            if wanted.remove(w.name.as_str()) {
+                found.insert(w.name.as_str(), w);
+            }
         }
-        for w in self.swatches_iter().filter(|w| names.contains(&w.name)) {
-            found.entry(w.name.as_str()).or_insert(w);
-        }
-        if names.contains(REGISTRATION) {
-            let built_in: &Swatch = vectorcraft_color::swatch::registration();
-            found.entry(REGISTRATION).or_insert(built_in);
+        if wanted.contains(REGISTRATION) {
+            found.insert(REGISTRATION, vectorcraft_color::swatch::registration());
         }
         found
     }
@@ -799,22 +804,30 @@ mod tests {
     }
 
     /// Several names at once give what [`Document::swatch`] gives for each: the first swatch of a
-    /// name held twice, one in a color group, and the built-in Registration swatch.
+    /// name held twice, one in a color group, and the built-in Registration swatch. The swatches are
+    /// read once for all the names, and no further than the last one looked for.
     #[test]
     fn swatches_named_finds_what_swatch_finds() {
         let (mut d, _, _) = doc();
         let ink = |k: f32| Swatch { name: "Ink".into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let before_ink = d.swatches.len();
         d.swatches.extend([ink(0.2), ink(0.8)]);
-        let names = BTreeSet::from(["Ink", "Brand", REGISTRATION, "Nope"].map(String::from));
+        let names = ["Ink", "Brand", REGISTRATION, "Nope"];
         let before = swatch_scans();
-        let found = d.swatches_named(&names);
-        assert_eq!(swatch_scans() - before, 0);
+        let found = d.swatches_named(names);
+        assert_eq!(swatch_scans() - before, d.swatches_iter().count());
         assert_eq!(found.len(), 3);
         assert_eq!(found.get("Ink").copied(), Some(&ink(0.2)));
-        for name in &names {
-            assert_eq!(found.get(name.as_str()).copied(), d.swatch(name), "{name}");
+        for name in names {
+            assert_eq!(found.get(name).copied(), d.swatch(name), "{name}");
         }
-        assert!(!d.swatches_named(&BTreeSet::from(["Ink".to_string()])).contains_key(REGISTRATION));
+
+        let before = swatch_scans();
+        assert!(d.swatches_named([]).is_empty());
+        assert_eq!(swatch_scans() - before, 0);
+        let one = d.swatches_named(["Ink"]);
+        assert_eq!(swatch_scans() - before, before_ink + 1);
+        assert_eq!(one, HashMap::from([("Ink", &ink(0.2))]));
     }
 
     #[test]

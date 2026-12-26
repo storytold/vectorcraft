@@ -641,7 +641,8 @@ fn the_colors_a_pattern_brings_move_without_a_search_for_each() {
     let before = swatch_scans();
     run(&mut s, "swatch.library.add", json!({"library": id, "names": ["Tiles", "Inks"]}));
     let scans = swatch_scans() - before;
-    assert!(scans < 4 * INKS, "{scans} swatches compared");
+    // A few passes over the document's swatches, where a search for each color makes a hundred.
+    assert!(scans < 10 * INKS, "{scans} swatches compared");
     let d = doc(&s);
     let group = d.swatch_groups.iter().find(|g| g.name == "Inks").unwrap();
     assert_eq!(group.swatches.iter().map(|w| w.name.clone()).collect::<Vec<_>>(), names);

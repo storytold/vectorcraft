@@ -1609,7 +1609,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                         let mut out: HashMap<String, String> = HashMap::new();
                         let took = took.iter().filter(|(from, _)| !picked_names.contains(from.as_str()));
                         let named: Vec<&(String, String)> = colors.iter().chain(took).collect();
-                        let swatches = d.swatches_named(&named.iter().map(|(_, to)| to.clone()).collect());
+                        let swatches = d.swatches_named(named.iter().map(|(_, to)| to.as_str()));
                         for (from, to) in named {
                             let library = lib_by_name.get(from.as_str()).filter(|b| b.global || b.spot);
                             let fits = |x: &Swatch| (x.global || x.spot) && library.is_none_or(|b| x.paint == b.paint && same_kind(x, b));
