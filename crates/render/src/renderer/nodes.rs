@@ -1481,11 +1481,14 @@ impl Renderer {
     }
 
     /// Run `draw`, which draws `art`, the art of a symbol, for an instance
-    /// ([`Self::is_in_symbol_art`]).
+    /// ([`Self::is_in_symbol_art`]). An instance in it is charged also when it has the id of the one
+    /// that shows it.
     pub(crate) fn in_symbol_art(&mut self, art: &Arc<Node>, draw: impl FnOnce(&mut Self)) {
+        let stage_instance = self.fx_stage_instance.take();
         self.open_symbols.push(Arc::as_ptr(art) as usize);
         draw(self);
         self.open_symbols.pop();
+        self.fx_stage_instance = stage_instance;
     }
 
     /// [`Self::draw_node`] of `a` (drawn whatever its visibility and bounds), whose `Arc` stays the

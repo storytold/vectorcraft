@@ -472,6 +472,8 @@ impl Renderer {
                 plate.map(|p| p.generation),
                 f.coarser.to_bits(),
                 tile_side.filter(|_| crop_margin.is_some()),
+                // What the symbols in it charged depends on this.
+                reads.symbols && self.symbols_once.is_some(),
             ))
         });
         let interacting = f.opts.interacting;

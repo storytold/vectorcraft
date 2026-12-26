@@ -317,8 +317,12 @@ pub struct Renderer {
     /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
     /// all of them.
     fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
-    /// The symbol instance already charged to the frame while its Rasterize stage is drawn.
+    /// The symbol instance already charged to the frame, while its Rasterize stage or the group its
+    /// image is placed in is drawn. `None` inside its symbol's art.
     fx_stage_instance: Option<NodeId>,
+    /// While a symbol instance is drawn whose repeated draws charge the symbols nested in it once:
+    /// the length of `open_symbols` where it is drawn.
+    symbols_once: Option<usize>,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,

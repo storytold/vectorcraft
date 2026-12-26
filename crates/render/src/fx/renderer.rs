@@ -238,8 +238,9 @@ impl Renderer {
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
-        // The least stroke width in the silhouette follows the full-size frame's pixels.
-        let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
+        // The least stroke width in the silhouette follows the full-size frame's pixels, and what the
+        // symbols in it charged depends on whether the draws around them are charged once.
+        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), reads.symbols && self.symbols_once.is_some()));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
         let tile_side = self.tile_side;
@@ -1116,20 +1117,23 @@ impl Renderer {
             return;
         }
         let charged = matches!(a.kind, NodeKind::SymbolInstance { .. }) && self.fx_stage_instance == Some(a.id);
+        // Charge a symbol instance once for all the places its image is drawn in, and for all the
+        // shadows and glows around them. Without room for it, neither it nor they are drawn.
+        if !charged && !self.charge_fx_instance(f.symbols, a) {
+            return;
+        }
         // A path whose Transform effects after its Rasterize effect hold options that reach its
         // fills and strokes: its image moves with them as for any other path, and raster effects
-        // after those paint around the image. The member charges any symbol work still due. Check
-        // for room before painting effects around an instance that still needs to be charged.
+        // after those paint around the image.
         if !f.opts.outline
             && let Some((group, kept)) = self.placed_group_of(a, cache.then(|| a.clone()))
         {
-            if charged || self.fits_fx_instance(f.symbols, a) {
-                self.draw_placed_group(ctx, f, &group, kept);
+            let previous = self.fx_stage_instance;
+            if matches!(a.kind, NodeKind::SymbolInstance { .. }) {
+                self.fx_stage_instance = Some(a.id);
             }
-            return;
-        }
-        // Charge a symbol instance once for all the places its image is drawn in.
-        if !charged && !self.charge_fx_instance(f.symbols, a) {
+            self.draw_placed_group(ctx, f, &group, kept);
+            self.fx_stage_instance = previous;
             return;
         }
         if !f.opts.outline
@@ -1322,9 +1326,15 @@ impl Renderer {
                     kept: image.as_deref().filter(|_| rasterizes),
                     split: None,
                 };
+                let once = shows_symbol && self.charges_repeats_once(&rfx);
+                let mut start = None;
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
-                    r.draw_fx_art(c, fr, a, art);
+                    if once {
+                        r.charge_symbols_once(&mut start, |r| r.draw_fx_art(c, fr, a, art));
+                    } else {
+                        r.draw_fx_art(c, fr, a, art);
+                    }
                     r.fx_placed = None;
                 });
                 ctx.set_transform(Affine::IDENTITY);
@@ -1354,16 +1364,26 @@ impl Renderer {
         room
     }
 
-    /// [`Self::charge_fx_instance`] without charging the art: for an instance that a group draws, which
-    /// is charged when the group draws it.
-    fn fits_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
-        let Some(count) = fx_instance_objects(symbols, a) else { return true };
-        let mut used = self.symbol_nodes;
-        let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
-        if !room {
-            self.note_symbol_left_out();
-        }
-        room
+    /// Whether the draws of a symbol instance that the shadows and glows in `rfx` add charge the
+    /// symbols nested in it once ([`Self::charge_symbols_once`]). Not for an instance in the art of
+    /// another one that does: each level of nested symbols would double the draws that are not charged.
+    fn charges_repeats_once(&self, rfx: &[RasterFx]) -> bool {
+        // The art of an instance whose image is placed can be drawn in stages, all in the same symbols.
+        let outermost = self.symbols_once.is_none_or(|open| open == self.open_symbols.len());
+        outermost && rfx.iter().any(|fx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. }))
+    }
+
+    /// Run `draw`, one of several draws of the same art, from the symbol total that the first of them
+    /// started from, kept in `start`: they find the same room, and the frame is charged for the draw
+    /// that takes the most. Each draw is within the limit by itself. Draws culled to different areas,
+    /// as the one an offset shadow is cast by, can each hold a nested symbol that the others leave out.
+    fn charge_symbols_once(&mut self, start: &mut Option<u64>, draw: impl FnOnce(&mut Self)) {
+        let now = self.symbol_nodes;
+        self.symbol_nodes = *start.get_or_insert(now);
+        let outer = self.symbols_once.replace(self.open_symbols.len());
+        draw(self);
+        self.symbols_once = outer;
+        self.symbol_nodes = self.symbol_nodes.max(now);
     }
 
     /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
