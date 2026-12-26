@@ -240,7 +240,7 @@ private editing data. VectorCraft:
   or strokes of its own, in a clipping group, or in a group in it that has an opacity mask (the others are left out with a
   warning).
   Groups keep them when their members are paths, compound paths, type, images that aren't distorted, symbol instances, gradient meshes, blends, envelopes or such groups; a member keeps effects and a graphic style of its own
-  where it would keep them outside the group (an image with a Warp, for example), except an envelope of type, and a group in the group may have effects of its own, but no group in that one may. A group loses its effects, with a warning, around a graph, a repeat, a placed document, a blend with type in its key objects or an image with another effect, around some of the frames of a thread and not all, and around a fill or stroke with an effect of its own.
+  where it would keep them outside the group (an image with a Warp or a Drop Shadow, for example), except an envelope of type, and a group in the group may have effects of its own, but no group in that one may. A group loses its effects, with a warning, around a graph, a repeat, a placed document, a blend with type in its key objects or an image whose effects are left out outside a group too, around some of the frames of a thread and not all, and around a fill or stroke with an effect of its own.
   Type must be written as type, and instances, meshes, blends and envelopes live, so a group with type, a blend or an envelope loses its effects in an opacity mask's art, and a group with any of these, an image or a member with effects loses them in a graph, as a clipping group does. When the group's effects change its members' outlines, a member's strokes are plain lines, its fills are not pattern
   fills written as tiles or gradients that fit their object, no art in it is cut by a clipping object other than a path or compound path, its instances have no appearance changes (such as another fill on a part of a dynamic symbol), the art of their symbols is paths, compound paths and groups of them that follow the same rule, and it holds no type, image, mesh, blend, envelope or member with effects; a group with an instance and a clipping group then hold no member that needs an art style of its own (for a brush, several fills or strokes, a fill or stroke with an opacity or a blending mode of its own, or a link to a graphic style). Clipping groups clipped by a path or compound path keep them
   as groups do, and so do symbol instances
@@ -252,7 +252,14 @@ private editing data. VectorCraft:
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
   object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
-  above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. Other objects with
+  above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
+  only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
+  link, opacity mask, color and transparency: its drawn look is the image without them. A Gaussian Blur together with a
+  shadow or a glow, or listed before a Feather, is left out with the image's other effects, and so is a Gaussian Blur in
+  linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an ink with
+  transparent pixels, of one that the object limit has room for only without them, its opacity mask included, and of one
+  whose pixels don't fit twice within the 512 MB limit; where other images don't fit within that limit, or other art, a
+  symbol, a pattern or a brush doesn't fit within the object limit, all images are written without these effects. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group, symbol instance, gradient mesh, blend, envelope or type object linked to a graphic style names it when it has the style's
   appearance and the style is written; other links to graphic styles, those on a styled group's members and those of
