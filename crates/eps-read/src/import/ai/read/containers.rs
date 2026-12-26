@@ -4266,8 +4266,7 @@ fn take_deep_type(
 ) -> Option<Vec<Arc<Node>>> {
     let members = shape.children_mut().map(std::mem::take).unwrap_or_default();
     let has_paths = members.iter().any(|c| !is_type(c) && !holds_frames(c, linked));
-    let (types, mut rest): (Vec<Arc<Node>>, Vec<Arc<Node>>) =
-        members.into_iter().partition(|c| holds_frames(c, linked) || (has_paths && is_type(c)));
+    let (types, mut rest): (Vec<Arc<Node>>, Vec<Arc<Node>>) = members.into_iter().partition(|c| holds_frames(c, linked) || (has_paths && is_type(c)));
     let mut art = Vec::with_capacity(types.len());
     for n in types {
         if holds_frames(&n, linked) {
