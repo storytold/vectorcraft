@@ -3202,6 +3202,12 @@ thread_local! {
 /// Bake geometry before flattening raster effects, deferring type that needs its painted frame
 /// when `rasterizing` selects it for an image.
 pub fn bake_document_before_raster(doc: &Document, rasterizing: impl Fn(&Node) -> bool + 'static) -> Option<Document> {
+    before_raster(rasterizing, || bake_document(doc))
+}
+
+/// Run `bake`, which bakes art whose raster effects are flattened next, as
+/// [`bake_document_before_raster`] does a document.
+pub fn before_raster<T>(rasterizing: impl Fn(&Node) -> bool + 'static, bake: impl FnOnce() -> T) -> T {
     struct RestoreRasterizingType(Option<RasterizingType>);
     impl Drop for RestoreRasterizingType {
         fn drop(&mut self) {
@@ -3210,7 +3216,7 @@ pub fn bake_document_before_raster(doc: &Document, rasterizing: impl Fn(&Node) -
     }
 
     let _restore = RestoreRasterizingType(RASTERIZING_TYPE.with(|f| f.replace(Some(Box::new(rasterizing)))));
-    bake_document(doc)
+    bake()
 }
 
 /// [`bake_document`] for a `doc` whose layers hold objects taken out of the groups and layers around

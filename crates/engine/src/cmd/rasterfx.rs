@@ -1238,7 +1238,13 @@ fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Opt
     if !needs(art, report.which) {
         return None;
     }
-    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
+    let which = report.which;
+    let baked = if report.keeps_live {
+        None
+    } else {
+        // Type whose rows blend with its painted frame stays whole for its image, as in the layers.
+        effects::before_raster(move |n| imaged(n, which), || effects::bake_art_within(out, art, &mut report.repeaters_left))
+    };
     let Some(baked) = baked else { return walk(out, art, report) };
     Some(walk(out, &baked, report).unwrap_or(baked))
 }
