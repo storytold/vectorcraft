@@ -648,6 +648,12 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
 
+### Lists that count their rows
+
+Two changes that each add a row to `let changes: [(&str, Change); 33] = [ … ]` both write 34. Git merges them without a conflict, and the merged list has 35 rows and does not compile. The lint also fails on a hit of `counted-rows`, which reports a `let`, `const` or `static` in test code whose array type has a number as its length, when 8 or more rows of the list start on lines of their own. Let the compiler count the rows of a local: `let changes: [(&str, Change); _] = [ … ]`. A constant cannot have `_` there, so make it a slice: `const CHANGES: &[(&str, Change)] = &[ … ]`.
+
+The rule does not report a list of numbers and characters, such as a matrix or the bytes of a file, a length that is a constant, or a list whose length an assertion compares with the same number (`assert_eq!(CASES.len(), 12)`). When the number of rows is fixed for another reason, write `// test-lint: allow counted-rows <reason>` above the declaration. The rule does not read code that ships, where the same merge can happen.
+
 ### Searches repeated in a loop
 
 Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.

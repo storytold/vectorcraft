@@ -223,6 +223,8 @@
 //!   that does its work on another thread ([`thread_limit`]).
 //! - `private-guides`: a test of a tool that checks the guides its snapping keeps, and not what the tool
 //!   draws ([`private_guides`]).
+//! - `counted-rows`: a long list whose type counts its rows by hand, so two changes that each add a row
+//!   merge into a list that does not compile ([`counted_rows`]).
 //!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
@@ -264,6 +266,7 @@ mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod counted_rows;
 mod deep_stack;
 mod default_brush;
 mod default_swatch;
@@ -419,12 +422,13 @@ pub enum Rule {
     UnpaintedBounds,
     ThreadLimit,
     PrivateGuides,
+    CountedRows,
     NameScanInLoop,
     PairedSearch,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 65] = [
+    pub const ALL: &[Rule] = &[
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -488,6 +492,7 @@ impl Rule {
         Rule::UnpaintedBounds,
         Rule::ThreadLimit,
         Rule::PrivateGuides,
+        Rule::CountedRows,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -557,6 +562,7 @@ impl Rule {
             Rule::UnpaintedBounds => "unpainted-bounds",
             Rule::ThreadLimit => "thread-limit",
             Rule::PrivateGuides => "private-guides",
+            Rule::CountedRows => "counted-rows",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -707,6 +713,9 @@ impl Rule {
             Rule::PrivateGuides => {
                 "compare the labels and the lines that `overlays(&cx)` returns; it can take the place of `snap.guides()`, or stand next to it"
             }
+            Rule::CountedRows => {
+                "let the compiler count the rows, with `; _]` in the type of a local or a slice (`const ROWS: &[Row] = &[…]`): two changes that each add a row merge into a list that does not compile"
+            }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
@@ -717,7 +726,7 @@ impl Rule {
     }
 
     fn from_id(id: &str) -> Option<Rule> {
-        Rule::ALL.into_iter().find(|r| r.id() == id)
+        Rule::ALL.iter().copied().find(|r| r.id() == id)
     }
 }
 
@@ -1178,7 +1187,7 @@ fn report(hits: &[Hit], files: usize) -> String {
         *by_crate.entry(crate_of(&h.path)).or_default().entry(h.rule).or_default() += 1;
     }
     let mut out = format!("test-lint --all: {} hit(s) in {files} Rust file(s)\n\nby rule:\n", hits.len());
-    for rule in Rule::ALL {
+    for &rule in Rule::ALL {
         out += &format!("  {:<22} {}\n", rule.id(), hits.iter().filter(|h| h.rule == rule).count());
     }
     out += "\nby crate:\n";
@@ -3230,6 +3239,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unpainted_bounds::hits(&file));
     hits.extend(thread_limit::hits(&file, &ctx.threads));
     hits.extend(private_guides::hits(&file));
+    hits.extend(counted_rows::hits(&file));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
@@ -7355,8 +7365,9 @@ fn derived_locals(receiver: &str, body: &[u8]) -> Vec<(String, usize)> {
 }
 
 /// The length a `const` or `static` item of the file declares for a plain name
-/// (`const NAME: [T; N]`), taking the smallest length across all declarations of that name,
-/// or 0 when any declaration has an unknown or non-array type.
+/// (`const NAME: [T; N]`), or the length of the literal of `const NAME: &[T] = &[…]`, taking the
+/// smallest length across all declarations of that name, or 0 when any declaration has an unknown
+/// length or another type.
 fn item_len(receiver: &str, sizes: &Sizes) -> usize {
     let name = array_receiver(receiver);
     if !plain_local(name) {
@@ -7373,11 +7384,20 @@ fn item_len(receiver: &str, sizes: &Sizes) -> usize {
         }
         let colon = skip_ws(file, at + name.len());
         let ty = skip_ws(file, colon + 1);
-        if file.get(colon) != Some(&b':') || file.get(ty) != Some(&b'[') {
+        if file.get(colon) != Some(&b':') {
             return 0;
         }
-        let Some(close) = matching(file, ty) else { return 0 };
-        let count = repeat_count(&file[ty + 1..close], sizes).unwrap_or(0);
+        let count = match file.get(ty) {
+            Some(b'[') => {
+                let Some(close) = matching(file, ty) else { return 0 };
+                repeat_count(&file[ty + 1..close], sizes).unwrap_or(0)
+            }
+            Some(b'&') => {
+                let item = norm(&file[ty..statement_end(file, ty)]);
+                item.split_once("=&").map_or(0, |(_, value)| expr_len(value, sizes, ""))
+            }
+            _ => return 0,
+        };
         len = Some(len.map_or(count, |n: usize| n.min(count)));
     }
     len.unwrap_or(0)
@@ -7559,8 +7579,8 @@ fn open_at_end(body: &[u8], at: usize) -> bool {
 }
 
 /// For a `let` at `at` that binds `name` (allowing `mut`): the fewest items its array type
-/// annotation gives (which decides when there is one), else its initializer gives ([`expr_len`]),
-/// and where the statement ends. `None` for a binding of another name.
+/// annotation gives (which decides when there is one, unless its length is `_`), else its
+/// initializer gives ([`expr_len`]), and where the statement ends. `None` for a binding of another name.
 fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(usize, usize)> {
     let mut at = skip_ws(body, at + 3);
     if body[at..].starts_with(b"mut") && body.get(at + 3).is_some_and(u8::is_ascii_whitespace) {
@@ -7585,6 +7605,8 @@ fn array_binding(body: &[u8], at: usize, name: &[u8], sizes: &Sizes) -> Option<(
     if let Some(ty) = annotation.strip_prefix(':')
         && ty.starts_with('[')
         && matching(ty.as_bytes(), 0) == Some(ty.len() - 1)
+        // The compiler takes the length `_` from the initializer.
+        && !ty.ends_with(";_]")
     {
         return Some((repeat_count(&ty.as_bytes()[1..ty.len() - 1], sizes).unwrap_or(0), stop));
     }
@@ -16969,14 +16991,28 @@ mod tests {
             "const NAMES: [&str; 2] = [\"a\", \"b\"];\n",
             "static NAMES: [u8; N] = [0; N];\nconst N: usize = 4;\n",
             "pub(crate) static mut NAMES: [u8; 1] = [0];\n",
+            "const NAMES: &[&str] = &[\"a\"];\n",
+            "static NAMES: &'static [(&str, [u8; 2])] = &[\n    (\"a\", [0; 2]),\n];\n",
         ] {
             let src = format!("{decl}{test}");
             assert_eq!(hits(&src), [], "{decl}");
         }
-        for decl in ["const NAMES: [&str; 0] = [];\n", "const NAMES: &[&str] = &[\"a\"];\n", "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n", ""] {
+        for decl in [
+            "const NAMES: [&str; 0] = [];\n",
+            "const NAMES: &[&str] = &[];\n",
+            "const NAMES: &[&str] = names();\n",
+            "const NAMES: &[&str] = &OTHER;\n",
+            "fn my_const() {}\nlet NAMES: [u8; 2] = f();\n",
+            "",
+        ] {
             let src = format!("{decl}{test}");
             let line = src.lines().position(|l| l.contains("assert!")).map_or(0, |p| p + 1);
             assert_eq!(hits(&src), [(line, "all-unguarded")], "{decl}");
+        }
+        for (value, found) in [("[\"a\", \"b\"]", false), ("[]", true), ("names()", true)] {
+            let src = format!("#[test]\nfn t() {{\n    let names: [&str; _] = {value};\n    assert!(names.iter().all(|n| valid(n)));\n}}\n");
+            let want: &[(usize, &str)] = if found { &[(4, "all-unguarded")] } else { &[] };
+            assert_eq!(hits(&src), want, "{value}");
         }
         let shadowed = "const NAMES: [&str; 2] = [\"a\", \"b\"];\n#[test]\nfn t() {\n    let NAMES = items();\n    assert!(NAMES.iter().all(|n| valid(n)));\n}\n";
         assert_eq!(hits(shadowed), [(5, "all-unguarded")], "a local of the same name");
