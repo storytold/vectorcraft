@@ -25,6 +25,7 @@ mod dashalign;
 mod distort;
 mod dynamic_symbols;
 mod editcolors;
+mod effect_inks;
 mod effectedit;
 mod envelope;
 mod envelope_distort;

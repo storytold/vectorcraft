@@ -99,6 +99,25 @@ fn every_option_changes_the_output() {
     assert!(name.ends_with(".png") && r["text"].as_str().unwrap().contains(&format!("href=\"{name}\"")), "{r}");
 }
 
+/// The image that SVG export makes of a pixel effect in a CMYK document is a PNG with its own
+/// transparency: opaque in the middle of the art, clear beside it and fading at its edge.
+#[test]
+fn a_pixel_effect_of_a_cmyk_document_is_one_png() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+    let out = svg(&mut s, json!({}));
+    assert!(out.matches("data:image/png;base64,").count() == 1 && !out.contains("<mask"), "{out}");
+    let data = out.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap().0;
+    let png = vectorcraft_format::base64_decode(data).unwrap();
+    let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().to_rgba8();
+    let (width, height) = pixels.dimensions();
+    let alpha = |x: u32, y: u32| pixels.get_pixel(x, y).0[3];
+    assert_eq!((alpha(width / 2, height / 2), alpha(0, 0), alpha(width - 1, height - 1)), (255, 0, 0), "{width} × {height}");
+    assert!(pixels.pixels().any(|p| (64..=192).contains(&p.0[3])), "the edge fades");
+}
+
 #[test]
 fn junk_options_are_rejected() {
     let mut s = session(1);

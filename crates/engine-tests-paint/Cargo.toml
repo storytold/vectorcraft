@@ -48,6 +48,7 @@ craft-image-codecs = { workspace = true }
 craft-materialx = { workspace = true }
 craft-mesh = { workspace = true }
 craft-pathops = { workspace = true }
+flate2 = { workspace = true }
 image = { workspace = true }
 kurbo = { workspace = true }
 serde_json = { workspace = true }

@@ -12625,6 +12625,25 @@ A region whose composited colors do not change along the gradient becomes a flat
 An object that lies wholly under one opaque solid or gradient fill of the group does not divide the art over it. That
 fill must be 100% opaque, in Normal blend mode and without overprint, as must the groups around it that do not also
 hold the object. An object that only several fills together cover still divides them.
+With `preserveOverprints` (the default), art in a spot ink stays in that ink, as
+[the flattener options](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/transparency-flattener-options.html)
+describe: a region becomes a tint of the ink's swatch, and a gradient region gets stops in its tints. In a CMYK document,
+a region where one spot ink meets process inks is filled with a gradient of two equal stops, each with the tint and the
+process inks. PDF 1.3, PDF/X-1a, PDF/X-3 and EPS export and printing with a flattener preset also keep the spot inks of
+the image, on plates of their own, among them the spot plates of a placed DCS file that have a spot swatch of their
+ink's name. The rest is VectorCraft's own rule. Those files and jobs keep the spot inks when they
+discard overprints too, and with `overprints: "simulate"` the colors are process inks. The colors are also process inks,
+with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
+PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
+gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
+with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, and those with
+raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
+document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
+raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
+of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
+the image has a color profile of its own, is written with its opacity mask as its alpha (a mask that is not inverted and
+is a grayscale image on the same pixels), can't be read, holds more inks than a DeviceN color space, or takes more than
+2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
@@ -20929,7 +20948,12 @@ documents every field:
   note says that the device might separate the inks set not to print too. PDF output has no such request: it prints the
   composite page, with a note, and converts brush art as it does the other art. The images of an opacity mask keep their
   colors. A freeform or contour gradient set to overprint knocks out the process inks
-  below it, and the spot plates of a placed DCS file print in process colors, each with a warning. `print.preview` and `file.print` count one page a sheet.
+  below it, with a warning. The spot plates of an image, such as a placed DCS file, print in their own inks at Level 3
+  when the document has a spot swatch of the ink's name and at most 28 such plates in the image contain ink. Other spot
+  plates, and all of them at Level 2 or when the limit is exceeded, print in process colors. In-RIP output warns of
+  every spot plate it puts in process colors. A composite PostScript page and an EPS file follow the same rule in CMYK
+  and write every spot plate in process colors in RGB. In both color modes, composite PostScript and EPS warn only about
+  plates that have a spot swatch. `print.preview` and `file.print` count one page a sheet.
 - `output.inks[].convertToProcess` (default false) prints one spot ink as process inks: it gets no plate of its own,
   and its color prints on the Cyan, Magenta, Yellow and Black plates, while other spot inks keep their plates. The
   Print dialog's Document Ink Options list shows an icon before each spot ink's name, and a click on it switches that
@@ -21005,6 +21029,10 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning. An image
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
+
+PostScript separations (`output.mode: "separations"`) make the plate of each ink first and flatten each plate by itself,
+so see-through spot art stays on the plate of its ink. A preset with `preserveOverprints: false` drops the overprints of
+the art; `output.overprintBlack` still makes solid black overprint.
 
 PostScript separations apply brush overprint to symbol paints and colorized images in brush stamps. They warn when
 the symbol expansion limit leaves artwork out of an overprinting stamp. Print separations preserve source pixels

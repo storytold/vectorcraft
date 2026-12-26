@@ -569,6 +569,161 @@ fn image_doc(blob: ImageBlob, w: u32, h: u32) -> Document {
     d
 }
 
+/// The colorants and samples of each DeviceN image in `pdf`.
+fn device_n_images(pdf: &[u8]) -> Vec<(Vec<String>, Vec<u8>)> {
+    let mut found = vec![];
+    for o in Pdf::new(Arc::new(pdf.to_vec())).unwrap().objects() {
+        let Object::Stream(s) = o else { continue };
+        if s.dict().get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Image") {
+            continue;
+        }
+        let Some(space) = s.dict().get::<Array<'_>>(b"ColorSpace") else { continue };
+        let mut entries = space.flex_iter();
+        if entries.next::<Name<'_>>().is_some_and(|n| n.as_ref() == b"DeviceN") {
+            let names = entries.next::<Array<'_>>().unwrap().iter::<Name<'_>>().map(|n| n.as_str().to_string()).collect();
+            found.push((names, s.decoded().unwrap().into_owned()));
+        }
+    }
+    found
+}
+
+/// A composite PDF file writes an image with spot plates in the process inks and the spot inks it
+/// has. A plate without a spot swatch prints as its process equivalent. A PDF/A file, and one in
+/// RGB, have the image's composite colors, with a warning when a spot ink is lost.
+#[test]
+fn a_composite_pdf_keeps_the_spot_plates_of_an_image() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = |name: &str, cmyk: [f32; 4], data: [u8; 2]| InkPlate { name: name.into(), cmyk, data: data.to_vec() };
+    let plates = vec![
+        plate("Cyan", [0.0; 4], [255, 0]),
+        plate("Spot Orange", [0.0, 0.6, 1.0, 0.0], [128, 0]),
+        plate("Spot Gray", [0.0, 0.0, 0.0, 1.0], [0, 255]),
+    ];
+    let mut d = image_doc(ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap(), 2, 1);
+    // The DeviceN images, and whether a warning says that spot plates were left out.
+    let written = |d: &Document, settings: serde_json::Value| {
+        let out = export_with_report(d, &opts(settings)).unwrap();
+        let warns = out.warnings.iter().any(|w| w.starts_with("the spot plates of images are written in their composite colors"));
+        (device_n_images(&out.bytes), warns)
+    };
+    let without = [json!({"standard": "pdfA2b"}), json!({"output": {"conversion": "destination", "destination": SRGB}})];
+    for settings in std::iter::once(&json!({})).chain(&without) {
+        assert_eq!(written(&d, settings.clone()), (vec![], false), "no spot swatches: {settings}");
+    }
+    d.swatches.push(Swatch { name: "Spot Orange".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    let names = ["Cyan", "Black", "Spot Orange"].map(String::from).to_vec();
+    assert_eq!(written(&d, json!({})), (vec![(names, vec![255, 0, 128, 0, 255, 0])], false));
+    for settings in &without {
+        assert_eq!(written(&d, settings.clone()), (vec![], true), "{settings}");
+    }
+}
+
+/// An image with more inks than a DeviceN color space holds is written in its composite colors, with
+/// a warning.
+#[test]
+fn a_composite_pdf_warns_of_an_image_with_too_many_spot_plates() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    for (count, kept) in [(32, true), (33, false)] {
+        let name = |i: usize| format!("Ink {i}");
+        let plates = (0..count).map(|i| InkPlate { name: name(i), cmyk: [0.0, 0.6, 1.0, 0.0], data: vec![128, 0] }).collect();
+        let mut d = image_doc(ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap(), 2, 1);
+        let paint = Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0));
+        d.swatches.extend((0..count).map(|i| Swatch { name: name(i), paint: paint.clone(), global: true, spot: true }));
+        let out = export_with_report(&d, &opts(json!({}))).unwrap();
+        assert_eq!(device_n_images(&out.bytes).len(), usize::from(kept), "{count} spot plates");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("share a DeviceN color space")), !kept, "{count} spot plates: {:?}", out.warnings);
+    }
+}
+
+/// An image whose inks take more bytes together than an image may is written in its composite colors,
+/// with a warning. One at that limit keeps its spot plate.
+#[test]
+fn a_composite_pdf_warns_of_an_image_whose_spot_plates_are_too_large() {
+    use crate::images::TEST_MAX_COLOR_BYTES;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = |name: &str, cmyk: [f32; 4], data: [u8; 2]| InkPlate { name: name.into(), cmyk, data: data.to_vec() };
+    let plates = vec![plate("Cyan", [1.0, 0.0, 0.0, 0.0], [255, 0]), plate("Ink", [0.0, 0.6, 1.0, 0.0], [128, 0])];
+    let separated = Separated::new(2, 1, plates).unwrap();
+    let mut d = image_doc(ImageBlob::separated_tiff(&separated, None, &[]).unwrap(), 2, 1);
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    // Two pixels of two inks take four bytes.
+    for (bytes, space) in [(4, "DeviceN"), (3, "DeviceCMYK")] {
+        let old = TEST_MAX_COLOR_BYTES.replace(bytes);
+        let out = export_with_report(&d, &opts(json!({})));
+        TEST_MAX_COLOR_BYTES.set(old);
+        let out = out.unwrap();
+        let images: Vec<_> = written(&out.bytes).into_iter().map(|w| (w.space, w.width)).collect();
+        assert_eq!(images, [(space.to_string(), 2)], "{bytes} bytes");
+        let lost = space == "DeviceCMYK";
+        let warned = out.warnings.iter().any(|w| w.starts_with("the spot plates of an image") && w.contains("are too large"));
+        assert_eq!(warned, lost, "{bytes} bytes: {:?}", out.warnings);
+        if lost {
+            let back = import(&out.bytes).unwrap();
+            assert_eq!(blobs(&back)[0].cmyk().unwrap().data, separated.composite().data);
+        }
+    }
+}
+
+/// An image with a spot plate and an opacity mask of its own pixels is written in its composite
+/// colors, with a warning when the plate has ink; the same image without the mask keeps the plate.
+#[test]
+fn a_composite_pdf_warns_of_a_masked_image_with_a_spot_plate() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    for (data, inked) in [([128, 255], true), ([0, 0], false)] {
+        let cyan = InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![255, 0] };
+        let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: data.to_vec() };
+        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![cyan, ink]).unwrap(), None, &[]).unwrap();
+        let mut d = image_doc(blob, 2, 1);
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+        d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(2, 1, vec![255, 128]).unwrap())));
+        let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+        let image = children[0].kind.clone();
+        let mut art = image.clone();
+        let NodeKind::Image(im) = &mut art else { panic!("an image") };
+        im.key = "mask".into();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), art), true);
+        let n = Node::new(d.alloc_id(), image).with_mask(Some(Box::new(mask)));
+        d.insert(d.default_layer(), 1, n).unwrap();
+        let out = export_with_report(&d, &opts(json!({}))).unwrap();
+        let images = written(&out.bytes);
+        assert_eq!(images.iter().any(|w| w.space == "DeviceN" && !w.smask), inked, "the image without a mask: {images:?}");
+        assert!(images.iter().any(|w| w.space == "DeviceCMYK" && w.smask), "the masked image: {images:?}");
+        let warned = out.warnings.iter().any(|w| w.starts_with("the spot plates of an image written with its opacity mask"));
+        assert_eq!(warned, inked, "{:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_composite_pdf_warns_of_unreadable_image_plates_with_a_spot_swatch() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: vec![128, 0] };
+    let separated = Separated::new(2, 1, vec![plate]).unwrap();
+    let mut blob = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+    let bytes = Arc::make_mut(&mut blob.bytes);
+    // Follow the native-endian TIFF directories to the plate's single strip and damage its Deflate stream.
+    let u16_at = |b: &[u8], at: usize| u16::from_ne_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |b: &[u8], at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let composite = u32_at(bytes, 4);
+    let plate = u32_at(bytes, composite + 2 + 12 * u16_at(bytes, composite));
+    let strip = (0..u16_at(bytes, plate)).map(|i| plate + 2 + 12 * i).find(|&at| u16_at(bytes, at) == 273).unwrap();
+    let offset = u32_at(bytes, strip + 8);
+    bytes[offset..offset + 2].fill(0);
+    assert_eq!(blob.spot_plates(), [(String::from("Ink"), [0.0, 0.6, 1.0, 0.0])]);
+    assert!(blob.separated().is_none());
+    assert_eq!(blob.cmyk().unwrap().data, separated.composite().data);
+
+    let mut d = image_doc(blob, 2, 1);
+    let warns = |d: &Document| {
+        let out = export_with_report(d, &opts(json!({}))).unwrap();
+        out.warnings.iter().any(|w| {
+            w == "the spot plates of an image that can't be read, are too large or don't share a DeviceN color space are written in process colors"
+        })
+    };
+    assert!(!warns(&d));
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    assert!(warns(&d));
+}
+
 /// An image placed from a DCS file prints each of its plates on its own ink: a spot plate on its
 /// spot ink's plate, or as its process equivalent when spots print as process. Its composite, the
 /// CMYK samples every other reader sees, never prints on a separation.

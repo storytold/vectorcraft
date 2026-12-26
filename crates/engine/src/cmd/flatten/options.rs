@@ -18,8 +18,8 @@ use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::{Targets, target_roots};
 use super::{
-    BTreeSet, Color, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad,
-    effects, json, str_param,
+    BTreeSet, Color, ColorMode, Deserialize, Document, EngineError, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session,
+    Value, bad, effects, json, str_param,
 };
 use crate::cmd::switch_or;
 
@@ -121,6 +121,28 @@ pub struct FlattenOptions {
     /// writes over white count as transparency where other art is under them. Not a preset option.
     #[serde(skip)]
     pub over_white: Option<OverWhite>,
+    /// Rasterized areas of a CMYK document hold its ink amounts, opaque and clipped to the pixels
+    /// their art covers, unless [`Self::preserve_alpha`] is on: for print and EPS, which put them on
+    /// the plates. Not a preset option.
+    #[serde(skip)]
+    pub ink_images: bool,
+    /// The file holds no spot plates in its images (PostScript Level 2, or a PDF whose colors are
+    /// RGB), so rasterized areas are in process inks alone. Not a preset option.
+    #[serde(skip)]
+    pub process_images: bool,
+    /// The file's colors are RGB, which don't mix with a spot ink on its plates (a PDF whose colors
+    /// are converted to RGB), so areas that mix a spot ink with process inks are in process inks
+    /// alone. Not a preset option.
+    #[serde(skip)]
+    pub process_mixes: bool,
+    /// The output discards the overprints that [`Self::preserve_overprints`] would keep, which is
+    /// off then: art in spot inks stays in them all the same. Not a preset option.
+    #[serde(skip)]
+    pub discards_overprints: bool,
+    /// The output puts every spot ink on the process plates (Convert All Spot Colors to Process).
+    /// Not a preset option.
+    #[serde(skip)]
+    pub converts_spots: bool,
     /// The file writes a colorized image in its colorize paint (EPS), so a colorize paint by
     /// itself doesn't count as transparency. Not a preset option.
     #[serde(skip)]
@@ -152,6 +174,11 @@ pub struct FlattenOptions {
     /// differs. Off for exports. Not a preset option.
     #[serde(skip)]
     pub in_layers: bool,
+    /// The document is a plate of PostScript separations: every color is the gray of one ink's
+    /// coverage. Overprinting gradients and images that flatten leave the ink under them where they
+    /// have none, and flat colors stay grays. Not a preset option.
+    #[serde(skip)]
+    pub plate: bool,
 }
 
 impl Default for FlattenOptions {
@@ -200,12 +227,18 @@ impl FlattenOptions {
             preserve_overprints: true,
             no_transparency: None,
             over_white: None,
+            ink_images: false,
+            process_images: false,
+            process_mixes: false,
+            discards_overprints: false,
+            converts_spots: false,
             keeps_colorize: false,
             overprinting_colorize: HashMap::new(),
             converts_process: false,
             converted_spots: BTreeSet::new(),
             clip_layer_groups: vec![],
             in_layers: false,
+            plate: false,
         }
     }
 
@@ -398,6 +431,20 @@ impl FlattenOptions {
         self.no_transparency.is_some() && self.clip_complex_regions && !self.preserve_alpha
     }
 
+    /// Whether the images of rasterized areas of `d` are opaque and hold its ink amounts
+    /// ([`Self::ink_images`]). One that keeps its alpha can lie over other art, which the file's
+    /// writer warns of.
+    pub(super) fn makes_ink_images(&self, d: &Document) -> bool {
+        self.ink_images && d.color_mode == ColorMode::Cmyk && !self.preserve_alpha
+    }
+
+    /// Whether art in spot inks stays in them where it is composited: with Preserve Overprints,
+    /// whether or not the output discards those, but for one plate, which has a single ink, and for
+    /// output that converts every spot ink.
+    pub(super) fn keeps_spots(&self) -> bool {
+        (self.preserve_overprints || self.discards_overprints) && !self.converts_spots && !self.plate
+    }
+
     /// Whether a group that splits into `regions` atomic regions is rasterized whole.
     pub(crate) fn rasterize_all(&self, regions: usize) -> bool {
         self.balance <= 0.0 || (self.balance < 100.0 && regions as f64 > 10f64.powf(self.balance / 20.0))
@@ -518,6 +565,9 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // The objects that are not flattened keep their effects.
         if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(|n| can_hold_group_effects(d, n))) {
             rasterfx::note_group_effects(effects_left_out, &mut warnings);
+        }
+        if planned.mixes_spots(None) {
+            warnings.push(super::SPOTS_IN_PROCESS.into());
         }
         warnings
     };

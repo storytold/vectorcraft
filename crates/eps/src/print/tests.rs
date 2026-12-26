@@ -5,7 +5,8 @@ use craft_geom::{Affine, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch,
 };
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, StrokeGradientMode, TextObject};
+use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::{Appearance, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, StrokeGradientMode, TextObject};
 use vectorcraft_testkit::raster::{Image, render_region};
 
 use super::*;
@@ -519,6 +520,40 @@ fn copies_on_a_sheet_draw_the_art_and_marks_once_each() {
     let one = [kurbo::Vec2::ZERO];
     let single = text(&print(&[PrintPage { copies: &one, ..page(&d, Some(&mark)) }], &[0], &PrintJob::default()).unwrap());
     assert_eq!(single, text(&print(&[page(&d, Some(&mark))], &[0], &PrintJob::default()).unwrap()));
+}
+
+/// The sheets of one document share its prepared copy, which is dropped before the next document is
+/// prepared, and the pages keep the order of the job.
+#[test]
+fn documents_are_prepared_one_at_a_time() {
+    let [cyan, black, unprinted] = [doc(), doc(), doc()];
+    let wide = |d| PrintPage { size: (792.0, 612.0), ..page(d, None) };
+    let pages = [page(&cyan, None), page(&black, None), wide(&cyan), page(&unprinted, None), wide(&black)];
+    let order = [0, 1, 2, 4, 0];
+    let prepared = |first: usize| {
+        let mut d = doc();
+        let look = Appearance::basic(Paint::solid(Color::gray(if first == 0 { 0.25 } else { 0.75 })), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        d
+    };
+    let job = PrintJob::default();
+    let (mut firsts, mut last) = (vec![], std::sync::Weak::new());
+    let out = print_preparing(&pages, &order, &job, |first| {
+        assert!(last.upgrade().is_none(), "the document prepared before sheet {first} is still held");
+        firsts.push(first);
+        let d = prepared(first);
+        last = std::sync::Arc::downgrade(&d.layers[0]);
+        Ok(Some(d))
+    })
+    .unwrap();
+    assert_eq!(firsts, [0, 1]);
+    let [cyan, black] = [prepared(0), prepared(1)];
+    let whole = print(&[page(&cyan, None), page(&black, None), wide(&cyan), page(&unprinted, None), wide(&black)], &order, &job).unwrap();
+    assert_eq!(text(&out), text(&whole));
+    let failed = print_preparing(&pages, &order, &job, |_| Err("no room".into()));
+    assert_eq!(failed.err().as_deref(), Some("no room"));
 }
 
 #[test]
@@ -1472,39 +1507,99 @@ fn a_contour_gradient_between_two_spot_inks_on_an_in_rip_page_prints_them_over_e
     }
 }
 
+/// A document with the spot swatch Ink and a 2 × 1 pixel image of `plates`.
+fn placed(plates: Vec<InkPlate>) -> Document {
+    let mut d = over(None, &[]);
+    d.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
+    let im = ImageObject {
+        key: "dcs".into(),
+        width: 2,
+        height: 1,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    d
+}
+
+/// The color of an image's plates on a device without its spot ink is the image's composite: the
+/// inks print over one another. The stops of a gradient add up.
+#[test]
+fn the_process_colors_of_image_plates_print_over_one_another() {
+    let plate = |name: &str| InkPlate { name: name.into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![128, 128] };
+    let composite = |d: &Document| text(&print(&[page(d, None)], &[0], &PrintJob::default()).unwrap());
+    let ps = composite(&placed(vec![plate("Black"), plate("Ink")]));
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ] /DeviceCMYK {5 array astore"), "{ps}");
+    assert!(ps.contains(" 1 4 index 3 get 1 mul 1 exch sub mul 4 index 4 get 1 mul 1 exch sub mul 1 exch sub 5 -1 roll pop}]"), "{ps}");
+
+    let stop = |offset, color, swatch: Option<&str>| GradientStop { swatch: swatch.map(Into::into), ..GradientStop::new(offset, color) };
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let stops = vec![stop(0.0, Color::cmyk(0.0, 0.0, 0.0, 0.5), None), stop(1.0, black, Some("Ink"))];
+    let ps = composite(&over(Some(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))), &[]));
+    assert!(ps.contains(" 0 4 index 0 get 1 mul add 4 index 1 get 1 mul add 5 -1 roll pop}]"), "{ps}");
+}
+
+/// A composite page keeps the spot plates of an image that share a color space, and warns of spot
+/// swatches that lose theirs. A plate without a swatch has none to lose.
+#[test]
+fn a_composite_page_warns_of_image_plates_in_process_colors() {
+    let plate = |name: String| InkPlate { name, cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
+    let written = |d: &Document, level| {
+        let out = print(&[page(d, None)], &[0], &PrintJob { level, ..PrintJob::default() }).unwrap();
+        let kept = text(&out).lines().find(|line| line.contains("[/DeviceN [")).map_or(0, |line| line.matches(") cvn").count());
+        (kept, out.warnings.iter().any(|w| w.contains("spot plates of images print in process colors")))
+    };
+    for (count, blank, kept) in [(28, false, 28), (29, false, 0), (29, true, 28)] {
+        let name = |i: usize| format!("Ink {i}");
+        let mut plates: Vec<_> = (0..count).map(|i| plate(name(i))).collect();
+        if blank {
+            plates.last_mut().unwrap().data.fill(0);
+        }
+        let mut d = placed(plates);
+        let ink = d.swatch("Ink").unwrap().clone();
+        d.swatches.extend((0..count).map(|i| Swatch { name: name(i), ..ink.clone() }));
+        assert_eq!(written(&d, Level::Three), (kept, kept == 0), "{count} spot plates, blank last plate: {blank}");
+    }
+    let mut d = placed(vec![plate("Ink".into())]);
+    assert_eq!(written(&d, Level::Three), (1, false));
+    assert_eq!(written(&d, Level::Two), (0, true));
+    d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+    assert_eq!(written(&d, Level::Three), (0, true), "RGB output");
+    assert_eq!(written(&placed(vec![plate("Gold".into())]), Level::Three), (0, false), "no spot swatch");
+}
+
 #[test]
 fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
-    use vectorcraft_doc::separated::{InkPlate, Separated};
-    use vectorcraft_doc::{ImageBlob, ImageObject};
-
     let black = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64, 192] };
     let gold = InkPlate { name: "Gold".into(), cmyk: [0.0, 0.2, 1.0, 0.0], data: vec![0, 255] };
-    let placed = |plates: Vec<InkPlate>| {
-        let mut d = over(None, &[]);
-        d.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
-        let im = ImageObject {
-            key: "dcs".into(),
-            width: 2,
-            height: 1,
-            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        };
-        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
-        d.insert(d.default_layer(), 0, n).unwrap();
-        d
-    };
     let written = |plates: Vec<InkPlate>| {
         let out = in_rip(&placed(plates), serde_json::json!({}), Level::Three);
-        (cmyk_pixels(&out), out.warnings.iter().any(|w| w.contains("spot plates of placed DCS files")))
+        (cmyk_pixels(&out), out.warnings.iter().any(|w| w.contains("spot plates of images print in process colors")))
     };
     assert_eq!(written(vec![black.clone()]), (vec![[0, 0, 0, 64], [0, 0, 0, 192]], false));
-    // A spot plate prints in process colors over them, with a warning.
-    assert_eq!(written(vec![black.clone(), gold]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], true));
-    // One with a swatch prints in the color the document's conversion gives the swatch.
+    // A spot plate without a swatch prints in process colors over them, with a warning.
+    assert_eq!(written(vec![black.clone(), gold.clone()]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], true));
+    // One with a spot swatch keeps its own ink in Level 3 PostScript.
     let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
-    let mut d = placed(vec![black, ink]);
+    let mut d = placed(vec![black, gold, ink]);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Ink) cvn ]"), "{ps}");
+    assert!(ps.contains("VCdn0 setcolorspace"), "{ps}");
+    let samples = ps::inflate(&crate::tests::image_data(&ps), 1 << 28).unwrap();
+    assert_eq!(samples, [[0, 0, 0, 64, 0], [0, 51, 255, 192, 255]].concat());
+    assert!(out.warnings.iter().any(|w| w.contains("spot plates of images")), "Gold is in process colors: {:?}", out.warnings);
+    let two = in_rip(&d, serde_json::json!({}), Level::Two);
+    assert!(!text(&two).contains("/DeviceN") && two.warnings.iter().any(|w| w.contains("spot plates of images")), "{:?}", two.warnings);
+    // One with a process swatch prints in the color the document's conversion gives the swatch.
+    d = placed(vec![
+        InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64, 192] },
+        InkPlate { name: "Ink".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] },
+    ]);
+    d.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = false);
     let cyan = |n: &mut Node| n.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
     d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(cyan, None));
     let device = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
@@ -1555,6 +1650,29 @@ fn a_cmyk_image_on_an_in_rip_page_keeps_its_ink_amounts() {
     assert_eq!((pixels.len(), pixels[0].len()), (2, 4));
     // The image is converted through a table.
     assert!(pixels[0].iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{pixels:?} vs {fill:?}");
+}
+
+/// A page that no output device separates writes a CMYK image's ink amounts too, whatever the job
+/// says of separating CMYK images again. An RGB document's page writes it in RGB.
+#[test]
+fn a_cmyk_image_on_a_composite_page_keeps_its_ink_amounts() {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let samples = [[200, 30, 90, 40], [0, 0, 0, 255]];
+    let mut d = over(None, &[]);
+    d.images.insert("photo".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, samples.concat()).unwrap()).unwrap());
+    let xf = Affine::translate((10.0, 10.0)) * Affine::scale(10.0);
+    let im = ImageObject { key: "photo".into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    for separate_cmyk_images in [false, true] {
+        let out = print(&[page(&d, None)], &[0], &PrintJob { separate_cmyk_images, ..PrintJob::default() }).unwrap();
+        assert_eq!(cmyk_pixels(&out), samples, "separate again: {separate_cmyk_images}");
+    }
+    d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+    let ps = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
+    assert!(ps.contains("/DeviceRGB setcolorspace") && !ps.contains("/DeviceCMYK setcolorspace"), "{ps}");
 }
 
 #[test]

@@ -326,6 +326,12 @@ pub fn keeps_process_numbers(doc: &Document, set: &PdfSettings) -> bool {
     ColorOut::new(doc, set).is_ok_and(|o| (!o.tagged || o.device_cmyk()) && o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk && d.keep))
 }
 
+/// Whether `set` writes the images of `doc` with their spot plates: with process inks, so not when
+/// colors are converted to RGB, nor in a PDF/A file.
+pub fn keeps_spot_plates(doc: &Document, set: &PdfSettings) -> bool {
+    set.standard != Standard::PdfA2b && ColorOut::new(doc, set).is_ok_and(|o| o.dest.as_ref().is_none_or(|d| d.model == Model::Cmyk))
+}
+
 /// The colour profiles the settings checks ask about: the app's colour settings in effect and the
 /// profiles it knows by name.
 pub struct ActiveProfiles(Arc<Cms>);
@@ -1039,7 +1045,7 @@ impl CmykPixels {
 }
 
 /// Ink amounts separated again in the CMYK space of `cms`, from their appearance in it.
-fn separated_again(cms: &Cms, intent: Intent) -> CmykPixels {
+pub(crate) fn separated_again(cms: &Cms, intent: Intent) -> CmykPixels {
     let lut = CmykLut::build(|[c, m, y, k]| cms.lab_to_cmyk(cms.lab(&Color::Cmyk { c, m, y, k }), intent));
     CmykPixels { lut, cmyk: true }
 }
@@ -1074,9 +1080,9 @@ fn from_own_profile(
     }
 }
 
-/// The ink amounts that a separations job prints CMYK images in: those the images hold, converted
-/// from another CMYK profile that an image carries, and without Preserve CMYK Numbers separated
-/// again as a CMYK color is.
+/// The ink amounts that a separations job or a PostScript file writes CMYK images in: those the
+/// images hold, converted from another CMYK profile that an image carries, and without Preserve
+/// CMYK Numbers separated again as a CMYK color is.
 pub struct CmykImages {
     cms: Arc<Cms>,
     intent: Intent,

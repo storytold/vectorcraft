@@ -1779,7 +1779,7 @@ fn stroke_pieces_at(
     }
     let mut blend = stroke.blend;
     if let Some(plate) = plate {
-        if overprints && plate.is_postscript() {
+        if overprints && plate.replaces_ink() {
             for piece in &mut out {
                 mark_brush_overprints(piece);
             }
@@ -1796,6 +1796,13 @@ fn stroke_pieces_at(
         }
         for piece in &mut out {
             plate.convert(piece);
+        }
+        if overprints && plate.is_drawn() {
+            for piece in &mut out {
+                let mut art = Arc::new(piece.clone());
+                vectorcraft_doc::overprint::darken_uneven_overprints(&mut art, &doc.images, &|_| false);
+                *piece = Arc::unwrap_or_clone(art);
+            }
         }
     }
     (out, blend)

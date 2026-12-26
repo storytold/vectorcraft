@@ -95,7 +95,7 @@ pages describe it.
   become black in its image where one image on white could make it white, and that image's opacity
   and blending mode then apply to it. RGB is shown in every document because the image
   is made in RGB: in a CMYK document, PDF
-  export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
+  export keeps it in RGB or converts it to CMYK by the export's color
   conversion, and Expand Appearance embeds it in RGB. Grayscale and Bitmap images are stored as 8-bit gray PNGs,
   with an 8-bit alpha channel unless every pixel is opaque. OK sets the objects selected when the dialog opened in
   one undo step.
