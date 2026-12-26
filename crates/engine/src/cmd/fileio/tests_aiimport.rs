@@ -4233,6 +4233,30 @@ fn deleting_a_frames_type_in_its_carried_font_sets_the_thread_in_the_font_it_nam
     }
 }
 
+/// An edit of a frame without type in the carried font leaves the thread's type in that font, also the
+/// type that moves into the edited frame.
+#[test]
+fn an_edit_of_type_in_another_font_keeps_the_carried_font_of_the_thread() {
+    let (s, [a, b], parts) = session_with_carried_thread();
+    let mut before = (*s.doc().unwrap().doc).clone();
+    let NodeKind::Text(t) = &mut before.node_mut(a).unwrap().kind else { panic!("not text") };
+    let plain = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), ..t.runs[0].style.clone() };
+    t.runs = vec![vectorcraft_doc::TextRun::new("plain plain ", plain)];
+    t.file_fonts = None;
+    let mut doc = before.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs[0].text = "plain ".into();
+
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+
+    let held = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+    assert_eq!(held.concat(), format!("plain {}", parts[1]));
+    assert!(held[0].len() > "plain ".len(), "the next frame's text fills the room: {:?}", held[0]);
+    let keys: Vec<&str> = imported_frame(&doc, a).file_fonts_in_use().iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["carried"], "{:?}", held[0]);
+    assert_frame_in_carried_font(imported_frame(&doc, b));
+}
+
 /// Typing in a frame sets the thread in the font its runs name, or its substitute, as typing in one
 /// type object does. Moving a frame afterwards leaves it there.
 #[test]
@@ -4735,6 +4759,19 @@ fn an_unused_saved_subset_does_not_veto_an_edits_carried_font() {
     let empty = imported_frame(&resized, b);
     assert!(empty.plain_text().is_empty());
     assert_eq!(empty.file_fonts_in_use(), texts[1].file_fonts_in_use());
+}
+
+/// An empty first frame that names the story's font by another key leaves the story in it.
+#[test]
+fn an_empty_frames_other_key_for_the_same_font_leaves_the_story_in_it() {
+    let (mut doc, a, b) = thread_with_two_subsets("Hi", "", 400.0);
+    let same = doc.images["carried"].clone();
+    doc.images.insert("second-subset".into(), same);
+    let [last, first] = [a, b].map(|id| imported_frame(&doc, id));
+    assert_eq!(first.file_fonts_in_use()[0].key, "second-subset");
+
+    let (_, fonts) = load::fit_in_edited_fonts(&doc, &[first, last], |_| vec![]);
+    assert_eq!(fonts.len(), 1);
 }
 
 #[test]

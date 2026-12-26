@@ -581,8 +581,9 @@ pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Doc
 /// Reflow the threads of `doc` that an edit of `before` changed, as every edit and live preview
 /// ends. A story drawn in the fonts its file carries is measured in them and stays in them while its
 /// text is the file's, also the text of a frame the edit deleted. Once the text of a frame is edited
-/// or cleared, the thread flows as type in the font it names or its substitute, and each frame whose
-/// text changes draws in that; a frame that comes out with the text it had keeps its fonts. A story
+/// or cleared, the thread's type in the fonts of that frame flows in the fonts it names or their
+/// substitutes, and each frame whose text changes draws it in those; a frame that comes out with the
+/// text it had keeps its fonts, and so does type in the other fonts the file carries. A story
 /// restyled in characters its fonts lack flows in the substitute too ([`settle_measuring_fonts`]).
 /// Each frame whose text object is unchanged by reflow keeps its shared node. A document whose
 /// changed threads hold no such fonts takes [`crate::cmd::threads::reflow`] alone.
@@ -781,8 +782,8 @@ struct ThreadFrame {
 /// A thread's frames and the fonts its type is drawn in that the file carries.
 type ThreadFonts = (Vec<ThreadFrame>, Vec<ThreadFont>);
 
-/// The fonts `doc` carries that the type `texts` of a thread's frames is drawn in, each face once, in
-/// the frames' order.
+/// The fonts `doc` carries that the type `texts` of a thread's frames is drawn in, each reference once,
+/// in the frames' order. Two references can name the same face by different keys.
 fn thread_file_fonts(doc: &Document, texts: &[&TextObject]) -> Vec<ThreadFont> {
     let db = FontDb::global();
     let mut seen = HashSet::new();
@@ -790,7 +791,7 @@ fn thread_file_fonts(doc: &Document, texts: &[&TextObject]) -> Vec<ThreadFont> {
     for &t in texts {
         for reference in t.file_fonts_in_use() {
             let Some(face) = doc.images.get(&reference.key).and_then(|blob| db.keep_file_font(blob)) else { continue };
-            if seen.insert((reference.family.clone(), reference.style.clone(), face.id())) {
+            if seen.insert((&reference.family, &reference.style, &reference.key)) {
                 let available = db.overrides_file_font(&reference.family, &reference.style);
                 fonts.push(ThreadFont { reference: reference.clone(), face, available, measure: None });
             }
