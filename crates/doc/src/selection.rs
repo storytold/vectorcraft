@@ -587,6 +587,21 @@ impl Selection {
         }
         craft_geom::union_opt(doc.bounds_of(&self.whole(), visual), self.anchors_box(doc))
     }
+    /// The angle the selection's bounding box stands at in `doc` (counter-clockwise degrees): the
+    /// one the outermost selected objects share ([`Document::bbox_angle`]), so an object inside
+    /// another selected one adds none. 0 when their angles differ, and with direct-selected
+    /// anchors, whose box ([`Self::anchor_bounds`]) is square to the page.
+    pub fn box_angle(&self, doc: &Document) -> f64 {
+        // The first anchor found settles it. The bounds of the whole objects count only without one.
+        let mut anchors = self.anchors.iter().filter_map(|(id, set)| match &doc.node(*id)?.kind {
+            NodeKind::Path { path, .. } => set.iter().find_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)),
+            _ => None,
+        });
+        if anchors.next().is_some() || self.anchor_bounds(doc, false).is_some() {
+            return 0.0;
+        }
+        doc.bbox_angle(&crate::hit::outermost(doc, &self.objects))
+    }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
         self.anchors_box_in(doc, |_| Affine::IDENTITY)

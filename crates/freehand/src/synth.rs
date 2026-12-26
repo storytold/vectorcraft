@@ -1220,6 +1220,74 @@ pub(crate) fn blend(parent: u32, lists: [u32; 3], paths: Option<u16>, (steps, ra
     w.0
 }
 
+/// Four squares in a group, 10 pt wide and together 20 by 20 pt, in a perspective envelope. The
+/// left side of the envelope is 80 pt high and the right side 40 pt. A triangle is on top of it.
+/// The triangle and the layer are stored after the envelope.
+pub fn perspective_envelope(version: u8) -> Vec<u8> {
+    let squares = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]]
+        .map(|[x, y]| ("Path", path(0, 1, &[[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]])));
+    in_perspective(&squares, [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]], version)
+}
+
+/// `art`, whose record ids start at 3, as one group in a perspective envelope with `corners`, and
+/// a triangle on top of it, on a page of 200 by 100 pt.
+pub(crate) fn in_perspective(art: &[(&str, Vec<u8>)], corners: [[f64; 2]; 4], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let shown: Vec<u32> = art.iter().map(|(name, body)| push(&mut records, name, body.clone())).collect();
+    let children = push(&mut records, "MList", list(&shown));
+    let art = push(&mut records, "Group", group(children, 0));
+    let envelope = push(&mut records, "PerspectiveEnvelope", perspective(0, art, &corners, [0, 1, 2, 3]));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
+    let layer_list = push(&mut records, "MList", list(&[envelope, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A `Path` record of a square of 20 by 20 pt with its lower left corner at 5, 5.
+#[cfg(test)]
+pub(crate) fn perspective_test_square() -> Vec<u8> {
+    path(0, 1, &[[5.0, 5.0], [25.0, 5.0], [25.0, 25.0], [5.0, 25.0]])
+}
+
+/// A `PerspectiveEnvelope` record around the object `art`. Its outline has `nodes`, and `corners`
+/// are the numbers of the four that the corners of the art go to.
+pub(crate) fn perspective(parent: u32, art: u32, nodes: &[[f64; 2]], corners: [u32; 4]) -> Vec<u8> {
+    let count = u16::try_from(nodes.len()).unwrap_or(0);
+    let mut w = Buf(Vec::new());
+    w.u16(count);
+    w.id(0);
+    w.id(parent);
+    w.zeros(4);
+    w.u32(0xffff);
+    w.zeros(4);
+    w.u16(1);
+    w.u16(count);
+    w.id(art);
+    for corner in corners {
+        w.u32(corner);
+    }
+    w.zeros(3);
+    w.u16(count.saturating_add(1));
+    for _ in nodes {
+        w.fixed(1.0);
+    }
+    w.fixed(0.0);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.u32(0x5A5A_5A5A);
+    for [x, y] in nodes {
+        node(&mut w, *x, *y);
+    }
+    w.0
+}
+
 /// A compound path that names itself.
 pub fn cyclic_compound() -> Vec<u8> {
     let mut records: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1257,7 +1325,9 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("near-ids.fh".into(), far_ids(0, 10)),
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),
+        ("perspective-envelope.fh".into(), perspective_envelope(9)),
         ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("tile-fill.fh".into(), tile_fill(Tiling { scale: [0.5, 0.75], turn: 30.0, ..Tiling::default() }, 10)),
         ("contour-v10.fh".into(), contour_gradient(10)),
         ("arrow-lines.fh".into(), arrow_lines(5, &[[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]], 9)),
     ]);
@@ -1400,6 +1470,82 @@ pub fn content_fill() -> Vec<u8> {
         ("Block", block(14)),                                            // 18
     ];
     pack(&records, 18, 17)
+}
+
+/// The numbers of the tile fill in [`tile_fill`].
+#[derive(Debug, Clone, Copy)]
+pub struct Tiling {
+    /// The transform: scale across and up, then the move across and up.
+    pub matrix: [f64; 4],
+    /// The two numbers whose meaning is not known.
+    pub unknown: [u32; 2],
+    pub scale: [f64; 2],
+    pub offset: [f64; 2],
+    /// Degrees counterclockwise.
+    pub turn: f64,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self { matrix: [1.0, 1.0, 0.0, 0.0], unknown: [0; 2], scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 }
+    }
+}
+
+/// A 100 by 80 page covered by a rectangle with a tile fill, and a triangle stored after it. The
+/// tile is 10 wide and 20 high: a red square with sides of 4 in the lower left corner of an
+/// unpainted rectangle.
+pub fn tile_fill(tiling: Tiling, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let [across, up, x, y] = tiling.matrix;
+    let mut matrix = Buf(Vec::new());
+    if version <= 8 {
+        matrix.zeros(2);
+    } else {
+        matrix.u8(0x03);
+        matrix.u8(0x60);
+    }
+    for v in [across, 0.0, 0.0, up, x, y] {
+        matrix.fixed(v);
+    }
+    if version <= 8 {
+        matrix.zeros(26);
+    } else {
+        matrix.u8(0x04);
+        matrix.u8(0);
+    }
+    let mut fill = Buf(Vec::new());
+    fill.id(10);
+    fill.id(9);
+    for v in tiling.unknown {
+        fill.u32(v);
+    }
+    for v in [tiling.scale[0], tiling.scale[1], tiling.offset[0], tiling.offset[1], tiling.turn] {
+        fill.fixed(v);
+    }
+    let records: Vec<(&str, Vec<u8>)> = vec![
+        ("MName", mname("fill")),                                          // 1
+        ("MName", mname("pages")),                                         // 2
+        ("Color6", color6_at(65535, 0, 0, version)),                       // 3
+        ("BasicFill", basic_fill(3)),                                      // 4
+        ("ElemPropLst", elem_at(&[(1, 4)], version)),                      // 5
+        ("Rectangle", rectangle_at(5, [10.0, 20.0, 14.0, 24.0], version)), // 6
+        ("Rectangle", rectangle_at(0, [10.0, 20.0, 20.0, 40.0], version)), // 7
+        ("MList", list(&[6, 7])),                                          // 8
+        ("Group", group(8, 0)),                                            // 9
+        ("Xform", matrix.0),                                               // 10
+        ("TileFill", fill.0),                                              // 11
+        ("ElemPropLst", elem_at(&[(1, 11)], version)),                     // 12
+        ("Rectangle", rectangle_at(12, [0.0, 0.0, 100.0, 80.0], version)), // 13
+        ("Path", path(0, 1, &[[1.0, 2.0], [9.0, 2.0], [9.0, 8.0]])),       // 14
+        ("MList", list(&[13, 14])),                                        // 15
+        ("Layer", layer(15, 0)),                                           // 16
+        ("MList", list(&[16])),                                            // 17
+        ("VMpObj", page(0.0, 0.0, 100.0, 80.0)),                           // 18
+        ("MList", list(&[18])),                                            // 19
+        ("PropLst", prop_list(2, 19)),                                     // 20
+        ("Block", block_at(17, 0, version)),                               // 21
+    ];
+    pack_at(&records, 21, 20, version)
 }
 
 /// An AGD container around `stream` (raw for version 8, zlib otherwise) followed by `after`.

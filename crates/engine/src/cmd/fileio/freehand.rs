@@ -2,7 +2,7 @@
 //! placed images from `vectorcraft-freehand`, mapped to editable VectorCraft art. The file is
 //! never written back.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
@@ -11,20 +11,25 @@ use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowh
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
 use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, hash_bytes, see_through_placeholder};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
-use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, MAX_DEPTH, Node, NodeKind};
+use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, MAX_DEPTH, Node, NodeKind, PatternDef};
 use vectorcraft_freehand::{self as fh, Fill, Item, Path as FhPath, Rgba, Stroke};
 
 use super::load::{err, header_layout, is_raster_image, png_with_clip, raster_image_shared};
 use super::ppi::png_chunks;
 use super::{pcxread, psdread, pxrread, tgaread};
 use crate::Result;
-use crate::cmd::links::{kept_unread, readable_and_kept};
+use crate::cmd::links::{dropped_path_key, kept_unread, on_windows_drive, readable_and_kept};
 use crate::cmd::paint::colorizes_transparency;
+use crate::cmd::patterncmds::add_pattern;
 
 /// Bytes the images of one drawing may take together, decoded as RGBA. A small file can name
 /// many highly compressed images.
 const IMAGE_BYTES: u64 = 2 * vectorcraft_doc::MAX_RASTER_ALLOC;
+
+/// Patterns the tile fills of one drawing may make. Each painted shape looks its pattern up by name.
+const MAX_PATTERNS: usize = 10_000;
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let drawn = fh::read(bytes, fh::Limits::default()).map_err(|e| err(e.to_string()))?;
@@ -47,9 +52,25 @@ struct Builder {
     image_bytes: u64,
     /// What every linked image shows until its file is read, and the hash of it.
     placeholder: Option<(Arc<Vec<u8>>, String)>,
+    /// The patterns made so far by the address of their tile. Each entry holds its tile, so no other
+    /// tile can take the address.
+    patterns: HashMap<usize, Pattern>,
+    /// The most patterns nested in the art read since the last tile was started.
+    pattern_levels: u32,
+    /// Tiles whose art is read now. Each one has a place in [`MAX_PATTERNS`].
+    open_patterns: usize,
     /// Arrowheads by the address of their art, `None` for one that was left off. Each entry holds its
     /// art, so no other art can take the address.
     arrows: HashMap<usize, (Arc<fh::Arrowhead>, Option<Arrowhead>)>,
+}
+
+/// What a tile became.
+struct Pattern {
+    _tile: Arc<fh::Tile>,
+    /// `None` when the tile was left out.
+    name: Option<String>,
+    /// How many patterns are nested in it, itself included.
+    levels: u32,
 }
 
 /// A decoded image file, or why it was left out.
@@ -81,7 +102,18 @@ enum PictureColor {
 
 impl Builder {
     fn new(doc: Document) -> Self {
-        Self { doc, warnings: Vec::new(), layer: 0, images: HashMap::new(), image_bytes: IMAGE_BYTES, placeholder: None, arrows: HashMap::new() }
+        Self {
+            doc,
+            warnings: Vec::new(),
+            layer: 0,
+            images: HashMap::new(),
+            image_bytes: IMAGE_BYTES,
+            placeholder: None,
+            patterns: HashMap::new(),
+            pattern_levels: 0,
+            open_patterns: 0,
+            arrows: HashMap::new(),
+        }
     }
 
     fn warn(&mut self, w: &str) {
@@ -126,7 +158,11 @@ impl Builder {
             let empty = self.layer_node("Layer 1", Vec::new(), true, false);
             self.doc.layers.push(empty);
         }
-        if unblend_deep(&mut self.doc.layers, 1) {
+        let mut deep = unblend_deep(&mut self.doc.layers, 1);
+        for pattern in &mut self.doc.patterns {
+            deep |= unblend_deep(&mut pattern.art, 1);
+        }
+        if deep {
             self.warn("blends nested too deep were drawn without their steps");
         }
     }
@@ -152,9 +188,10 @@ impl Builder {
             }
             Item::ClipGroup { clip, children } => {
                 let art: Vec<_> = children.iter().filter_map(|k| self.item(k)).collect();
-                if art.is_empty() {
-                    // Nothing is left to clip. The shape opens as a plain path with its own paint.
-                    return Some(self.path_node(clip, false));
+                if !art.iter().any(|n| holds_art(n)) {
+                    // Nothing is left to clip. The shape opens as the path or compound path it is, with
+                    // its own paint.
+                    return Some(if clip.subpaths.len() > 1 { self.compound(clip) } else { self.path_node(clip, false) });
                 }
                 // A clipping path paints its fill under the art it clips and its stroke over it.
                 let mut nodes = vec![self.path_node(clip, true)];
@@ -191,7 +228,7 @@ impl Builder {
         }
         let bytes = match &image.file {
             fh::ImageFile::Stored(bytes) => bytes,
-            fh::ImageFile::Linked(file) => return self.linked_node(file, place, image.color),
+            fh::ImageFile::Linked(file) => return self.linked_node(file, place, image),
         };
         // Instances of one image file share the stored image, which is decoded once.
         let file = bytes.as_ptr() as usize;
@@ -238,7 +275,7 @@ impl Builder {
     /// An image linked to `file` that fills the unit square under `place`. It shows a placeholder, with
     /// the art under it visible, until [`crate::cmd::links::resolve`] reads the file, which keeps the
     /// image's corners.
-    fn linked_node(&mut self, file: &fh::LinkedFile, place: Affine, color: Option<Rgba>) -> std::result::Result<Arc<Node>, &'static str> {
+    fn linked_node(&mut self, file: &fh::LinkedFile, place: Affine, image: &fh::Image) -> std::result::Result<Arc<Node>, &'static str> {
         let (bytes, hash) = match &self.placeholder {
             Some(made) => made.clone(),
             None => {
@@ -248,20 +285,23 @@ impl Builder {
             }
         };
         // Keep only local paths that can name a file on a current system. Classic Mac OS paths fall back to the file name.
-        let path = file
-            .path
-            .as_deref()
-            .filter(|path| craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':'])
-            .unwrap_or(&file.name);
-        // Use the stored path so links to different files stay apart. A kept path gives the same key as `links::unread_preview_key`.
-        let stored_path = file.path.as_deref().unwrap_or(&file.name);
-        let key = format!("{hash}-{}", hash_bytes(stored_path.as_bytes()));
+        let kept = |path: &str| craft_docpath::is_local(path) && vectorcraft_doc::links::path_separators(path) != [':'];
+        let (path, key) = match file.path.as_deref() {
+            Some(path) if !kept(path) => (file.name.as_str(), dropped_path_key(&hash, path)),
+            // Placing the drawing replaces such a path on another system.
+            Some(path) if on_windows_drive(path) && !cfg!(windows) => (path, dropped_path_key(&hash, path)),
+            // The same key as `links::unread_preview_key`.
+            path => {
+                let path = path.unwrap_or(&file.name);
+                (path, format!("{hash}-{}", hash_bytes(path.as_bytes())))
+            }
+        };
         if !self.doc.images.contains_key(&key) {
             let blob = ImageBlob { mime: PROXY_MIME.into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() };
             self.doc.images.insert(key.clone(), blob);
         }
-        if color.is_some_and(not_black) {
-            self.warn("a linked image has a color in the drawing, which a black-and-white or gray image does not show");
+        if image.transparent || image.color.is_some_and(not_black) {
+            self.warn("a linked image has a color or see-through white in the drawing, which a black-and-white or gray image does not show");
         }
         let xf = place * Affine::scale(1.0 / f64::from(MISSING_SIDE));
         // The file is looked for beside the drawing too.
@@ -325,7 +365,7 @@ impl Builder {
         if gray
             && gray_source.is_none()
             && craft_image_codecs::has_unretained_source_data(&r.blob.bytes).is_ok_and(|more| !more)
-            && let Some(blob) = r.blob.map_gray(|[level, ..]| level)
+            && let Some(blob) = r.blob.rgba().and_then(|shown| r.blob.map_gray(shown, shown_level))
         {
             (r.width, r.height) = vectorcraft_doc::header_size(&blob.bytes).unwrap_or((r.width, r.height));
             (r.key, r.blob) = (blob.content_key(), blob);
@@ -400,7 +440,47 @@ impl Builder {
                 let geom = GradientGeom { start: centre, end: centre + Vec2::new(radius.max(0.0), 0.0), aspect: 1.0, focal: None };
                 Some((gradient(kind, stops, geom, 0.0), 1.0))
             }
+            Fill::Tile { tile, xf } => Some((Paint::Pattern { pattern: self.pattern(tile)?, xf: Affine::new(*xf) }, 1.0)),
         }
+    }
+
+    /// The name of the pattern with the art of `tile`, which every shape filled with it shares, or
+    /// `None` after a warning that says why the shape is left unfilled.
+    fn pattern(&mut self, tile: &Arc<fh::Tile>) -> Option<String> {
+        let key = Arc::as_ptr(tile) as usize;
+        if let Some(made) = self.patterns.get(&key) {
+            self.pattern_levels = self.pattern_levels.max(made.levels);
+            return made.name.clone();
+        }
+        // This is checked before the art is read, so that a tile without a pattern takes nothing from
+        // the images' allowance. A tile inside another one does not take the place of that one.
+        if self.doc.patterns.len() + self.open_patterns >= MAX_PATTERNS {
+            self.warn("tile fills past the safety limit were left unfilled");
+            return None;
+        }
+        let around = std::mem::replace(&mut self.pattern_levels, 0);
+        self.open_patterns += 1;
+        let art: Vec<_> = tile.items.iter().filter_map(|item| self.item(item)).collect();
+        self.open_patterns -= 1;
+        let levels = self.pattern_levels + 1;
+        self.pattern_levels = around.max(levels);
+        if levels > MAX_TILE_DEPTH {
+            self.warn("tile fills nested more than 4 deep show the innermost ones in one color");
+        }
+        let name = if art.iter().all(|n| draws_nothing(n)) {
+            self.warn("a tile fill whose art could not be read was left unfilled");
+            None
+        } else {
+            let name = format!("Pattern {}", self.doc.patterns.len() + 1);
+            let mut def = PatternDef::new(&name, art);
+            let [left, top, right, bottom] = tile.bounds;
+            def.tile = Rect::new(left, top, right, bottom);
+            add_pattern(&mut self.doc, def);
+            Some(name)
+        };
+        let made = Pattern { _tile: Arc::clone(tile), name: name.clone(), levels };
+        self.patterns.insert(key, made);
+        name
     }
 
     fn stroke(&mut self, stroke: &Stroke) -> Option<StrokeLayer> {
@@ -444,10 +524,11 @@ impl Builder {
             return None;
         }
         let first = text.runs.first()?;
-        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first));
+        let unresolved = &mut self.doc.unresolved_fonts;
+        let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first, unresolved));
         let [a, b, c, d] = text.axes;
         obj.xf = Affine::new([a, b, c, d, text.x, text.y]);
-        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
+        obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r, unresolved))).collect();
         if let Some(line) = &text.path {
             let line = FhPath { subpaths: vec![line.clone()], even_odd: false, fill: Fill::None, stroke: None };
             obj.kind = TextKind::OnPath { path: path_data(&line), start: 0.0, end: None };
@@ -489,6 +570,15 @@ fn levels(n: &Node) -> usize {
     1 + n.children().into_iter().flatten().map(|n| levels(n)).max().unwrap_or(0)
 }
 
+/// Whether `n` is anything but a group with nothing in it, or with only such groups. An image that
+/// was left out can leave one behind.
+fn holds_art(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().any(|n| holds_art(n)),
+        _ => true,
+    }
+}
+
 /// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
 /// size rounds the matrix, which moves an edge by less than this.
 const EDGE_ROUNDING: f64 = 1e-6;
@@ -502,6 +592,15 @@ fn in_drawing_area(place: Affine) -> bool {
 
 fn not_black(c: Rgba) -> bool {
     c.r > 0.0 || c.g > 0.0 || c.b > 0.0
+}
+
+/// Whether `n` is a path without paint, or a group or blend with nothing to draw in it.
+fn draws_nothing(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.is_empty(),
+        NodeKind::Group { children, .. } | NodeKind::Blend { children, .. } => children.iter().all(|n| draws_nothing(n)),
+        _ => false,
+    }
 }
 
 /// From a unit square of the picture as [`raster_image`] turns it (a photo's orientation tag) to
@@ -545,6 +644,13 @@ fn gif_first_frame(file: &[u8]) -> Option<(u32, u32)> {
     let descriptor = file.get(at..at + 9).filter(|d| d[0] == 0x2c)?;
     let side = |at: usize| u32::from(u16::from_le_bytes([descriptor[at], descriptor[at + 1]]));
     Some((side(5), side(7)))
+}
+
+/// The gray level of a shown pixel, its Rec. 709 luma as in [`ImageBlob::coverage`]. A color profile
+/// can tint the grays of a palette.
+fn shown_level(rgb: [u8; 3]) -> u8 {
+    let [r, g, b] = rgb.map(f32::from);
+    (0.2126 * r + 0.7152 * g + 0.0722 * b).round() as u8
 }
 
 /// Whether the picture's header says it is black-and-white or gray, or gives it a palette of grays.
@@ -624,13 +730,26 @@ fn tiff_color_map_is_gray(file: &[u8]) -> Option<bool> {
     Some(reds == greens && greens == blues)
 }
 
-fn style_of(run: &fh::TextRun) -> CharStyle {
+/// The family and style of the font a FreeHand file names `name`, in the style `requested`.
+pub(crate) fn freehand_font(name: &str, requested: &str) -> (String, String) {
+    let fonts = vectorcraft_text::FontDb::global();
+    fonts.by_postscript_name(name).unwrap_or_else(|| fonts.canonical(name, requested))
+}
+
+/// The style of `run`. While its font can't be looked up among the installed fonts, it keeps the
+/// name the file gives it, noted in `unresolved` ([`Document::unresolved_fonts`]).
+fn style_of(run: &fh::TextRun, unresolved: &mut BTreeSet<(String, String)>) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
-        let fonts = vectorcraft_text::FontDb::global();
         // FreeHand stores the family name for this face. Its upright style is Light.
         let requested_style = if run.font.eq_ignore_ascii_case("BookmanITC Lt BT") { "Light" } else { &style.font_style };
-        (style.font_family, style.font_style) = fonts.by_postscript_name(&run.font).unwrap_or_else(|| fonts.canonical(&run.font, requested_style));
+        (style.font_family, style.font_style) = if vectorcraft_text::FontDb::global().answers_without_installed() {
+            let name = (run.font.clone(), requested_style.to_string());
+            unresolved.insert(name.clone());
+            name
+        } else {
+            freehand_font(&run.font, requested_style)
+        };
     }
     if run.size.is_finite() && run.size > 0.0 {
         style.size = run.size;
@@ -703,6 +822,7 @@ fn path_data(path: &FhPath) -> PathData {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests_psdread;
     use super::*;
 
     #[test]
@@ -791,12 +911,14 @@ mod tests {
     }
 
     #[test]
-    fn a_color_given_to_a_linked_image_is_reported() {
-        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
-        for (color, warned) in [(None, 0), (Some(black), 0), (Some(Rgba { b: 1.0, ..black }), 1)] {
+    fn a_color_or_see_through_white_given_to_a_linked_image_is_reported() {
+        for (color, transparent, warned) in
+            [(None, false, 0), (Some(BLACK), false, 0), (Some(RED), false, 1), (None, true, 1), (Some(BLACK), true, 1), (Some(RED), true, 1)]
+        {
             let mut builder = Builder::new(Document::new(100.0, 80.0));
-            assert!(builder.image(&fh::Image { color, ..linked("logo.tif", None) }).is_some());
-            assert_eq!(builder.warnings.len(), warned, "{color:?}: {:?}", builder.warnings);
+            let node = builder.image(&fh::Image { color, transparent, ..linked("logo.tif", None) }).unwrap();
+            assert!(node.extras().colorize.is_none());
+            assert_eq!(builder.warnings.len(), warned, "{color:?}, transparent {transparent}: {:?}", builder.warnings);
         }
     }
 
@@ -886,10 +1008,14 @@ mod tests {
         path
     }
 
-    /// `node` is the path of [`framed`], with its paint, and clips when `clips` is set.
+    /// `node` is the path of [`framed`] with its paint: a clipping path when `clips` is set, else a
+    /// compound path.
     fn assert_framed(node: &Node, clips: bool) {
-        let NodeKind::Path { path, rule: FillRule::EvenOdd, clipping, .. } = &node.kind else { panic!("{:?}", node.kind) };
-        assert_eq!((path.subpaths.len(), *clipping), (2, clips));
+        match &node.kind {
+            NodeKind::Path { path, rule: FillRule::EvenOdd, clipping: true, .. } if clips => assert_eq!(path.subpaths.len(), 2),
+            NodeKind::Compound { children, rule: FillRule::EvenOdd } if !clips => assert_eq!(children.len(), 2),
+            other => panic!("clips {clips}: {other:?}"),
+        }
         let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance) };
         assert_eq!(fill.paint, Paint::solid(color(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })));
         assert_eq!((&stroke.paint, stroke.width), (&Paint::solid(color(Rgba { r: 0.0, g: 0.0, b: 1.0, a: 1.0 })), 2.0));
@@ -914,11 +1040,70 @@ mod tests {
         assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
     }
 
+    fn tiled(items: Vec<Item>) -> FhPath {
+        let tile = Arc::new(fh::Tile { items, bounds: [0.0, 0.0, 50.0, 50.0] });
+        FhPath { fill: Fill::Tile { tile, xf: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }, ..square(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) }
+    }
+
+    /// The pattern `node` is filled with.
+    fn pattern_of(node: &Node) -> Option<&str> {
+        match node.appearance.items.as_slice() {
+            [AppearanceItem::Fill(FillLayer { paint: Paint::Pattern { pattern, .. }, .. })] => Some(pattern),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn shapes_with_one_tile_share_its_pattern() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        let shape = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let other = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let nodes = [&shape, &shape.clone(), &other].map(|item| builder.item(item).unwrap());
+        assert_eq!(nodes.each_ref().map(|n| pattern_of(n)), [Some("Pattern 1"), Some("Pattern 1"), Some("Pattern 2")]);
+        assert_eq!(builder.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pattern 1", "Pattern 2"]);
+        assert!(builder.warnings.is_empty(), "{:?}", builder.warnings);
+    }
+
     #[test]
     fn a_shape_with_nothing_inside_it_opens_as_a_plain_shape_with_its_paint() {
+        let lost = || Item::Image(placed(b"not an image file"));
+        let empty = || Item::Group(Vec::new());
+        for children in [
+            vec![],
+            vec![empty()],
+            vec![lost()],
+            vec![lost(), empty()],
+            vec![Item::Group(vec![lost()])],
+            vec![Item::Group(vec![Item::Group(vec![lost()]), empty()])],
+        ] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            let node = builder.item(&Item::ClipGroup { clip: framed(), children }).unwrap();
+            assert_framed(&node, false);
+        }
+    }
+
+    #[test]
+    fn a_tile_past_the_pattern_limit_leaves_its_shape_unfilled_with_a_warning() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
         let mut builder = Builder::new(Document::new(100.0, 80.0));
-        let node = builder.item(&Item::ClipGroup { clip: framed(), children: Vec::new() }).unwrap();
-        assert_framed(&node, false);
+        builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); MAX_PATTERNS - 1];
+        let mut open = || builder.item(&Item::Path(tiled(vec![Item::Path(square(red))]))).unwrap();
+        assert_eq!(pattern_of(&open()), Some("Pattern 10000"));
+        assert!(open().appearance.items.is_empty(), "there is no room for another pattern");
+        assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
+    }
+
+    #[test]
+    fn a_tile_past_the_pattern_limit_does_not_store_its_images() {
+        let shape = Item::Path(tiled(vec![Item::Image(placed(&png([0, 0, 255])))]));
+        for (taken, stored) in [(MAX_PATTERNS - 1, 1), (MAX_PATTERNS, 0)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); taken];
+            assert_eq!(pattern_of(&builder.item(&shape).unwrap()).is_some(), stored == 1, "{taken}");
+            assert_eq!(builder.doc.images.len(), stored, "{taken}");
+            assert_eq!(builder.image_bytes == IMAGE_BYTES, stored == 0, "{taken}: only a drawn picture takes from the allowance");
+        }
     }
 
     #[test]
@@ -928,7 +1113,7 @@ mod tests {
         let stroke = Stroke { color: red, width: 0.0, dash: Vec::new(), start_arrow: None, end_arrow: None };
         let stroked = FhPath { stroke: Some(stroke), ..unpainted.clone() };
         let blend = Item::Blend { ends: Box::new([Item::Path(unpainted.clone()), Item::Path(unpainted.clone())]), steps: 2 };
-        for object in [Item::Path(unpainted), Item::Path(stroked), blend, Item::Group(Vec::new())] {
+        for object in [Item::Path(unpainted.clone()), Item::Path(stroked), blend, Item::Group(vec![Item::Path(unpainted)])] {
             let item = Item::ClipGroup { clip: square(red), children: vec![Item::Image(placed(b"not an image file")), object.clone()] };
             let mut builder = Builder::new(Document::new(100.0, 80.0));
             let node = builder.item(&item).unwrap();
@@ -943,9 +1128,51 @@ mod tests {
                     assert_eq!(strokes, usize::from(path.stroke.is_some()));
                 }
                 (Item::Blend { .. }, NodeKind::Blend { children, .. }) => assert_eq!(children.len(), 2, "{children:?}"),
-                (Item::Group(_), NodeKind::Group { children, clip: false }) => assert!(children.is_empty(), "{children:?}"),
+                (Item::Group(_), NodeKind::Group { children, clip: false }) => assert_eq!(children.len(), 1, "{children:?}"),
                 (object, kind) => panic!("unexpected node for {object:?}: {kind:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn the_last_pattern_goes_to_the_tile_on_the_shape_and_not_to_one_inside_it() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let inner = Item::Path(tiled(vec![Item::Path(square(red))]));
+        let outer = Item::Path(tiled(vec![Item::Path(square(red)), inner]));
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        builder.doc.patterns = vec![PatternDef::new("Taken", Vec::new()); MAX_PATTERNS - 1];
+        assert_eq!(pattern_of(&builder.item(&outer).unwrap()), Some("Pattern 10000"));
+        let [solid, inner] = builder.doc.patterns[MAX_PATTERNS - 1].art.as_slice() else { panic!("two squares") };
+        assert_eq!((solid.appearance.items.len(), inner.appearance.items.len()), (1, 0), "the inner tile had no room");
+        assert_eq!(builder.warnings, ["tile fills past the safety limit were left unfilled"]);
+    }
+
+    #[test]
+    fn a_shape_keeps_its_fill_each_time_a_tile_in_it_loses_its_image() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let inside = Item::Path(tiled(vec![Item::Image(placed(b"not an image file"))]));
+        let filled = Item::ClipGroup { clip: square(red), children: vec![inside] };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+        for turn in ["first", "second"] {
+            let node = builder.item(&filled).unwrap();
+            let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{turn}: {:?}", node.kind) };
+            let painted: Vec<_> = children.iter().map(|n| n.appearance.items.len()).collect();
+            assert_eq!(painted, [1, 0], "{turn}: the shape keeps its fill, and the one inside it is unfilled");
+        }
+        assert!(builder.doc.patterns.is_empty(), "{:?}", builder.doc.patterns);
+        assert!(builder.warnings.iter().any(|w| w == "a tile fill whose art could not be read was left unfilled"), "{:?}", builder.warnings);
+    }
+
+    #[test]
+    fn tiles_nested_deeper_than_they_are_drawn_give_a_warning() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let nested = |levels: u32| (0..levels).fold(Item::Path(square(red)), |art, _| Item::Path(tiled(vec![art])));
+        let limit = MAX_TILE_DEPTH;
+        for (levels, warnings) in [(limit, 0), (limit + 1, 1)] {
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            assert!(builder.item(&nested(levels)).is_some());
+            assert_eq!(builder.warnings.len(), warnings, "{levels}: {:?}", builder.warnings);
+            assert_eq!(builder.doc.patterns.len(), levels as usize, "{levels}");
         }
     }
 
@@ -981,6 +1208,26 @@ mod tests {
             assert_eq!(open(fits, inside), ([1, 2], false, false), "{inside}");
             // One level more has room for the compound paths, but not for the blend around them.
             assert_eq!(open(fits + 1, inside), ([0, 2], true, false), "{inside}");
+        }
+    }
+
+    #[test]
+    fn a_blend_too_deep_in_a_tile_leaves_its_objects_in_its_place() {
+        let red = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        fn blends(n: &Node) -> usize {
+            usize::from(matches!(n.kind, NodeKind::Blend { .. })) + n.children().into_iter().flatten().map(|n| blends(n)).sum::<usize>()
+        }
+        // The tile holds `above` groups in each other, then the blend, then its two paths.
+        for (above, kept) in [(MAX_DEPTH - 2, 1), (MAX_DEPTH - 1, 0)] {
+            let blend = Item::Blend { ends: Box::new([Item::Path(square(red)), Item::Path(square(red))]), steps: 3 };
+            let art = (0..above).fold(blend, |item, _| Item::Group(vec![item]));
+            let layer = fh::Layer { name: "art".into(), visible: true, locked: false, items: vec![Item::Path(tiled(vec![art]))] };
+            let mut builder = Builder::new(Document::new(100.0, 80.0));
+            builder.document(&fh::Document { pages: vec![], layers: vec![layer], warnings: vec![] });
+            let [pattern] = builder.doc.patterns.as_slice() else { panic!("{:?}", builder.doc.patterns) };
+            assert_eq!(pattern.art.iter().map(|n| blends(n)).sum::<usize>(), kept, "{above}");
+            let warned = builder.warnings.iter().any(|w| w == "blends nested too deep were drawn without their steps");
+            assert_eq!(warned, kept == 0, "{above}");
         }
     }
 
@@ -1276,6 +1523,10 @@ mod tests {
             file.extend([7, 8, 7, 8, 8, 7, 8, 7]);
             file
         };
+        let mut tagged_psd = psd(1, &[]);
+        let profile = tests_psdread::icc_resource(&tests_psdread::gray_profile(&[461]));
+        let size = u32::try_from(profile.len()).unwrap().to_be_bytes();
+        tagged_psd.splice(30..34, [size.as_slice(), &profile].concat());
         for (name, file, takes) in [
             ("gray png", &gray, true),
             ("gray palette", &gray_palette, true),
@@ -1284,6 +1535,7 @@ mod tests {
             ("gray color map", &tiff_with_map(&grays), true),
             ("color map", &tiff_with_map(&colors), false),
             ("gray psd", &psd(1, &[]), true),
+            ("gray psd with a profile", &tagged_psd, true),
             ("gray palette psd", &psd(2, &bytes(&grays)), true),
             ("color palette psd", &psd(2, &bytes(&colors)), false),
             ("gray targa", &gray_targa(), true),
@@ -1313,6 +1565,12 @@ mod tests {
                 assert!(corner.distance(Point::new(40.0, 40.0)) < 1e-9, "{case}: {corner:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_shown_gray_keeps_its_level_and_a_tint_gives_its_luma() {
+        assert!((0..=255).all(|level| shown_level([level; 3]) == level));
+        assert_eq!([[255, 0, 0], [0, 255, 0], [0, 0, 255]].map(shown_level), [54, 182, 18]);
     }
 
     /// A 4 by 2 pixel PNG with a palette of half see-through black and solid white.

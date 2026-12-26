@@ -218,6 +218,20 @@ impl ImageBlob {
         self
     }
 
+    /// This blob with the preview [`Self::with_proxy`] makes, made from `shown` in place of the one it
+    /// has: the width, the height and the pixels (straight RGBA in sRGB) the image shows with, such as a
+    /// CMYK image's inks through the profile chosen for them. Unchanged when the image is no larger than
+    /// a preview.
+    pub fn with_shown_proxy(mut self, (width, height, shown): (u32, u32, Vec<u8>)) -> Self {
+        if width.max(height) > PROXY_SIZE
+            && let Some(img) = image::RgbaImage::from_raw(width, height, shown)
+            && let Some(proxy) = proxy_of(&img.into())
+        {
+            self.proxy = Some(Arc::new(proxy));
+        }
+        self
+    }
+
     /// This blob after its pixels are decoded once, within [`crate::MAX_RASTER_ALLOC`], to check
     /// that they can be read; with `proxy`, it also gets the preview [`Self::with_proxy`] makes,
     /// made from that decode. `None` when the pixels can't be read, as with a file cut short that
@@ -749,6 +763,21 @@ mod tests {
         assert!(!big.is_proxy(), "the bytes are the full image");
         assert!(ImageBlob::new("image/png", png(40, 20)).with_proxy().proxy.is_none(), "small images keep their pixels");
         assert!(ImageBlob::new("image/png", vec![1, 2, 3]).with_proxy().proxy.is_none(), "undecodable");
+    }
+
+    /// A preview made from the pixels an image shows with has their colors, takes the place of the one
+    /// made from the file and is kept when the image is read again; an image no larger than a preview
+    /// gets none.
+    #[test]
+    fn a_preview_is_made_from_the_pixels_shown() {
+        let shown = |w: u32, h: u32| (w, h, [200u8, 20, 30, 255].repeat((w * h) as usize));
+        let big = ImageBlob::new("image/png", png(600, 300)).with_proxy().with_shown_proxy(shown(600, 300));
+        let checked = big.clone().checked_with_proxy(true).unwrap();
+        for blob in [&big, &checked] {
+            let p = image::load_from_memory(blob.proxy.as_ref().unwrap()).unwrap().to_rgba8();
+            assert_eq!((p.dimensions(), p.get_pixel(128, 64).0), ((256, 128), [200, 20, 30, 255]));
+        }
+        assert!(ImageBlob::new("image/png", png(256, 20)).with_shown_proxy(shown(256, 20)).proxy.is_none(), "small images keep their pixels");
     }
 
     /// A checked image's pixels are decoded once: the preview comes from that decode, and an image

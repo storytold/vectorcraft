@@ -542,6 +542,38 @@ pub(in crate::cmd) fn one_way_color_profile() -> Vec<u8> {
     table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
 }
 
+/// A gray profile whose light for a gray number is `curve`: the gamma in 256ths when it holds one
+/// value, else samples (0 to 65535) at even steps from black to white.
+pub(super) fn gray_profile(curve: &[u16]) -> Vec<u8> {
+    let mut icc = table_profile(b"mntrGRAYXYZ ", &[]);
+    let mut trc = [b"curv\0\0\0\0".as_slice(), &(curve.len() as u32).to_be_bytes()].concat();
+    trc.extend(curve.iter().flat_map(|v| v.to_be_bytes()));
+    trc.resize(trc.len().next_multiple_of(4), 0);
+    // A second tag before the data, which moves the white point 12 bytes on.
+    let (at, len) = (icc.len() as u32 + 12, trc.len() as u32);
+    icc[128..132].copy_from_slice(&2u32.to_be_bytes());
+    let white = u32::from_be_bytes(icc[136..140].try_into().unwrap()) + 12;
+    icc[136..140].copy_from_slice(&white.to_be_bytes());
+    icc.splice(144..144, [b"kTRC".as_slice(), &at.to_be_bytes(), &len.to_be_bytes()].concat());
+    icc.extend(trc);
+    let len = icc.len() as u32;
+    icc[..4].copy_from_slice(&len.to_be_bytes());
+    icc
+}
+
+/// A gray profile whose lookup table gives its lighter samples a red tint.
+pub(super) fn tinted_gray_profile() -> Vec<u8> {
+    let to_lab = lookup_table(1, 3, vec![0, 128, 128, 220, 188, 148]);
+    table_profile(b"scnrGRAYLab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
+/// Two gray profiles, each with the sRGB grays that 64 and 128 are in it: a gamma of 1.8, and the
+/// curve of a press whose dots grow, which reflects 0, 10, 30, 60 and 100 percent of the light at
+/// even steps from black to white.
+pub(super) fn gray_profiles() -> [(&'static str, Vec<u8>, [u8; 2]); 2] {
+    [("gamma 1.8", gray_profile(&[461]), [81, 146]), ("dot gain", gray_profile(&[0, 6554, 19661, 39321, 65535]), [89, 149])]
+}
+
 /// The image resource that embeds `icc`.
 pub(super) fn icc_resource(icc: &[u8]) -> Vec<u8> {
     resource(1039, b"", icc)
@@ -586,9 +618,165 @@ fn rgb_merged_images_carry_the_embedded_profile() {
     }
 }
 
+/// The merged image of a Grayscale file, PSD and PSB, 8 and 16 bits, with and without transparency,
+/// and of a Duotone one keeps the file's gray numbers and carries the gray profile the file embeds.
+#[test]
+fn gray_merged_images_carry_the_embedded_profile() {
+    let icc = gray_profile(&[461]);
+    let r = icc_resource(&icc);
+    let flat: [&[u8]; 1] = [&[90, 200]];
+    // Half transparent, 90 is stored on white as 90 × 128 / 255 + 127 = 172.
+    let clear: [&[u8]; 2] = [&[172, 200], &[128, 255]];
+    let files = [
+        ("PSD", psd(1, 1, (2, 1), 8, 1, &[], &r, &[], &raw(&flat)), 255),
+        ("PSB", psd(2, 1, (2, 1), 8, 1, &[], &r, &[], &raw(&flat)), 255),
+        ("16 bits", psd(1, 1, (2, 1), 16, 1, &[], &r, &[], &raw(&[&[90, 90, 200, 200]])), 255),
+        ("transparency", psd(1, 2, (2, 1), 8, 1, &[], &r, &layer_count(-1, false), &raw(&clear)), 128),
+        ("Duotone", psd(1, 1, (2, 1), 8, 8, &[7; 40], &r, &[], &raw(&flat)), 255),
+    ];
+    for (what, f, alpha) in files {
+        let blob = raster_image(&f).unwrap().blob;
+        let (stored, px) = tagged_png(&blob);
+        assert!(stored.as_ref() == Some(&icc), "{what}: carries the profile");
+        let [left, right] = [0, 1].map(|x| px.get_pixel(x, 0).0);
+        assert!(near(left, [90, 90, 90, alpha], 1), "{what}: keeps the numbers: {left:?}");
+        assert_eq!(right, [200, 200, 200, 255], "{what}: keeps the numbers");
+        // An opaque image has no alpha channel, so any color can colorize it.
+        assert_eq!(blob.gray_source().map(|gray| gray.alpha), Some(alpha < 255), "{what}");
+    }
+}
+
+/// The grays of a Grayscale file show as its profile says, for one with a gamma and one with a dot
+/// gain curve: opened, saved and opened again, placed, and linked, also after the linked file was
+/// saved with the other profile.
+#[test]
+fn a_gray_psd_shows_the_tones_of_its_profile() {
+    let file = |icc: &[u8]| {
+        let row = [[64u8; 4], [128; 4]].concat();
+        psd(1, 1, (8, 4), 8, 1, &[], &icc_resource(icc), &[], &raw(&[&row.repeat(4)]))
+    };
+    let shown = |s: &mut Session| {
+        let img = image::load_from_memory(&exported(s, json!({"format": "png"}))).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (8, 4));
+        [2, 6].map(|x| img.get_pixel(x, 2).0)
+    };
+    let check = |what: &str, got: [[u8; 4]; 2], want: [u8; 2]| {
+        for (got, v) in got.into_iter().zip(want) {
+            assert!(near(got, [v, v, v, 255], 1), "{what}: {got:?}, not {v}");
+        }
+    };
+    let dir = vectorcraft_testkit::TempDir::new("psd-gray");
+    for ((what, icc, want), (_, other, others)) in gray_profiles().into_iter().zip(gray_profiles().into_iter().rev()) {
+        let data = vectorcraft_format::base64_encode(&file(&icc));
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "gray.psd", "dataBase64": data})).unwrap();
+        check(&format!("{what}, opened"), shown(&mut s), want);
+        let saved = dir.join("gray.vectorcraft").to_string_lossy().into_owned();
+        s.execute("document.save", &json!({"path": saved})).unwrap();
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+        check(&format!("{what}, saved and opened"), shown(&mut s), want);
+        let new = || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 8, "height": 4})).unwrap();
+            s
+        };
+        let mut s = new();
+        s.execute("file.place", &json!({"name": "gray.psd", "dataBase64": data, "at": [4, 2]})).unwrap();
+        check(&format!("{what}, placed"), shown(&mut s), want);
+        let mut s = new();
+        let linked = format!("{what}.psd");
+        let path = write_file(&dir, &linked, &file(&icc));
+        let r = s.execute("file.place", &json!({"path": path, "at": [4, 2]})).unwrap();
+        assert_eq!(r["linked"], json!(true), "{r}");
+        check(&format!("{what}, linked"), shown(&mut s), want);
+        write_file(&dir, &linked, &file(&other));
+        s.execute("links.update", &json!({"ids": [r["ids"][0]]})).unwrap();
+        check(&format!("{what}, linked and updated"), shown(&mut s), others);
+    }
+}
+
+/// The linear colors of a 32-bit RGB file get sRGB's curve, and the image carries a profile of that
+/// curve and the primaries of the one the file embeds, here ProPhoto RGB, whose own gamma is 1.8,
+/// and Display P3. Those of a Grayscale file and of a file whose profile has sRGB's primaries come
+/// in as they do without one.
+#[test]
+fn thirty_two_bit_colors_keep_the_primaries_of_the_profile() {
+    use vectorcraft_color::cms::{self, IccProfile, Intent};
+    let resource_of = |name: &str| icc_resource(&cms::icc_bytes(name).unwrap());
+    let [half, quarter] = [0.5f32, 0.25].map(f32::to_be_bytes);
+    let rgb = |r: &[u8]| psd(1, 3, (1, 1), 32, 3, &[], r, &[], &raw(&[&half, &quarter, &quarter]));
+    let read = |f: &[u8]| {
+        let (stored, px) = tagged_png(&raster_image(f).unwrap().blob);
+        (stored.map(|icc| IccProfile::from_bytes(None, &icc).unwrap()), px.get_pixel(0, 0).0)
+    };
+    let shown = |p: &IccProfile, [r, g, b, a]: [u8; 4]| {
+        let [r, g, b] = p.to_srgb(&[r, g, b].map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+        let [r, g, b] = [r, g, b].map(|v| (v * 255.0).round() as u8);
+        [r, g, b, a]
+    };
+    // sRGB's curve gives 188 for a half and 137 for a quarter.
+    let plain = [188, 137, 137, 255];
+    let (none, px) = read(&rgb(&[]));
+    assert!(none.is_none() && px == plain, "{px:?}");
+    let (none, px) = read(&rgb(&resource_of(cms::SRGB)));
+    assert!(none.is_none() && px == plain, "sRGB's primaries: {px:?}");
+    let (p3, px) = read(&rgb(&resource_of(cms::DISPLAY_P3)));
+    assert_eq!(px, plain, "Display P3: the numbers");
+    // In sRGB's primaries, the linear color is (0.556, 0.240, 0.245).
+    let got = shown(&p3.expect("a profile"), px);
+    assert!(near(got, [197, 134, 136, 255], 1), "{got:?}");
+    let (wide, px) = read(&rgb(&resource_of(cms::PROPHOTO_RGB)));
+    assert_eq!(px, plain, "ProPhoto RGB: the numbers");
+    let gray = shown(&wide.expect("a profile"), [188, 188, 188, 255]);
+    assert!(near(gray, [188, 188, 188, 255], 1), "sRGB's curve, not a gamma of 1.8: {gray:?}");
+
+    // The profile keeps the swapped colorants and uses a perceptual lookup table in place of the tone curves.
+    let mut icc = swapped_rgb_profile();
+    let lut = lookup_table(3, 3, vec![0; 24]);
+    let count = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let mut tags = Vec::new();
+    for tag in icc[132..132 + count * 12].as_chunks::<12>().0 {
+        if !matches!(&tag[..4], b"rTRC" | b"gTRC" | b"bTRC") {
+            tags.extend_from_slice(tag);
+        }
+    }
+    tags.extend_from_slice(b"A2B0");
+    tags.extend((icc.len() as u32).to_be_bytes());
+    tags.extend((lut.len() as u32).to_be_bytes());
+    icc[128..132].copy_from_slice(&((tags.len() / 12) as u32).to_be_bytes());
+    icc[132..132 + tags.len()].copy_from_slice(&tags);
+    icc.extend(lut);
+    let len = icc.len() as u32;
+    icc[..4].copy_from_slice(&len.to_be_bytes());
+    let original = IccProfile::from_bytes(None, &icc).unwrap();
+    assert!(original.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_none(), "the perceptual table cannot serve the relative intent");
+    let (rebuilt, px) = read(&rgb(&icc_resource(&icc)));
+    assert_eq!(px, plain, "the encoded samples");
+    let got = shown(&rebuilt.expect("a profile rebuilt from the colorants"), px);
+    assert!(near(got, [137, 188, 137, 255], 1), "the swapped primaries: {got:?}");
+
+    let gray = |r: &[u8]| raster_image(&psd(1, 1, (1, 1), 32, 1, &[], r, &[], &raw(&[&half]))).unwrap().blob;
+    assert!(gray(&icc_resource(&gray_profile(&[461]))).bytes == gray(&[]).bytes, "linear grays");
+}
+
+/// A gray profile that is cut short, or one of another color space, is left out of a Grayscale file,
+/// whose grays come in as sRGB ones.
+#[test]
+fn unusable_profiles_leave_gray_images_untagged() {
+    let icc = gray_profile(&[461]);
+    let make = |r: &[u8]| psd(1, 1, (1, 1), 8, 1, &[], r, &[], &raw(&[&[90]]));
+    let plain = raster_image(&make(&[])).unwrap().blob;
+    assert!(raster_image(&make(&icc_resource(&icc))).unwrap().blob.bytes != plain.bytes, "the profile is used");
+    for (what, bad) in [("cut short", icc[..icc.len() - 1].to_vec()), ("RGB", swapped_rgb_profile()), ("CMYK", black_ink_only_profile())] {
+        let blob = raster_image(&make(&icc_resource(&bad))).unwrap().blob;
+        assert!(blob.bytes == plain.bytes, "{what}: the image without a profile");
+    }
+}
+
 /// A profile that is cut short, of another class or color space, without its signature or too large
-/// is left out, as are a grayscale file's RGB profile and the profile of a 32-bit file: the image
-/// comes in as it does without a profile.
+/// is left out, as are a grayscale file's RGB profile and, in a 32-bit file, one that has its colors
+/// in a table alone: the image comes in as it does without a profile.
 #[test]
 fn unusable_profiles_leave_the_merged_image_untagged() {
     let icc = swapped_rgb_profile();
@@ -624,9 +812,9 @@ fn unusable_profiles_leave_the_merged_image_untagged() {
         assert!(blob.bytes == plain.bytes, "{what}: the image without a profile");
     }
     let half = 0.5f32.to_be_bytes();
-    for (what, make) in [
-        ("grayscale", &(|r: &[u8]| psd(1, 1, (1, 1), 8, 1, &[], r, &[], &raw(&[&[90]]))) as &dyn Fn(&[u8]) -> Vec<u8>),
-        ("32 bits", &|r: &[u8]| psd(1, 3, (1, 1), 32, 3, &[], r, &[], &raw(&[&half, &half, &half]))),
+    for (what, icc, make) in [
+        ("grayscale", icc, &(|r: &[u8]| psd(1, 1, (1, 1), 8, 1, &[], r, &[], &raw(&[&[90]]))) as &dyn Fn(&[u8]) -> Vec<u8>),
+        ("32 bits", one_way_rgb_profile(), &|r: &[u8]| psd(1, 3, (1, 1), 32, 3, &[], r, &[], &raw(&[&half, &half, &half]))),
     ] {
         let [tagged, plain] = [icc_resource(&icc), vec![]].map(|r| raster_image(&make(&r)).unwrap().blob);
         assert!(tagged.bytes == plain.bytes, "{what}: the image without a profile");
@@ -655,6 +843,16 @@ fn a_tagged_psd_exports_its_own_colors_and_saves_its_profile() {
     assert_eq!(blobs[0].1.get_pixel(2, 2).0, [200, 40, 90, 255]);
     let after = shown(&mut s);
     assert!(near(after, [40, 200, 90, 255], 1), "{after:?}");
+}
+
+#[test]
+fn a_cmyk_file_with_tagged_transparency_is_not_read_as_opaque_inks() {
+    let planes: [&[u8]; 5] = [&[255], &[255], &[255], &[255], &[128]];
+    let file = |layers: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &[], layers, &raw(&planes));
+    let read = |f: &[u8]| super::psdread::decode_cmyk(f, 1 << 30).unwrap();
+    assert!(read(&file(&tagged_layers(1, &[(b"8BIM", b"Mt32", &[])], false))).is_none());
+    // The fifth channel of a file without the tag is a saved selection.
+    assert!(read(&file(&tagged_layers(1, &[], false))).is_some());
 }
 
 /// The merged image of a CMYK file with transparency converts its inks through the CMYK profile the

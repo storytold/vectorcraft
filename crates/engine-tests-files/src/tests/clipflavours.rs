@@ -654,11 +654,11 @@ fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
     let mut s = session();
     copy_red_square(&mut s);
     let mimes = |s: &Session| s.clipboard_flavour_types();
-    assert!(!mimes(&s).contains(&EMF), "off by default");
+    assert!(!mimes(&s).contains(&EMF) && !mimes(&s).contains(&AICB), "off by default");
     s.clipboard_metafile = true;
     run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
-    assert_eq!(mimes(&s), [SVG, PDF, EMF, PNG, TEXT]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([SVG, PDF, EMF, PNG, TEXT]));
+    assert_eq!(mimes(&s), [SVG, PDF, AICB, EMF, PNG, TEXT]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([SVG, PDF, AICB, EMF, PNG, TEXT]));
     let emf = s.clipboard_flavours().into_iter().find(|f| f.mime == EMF).expect("an EMF");
     let r = run(&mut s, "clipboard.importEmf", json!({"dataBase64": vectorcraft_format::base64_encode(&emf.data), "center": [200, 150]}));
     assert_eq!(r["count"], 1);
@@ -684,7 +684,7 @@ fn a_metafile_that_changes_the_look_is_offered_after_the_png() {
     let mut s = session();
     s.clipboard_metafile = true;
     copy_red_square(&mut s);
-    for (opacity, order) in [(50, [SVG, PDF, PNG, EMF, TEXT]), (100, [SVG, PDF, EMF, PNG, TEXT])] {
+    for (opacity, order) in [(50, vec![SVG, PDF, PNG, EMF, TEXT]), (100, vec![SVG, PDF, AICB, EMF, PNG, TEXT])] {
         run(&mut s, "transparency.set", json!({"opacity": opacity}));
         run(&mut s, "edit.copy", json!({}));
         assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(order), "{opacity}%");
@@ -705,6 +705,154 @@ fn the_metafile_moves_to_right_after_the_png_only_from_before_it() {
         let mut order = types.clone();
         put_metafile_after_picture(&mut order, |mime| mime);
         assert_eq!(order, moved, "{types:?}");
+    }
+}
+
+/// Original synthetic art: a stroked open cubic and a filled ring, grouped away from
+/// the origin. Read just the ASCII payload, without any native document alongside it.
+#[test]
+fn ai3_clipboard_keeps_path_geometry_paint_and_grouping_at_one_to_one() {
+    use craft_geom::{BezPath, FillRule, PathData, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut curve = BezPath::new();
+    curve.move_to((-80.0, 40.0));
+    curve.curve_to((-60.0, 5.0), (-20.0, 70.0), (-8.0, 30.0));
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let line = Node::path(NodeId(1), PathData::from_bezpath(&curve), Appearance::basic(Paint::None, blue.clone(), 2.5));
+    let outer = Node::path(NodeId(2), shapes::rectangle(Rect::new(10.0, 20.0, 50.0, 60.0)), Appearance::default());
+    let inner = Node::path(NodeId(3), shapes::ellipse(Rect::new(20.0, 30.0, 40.0, 50.0)), Appearance::default());
+    let mut ring = Node::new(NodeId(4), NodeKind::Compound { children: vec![outer.into(), inner.into()], rule: FillRule::EvenOdd });
+    let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    ring.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    let mut s = session();
+    s.clipboard_metafile = true;
+    s.clipboard.nodes = vec![Node::group(NodeId(5), vec![line.into(), ring.into()])];
+    let data = s.clipboard.flavour_data(AICB, || None).data.unwrap();
+    assert!(data.is_ascii() && data.starts_with(b"%!PS-") && data.ends_with(b"%%EOF\n"));
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    let group = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::Group { children, clip: false } = &group.kind else { panic!("missing group") };
+    assert_eq!(children.len(), 2);
+    let line = &children[0];
+    assert_eq!(line.appearance.stroke_paint().color(), blue.color());
+    assert!((line.appearance.stroke().unwrap().width - 2.5).abs() < 0.001);
+    let curve = &line.path_data().unwrap().subpaths[0];
+    assert!(!curve.closed && curve.anchors.len() == 2);
+    let (a, b) = (&curve.anchors[0], &curve.anchors[1]);
+    assert!((b.p.x - a.p.x - 72.0).abs() < 0.001 && (b.p.y - a.p.y + 10.0).abs() < 0.001);
+    assert!((a.h_out.y - a.p.y + 35.0).abs() < 0.001 && (b.h_in.y - b.p.y - 40.0).abs() < 0.001);
+    let ring = &children[1];
+    assert_eq!(ring.appearance.fill_paint().color(), red.color());
+    let NodeKind::Compound { children, rule: FillRule::EvenOdd } = &ring.kind else { panic!("missing ring") };
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|n| n.path_data().unwrap().subpaths[0].closed));
+    assert!((ring.geometric_bounds().unwrap().x0 - b.p.x - 18.0).abs() < 0.001);
+}
+
+#[test]
+fn ai3_clipboard_keeps_a_horizontal_path_even_without_a_painted_area() {
+    use craft_geom::{BezPath, PathData};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut line = BezPath::new();
+    line.move_to((-72.0, 3.0));
+    line.line_to((0.0, 3.0));
+    let mut s = session();
+    s.clipboard_metafile = true;
+    s.clipboard.nodes = vec![Node::path(NodeId(1), PathData::from_bezpath(&line), Appearance::default())];
+    assert!(s.clipboard_flavour_types().contains(&AICB));
+    let data = s.clipboard.flavour_data(AICB, || None).data.unwrap();
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    let path = doc.layers[0].children().unwrap()[0].path_data().unwrap();
+    let sp = &path.subpaths[0];
+    assert!(!sp.closed && sp.anchors.len() == 2);
+    assert!((sp.anchors[1].p.x - sp.anchors[0].p.x - 72.0).abs() < 0.001);
+}
+
+#[test]
+fn ai3_clipboard_omits_the_whole_format_for_mixed_or_transparent_art() {
+    let mut s = session();
+    s.clipboard_metafile = true;
+    copy_red_square(&mut s);
+    assert!(s.clipboard_flavour_types().contains(&AICB));
+    let square = s.clipboard.nodes[0].clone();
+    copy_text(&mut s, &["Type"]);
+    s.clipboard.nodes.push(square.clone());
+    assert!(!s.clipboard_flavour_types().contains(&AICB));
+    assert!(s.clipboard.flavour_data(AICB, || None).data.is_none());
+    s.clipboard.nodes[0] = vectorcraft_doc::Node { opacity: 0.5, ..square };
+    assert!(!s.clipboard_flavour_types().contains(&AICB));
+    assert!(s.clipboard_flavour_types().contains(&SVG));
+}
+
+/// A format listed by clipboard.flavours must also render, and vice versa.
+fn legacy_paths_offered(clip: &crate::cmd::clipboard::Clipboard) -> bool {
+    let advertised = clip.flavour_types(false, false, true).contains(&AICB);
+    assert_eq!(advertised, clip.flavour_data(AICB, || None).data.is_some());
+    advertised
+}
+
+#[test]
+fn ai3_clipboard_does_not_turn_a_compound_shape_into_painted_members() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node, NodeId, ShapeMode};
+
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    let mut hole = Node::path(NodeId(2), shapes::ellipse(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+    hole.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    clip.nodes.push(Node::group(NodeId(3), vec![square.into(), hole.into()]));
+    assert!(legacy_paths_offered(&clip));
+    clip.nodes[0].extras_mut().compound_shape = true;
+    assert!(!legacy_paths_offered(&clip));
+}
+
+#[test]
+fn ai3_clipboard_checks_only_the_spot_names_the_writer_uses() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    let color = Color::lab(50.0, 65.0, 35.0);
+    let spot = |name: &str| Swatch { name: name.into(), paint: Paint::solid(color), spot: true, global: true };
+    clip.swatches.extend([spot("赤"), spot("Rosé")]);
+    let linked = |name: &str| Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    clip.nodes.push(Node::path(NodeId(1), path, Appearance::basic(linked("Rosé"), Paint::None, 1.0)));
+    assert!(legacy_paths_offered(&clip), "an unrelated swatch cannot veto a representable spot");
+    let data = clip.flavour_data(AICB, || None).data.unwrap();
+    let doc = vectorcraft_eps::import(&data).unwrap().document;
+    assert!(doc.swatch("Rosé").is_some_and(|s| s.spot));
+    for (fill, stroke) in [(linked("赤"), Paint::None), (Paint::None, linked("赤"))] {
+        clip.nodes[0].appearance = Appearance::basic(fill, stroke, 1.0).into();
+        assert!(!legacy_paths_offered(&clip));
+    }
+    // A named process ink writes just the colour, without the swatch's name.
+    clip.swatches[0].spot = false;
+    clip.swatches[0].paint = Paint::solid(Color::BLACK);
+    let process = Paint::Solid { color: Color::BLACK, swatch: Some("赤".into()), tint: 1.0 };
+    clip.nodes[0].appearance = Appearance::basic(process, Paint::None, 1.0).into();
+    assert!(legacy_paths_offered(&clip));
+}
+
+#[test]
+fn ai3_clipboard_refuses_process_lab_and_registration_on_either_paint() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let mut clip = crate::cmd::clipboard::Clipboard::default();
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+    clip.nodes.push(Node::path(NodeId(1), path, Appearance::default_art()));
+    assert!(legacy_paths_offered(&clip));
+    for paint in [Paint::solid(Color::lab(42.0, 12.0, 7.0)), Paint::registration()] {
+        for (fill, stroke) in [(paint.clone(), Paint::None), (Paint::None, paint)] {
+            clip.nodes[0].appearance = Appearance::basic(fill, stroke, 2.0).into();
+            assert!(!legacy_paths_offered(&clip));
+        }
     }
 }
 

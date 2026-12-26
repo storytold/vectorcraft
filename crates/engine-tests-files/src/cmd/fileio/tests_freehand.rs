@@ -233,10 +233,10 @@ fn write_picture(path: &std::path::Path) {
     pixels.save_with_format(path, image::ImageFormat::Png).unwrap();
 }
 
-/// Writes a drawing to `file` that shows one picture twice, linked to `name` in a folder of another
-/// computer → its path.
+/// Writes a drawing to `file` that shows one picture twice, linked to `name` on a disk that no system
+/// here can have → its path.
 fn write_linked(file: std::path::PathBuf, name: &str) -> String {
-    let path = format!(r"C:\art\{name}");
+    let path = format!("Disk:art:{name}");
     std::fs::write(&file, vectorcraft_freehand::synth::linked_image(name, path.as_bytes(), 9)).unwrap();
     file.to_string_lossy().into_owned()
 }
@@ -296,6 +296,74 @@ fn a_missing_linked_picture_is_named_and_keeps_its_place_when_it_is_relinked() {
     let images = linked_images(&s);
     assert!(images.iter().all(|image| (image.width, image.height) == (3, 2)));
     assert_in_place(&images);
+}
+
+/// The files all get one link path, because the folders of stored paths of another system are left off.
+#[test]
+fn relinking_all_instances_keeps_apart_files_of_one_name_from_different_folders() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-one-name");
+    let place = dir.join("logo.png");
+    let here = place.to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    // Each file is in two drawings, and each drawing shows its file twice. Two files are written in
+    // another case the second time. The third one is beside the drawings, named with its path and without.
+    let mut first = vec!["Disk:one:logo.png", "Disk:two:logo.png", here.as_str()];
+    let mut second = vec!["disk:One:logo.png", "Disk:two:logo.png", ""];
+    // These are places of their own on Windows.
+    if !cfg!(windows) {
+        first.extend([r"C:\one\logo.png", "C:/two/logo.png"]);
+        second.extend([r"c:\One\logo.png", "c:/Two/logo.png"]);
+    }
+    let mut files = vec![std::collections::BTreeSet::new(); first.len()];
+    let mut placed = std::collections::BTreeSet::new();
+    for (file, path) in first.iter().chain(&second).enumerate() {
+        let drawing = dir.join("mark.fh9");
+        std::fs::write(&drawing, vectorcraft_freehand::synth::linked_image("logo.png", path.as_bytes(), 9)).unwrap();
+        s.execute("file.place", &json!({"path": drawing.to_string_lossy()})).unwrap();
+        s.doc().unwrap().doc.visit_stored(|n, _| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind
+                && placed.insert(n.id.0)
+            {
+                assert_eq!(std::path::Path::new(&image.link.as_ref().unwrap().path), place);
+                files[file % first.len()].insert(n.id.0);
+            }
+        });
+    }
+    let other = dir.join("other.png");
+    write_picture(&other);
+    for ids in files {
+        assert_eq!(ids.len(), 4);
+        let r = s.execute("links.relink", &json!({"ids": [ids.first()], "path": other.to_string_lossy(), "scope": "all"})).unwrap();
+        let changed: std::collections::BTreeSet<u64> = r["relinked"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+        assert_eq!(changed, ids, "the file in both of its drawings: {r}");
+    }
+}
+
+/// A picture that was missing when its drawing was placed and one read since then are linked to one path.
+#[test]
+fn relinking_all_instances_takes_a_missing_picture_and_one_read_later() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-read-later");
+    let drawing = write_linked(dir.join("mark.fh9"), "logo.png");
+    let other = dir.join("other.png");
+    image::RgbImage::from_pixel(5, 4, image::Rgb([0, 0, 255])).save_with_format(&other, image::ImageFormat::Png).unwrap();
+    for pick in 0..4 {
+        let _ = std::fs::remove_file(dir.join("logo.png"));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+        write_picture(&dir.join("logo.png"));
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+        let mut ids = vec![];
+        s.doc().unwrap().doc.visit_stored(|n, _| {
+            if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                ids.push(n.id.0);
+            }
+        });
+        assert_eq!(linked_images(&s).iter().filter(|image| image.width == 3).count(), 2, "two are read");
+        s.execute("links.relink", &json!({"ids": [ids[pick]], "path": other.to_string_lossy(), "scope": "all"})).unwrap();
+        assert!(linked_images(&s).iter().all(|image| (image.width, image.height) == (5, 4)), "from image {pick}");
+    }
 }
 
 /// A link that is only a file name, or a path of another system, would otherwise be looked for in the

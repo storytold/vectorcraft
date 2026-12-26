@@ -7,7 +7,7 @@ use craft_geom::{Point, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
-use vectorcraft_doc::{Appearance, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol};
+use vectorcraft_doc::{Appearance, ColorMode, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol};
 
 use crate::*;
 
@@ -141,6 +141,30 @@ fn an_embedded_image_is_recoloured_and_the_original_pixels_stay() {
     let img = render(&d);
     assert_eq!(img.pixel(35, 35), [0, 255, 0, 255]);
     assert_eq!(d.images.get("red"), Some(&blob), "non-destructive");
+}
+
+/// A recoloured CMYK image starts from the colours the canvas shows its inks in: through the profile
+/// it embeds when it is marked to in an RGB document, and always through the document's in a CMYK one.
+#[test]
+fn a_cmyk_image_is_recoloured_from_the_colours_its_document_shows() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(30, 30, [0, 255, 0, 0].repeat(900)).unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+    let shown = |mode: ColorMode, embedded: bool| {
+        let mut d = Document::new_with_mode(100.0, 100.0, mode);
+        d.images.insert("ink".into(), blob.clone());
+        let image =
+            ImageObject { key: "ink".into(), width: 30, height: 30, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        n.appearance.effects.push(hue());
+        n.extras_mut().embedded_profile = embedded;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        render(&d).pixel(15, 15)
+    };
+    assert_ne!(shown(ColorMode::Rgb, true), shown(ColorMode::Rgb, false), "the profiles differ");
+    assert_eq!(shown(ColorMode::Cmyk, true), shown(ColorMode::Cmyk, false));
 }
 
 #[test]

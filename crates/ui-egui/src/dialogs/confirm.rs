@@ -1,6 +1,6 @@
 //! Questions and messages on the dialog host: a question answered with OK or Cancel, where OK runs
 //! a command ([`ask`]); a message with a Close button ([`tell`]); the question whether a save or
-//! export may replace files ([`ask_replace_files`]); the Type tool's missing-fonts question
+//! export may replace files ([`ask_replace_files_noting`]); the Type tool's missing-fonts question
 //! ([`ask_missing_font_edit`]); File › Revert's question, answered with Revert or Cancel
 //! ([`ask_revert`]). Both texts are shown as given: callers translate their template
 //! before filling in a name, so the name is never translated.
@@ -22,7 +22,7 @@ pub const KIND: &str = "confirm";
 /// The key of a message with a Close button only ([`tell`]).
 pub const MESSAGE: &str = "message";
 
-/// The key of the question about replacing files ([`ask_replace_files`]), and what the reply of a save or export
+/// The key of the question about replacing files ([`ask_replace_files_noting`]), and what the reply of a save or export
 /// says is pending while it asks.
 pub const REPLACE_FILES: &str = "replaceFiles";
 
@@ -202,7 +202,7 @@ wrapped_dialog!(MissingFontQuestion, StandardPrompt, MISSING_FONT_EDIT);
 pub(crate) struct ReplaceFilesPrompt(StandardPrompt);
 wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES);
 
-/// The tag of the question whether a save or export may replace files ([`ask_replace_files`]).
+/// The tag of the question whether a save or export may replace files ([`ask_replace_files_noting`]).
 pub(crate) struct ReplaceFiles {
     /// The uid of the document that asked.
     pub(crate) doc: u64,
@@ -353,21 +353,30 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
     }
 }
 
+/// [`ask_replace_files_noting`], whose OK runs `command` with `params` ([`run_again`]).
+#[cfg(test)]
+pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, command: &str, params: Value) {
+    ask_replace_files_noting(app, doc, files, allowed, note, run_again(command, params));
+}
+
+/// Runs the save or export `command` with `params`, and opens a PDF saved with View PDF after Saving.
+pub(crate) fn run_again(command: &str, params: Value) -> Then {
+    let command = command.to_string();
+    let view = params["options"]["viewAfterSaving"] == true;
+    Box::new(move |app: &mut VectorcraftApp| {
+        let r = app.run(&command, params)?;
+        if view {
+            crate::io::save::view_written(app, &r);
+        }
+        Ok(r)
+    })
+}
+
 /// Ask whether to replace `files`, files that are there beside the one a save or export of the
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
-/// linked image). OK runs `command` with `params` again on that document, now replacing those
-/// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
-pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
-    let command = command.to_string();
-    ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));
-}
-
-/// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
-pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
-    ask_replace_files_noting(app, doc, files, allowed, "", then);
-}
-
-/// A late collision can follow completed output files. Explain what Cancel still skips.
+/// linked image). OK runs `then` on that document, now replacing those files and `allowed` (those an
+/// earlier OK allowed); Cancel writes nothing.
+/// A late collision can follow completed output files: `note` explains what Cancel still skips.
 pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;
