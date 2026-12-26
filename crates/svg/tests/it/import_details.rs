@@ -1670,10 +1670,18 @@ fn files_in_the_filters_of_many_objects_share_a_limit() {
     let url = "data:image/png;base64,".len() + picture.len().div_ceil(3) * 4;
     let most = (64 << 20) / url;
     let fe = r#"<feImage href="img/a.png"/>"#;
+    let linked = "images linked from filters were left out: a filter shows only the images it holds";
     let (d, w) = open_in(&dir, &filtered_by_image(fe, most + 2));
     assert_eq!(kept_filters(&d).len(), most);
-    assert_eq!(left_out(&w), ["images linked from filters were left out: a filter shows only the images it holds"]);
+    assert_eq!(left_out(&w), [linked]);
     assert!(w.iter().any(|w| w.starts_with("filter ") && w.contains("isn't supported")), "{w:?}");
+
+    let many = "url(#f) ".repeat(most + 1);
+    let body = format!(r#"<rect width="50" height="50" filter="{many}"/>{}"#, filtered_by_image(fe, 1));
+    let (d, w) = open_in(&dir, &body);
+    assert_eq!(kept_filters(&d).len(), 1);
+    assert_eq!(left_out(&w), [linked]);
+
     let unused: String = (0..most + 2).map(|i| format!(r#"<filter id="u{i}">{fe}</filter>"#)).collect();
     let (d, w) = open_in(&dir, &format!("{unused}{}", filtered_by_image(fe, 1)));
     assert_eq!(kept_filters(&d).len(), 1);

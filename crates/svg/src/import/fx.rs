@@ -174,7 +174,7 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
 
 /// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
 pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
-    filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).sum()
+    filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
 }
 
 /// The images the `<feImage>`s of `filters` show.

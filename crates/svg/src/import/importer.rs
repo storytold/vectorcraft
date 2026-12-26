@@ -549,7 +549,7 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
-        // Give comparison art a fresh filter file budget and restore the original afterward.
+        // Art made only to be compared with the symbol's doesn't count toward what the objects' filters may hold.
         let held = self.symbols.contains_key(sym).then(|| {
             let held = self.files.held_by_objects();
             self.files.set_held_by_objects(0);
@@ -767,13 +767,17 @@ impl Importer {
         if filters.is_empty() {
             return vec![];
         }
-        let imported = fx::imported(filters, ts, &self.blends, &self.filter_sources);
-        let kept = matches!(imported, Some((_, false))) && self.files.held_by_filters();
-        let fits = !kept || self.files.fits_object(fx::held(filters, &self.filter_sources));
+        let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
+        let held_before = self.files.held_by_objects();
+        let fits = held == 0 || self.files.fits_object(held);
         if !fits {
             self.warn(super::files::LINKED_FROM_FILTER.into());
         }
-        let Some((effects, live)) = imported.filter(|_| fits) else {
+        let imported = fits.then(|| fx::imported(filters, ts, &self.blends, &self.filter_sources)).flatten();
+        if held > 0 && fits && !matches!(imported, Some((_, false))) {
+            self.files.set_held_by_objects(held_before);
+        }
+        let Some((effects, live)) = imported else {
             // usvg wraps a filtered element in a group of its own: name the element then.
             let on = match g.children() {
                 [usvg::Node::Group(_)] | [] => label.to_string(),
