@@ -209,6 +209,15 @@ impl Session {
         if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
             self.finish_plugin_loads();
         }
+        // Type laid out while the installed fonts were still being read is laid out in them, by the
+        // poll below, before a command that edits it or writes it out.
+        let waits = crate::waits_for_fonts(id);
+        if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
+            self.finish_fonts()?;
+        } else if waits && self.awaits_fonts() {
+            vectorcraft_text::FontDb::global().wait_for_installed();
+        }
+        let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
@@ -558,7 +567,13 @@ impl Session {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
-            let r = if preview.is_some() { cmd::print::print_with_art(s, run_params, preview) } else { run_spec(s, spec, run_params) };
+            let run_it = |s: &mut Session| match preview {
+                Some(_) => cmd::print::print_with_art(s, run_params, preview),
+                None => run_spec(s, spec, run_params),
+            };
+            // A command that writes the document as it looks reads it laid out in the fonts now, also
+            // while an interaction or a tool keeps the open document from being.
+            let r = if crate::command_sets::reads_layout(id) { s.with_layout_now(run_it) } else { run_it(s) };
             if r.is_err()
                 && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)

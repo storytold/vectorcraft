@@ -1,9 +1,9 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, HIDDEN_ART_MOVED, MASK_SHARED, MAX_NESTED, OVERPRINT_UNREAD,
-    OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE,
-    UNNAMED_CHARACTERS_NOTE, UNSORTED, WITHHELD_ART_PRINTS, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, HIDDEN_ART_MOVED, MASK_SHARED, MAX_NESTED,
+    OUTLINED_TEXT_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
+    TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, WITHHELD_ART_PRINTS, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -20,8 +20,9 @@ use super::{
 };
 use crate::import_fonts::program_facts;
 use crate::import_scan::MAX_NESTING;
-use crate::import_text::{in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, in_reading_order, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
+use vectorcraft_doc::TextObject;
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
@@ -1802,7 +1803,7 @@ impl<'p> Builder<'p> {
                 _ => self.text.as_mut().map(|line| (line, &mut self.text_glyphs)),
             };
             if let Some((line, glyphs)) = target
-                && line.stroke_filled_at(index, h.stroke, h.overprint)
+                && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
             {
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -1817,6 +1818,7 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let textless = line.textless;
         let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
         let checked = can_outline && line.mapped();
@@ -1826,6 +1828,7 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        let strokes = line.split_strokes();
         if let Some((mut t, opacity, mut facts)) = line.finish() {
             let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
@@ -1852,18 +1855,33 @@ impl<'p> Builder<'p> {
                     .and_then(|g| g.text.object)
                     .filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object) && g.text.knockout != TextKnockout::Off));
                 facts.fill_stroke = !glyphs.is_empty() && glyphs.iter().all(|g| g.text.fill_stroke);
-                let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
-                n.opacity = opacity;
-                self.lines.insert(n.id, facts);
-                self.push_node(n);
+                self.push_line(t, opacity, facts, strokes);
             }
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
             // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
+        } else if can_outline && textless {
+            self.outline_line(glyphs, OUTLINED_TEXT_NOTE);
         }
         // The strokes of its glyphs' outlines, right after it ([`import_lines`] makes them its stroke).
         for n in held {
+            self.push_node(n);
+        }
+    }
+
+    /// Type `t` of a finished line, which told `facts`, comes in at `opacity`, and the lines of
+    /// `strokes` over it ([`TextLine::split_strokes`]), which are of its text object and operators.
+    fn push_line(&mut self, t: TextObject, opacity: f32, facts: LineFacts, strokes: Vec<TextLine>) {
+        let (knockout_object, fill_stroke) = (facts.knockout_object, facts.fill_stroke);
+        let over = strokes.into_iter().filter_map(TextLine::finish).map(|(t, opacity, told)| {
+            let facts = LineFacts { knockout_object, fill_stroke, as_drawn: None, ..told };
+            (t, opacity, facts)
+        });
+        for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
+            let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
+            n.opacity = opacity;
+            self.lines.insert(n.id, facts);
             self.push_node(n);
         }
     }

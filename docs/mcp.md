@@ -3354,6 +3354,13 @@ side divided by 3, rounded down to the next thousandth, so that the short side i
 longer than 14,400 units. Each such page adds a warning with its size and how it is written. File › Print writes pages in
 points, 14,400 pt at most.
 
+The editing data of a saved `.ai` file writes a layer's opacity mask on one group that holds the layer's art. VectorCraft
+opens that group as the layer's mask and art again; other apps open the masked group. The sublayers in that group are
+written as groups, with a warning. VectorCraft opens them as sublayers, and other apps open them as groups without their
+color and their Template, Print, Preview and Dim Images settings. A layer with Crop Marks loses its opacity mask in the
+editing data, with a warning. So does a layer that is itself 8 or more levels deep in opacity masks, symbols, live objects
+and pattern tiles: opacity masks on objects and on layers are kept 8 deep.
+
 An Illustrator EPS (version 9 on) or `.ai` file opens from the editing data it carries (after the EPS page; in the
 `.ai` file's PDF private data): layers and sublayers (name, order, visibility, lock, printing, preview, dimming,
 colour), groups as they were nested, compound paths, clipping groups, object names, hidden and locked objects, fills and
@@ -27166,6 +27173,10 @@ segment's ends and keeps the curve: with `proportional` the factor comes from th
 the shortened handles, and with `proportional` or `link` a handle already where it is displayed records no undo step.
 That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, it shapes both
 segments that meet there. Moving a key moves its end of the spine.
+A geometry effect (Transform, for example) of a blend, or of a group or layer round it, moves the art but not the spine.
+While the blend or one of its keys is selected, a Direct Selection press (`pointer_gesture`) takes a spine point where
+the spine is. Otherwise it takes one of such a blend only where the effect draws the blend frontmost under the pointer,
+not in an empty place. This is VectorCraft's own rule.
 When a command adds, removes or restacks keys of a blend with an edited or replaced spine, the other keys keep their
 points on the spine. A removed key leaves its point there. A key added above or below all the others goes on from the
 end of an open spine with a straight segment. When the spine runs on past the last key there, the added key gets a
