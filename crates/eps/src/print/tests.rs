@@ -1263,6 +1263,102 @@ fn a_spot_ink_named_all_has_a_name_of_its_own_in_an_in_rip_request() {
     assert!(ps.contains("/SeparationColorNames [(All Spot) cvn]") && ps.contains("\n(All Spot) cvn << /HalftoneType 1"), "{ps}");
 }
 
+/// The screen of an ink whose name takes 200 characters goes on in a second line.
+#[test]
+fn an_in_rip_page_with_a_long_ink_name_is_in_lines_of_255_characters() {
+    let name = "é".repeat(25);
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let mut d = over(Some(Paint::Solid { color: black, swatch: Some(name.clone()), tint: 1.0 }), &[]);
+    d.swatches.clear();
+    d.swatches.push(Swatch { name, paint: Paint::solid(black), global: true, spot: true });
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    let long: Vec<&str> = ps.lines().filter(|l| l.len() > 255).collect();
+    assert_eq!(long, Vec::<&str>::new());
+    let escaped = r"\303\251".repeat(25);
+    let one_line = ps.replace('\n', " ");
+    for part in ["<< /HalftoneType 1 /Frequency ", "/DeviceCMYK {"] {
+        assert!(one_line.contains(&format!("({escaped}) cvn {part}")), "{part}: {ps}");
+    }
+}
+
+/// Spot inks whose names share their first 127 bytes have the same shortened names in an in-RIP
+/// page's request, halftone dictionary, art and header.
+#[test]
+fn spot_inks_with_long_names_have_one_shortened_name_each_on_an_in_rip_page() {
+    let stem = "v".repeat(127);
+    let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let long = [format!("{stem}A"), format!("{stem}B")];
+    let fill = Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 1.0), swatch: Some(long[1].clone()), tint: 1.0 };
+    let mut d = over(Some(fill), &[]);
+    d.swatches.clear();
+    d.swatches.extend(long.each_ref().map(|name| Swatch { name: name.clone(), paint: paint.clone(), global: true, spot: true }));
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    let numbered = format!("{} 2", "v".repeat(115));
+    let inks = format!("({stem}) cvn\n({numbered}) cvn]\n");
+    assert!(ps.contains(&format!("/SeparationColorNames [{inks}")) && ps.contains(&format!("/Black\n{inks}")), "{ps}");
+    for name in [&stem, &numbered] {
+        assert!(ps.contains(&format!("\n({name}) cvn << /HalftoneType 1 ")), "{ps}");
+    }
+    assert!(ps.contains(&format!("[/Separation ({numbered}) cvn")), "the art is in the ink the request names: {ps}");
+    assert!(ps.contains(&format!("%%DocumentCustomColors: ({numbered})\n")), "{ps}");
+    let shortened: Vec<&String> = out.warnings.iter().filter(|w| w.contains("127 bytes")).collect();
+    assert_eq!(shortened.len(), 2, "one warning an ink: {shortened:?}");
+    assert!(shortened[0].contains(&format!("`{stem}`")) && shortened[1].contains(&format!("`{numbered}`")), "{shortened:?}");
+}
+
+/// A plate's comment names its ink as it is while that is a 7-bit line of up to 255 characters, and
+/// as a string cut to such a line otherwise.
+#[test]
+fn a_plate_color_comment_is_a_7_bit_line_of_255_characters() {
+    let e = r"\303\251";
+    for (name, written) in [
+        ("Gold (matte)".to_string(), "Gold (matte)".to_string()),
+        ("Two\r\nlines".to_string(), r"(Two\015\012lines)".to_string()),
+        ("v".repeat(241), "v".repeat(241)),
+        ("v".repeat(242), format!("({})", "v".repeat(239))),
+        ("(Gold)".to_string(), r"(\(Gold\))".to_string()),
+        ("é".to_string(), format!("({e})")),
+        ("é".repeat(100), format!("({})", e.repeat(29))),
+    ] {
+        let d = doc();
+        let sheet = PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) };
+        let ps = text(&print(&[sheet], &[0], &PrintJob::default()).unwrap());
+        let line = ps.lines().find(|l| l.starts_with("%%PlateColor: ")).unwrap();
+        assert_eq!(line, format!("%%PlateColor: {written}"));
+        assert!(line.len() <= 255, "{line}");
+    }
+    // Inks whose names are shortened to the same string are told apart.
+    let d = doc();
+    let accents = "é".repeat(30);
+    let names = [format!("{accents}A"), format!("{accents}B")];
+    let sheets = names.each_ref().map(|name| PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) });
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    let lines: Vec<&str> = ps.lines().filter_map(|l| l.strip_prefix("%%PlateColor: ")).collect();
+    assert_eq!(lines, [format!("({})", e.repeat(29)), format!("({} 2)", e.repeat(28))]);
+    let comments = "PostScript's plate comments";
+    let warning = |end: &str, short: &str| {
+        format!("the spot ink name ending in `{end}` is longer than a line of {comments} holds and is shortened to `{short}`")
+    };
+    let end = "é".repeat(11);
+    let expected = [warning(&format!("{end}A"), &"é".repeat(29)), warning(&format!("{end}B"), &format!("{} 2", "é".repeat(28)))];
+    let plate_warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains(comments)).cloned().collect();
+    assert_eq!(plate_warnings, expected);
+    assert_eq!(print(&sheets, &[0, 1, 0, 1], &PrintJob::default()).unwrap().warnings, out.warnings);
+    // So is one shortened to the name of an ink that is written as it is.
+    let names = ["v".repeat(242), "v".repeat(239)];
+    let sheets = names.each_ref().map(|name| PrintPage { ink: Some((name.as_str(), 60.0, 45.0)), ..page(&d, None) });
+    let out = print(&sheets, &[0, 1], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    let lines: Vec<&str> = ps.lines().filter_map(|l| l.strip_prefix("%%PlateColor: ")).collect();
+    assert_eq!(lines, [format!("({} 2)", "v".repeat(227)), names[1].clone()]);
+    let plate_warnings: Vec<_> = out.warnings.iter().filter(|w| w.contains(comments)).cloned().collect();
+    assert_eq!(plate_warnings, [warning(&"v".repeat(24), &format!("{} 2", "v".repeat(227)))]);
+    let out = print(&sheets, &[1], &PrintJob::default()).unwrap();
+    assert!(out.warnings.iter().all(|w| !w.contains(comments)), "{:?}", out.warnings);
+}
+
 #[test]
 fn spot_inks_named_like_halftone_keys_keep_their_screens_on_an_in_rip_page() {
     let paint = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));

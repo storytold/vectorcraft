@@ -1838,6 +1838,25 @@ fn spot_gradient_and_title_names_are_written_in_windows_1252() {
     assert_eq!(names, want);
 }
 
+/// A title or spot color name past the end of its header line goes on in `%%+` lines.
+#[test]
+fn long_titles_and_spot_color_names_go_on_in_header_lines_of_255_characters() {
+    let long = |start: &str| format!("{start}{}end", " Caf\u{e9} (R&D) \\".repeat(40));
+    let name = long("Ink");
+    let out = write_titled(&spots_and_gradient(&[name.as_str()], "Blend"), &long("Title"));
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    let (header, _) = text.split_once("%%EndComments\n").unwrap();
+    let past: Vec<&str> = header.lines().filter(|l| l.len() > 255).collect();
+    assert_eq!(past, Vec::<&str>::new());
+    let whole = header.replace("\n%%+ ", "");
+    let written = |start: &str| format!("({start}{}end)\n", r" Caf\351 \(R&D\) \\".repeat(40));
+    for (key, start) in [("%%Title: ", "Title"), ("%%DocumentCustomColors: ", "Ink"), ("%%CMYKCustomColor: 0 0.5 1 0 ", "Ink")] {
+        assert!(whole.contains(&format!("{key}{}", written(start))), "missing {key} in\n{header}");
+    }
+    let read = crate::import(&out.bytes).unwrap().document;
+    assert_eq!(inks(&read), [name.as_str(), "Blend", name.as_str()].map(|n| Some(n.to_string())));
+}
+
 /// A character Windows-1252 can't hold is written as `?`, with one warning for all of these
 /// names. Names that become the same are numbered, so the header, each `x` and each `Bg` still
 /// tell the colors and gradients apart.

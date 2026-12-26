@@ -1,7 +1,7 @@
 //! Document → PDF (krilla). Mirrors the tree walk of `vectorcraft-render`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
@@ -18,6 +18,7 @@ use krilla::paint::{Fill, LinearGradient, RadialGradient, SpreadMethod, Stop, St
 use krilla::text::{Glyph, GlyphId, KrillaGlyph};
 use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
+use vectorcraft_doc::ink_names::{NameLimit, ShortenedNames};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
 use vectorcraft_text::embed::Embedding;
@@ -107,6 +108,10 @@ pub(crate) struct Exporter<'a> {
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
     /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
     rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
+    /// The names of the spot swatches whose own are past [`NameLimit::PDF`].
+    shortened_inks: ShortenedNames<'a>,
+    /// The spot swatches written so far under such a name, which [`Writer::absorb`] warns about.
+    long_inks: BTreeSet<String>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.

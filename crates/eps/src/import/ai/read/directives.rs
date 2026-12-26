@@ -72,26 +72,10 @@ impl<'a> Reader<'a> {
         // The header's comments (AI7 specification §2.1.1; DSC 3.0).
         let more = self.custom_more.take();
         if !self.header_done && self.frames.is_empty() {
+            if self.string_comment(c, more) {
+                return Ok(());
+            }
             let bytes = c.trim_ascii_end();
-            if let (Some(cmyk), Some(v)) = (more, bytes.strip_prefix(b"%+")) {
-                self.custom_color(v, cmyk);
-                return Ok(());
-            }
-            if let Some(v) = bytes.strip_prefix(b"%CMYKCustomColor:") {
-                self.custom_color(v, true);
-                return Ok(());
-            }
-            if let Some(v) = bytes.strip_prefix(b"%RGBCustomColor:") {
-                self.custom_color(v, false);
-                return Ok(());
-            }
-            if let Some(v) = bytes.strip_prefix(b"%For:") {
-                // `(username) (organization)`: the user who created the file.
-                if self.author.is_none() {
-                    self.author = ps_string(v).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                }
-                return Ok(());
-            }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
                 self.symbols_own_size = crate::ai_editing::own_creator(creator);
@@ -357,15 +341,82 @@ impl<'a> Reader<'a> {
         true
     }
 
+    /// Read header comment `c` when it is one that holds a string the document uses, or a `%%+` line of
+    /// one: `more`, of custom colors (CMYK when true). A string that a full line doesn't end goes on
+    /// in the next `%%+` lines.
+    fn string_comment(&mut self, c: &[u8], more: Option<bool>) -> bool {
+        let next = c.strip_prefix(b"%+");
+        if let Some(mut open) = self.open_comment.take() {
+            if let Some(v) = next {
+                let ended = open.add(v.strip_prefix(b" ").unwrap_or(v));
+                if !ended && is_full(c) {
+                    self.open_comment = Some(open);
+                    return true;
+                }
+                self.whole_comment(open.kind, &open.text);
+                // A string that no line ends: this line can hold a color of its own.
+                if !ended && matches!(open.kind, StringComment::Color { .. }) {
+                    self.whole_comment(open.kind, v);
+                }
+                return true;
+            }
+            self.whole_comment(open.kind, &open.text);
+            self.custom_more = None;
+        }
+        let (kind, v) = if let (Some(cmyk), Some(v)) = (more, next) {
+            (StringComment::Color { cmyk }, v)
+        } else if let Some(v) = c.strip_prefix(b"%CMYKCustomColor:") {
+            (StringComment::Color { cmyk: true }, v)
+        } else if let Some(v) = c.strip_prefix(b"%RGBCustomColor:") {
+            (StringComment::Color { cmyk: false }, v)
+        } else if let Some(v) = c.strip_prefix(b"%For:") {
+            (StringComment::For, v)
+        } else {
+            return false;
+        };
+        if is_full(c) {
+            let mut open = OpenComment { kind, text: Vec::new(), depth: 0 };
+            if !open.add(v) {
+                self.open_comment = Some(open);
+                return true;
+            }
+        }
+        self.whole_comment(kind, v);
+        true
+    }
+
+    /// Read a header comment whose string goes on when nothing follows it.
+    pub(super) fn end_open_comment(&mut self) {
+        if let Some(open) = self.open_comment.take() {
+            self.whole_comment(open.kind, &open.text);
+        }
+    }
+
+    /// Read a header comment of kind `kind` with its value `v`, the lines it goes on in included.
+    fn whole_comment(&mut self, kind: StringComment, v: &[u8]) {
+        match kind {
+            StringComment::Color { cmyk } => self.custom_color(v, cmyk),
+            // `(username) (organization)`: the user who created the file.
+            StringComment::For if self.author.is_none() => {
+                self.author = ps_string(v).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            }
+            StringComment::For => {}
+        }
+    }
+
     /// A custom color of the header, `cyan magenta yellow black (name)` (`cmyk`) or
     /// `red green blue (name)`, each component from 0 to 1. One written otherwise isn't kept.
     fn custom_color(&mut self, v: &[u8], cmyk: bool) {
         self.custom_more = Some(cmyk);
         if self.custom_colors.len() >= MAX_CUSTOM_COLORS {
+            self.custom_colors_left_out = true;
             return;
         }
         let Some(open) = v.iter().position(|&b| b == b'(') else { return };
-        let (Some(head), Some(name)) = (v.get(..open), v.get(open..).and_then(ps_bytes)) else { return };
+        let (Some(head), Some(name)) = (v.get(..open), v.get(open..).and_then(ps_bytes)) else {
+            self.custom_colors_left_out = true;
+            return;
+        };
         // One more than a color has, so that too many are seen.
         let parts: Vec<Option<f32>> = head
             .split(u8::is_ascii_whitespace)
@@ -1247,6 +1298,54 @@ pub(super) const MAX_CUSTOM_COLORS: usize = 1000;
 /// The longest string the header's comments may give, in bytes.
 const MAX_STRING: usize = 4096;
 
+/// The most bytes kept of a header comment that goes on in `%%+` lines: a string of [`MAX_STRING`]
+/// bytes, each written as an escape of four, and what is before it.
+const MAX_OPEN: usize = 4 * MAX_STRING + 256;
+
+/// The header comments with a string that the document uses.
+#[derive(Clone, Copy)]
+enum StringComment {
+    /// `%%For`.
+    For,
+    /// `%%CMYKCustomColor`, or `%%RGBCustomColor`.
+    Color { cmyk: bool },
+}
+
+/// A header comment whose string its lines so far don't end.
+pub(super) struct OpenComment {
+    kind: StringComment,
+    /// Its value so far, at most [`MAX_OPEN`] bytes.
+    text: Vec<u8>,
+    /// How many parentheses are open.
+    depth: usize,
+}
+
+impl OpenComment {
+    /// Add `v`, what a line of the comment holds. True when no string is open after it.
+    fn add(&mut self, v: &[u8]) -> bool {
+        let room = MAX_OPEN.saturating_sub(self.text.len());
+        self.text.extend_from_slice(v.get(..room).unwrap_or(v));
+        let mut bytes = v.iter();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'(' => self.depth += 1,
+                b')' if self.depth <= 1 => return true,
+                b')' => self.depth -= 1,
+                _ => {}
+            }
+        }
+        self.depth == 0
+    }
+}
+
+/// Is comment `c` (without its first `%`) as long as a line that goes on in a `%%+` one?
+fn is_full(c: &[u8]) -> bool {
+    c.len() + 1 >= crate::ps::FULL_LINE
+}
+
 /// The PostScript string `v` starts with (after spaces), its escapes read, when it ends on the line
 /// and holds at most [`MAX_STRING`] bytes.
 fn ps_string(v: &[u8]) -> Option<String> {
@@ -1388,6 +1487,22 @@ pub(super) fn symbol_registration(v: f64) -> Option<SymbolRegistration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header string that no line ends takes [`MAX_OPEN`] bytes at most, however many lines go on
+    /// with it.
+    #[test]
+    fn an_open_header_string_keeps_a_limited_length() {
+        let mut reader = Reader::new(b"");
+        reader.string_comment(format!("%CMYKCustomColor: 0 1 0 0 ({}", "n".repeat(227)).as_bytes(), None);
+        let more = format!("%+ {}", "n".repeat(251));
+        let kept = |reader: &Reader<'_>| reader.open_comment.as_ref().map(|open| open.text.len());
+        reader.string_comment(more.as_bytes(), None);
+        assert_eq!(kept(&reader), Some(" 0 1 0 0 (".len() + 227 + 251), "within the limit");
+        for _ in 0..100 {
+            reader.string_comment(more.as_bytes(), None);
+        }
+        assert_eq!(kept(&reader), Some(MAX_OPEN));
+    }
 
     #[test]
     fn postscript_strings_read_their_escapes_and_end_on_the_line() {

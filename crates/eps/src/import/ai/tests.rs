@@ -5,6 +5,7 @@ use std::sync::Arc;
 use kurbo::{Affine, Point, Rect};
 use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, PatternDef, Unit};
 use vectorcraft_testkit::raster::{diff, render_artboard};
@@ -1235,6 +1236,54 @@ fn pattern_names_are_shown_up_to_their_newline() {
     assert_eq!(doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Outer Ink 2", "[None] 2"]);
     assert!(matches!(doc.swatch("Outer Ink").unwrap().paint, Paint::Solid { .. }));
     assert!(matches!(fill(&art(&doc)[0]), Paint::Pattern { pattern, .. } if pattern == "Outer Ink 2"));
+}
+
+#[test]
+fn read_beside_keeps_distinct_inks_with_a_shared_prefix_for_another_creator() {
+    let program_ink = "v".repeat(127);
+    let editing_ink = format!("{program_ink}A");
+    let ps = format!("%!PS-Adobe-3.0\n%%CMYKCustomColor: 0 0 1 0 ({program_ink})\n%%EndComments\n");
+    let art = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let data = stream(&art).replacen("%%EndComments\n", &format!("%%CMYKCustomColor: 1 0 0 0 ({editing_ink})\n%%EndComments\n"), 1);
+    let doc = super::read_beside(data.as_bytes(), true, ps.as_bytes(), false, NameEncoding::default()).unwrap().doc;
+    assert!(doc.swatch(&editing_ink).unwrap().spot);
+    assert!(doc.swatch(&program_ink).unwrap().spot);
+}
+
+#[test]
+fn shortened_inks_returns_none_for_our_header_over_the_custom_color_limit() {
+    let full = "v".repeat(128);
+    let creator = crate::ai_editing::CREATOR_TEXT;
+    let limit = 1000;
+    let mut header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({full})\n");
+    for index in 1..limit {
+        header.push_str(&format!("%%+ 1 0 0 0 (Ink {index})\n"));
+    }
+    let data = format!("{header}%%EndComments\n");
+    for name_limit in [NameLimit::POSTSCRIPT, NameLimit::PDF] {
+        let inks = super::shortened_inks(data.as_bytes(), NameEncoding::default(), name_limit).unwrap();
+        assert_eq!(inks.len(), 1);
+        assert_eq!(inks.get(&full[..127]), Some(&full));
+    }
+
+    header.push_str(&format!("%%+ 1 0 0 0 (Ink {limit})\n%%EndComments\n"));
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
+
+    let other = header.replacen(creator, "Another Program", 1);
+    let inks = super::shortened_inks(other.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT);
+    assert_eq!(inks, Some(std::collections::HashMap::new()));
+}
+
+#[test]
+fn shortened_inks_returns_none_for_our_header_with_an_unreadable_custom_color_name() {
+    let creator = crate::ai_editing::CREATOR_TEXT;
+    let unreadable = "v".repeat(5000);
+    let full = "v".repeat(128);
+    let header = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({unreadable})\n%%+ 0 1 0 0 ({full})\n%%EndComments\n");
+    assert!(super::shortened_inks(header.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT).is_none());
+    // The file ends in the name, after a full line.
+    let cut = format!("%!PS-Adobe-3.0\n%%Creator: {creator}\n%%CMYKCustomColor: 1 0 0 0 ({}", "v".repeat(227));
+    assert_eq!(super::shortened_inks(cut.as_bytes(), NameEncoding::default(), NameLimit::POSTSCRIPT), None);
 }
 
 /// Gradient and pattern names past 1,024 bytes are shortened in the definitions, the palette and the
@@ -3979,6 +4028,62 @@ fn the_header_gives_the_author_and_custom_colors() {
     let plain = read_ok(&square).doc;
     assert_eq!(plain.metadata.author, "");
     assert!(plain.swatches.iter().all(|s| !s.name.starts_with("Ink")));
+}
+
+/// A string that a full header line doesn't end goes on in the `%%+` lines after it, wherever its
+/// line ends.
+#[test]
+fn header_strings_go_on_in_continuation_lines() {
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    for shift in 0..12 {
+        let long = |start: &str| format!("{start}{}{}end", "x".repeat(shift), " Zo\u{eb} (R&D) \\".repeat(40));
+        let (author, first, second, third) = (long("Author"), long("First"), long("Second"), long("Third"));
+        let string = |s: &str| crate::ps::bytes(s.as_bytes());
+        let mut header = String::new();
+        for (key, value) in [
+            ("%%For: ", format!("{} ()", string(&author))),
+            ("%%CMYKCustomColor: ", format!("0 1 0 0 {}", string(&first))),
+            ("%%+ ", format!("0 0 1 0 {}", string(&second))),
+            ("%%RGBCustomColor: ", format!("1 0.5 0 {}", string(&third))),
+            ("%%+ ", "0 0.5 1 (Short)".to_string()),
+        ] {
+            crate::ps::push_comment(&mut header, key, &value);
+        }
+        let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+        assert_eq!(r.doc.metadata.author, author, "{shift}");
+        for (name, color) in [
+            (first.as_str(), Color::cmyk(0.0, 1.0, 0.0, 0.0)),
+            (second.as_str(), Color::cmyk(0.0, 0.0, 1.0, 0.0)),
+            (third.as_str(), Color::rgb(1.0, 0.5, 0.0)),
+            ("Short", Color::rgb(0.0, 0.5, 1.0)),
+        ] {
+            assert_eq!(r.doc.swatch(name).map(|s| (s.paint.color(), s.spot)), Some((Some(color), true)), "{shift}: {name}");
+        }
+    }
+}
+
+/// A header string that no line ends is left out, without the comments after it.
+#[test]
+fn header_strings_without_an_end_are_left_out() {
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let open = format!("%%CMYKCustomColor: 0 1 0 0 (Open{}\n", "n".repeat(223));
+    assert_eq!(open.len(), 256, "a full line");
+    let more = format!("%%+ {}\n", "n".repeat(251)).repeat(100);
+    for header in [open.clone(), format!("{open}{more}"), format!("{open}%%+ ends early\n")] {
+        let r = read(stream_with_header(&format!("{header}%%RGBCustomColor: 1 0.5 0 (Ink C)\n%%+ 0 0.5 1 (Ink D)\n"), &square).as_bytes()).unwrap();
+        let read: Vec<&str> = r.doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(read, ["Ink C", "Ink D"], "{} bytes", header.len());
+    }
+    // Another comment ends the colors: the line after it is not one of them.
+    let header = format!("{open}%%Title: (Art)\n%%+ 0 0 1 0 (Of the title)\n");
+    let r = read(stream_with_header(&header, &square).as_bytes()).unwrap();
+    assert_eq!(r.doc.swatch("Of the title"), None);
+    // The next color of a full line, whether the line's string ends or not.
+    let closed = format!("%%CMYKCustomColor: 0 1 0 0 ({})\n", "n".repeat(226));
+    for line in [closed, open] {
+        let r = read(stream_with_header(&format!("{line}%%+ 0 0 1 0 (Next)\n"), &square).as_bytes()).unwrap();
+        assert_eq!(r.doc.swatch("Next").map(|s| s.paint.color()), Some(Some(Color::cmyk(0.0, 0.0, 1.0, 0.0))), "{line}");
+    }
 }
 
 /// A long name of a custom color in the header is shortened as a paint's is, so that the two share

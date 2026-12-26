@@ -101,6 +101,28 @@ fn a_spot_color_writes_the_image_in_its_ink() {
     assert!(String::from_utf8_lossy(&out).contains("/Separation/Ink"), "the ink's Separation space");
 }
 
+/// The spaces of an image have the shortened name of an ink whose own is past 127 bytes.
+#[test]
+fn an_image_in_a_spot_ink_with_a_long_name_has_its_shortened_name() {
+    let name = "v".repeat(128);
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some(name.clone()), tint: 1.0 };
+    let mut d = doc(ColorMode::Cmyk, Some(spot));
+    let Some(ink) = d.swatches.iter_mut().find(|s| s.name == "Ink") else { panic!("the Ink swatch") };
+    ink.name.clone_from(&name);
+    let shortened = |out: &ExportReport| out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+    let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    let found = images(&out.bytes);
+    assert!(found.contains(&("DeviceN".into(), vec![name[..127].into()], true)), "{found:?}");
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains(&format!("/Separation/{}/", &name[..127])) && !text.contains(&name), "{text}");
+    assert_eq!(shortened(&out), 1, "{:?}", out.warnings);
+    // A PDF/A file writes the image in process colors, so it has no name to shorten.
+    let settings = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    let out = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("without the spot ink")), "{:?}", out.warnings);
+    assert_eq!(shortened(&out), 0, "{:?}", out.warnings);
+}
+
 #[test]
 fn a_spot_colorized_image_keeps_the_ink_values_of_its_swatch() {
     let spot = Paint::Solid { color: Color::cmyk(0.0, 0.75, 0.75, 0.1), swatch: Some("Ink".into()), tint: 1.0 };

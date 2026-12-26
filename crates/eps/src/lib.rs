@@ -40,6 +40,7 @@
 mod ai_editing;
 mod ai_graph;
 mod ai_ops;
+mod colorants;
 pub mod dcs;
 mod gradient_key;
 mod import;
@@ -334,11 +335,13 @@ const THUMBNAIL: &str = "thumbnail";
 const MAX_NATIVE: u64 = 1 << 30;
 
 /// The DSC comments every file of ours has after its version line: creator, title, date,
-/// language level, data, and the spot colours `custom` with their CMYK equivalents.
+/// language level, data, and the spot colours `custom` with their CMYK equivalents. Every line is at
+/// most 255 characters: a longer title is cut, and the names of `custom` are within
+/// [`NameLimit::POSTSCRIPT`](vectorcraft_doc::ink_names::NameLimit::POSTSCRIPT).
 pub(crate) fn comments(s: &mut String, title: &str, created: Option<i64>, level: Level, custom: &[(String, [f32; 4])]) {
     use std::fmt::Write;
     let _ = writeln!(s, "%%Creator: VectorCraft {}", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(s, "%%Title: {}", ps::string(title));
+    let _ = writeln!(s, "{}", ps::comment("%%Title: ", title));
     if let Some(t) = created {
         let [y, mo, d, h, mi, se] = vectorcraft_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02} UTC)");
@@ -387,6 +390,7 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
     let _ = writeln!(s, "[1 0 0 -1 {} {}] cm", ps::num(-o.origin.x), ps::num(o.origin.y));
     s.push_str(body);
     s.push_str("Q\nend\nshowpage\n%%PageTrailer\n%%Trailer\n");
+    let mut s = ps::fold_lines(s);
     if let Some(native) = o.native.as_deref() {
         data_section(&mut s, NATIVE, &ps::deflate(native));
     }

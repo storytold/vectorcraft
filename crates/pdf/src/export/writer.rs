@@ -301,7 +301,8 @@ impl Writer {
 
     /// Take an exporter's warnings, Lab and RGB spot colors and images once its pages are drawn.
     pub(crate) fn absorb(&mut self, ex: Exporter) {
-        for w in ex.warnings {
+        let shortened = ex.shortened_inks.warnings(ex.long_inks.iter().map(String::as_str), "PDF");
+        for w in ex.warnings.into_iter().chain(shortened) {
             if !self.warnings.contains(&w) {
                 self.warnings.push(w);
             }

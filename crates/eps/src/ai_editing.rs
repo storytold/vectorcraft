@@ -16,9 +16,10 @@
 //!   artboards together don't fit on the canvas: the art, boxes and artboards are then written at
 //!   1/10 of their size), `%AI9_ColorModel` (1 RGB, 2 CMYK),
 //!   `%AI5_ArtFlags`, `%AI5_TargetResolution`, `%AI5_NumLayers`, `%AI5_OpenViewLayers` (a digit for
-//!   each layer, 7 shown and 6 hidden), `%AI7_GridSettings` (§2.1.1), and the version comment
-//!   `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace:
-//!   CanvasOrigin` ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
+//!   each layer, 7 shown and 6 hidden, when a line of 255 characters holds them),
+//!   `%AI7_GridSettings` (§2.1.1), and the version comment `%%AI8_CreatorVersion`
+//!   ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace: CanvasOrigin`
+//!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
 //!   ([`TEMPLATE_LAYERS_FLAGGED`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
@@ -1667,8 +1668,8 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
         let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
     }
     // The user and the organization (§2.1.1).
-    let _ = writeln!(s, "%%For: {} ()", ps::bytes(doc.metadata.author.as_bytes()));
-    let _ = writeln!(s, "%%Title: {}", ps::bytes(o.title.as_bytes()));
+    ps::push_comment(&mut s, "%%For: ", &format!("{} ()", ps::bytes(doc.metadata.author.as_bytes())));
+    ps::push_comment(&mut s, "%%Title: ", &ps::bytes(o.title.as_bytes()));
     if let Some(t) = o.created {
         let [y, mo, d, h, mi, _] = vectorcraft_doc::metadata::civil(t);
         let _ = writeln!(s, "%%CreationDate: ({mo}/{d}/{y:04}) ({h:02}:{mi:02})");
@@ -1691,12 +1692,13 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     s.push_str("%AI7_ImageSettings: 0\n");
     let spots = w.spot_swatches();
     for (i, (name, _)) in spots.iter().enumerate() {
-        let _ = writeln!(s, "{} {}", if i == 0 { "%%DocumentCustomColors:" } else { "%%+" }, ps::bytes(name.as_bytes()));
+        ps::push_comment(&mut s, if i == 0 { "%%DocumentCustomColors: " } else { ps::MORE }, &ps::bytes(name.as_bytes()));
     }
     for (i, (name, cmyk)) in spots.iter().enumerate() {
-        s.push_str(if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " });
-        ps::push_nums(&mut s, &cmyk.map(f64::from));
-        let _ = writeln!(s, "{}", ps::bytes(name.as_bytes()));
+        let mut color = String::new();
+        ps::push_nums(&mut color, &cmyk.map(f64::from));
+        color.push_str(&ps::bytes(name.as_bytes()));
+        ps::push_comment(&mut s, if i == 0 { "%%CMYKCustomColor: " } else { ps::MORE }, &color);
     }
     // The first artboard, left, bottom, right, top.
     let mut board = String::new();
@@ -1718,10 +1720,12 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     let _ = writeln!(s, "%AI5_ArtFlags: {ART_FLAGS}");
     let _ = writeln!(s, "%AI5_TargetResolution: {TARGET_RESOLUTION}");
     let _ = writeln!(s, "%AI5_NumLayers: {}", doc.layers.len());
-    // A digit for each layer: 7 shown, 6 hidden.
-    let views: String = doc.layers.iter().map(|l| if l.visible { '7' } else { '6' }).collect();
-    if !views.is_empty() {
-        let _ = writeln!(s, "%AI5_OpenViewLayers: {views}");
+    // A digit for each layer: 7 shown, 6 hidden. The layers themselves say it too, so the comment is
+    // left out when the line can't hold them all.
+    const VIEWS: &str = "%AI5_OpenViewLayers: ";
+    if (1..=ps::MAX_LINE - VIEWS.len()).contains(&doc.layers.len()) {
+        let views: String = doc.layers.iter().map(|l| if l.visible { '7' } else { '6' }).collect();
+        let _ = writeln!(s, "{VIEWS}{views}");
     }
     // Gridlines and subdivisions (§2.1.1, Table 6): in back, lines, in VectorCraft's grid gray.
     let (space, subdiv) = (ps::num(doc.grid.spacing), doc.grid.subdivisions);

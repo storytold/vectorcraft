@@ -20964,7 +20964,9 @@ documents every field:
   under `/Cyan`, `/Magenta`, `/Yellow` and `/Black`, and each spot ink under its name in `SeparationColorNames`, which
   lists spot inks only. A spot ink named `Default`, `HalftoneType` or `HalftoneName`, which are keys of that dictionary,
   is written as `Default Spot`, `HalftoneType Spot` or `HalftoneName Spot`, as one named `All` or `None` is
-  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. Overprints are always
+  written as `All Spot` or `None Spot`, with a number after it when a spot swatch has that name. A name longer than 127
+  bytes, the most a PostScript name holds, or than a line of the header comments has room for (206 characters, where a
+  byte outside printable ASCII takes four) is shortened with a warning. Overprints are always
   kept, so an overprinting process color is painted only in the inks it uses; paper white set to overprint puts no
   ink down, or knocks out with Document Setup's Discard White Overprint, while a tint above 0% of a spot swatch whose
   color is white prints in its spot ink and still overprints. When `spotsToProcess` or that ink's
