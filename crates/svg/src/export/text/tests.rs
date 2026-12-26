@@ -538,6 +538,32 @@ fn the_frames_of_a_clipping_story_keep_one_identity_each() {
     }
 }
 
+#[test]
+fn svg_source_marks_the_fill_copy_of_a_path_clipping_with_type() {
+    use craft_svg::tree::usvg::roxmltree;
+
+    let mut doc = Document::new(200.0, 100.0);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(point("Hi"))));
+    let mut appearance = Appearance::default_art();
+    appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    appearance.stroke_mut().unwrap().blend = BlendMode::Multiply;
+    let path_id = doc.alloc_id();
+    let path = Node::path(path_id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), appearance);
+    let mut pieces = Node::group(doc.alloc_id(), vec![Arc::new(text), Arc::new(path)]);
+    pieces.extras_mut().clip_pieces = true;
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(pieces)]);
+    group.set_clips(true);
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+    let source = crate::source::project(&doc).source;
+    let path_key = crate::source::PATH_KEY;
+    assert_eq!(source.matches(path_key).count(), 1, "{source}");
+    let xml = roxmltree::Document::parse(&source).unwrap();
+    let marked = xml.descendants().find(|node| node.attribute(path_key) == Some("true")).unwrap();
+    let owner = marked.ancestors().skip(1).find_map(|node| node.attribute("data-vc-source-node"));
+    assert_eq!(owner, Some(path_id.0.to_string().as_str()), "{source}");
+}
+
 /// Separating a frame to bake its effects keeps the text object's SVG identity on one element.
 #[test]
 fn baked_type_frame_keeps_one_text_identity() {

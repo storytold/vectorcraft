@@ -1009,8 +1009,7 @@ impl Writer<'_> {
     /// native fill carries it.
     fn editable_geometry(&self, n: &Node, tag: &str, items: &[(&AppearanceItem, &AppearanceItem)], bounds: Option<Rect>) -> (bool, bool) {
         let editable = self.opts.editor_markers
-            && !self.anonymous
-            && !self.suppress_identity
+            && !self.identity_hidden(n)
             && !self.type_frames
             && tag == "path"
             && n.appearance.effects.is_empty()
