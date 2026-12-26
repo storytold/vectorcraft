@@ -27372,7 +27372,7 @@ When generating those steps would create too many objects or nest the artwork to
 key's effects to the key and blends the results, so the steps can differ from the canvas. It then warns, with PDF and print
 warnings limited to jobs whose pages show the blend, a symbol that holds it or an object that does. A PDF with editing data
 for other apps also warns when that data, which holds all the art, lacks the steps. That data has a limit on the anchors of
-copied art too, and past it the blend stays live between its keys, which can also lack the copies their own effects make. These rules are VectorCraft's own.
+copied art too, and past it the blend stays live between its keys, or is written as its keys alone when its steps do not fit. The keys can also lack the copies their own effects make. These rules are VectorCraft's own.
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
