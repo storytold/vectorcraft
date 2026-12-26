@@ -1721,9 +1721,40 @@ pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<
         drop(source);
         return copied(bytes).map(Some);
     }
-    let clip = |text: &String| text.strip_prefix(CLIP_KEYWORD).is_some_and(|path| path.starts_with('\n'));
-    let description = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().filter(clip);
+    let description = clip_json(&mut d).map(|json| format!("{CLIP_KEYWORD}\n{json}"));
     write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref(), description.as_deref()).transpose()
+}
+
+/// The clipping path a TIFF's ImageDescription holds ([`CLIP_KEYWORD`]), as JSON.
+fn clip_json(d: &mut ShownDecoder<'_>) -> Option<String> {
+    let text = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok()?;
+    text.strip_prefix(CLIP_KEYWORD)?.strip_prefix('\n').map(Into::into)
+}
+
+/// Takes an image stored `w` by `h` to how it is seen when `orientation` turns or flips it.
+fn turn(orientation: image::metadata::Orientation, w: f64, h: f64) -> craft_geom::Affine {
+    use image::metadata::Orientation as O;
+    craft_geom::Affine::new(match orientation {
+        O::NoTransforms => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        O::FlipHorizontal => [-1.0, 0.0, 0.0, 1.0, w, 0.0],
+        O::Rotate180 => [-1.0, 0.0, 0.0, -1.0, w, h],
+        O::FlipVertical => [1.0, 0.0, 0.0, -1.0, 0.0, h],
+        O::Rotate90FlipH => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        O::Rotate90 => [0.0, 1.0, -1.0, 0.0, h, 0.0],
+        O::Rotate270FlipH => [0.0, -1.0, -1.0, 0.0, h, w],
+        O::Rotate270 => [0.0, -1.0, 1.0, 0.0, 0.0, w],
+    })
+}
+
+/// The ImageDescription of TIFF `bytes`, stored `w` by `h`, once `orientation` has turned it: its
+/// clipping path turned with its pixels. `None` for other images and ones without a clipping path
+/// that can be read.
+fn turned_clip(bytes: &[u8], orientation: image::metadata::Orientation, w: u32, h: u32) -> Option<String> {
+    use craft_geom::path::{MAX_READ_ANCHORS, PathData, with_anchor_budget};
+    let json = clip_json(&mut tiff_with_color(bytes)?)?;
+    let path: PathData = with_anchor_budget(MAX_READ_ANCHORS, || serde_json::from_str(&json).ok())?;
+    let path = path.transformed(turn(orientation, f64::from(w), f64::from(h)));
+    Some(format!("{CLIP_KEYWORD}\n{}", serde_json::to_string(&path).ok()?))
 }
 
 /// The bytes of a turned CMYK TIFF with its width and height ([`turned_cmyk`]).
@@ -1731,7 +1762,8 @@ pub type TurnedTiff = (Vec<u8>, (u32, u32));
 
 /// CMYK JPEG or TIFF `bytes` that `orientation` turns or flips, as Open and Place store them: their
 /// inks turned and written again as a CMYK TIFF with the resolution `ppi` of the turned pixels,
-/// with the turned width and height. A TIFF keeps its 8 or 16 bits (16 for deeper samples), a JPEG has 8, and both keep
+/// with the turned width and height. A TIFF keeps its 8 or 16 bits (16 for deeper samples) and its
+/// clipping path ([`CLIP_KEYWORD`]), turned with the pixels, a JPEG has 8, and both keep
 /// their CMYK ICC profile (a JPEG's put together from all its APP2 segments). `None` for other
 /// images, for CMYK TIFFs with an extra sample named as alpha and for CMYK images whose inks
 /// [`ImageBlob::cmyk`] doesn't read. An error when there isn't enough memory to read, turn or write
@@ -1755,7 +1787,8 @@ pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi:
         image::DynamicImage::ImageRgba16(v) => Samples::Sixteen(v.into_raw()),
         other => Samples::Eight(other.into_rgba8().into_raw()),
     };
-    let tiff = write_cmyk_tiff(size.0, size.1, samples, ppi, icc.as_deref()).transpose()?;
+    let clip = turned_clip(bytes, orientation, width, height);
+    let tiff = write_described_cmyk_tiff(size.0, size.1, samples, ppi, icc.as_deref(), clip.as_deref()).transpose()?;
     Ok(tiff.map(|tiff| (tiff, size)))
 }
 
@@ -3151,6 +3184,23 @@ mod tests {
         assert!(!blob.is_cmyk());
         assert_eq!(blob.cmyk(), None);
         assert_eq!(blob.gray_source(), None);
+    }
+
+    /// A clipping path around one pixel is around the same pixel after each orientation turns the
+    /// image.
+    #[test]
+    fn a_clipping_path_turns_with_its_pixels() {
+        for exif in 1..=8 {
+            let orientation = image::metadata::Orientation::from_exif(exif).unwrap();
+            // Only the last pixel of the first row is marked.
+            let mut px = image::DynamicImage::new_luma8(3, 2);
+            px.as_mut_luma8().unwrap().put_pixel(2, 0, image::Luma([255]));
+            px.apply_orientation(orientation);
+            let (x, y, _) = px.to_luma8().enumerate_pixels().find(|(_, _, p)| p.0 == [255]).map(|(x, y, p)| (x, y, *p)).unwrap();
+            let (x, y) = (f64::from(x), f64::from(y));
+            let clip = craft_geom::shapes::rectangle(craft_geom::Rect::new(2.0, 0.0, 3.0, 1.0)).transformed(turn(orientation, 3.0, 2.0));
+            assert_eq!(clip.bounds(), Some(craft_geom::Rect::new(x, y, x + 1.0, y + 1.0)), "orientation {exif}");
+        }
     }
 
     /// A TIFF of 32-bit inks after a reduced copy is stored as that image alone, at 16 bits, and a

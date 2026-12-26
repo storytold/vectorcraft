@@ -288,26 +288,36 @@ fn a_bigtiff_places_at_the_resolution_and_orientation_of_the_image_it_shows() {
 }
 
 /// A CMYK TIFF written again as the full image after a reduced copy keeps that image's clipping
-/// path, not the copy's.
+/// path, not the copy's, and turns it the way that image's orientation turns its pixels.
 #[test]
 fn a_cmyk_tiff_after_a_reduced_copy_keeps_its_clipping_path() {
     use tiff::encoder::{TiffEncoder, colortype::CMYK8};
     use tiff::tags::Tag;
     let clip = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, x, 1.0));
     let marker = |x: f64| format!("VectorCraft clip\n{}", serde_json::to_string(&clip(x)).unwrap());
-    let mut out = std::io::Cursor::new(Vec::new());
-    let mut enc = TiffEncoder::new(&mut out).unwrap();
-    let mut copy = enc.new_image::<CMYK8>(1, 1).unwrap();
-    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
-    copy.encoder().write_tag(Tag::ImageDescription, marker(1.0).as_str()).unwrap();
-    copy.write_data(&[0, 200, 0, 0]).unwrap();
-    let mut full = enc.new_image::<CMYK8>(3, 1).unwrap();
-    full.encoder().write_tag(Tag::ImageDescription, marker(2.0).as_str()).unwrap();
-    full.write_data(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]).unwrap();
-    let img = raster_image(&out.into_inner()).unwrap();
+    let open = |orientation: u16| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        let mut copy = enc.new_image::<CMYK8>(1, 1).unwrap();
+        copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+        copy.encoder().write_tag(Tag::ImageDescription, marker(1.0).as_str()).unwrap();
+        copy.write_data(&[0, 200, 0, 0]).unwrap();
+        let mut full = enc.new_image::<CMYK8>(3, 1).unwrap();
+        full.encoder().write_tag(Tag::ImageDescription, marker(2.0).as_str()).unwrap();
+        full.encoder().write_tag(Tag::Orientation, orientation).unwrap();
+        full.write_data(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]).unwrap();
+        raster_image(&out.into_inner()).unwrap()
+    };
+    let img = open(1);
     assert_eq!((img.width, img.height), (3, 1));
     assert!(img.blob.is_cmyk(), "its inks are kept");
     assert_eq!(img.clip, Some((clip(2.0), craft_geom::FillRule::EvenOdd)));
+    // A quarter turn counterclockwise puts the first pixel at the bottom.
+    let img = open(8);
+    assert_eq!((img.width, img.height), (1, 3));
+    assert!(img.blob.is_cmyk(), "its inks are kept");
+    let (path, rule) = img.clip.expect("its clipping path is kept");
+    assert_eq!((path.bounds(), rule), (Some(craft_geom::Rect::new(0.0, 1.0, 1.0, 3.0)), craft_geom::FillRule::EvenOdd));
 }
 
 /// A 16-bit RGB TIFF whose samples need more than the allowance (6 bytes a pixel), though its RGBA
