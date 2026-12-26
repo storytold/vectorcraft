@@ -124,7 +124,17 @@ pub static UI_EGUI: Split = Split {
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
-    Group::Targets(&[(Targets::All, &["vectorcraft-engine"])]),
+    Group::Targets(&[(
+        Targets::All,
+        &[
+            "vectorcraft-engine",
+            "vectorcraft-engine-test-support",
+            "vectorcraft-engine-tests-draw",
+            "vectorcraft-engine-tests-paint",
+            "vectorcraft-engine-tests-files",
+            "vectorcraft-engine-tests-session",
+        ],
+    )]),
     Group::Targets(&[(
         Targets::All,
         &[

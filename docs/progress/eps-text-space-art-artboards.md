@@ -1,0 +1,1 @@
+EPS export and PostScript printing write the layers of COLR and SVG color glyphs, and the tiles of a pattern that fills or strokes characters when the pattern's art is grouped, on artboards away from the document's origin too. Test: `crates/eps/src/tests.rs`.

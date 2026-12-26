@@ -34,6 +34,33 @@ fn inline_glyph(l: &TextLayout) -> &PositionedGlyph {
     l.glyphs.iter().find(|g| g.run == 1).expect("inline glyph")
 }
 
+/// Text typed after an inline graphic, or over it, has the leading of the text around it.
+#[test]
+fn typed_text_does_not_take_a_graphics_leading() {
+    let led = |t: &mut TextObject, leading: [Option<f64>; 3]| {
+        assert_eq!(t.runs.len(), 3);
+        for (r, l) in t.runs.iter_mut().zip(leading) {
+            r.style.leading = l;
+        }
+    };
+    let typed = |t: &TextObject, start: usize, end: usize| edit::insertion_style(&t.runs, start, end);
+    let after = 1 + INLINE_CHAR.len_utf8();
+    let mut t = text("A", art(1.0), "B", 20.0);
+    led(&mut t, [Some(24.0), Some(400.0), Some(30.0)]);
+    assert_eq!(typed(&t, after, after).leading, Some(24.0));
+    assert_eq!(typed(&t, 1, after).leading, Some(24.0), "over the graphic");
+    assert_eq!(typed(&t, after, after + 1).leading, Some(30.0), "over the text after it");
+    // Nothing before the graphic: the text after it.
+    let mut t = text("", art(1.0), "B", 20.0);
+    led(&mut t, [Some(24.0), Some(400.0), Some(30.0)]);
+    assert_eq!(typed(&t, after - 1, after - 1).leading, Some(30.0));
+    // The graphic alone: Auto.
+    let mut t = text("", art(1.0), "", 20.0);
+    led(&mut t, [Some(24.0), Some(400.0), Some(30.0)]);
+    let style = typed(&t, after - 1, after - 1);
+    assert_eq!((style.leading, style.size), (None, 20.0));
+}
+
 #[test]
 fn inline_art_advances_by_its_scaled_width_and_centres_on_the_cap_height() {
     let t = text("A", art(1.0), "B", 20.0);
@@ -362,8 +389,8 @@ fn a_pushed_in_line_leaves_the_gap_after_inline_art() {
     t.para.kinsoku_type = vectorcraft_doc::KinsokuShoriType::PushInFirst;
     t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 300.0, 200.0).to_path(0.1)) };
     let l = layout(FontDb::global(), &t);
-    if (l.glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if super::vertical::no_full_width_japanese_fonts(l.glyphs[0].advance) {
+        return;
     }
     assert!(l.glyphs[1].advance < 20.0 - 0.5, "the other gaps close up: {}", l.glyphs[1].advance);
     let art = inline_glyph(&l);

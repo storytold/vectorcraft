@@ -97,6 +97,13 @@ impl Member {
         let frame = upright_frame(n);
         Self { id: n.id, frame, angle: x_angle(frame) }
     }
+
+    /// Does the frame keep an area? [`place`] leaves an object whose frame is flattened to almost
+    /// none where it is.
+    pub fn has_area(&self) -> bool {
+        let det = self.frame.determinant();
+        det.is_finite() && det.abs() >= 1e-12
+    }
 }
 
 impl ObjectsOnPath {
@@ -341,8 +348,12 @@ impl Measured {
     }
     /// [`stops`] on this path.
     pub fn stops(&self, n: usize, spacing: Option<f64>, start: f64) -> Vec<(Point, f64)> {
+        self.iter_stops(n, spacing, start).collect()
+    }
+    /// The attachment positions in member order, without allocating a collection of positions.
+    pub fn iter_stops(&self, n: usize, spacing: Option<f64>, start: f64) -> impl Iterator<Item = (Point, f64)> + '_ {
         let (start, gap) = layout(self.len, self.closed, n, spacing, start);
-        (0..n).map(|i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i))).collect()
+        (0..n).map(move |i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i)))
     }
     /// [`stop`] on this path: `None` for an `i` of `n` or more.
     pub fn stop(&self, n: usize, spacing: Option<f64>, start: f64, i: usize) -> Option<(Point, f64)> {
@@ -425,8 +436,7 @@ fn tilt(rotate: f64) -> f64 {
 /// by `angle` (radians, the document's axes) instead of `m`'s angle: the frame's own scale, shear
 /// and reflection are kept. Symbol instances are measured by their art (`symbols`).
 fn placed_frame(n: &Node, symbols: &SymbolBoxes, m: &Member, pivot: u8, at: Point, angle: f64) -> Option<Affine> {
-    let det = m.frame.determinant();
-    if !det.is_finite() || det.abs() < 1e-12 || !at.x.is_finite() || !at.y.is_finite() || !angle.is_finite() || !m.angle.is_finite() {
+    if !m.has_area() || !at.x.is_finite() || !at.y.is_finite() || !angle.is_finite() || !m.angle.is_finite() {
         return None;
     }
     let mut local = n.clone();

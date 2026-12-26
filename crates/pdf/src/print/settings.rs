@@ -2,6 +2,8 @@
 //! falls back to its default, the checks that refuse values out of range, and the inks of a
 //! separation ([`PrintInk`]).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 
@@ -286,7 +288,22 @@ choice! {
     OutputMode {
         Composite = "composite", "Composite";
         Separations = "separations", "Separations";
+        /// One composite page that PostScript output asks the output device to separate.
+        InRip = "inRipSeparations", "In-RIP Separations";
     } default Composite
+}
+
+impl OutputMode {
+    /// Whether the job separates into inks, on pages of its own or in the output device: the ink
+    /// list, Convert All Spot Colors to Process and Overprint Black apply.
+    pub fn separates(self) -> bool {
+        self != Self::Composite
+    }
+
+    /// The ids of the modes that separate ([`Self::separates`]).
+    pub fn separating_ids() -> impl Iterator<Item = &'static str> {
+        Self::ALL.iter().filter(|m| m.separates()).map(|m| m.id())
+    }
 }
 
 choice! {
@@ -312,6 +329,15 @@ choice! {
         Subset = "subset", "Subset";
         Complete = "complete", "Complete";
     } default Subset
+}
+
+/// The most printer driver options the settings keep ([`PrintSettings::printer_options`]).
+pub const MAX_PRINTER_OPTIONS: usize = 400;
+
+/// Whether `s` can be a printer driver's keyword (a PPD option or choice name): 1–64 visible
+/// ASCII characters without `/`, `:`, `=` or `"`, which the print spooler reads as separators.
+pub fn driver_keyword(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b':' | b'=' | b'"'))
 }
 
 /// File → Print settings (the dialog's sections; what [`vectorcraft_doc::Document::print_setup`]
@@ -373,6 +399,11 @@ pub struct PrintSettings {
     pub tile_origin: TileOrigin,
     // Advanced.
     pub advanced: PrintAdvanced,
+    /// The printer driver's own job options, by keyword (`InputSlot` → `Tray2`): the paper tray,
+    /// the media type and the other options the printer's driver offers (CUPS: its PPD). They go
+    /// with the job as they are; a choice that is empty leaves the option to the printer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub printer_options: BTreeMap<String, String>,
 }
 
 impl Default for PrintSettings {
@@ -409,6 +440,7 @@ impl Default for PrintSettings {
             color: PrintColor::default(),
             tile_origin: TileOrigin::default(),
             advanced: PrintAdvanced::default(),
+            printer_options: BTreeMap::new(),
         }
     }
 }
@@ -461,8 +493,9 @@ pub struct PrintOutput {
     pub image: PrintImage,
     /// Separate spot colours into process inks: no spot plates.
     pub spots_to_process: bool,
-    /// Separations: solid 100% black fills and strokes overprint, the characters' too, in the
-    /// printed copy only ([`super::printed_document`]). Composite output leaves it unused.
+    /// Separations ([`OutputMode::separates`]): solid 100% black fills and strokes overprint, the
+    /// characters' too, in the printed copy only ([`super::printed_document`]). Composite output
+    /// leaves it unused.
     pub overprint_black: bool,
     /// Per-ink options, by ink name; inks not listed print with their defaults.
     pub inks: Vec<InkSettings>,
@@ -582,7 +615,8 @@ pub struct PrintColor {
     pub preserve_numbers: bool,
     /// The printer profile (an RGB or CMYK profile by name): composite output converts colours to
     /// it with the intent (CMYK colours keep their numbers with `preserve_numbers`), and
-    /// separations separate with it when it is a CMYK one. Empty: colours print as they are.
+    /// separations separate with it when it is a CMYK one. Empty: composite output writes the
+    /// document's colors as [`DocumentColors`] says.
     pub profile: String,
 }
 
@@ -590,6 +624,23 @@ impl Default for PrintColor {
     fn default() -> Self {
         Self { intent: Intent::RelativeColorimetric, preserve_numbers: true, profile: String::new() }
     }
+}
+
+choice! {
+    /// How composite PDF output writes the colors of a CMYK document that has no printer profile
+    /// ([`PrintColor::profile`]), by where the job goes. RGB documents, separations, PostScript and
+    /// jobs with a printer profile are written the same way with each.
+    DocumentColors {
+        /// With their own numbers, tagged with the document's CMYK profile. Art with overprints
+        /// that are kept stays device CMYK, which overprints ink by ink, and the profile is the
+        /// file's output intent.
+        Profile = "profile", "Document Profile";
+        /// With their own numbers as device CMYK, for a printer that interprets the PDF itself.
+        Device = "device", "Device CMYK";
+        /// Converted to sRGB, for a route that draws the pages in RGB. Spot and Registration colors
+        /// and printer's marks are converted too, and overprints knock out unless they are simulated.
+        Srgb = "srgb", "sRGB";
+    } default Profile
 }
 
 choice! {
@@ -692,6 +743,17 @@ impl PrintSettings {
         let profile = self.color.profile.trim();
         if !profile.is_empty() && cms::profile(profile).is_none_or(|p| p.kind == ProfileKind::Gray) {
             return Err(PdfError::BadSetting(format!("color.profile: no RGB or CMYK profile is called “{profile}”")));
+        }
+        if self.printer_options.len() > MAX_PRINTER_OPTIONS {
+            return Err(PdfError::BadSetting(format!("printerOptions: at most {MAX_PRINTER_OPTIONS} options")));
+        }
+        for (key, value) in &self.printer_options {
+            if !driver_keyword(key) {
+                return Err(PdfError::BadSetting(format!("printerOptions: `{key}` is not a printer option's keyword (such as InputSlot)")));
+            }
+            if !value.is_empty() && !driver_keyword(value) {
+                return Err(PdfError::BadSetting(format!("printerOptions.{key}: `{value}` is not a choice's keyword (such as Tray2)")));
+            }
         }
         for ink in &self.output.inks {
             if let Some(f) = ink.frequency {

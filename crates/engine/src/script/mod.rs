@@ -56,6 +56,10 @@
 //! `Document.print` to a printer prepares its job in memory; the session holds the jobs of a run
 //! only after the run's changes are kept, for the frontend to send once the person approves them
 //! ([`printing`]).
+//!
+//! `app.saveWorkspace` and the other workspace methods change the run's copy of the frontend's
+//! workspaces; the session holds the changes of a run that is kept, for the frontend to make
+//! ([`workspaces`]).
 
 pub mod actions;
 pub mod console;
@@ -66,6 +70,7 @@ pub mod include;
 pub mod palettes;
 pub mod printing;
 pub mod scriptui;
+pub mod workspaces;
 
 pub use dialogs::{DialogAnswer, DialogKind, ScriptDialog};
 pub use palettes::{ScriptPalette, Waiting};
@@ -83,12 +88,14 @@ use vectorcraft_js::{
 };
 
 use crate::{
-    Clipboard, DocState, DrawMode, EngineError, Journal, NodeId, PaintDefaults, Result, Session, cmd, command_specs, guard, waits_for_tool_edit,
+    Clipboard, DocState, DrawMode, EngineError, Journal, NodeId, PaintDefaults, Result, Session, cmd, command_specs, guard, history::Holds,
+    waits_for_tool_edit,
 };
 
 pub mod files;
 pub mod folder;
 pub mod startup;
+pub(crate) mod user_text;
 
 /// The most bytes of source a run takes, as a file or as `source`.
 pub const MAX_SOURCE_BYTES: usize = 8 << 20;
@@ -98,6 +105,9 @@ pub const DEFAULT_FUEL: u64 = 1_000_000_000;
 pub const MAX_FUEL: u64 = 100_000_000_000;
 /// The instructions one slice of a run executes before the interface draws again.
 pub const SLICE_FUEL: u64 = 500_000;
+/// The instructions the getters of a run that was stopped, or that ended outside a slice, may take
+/// while its palettes are read (VectorCraft's own value, ten slices).
+const ENDED_REFRESH_FUEL: u64 = 10 * SLICE_FUEL;
 /// The heap one run may use.
 #[cfg(not(target_arch = "wasm32"))]
 pub const HEAP_BYTES: usize = 256 << 20;
@@ -163,8 +173,13 @@ pub const STEP_LABEL: &str = "Run Script";
 
 /// `id`, as `vc.run` is given it, is one a script may not run: a command that would leave the run's
 /// transaction, change something outside the documents that a rollback could not put back, or clear
-/// the undo steps from before the run, which the run keeps.
+/// the undo steps from before the run, which the run keeps. Of the `plugin.*` commands a script may
+/// run only `plugin.run`, an installed filter's run on the documents; the commands plug-ins add
+/// (`plugin.<id>.<command>`) are refused with the ones that install, approve and remove plug-ins.
+/// What a filter writes to its own settings and cache, with the permissions a person granted it, is
+/// the one change of `plugin.run` that a rollback leaves in place, as an undo does.
 pub fn refused_to_scripts(id: &str) -> bool {
+    const ALLOWED: &[&str] = &["script.check", "stroke.widthProfile.setStart", "plugin.run"];
     const PREFIXES: &[&str] = &[
         "script.",
         "plugin.",
@@ -179,11 +194,15 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "file.recovery.",
         "stroke.widthProfile.",
         "proof.",
+        "history.",
     ];
     const IDS: &[&str] = &[
         "text.addFontFiles",
         "text.findFontFiles",
         "text.rescanFonts",
+        "text.useDocumentFonts",
+        "document.installFont",
+        "document.removeInstalledFont",
         "links.findFiles",
         "file.place.queue",
         "color.loadProfile",
@@ -198,7 +217,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "edit.clearHistory",
     ];
     let saved_preset = (id.contains("resets.") || id.contains(".preset.")) && !id.ends_with(".list") && !id.ends_with(".apply");
-    id != "script.check" && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
+    !ALLOWED.contains(&id) && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
 }
 
 /// The error for a script's command that [`refused_to_scripts`] names.
@@ -492,8 +511,10 @@ struct World {
     fill_active: bool,
     draw_mode: DrawMode,
     draw_inside: Option<NodeId>,
+    draw_mode_picks: u64,
     clipboard: Clipboard,
     clipboard_copied: bool,
+    repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -513,8 +534,8 @@ struct World {
 
 /// The choices outside the documents that a script's commands can change: the preferences, the
 /// global edit options, the Select Similar Objects attribute, the recent URLs, the chosen gradient stop, freeform point and appearance
-/// item, the Eyedropper's sample, the envelope defaults, the Caps Lock state, whether `view.capsLock` set it, and
-/// whether Overprint Preview turns on when the run ends.
+/// item, the Eyedropper's sample, the envelope defaults, the Repeater new Repeaters take their settings from, the Caps
+/// Lock state, whether `view.capsLock` set it, and whether Overprint Preview turns on when the run ends.
 #[derive(Clone)]
 struct Choices {
     prefs: crate::Prefs,
@@ -530,6 +551,7 @@ struct Choices {
     freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     active_appearance_item: Option<cmd::appearance::ActiveItem>,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
+    repeater_last: Option<cmd::repeater::last::LastRepeater>,
 }
 
 impl Choices {
@@ -548,6 +570,7 @@ impl Choices {
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             envelope_defaults: s.envelope_defaults,
+            repeater_last: s.repeater_last.clone(),
         }
     }
 
@@ -568,6 +591,7 @@ impl Choices {
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.envelope_defaults = self.envelope_defaults;
+        s.repeater_last = self.repeater_last;
     }
 
     fn swap(&mut self, s: &mut Session) {
@@ -585,25 +609,27 @@ impl Choices {
         swap(&mut self.freeform_point, &mut s.freeform_point);
         swap(&mut self.active_appearance_item, &mut s.active_appearance_item);
         swap(&mut self.envelope_defaults, &mut s.envelope_defaults);
+        swap(&mut self.repeater_last, &mut s.repeater_last);
     }
 }
 
 /// The preferences after a run: `current`, the session's, which the app may have changed while the
 /// run went on, with each preference the run changed from `start` set to the run's value. A
 /// preference the run emptied, which is then left out of the saved form, is left out of the result.
-/// The values scripts store with `app.preferences` are merged the same way one key at a time.
+/// The values scripts store with `app.preferences` are merged the same way one key at a time, and the
+/// perspective grid presets the run imported are added to the saved ones.
 fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs) -> crate::Prefs {
-    const SCRIPT_KEYS: &str = "scriptPreferences";
+    const MERGED_BELOW: [&str; 2] = ["scriptPreferences", "perspectivePresets"];
     let (Ok(Value::Object(start_json)), Ok(Value::Object(run_json)), Ok(Value::Object(mut out))) =
         (serde_json::to_value(start), serde_json::to_value(run), serde_json::to_value(current))
     else {
         return current.clone();
     };
-    for key in start_json.keys().filter(|k| *k != SCRIPT_KEYS && !run_json.contains_key(*k)) {
+    for key in start_json.keys().filter(|k| !MERGED_BELOW.contains(&k.as_str()) && !run_json.contains_key(*k)) {
         out.remove(key);
     }
     for (key, value) in run_json {
-        if key != SCRIPT_KEYS && start_json.get(&key) != Some(&value) {
+        if !MERGED_BELOW.contains(&key.as_str()) && start_json.get(&key) != Some(&value) {
             out.insert(key, value);
         }
     }
@@ -617,6 +643,7 @@ fn merged_prefs(start: &crate::Prefs, run: &crate::Prefs, current: &crate::Prefs
             script.insert(key.clone(), value.clone());
         }
     }
+    cmd::perspgrid::merge_run_presets(&start.perspective_presets, &run.perspective_presets, &mut merged.perspective_presets);
     merged
 }
 
@@ -628,6 +655,7 @@ impl World {
         for st in &mut docs {
             st.history.undo.clear();
             st.history.redo.clear();
+            st.history.bookmarks.clear();
             st.history.start_swatch_prefix();
         }
         Self {
@@ -638,8 +666,10 @@ impl World {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
             clipboard_copied: s.clipboard_copied,
+            repeater_geometry_clipboard: s.repeater_geometry_clipboard.clone(),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -665,8 +695,10 @@ impl World {
         swap(&mut self.fill_active, &mut s.fill_active);
         swap(&mut self.draw_mode, &mut s.draw_mode);
         swap(&mut self.draw_inside, &mut s.draw_inside);
+        swap(&mut self.draw_mode_picks, &mut s.draw_mode_picks);
         swap(&mut self.clipboard, &mut s.clipboard);
         swap(&mut self.clipboard_copied, &mut s.clipboard_copied);
+        swap(&mut self.repeater_geometry_clipboard, &mut s.repeater_geometry_clipboard);
         swap(&mut self.untitled_counter, &mut s.untitled_counter);
         swap(&mut self.menu, &mut s.menu);
         swap(&mut self.last_solid, &mut s.last_solid);
@@ -682,8 +714,16 @@ impl World {
 /// The commands that can change the clipboard and still fail, or still be put back because their
 /// result cannot reach the script, and that do not put it back themselves. The clipboard can hold
 /// a great deal, so a savepoint copies it only for these.
-const CAN_FAIL_AFTER_COPYING: &[&str] =
-    &["action.batch", "artboard.copy", "artboard.cut", "clipboard.importSvg", "command.batch", "edit.copy", "edit.cut"];
+const CAN_FAIL_AFTER_COPYING: &[&str] = &[
+    "action.batch",
+    "artboard.copy",
+    "artboard.cut",
+    "clipboard.importSvg",
+    "command.batch",
+    "edit.copy",
+    "edit.cut",
+    "object.repeater.geometry.copy",
+];
 
 /// The commands that remove a document's undo history, or the document: a savepoint keeps a whole
 /// copy of the histories for these. Any other command that removes or changes a step under the
@@ -708,8 +748,10 @@ pub(crate) struct Savepoint {
     fill_active: bool,
     draw_mode: DrawMode,
     draw_inside: Option<NodeId>,
+    draw_mode_picks: u64,
     /// The clipboard, [`Session::clipboard_copied`] and [`Session::copies`].
     clipboard: Option<(Clipboard, bool, u64)>,
+    repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -747,7 +789,9 @@ impl Savepoint {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: CAN_FAIL_AFTER_COPYING.contains(&id).then(|| (s.clipboard.clone(), s.clipboard_copied, s.copies)),
+            repeater_geometry_clipboard: s.repeater_geometry_clipboard.clone(),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -765,7 +809,7 @@ impl Savepoint {
     pub(crate) fn keep(self, s: &mut Session) {
         for saved in &self.docs {
             if let Some(st) = s.docs.iter_mut().find(|d| d.uid == saved.state.uid) {
-                st.history.release(&saved.mark);
+                st.history.release(&saved.mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
             }
         }
     }
@@ -778,16 +822,17 @@ impl Savepoint {
         let mut docs = Vec::with_capacity(self.docs.len());
         for SavedDoc { mut state, mark, whole } in self.docs {
             let now = s.docs.iter_mut().find(|d| d.uid == state.uid).map(|d| std::mem::take(&mut d.history));
+            let holds = Holds::new(&state.doc, state.interaction.as_ref(), state.undo_group.as_ref());
             state.history = match (whole, now) {
                 (Some(history), _) => history,
                 (None, Some(mut history)) => {
-                    exact &= history.put_back(mark);
+                    exact &= history.put_back(mark, holds);
                     history
                 }
                 (None, None) => {
                     exact = false;
                     let mut history = crate::History::default();
-                    history.put_back(mark);
+                    history.put_back(mark, holds);
                     history
                 }
             };
@@ -800,11 +845,13 @@ impl Savepoint {
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
         s.draw_inside = self.draw_inside;
+        s.draw_mode_picks = self.draw_mode_picks;
         if let Some((clipboard, copied, copies)) = self.clipboard {
             s.clipboard = clipboard;
             s.clipboard_copied = copied;
             s.copies = copies;
         }
+        s.repeater_geometry_clipboard = self.repeater_geometry_clipboard;
         s.untitled_counter = self.untitled_counter;
         s.menu = self.menu;
         s.last_solid = self.last_solid;
@@ -1210,6 +1257,14 @@ impl Host {
         failed
     }
 
+    /// Ends the file writes of a run that failed or was stopped: the files it left open are written,
+    /// and the getters read to show its palettes write none ([`files::Disk::end_all_writes`]). The
+    /// run fails already, so a file it could not write is left out of `written`.
+    fn end_files(&self) {
+        let _ = self.flush_files();
+        self.disk.borrow_mut().end_all_writes();
+    }
+
     fn over(&self, limit: &str) -> HostError {
         HostError::Abort(limit.to_string())
     }
@@ -1290,10 +1345,27 @@ struct Job {
     /// The documents open when the run began, by [`DocState::uid`].
     start_uids: Vec<u64>,
     name: String,
-    /// The file-access scope `script.run` came in, which every slice runs in.
+    /// The file-access scope `script.run` came in, which every slice runs in, narrowed by each answer ([`Job::answered`]).
     scope: crate::file_access::ScopeHandle,
     /// The script has ended, and the run waits for the person's growth answer before it is kept.
     finished: bool,
+    /// The slice that ended the script gave the host its engine's palettes as the script left them.
+    palettes_shown: bool,
+}
+
+impl Job {
+    /// Holds the rest of the run to the file access of the caller that answers what the run waits at as well: a script
+    /// that a person started goes on inside the automation roots once a control request answers its dialog. The files it
+    /// has open are held to them too.
+    fn answered(&mut self) {
+        self.scope = self.scope.clone().within_current();
+        let written = self.scope.clone().run(|| {
+            let mut disk = self.host.disk.borrow_mut();
+            disk.hold_to_roots();
+            disk.take_written()
+        });
+        self.host.note_written(written);
+    }
 }
 
 /// The `Data` for a JSON value, within `limits`. When it does not fit, the error is the place in
@@ -1414,7 +1486,10 @@ fn raise_ids(s: &mut Session) {
         if let Some(&mark) = marks.get(&st.uid)
             && mark > st.doc.peek_next_id()
         {
+            let before = Arc::as_ptr(&st.doc);
             st.change_unsaved(|d| Arc::make_mut(d).raise_next_id(mark));
+            // Leaving symbol editing without an edit compares the entering step's state with the return's.
+            st.history.symbol_edit_return.rebind(before, &st.doc);
         }
     }
     s.script_high_water = marks;
@@ -1438,6 +1513,10 @@ fn note_ids(s: &mut Session) {
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
     s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host));
+    // The passes of an `action.batch` are batches too.
+    if matches!(id, "command.batch" | "action.batch") {
+        s.script_style_trail.text_selection = dom::held_text_selection(host);
+    }
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
     // query that fills the clipboard (`clipboard.importSvg`) takes one too, for the clipboard.
@@ -1518,7 +1597,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let bytes = args.iter().map(data_size).sum();
     host.charge_call(bytes)?;
     bump(&host.counts.vc_run);
-    let r = command(host, &id, &params);
+    // The point changes that wait may move the selected text to another frame.
+    let r = dom::flush(host).and_then(|()| dom::settle_text_selection(host)).and_then(|()| command(host, &id, &params));
     dom::forget_removed(host)?;
     r
 }
@@ -1616,6 +1696,9 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     }
     // The resource names the command's steps compared are charged whoever ran it.
     dom::charge_scanned(host)?;
+    if crossed.is_ok() {
+        dom::follow_text_selection(host, id, params, &value)?;
+    }
     crossed.map(|data| (data, value))
 }
 
@@ -1627,7 +1710,9 @@ pub(crate) type StyleLists =
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
 /// documents a step reverted. It also holds each open document as the last step left it, and the
-/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+/// swatches, symbols, graphic styles and brushes a step removed or renamed, the gradient swatches
+/// whose stops it changed, and whether a step of a batch ended the run's text selection
+/// ([`note_selecting_step`]).
 #[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
@@ -1636,9 +1721,21 @@ pub(crate) struct StyleTrail {
     /// Whether the run holds resource objects, so that the steps note what they remove.
     watch_resources: bool,
     docs: Vec<(u64, Arc<crate::Document>)>,
-    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
+    /// Whether the step now running is a `swatch.merge`, an undo or a redo, which can end the link of
+    /// a gradient stop in another way than by removing the swatch it names. Taken by
+    /// [`note_resources`].
+    pub(crate) relinked: bool,
+    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
+    /// For a batch: the uid of the document the run has text selected in, that document's selection,
+    /// and its selections while the text was in other frames ([`dom::held_text_selection`]).
+    text_selection: Option<(u64, crate::Selection, Vec<crate::Selection>)>,
+    /// Whether a step of the batch changed that document's selection.
+    ends_text_selection: bool,
+    /// The uids of the documents a step of the batch chose the selected objects of
+    /// ([`dom::selects_objects`]).
+    objects_chosen: std::collections::HashSet<u64>,
 }
 
 impl StyleTrail {
@@ -1684,11 +1781,43 @@ pub(crate) fn note_style_lists(s: &mut Session) {
     note_resources(s);
 }
 
+/// After the step `id` of a batch, which ran with `params` and gave `reply`: notes whether the step
+/// ends the text selection of the script that runs the batch ([`dom::after_kept_command`]), as the
+/// same command on its own does. It does when it changed the selection of the text's document, also
+/// when a later step puts it back, or selected the objects that were selected already. An undo or a
+/// redo that puts back the selection from while the text was in another frame does not. A step that
+/// selects objects is noted also while no text is selected. A preview's steps are not noted: a
+/// script's preview is canceled, which puts the selection back.
+pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, reply: &Value) {
+    if !s.script_in_run || s.previewing {
+        return;
+    }
+    if dom::selects_objects(id, params, reply)
+        && let Some(uid) = s.active().map(|st| st.uid)
+    {
+        s.script_style_trail.objects_chosen.insert(uid);
+    }
+    if s.script_style_trail.ends_text_selection {
+        return;
+    }
+    let Some((uid, objects, past)) = &mut s.script_style_trail.text_selection else { return };
+    let st = s.docs.iter().find(|d| d.uid == *uid);
+    if matches!(id, "edit.undo" | "edit.redo")
+        && let Some(st) = st.filter(|st| st.selection != *objects)
+        && let Some(then) = past.iter_mut().find(|then| **then == st.selection)
+    {
+        std::mem::swap(objects, then);
+    }
+    s.script_style_trail.ends_text_selection = st.is_none_or(|st| st.selection != *objects);
+}
+
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
-/// symbols, styles and brushes the documents no longer have, when the run holds objects for them
-/// ([`dom::after_kept_command`]). A document the trail already compared is not compared again.
+/// symbols, styles and brushes the documents no longer have, and the gradient swatches whose stops
+/// changed, when the run holds objects for them ([`dom::after_kept_command`]). A document the trail
+/// already compared is not compared again.
 fn note_resources(s: &mut Session) {
     let trail = &mut s.script_style_trail;
+    let relinked = std::mem::take(&mut trail.relinked);
     if !trail.watch_resources {
         return;
     }
@@ -1699,10 +1828,10 @@ fn note_resources(s: &mut Session) {
             continue;
         };
         if !Arc::ptr_eq(&last.1, &st.doc) {
-            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc, relinked);
             trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
-            for (kind, name) in gone {
-                trail.resources_gone.insert((st.uid, kind, name));
+            for (what, name) in gone {
+                trail.resources_gone.insert((st.uid, what, name));
             }
             last.1 = st.doc.clone();
         }
@@ -1719,6 +1848,7 @@ pub(crate) fn retained_style_lists(s: &Session) -> usize {
 /// of a crossing throws a `RangeError`.
 fn vc_document(host: &Host) -> std::result::Result<Data, HostError> {
     dom::flush(host)?;
+    dom::settle_text_selection(host)?;
     let s = host.session.borrow();
     let Some(st) = s.active() else { return Ok(Data::Null) };
     let ids: Vec<u64> = st.selection.objects.iter().take(1_000).map(|i| i.0).collect();
@@ -2075,6 +2205,13 @@ impl Session {
         self.script_key.is_some() || !self.script_queue.is_empty()
     }
 
+    /// How many runs started in this session, which is the number of the run that started last. A
+    /// caller that waits for the run it started compares it, since another run replaces that run's
+    /// report ([`Self::script_report`]).
+    pub fn script_run_count(&self) -> u64 {
+        self.script_runs
+    }
+
     /// The named engine of the running script.
     fn running_engine(&self) -> Option<String> {
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.engine.clone())).flatten()
@@ -2197,6 +2334,20 @@ impl Session {
         std::mem::take(&mut self.script_prints)
     }
 
+    /// The changes to the workspaces the kept runs made, in order, which the session no longer
+    /// holds: the frontend makes them ([`workspaces`]).
+    pub fn take_script_workspace_changes(&mut self) -> Vec<workspaces::WorkspaceChange> {
+        std::mem::take(&mut self.script_workspace_changes)
+    }
+
+    /// Adds to the last run's report (`workspaceError`) why the frontend left out changes the run
+    /// made to the workspaces.
+    pub fn report_script_workspace_error(&mut self, error: &str) {
+        if let Some(report) = self.script_report.as_mut().and_then(Value::as_object_mut) {
+            report.insert("workspaceError".into(), json!(error));
+        }
+    }
+
     /// The Script Console: the lines of this session's runs, oldest first.
     pub fn script_console(&self) -> &console::Console {
         &self.script_console
@@ -2268,6 +2419,9 @@ impl Session {
             if let Some(dialogs::OnYes::ExternalScriptWarningOff) = j.host.dialogs.take_approved() {
                 j.world.choices.prefs.show_external_script_warning = false;
             }
+            if given {
+                j.answered();
+            }
             given
         })
         .unwrap_or(false)
@@ -2296,7 +2450,12 @@ impl Session {
     /// waits, when nothing waits or the dialog cannot take the event ([`scriptui::check_event`]).
     pub fn script_window_answer(&mut self, event: UiEvent) -> std::result::Result<(), String> {
         let Some(k) = self.script_key.as_ref().filter(|_| !self.script_stop.is_set()) else { return Err("no script dialog waits".into()) };
-        with_job(k, |j| j.host.dialogs.window_answer(&mut j.realm, event)).unwrap_or_else(|| Err("no script dialog waits".into()))
+        with_job(k, |j| {
+            j.host.dialogs.window_answer(&mut j.realm, event)?;
+            j.answered();
+            Ok(())
+        })
+        .unwrap_or_else(|| Err("no script dialog waits".into()))
     }
 
     /// The file dialog (`File.openDialog`, `File.saveDialog`, `Folder.selectDialog` and the objects'
@@ -2320,9 +2479,18 @@ impl Session {
             if let Err(e) = j.realm.answer(data) {
                 j.host.disk.borrow_mut().failed = Some(e);
             }
+            j.answered();
             true
         })
         .unwrap_or(false)
+    }
+
+    /// Holds the rest of the running script to the file access of the caller as well, as an answer to its dialog does:
+    /// for an event that waits until the script can take it.
+    pub fn script_answer_queued(&mut self) {
+        if let Some(k) = &self.script_key {
+            with_job(k, Job::answered);
+        }
     }
 
     /// The name of the running script.
@@ -2339,6 +2507,7 @@ impl Session {
                     h.continues.set(h.continues.get() + 1);
                     h.allowance_objects.set(h.allowance_objects.get().saturating_add(growth_objects()));
                     h.allowance_bytes.set(h.allowance_bytes.get().saturating_add(growth_bytes()));
+                    j.answered();
                 }
             });
         }
@@ -2394,8 +2563,10 @@ impl Session {
         // The job's working copy went with it, with the documents the run opened.
         self.plugin_events_script_ended(false);
         raise_ids(self);
+        self.follow_bookmarks();
         self.script_stop.clear();
-        self.reset_tool();
+        self.restart_tool();
+        self.restore_user_text();
         cmd::compositefonts::sync(self);
     }
 
@@ -2437,7 +2608,10 @@ impl Session {
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
         let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
-        self.reset_tool();
+        // The text the person has selected, which the script reads and the tool gets back.
+        let user_text = self.user_text();
+        self.restart_tool();
+        self.script_user_text = user_text.filter(|text| self.has_user_text(text));
         let open: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
         self.script_high_water.retain(|uid, _| open.contains(uid));
         self.script_stop.clear();
@@ -2595,10 +2769,15 @@ impl Session {
         // The printers the frontend listed are this run's alone, and a run may not print while
         // jobs an earlier run prepared still wait for the person.
         host.dom.start_printing(self.script_printers.take(), !self.script_prints.is_empty());
+        if let Some(text) = &self.script_user_text {
+            host.dom.start_text(text.uid, text.selection.clone());
+        }
+        host.dom.workspaces.start(self.script_workspaces.take());
         *link.borrow_mut() = Some(host.clone());
         let args = match to_data(&Value::Object(request.args), &DataLimits::default(), 0, &mut (0, 0)) {
             Ok(args) => args,
             Err(place) => {
+                self.restore_user_text();
                 self.return_engine(engine.as_deref(), &link, (!fresh).then_some(realm));
                 return Err(EngineError::BadParams { cmd: "script.run".into(), msg: format!("`args{place}` is nested more than 64 levels deep") });
             }
@@ -2658,6 +2837,7 @@ impl Session {
             let keep = !fresh && e.kind != RunErrorKind::Internal;
             self.return_engine(engine.as_deref(), &link, keep.then_some(realm));
             self.keep_engines_palettes();
+            self.restore_user_text();
             let mut report = failure_report(&name, &e, file.as_deref(), &host, 0, 0);
             close_run(self, &host, &mut report, ending(&e.kind));
             let message = failure_text(&report);
@@ -2666,7 +2846,18 @@ impl Session {
         }
         let scope = crate::file_access::ScopeHandle::capture();
         let (run, line_name) = (host.run, host.name.clone());
-        let job = Job { realm, host, link, engine, world: World::working(self), start_uids: open, name: name.clone(), scope, finished: false };
+        let job = Job {
+            realm,
+            host,
+            link,
+            engine,
+            world: World::working(self),
+            start_uids: open,
+            name: name.clone(),
+            scope,
+            finished: false,
+            palettes_shown: false,
+        };
         let id = NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         JOBS.with(|jobs| jobs.borrow_mut().insert(id, job));
         self.script_key = Some(JobKey { id, run, name: line_name });
@@ -2805,25 +2996,53 @@ impl Session {
         r
     }
 
-    fn script_failed(&mut self, job: Job, e: &RunError) -> Result<Value> {
+    fn script_failed(&mut self, mut job: Job, e: &RunError) -> Result<Value> {
         job.host.dialogs.stopped();
         job.host.disk.borrow_mut().picker = None;
-        // The run fails already; a file it could not write is left out of `written`.
-        let _ = job.host.flush_files();
         let fuel_left = job.realm.fuel_left();
         let (e, file) = located(&job.host, &job.realm, e);
+        job.host.end_files();
+        let internal = e.kind == RunErrorKind::Internal || !self.show_palettes_left(&mut job, &e.kind);
+        // The palettes' getters may have evaluated more code, which the grants kept with Always take
+        // after an error, and not after a stop.
+        if e.kind != RunErrorKind::Limit(LimitKind::Interrupted) {
+            job.host.disk.borrow_mut().record_code();
+        }
         let mut report = failure_report(&job.name, &e, file.as_deref(), &job.host, fuel_left, job.realm.limits().fuel.saturating_sub(fuel_left));
         close_run(self, &job.host, &mut report, ending(&e.kind));
-        self.end_job(job, e.kind == RunErrorKind::Internal);
+        self.end_job(job, internal);
         self.keep_engines_palettes();
         self.plugin_events_script_ended(false);
         raise_ids(self);
+        self.follow_bookmarks();
         self.script_stop.clear();
-        self.reset_tool();
+        self.restart_tool();
+        self.restore_user_text();
         cmd::compositefonts::sync(self);
         let message = failure_text(&report);
         self.script_report = Some(report);
         Err(EngineError::Other(message))
+    }
+
+    /// Shows the palettes of the engine of a run that ended with an error of `kind` outside a slice,
+    /// or was stopped, as the script left them. The script's getters that this reads may take
+    /// [`ENDED_REFRESH_FUEL`]; past it, or when one throws, the palettes not read yet stay as they
+    /// were. The caller has ended the run's file writes ([`Host::end_files`]). → false when
+    /// the refresh panicked.
+    fn show_palettes_left(&mut self, job: &mut Job, kind: &RunErrorKind) -> bool {
+        if job.engine.is_none() || job.palettes_shown || *kind == RunErrorKind::Internal {
+            return true;
+        }
+        // The run ends where it waits, and the stop that ended it does not end the refresh.
+        job.realm.end();
+        self.script_stop.clear();
+        lend(self, job, |realm, host| {
+            *host.palette_actions.borrow_mut() = None;
+            realm.set_unbroken_fuel(ENDED_REFRESH_FUEL);
+            realm.refresh_script_ui_after_error();
+            realm.set_unbroken_fuel(vectorcraft_js::MAX_UNBROKEN_FUEL);
+        })
+        .is_ok()
     }
 
     /// Makes the working copy the session's state: one undo step for each document whose art
@@ -2864,7 +3083,11 @@ impl Session {
         for st in &mut self.docs {
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
                 // A document the script opened or made starts with no undo steps.
-                st.history = crate::History { limit: st.history.limit, ..crate::History::default() };
+                st.history = crate::History {
+                    limit: st.history.limit,
+                    symbol_edit_return: std::mem::take(&mut st.history.symbol_edit_return),
+                    ..crate::History::default()
+                };
                 st.revision += 1;
                 changed_names.push(st.title());
                 continue;
@@ -2879,10 +3102,25 @@ impl Session {
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
+            let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
             st.history = std::mem::take(&mut b.history);
+            st.history.symbol_edit_return = symbol_edit_return;
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                let before = st.saved_from(&b.doc);
+                if let Some(text) = self.script_user_text.as_mut().filter(|text| text.uid == st.uid) {
+                    text.run_step = Some(before.clone());
+                }
+                // When the run only entered symbol editing, the run's step is the entering step from now on.
+                let back = &mut st.history.symbol_edit_return;
+                if back.before.as_ref().is_some_and(|d| Arc::ptr_eq(d, &before)) {
+                    back.entry = None;
+                }
+                // A step of the run's own goes back to what Transform Again repeated before the run.
+                let repeat = crate::history::TransformAgain::at(b);
+                let after = st.history_transform_again.replace(repeat);
+                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
+                st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
                     e.recost_paints();
@@ -2899,6 +3137,8 @@ impl Session {
             }
             st.sync_new_art();
         }
+        // The run may have let go of a symbol editing return, and with it of bookmarked states.
+        self.histories_seen = None;
         // A document a frontend opened while the run went on stays open.
         for st in start.iter().filter(|b| !job.start_uids.contains(&b.uid)) {
             self.docs.push(st.clone());
@@ -2918,7 +3158,7 @@ impl Session {
             self.journal.push((id, p));
         }
         self.script_stop.clear();
-        self.reset_tool();
+        self.restart_tool();
         cmd::compositefonts::sync(self);
         if std::mem::take(&mut self.overprint_after_run) {
             cmd::colormgmt::turn_on_overprint_preview(self);
@@ -2954,22 +3194,66 @@ impl Session {
             report["prints"] = json!(prints.len());
             self.script_prints = prints;
         }
+        self.script_workspace_changes.extend(host.dom.workspaces.take_changes());
         let rejections = rejections_report(host, &job.realm);
         if let (false, Some(o)) = (rejections.is_empty(), report.as_object_mut()) {
             o.insert("unhandledRejections".into(), Value::Array(rejections));
             o.insert("unhandledRejectionCount".into(), json!(job.realm.unhandled_rejection_count()));
         }
         close_run(self, host, &mut report, console::Ending::Finished);
-        let tool = host.dom.chosen_tool();
+        let mut tool = host.dom.chosen_tool();
+        let text = host.dom.tool_selection().filter(|text| self.active().is_some_and(|st| st.uid == text.uid));
+        // Text the script selected needs a tool that can hold it: the tool chosen for the run, the
+        // current one, or else the Type tool.
+        if text.as_ref().is_some_and(|text| !text.users) && !tool.is_some_and(crate::tooling::holds_text_selection) {
+            tool = (!self.tool_has_text_selection()).then_some("type");
+        }
+        let objects_chosen = self.script_user_text.as_ref().is_some_and(|user| host.dom.objects_chosen(user.uid));
         self.end_job(job, false);
         self.plugin_events_script_ended(true);
+        // The edit of the person's text goes on while text of the same type object is selected.
+        let mut user_text = self.script_user_text.take();
+        // Escape still goes back to the tool it went back to before the run when the same tool goes
+        // on in other text of the document: a cut or a paste can move the insertion point to
+        // another frame of the story.
+        let same_tool =
+            |user: &&user_text::UserText| tool.is_none() && self.keeps_tool_of(user) && text.as_ref().is_some_and(|text| text.uid == user.uid);
+        let prev_tool = user_text.as_ref().filter(same_tool).map(|user| user.prev_tool.clone());
+        // The person ended the edit of their own text while the script ran, which a tool the script
+        // chooses does not undo.
+        let left = text.as_ref().is_some_and(|text| text.users) && user_text.as_ref().is_some_and(|user| user.left);
+        if let Some(mut ended) = user_text.take_if(|user| !text.as_ref().is_some_and(|text| user.edits(text))) {
+            if objects_chosen {
+                ended.keep_selection();
+            }
+            self.end_user_text(ended);
+        }
         // The tool `app.selectTool` chose last becomes the current tool, as a choice on the
         // toolbar makes it; the run's changes are kept when the tool cannot be chosen.
         if let Some(id) = tool
             && let Err(e) = self.select_tool(id, self.last_view)
         {
             report["toolError"] = json!(e.to_string());
+        } else if let Some(text) = text {
+            match user_text {
+                Some(user_text) if tool.is_none() && (text.users || self.keeps_tool_of(&user_text)) => {
+                    self.give_back_user_text(user_text, &text.selection);
+                }
+                Some(user_text) if left => self.end_user_text(user_text),
+                Some(user_text) => self.select_user_text(user_text, &text.selection),
+                None if left => {}
+                // The person's text is in another frame, and the tool they chose while the script ran
+                // does not have it.
+                None if text.users && tool.is_none() && prev_tool.is_none() => {}
+                None => {
+                    self.set_tool_option("textSelection", &text.selection);
+                    if let Some(prev_tool) = prev_tool {
+                        self.set_tool_option("prevTool", &prev_tool);
+                    }
+                }
+            }
         }
+        self.note_text_left();
         self.script_report = Some(report.clone());
         Ok(report)
     }
@@ -3171,10 +3455,10 @@ fn failure_frame(report: &Value) -> (String, String) {
     (format!("{}{at}: ", s("name")), format!(" ({}){kept}", s("kind")))
 }
 
-/// A run's slice: the working copy in, the real session lent to the host functions, one measured
-/// slice run in the file-access scope the run began in, and everything back. A panic in the
-/// interpreter is the outer `Err`.
-fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
+/// `f` with the run's realm: the working copy in, the real session lent to the host functions, `f`
+/// measured and run in the file-access scope the run began in, and everything back. A panic in the
+/// interpreter is the `Err`.
+fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> R) -> std::result::Result<R, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
     job.world.swap(s);
     // The interface's documents are the host's to read during the slice, and the job's again after.
@@ -3187,47 +3471,9 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     std::mem::swap(s, &mut *cell.borrow_mut());
     let scope = job.scope.clone();
     let realm = &mut job.realm;
-    let named = job.engine.is_some();
     let host = &job.host;
     let started = clock();
-    let r = scope.run(|| {
-        guard::catch_panic(|| {
-            #[cfg(test)]
-            if PANIC_IN_SLICE.with(Cell::get) {
-                panic!("a slice failed");
-            }
-            // Point changes that still wait in the object model are written when the script ends. Between
-            // slices the run's documents are put aside, so they can wait across slices.
-            let progress = realm.advance(SLICE_FUEL).and_then(|progress| {
-                if matches!(progress, Progress::Done(_)) {
-                    dom::flush(host).map_err(end_flush_error)?;
-                }
-                Ok(progress)
-            });
-            // A limit that ends a palette's handler which `update()` took leaves the handler's
-            // actions in place of the run's: once the run ends, the refresh's getters play the
-            // run's own.
-            if !matches!(progress, Ok(Progress::Paused)) {
-                *host.palette_actions.borrow_mut() = None;
-            }
-            match progress {
-                // The palettes of a named engine show the controls as the run left them. A getter
-                // the refresh reads may change points, which are written before the run ends.
-                Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
-                    dom::flush(host).map_err(end_flush_error)?;
-                    Ok(Progress::Done(v))
-                }),
-                // A failed run keeps its globals, so its palettes show what it left too; a refresh
-                // that fails as well (the fuel is spent, a stop) leaves them as they were, and the
-                // run's error keeps its place.
-                Err(e) if named && e.kind != RunErrorKind::Internal => {
-                    realm.refresh_script_ui_after_error();
-                    Err(e)
-                }
-                r => r,
-            }
-        })
-    });
+    let r = scope.run(|| guard::catch_panic(|| f(realm, host)));
     if let Some(started) = started {
         job.host.run_nanos.set(job.host.run_nanos.get().saturating_add(started.elapsed().as_nanos()));
     }
@@ -3239,6 +3485,60 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();
+    r
+}
+
+/// One slice of a run ([`lend`]).
+fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result::Result<Progress, RunError>, String> {
+    let named = job.engine.is_some();
+    let r = lend(s, job, |realm, host| {
+        #[cfg(test)]
+        if PANIC_IN_SLICE.with(Cell::get) {
+            panic!("a slice failed");
+        }
+        // Point changes that still wait in the object model are written when the script ends. Between
+        // slices the run's documents are put aside, so they can wait across slices.
+        let selected = dom::start_text_selection(host).map_err(end_flush_error);
+        let progress = selected.and_then(|()| realm.advance(SLICE_FUEL)).and_then(|progress| {
+            if matches!(progress, Progress::Done(_)) {
+                dom::flush(host).map_err(end_flush_error)?;
+            }
+            Ok(progress)
+        });
+        // A limit that ends a palette's handler which `update()` took leaves the handler's
+        // actions in place of the run's: once the run ends, the refresh's getters play the
+        // run's own.
+        if !matches!(progress, Ok(Progress::Paused)) {
+            *host.palette_actions.borrow_mut() = None;
+        }
+        let progress = match progress {
+            // The palettes of a named engine show the controls as the run left them. A getter
+            // the refresh reads may change points, which are written before the run ends.
+            Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
+                dom::flush(host).map_err(end_flush_error)?;
+                Ok(Progress::Done(v))
+            }),
+            // A failed run keeps its globals, so its palettes show what it left too; a refresh
+            // that fails as well (the fuel is spent) leaves them as they were, and the run's
+            // error keeps its place. The getters it reads write no file. A stop would end the refresh
+            // too, so [`Session::script_failed`] does it then.
+            Err(e) if named && !matches!(e.kind, RunErrorKind::Internal | RunErrorKind::Limit(LimitKind::Interrupted)) => {
+                host.end_files();
+                realm.refresh_script_ui_after_error();
+                Err(e)
+            }
+            r => r,
+        };
+        if matches!(progress, Ok(Progress::Done(_))) {
+            dom::end_text_selection(host).map_err(end_flush_error)?;
+        }
+        progress
+    });
+    job.palettes_shown = match &r {
+        Ok(Ok(Progress::Paused)) => false,
+        Ok(Err(e)) => e.kind != RunErrorKind::Limit(LimitKind::Interrupted),
+        _ => true,
+    };
     r
 }
 
@@ -3336,6 +3636,20 @@ thread_local! {
 mod history_tests {
     use super::*;
     use crate::swatch_state::SwatchEdit;
+
+    /// A script's working copy starts with no bookmarks, so the bookmarks of the steps it left out
+    /// do not count against its memory, and the live history keeps them.
+    #[test]
+    fn a_scripts_working_history_has_no_bookmarks() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        s.execute("history.addBookmark", &json!({"index": 0})).unwrap();
+        let world = World::working(&s);
+        assert!(world.docs[0].history.bookmarks().is_empty());
+        assert_eq!(world.docs[0].history.bytes(), 0);
+        assert_eq!(s.doc().unwrap().history.bookmarks().len(), 1);
+    }
 
     /// A failed branch must put the set-aside redo back without changing trimmed edits.
     #[test]

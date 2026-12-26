@@ -1,0 +1,1001 @@
+//! The merged cells of the tables in an RTF file, read as the section "Table Definitions" of the Rich
+//! Text Format (RTF) Specification 1.9.1 describes them, and the ends of cells and rows.
+//!
+//! - `\clmrg` merges a cell with the one before it in its row, and `\clvmrg` with the one above it.
+//!   `\clmgf` and `\clvmgf` are the first cells of such sets, also in a cell that has both words.
+//! - The contents of a set are those of its first cell, and the other cells are covered. A cell that
+//!   continues a set to its left is no cell of its own and adds no tab, and one that continues a set
+//!   above it is blank. The specification says that the contents of merged cells are merged, and not
+//!   what a covered cell shows: these are VectorCraft's own rules.
+//! - What a covered cell holds is left out: text, list markers and notes, which are not counted either,
+//!   and the rows of the tables in it.
+//! - The tables in a note, a header or a footer are its own, and those of the text around a note go on
+//!   after it.
+//! - The cell above is the one with the same edges: `\cellx` is a cell's right edge, and the edge of the
+//!   cell before it, or the row's `\trleft`, is its left one. A cell that continues no set keeps its
+//!   contents, and the cells after it can continue the set that it starts.
+//! - A row's definitions (`\trowd` and the words after it) can come before its cells, after them, or both,
+//!   and a row without any has those of the row before it. The ones at the row's end count, so a file with
+//!   merged cells is read twice: first for which of its cells are covered ([`Scan`]).
+//! - A nested table's cells end with `\nestcell`, and its rows with `\nestrow`, which is in the group with
+//!   the row's definitions (`\*\nesttableprops`). `\itap` is how deep a paragraph is in tables. A table
+//!   ends at a paragraph that is less deep, and a nested one also with the cell it is in.
+//! - A nested row can end in the text, outside of that group. The definitions in the text may be its own
+//!   then, so they don't count for the row around it.
+//! - When definitions come again in the text of a row, other than its first ones, and a cell or a row of a
+//!   nested table ends next, whose they are isn't known. The nested row merges cells only by definitions in
+//!   its group, and the row around it only by ones that come after its last nested cell.
+//! - A nested cell whose paragraph has no `\itap` is one of a table that is two deep. When a row that is
+//!   deeper ends with too few cells after it, the cell can be one of that row, and the next row that is two
+//!   deep merges none.
+//! - A row must have as many cells as definitions, and one that hasn't merges no cells.
+//! - A row that the file doesn't end merges no cells. Neither do the cells of a row past [`MAX_CELLS`] and
+//!   of tables nested deeper than [`MAX_NESTED`]: their text is placed.
+
+use super::{Chars, Dest, Group, Reader};
+
+/// The most cells of a row whose definitions are read.
+const MAX_CELLS: usize = 1024;
+/// The deepest nesting of tables whose cells are merged.
+const MAX_NESTED: usize = 64;
+
+/// What the text up to the end of a cell or a row, from the end before it, is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Text {
+    /// Text that is placed.
+    #[default]
+    Placed,
+    /// The last text of a cell that the one above it covers: it is left out, and the cell is blank.
+    Blank,
+    /// Other text of a covered cell: it is left out, and no cell or row ends with it.
+    LeftOut,
+}
+
+/// A cell's place in a set of cells merged in one direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Merge {
+    /// In no set.
+    #[default]
+    No,
+    First,
+    /// In the set of the cell before it.
+    Next,
+}
+
+/// A cell's definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cell {
+    /// Its right edge, in twips.
+    right: i32,
+    across: Merge,
+    down: Merge,
+}
+
+/// The left and right edges of a cell or a set of cells.
+type Edges = (i32, i32);
+
+/// The definitions of a table's rows: [`Table::cells`], [`Table::defined`] and [`Table::left`].
+type Definitions = (Vec<Cell>, usize, i32);
+
+/// The table being read at one depth.
+#[derive(Default)]
+pub(super) struct Table {
+    /// A `\trowd` has come since the last row's end.
+    begun: bool,
+    /// The definitions of its rows' cells, until the next `\trowd`.
+    cells: Vec<Cell>,
+    /// How many definitions its rows have, with those past [`MAX_CELLS`].
+    defined: usize,
+    /// The definition that the next `\cellx` ends.
+    cell: Cell,
+    /// The left edge of its rows (`\trleft`).
+    left: i32,
+    /// The row's definitions before a `\trowd` that came again in it, until the next cell or row ends.
+    before: Option<Definitions>,
+    /// The row has had definitions that can be those of a row nested in it.
+    unclear: bool,
+    /// A cell without `\itap` has ended since the last row of a nested table.
+    loose: bool,
+    /// Some of the row's cells can be those of a row nested in it.
+    unsure: bool,
+    /// The first and the last of [`Scan::texts`] in each cell of the row that has ended.
+    ended: Vec<(usize, usize)>,
+    /// The first of them in the cell being read.
+    start: usize,
+    /// How many cells of the row have ended, with those past [`MAX_CELLS`].
+    count: usize,
+    /// The edges of the last row's cells that are in a set with the cells above or below them, from the
+    /// left on.
+    sets: Vec<Edges>,
+}
+
+/// Finds the covered cells of a file. Nothing is placed meanwhile.
+#[derive(Default)]
+struct Scan {
+    /// The text up to each end of a cell or a row in the file.
+    texts: Vec<Text>,
+    /// The tables around the text being read, the outermost one first.
+    tables: Vec<Table>,
+}
+
+impl Scan {
+    /// The table at `depth`, from 1. None: it is nested too deep.
+    fn table(&mut self, depth: usize) -> Option<&mut Table> {
+        if depth > MAX_NESTED {
+            return None;
+        }
+        while self.tables.len() < depth {
+            self.tables.push(Table { start: self.texts.len(), ..Table::default() });
+        }
+        self.tables.get_mut(depth.checked_sub(1)?)
+    }
+
+    /// A cell or a row of the table at `depth` ends. Definitions that came again in the text before it are
+    /// those of the outermost row, unless the cell or row is nested: then they can be those of either.
+    fn settle_definitions(&mut self, depth: usize) {
+        let Some(outer) = self.tables.first_mut() else { return };
+        let Some((cells, defined, left)) = outer.before.take().filter(|_| depth > 1) else { return };
+        outer.unclear |= (&cells, defined, left) != (&outer.cells, outer.defined, outer.left);
+        if outer.unclear {
+            outer.cells.clear();
+            outer.defined = 0;
+        }
+        // The nested row doesn't have the definitions of the one before it when these can be its own.
+        if let Some(table) = self.table(depth)
+            && !table.begun
+        {
+            table.cells.clear();
+            table.defined = 0;
+        }
+    }
+
+    /// A cell of the table at `depth` ends.
+    fn end_cell(&mut self, depth: usize) {
+        self.tables.truncate(depth);
+        self.settle_definitions(depth);
+        let end = self.texts.len();
+        if let Some(table) = self.table(depth) {
+            let start = std::mem::replace(&mut table.start, end + 1);
+            table.count += 1;
+            // Only a cell with a definition can be covered.
+            if table.ended.len() < MAX_CELLS {
+                table.ended.push((start, end));
+            }
+        }
+        self.texts.push(Text::Placed);
+    }
+
+    /// A row of the table at `depth` ends.
+    fn end_row(&mut self, depth: usize) {
+        self.tables.truncate(depth);
+        self.settle_definitions(depth);
+        if depth > 1 {
+            let whole = self.tables.get(depth - 1).is_some_and(|table| table.count > 0 && table.count == table.defined);
+            if let Some(table) = self.tables.get_mut(1) {
+                table.unsure |= std::mem::take(&mut table.loose) && depth > 2 && !whole;
+            }
+        }
+        let next = self.texts.len() + 1;
+        let covered = self.table(depth).map(|table| {
+            (table.start, table.begun, table.unclear) = (next, false, false);
+            table.merge()
+        });
+        for ((start, end), text) in covered.unwrap_or_default() {
+            if let Some(cell) = self.texts.get_mut(start..=end) {
+                cell.fill(Text::LeftOut);
+            }
+            if let Some(last) = self.texts.get_mut(end) {
+                *last = text;
+            }
+        }
+        self.texts.push(Text::Placed);
+    }
+
+    /// A paragraph that is `depth` deep in tables ends.
+    fn end_paragraph(&mut self, depth: usize) {
+        // A row's paragraphs should say how deep they are, but some may not: no table ends in its row.
+        let in_rows = self.tables.iter().rposition(|table| table.begun || !table.ended.is_empty()).map_or(0, |at| at + 1);
+        self.tables.truncate(depth.max(in_rows));
+    }
+}
+
+impl Table {
+    /// Ends the row: the covered ones of its cells, and what the last text of each is.
+    fn merge(&mut self) -> Vec<((usize, usize), Text)> {
+        let (ended, count) = (std::mem::take(&mut self.ended), std::mem::take(&mut self.count));
+        let unsure = std::mem::take(&mut self.unsure);
+        let mut covered = vec![];
+        if ended.is_empty() {
+            return covered;
+        }
+        // With another number of cells than of definitions, which one each cell has isn't known.
+        if unsure || count != self.defined {
+            self.sets.clear();
+            return covered;
+        }
+        // Each set of cells merged across the row as its first cell, with the edges of all of them.
+        let mut merged: Vec<((usize, usize), Merge, Edges)> = vec![];
+        let (mut right, mut in_set) = (self.left, false);
+        for (&texts, cell) in ended.iter().zip(&self.cells) {
+            let left = right;
+            right = cell.right.max(left);
+            if in_set
+                && cell.across == Merge::Next
+                && let Some((_, _, edges)) = merged.last_mut()
+            {
+                edges.1 = right;
+                covered.push((texts, Text::LeftOut));
+                continue;
+            }
+            in_set = cell.across != Merge::No;
+            merged.push((texts, cell.down, (left, right)));
+        }
+        let mut above = self.sets.iter().peekable();
+        let mut sets = vec![];
+        for (texts, down, edges) in merged {
+            while above.next_if(|set| set.1 <= edges.0).is_some() {}
+            if down == Merge::Next && above.peek().is_some_and(|set| **set == edges) {
+                covered.push((texts, Text::Blank));
+            }
+            if down != Merge::No {
+                sets.push(edges);
+            }
+        }
+        self.sets = sets;
+        covered
+    }
+}
+
+/// Which cells of the file are covered, and how far it has been read.
+#[derive(Default)]
+pub(super) struct Cells {
+    /// The first reading.
+    scan: Option<Scan>,
+    /// What it found.
+    texts: Vec<Text>,
+    /// How many cells and rows have ended.
+    pub(super) ended: usize,
+}
+
+impl Cells {
+    /// For the first reading, which finds the covered cells and places nothing.
+    fn first_reading() -> Self {
+        Self { scan: Some(Scan::default()), ..Self::default() }
+    }
+
+    /// For the second reading, with what the first one found.
+    fn second_reading(self) -> Self {
+        Self { texts: self.scan.unwrap_or_default().texts, ..Self::default() }
+    }
+
+    /// A note starts. Gives the tables around it; the note has none yet.
+    pub(super) fn start_note(&mut self) -> Vec<Table> {
+        self.scan.as_mut().map(|scan| std::mem::take(&mut scan.tables)).unwrap_or_default()
+    }
+
+    /// The note has ended, and `tables`, those around it, go on.
+    pub(super) fn end_note(&mut self, tables: Vec<Table>) {
+        if let Some(scan) = &mut self.scan {
+            scan.tables = tables;
+        }
+    }
+
+    /// What the text being read is.
+    fn text(&self) -> Text {
+        if self.scan.is_some() {
+            return Text::LeftOut;
+        }
+        self.texts.get(self.ended).copied().unwrap_or_default()
+    }
+}
+
+/// May the RTF text `bytes` have a covered cell?
+fn has_covered_cells(bytes: &[u8]) -> bool {
+    let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
+    has(b"\\clmrg") || has(b"\\clvmrg")
+}
+
+/// The covered cells of the RTF text `bytes`, for the second reading of it by a reader that starts as
+/// `reader` gives it. The words that say which cells are covered can come after the cells.
+pub(super) fn covered_cells(bytes: &[u8], reader: impl FnOnce() -> Reader) -> Cells {
+    if !has_covered_cells(bytes) {
+        return Cells::default();
+    }
+    let mut first = Reader { cells: Cells::first_reading(), ..reader() };
+    first.read(bytes);
+    first.cells.second_reading()
+}
+
+impl Reader {
+    /// Is the text being read that of a covered cell, which is left out?
+    pub(super) fn covered(&self) -> bool {
+        self.cells.text() != Text::Placed
+    }
+
+    /// How deep the paragraph being read is in tables.
+    fn table_depth(&self) -> usize {
+        let para = &self.group.para;
+        if para.table { usize::try_from(para.itap).unwrap_or(0).max(1) } else { 0 }
+    }
+
+    /// Reads control word `w` of a row's definitions, or the end of a cell or a row. False: it is read
+    /// like any other.
+    pub(super) fn table_word(&mut self, w: &str, n: Option<i32>, starred: bool) -> bool {
+        let depth = match self.group.dest {
+            Dest::Body if w == "nesttableprops" => {
+                self.set_dest(Dest::NestedRow);
+                return true;
+            }
+            _ if starred => return false,
+            // A row that is not nested has its definitions in the text.
+            Dest::Body => 1,
+            Dest::NestedRow => self.table_depth().max(2),
+            Dest::Fonts | Dest::Colors | Dest::List(_) | Dest::Skip => return false,
+        };
+        let in_text = self.group.dest == Dest::Body;
+        match w {
+            "cell" | "nestcell" if in_text => {
+                self.end_table_cell(w == "nestcell");
+                return true;
+            }
+            "row" if in_text => {
+                self.end_table_row(w);
+                return true;
+            }
+            "nestrow" => {
+                self.end_table_row(w);
+                return true;
+            }
+            _ => {}
+        }
+        let Some(scan) = &mut self.cells.scan else { return false };
+        if !matches!(w, "trowd" | "trleft" | "tcelld" | "clmgf" | "clmrg" | "clvmgf" | "clvmrg" | "cellx") {
+            return false;
+        }
+        let Some(table) = scan.table(depth) else { return true };
+        let v = n.unwrap_or(0);
+        match w {
+            "trowd" => {
+                let cells = std::mem::take(&mut table.cells);
+                if in_text && table.begun && table.before.is_none() && (table.defined > 0 || table.unclear) {
+                    table.before = Some((cells, table.defined, table.left));
+                }
+                (table.begun, table.defined, table.cell, table.left) = (true, 0, Cell::default(), 0);
+            }
+            "trleft" => table.left = v,
+            "tcelld" => table.cell = Cell::default(),
+            "clmgf" => table.cell.across = Merge::First,
+            "clvmgf" => table.cell.down = Merge::First,
+            "clmrg" if table.cell.across == Merge::No => table.cell.across = Merge::Next,
+            "clvmrg" if table.cell.down == Merge::No => table.cell.down = Merge::Next,
+            "cellx" => {
+                let cell = std::mem::take(&mut table.cell);
+                table.defined += 1;
+                if table.cells.len() < MAX_CELLS {
+                    table.cells.push(Cell { right: v, ..cell });
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Ends the cell being read at `\cell`, or at `\nestcell` (`nested`). A hidden or deleted mark ends no
+    /// cell of the text, but it has a definition.
+    pub(super) fn end_table_cell(&mut self, nested: bool) {
+        self.finish_bytes();
+        let Group { para, chars, .. } = self.group;
+        let hidden = self.left_out();
+        let depth = if nested { self.table_depth().max(2) } else { 1 };
+        // A nested cell without `\itap` can be one of a row at any depth.
+        let loose = nested && self.table_depth() < 2;
+        let tab_depth = if loose { usize::MAX } else { depth };
+        match self.cells.text() {
+            Text::Placed => {
+                self.flow.hidden_end = hidden.then_some(depth);
+                // Hidden characters don't format the cell: the text before its hidden mark does. The
+                // paragraph of that text has the formatting at its mark, as in `join_line`.
+                let format = if !hidden {
+                    Some(chars)
+                } else if self.flow.cell_text {
+                    self.flow.spans.last().map(|(_, c)| *c)
+                } else {
+                    self.flow.cell_note
+                };
+                if !hidden {
+                    self.end_cell_line();
+                    self.cell_tab();
+                    (self.flow.cell_tab, self.flow.cell_depth) = (true, tab_depth);
+                }
+                if let Some(format) = format {
+                    // No line is drawn along the tab to a blank cell.
+                    self.flow.cell_end = (para, Chars { underline: false, strike: false, ..format });
+                }
+            }
+            Text::Blank if hidden => self.flow.hidden_end = Some(depth),
+            // A cell merged into the one to its left ends that one when the mark of that one is hidden.
+            text if text == Text::Blank || (!hidden && self.flow.hidden_end == Some(depth)) => {
+                self.flow.hidden_end = None;
+                // The tab, and the end of the text of a cell with a hidden mark, are not formatted as the
+                // text that is left out.
+                (self.group.para, self.group.chars) = self.flow.cell_end;
+                if self.flow.line.begun {
+                    self.end_cell_line();
+                } else {
+                    // The marker of a cell without visible text isn't that of the next one.
+                    self.flow.drawn.clear();
+                }
+                self.cell_tab();
+                (self.flow.cell_tab, self.flow.cell_depth) = (true, tab_depth);
+                (self.group.para, self.group.chars) = (para, chars);
+            }
+            _ => {}
+        }
+        (self.flow.cell_text, self.flow.cell_note) = (false, None);
+        // The text after a hidden mark can go on in the formatting of the text before it.
+        self.flow.covered_end = self.covered().then_some((para, Chars { hidden: false, ..chars }));
+        match &mut self.cells.scan {
+            Some(scan) => {
+                scan.end_cell(depth);
+                if loose && let Some(table) = scan.tables.get_mut(1) {
+                    table.loose = true;
+                }
+            }
+            None => self.cells.ended += 1,
+        }
+    }
+
+    /// Ends the row being read at control word `w`: `\row`, or `\nestrow`, which can be in the group with
+    /// the row's definitions.
+    pub(super) fn end_table_row(&mut self, w: &str) {
+        self.finish_bytes();
+        let depth = if w == "nestrow" { self.table_depth().max(2) } else { 1 };
+        if !self.covered() {
+            let group = self.group;
+            self.group.dest = Dest::Body;
+            // A row that ends in the formatting of a covered cell takes that of the cell before it, but text
+            // or a note between that cell and the row's end has its own.
+            let own = self.flow.cell_text || self.flow.cell_note.is_some();
+            if let Some((para, chars)) = self.flow.covered_end.take().filter(|_| !own) {
+                let last = Some(self.cells.ended);
+                if para == group.para && group.pard != last {
+                    self.group.para = self.flow.cell_end.0;
+                }
+                if chars == group.chars && group.plain != last {
+                    self.group.chars = self.flow.cell_end.1;
+                }
+            }
+            // The tab after a cell of the row around a nested one isn't that of the nested row's last cell.
+            if self.flow.cell_depth < depth && !self.left_out() {
+                self.cell_tab();
+            }
+            self.end_paragraph(w);
+            self.group = group;
+            (self.flow.cell_text, self.flow.cell_note, self.flow.hidden_end) = (false, None, None);
+        }
+        // The last definitions in the text may be those of a nested row that ends in the text.
+        let unclear = depth > 1 && self.group.dest == Dest::Body;
+        match &mut self.cells.scan {
+            Some(scan) => {
+                scan.end_row(depth);
+                if unclear && let Some(table) = scan.tables.first_mut() {
+                    table.cells.clear();
+                    table.defined = 0;
+                }
+            }
+            None => self.cells.ended += 1,
+        }
+    }
+
+    /// Ends a paragraph of the text, which can end the tables before it.
+    pub(super) fn end_tables(&mut self) {
+        let depth = self.table_depth();
+        if let Some(scan) = &mut self.cells.scan {
+            scan.end_paragraph(depth);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Justify, MAX_PARAGRAPHS, import};
+    use super::*;
+    use crate::cmd::place::text::Story;
+
+    fn read(body: &str) -> Story {
+        import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap().0
+    }
+
+    fn text(body: &str) -> String {
+        read(body).runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// The definitions of a row: the words of each cell and its right edge.
+    fn defs(cells: &[(&str, i32)]) -> String {
+        cells.iter().fold(r"\trowd".to_string(), |s, (words, right)| s + words + &format!(r"\cellx{right}"))
+    }
+
+    /// The cells of a row, each a paragraph.
+    fn cells(texts: &[&str]) -> String {
+        texts.iter().fold(r"\pard\intbl ".to_string(), |s, t| s + t + r"\cell ")
+    }
+
+    /// A row with its definitions before its cells.
+    fn row(definitions: &[(&str, i32)], texts: &[&str]) -> String {
+        defs(definitions) + &cells(texts) + r"\row "
+    }
+
+    /// A row of a nested table at `depth`, with its definitions after its cells.
+    fn nested(depth: usize, definitions: &[(&str, i32)], texts: &[&str]) -> String {
+        let cells = texts.iter().fold(format!(r"\pard\intbl\itap{depth} "), |s, t| s + t + r"\nestcell{\nonesttables\par}");
+        format!(r"{cells}{{\*\nesttableprops{}\nestrow}}{{\nonesttables\par}}", defs(definitions))
+    }
+
+    const A: &str = r"\clmgf";
+    const ACROSS: &str = r"\clmrg";
+    const D: &str = r"\clvmgf";
+    const DOWN: &str = r"\clvmrg";
+
+    #[test]
+    fn a_cell_merged_into_the_one_to_its_left_adds_no_tab() {
+        let three = row(&[(A, 100), (ACROSS, 200), (ACROSS, 300), ("", 400)], &["a", "x", "y", "b"]);
+        assert_eq!(text(&three), "a\tb");
+        // The first cell is blank, and so is the set's last one.
+        let blank = row(&[(A, 100), (ACROSS, 200), ("", 300)], &["", "x", "b"]);
+        assert_eq!(text(&blank), "\tb");
+        let sets = row(&[(A, 100), (ACROSS, 200), (A, 300), (ACROSS, 400)], &["a", "x", "b", "y"]);
+        assert_eq!(text(&sets), "a\tb");
+    }
+
+    #[test]
+    fn a_cell_merged_into_the_one_above_it_is_blank() {
+        let table = [
+            row(&[(D, 100), ("", 200)], &["a", "b"]),
+            row(&[(DOWN, 100), ("", 200)], &["x", "c"]),
+            row(&[(DOWN, 100), ("", 200)], &["y", "d"]),
+            row(&[("", 100), ("", 200)], &["e", "f"]),
+        ];
+        assert_eq!(text(&table.concat()), "a\tb\n\tc\n\td\ne\tf");
+        let last = row(&[("", 100), (D, 200), ("", 300)], &["a", "b", "c"]) + &row(&[("", 100), (DOWN, 200), ("", 300)], &["d", "x", "e"]);
+        assert_eq!(text(&last), "a\tb\tc\nd\t\te");
+    }
+
+    #[test]
+    fn cells_merged_across_and_down_have_the_first_ones_text() {
+        let table = [
+            row(&[(r"\clmgf\clvmgf", 100), (r"\clmrg\clvmgf", 200), ("", 300)], &["a", "x", "b"]),
+            row(&[(r"\clmgf\clvmrg", 100), (r"\clmrg\clvmrg", 200), ("", 300)], &["y", "z", "c"]),
+        ];
+        assert_eq!(text(&table.concat()), "a\tb\n\tc");
+        // One wide cell continues the set of two merged ones.
+        let wide = [row(&[(r"\clmgf\clvmgf", 100), (ACROSS, 200), ("", 300)], &["a", "x", "b"]), row(&[(DOWN, 200), ("", 300)], &["y", "c"])];
+        assert_eq!(text(&wide.concat()), "a\tb\n\tc");
+    }
+
+    #[test]
+    fn a_merged_cell_without_a_first_one_keeps_its_text() {
+        let across = row(&[("", 100), (ACROSS, 200), (ACROSS, 300)], &["a", "b", "x"]);
+        assert_eq!(text(&across), "a\tb", "the second cell starts the set that the third one continues");
+        assert_eq!(text(&row(&[(ACROSS, 100), ("", 200)], &["a", "b"])), "a\tb");
+        let down = [row(&[(DOWN, 100), ("", 200)], &["a", "b"]), row(&[(DOWN, 100), ("", 200)], &["x", "c"])];
+        assert_eq!(text(&down.concat()), "a\tb\n\tc");
+        // A cell in no set ends the one above it.
+        let ended =
+            [row(&[(D, 100), ("", 200)], &["a", "b"]), row(&[("", 100), ("", 200)], &["c", "d"]), row(&[(DOWN, 100), ("", 200)], &["e", "f"])];
+        assert_eq!(text(&ended.concat()), "a\tb\nc\td\ne\tf");
+        // A cell with both words is a first one.
+        let first = [row(&[(D, 100), ("", 200)], &["a", "b"]), row(&[(r"\clvmrg\clvmgf", 100), (r"\clmrg\clmgf", 200)], &["c", "d"])];
+        assert_eq!(text(&first.concat()), "a\tb\nc\td");
+    }
+
+    #[test]
+    fn a_cell_continues_the_set_with_its_own_edges() {
+        let first = row(&[("", 100), (D, 200), ("", 300)], &["a", "b", "c"]);
+        // The second cell of a row with fewer cells isn't below the second one of the row above.
+        assert_eq!(text(&[first.as_str(), &row(&[("", 200), (DOWN, 300)], &["d", "e"])].concat()), "a\tb\tc\nd\te");
+        // A row that starts further right.
+        let later = |words: &str| format!(r"\trowd\trleft100{words}\cellx200\cellx300") + &cells(&["x", "d"]) + r"\row ";
+        assert_eq!(text(&[first.as_str(), &later(DOWN)].concat()), "a\tb\tc\n\td");
+        let wider = row(&[(DOWN, 200), ("", 300)], &["d", "e"]);
+        assert_eq!(text(&[first.as_str(), &wider].concat()), "a\tb\tc\nd\te");
+        // Edges that go back.
+        let back = row(&[(DOWN, 200), (DOWN, 100), ("", 300)], &["d", "e", "f"]);
+        assert_eq!(text(&[first.as_str(), &back].concat()), "a\tb\tc\nd\te\tf");
+    }
+
+    #[test]
+    fn the_definitions_at_the_end_of_a_row_count() {
+        let merged = [(A, 100), (ACROSS, 200), ("", 300)];
+        let plain = [("", 100), ("", 200), ("", 300)];
+        let texts = cells(&["a", "b", "c"]);
+        assert_eq!(text(&(texts.clone() + &defs(&merged) + r"\row ")), "a\tc", "only after the cells");
+        assert_eq!(text(&(defs(&merged) + &texts + &defs(&merged) + r"\row ")), "a\tc", "before and after");
+        assert_eq!(text(&(defs(&plain) + &texts + &defs(&merged) + r"\row ")), "a\tc");
+        assert_eq!(text(&(defs(&merged) + &texts + &defs(&plain) + r"\row ")), "a\tb\tc");
+        // A row without definitions has those of the row before it.
+        assert_eq!(text(&(row(&merged, &["a", "x", "c"]) + &cells(&["d", "y", "f"]) + r"\row ")), "a\tc\nd\tf");
+        // `\tcelld` sets the defaults of a cell.
+        assert_eq!(text(&row(&[(A, 100), (r"\clmrg\tcelld", 200)], &["a", "b"])), "a\tb");
+        assert_eq!(text(&(defs(&merged) + &texts)), "a\tb\tc", "a row that the file doesn't end");
+    }
+
+    #[test]
+    fn a_row_with_more_or_fewer_cells_than_definitions_merges_none() {
+        assert_eq!(text(&row(&[(A, 100), (ACROSS, 200)], &["a", "b", "c"])), "a\tb\tc");
+        assert_eq!(text(&row(&[(A, 100), (ACROSS, 200), (ACROSS, 300)], &["a", "b"])), "a\tb");
+        // The cells of a row that has no end are before those of the next one.
+        let unended = r"\trowd\cellx100\cellx200\pard\intbl a\cell b\cell\pard and\par ";
+        assert_eq!(text(&[unended, &row(&[(A, 100), (ACROSS, 200)], &["c", "d"])].concat()), "a\tb\tand\nc\td");
+        let none = row(&[(D, 100), ("", 200)], &["a", "b"]) + r"\trowd\row " + &row(&[(DOWN, 100), ("", 200)], &["x", "c"]);
+        assert_eq!(text(&none), "a\tb\n\n\tc", "a row without cells ends no set");
+    }
+
+    #[test]
+    fn a_table_after_other_text_continues_no_set() {
+        let (first, second) = (row(&[(D, 100), ("", 200)], &["a", "b"]), row(&[(DOWN, 100), ("", 200)], &["c", "d"]));
+        for between in [r"\pard and\par ", r"\pard\itap0 and\par ", r"\pard and\sect "] {
+            assert_eq!(text(&[first.as_str(), between, &second].concat()), "a\tb\nand\nc\td", "{between}");
+        }
+        assert_eq!(text(&[first.as_str(), r"\pard{\v and\par}", &second].concat()), "a\tb\nc\td", "a hidden paragraph");
+        // A paragraph in a cell ends no table, also without `\intbl` after the row's first cell.
+        let long = r"\trowd\clvmrg\cellx100\cellx200\pard\intbl x\par y\cell\pard c\par d\cell\row ";
+        assert_eq!(text(&[first.as_str(), long].concat()), "a\tb\n\tc\nd");
+        assert_eq!(text(r"\trowd\clmgf\cellx100\clmrg\cellx200\pard a\par b\cell x\cell\row after"), "a\nb\nafter");
+    }
+
+    #[test]
+    fn the_tables_in_a_cell_merge_their_own_cells() {
+        let inner = [nested(2, &[(A, 50), (ACROSS, 70), (D, 90)], &["a", "x", "b"]), nested(2, &[("", 70), (DOWN, 90)], &["c", "y"])];
+        let outer = |first: &str| defs(&[("", 100), ("", 200)]) + first + r"\pard\intbl after\cell z\cell\row ";
+        assert_eq!(text(&outer(&inner.concat())), "a\tb\nc\t\nafter\tz");
+        // A nested table's rows end without merged cells too.
+        let plain = [nested(2, &[("", 50), ("", 90)], &["a", "b"]), nested(2, &[("", 50), ("", 90)], &["c", "d"])];
+        assert_eq!(text(&outer(&plain.concat())), "a\tb\nc\td\nafter\tz");
+        // The definitions of the row around it, which come again after the nested table, stay its own.
+        let around = defs(&[(D, 100), ("", 200)])
+            + &nested(2, &[(D, 90)], &["a"])
+            + &defs(&[(D, 100), ("", 200)])
+            + &nested(2, &[(DOWN, 90)], &["x"])
+            + r"\pard\intbl b\cell c\cell\row "
+            + &row(&[(DOWN, 100), ("", 200)], &["y", "d"]);
+        assert_eq!(text(&around), "a\n\nb\tc\n\td");
+        // The table in the next cell, or after other text in the cell, is another one.
+        let first = nested(2, &[(D, 90)], &["a"]);
+        let second = nested(2, &[(DOWN, 90)], &["b"]);
+        let next = defs(&[("", 100), ("", 200)]) + &first + r"\pard\intbl c\cell " + &second + r"\pard\intbl d\cell\row ";
+        assert_eq!(text(&next), "a\nc\tb\nd");
+        let after = defs(&[("", 100)]) + &first + r"\pard\intbl c\par " + &second + r"\pard\intbl d\cell\row ";
+        assert_eq!(text(&after), "a\nc\nb\nd");
+    }
+
+    #[test]
+    fn nested_rows_that_are_written_otherwise_hide_no_other_text() {
+        // The definitions of a nested row in the text, where those of the row around it are.
+        let inner = r"\pard\intbl\itap2\trowd\clmgf\cellx50\clmrg\cellx90 a\nestcell x\nestcell\nestrow";
+        let around = |again: &str| defs(&[("", 100), ("", 200)]) + inner + again + r"\pard\intbl b\cell c\cell\row ";
+        assert_eq!(text(&around("")), "a\tx\nb\tc");
+        assert_eq!(text(&around(&defs(&[(A, 100), (ACROSS, 200)]))), "a\tx\nb");
+        // A paragraph that doesn't say that it is in the nested table.
+        let table = nested(2, &[(A, 100), (ACROSS, 200), ("", 300)], &["a", r"x\par\pard\intbl y", "b"]);
+        assert_eq!(text(&(table + r"\pard after")), "a\tb\nafter");
+    }
+
+    #[test]
+    fn definitions_that_can_be_those_of_a_nested_row_hide_no_text() {
+        let (merged, plain) = ([(A, 50), (ACROSS, 90)], [("", 50), ("", 90)]);
+        // The row's definitions are in the text before its cells, and in its group in `own`.
+        let inner = |before: &str, own: &str| {
+            let cells = r"\pard\intbl\itap2 y\nestcell z\nestcell";
+            format!(r"{before}{cells}{{\*\nesttableprops{own}\nestrow}}")
+        };
+        // The row around the nested one merges cells when its definitions come again after it.
+        let covering = defs(&[(A, 100), (ACROSS, 200)]);
+        let covered = [covering.as_str(), r"\pard\intbl a\cell ", &inner(&defs(&plain), &defs(&plain)), r"\pard\intbl x\cell"].concat();
+        assert_eq!(text(&format!(r"{covered}\row\pard b")), "a\ty\tz\nx\nb");
+        assert_eq!(text(&format!(r"{covered}{covering}\row\pard b")), "a\nb");
+        // The merged cells of the nested row cover none of the row around it.
+        let around = |inner: &str| defs(&[("", 100), ("", 200)]) + inner + r"\pard\intbl b\cell c\cell\row ";
+        assert_eq!(text(&around(&inner(&defs(&merged), &defs(&merged)))), "y\nb\tc");
+        assert_eq!(text(&around(&inner(&defs(&merged), ""))), "y\tz\nb\tc", "definitions only in the text");
+        // The row doesn't have the definitions of the nested row before it either.
+        let two = nested(2, &merged, &["p", "q"]) + &inner(&defs(&plain), "");
+        assert_eq!(text(&around(&two)), "p\ny\tz\nb\tc");
+        // Definitions between the nested cells and the end of their row.
+        let after = r"\pard\intbl\itap2 y\nestcell z\nestcell".to_string() + &defs(&merged) + r"{\*\nesttableprops\nestrow}";
+        assert_eq!(text(&around(&after)), "y\tz\nb\tc");
+        // Two nested rows with the same definitions, and the ones of a row that was given up.
+        let twice = inner(&defs(&merged), "").repeat(2);
+        assert_eq!(text(&around(&twice)), "y\tz\ny\tz\nb\tc");
+        let given_up = covering.clone() + r"\pard and\par " + &around(&nested(2, &[("", 90)], &["z"]));
+        assert_eq!(text(&given_up), "and\nz\nb\tc");
+        // A nested row that ends in the text, with its definitions on both sides of its cells, after a row.
+        let both = format!(r"\pard\intbl\itap2{0} y\nestcell z\nestcell{0}\nestrow\pard\intbl d\cell e\cell\row ", defs(&merged));
+        assert_eq!(text(&(row(&[("", 100), ("", 200)], &["a", "b"]) + &both)), "a\tb\ny\tz\nd\te");
+        // A `\trowd` without definitions before the row's own.
+        let empty = [r"\trowd", &covering, &nested(2, &[("", 90)], &["z"]), r"\pard\intbl b\cell c\cell\row\pard d"].concat();
+        assert_eq!(text(&empty), "z\nb\nd");
+    }
+
+    #[test]
+    fn cells_that_can_be_those_of_a_deeper_row_are_kept() {
+        // The first three cells are those of the deeper row, and only the first one says how deep it is.
+        let deep = r"\pard\intbl\itap3 p\nestcell\pard\intbl x\nestcell\pard\intbl q\nestcell\pard\intbl\itap3";
+        let deep = deep.to_string() + r"{\*\nesttableprops\trowd\cellx30\cellx60\cellx90\nestrow}";
+        let table = deep + &nested(2, &[(A, 100), (ACROSS, 200), ("", 300)], &["r"]);
+        assert_eq!(text(&(table + r"\pard after")), "p\tx\tq\nr\nafter");
+        // A deeper row that has all of its cells takes none of those before it.
+        let held = r"\pard\intbl a\nestcell".to_string() + &nested(3, &[("", 50), ("", 90)], &["p", "q"]);
+        let table = held + r"\pard\intbl x\nestcell{\*\nesttableprops\trowd\clmgf\cellx100\clmrg\cellx200\nestrow}";
+        assert_eq!(text(&(table + r"\pard after")), "a\nafter");
+    }
+
+    #[test]
+    fn what_a_covered_cell_holds_is_left_out() {
+        for held in [
+            r"x\par y\line z\tab\emdash\~\u233?\'e9",
+            r"x{\pict\pngblip 89504e47}y",
+            r"{\field{\*\fldinst HYPERLINK x}{\fldrslt link}}",
+            r"{\listtext 1.\tab}x\par{\listtext 2.\tab}",
+            r"{\footnote note}{\b\fs96 x\par}",
+        ] {
+            let table = [row(&[(D, 100), ("", 200)], &["a", "b"]), row(&[(DOWN, 100), ("", 200)], &[held, "c"])];
+            assert_eq!(text(&table.concat()), "a\tb\n\tc", "{held}");
+            assert_eq!(text(&row(&[(A, 100), (ACROSS, 200), ("", 300)], &["a", held, "c"])), "a\tc", "{held}");
+        }
+        let inner = nested(2, &[("", 50), ("", 90)], &["x", "y"]) + &nested(2, &[("", 50), ("", 90)], &["z", "w"]);
+        let table = row(&[(D, 100), ("", 200)], &["a", "b"]) + &defs(&[(DOWN, 100), ("", 200)]) + &inner + r"\pard\intbl v\cell c\cell\row ";
+        assert_eq!(text(&table), "a\tb\n\tc");
+    }
+
+    #[test]
+    fn a_covered_cell_gives_no_warnings_and_its_notes_do_not_count() {
+        for held in [
+            r"x\chftn{\footnote\chftn n}",
+            r"x\chftn{\footnote\ftnalt\trowd\cellx50\pard\intbl\chftn n\cell m\cell\row}y",
+            r"{\footnote{\footnote n}{\header h}}",
+            r"{\v{\footnote n}}{\deleted d}{\revised r}",
+            r"\chpgn{\field{\*\fldinst PAGE}}",
+        ] {
+            let table = row(&[(A, 100), (ACROSS, 200), ("", 300)], &["a", held, r"\pard\intbl b\chftn{\footnote\chftn  m}"]);
+            let (story, warnings) = import(format!(r"{{\rtf1\ansi {table}}}").as_bytes(), "file.place").unwrap();
+            assert_eq!(story.plain_text(), "a\tb1\n1 m", "{held}");
+            assert_eq!(warnings, Vec::<String>::new(), "{held}");
+        }
+    }
+
+    #[test]
+    fn the_tables_in_a_note_or_a_header_are_its_own() {
+        let inner = r"\trowd\clmgf\cellx50\clmrg\cellx90\pard\intbl n\cell y\cell\row";
+        let first = format!(r"a{{\footnote{inner}}}");
+        assert_eq!(text(&row(&[(A, 100), (ACROSS, 200), ("", 300)], &[&first, "x", "b"])), "a\tb\nn");
+        // The note's rows end no set of the table around it.
+        let table = [row(&[(D, 100), ("", 200)], &["a", &format!(r"b{{\footnote{inner}\pard z}}")]), row(&[(DOWN, 100), ("", 200)], &["x", "c"])];
+        assert_eq!(text(&table.concat()), "a\tb\n\tc\nn\nz");
+        let header = row(&[(A, 100), (ACROSS, 200), ("", 300)], &["a", "x", "b"]);
+        assert_eq!(text(&format!(r"{{\header {header}}}t")), "t\na\tb");
+    }
+
+    #[test]
+    fn a_blank_paragraph_or_a_hidden_nested_row_keeps_the_tab_before_it() {
+        let table = [row(&[(D, 100), ("", 200)], &["a", "b"]), row(&[(DOWN, 100), ("", 200)], &["x", r"\par c"])];
+        assert_eq!(text(&table.concat()), "a\tb\n\t\nc");
+        assert_eq!(text(&row(&[("", 100), ("", 200)], &["a", r"\line b"])), "a\t\nb");
+        let inner = r"\pard\intbl\itap2{\v x\nestcell}{\*\nesttableprops\trowd\cellx50\nestrow}\pard\intbl b";
+        assert_eq!(text(&row(&[("", 100), ("", 200)], &["a", inner])), "a\t\nb");
+        // A cell without `\itap` is one of the row that ends after it.
+        let deep = r"\pard\intbl\itap3 p\nestcell\pard\intbl q\nestcell\pard\intbl\itap3{\*\nesttableprops\trowd\cellx50\cellx90\nestrow}b";
+        assert_eq!(text(deep), "p\tq\nb");
+    }
+
+    #[test]
+    fn text_after_a_covered_cell_has_its_own_paragraph() {
+        let numbered = r"\pard\intbl{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}a";
+        let table = defs(&[(A, 100), (ACROSS, 200)]) + &cells(&[numbered, r"\pard\intbl x"]) + r"y\row\pard b";
+        assert_eq!(text(&table), "1. a\ty\nb");
+    }
+
+    #[test]
+    fn a_cell_with_only_a_note_keeps_its_own_paragraph() {
+        // The mark of the cell with the note is hidden, and a covered cell's mark ends it.
+        let item = r"\pard\intbl{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}a";
+        let table = row(&[("", 100), (A, 200), (ACROSS, 300)], &[item, r"\pard\intbl{\footnote n}{\v\cell}x"]);
+        assert_eq!(text(&(table + r"\pard b")), "1. a\t\nb\nn");
+        // Neither the text before the cell nor the hidden mark formats it.
+        let cell = r"\pard\plain\intbl\fs20{\footnote n}{\v\fs96 h\cell}x\cell\row\pard\plain b";
+        let body = [r"\pard\fs96 a\par ", &defs(&[(A, 100), (ACROSS, 200)]), cell].concat();
+        let (story, _) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
+        let runs: Vec<_> = story.runs.iter().take(2).map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\n", 48.0), ("\n", 10.0)]);
+    }
+
+    #[test]
+    fn deleted_marks_keep_the_place_of_their_cells() {
+        let across = [(A, 100), (ACROSS, 200), ("", 300)];
+        assert_eq!(text(&row(&across, &[r"a{\deleted\cell}x", "c"])), "a\tc");
+        assert_eq!(text(&row(&across, &["a", r"x{\deleted\cell}c"])), "a\tc");
+        // The cells of two rows stay apart when the mark between them is deleted.
+        let table = defs(&across) + &cells(&["a", "x", "b"]) + r"{\deleted\row}" + &row(&across, &["c", "y", "d"]);
+        assert_eq!(text(&table), "a\tb\tc\td");
+    }
+
+    #[test]
+    fn a_group_that_begins_in_a_covered_cell_hides_no_text_after_it() {
+        let covered = defs(&[(A, 100), (ACROSS, 200), ("", 300)]);
+        assert_eq!(text(&(covered.clone() + r"\pard\intbl a\cell{x\cell b}\cell\row after")), "a\tb\nafter");
+        let field = r"\pard\intbl a\cell{\field{\*\fldinst PAGE}{\fldrslt x\cell b}}\cell\row after";
+        assert_eq!(text(&(covered + field)), "a\tb\nafter");
+    }
+
+    #[test]
+    fn a_covered_cell_does_not_count_in_lists() {
+        let lists = concat!(
+            r"{\*\listtable{\list{\listlevel\levelnfcn0\levelstartat1{\leveltext\'02\'00.;}{\levelnumbers\'01;}}\listid1}}",
+            r"{\*\listoverridetable{\listoverride\listid1\listoverridecount0\ls1}}"
+        );
+        let item = |text: &str| format!(r"\pard\intbl\ls1 {text}");
+        let (one, two, three) = (item("a"), item("x"), item("b"));
+        let table = row(&[(A, 100), (ACROSS, 200), ("", 300)], &[&one, &two, &three]);
+        assert_eq!(text(&[lists, &table].concat()), "1. a\t2. b");
+        let table = row(&[(D, 100), ("", 200)], &[&one, r"\pard\intbl c"]) + &row(&[(DOWN, 100), ("", 200)], &[&two, &three]);
+        assert_eq!(text(&[lists, &table].concat()), "1. a\tc\n\t2. b");
+    }
+
+    #[test]
+    fn the_tab_to_a_blank_cell_has_the_formatting_before_it() {
+        let table = row(&[("", 100), (D, 200), ("", 300)], &["a", "b", "c"])
+            + &row(&[("", 100), (DOWN, 200), ("", 300)], &[r"\b\ul d", r"\plain\fs96 x", r"\plain e"]);
+        let story = read(&table);
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str(), r.style.size, r.style.underline)).collect();
+        let expected =
+            [("a\tb\tc\n", "Regular", 12.0, false), ("d", "Bold", 12.0, true), ("\t", "Bold", 12.0, false), ("\te", "Regular", 12.0, false)];
+        assert_eq!(runs, expected);
+        assert_eq!(story.paras.len(), 2);
+        // A row that starts with blank cells takes the formatting of the row before it.
+        let table = row(&[(D, 100), (D, 200), ("", 300)], &[r"\fs16 a", "b", "c"])
+            + &row(&[(DOWN, 100), (DOWN, 200), ("", 300)], &[r"\fs96 x", "y", r"\fs16 d"]);
+        let story = read(&table);
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\tb\tc\n\t\td", 8.0)]);
+        // The hidden cell before the blank one doesn't format its tab.
+        let table =
+            row(&[("", 100), ("", 200), (D, 300)], &["a", "b", "c"]) + &row(&[("", 100), ("", 200), (DOWN, 300)], &["d", r"{\v\fs96 e\cell}x"]);
+        let story = read(&table);
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\tb\tc\nd\t", 12.0)]);
+    }
+
+    #[test]
+    fn a_row_does_not_take_the_formatting_of_a_covered_cell() {
+        for (before_end, justify) in [("", Justify::Center), (r"\pard\intbl\qj", Justify::JustifyLeft)] {
+            let table = r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl\qc a\cell\pard\intbl\qr\sb400{\fs96 x}\fs96\cell";
+            let story = read(&[table, before_end, r"\row\pard\plain b"].concat());
+            let justified: Vec<_> = story.paras.iter().map(|p| (p.justify, p.space_before)).collect();
+            assert_eq!(justified, [(justify, 0.0), (Justify::Left, 0.0)], "{before_end}");
+            let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+            assert_eq!(runs, [("a\nb", 12.0)], "{before_end}");
+        }
+        // The row's own formatting counts, also when it is that of the covered cell.
+        let own = r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl\qc a\cell\pard\intbl\qr x\cell\pard\intbl\qr\row\pard b";
+        assert_eq!(read(own).paras.first().map(|p| p.justify), Some(Justify::Right));
+        // The covered cell's mark is hidden, and its text isn't.
+        let story = read(r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl a\cell\fs96 x{\v\cell}\row\pard\plain b");
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\nb", 12.0)]);
+        // The first cell's mark is hidden.
+        let hidden = r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl\qc\fs40 a{\v\cell}x\cell\row\pard\plain b";
+        let story = read(hidden);
+        assert_eq!(story.paras.first().map(|p| p.justify), Some(Justify::Center));
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\n", 20.0), ("b", 12.0)]);
+        // The hidden text at the end of the first cell doesn't format the row's end.
+        let story = read(&(row(&[(A, 100), (ACROSS, 200)], &[r"a{\v\fs96 h\cell}x"]) + r"\pard b"));
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\nb", 12.0)]);
+        let hidden = r"{\v\pard\intbl\qr h\cell}x";
+        let story = read(&(row(&[("", 100), ("", 200), (A, 300), (ACROSS, 400)], &["a", "b", hidden]) + r"\pard c"));
+        let justified: Vec<_> = story.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justified, [Justify::Left, Justify::Left]);
+        // Neither does a hidden cell after one with text and a hidden mark.
+        let hidden = r"\trowd\cellx100\clmgf\cellx200\clmrg\cellx300\pard\intbl a{\v\cell}{\v\pard\intbl\qr h\cell}x\cell\row\pard b";
+        let justified: Vec<_> = read(hidden).paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justified, [Justify::Left, Justify::Left]);
+        // The last paragraph of the first cell is blank, and its formatting isn't that of the row before.
+        let table =
+            r"\trowd\cellx100\pard\intbl\fs96 c\cell\row\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl\qc\fs20 a\par{\v\cell}x\cell\row\pard b";
+        let story = read(table);
+        let justified: Vec<_> = story.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justified, [Justify::Left, Justify::Center, Justify::Center, Justify::Left]);
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("c\n", 48.0), ("a\n\nb", 10.0)]);
+        // `\pard` and `\plain` in a group count up to its end.
+        let story = read(r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl\qc a\cell\pard\intbl\qr\fs96 x\cell{\pard\plain\v h}\row\pard\plain b");
+        let justified: Vec<_> = story.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justified, [Justify::Center, Justify::Left]);
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect();
+        assert_eq!(runs, [("a\nb", 12.0)]);
+    }
+
+    #[test]
+    fn the_last_paragraph_does_not_take_the_formatting_of_a_covered_cell() {
+        // The row's mark is hidden, so its paragraph is the last one.
+        let story = read(r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl a\cell\pard\intbl\qr\li2000 x\cell{\v\row}");
+        let paras: Vec<_> = story.paras.iter().map(|p| (p.justify, p.left_indent)).collect();
+        assert_eq!(paras, [(Justify::Left, 0.0)]);
+        let numbered = r"a{\v\cell}{\*\pn\pnlvlbody\pndec\pnstart1{\pntxta .}}x{\v\cell}{\v\row}";
+        assert_eq!(text(&[r"\trowd\clmgf\cellx100\clmrg\cellx200\pard\intbl ", numbered].concat()), "a");
+    }
+
+    #[test]
+    fn hidden_marks_keep_the_place_of_their_cells() {
+        // The second cell's mark is hidden with its text.
+        let table = row(&[("", 100), ("", 200), (A, 300), (ACROSS, 400)], &["a", r"{\v b\cell}c", "x"]);
+        assert_eq!(text(&table), "a\tc");
+        let rows = r"\trowd\clvmgf\cellx100\cellx200\pard\intbl a\cell b\cell\row{\v\trowd\clvmrg\cellx100\cellx200 x\cell y\cell\row}";
+        assert_eq!(text(&[rows, &row(&[(DOWN, 100), ("", 200)], &["z", "c"])].concat()), "a\tb\n\tc");
+        // The mark of a covered cell ends the first one, whose own is hidden.
+        let across = [(A, 100), (ACROSS, 200), ("", 300)];
+        assert_eq!(text(&row(&across, &[r"{\listtext 1)\tab}a{\v\cell}{\listtext 2)\tab}x", "c"])), "1) a\tc");
+        assert_eq!(text(&row(&across, &[r"{\v a\cell}x", "c"])), "\tc");
+        let both = row(&[(r"\clmgf\clvmgf", 100), (r"\clmrg\clvmgf", 200), ("", 300)], &["a", "x", "b"])
+            + &row(&[(r"\clmgf\clvmrg", 100), (r"\clmrg\clvmrg", 200), ("", 300)], &[r"{\v y\cell}z", "c"]);
+        assert_eq!(text(&both), "a\tb\n\tc");
+        // A nested cell's mark in a covered cell doesn't end the cell before that one.
+        let table = row(&[("", 100), (D, 200), ("", 300)], &["a", "b", "c"])
+            + &defs(&[("", 100), (DOWN, 200), ("", 300)])
+            + r"\pard\intbl{\v h\cell}"
+            + &nested(2, &[("", 50), ("", 90)], &["y", "z"])
+            + r"\pard\intbl x\cell d\cell\row ";
+        assert_eq!(text(&table), "a\tb\tc\n\td");
+        // The marker of a cell without visible text isn't placed in another one.
+        let marked = row(&[("", 100), (D, 200), ("", 300)], &["b", "d", "e"])
+            + &row(&[("", 100), (DOWN, 200), ("", 300)], &[r"{\listtext 1)\tab}{\v\cell}x", "c"]);
+        assert_eq!(text(&marked), "b\td\te\n\tc");
+        // The first cell's text keeps its marker.
+        let marked = row(&[("", 100), (D, 200), ("", 300)], &["b", "d", "e"])
+            + &row(&[("", 100), (DOWN, 200), ("", 300)], &[r"{\listtext 1)\tab}a{\v\cell}x", r"{\listtext 2)\tab}c"]);
+        assert_eq!(text(&marked), "b\td\te\n1) a\t2) c");
+    }
+
+    #[test]
+    fn cells_past_the_most_that_are_read_keep_their_text() {
+        let table = |defined: usize, cells: usize| {
+            let definitions: Vec<_> = (1..=defined).map(|i| (if i == 1 { A } else { ACROSS }, i as i32)).collect();
+            row(&definitions, &vec!["x"; cells])
+        };
+        assert_eq!(text(&table(MAX_CELLS, MAX_CELLS)), "x");
+        assert_eq!(text(&table(MAX_CELLS + 1, MAX_CELLS + 1)), "x\tx");
+        // The cells and definitions past the most are counted: a row with more of one merges none.
+        for (defined, cells) in [(MAX_CELLS, MAX_CELLS + 1), (MAX_CELLS + 1, MAX_CELLS), (MAX_CELLS + 1, MAX_CELLS + 2)] {
+            assert_eq!(text(&table(defined, cells)), vec!["x"; cells].join("\t"), "{defined} definitions");
+        }
+        // The places of the cells after them are not kept.
+        let mut scan = Scan::default();
+        for _ in 0..MAX_CELLS * 2 {
+            scan.end_cell(1);
+        }
+        assert_eq!(scan.tables.first().map(|t| t.ended.len()), Some(MAX_CELLS));
+    }
+
+    #[test]
+    fn tables_nested_past_the_most_that_are_read_keep_their_text() {
+        let table = |depth: usize| nested(depth, &[(A, 50), (ACROSS, 90)], &["a", "b"]) + r"\pard after";
+        assert_eq!(text(&table(MAX_NESTED)), "a\nafter");
+        assert_eq!(text(&table(MAX_NESTED + 1)), "a\tb\nafter");
+        assert_eq!(text(&table(i32::MAX as usize)), "a\tb\nafter");
+    }
+
+    /// The paragraphs of covered cells don't count toward the most that are placed.
+    #[test]
+    fn covered_paragraphs_are_not_counted() {
+        let held = "x\\par ".repeat(MAX_PARAGRAPHS + 1);
+        assert_eq!(text(&row(&[(A, 100), (ACROSS, 200), ("", 300)], &["a", &held, "b"])), "a\tb");
+    }
+
+    #[test]
+    fn only_a_file_with_covered_cells_is_read_twice() {
+        assert!(has_covered_cells(br"{\rtf1\trowd\clmgf\cellx1\clmrg\cellx2"));
+        assert!(has_covered_cells(br"\clvmrg"));
+        assert!(!has_covered_cells(br"{\rtf1\trowd\clmgf\clvmgf\cellx1 clmrg"));
+        assert!(!has_covered_cells(b""));
+    }
+}

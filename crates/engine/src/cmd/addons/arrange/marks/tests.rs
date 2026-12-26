@@ -392,6 +392,34 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
     assert!(*s.doc().unwrap().doc == *before);
 }
 
+/// A Pathfinder effect draws nothing on a blend, so the visual bounds of the blend stay the same with
+/// one after another effect: its keys and steps with their shadows, not what they have in common.
+#[test]
+fn visual_marks_of_a_blend_take_no_pathfinder_effect_into_account() {
+    for id in ["pathfinder.intersect", "pathfinder.subtract"] {
+        let mut s = session();
+        let a = rect(&mut s, 50.0, 50.0, 40.0, 40.0);
+        let b = rect(&mut s, 70.0, 50.0, 40.0, 40.0);
+        select(&mut s, &[a, b]);
+        s.execute("object.blend.make", &json!({})).unwrap();
+        let blend = s.doc().unwrap().selection.objects[0];
+        let mut marked = |effect: &str, params: Value| {
+            select(&mut s, &[blend]);
+            s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+            let r = s.execute(COMMAND, &json!({"style": "rectangle", "bounds": "visual"})).unwrap();
+            let bounds = marks_bounds(&s, ids_of(&r)[0]);
+            s.execute("edit.undo", &json!({})).unwrap();
+            bounds
+        };
+        let plain = marked("stylize.dropShadow", json!({"x": 12, "y": 8, "blur": 0}));
+        let with = marked(id, json!({}));
+        assert!(plain.x0 <= 50.0 && plain.x1 >= 110.0, "{id}: both keys are marked: {plain:?}");
+        assert!(near(with, (plain.x0, plain.y0, plain.x1, plain.y1)), "{id}: {with:?}, without it {plain:?}");
+        let effects: Vec<String> = node(&s, blend).appearance.effects.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(effects, ["stylize.dropShadow", id], "the blend has both effects");
+    }
+}
+
 #[test]
 fn marks_on_an_outlined_glyph_stay_directly_above_it_inside_the_outlines_group() {
     for isolated in [false, true] {
@@ -416,7 +444,7 @@ fn marks_on_an_outlined_glyph_stay_directly_above_it_inside_the_outlines_group()
 }
 
 #[test]
-fn marks_measure_blend_keys_and_steps_placed_on_a_diagonal_spine() {
+fn marks_measure_blend_keys_and_steps_placed_on_a_bent_spine() {
     let mut s = session();
     let a = rect(&mut s, 20.0, 30.0, 40.0, 10.0);
     let b = rect(&mut s, 120.0, 130.0, 20.0, 40.0);
@@ -425,6 +453,11 @@ fn marks_measure_blend_keys_and_steps_placed_on_a_diagonal_spine() {
     s.execute("stroke.set", &json!({"weight": 8})).unwrap();
     s.execute("object.blend.make", &json!({"spacing": "steps", "steps": 3, "orientation": "path"})).unwrap();
     let blend = s.doc().unwrap().selection.objects[0];
+    // Right from the first key's center and then down to the second's: Align to Path turns the
+    // second key a quarter turn, past the keys' and the spine's bounds.
+    let spine = NodeId(s.execute("path.create", &json!({"d": "M40 35 L130 35 L130 150"})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[blend, spine]);
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
     let before = node(&s, blend);
     let vectorcraft_doc::NodeKind::Blend { children: keys, spec } = &before.kind else { panic!("a blend") };
     let placed = vectorcraft_doc::live::blend_expand(keys, spec);
@@ -432,7 +465,7 @@ fn marks_measure_blend_keys_and_steps_placed_on_a_diagonal_spine() {
     let geometry = placed.iter().map(|n| n.path_data().unwrap().bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
     let visual = placed.iter().map(|n| n.visual_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
     let stored = before.geometric_bounds().unwrap();
-    assert!(geometry.y0 < stored.y0 || geometry.y1 > stored.y1);
+    assert!(geometry.x0 < stored.x0 || geometry.y0 < stored.y0 || geometry.x1 > stored.x1 || geometry.y1 > stored.y1);
     assert!(visual.x0 < geometry.x0 && visual.y0 < geometry.y0 && visual.x1 > geometry.x1 && visual.y1 > geometry.y1);
 
     for selected in [vec![a], vec![a, b], vec![blend]] {

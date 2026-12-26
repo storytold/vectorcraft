@@ -49,6 +49,7 @@ fn story_flows_across_area_type_and_type_on_a_path() {
     let (a, b, c) = (frame(0.0), path_frame(100.0), frame(400.0));
     let parts: Vec<Vec<TextRun>> = distribute(db, &[&a, &b, &c], &story, &[]).into_iter().map(|s| s.runs).collect();
     let lens: Vec<usize> = parts.iter().map(|p| runs_len(p)).collect();
+    assert_eq!(lens.len(), 3);
     assert!(lens.iter().all(|l| *l > 0), "each frame takes a share: {lens:?}");
     let joined: String = parts.iter().flatten().map(|r| r.text.as_str()).collect();
     assert_eq!(joined, text, "no character lost or duplicated");
@@ -87,6 +88,7 @@ fn right_to_left_story_flows_on_from_a_path() {
     let (a, b) = (path_frame(100.0), frame(400.0));
     let parts: Vec<Vec<TextRun>> = distribute(db, &[&a, &b], &story, &[]).into_iter().map(|s| s.runs).collect();
     let lens: Vec<usize> = parts.iter().map(|p| runs_len(p)).collect();
+    assert_eq!(lens.len(), 2);
     assert!(lens.iter().all(|l| *l > 0), "each frame takes a share: {lens:?}");
     let joined: String = parts.iter().flatten().map(|r| r.text.as_str()).collect();
     assert_eq!(joined, text, "no character lost or duplicated");
@@ -767,7 +769,11 @@ fn frames_take_the_shares_the_whole_rest_gives_them() {
         let mut wrapped = rects.clone();
         for (k, f) in wrapped.iter_mut().enumerate() {
             let x = 200.0 * k as f64;
-            f.wrap = vec![vectorcraft_doc::WrapShape { path: shapes::ellipse(Rect::new(x + 40.0, 10.0, x + 90.0, 40.0)), wrap: Default::default() }];
+            f.wrap = vec![vectorcraft_doc::WrapShape {
+                member_ends: Vec::new(),
+                path: shapes::ellipse(Rect::new(x + 40.0, 10.0, x + 90.0, 40.0)),
+                wrap: Default::default(),
+            }];
         }
         took += same_as_whole_rest(db, &refs(&wrapped), &story(&paragraphs(120)), &[], &format!("{align:?}, wrapped"));
         let mut shrink = rects.clone();

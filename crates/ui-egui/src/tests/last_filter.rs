@@ -175,6 +175,47 @@ fn last_filter_opens_its_dialog_with_the_last_parameters() {
     assert_eq!(width(h.state(), &again), 30.0);
 }
 
+#[test]
+fn scoped_filter_dialogs_use_the_opening_document_and_current_selection() {
+    let mut h = window(app());
+    let id = "test.ui.last.scope";
+    let manifest = json!({
+        "id": id, "name": "Scoped Filter", "kind": "filter", "api": 7,
+        "permissions": ["doc.read", "doc.write"], "inputScope": "document",
+        "params": serde_json::from_str::<Value>(N).unwrap(),
+    });
+    let wasm = wat::parse_str(tpl::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    h.state_mut()
+        .run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"], "replace": true}))
+        .unwrap();
+    h.state_mut().run("plugin.run", json!({"id": id, "ids": []})).unwrap();
+    let mut rect = |x| {
+        h.state_mut().run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        h.state().session.active().unwrap().selection.objects[0]
+    };
+    let (first, second) = (rect(0), rect(40));
+    h.state_mut().run("select.set", json!({"ids": [first.0]})).unwrap();
+    open(&mut h, LAST, json!({}));
+    set(&mut h, "preview", json!(false));
+    h.state_mut().run("select.set", json!({"ids": [second.0]})).unwrap();
+    answer(&mut h, true);
+    let doc = &h.state().session.active().unwrap().doc;
+    assert!(doc.node(first).is_some());
+    assert!(doc.node(second).is_none());
+
+    h.state_mut().run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = h.state_mut().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let other = vectorcraft_doc::NodeId(other["id"].as_u64().unwrap());
+    h.state_mut().run("document.activate", json!({"index": 0})).unwrap();
+    open(&mut h, "plugin.dialog", json!({"id": id}));
+    set(&mut h, "preview", json!(false));
+    h.state_mut().run("document.activate", json!({"index": 1})).unwrap();
+    step(&mut h);
+    assert!(top(h.state()).is_none());
+    assert!(h.state().session.active().unwrap().doc.node(other).is_some());
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// Each filter's own dialog opens with the parameters that filter last ran with, never another
 /// filter's; one that hasn't run opens with its defaults.
 #[test]
@@ -191,6 +232,31 @@ fn each_filter_dialog_opens_with_its_own_last_parameters() {
     for (id, n) in [(a, 8), (b, 1), (c, 3)] {
         assert_eq!(opens_with(&mut h, id), json!(n), "{id}");
     }
+}
+
+/// A filter a script runs leaves the last filter and the values its own dialog opens with as they
+/// were, whether or not one ran before.
+#[test]
+fn a_filter_a_script_runs_is_not_the_last_filter() {
+    let mut h = window(app());
+    let (menu, scripted) = ("test.ui.last.menu", "test.ui.last.scripted");
+    install(h.state_mut(), &filter(menu, "Menu", N));
+    install(h.state_mut(), &filter(scripted, "Scripted", N));
+    let source = format!("vc.run('plugin.run', {{id: '{scripted}', params: {{n: 7}}, ids: []}});");
+    let run_script = |app: &mut VectorcraftApp| {
+        app.session.script_frames = false;
+        let undo = undo_len(app);
+        app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+        assert_eq!(undo_len(app), undo + 1, "the filter ran");
+    };
+    run_script(h.state_mut());
+    assert_eq!(h.state().last_filters.last_id(), None);
+    assert_eq!(opens_with(&mut h, scripted), json!(3), "its default: only a script ran it");
+    h.state_mut().run("plugin.run", json!({"id": scripted, "n": 2, "ids": []})).unwrap();
+    h.state_mut().run("plugin.run", json!({"id": menu, "n": 1, "ids": []})).unwrap();
+    run_script(h.state_mut());
+    assert_eq!(h.state().last_filters.last_id(), Some(menu));
+    assert_eq!(opens_with(&mut h, scripted), json!(2), "the value it ran with outside the script");
 }
 
 /// A batch step, a direct `plugin.run` and an Action Batch step count; a failed run, a plug-in's own

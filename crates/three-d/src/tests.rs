@@ -136,7 +136,7 @@ fn cylinder_has_expected_silhouette_depth_order_and_shading() {
     let points: Vec<_> = faces.iter().flat_map(|f| &f.points).collect();
     assert!((points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min) + 40.0).abs() < 1e-6);
     assert!((points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) - 40.0).abs() < 1e-6);
-    assert!(faces.windows(2).all(|w| w[0].depth <= w[1].depth));
+    assert!(faces.len() > 1 && faces.windows(2).all(|w| w[0].depth <= w[1].depth));
     assert!(faces.iter().any(|f| f.brightness > 0.8) && faces.iter().any(|f| f.brightness < 0.4));
 }
 #[test]
@@ -178,6 +178,7 @@ fn perspective_runs_0_to_160_degrees_with_the_eye_outside_the_object() {
     assert!(widest > 3f64.sqrt() * 50.0 && widest < 1.02 * 3f64.sqrt() * 50.0, "{widest}");
     // Wider is closer.
     let eyes: Vec<f64> = [10.0, 45.0, 90.0, 160.0].iter().map(|a| eye_distance(*a, 50.0).unwrap()).collect();
+    // test-lint: allow all-unguarded eyes holds the distance at each of the 4 angles above
     assert!(eyes.windows(2).all(|w| w[0] > w[1]), "{eyes:?}");
     let (p, b) = cylinder();
     let wide = revolve(&p, b, Revolve { rotation_x: -30.0, perspective: 160.0, ..Default::default() }).unwrap();

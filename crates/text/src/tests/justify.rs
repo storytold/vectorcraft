@@ -226,6 +226,7 @@ fn a_justified_right_to_left_word_is_spread_between_its_drawn_letters() {
     let last = drawn[3];
     assert!(drawn[0].origin.x.abs() < 1e-6, "{:?}", drawn[0].origin);
     assert!((last.origin.x + at(&natural, last.byte).advance - 300.0).abs() < 1e-6, "{:?}", last.origin);
+    // test-lint: allow all-unguarded gaps holds the 3 gaps between the 4 letters
     assert!(gaps.iter().all(|&g| g > 1.0 && (g - gaps[0]).abs() < 1e-6), "{gaps:?}");
 }
 

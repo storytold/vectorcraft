@@ -1,5 +1,5 @@
 use super::attributes::ObjectAttributes;
-use super::extras::{Extras, NO_EXTRAS, NodeExtras};
+use super::extras::{ClipPaintBounds, Extras, NO_EXTRAS, NodeExtras};
 use super::ids::NodeId;
 use super::kind::NodeKind;
 use super::opacity::{Knockout, OpacityMask};
@@ -34,6 +34,7 @@ impl Serialize for Node {
             e.mask.is_none(),
             e.trace.is_none(),
             e.wrap.is_none(),
+            e.auto_layer_name.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
             is_default(&e.graph_design_art),
@@ -58,9 +59,12 @@ impl Serialize for Node {
             e.colorize.is_none(),
             is_default(&e.colorize_overprint),
             is_default(&e.colorize_opaque),
+            is_default(&e.colorize_clear_on_screen),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
+            e.art_stroke_scale.is_none(),
+            e.repeater_color.is_none(),
             e.envelope_edit_margin.is_none(),
             is_default(&e.pixel_aligned),
             e.color_mask.is_none(),
@@ -68,8 +72,10 @@ impl Serialize for Node {
             is_default(&e.clip_pieces),
             is_default(&e.clip_intersect),
             is_default(&e.clip_wrapper),
+            e.clip_paint_bounds.is_none(),
             e.image_quad.is_none(),
             is_default(&e.embedded_profile),
+            is_default(&e.instance_art),
             generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
@@ -92,6 +98,7 @@ impl Serialize for Node {
         field!("mask", &e.mask);
         field!("trace", &e.trace);
         field!("wrap", &e.wrap);
+        field!("auto_layer_name", &e.auto_layer_name);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
         field!("graph_design_art", &e.graph_design_art);
@@ -127,9 +134,12 @@ impl Serialize for Node {
         field!("colorize", &e.colorize);
         field!("colorize_overprint", &e.colorize_overprint);
         field!("colorize_opaque", &e.colorize_opaque);
+        field!("colorize_clear_on_screen", &e.colorize_clear_on_screen);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
+        field!("art_stroke_scale", &e.art_stroke_scale);
+        field!("repeater_color", &e.repeater_color);
         field!("envelope_edit_margin", &e.envelope_edit_margin);
         field!("pixel_aligned", &e.pixel_aligned);
         field!("color_mask", &e.color_mask);
@@ -137,8 +147,10 @@ impl Serialize for Node {
         field!("clip_pieces", &e.clip_pieces);
         field!("clip_intersect", &e.clip_intersect);
         field!("clip_wrapper", &e.clip_wrapper);
+        field!("clip_paint_bounds", &e.clip_paint_bounds);
         field!("image_quad", &e.image_quad);
         field!("embedded_profile", &e.embedded_profile);
+        field!("instance_art", &e.instance_art);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
@@ -249,6 +261,9 @@ pub(super) struct NodeWire {
     #[serde(default)]
     graph: Option<Box<crate::graph::GraphSpec>>,
     #[serde(default)]
+    #[serde(alias = "eps_page_layer")]
+    auto_layer_name: Option<u64>,
+    #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
     graph_design_art: bool,
@@ -294,11 +309,17 @@ pub(super) struct NodeWire {
     #[serde(default)]
     colorize_opaque: bool,
     #[serde(default)]
+    colorize_clear_on_screen: bool,
+    #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
     shape_mode: crate::ShapeMode,
     #[serde(default, deserialize_with = "counted_list")]
     symbol_overrides: Vec<crate::SymbolOverride>,
+    #[serde(default)]
+    art_stroke_scale: Option<f64>,
+    #[serde(default)]
+    repeater_color: Option<Box<vectorcraft_color::Paint>>,
     #[serde(default)]
     envelope_edit_margin: Option<[f32; 4]>,
     #[serde(default)]
@@ -313,11 +334,16 @@ pub(super) struct NodeWire {
     clip_intersect: bool,
     #[serde(default)]
     clip_wrapper: bool,
+    #[serde(default)]
+    clip_paint_bounds: Option<Box<ClipPaintBounds>>,
     #[serde(default, deserialize_with = "image_corners")]
     image_quad: Option<Box<[craft_geom::Point; 4]>>,
     /// Kept for images only.
     #[serde(default)]
     embedded_profile: bool,
+    /// Kept for groups only.
+    #[serde(default)]
+    instance_art: bool,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
@@ -526,17 +552,42 @@ impl From<NodeWire> for Node {
             exclude_effect_paint: false,
             mesh_ink_sources: None,
             baked_stroke_lobes: false,
+            design_mask_link: None,
+            mask_copied_whole: None,
+            drawn_object: false,
+            drawn_instance: false,
+            image_marks: None,
+            measured_by_last: false,
+            inside_symbols: None,
+            kept_shape: false,
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,
+            compact_unlinked_mask: false,
+            placed_image: None,
             trace: w.trace,
             wrap: w.wrap,
+            auto_layer_name: w.auto_layer_name,
             graph: w.graph,
             series_index: w.series_index,
             graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
+            inline_art: false,
             outlined_text_stroke: false,
+            shape_source: None,
+            hidden_text_strokes: false,
             converted_type: false,
+            repeater_copies: false,
+            object_pieces: false,
+            bent_type: None,
+            pattern_tiles: false,
+            mesh_one_color: [false; 3],
+            instance_art: w.instance_art,
+            placed_around: None,
+            slicing_box: None,
+            layout_box: None,
+            gradient_box: None,
+            gradient_art: None,
             pixelated: w.pixelated,
             shaper: w.shaper,
             graphic_style: w.graphic_style,
@@ -555,11 +606,16 @@ impl From<NodeWire> for Node {
             colorize: w.colorize,
             colorize_overprint: w.colorize_overprint,
             colorize_opaque: w.colorize_opaque,
+            colorize_clear_on_screen: w.colorize_clear_on_screen,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
+            // A scale that is not finite and positive, or that is 1, scales nothing.
+            art_stroke_scale: w.art_stroke_scale.filter(|k| k.is_finite() && *k > 0.0 && (k - 1.0).abs() > 1e-9),
+            repeater_color: w.repeater_color,
             plate_override_strokes: None,
             plate_stain: None,
+            plate_repeater_color: None,
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,
@@ -571,6 +627,7 @@ impl From<NodeWire> for Node {
             // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
             clip_intersect: w.clip_intersect,
             clip_wrapper: w.clip_wrapper,
+            clip_paint_bounds: w.clip_paint_bounds,
             image_quad,
             embedded_profile: w.embedded_profile,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),

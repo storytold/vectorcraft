@@ -475,14 +475,15 @@ fn graph_value(el: &craft_xml::El, set: &str, cmd: &str) -> Result<Option<DataVa
 /// [`parse_library`] reads one, or `None` when the SVG holds no `variableSets` element. The
 /// element is read on its own, from its start tag to the end tag that closes it
 /// ([`variable_sets_range`]), with each reference to an
-/// entity whose name starts with `ns_` replaced by the value the text before the element declares
-/// for it (up to [`MAX_LIBRARY_ENTITIES`] of them, plain text of at most [`MAX_NAME`] bytes), as
+/// entity whose name starts with `ns_` replaced by the value the document type declares
+/// for it (among its first [`MAX_LIBRARY_ENTITIES`] entities, plain text of at most [`MAX_NAME`] bytes), as
 /// files name the library's namespaces with such entities. The `ns_vars`, `ns_custom` and
 /// `ns_flows` entities take the library's namespaces when the file doesn't declare them. An
 /// element larger than [`MAX_LIBRARY_BYTES`], before or after the replacements, is refused.
 pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
     const C: &str = "document.open";
-    let (start, end) = variable_sets_range(svg)?;
+    let mut declared = Vec::new();
+    let (start, end) = variable_sets_range(svg, &mut declared)?;
     let read = || {
         let end = end.ok_or_else(|| bad(C, "the variable library declares no variables"))?;
         let element = svg.get(start..end).unwrap_or_default();
@@ -490,12 +491,7 @@ pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
             return Err(bad(C, format!("the variable library is larger than {MAX_LIBRARY_BYTES} bytes")));
         }
         let mut entities: Vec<(String, String)> = Vec::new();
-        for decl in svg.get(..start).unwrap_or_default().split("<!ENTITY").skip(1).take(MAX_LIBRARY_ENTITIES) {
-            let decl = decl.trim_start();
-            let Some((name, rest)) = decl.split_once(|c: char| c.is_ascii_whitespace()) else { continue };
-            let rest = rest.trim_start();
-            let Some(quote) = rest.chars().next().filter(|q| matches!(q, '"' | '\'')) else { continue };
-            let Some(value) = rest.get(1..).and_then(|v| v.split(quote).next()) else { continue };
+        for (name, value) in declared.iter().take(MAX_LIBRARY_ENTITIES) {
             if name.starts_with("ns_") && name.len() <= MAX_NAME && value.len() <= MAX_NAME && !value.contains(['<', '&', '%', '"']) {
                 entities.push((format!("&{name};"), value.to_string()));
             }
@@ -521,11 +517,27 @@ pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
     Some(read())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`searched`] counted on this thread.
+    static BYTES_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `bytes`, counted as read by a search.
+fn searched(bytes: usize) -> usize {
+    #[cfg(test)]
+    BYTES_SEARCHED.set(BYTES_SEARCHED.get() + bytes);
+    bytes
+}
+
 /// Where the first `variableSets` element of `svg` that is markup starts, and where the end tag
 /// that closes it ends (`None` when no end tag does), or `None` when there is no such element.
 /// Comments, CDATA sections, processing instructions and the document type declaration are
-/// skipped, so text inside them that looks like the element is not taken for it.
-fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
+/// skipped, so text inside them that looks like the element is not taken for it, and the entities
+/// the document type declares are added to `declared`. No XML reader has accepted `svg` yet, so each
+/// search ends where the scan goes on or before it: the time taken is in proportion to the length of
+/// `svg`, however damaged it is.
+fn variable_sets_range<'s>(svg: &'s str, declared: &mut Vec<(&'s str, &'s str)>) -> Option<(usize, Option<usize>)> {
     const NAME: &str = "variableSets";
     // The element's name ends at white space, `>` or `/`.
     let named = |rest: &str| rest.strip_prefix(NAME).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/')));
@@ -536,24 +548,23 @@ fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
     while let Some(off) = svg.get(at..).and_then(|s| s.find('<')) {
         at += off;
         let rest = svg.get(at..).unwrap_or_default();
-        // The end of a construct that holds text, or of the tag at `at`.
-        let past = |close: &str| rest.find(close).map(|e| at + e + close.len());
+        // The end of a construct that holds text, or of the end tag at `at`, after the `open` it starts with.
+        let past = |open: &str, close: &str| {
+            let end = rest.get(open.len()..).and_then(|text| text.find(close)).map(|e| open.len() + e + close.len());
+            searched(end.unwrap_or(rest.len()));
+            end.map(|e| at + e)
+        };
         let next = if rest.starts_with("<!--") {
-            past("-->")
+            past("<!--", "-->")
         } else if rest.starts_with("<![CDATA[") {
-            past("]]>")
+            past("<![CDATA[", "]]>")
         } else if rest.starts_with("<?") {
-            past("?>")
-        } else if rest.starts_with("<!DOCTYPE") {
-            // An internal subset ends at `]`, then the declaration at `>`.
-            match (rest.find('['), rest.find('>')) {
-                (Some(open), Some(gt)) if open < gt => {
-                    rest.get(open..).and_then(|s| s.find(']')).and_then(|c| rest.get(open + c..)?.find('>').map(|g| at + open + c + g + 1))
-                }
-                (_, gt) => gt.map(|g| at + g + 1),
-            }
+            past("<?", "?>")
+        } else if let Some(doctype) = vectorcraft_svg::document_type(rest) {
+            declared.extend(doctype.entities);
+            Some(at + searched(doctype.len))
         } else if let Some(close) = rest.strip_prefix("</") {
-            let tag_end = past(">");
+            let tag_end = past("</", ">");
             if let Some(s) = start
                 && named(close)
             {
@@ -564,9 +575,9 @@ fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
             }
             tag_end
         } else {
-            let tag_end = past(">");
+            let (len, empty) = vectorcraft_svg::tag_len(rest);
+            let tag_end = Some(at + searched(len));
             if named(rest.get(1..).unwrap_or_default()) {
-                let empty = tag_end.and_then(|e| svg.get(..e)).is_some_and(|t| t.ends_with("/>"));
                 if start.is_none() {
                     start = Some(at);
                 }
@@ -985,4 +996,91 @@ pub(super) fn save_library(s: &mut Session, p: &Value) -> Result<Value> {
         None => out["xml"] = json!(xml),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of the library [`variable_sets_range`] finds in `svg`, and the bytes it searched.
+    fn found(svg: &str) -> (Option<&str>, usize) {
+        BYTES_SEARCHED.set(0);
+        let range = variable_sets_range(svg, &mut vec![]);
+        (range.and_then(|(start, end)| svg.get(start..end?)), BYTES_SEARCHED.get())
+    }
+
+    /// Brackets, `>` and markup in the quoted values, comments and instructions of a document type
+    /// neither end it nor are the library.
+    #[test]
+    fn the_library_is_found_past_marks_in_a_document_type() {
+        const LIBRARY: &str = "<variableSets a=\"[]\"><b/></variableSets>";
+        for doctype in [
+            "<!DOCTYPE svg SYSTEM \"a[b\">",
+            "<!DOCTYPE svg PUBLIC 'a[' \"b>\" [ ]>",
+            "<!DOCTYPE svg [ <!ENTITY a \"]>\"> <!ENTITY f \"a> <variableSets/>\"> ]>",
+            "<!DOCTYPE svg [ <!-- ]> <variableSets/> it's --> ]>",
+            "<!DOCTYPE svg [ <?pi ]> <variableSets/> it's ?> ]>",
+        ] {
+            assert_eq!(found(&format!("{doctype}<svg>{LIBRARY}</svg>")).0, Some(LIBRARY), "{doctype}");
+        }
+    }
+
+    /// The `>` right after a `<!--` is part of the comment.
+    #[test]
+    fn the_library_is_not_read_from_a_comment_that_starts_with_a_mark() {
+        const LIBRARY: &str = "<variableSets><b/></variableSets>";
+        assert_eq!(found(&format!("<svg><!--> <variableSets/> -->{LIBRARY}</svg>")).0, Some(LIBRARY));
+    }
+
+    /// A `/>` or `>` in an attribute's value doesn't end the library's start tag.
+    #[test]
+    fn the_library_is_read_past_marks_in_its_attributes() {
+        for library in [
+            "<variableSets a=\"/>\"><b/></variableSets>",
+            "<variableSets a='>'/>",
+            "<variableSets><variableSets a='/>'></variableSets></variableSets>",
+        ] {
+            assert_eq!(found(&format!("<svg>{library}<b/></svg>")).0, Some(library), "{library}");
+        }
+    }
+
+    /// A namespace entity declared in a comment, an instruction or another entity's value is not
+    /// declared, so the library's references take the real one.
+    #[test]
+    fn a_namespace_entity_in_a_comment_is_not_declared() {
+        let library = "<variableSets xmlns=\"&ns_vars;\"><variableSet><variables>\
+                       <variable varName=\"A\" trait=\"&ns_kind;\"/></variables></variableSet></variableSets>";
+        for hidden in [
+            "<!-- <!ENTITY ns_kind \"visibility\"> -->",
+            "<?pi <!ENTITY ns_kind \"visibility\"> ?>",
+            "<!ENTITY a '<!ENTITY ns_kind \"visibility\">'>",
+        ] {
+            let svg = format!("<!DOCTYPE svg [{hidden}<!ENTITY ns_kind \"textcontent\">]><svg>{library}</svg>");
+            let read = svg_library(&svg).unwrap().unwrap();
+            assert_eq!(read.variables.iter().map(|v| v.kind).collect::<Vec<_>>(), [VariableKind::Text], "{hidden}");
+        }
+    }
+
+    #[test]
+    fn the_library_is_found_past_a_document_type() {
+        const LIBRARY: &str = "<variableSets a=\"[]\"><b/></variableSets>";
+        for doctype in ["<!DOCTYPE svg>", "<!DOCTYPE svg [ <!ENTITY a \"<variableSets/>\"> ] >", "<!DOCTYPE svg []>"] {
+            assert_eq!(found(&format!("{doctype}<svg>{LIBRARY}</svg>")).0, Some(LIBRARY), "{doctype}");
+        }
+        for unclosed in ["<!DOCTYPE svg ", "<!DOCTYPE svg [ > ", "<!DOCTYPE svg [ > ] "] {
+            assert_eq!(variable_sets_range(&format!("{unclosed}<variableSets"), &mut vec![]), None, "{unclosed}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_searched_for_its_library_once() {
+        const LIBRARY: &str = "<variableSets/>";
+        for part in ["<!DOCTYPE svg>", "<!DOCTYPE svg [ ]>", "<!-- -->", "<g>"] {
+            let svg = format!("{}{LIBRARY}", part.repeat(500));
+            let (library, read) = found(&svg);
+            assert_eq!(library, Some(LIBRARY), "{part}");
+            assert!(read >= svg.len(), "{part}: each search is counted: {read}");
+            assert!(read <= 3 * svg.len(), "{part}: {read} bytes read of {}", svg.len());
+        }
+    }
 }

@@ -49,13 +49,57 @@ pub(super) fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     (x > 0 && y > 0).then(|| (f64::from(x), f64::from(y)))
 }
 
+/// Is every color of PCX file `bytes`, which [`decode`] reads, a gray? The format has no gray type:
+/// a gray image has a palette of grays, or gray levels without a palette. They are read as RGB.
+/// Decodes no pixels.
+pub(super) fn is_gray(bytes: &[u8]) -> bool {
+    let Some(head) = bytes.get(..HEADER) else { return false };
+    let le = |at: usize| usize::from(u16::from_le_bytes([head[at], head[at + 1]]));
+    let gray = |[r, g, b]: &[u8; 3]| r == g && g == b;
+    let (bits, planes) = (head[3], head[65]);
+    match (bits, planes) {
+        (8, 1) => palette_marker(bytes, le(66) * (le(10).saturating_sub(le(6)) + 1))
+            .and_then(|at| bytes.get(at + 1..))
+            .is_none_or(|colors| colors.as_chunks::<3>().0.iter().all(gray)),
+        (8, _) => false,
+        _ => {
+            let used = 1usize.checked_shl(u32::from(bits) * u32::from(planes)).unwrap_or(usize::MAX);
+            header_palette(head).iter().take(used).all(gray)
+        }
+    }
+}
+
+/// The colors of an image of fewer than 8 bits per pixel with header `head`.
+fn header_palette(head: &[u8]) -> Vec<[u8; 3]> {
+    let without = matches!(head[1], 0 | 3);
+    match (head[3], head[65]) {
+        // A 1-bit image takes the header palette's first two colors; versions without a palette,
+        // and headers whose two colors are the same (left unset), give black and white.
+        (1, 1) if without || head[16..19] == head[19..22] => vec![[0; 3], [255; 3]],
+        // A 2-bit image is a CGA picture, whose header holds CGA palette settings instead of colors.
+        (2, 1) => cga(head[16], head[19]),
+        _ if without => EGA.to_vec(),
+        _ => head[16..64].as_chunks::<3>().0.to_vec(),
+    }
+}
+
+/// Where the 256-color palette of 8-bit one-plane PCX file `bytes` starts, whose image data unpacks
+/// to `len` bytes; `None` for a file of gray levels. The palette is the file's last 769 bytes,
+/// `0x0C` and then the colors, and the image data ends before it. A `0x0C` there is image data
+/// instead when the image data runs to the end of the file.
+fn palette_marker(bytes: &[u8], len: usize) -> Option<usize> {
+    let at = bytes.len().checked_sub(769).filter(|at| *at >= HEADER && bytes.get(*at) == Some(&0x0c))?;
+    let body = bytes.get(HEADER..)?;
+    (packed_len(body, len) != Some(body.len())).then_some(at)
+}
+
 /// The pixels of PCX file `bytes`, which [`is_pcx`] accepts, refused when they or the decoded
 /// scan lines take more than `max_alloc` bytes (the pixels counted as RGBA) before anything is
 /// decoded.
 pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, String> {
     let head = bytes.get(..HEADER).ok_or(TRUNCATED)?;
     let le = |at: usize| usize::from(u16::from_le_bytes([head[at], head[at + 1]]));
-    let (version, bits, planes) = (head[1], head[3], head[65]);
+    let (bits, planes) = (head[3], head[65]);
     let (x_min, y_min, x_max, y_max) = (le(4), le(6), le(8), le(10));
     let line = le(66);
     if !matches!((bits, planes), (1, 1..=4) | (2 | 4, 1) | (8, 1 | 3)) {
@@ -74,19 +118,8 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
     if rgba > max_alloc || scan as u64 * h as u64 > max_alloc {
         return Err(format!("an image of {w} × {h} pixels is too large to draw"));
     }
-    // An 8-bit image's 256-color palette is its last 769 bytes, `0x0C` and then the colors; the
-    // image data ends before it. A `0x0C` there is image data instead when the image data runs to
-    // the end of the file.
-    let candidate = bytes.len().checked_sub(769).filter(|at| *at >= HEADER && (bits, planes) == (8, 1) && bytes.get(*at) == Some(&0x0c));
-    let body = bytes.get(HEADER..).unwrap_or_default();
-    let (tail, decoded) = match candidate {
-        Some(at) => match unpack(body, scan * h) {
-            Ok((data, used)) if used == body.len() => (None, Ok((data, used))),
-            _ => (Some(at), unpack(bytes.get(HEADER..at).unwrap_or_default(), scan * h)),
-        },
-        None => (None, unpack(body, scan * h)),
-    };
-    let (data, used) = decoded?;
+    let tail = if (bits, planes) == (8, 1) { palette_marker(bytes, scan * h) } else { None };
+    let (data, used) = unpack(bytes.get(HEADER..tail.unwrap_or(bytes.len())).unwrap_or_default(), scan * h)?;
     // A palette marker right after the image data with fewer than 768 colors after it is a palette
     // cut short.
     let after = bytes.get(HEADER + used..).unwrap_or_default();
@@ -98,13 +131,7 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
             Some(colors) => colors.as_chunks::<3>().0.to_vec(),
             None => (0..=255).map(|v| [v; 3]).collect(),
         },
-        // A 1-bit image takes the header palette's first two colors; versions without a palette,
-        // and headers whose two colors are the same (left unset), give black and white.
-        (1, 1) if matches!(version, 0 | 3) || head[16..19] == head[19..22] => vec![[0; 3], [255; 3]],
-        // A 2-bit image is a CGA picture, whose header holds CGA palette settings instead of colors.
-        (2, 1) => cga(head[16], head[19]),
-        _ if matches!(version, 0 | 3) => EGA.to_vec(),
-        _ => head[16..64].as_chunks::<3>().0.to_vec(),
+        _ => header_palette(head),
     };
     let mut img = image::RgbaImage::new(w as u32, h as u32);
     for (y, row) in data.chunks_exact(scan).enumerate() {
@@ -144,6 +171,19 @@ fn cga(background: u8, settings: u8) -> Vec<[u8; 3]> {
     let mut colors = vec![ega(usize::from(background >> 4))];
     colors.extend(foreground.map(|i| ega(i + bright)));
     colors
+}
+
+/// How many bytes of `data` [`unpack`] reads for `len` bytes of image data; `None` when `data` ends
+/// before them.
+fn packed_len(data: &[u8], len: usize) -> Option<usize> {
+    let (mut read, mut unpacked) = (0, 0);
+    while unpacked < len {
+        let b = *data.get(read)?;
+        let (bytes, pixels) = if b & 0xc0 == 0xc0 { (2, usize::from(b & 0x3f)) } else { (1, 1) };
+        read += bytes;
+        unpacked += pixels;
+    }
+    (read <= data.len()).then_some(read)
 }
 
 /// `len` bytes of run-length encoded image data: a byte with its top two bits set repeats the

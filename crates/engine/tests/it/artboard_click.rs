@@ -74,6 +74,35 @@ fn clicks_inside_and_outside_an_artboard_fit_the_visible_object_in_one_undo_step
     }
 }
 
+/// Beside and on the artboard's edge, away from its handles, a click on an object still fits it and
+/// opens no dialog. A drag from the same place resizes the artboard in one undo step, and one that
+/// ends where it began records none.
+#[test]
+fn an_object_across_an_artboards_edge_is_fitted_by_a_click_and_a_drag_there_resizes() {
+    for x in [498.0, 502.0] {
+        let (mut s, id) = fixture(450.0, 100.0);
+        let before = s.doc().unwrap().doc.artboards[0].rect;
+        let history = s.doc().unwrap().history.undo.len();
+        for (to, steps) in [(x, 0), (x + 60.0, 1)] {
+            pointer(&mut s, PointerKind::Down, x, 130.0);
+            pointer(&mut s, PointerKind::Drag, x + 60.0, 130.0);
+            pointer(&mut s, PointerKind::Drag, to, 130.0);
+            pointer(&mut s, PointerKind::Up, to, 130.0);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history + steps, "dragged from {x} to {to}");
+        }
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+        assert!(s.doc().unwrap().doc.artboards[0].rect.x1 > before.x1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect, before);
+
+        let requests = double_click(&mut s, x, 130.0, true);
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.artboards.len(), 2);
+        assert_eq!(Some(st.doc.artboards[1].rect), st.doc.bounds_of(&[id], true));
+        assert!(!requests.iter().any(is_dialog));
+    }
+}
+
 #[test]
 fn the_topmost_group_is_fitted_instead_of_the_selection_or_its_clicked_child() {
     let (mut s, bottom) = fixture(100.0, 100.0);

@@ -419,6 +419,12 @@ pub fn continued(frames: &[&TextObject]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether text put at the end of a frame is in one paragraph with text of `later`, the frames
+/// after it that keep their text: the first character they hold is not a paragraph break.
+pub fn joins_later<'a>(later: impl IntoIterator<Item = &'a TextObject>) -> bool {
+    later.into_iter().flat_map(|t| &t.runs).find_map(|r| r.text.bytes().next()).is_some_and(|b| b != b'\n')
+}
+
 /// The story `runs` (with paragraph styles `paras`, one per story paragraph; empty = each
 /// frame's own) split across `frames` in order (the last frame takes any overflow). Empty slices
 /// keep one empty run carrying the style at the split, so typing there has a style. A paragraph

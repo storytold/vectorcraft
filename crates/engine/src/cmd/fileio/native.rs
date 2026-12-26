@@ -13,7 +13,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
 
 use super::super::{EngineError, Result, bad};
-use super::{Format, FormatOption};
+use super::{Encoded, Format, FormatOption, Note};
 
 /// The options `document.save` and the native encoder read.
 pub const OPTIONS: &[FormatOption] = &[
@@ -27,13 +27,13 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "version",
         ty: "integer",
         default: "5",
-        description: "the format version to write: 5 (current), or 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there)",
+        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas needs), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document with an infinite canvas, else 5",
     },
     FormatOption {
         name: "preview",
         ty: "boolean",
-        default: "false",
-        description: "embed a PNG preview of the first artboard (at most 1024 pixels on its longer side) for file browsers",
+        default: "true",
+        description: "embed a PNG preview of the first artboard (at most 1024 pixels on its longer side) for file browsers; false leaves it out (a smaller file)",
     },
     FormatOption {
         name: "precision",
@@ -92,7 +92,10 @@ pub const AI_OPTIONS: &[FormatOption] = &[
     },
     SEPARATE_ARTBOARDS,
     INCLUDE_LINKED,
-    EMBED_PROFILES,
+    FormatOption {
+        description: "carry the ICC profiles the document is tagged with (Edit → Assign Profile): in the native document those that were loaded from files, so the document keeps them where they aren't installed, and in the editing copy for other apps (editingData) the one assigned for the document's color mode, with a warning when it can't be written",
+        ..EMBED_PROFILES
+    },
     FormatOption {
         name: "pdfCompatible",
         ty: "boolean",
@@ -109,13 +112,13 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "editingData",
         ty: "boolean",
         default: "true",
-        description: "also carry an editing copy of the artwork in the form other apps that open .ai files read: layers and sublayers, groups, compound paths, paths, fills and strokes, colors, linear and radial gradients, patterns on a grid of tiles, swatches, artboards and which one is active, the transparency of objects and layers, objects' opacity masks, clipping groups and layers clipped by a path, embedded images with their pixels, linked images as placed files with a preview, point type, area type and type on a path as text, and symbols and their instances, with other type, other patterns, other clipping objects, other symbol instances and live objects as plain filled and stroked paths, freeform gradients, gradients along or across a stroke and gradients of more than 256 stops as their average color, gradients that dither or mix perceptually as classic ones, and gradient stops linked to global process colors as their colors (written only with every artboard, as Preserve Editing is)",
+        description: "also carry an editing copy of the artwork in the form other apps that open .ai files read: layers and sublayers, groups, compound paths, paths, fills and strokes, colors, linear and radial gradients, patterns (one whose tiles aren't a grid, or whose art reaches past the tile, as one repeat of its tiling), swatches, artboards and which one is active, the transparency of objects and layers, objects' opacity masks, clipping groups and layers clipped by a path, embedded images with their pixels, linked images as placed files with a preview (copies of images past 512 MB of image data in all are left out), point type, area type and type on a path as text, and symbols and their instances, with other type, pattern fills in pattern tiles and patterns whose repeat holds more than 20,000 objects, other clipping objects, other symbol instances and live objects as plain filled and stroked paths, freeform gradients as gradient meshes, gradients along or across a stroke as pieces of the stroke filled with linear gradients, gradients of more than 256 stops as their average color, gradients that dither or mix perceptually as classic ones, and gradient stops linked to global process colors as their colors (written only with every artboard, as Preserve Editing is)",
     },
     FormatOption {
         name: "aiVersion",
         ty: "string",
         default: "\"pdf\"",
-        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
+        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 16, 15 or 14 (the same file with its editing copy in the older form of that version, for apps that don't read the newer one: linked images are embedded; in 15 and 14, strokes with a gradient are written as filled outlines; in 14, artboard names are left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art and gradient meshes with see-through points as their drawn look; each needs editingData and every artboard, at most 100 and together within 16,381 pt by 16,381 pt: an export refuses a choice that leaves some out, and a save writes them all; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
     },
     FormatOption {
         name: "transparentImages",
@@ -133,7 +136,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "outlineText",
         ty: "boolean",
         default: "false",
-        description: "with aiVersion 7, type as its outlines instead of text (which apps reading the file set in the fonts it names: they need them installed); type 8-bit text can't hold (characters outside Windows Latin-1, vertical type, ruby, warichu, inline graphics, gradient or pattern fills) and type with rotated characters are always outlines",
+        description: "with aiVersion 7, type as its outlines instead of text (which apps reading the file set in the fonts it names: they need them installed); type the text can't hold (characters outside Windows Latin-1 and the file's Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, warichu, inline graphics, gradient or pattern fills) and type with rotated characters are always outlines",
     },
 ];
 
@@ -142,7 +145,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
 struct NativeOptions {
     compress: Option<bool>,
     version: Option<u32>,
-    preview: bool,
+    preview: Option<bool>,
     precision: Option<Value>,
     include_linked: bool,
     embed_profiles: Option<bool>,
@@ -162,7 +165,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     // Pretty or compact is decided by [`encode_to`] on the document it writes.
     let mut so = SaveOptions {
         compress: o.compress.unwrap_or(false),
-        version: o.version.unwrap_or(vectorcraft_format::VERSION),
+        version: o.version.unwrap_or_else(|| vectorcraft_format::version_for(doc)),
         include_linked: o.include_linked,
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
         ..SaveOptions::default()
@@ -173,7 +176,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     so.check().map_err(|e| bad(cmd, e.to_string()))?;
     let pdf = o.pdf_compatible.unwrap_or(true);
     so.pdf_compatible = Some(pdf);
-    Ok((so, Extras { preview: o.preview, pdf }))
+    Ok((so, Extras { preview: o.preview.unwrap_or(true), pdf }))
 }
 
 /// The `precision` option `v`: a whole number of decimal places, 0 to
@@ -190,19 +193,35 @@ fn precision(cmd: &str, v: &Value) -> Result<u8> {
     Err(bad(cmd, format!("`{key}` must be a whole number between {min} and {max} (got {x})")))
 }
 
-/// The `.vectorcraft` file of `doc` with the options in `p`.
-pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Vec<u8>> {
+/// The warning of a file whose version can't hold a Pucker & Bloat amount of the document.
+const PUCKER_BLOAT_LIMITED: &str =
+    "the file's version can't hold Pucker & Bloat amounts past 100% either way: they are saved at 100%, and their art changes shape";
+/// The warning of a file whose version can't hold a Color Halftone radius of the document.
+const HALFTONE_LIMITED: &str =
+    "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
+
+/// A warning for each kind of effect setting that the version of a file can't hold.
+fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
+    let vectorcraft_format::Limited { pucker_bloat, halftone_radius } = limited;
+    [(pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
+}
+
+/// The `.vectorcraft` file of `doc` with the options in `p`, with a note for each kind of effect
+/// setting that its version can't hold.
+pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
     let mut out = Vec::new();
-    encode_to(cmd, f, doc, p, &mut out)?;
-    Ok(out)
+    let warnings = encode_to(cmd, f, doc, p, &mut out)?;
+    Ok(Encoded::one_with_notes(out, warnings.into_iter().map(Note::loss).collect()))
 }
 
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
-/// writer).
-pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<()> {
+/// writer) → its warnings.
+pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<Vec<&'static str>> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art.
-    let full = if so.include_linked || so.version < vectorcraft_format::PLACED_SINCE {
+    let full = if so.version < vectorcraft_format::PLACED_SINCE {
+        crate::cmd::place::document::editable_documents(doc).0
+    } else if so.include_linked {
         crate::cmd::place::document::full_documents(doc).0
     } else {
         std::borrow::Cow::Borrowed(doc)
@@ -235,7 +254,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::with_readable_settings_folder(&native);
     so.pretty = so.pretty_fits(&native);
-    vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))
+    vectorcraft_format::save_to(&native, &so, w).map(limited_warnings).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// `doc` with its path geometry rounded to `decimals` places, as [`vectorcraft_format::save_to`]
@@ -265,17 +284,38 @@ fn embedded_profiles(doc: &Document) -> BTreeMap<String, Vec<u8>> {
 const MAX_PROFILES: usize = 8;
 
 /// Make the profiles a file carries available (those not installed here), named as in the file →
-/// a warning per profile that can't be used.
-pub(super) fn install_profiles(profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+/// a warning per profile that can't be used. A profile the document's own file carried
+/// ([`cms::register_document_icc`], named with its digest) is registered as the document's again
+/// and kept with `doc`, as is a carried profile `doc` is tagged with that another open document
+/// has.
+pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let cannot = |name: &str, e: cms::CmsError| format!("the colour profile “{name}” the file carries can't be used: {e}");
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
-    profiles
+    let warnings = profiles
         .into_iter()
         .take(MAX_PROFILES)
-        .filter(|(name, _)| cms::profile(name).is_none())
         .filter_map(|(name, icc)| {
-            cms::register_icc(&icc, Some(name.clone())).err().map(|e| format!("the colour profile “{name}” the file carries can't be used: {e}"))
+            if cms::document_profile_name(&name).is_some() {
+                return match cms::register_document_icc(&icc, &name) {
+                    Ok((_, owner)) => {
+                        doc.profile_owners.extend(owner);
+                        None
+                    }
+                    Err(e) => Some(cannot(&name, e)),
+                };
+            }
+            if cms::profile(&name).is_some() {
+                return None;
+            }
+            cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e))
         })
-        .collect()
+        .collect();
+    // A file saved without its profiles may be tagged with one that only another open document
+    // carries. The name holds the digest of the bytes, so it is the same profile.
+    let tags = [doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref()];
+    let owners = super::super::colormgmt::carried_owners(tags);
+    doc.profile_owners.extend(owners);
+    warnings
 }
 
 /// Check AI options even when chosen PDF pages omit the native editing attachment.

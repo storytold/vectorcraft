@@ -1,0 +1,1 @@
+In the 3D dialogs and the 3D and Materials panel, pressing the Color swatch of a light opens the Color Picker, and OK sets the color of the selected light. In the panel, the custom Shading Color of a classic 3D effect and the Base Color of a document material open it too. A panel color changes on OK, as one undo step.

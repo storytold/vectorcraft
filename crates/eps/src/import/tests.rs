@@ -7,6 +7,7 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
 
+use crate::import::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use crate::import::data::{max_data, measured, with_data_limit};
 use crate::import::graphics::{GState, Out, tilings_compared};
 use crate::import::interp::{Interp, max_ops, with_ops_limit};
@@ -241,6 +242,38 @@ pub(super) fn all(d: &Document) -> Vec<Arc<Node>> {
     out
 }
 
+/// A clip repeated at once with nothing drawn in it is an open path that nothing paints, which the
+/// writer holds that way. Two clips to one path in any other case clip.
+#[test]
+fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
+    const PATH: &str = "newpath 10 10 moveto 50 10 lineto 50 50 lineto";
+    const DRAW: &str = "newpath 0 0 60 60 rectfill";
+    let clip_groups = |body: &str| {
+        let clips = |n: &&Arc<Node>| matches!(n.kind, NodeKind::Group { clip: true, .. });
+        all(&read(body).document).iter().filter(clips).count()
+    };
+    let unpainted = read(&format!("gsave {PATH} clip {PATH} clip grestore"));
+    let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
+    let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
+    assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // So it is when an open `save` keeps the state the `grestore` goes back to.
+    let kept = read(&format!("save {PATH} clip {PATH} clip grestore restore"));
+    let [path] = &objects(&kept.document)[..] else { panic!("one object") };
+    assert!(matches!(path.kind, NodeKind::Path { .. }) && path.appearance.items.is_empty());
+    // A state saved and restored inside the clips does not end them: they hold what is drawn next.
+    let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
+    let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
+    assert!(!all(&nested.document).iter().any(unpainted));
+    // The first clip is no longer in force.
+    for undone in ["save SET restore", "SET initclip", "clipsave SET cliprestore", "gsave gsave SET grestoreall"] {
+        let first = undone.replace("SET", &format!("{PATH} clip newpath"));
+        assert_eq!(clip_groups(&format!("{first} {PATH} clip {DRAW}")), 1, "{undone}");
+    }
+    // The even-odd clip can leave out areas the first one has.
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} eoclip {DRAW}")), 2);
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} clip {DRAW}")), 1, "both clip to one area");
+}
+
 pub(super) fn fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) => Some(&f.paint),
@@ -305,6 +338,47 @@ fn closepath_stops_at_the_path_limit() {
     }
 }
 
+/// The page's long ink names are shortened as those of the editing data are, so that the two name
+/// the same swatch, and inks whose names start alike stay apart.
+#[test]
+fn long_ink_names_are_shortened_with_a_warning() {
+    let long = |end: &str| format!("{}{end}", "x".repeat(1024));
+    let ink = |end: &str| format!("[/Separation ({}) /DeviceCMYK {{0 0 0}}] setcolorspace 1 setcolor 0 0 9 9 rectfill ", long(end));
+    let r = read(&(ink("a") + &ink("b")));
+    let short = ["a", "b"].map(|end| short_swatch_name(&long(end)).unwrap());
+    assert_ne!(short[0], short[1]);
+    let links: Vec<String> = objects(&r.document)
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Solid { swatch: Some(name), .. }) => name.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(links, short);
+    for name in &short {
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
+    assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
+}
+
+/// Shortening a long ink name counts its bytes toward the operation budget each time its color space
+/// is selected, whatever number of inks the space has and whether a name or a string gives it. A
+/// space with too many inks is refused before their names are read.
+#[test]
+fn selecting_a_space_with_a_long_ink_name_runs_out_of_the_budget() {
+    // A name of 4 MiB counts for 16,384 operations: 100 of them go past the limit, one does not.
+    let select = |inks: &str, times: u32| {
+        let space = format!("/s 4194304 string def /n s cvn def /cs [{inks} /DeviceGray {{0}}] def");
+        with_ops_limit(200_000, || read(&format!("0 0 10 10 rectfill {space} {times} {{ cs setcolorspace }} repeat"))).warnings
+    };
+    for inks in ["/DeviceN [n /Other]", "/DeviceN [/Other n]", "/DeviceN [s /Other]", "/Separation n", "/Separation s"] {
+        let too_long = |times: u32| select(inks, times).iter().any(|w| w.contains("the program runs too long"));
+        assert_eq!([too_long(1), too_long(100)], [false, true], "{inks}");
+    }
+    let too_many = select(&format!("/DeviceN [{}]", "s ".repeat(33)), 1);
+    assert!(too_many.iter().any(|w| w.contains("limitcheck") && w.contains("DeviceN")), "{too_many:?}");
+}
+
 #[test]
 fn colours_in_every_model() {
     let r = read(
@@ -353,7 +427,7 @@ fn transforms_concat() {
     assert!(near(bounds(&o[0]), Rect::new(10.0, 70.0, 30.0, 90.0)), "{:?}", bounds(&o[0]));
     // Rotated a quarter turn about (10, 10), scaled 2: x goes up, y to the left.
     assert!(near(bounds(&o[1]), Rect::new(0.0, 80.0, 10.0, 90.0)), "{:?}", bounds(&o[1]));
-    let r = read("10 20 translate 2 3 scale 0 0 moveto 10 10 lineto stroke");
+    let r = read("10 20 translate 2 3 scale 0 0 10 10 rectfill");
     assert!(near(bounds(&objects(&r.document)[0]), Rect::new(10.0, 50.0, 30.0, 80.0)));
     // Matrix operators: transform and itransform.
     let r = read("2 2 scale 3 4 transform itransform translate 0 0 1 1 rectfill");
@@ -371,6 +445,250 @@ fn line_state_reaches_the_stroke() {
     assert_eq!((dash.pattern.clone(), dash.offset), (vec![6.0, 2.0], 1.0));
     // A zero-width line is a hairline.
     assert!(stroke(&objects(&read("0 setlinewidth 0 0 moveto 9 9 lineto stroke").document)[0]).unwrap().width > 0.0);
+}
+
+/// Whether the area `n` fills holds `(x, y)`.
+fn filled_at(n: &Node, x: f64, y: f64) -> bool {
+    kurbo::Shape::winding(&n.path_data().unwrap().to_bezpath(), Point::new(x, y)) != 0
+}
+
+/// Under a transform that stretches, a straight line with butt caps along one of its axes stays a
+/// stroke: as wide as the transform stretches what is across it, with dashes as long as it
+/// stretches what is along it.
+#[test]
+fn a_straight_line_under_a_stretch_takes_the_weight_across_it() {
+    let r = read(
+        "2 setlinewidth [3 1] 1 setdash 4 1 scale 10 10 moveto 10 90 lineto 15 10 moveto 15 90 lineto stroke \
+         5 50 moveto 20 50 lineto stroke",
+    );
+    let o = objects(&r.document);
+    let found: Vec<_> = o.iter().map(|n| stroke(n).map(|st| (st.width, st.dash.clone().unwrap()))).collect();
+    let [Some((down, down_dash)), Some((level, level_dash))] = &found[..] else { panic!("two strokes: {found:?}") };
+    assert!((down - 8.0).abs() < 1e-9 && (level - 2.0).abs() < 1e-9, "{down} {level}");
+    let close = |d: &vectorcraft_doc::Dash, want: [f64; 3]| {
+        d.pattern.len() == 2 && [d.pattern[0], d.pattern[1], d.offset].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+    };
+    assert!(close(down_dash, [3.0, 1.0, 1.0]) && close(level_dash, [12.0, 4.0, 4.0]), "{down_dash:?} {level_dash:?}");
+    // So does one of several segments that go on in one direction, dashes over its points included.
+    let r = read("2 setlinewidth [3 1] 1 setdash 4 1 scale 10 10 moveto 10 40 lineto 10 40 lineto 10 90 lineto stroke");
+    let o = objects(&r.document);
+    let st = stroke(&o[0]).unwrap();
+    assert!((st.width - 8.0).abs() < 1e-9 && close(st.dash.as_ref().unwrap(), [3.0, 1.0, 1.0]), "{st:?}");
+    // One that turns back has a round join at its tip, 1 pt past it and 4 pt to each side.
+    let r = read("2 setlinewidth 1 setlinejoin 4 1 scale 10 10 moveto 10 90 lineto 10 40 lineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && near(bounds(line), Rect::new(36.0, 9.0, 44.0, 90.0)), "{line:?}");
+    // The matrix of `ustroke` applies to the line alone.
+    let r = read("2 setlinewidth { 20 20 80 80 setbbox 50 20 moveto 50 80 lineto } [4 0 0 1 0 0] ustroke");
+    let n = &objects(&r.document)[0];
+    assert!((stroke(n).unwrap().width - 8.0).abs() < 1e-9 && near(bounds(n), Rect::new(50.0, 20.0, 50.0, 80.0)), "{n:?}");
+}
+
+/// Under a transform that stretches, a line no stroke of one weight draws comes in as its outline,
+/// filled with its color, and the fill under it stays an object of its own.
+#[test]
+fn a_line_under_a_stretch_comes_in_as_its_outline() {
+    let r = read(
+        "2 setlinewidth 4 1 scale 5 20 moveto 20 20 lineto 20 80 lineto 5 80 lineto closepath \
+         gsave 0 0 1 setrgbcolor fill grestore 1 0 0 setrgbcolor stroke",
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let o = objects(&r.document);
+    let [inside, line] = &o[..] else { panic!("a fill and an outline: {o:?}") };
+    assert!(near(bounds(inside), Rect::new(20.0, 20.0, 80.0, 80.0)), "{:?}", bounds(inside));
+    assert!(stroke(line).is_none() && fill(line) == Some(&Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{line:?}");
+    // 4 pt either side of the upright edges, 1 pt either side of the level ones.
+    assert!(near(bounds(line), Rect::new(16.0, 19.0, 84.0, 81.0)), "{:?}", bounds(line));
+    assert!(filled_at(line, 23.5, 50.0) && !filled_at(line, 24.5, 50.0), "the upright edge");
+    assert!(filled_at(line, 50.0, 20.5) && !filled_at(line, 50.0, 21.5), "the level edge");
+    // Caps and dashes stretch too: dashes 20 pt long and 20 pt apart, each with a cap of 4 pt.
+    let r = read("2 setlinewidth 2 setlinecap [5 5] 0 setdash 4 1 scale 5 50 moveto 20 50 lineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && near(bounds(line), Rect::new(16.0, 49.0, 84.0, 51.0)), "{:?}", bounds(line));
+    assert!(filled_at(line, 43.5, 50.0) && !filled_at(line, 50.0, 50.0) && filled_at(line, 56.5, 50.0));
+    // A slant cuts the ends of a line at an angle: 1 pt further along at its top edge.
+    let r = read("2 setlinewidth [1 0 1 1 0 0] concat 0 50 moveto 20 50 lineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && near(bounds(line), Rect::new(49.0, 49.0, 71.0, 51.0)), "{:?}", bounds(line));
+}
+
+/// A line stays a stroke of the mean weight where the transform turns, mirrors and scales it alike
+/// in every direction, or so nearly that its edges are where the outline's would be. A line of zero
+/// width is a hairline under any transform.
+#[test]
+fn a_line_stays_a_stroke_without_a_visible_stretch() {
+    let curve = "10 10 moveto 10 40 40 40 40 10 curveto stroke";
+    for (body, want) in [("30 rotate 2 -2 scale 2 setlinewidth", 4.0), ("2 2.004 scale 2 setlinewidth", 4.004)] {
+        let r = read(&format!("{body} {curve}"));
+        let width = stroke(&objects(&r.document)[0]).map(|st| st.width);
+        assert!(width.is_some_and(|w| (w - want).abs() < 1e-3), "{body}: {width:?}");
+    }
+    let r = read(&format!("4 1 scale 0 setlinewidth {curve}"));
+    assert_eq!(stroke(&objects(&r.document)[0]).map(|st| st.width), Some(crate::import::graphics::HAIRLINE));
+    // So does one thinner than a hairline where it is widest.
+    let r = read(&format!("4 1 scale 0.05 setlinewidth {curve}"));
+    let width = stroke(&objects(&r.document)[0]).map(|st| st.width);
+    assert!(width.is_some_and(|w| (w - 0.1).abs() < 1e-9), "{width:?}");
+    // And one thinner than a hairline in one direction, wider as it is in another.
+    let r = read("10 0.01 scale 1 setlinewidth 1 1000 moveto 1 9000 lineto 9 9000 lineto stroke");
+    let width = stroke(&objects(&r.document)[0]).map(|st| st.width);
+    assert!(width.is_some_and(|w| (w - 0.1f64.sqrt()).abs() < 1e-9), "{width:?}");
+    // A straight one along an axis has the weight and the dashes the transform gives it there.
+    for (width, want) in [(0.05, 0.05), (0.0, crate::import::graphics::HAIRLINE)] {
+        let r = read(&format!("4 1 scale {width} setlinewidth [5 5] 0 setdash 5 50 moveto 20 50 lineto stroke"));
+        let o = objects(&r.document);
+        let st = stroke(&o[0]).unwrap();
+        let dash = st.dash.as_ref().unwrap();
+        assert!((st.width - want).abs() < 1e-9 && dash.pattern.iter().all(|d| (d - 20.0).abs() < 1e-9), "{st:?}");
+    }
+}
+
+/// `strokepath` outlines the line as the transform stretches it, and the outline `stroke` draws
+/// under a stretch counts against the operation budget as `strokepath`'s does.
+#[test]
+fn strokepath_and_the_budget_follow_a_stretch() {
+    let r = read("2 setlinewidth 4 1 scale 10 10 moveto 10 90 lineto strokepath fill");
+    let line = &objects(&r.document)[0];
+    assert!(near(bounds(line), Rect::new(36.0, 10.0, 44.0, 90.0)), "{:?}", bounds(line));
+    // One line of 4,950 dashes, far outside the page: a few operations and an outline of more
+    // than 40,000 elements.
+    with_ops_limit(30_000, || runs_out_of_budget("4 1 scale 1 setlinecap [1] 0 setdash 1e7 0 moveto 9900 0 rlineto stroke"));
+    // A path of 1,000 curves too far away to outline, stroked 100 times: about 9,000 operations
+    // besides the path elements read each time.
+    with_ops_limit(30_000, || {
+        runs_out_of_budget("4 1 scale 2 setlinewidth 1e7 0 moveto 1000 { 0 10 10 10 10 0 rcurveto } repeat 100 { gsave stroke grestore } repeat");
+    });
+}
+
+/// A line all of which falls in a gap of its dashes paints nothing, and a line that goes on after
+/// `closepath` without a moveto starts where the closed subpath did (PLRM 3rd ed., `closepath` in
+/// chapter 8).
+#[test]
+fn stretched_dashes_fall_where_the_line_has_them() {
+    let r = read("0 0 10 10 rectfill 4 1 scale 2 setlinewidth 1 setlinecap [5 100] 10 setdash 0 50 moveto 90 50 lineto stroke");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", objects(&r.document));
+    let r = read("4 1 scale 2 setlinewidth [3 1] 0 setdash 5 20 moveto 10 20 lineto 10 60 lineto closepath 10 0 rlineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && filled_at(line, 45.0, 80.0) && !filled_at(line, 50.0, 80.0) && filled_at(line, 56.0, 80.0), "{line:?}");
+}
+
+/// A line in the cell of a pattern that its matrix enlarges is judged by the size it is shown at:
+/// one that is thin in the cell and wide on the page comes in as its outline.
+#[test]
+fn a_stretched_line_in_an_enlarged_pattern_is_its_outline() {
+    let cell = |matrix: &str| {
+        let r = read(&format!(
+            "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 2 1 scale 0.1 setlinewidth 0.1 0.1 moveto 0.4 0.9 lineto stroke }} >> {matrix} makepattern setpattern \
+             0 0 100 100 rectfill"
+        ));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        stroke(&r.document.patterns[0].art[0]).is_none()
+    };
+    assert!(cell("[100 0 0 100 0 0]"));
+    assert!(!cell("matrix"), "0.2 pt at its widest");
+    // Made at both sizes, the pattern is two swatches; one whose art does not depend on its size
+    // is one.
+    for (body, want) in [("0.1 0.1 moveto 0.4 0.9 lineto stroke", 2), ("0 0 0.2 0.2 rectfill", 1)] {
+        let r = read(&format!(
+            "/p << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 2 1 scale 0.1 setlinewidth {body} }} >> def \
+             p matrix makepattern setpattern 0 0 50 50 rectfill p [100 0 0 100 0 0] makepattern setpattern 50 50 50 50 rectfill"
+        ));
+        assert_eq!(r.document.patterns.len(), want, "{body}: {:?}", r.warnings);
+    }
+}
+
+/// Once the outlines of lines hold as many points as the import makes of them, the lines after
+/// them stay strokes of the mean weight, with a note, and the rest of the file is still read.
+#[test]
+fn lines_past_the_limit_on_outlines_keep_a_mean_weight() {
+    // Lines far outside the page, which are left out, then one on it.
+    let r = read(
+        "gsave 4 1 scale 1 setlinecap [1] 0 setdash 150 { newpath 1e7 0 moveto 9900 0 rlineto stroke } repeat grestore \
+         newpath 4 1 scale 2 setlinewidth 5 20 moveto 20 80 lineto stroke 0 0 1 1 rectfill",
+    );
+    let o = objects(&r.document);
+    let [line, _] = &o[..] else { panic!("a line and a square: {o:?}") };
+    assert!(stroke(line).is_some_and(|st| (st.width - 4.0).abs() < 1e-9), "{line:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+    // So does a line with more dashes than are cut, which keeps its dashes.
+    let r = read("4 1 scale 1 setlinewidth 1 setlinecap [0.0001 0.0001] 0 setdash 1 50 moveto 24 50 lineto stroke");
+    let o = objects(&r.document);
+    assert!(stroke(&o[0]).is_some_and(|st| st.dash.is_some()), "{:?}", o[0]);
+    assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+    // And one with more curves than are outlined, or with curves far off the page.
+    let r = read("4 1 scale 2 setlinewidth 5 50 moveto 20000 { 5 80 20 80 20 50 curveto 20 20 5 20 5 50 curveto } repeat stroke");
+    assert!(stroke(&objects(&r.document)[0]).is_some(), "{:?}", r.warnings);
+    let r = read("0 0 10 10 rectfill 4 1 scale 2 setlinewidth 0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto stroke");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+}
+
+/// A dashed line is outlined by `stroke` only when its curves are on the page and few enough, and by
+/// `strokepath` wherever they are.
+#[test]
+fn dashed_curves_out_of_the_limits_keep_a_mean_weight() {
+    let mean_weight = |body: &str| {
+        let r = read(&format!("4 1 scale 2 setlinewidth [5 5] 0 setdash {body} 0 0 1 1 rectfill"));
+        r.warnings.iter().any(|w| w.contains("have one weight"))
+    };
+    assert!(!mean_weight("5 50 moveto 5 80 20 80 20 50 curveto stroke"));
+    assert!(mean_weight("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto stroke"));
+    assert!(mean_weight("5 50 moveto 10000 { 5 80 20 80 20 50 curveto 20 20 5 20 5 50 curveto } repeat stroke"));
+    assert!(!mean_weight("5 50 moveto 5 80 20 80 20 50 curveto strokepath fill"));
+    assert!(!mean_weight("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto strokepath fill"));
+    assert!(!mean_weight("0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto strokepath fill"));
+    assert!(!mean_weight("5 50 moveto 5 80 20 80 20 50 curveto 2e6 50 lineto strokepath fill"));
+}
+
+/// The outline of a stretched line comes with the line as a stroke of its mean weight, along the
+/// whole path whatever its dashes show, for the text object it may be a part of.
+#[test]
+fn the_outline_of_a_line_comes_with_its_stroke() {
+    let r = read("4 1 scale 2 setlinewidth [2 100] 0 setdash 1 setlinejoin 5 20 moveto 5 80 lineto 20 80 lineto gsave fill grestore stroke");
+    let o = objects(&r.document);
+    let [_, line] = &o[..] else { panic!("a fill and an outline: {o:?}") };
+    assert!(bounds(line).height() < 10.0, "one dash: {:?}", bounds(line));
+    // 4 pt wide on the mean.
+    let b = r.line_strokes[&line.id].visual_bounds().unwrap();
+    assert!(near(b, Rect::new(18.0, 18.0, 80.0, 80.0)), "{b:?}");
+    // The spike of a sharp corner is no part of it: how long it is depends on the stretch.
+    let r = read("1 3 scale 1 setlinewidth 10 5 moveto 15 25 lineto 20 5 lineto stroke");
+    let line = &objects(&r.document)[0];
+    let b = r.line_strokes[&line.id].visual_bounds().unwrap();
+    assert!(b.y0 > 24.0 && b.y0 < 24.2, "a round join of 1.73 pt at y = 25: {b:?}");
+}
+
+/// The matrix `rectstroke` takes applies to the line, not to the rectangle, and what follows is
+/// drawn without it (PLRM 3rd ed., `rectstroke` in chapter 8).
+#[test]
+fn the_matrix_of_rectstroke_applies_to_the_line() {
+    let r = read("2 setlinewidth 20 20 60 60 [3 0 0 3 5 5] rectstroke 20 20 60 60 [4 0 0 1 0 0] rectstroke 0 0 10 10 rectfill");
+    let o = objects(&r.document);
+    let [even, stretched, after] = &o[..] else { panic!("three objects: {o:?}") };
+    assert!(stroke(even).is_some_and(|st| (st.width - 6.0).abs() < 1e-9), "{even:?}");
+    assert!(near(bounds(even), Rect::new(20.0, 20.0, 80.0, 80.0)), "{:?}", bounds(even));
+    assert!(stroke(stretched).is_none() && near(bounds(stretched), Rect::new(16.0, 19.0, 84.0, 81.0)), "{:?}", bounds(stretched));
+    assert!(near(bounds(after), Rect::new(0.0, 90.0, 10.0, 100.0)), "{:?}", bounds(after));
+}
+
+/// The miter limit and dashes of a stroke are kept within the ranges a document takes.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let r = read("2 setlinewidth 900 setmiterlimit [90000000 2] 0 setdash 0 0 moveto 10 0 lineto stroke");
+    let objects = objects(&r.document);
+    let st = stroke(&objects[0]).unwrap();
+    assert_eq!((st.width, st.miter_limit), (2.0, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![max, 2.0], 0.0)));
+}
+
+/// `strokepath` outlines the line at the width the program sets, also past the widest stroke a
+/// document takes: the outline of a line 6,000,000 points wide is that high.
+#[test]
+fn strokepath_outlines_the_whole_width_of_a_line() {
+    check("6000000 setlinewidth 0 0 moveto 10 0 lineto strokepath pathbbox exch pop exch sub exch pop 6000000 sub abs 1 lt");
 }
 
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a
@@ -658,9 +976,11 @@ fn images_and_image_masks() {
         .unwrap()
         .to_rgba8();
     assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(1, 0).0), ([255, 255, 255, 255], [0, 0, 0, 255]));
-    // An image mask paints the current colour where its bits say.
+    // An image mask paints the current colour where its bits say: black there and white elsewhere
+    // in a grayscale image that the colour colorizes.
     let r = read("1 0 0 setrgbcolor 8 1 true [8 0 0 1 0 0] <f0> imagemask");
     let NodeKind::Image(im) = &objects(&r.document)[0].kind else { panic!() };
+    assert_eq!(objects(&r.document)[0].extras().colorize.as_deref(), Some(&Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
     let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes)
         .map(|__cimg| {
             let (__w, __h) = __cimg.dimensions();
@@ -679,7 +999,7 @@ fn images_and_image_masks() {
         })
         .unwrap()
         .to_rgba8();
-    assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(7, 0).0), ([255, 0, 0, 255], [255, 0, 0, 0]));
+    assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(7, 0).0), ([0, 0, 0, 255], [255, 255, 255, 255]));
 }
 
 #[test]
@@ -700,6 +1020,57 @@ fn type_becomes_point_type_in_the_font_named() {
     assert!(t2.xf.translation().x > 15.0);
     assert_eq!(crate::family_style("ABCDEF+TimesNewRomanPS-BoldItalicMT"), ("Times New Roman".into(), "Bold Italic".into()));
     assert_eq!(crate::family_style("Times-Roman"), ("Times".into(), "Regular".into()));
+}
+
+/// Type painted with a gradient or a pattern shows it where a rectangle painted with the same one
+/// does: shown whole, tracked, moved ahead by its first code, and character by character.
+#[test]
+fn gradients_and_patterns_on_type_stay_where_the_file_puts_them() {
+    use craft_geom::Affine;
+    let shading = |kind: u8, coords: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> matrix makepattern"
+        )
+    };
+    let tiles = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+                 /PaintProc { pop 1 0 0 setrgbcolor 0 0 5 5 rectfill } >> [1 0 0 1 3 4] makepattern";
+    for paint in [&shading(2, "0 20 30 90"), &shading(3, "40 50 5 50 60 45"), tiles] {
+        for show in [
+            "5 60 moveto (Hi) show",
+            "5 60 moveto 2 0 (Hi) ashow",
+            "5 60 moveto (\\001Hi) [9 12 9] xshow",
+            "5 60 moveto (Hi) [12 3 9 3] xyshow",
+            "30 20 translate 30 rotate 1.5 0.5 scale 0 0 moveto (Hi) show",
+        ] {
+            let r = read(&format!("{paint} setpattern 0 0 100 100 rectfill /Helvetica findfont 18 scalefont setfont {show}"));
+            let o = objects(&r.document);
+            let page = fill(&o[0]).expect("the rectangle");
+            let texts: Vec<_> = o.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+            assert!(!texts.is_empty(), "{show}: {o:?}");
+            for t in texts {
+                for run in &t.runs {
+                    match (page, &run.style.fill) {
+                        (Paint::Gradient(a), Paint::Gradient(b)) => {
+                            for p in [Point::new(0.0, 0.0), Point::new(90.0, 10.0), Point::new(30.0, 80.0)] {
+                                let level = |g: &vectorcraft_color::GradientPaint, p| g.geom.unwrap().param_at(a.gradient.kind, p);
+                                let (want, got) = (level(a, p), level(b, t.xf.inverse() * p));
+                                assert!((want - got).abs() < 1e-6, "{show}: {got} for {want} at {p:?}");
+                            }
+                        }
+                        (Paint::Pattern { pattern: a, xf: page }, Paint::Pattern { pattern: b, xf: own }) => {
+                            let own: Affine = t.xf * *own;
+                            assert_eq!(a, b);
+                            for (a, b) in page.as_coeffs().into_iter().zip(own.as_coeffs()) {
+                                assert!((a - b).abs() < 1e-6, "{show}: {own:?} for {page:?}");
+                            }
+                        }
+                        (page, own) => panic!("{show}: {page:?} and {own:?}"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -947,10 +1318,10 @@ fn device_settings_are_accepted_and_change_nothing() {
 }
 
 /// Check that `body` draws one square, blue: it sets blue when what it checks holds, else red.
-/// `warnings` without the note naming fonts that aren't available: which those are depends on the
+/// `warnings` without the notes naming fonts that aren't available: which those are depends on the
 /// fonts installed where the tests run, not on the program.
 pub(super) fn program_warnings(warnings: &[String]) -> Vec<&String> {
-    warnings.iter().filter(|w| !w.starts_with(super::MISSING_FONTS_NOTE) && !w.starts_with(super::CARRIED_FONTS_NOTE)).collect()
+    warnings.iter().filter(|w| !vectorcraft_text::UnavailableFonts::is_note(w)).collect()
 }
 
 fn blue(body: &str) {
@@ -1084,6 +1455,68 @@ fn languagelevel_is_an_integer_and_runs() {
     );
     check("languagelevel 3 eq");
     check("{ languagelevel } bind exec 3 eq");
+}
+
+/// `true`, `false` and `null` are values in systemdict too (PLRM 3rd ed., §8.2), so what `get` and
+/// `load` find is a boolean or null rather than an operator, and a bound procedure still pushes it.
+#[test]
+fn true_false_and_null_are_values_in_systemdict() {
+    check("systemdict /true get type /booleantype eq /true load and");
+    check("/false load not systemdict /false get not and");
+    check("/null load null eq systemdict /null get type /nulltype eq and");
+    check("{ true false null } bind exec null eq exch not and and");
+}
+
+/// `version`, `product`, `revision` and `serialnumber` are values in systemdict, and statusdict
+/// has `product` and `revision` with the same values (PLRM 3rd ed., §8.2 and §A.2.5; PostScript
+/// Language Reference Supplement for versions 3010 and 3011, §6.2).
+#[test]
+fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
+    check("systemdict /version get version eq systemdict /version get cvr 47.1 gt and");
+    check("systemdict /revision get revision eq revision type /integertype eq and");
+    check("systemdict /serialnumber get serialnumber eq serialnumber type /integertype eq and");
+    check("systemdict /product get product eq product type /stringtype eq and product length 0 gt and");
+    check("statusdict /product known statusdict /product get product eq and");
+    check("statusdict /revision known statusdict /revision get revision eq and");
+    check("statusdict begin product revision end systemdict /revision get eq exch systemdict /product get eq and");
+    // Run from a bound procedure, or from what `load` or `get` found.
+    check("{ version cvr } bind exec 47.1 gt statusdict /product get exec product eq and");
+    // A program may keep its own product there.
+    check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
+}
+
+/// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
+/// that writes into a string refuses them with `invalidaccess`, through any dictionary or interval,
+/// and later reads find them unchanged. A copy a program makes of them stays writable.
+#[test]
+fn the_product_and_version_strings_are_read_only() {
+    for s in ["product", "version", "statusdict /product get", "systemdict /version get", "product 1 2 getinterval", "/product load"] {
+        for write in [
+            "0 88 put",
+            "0 (X) putinterval",
+            "(X) exch copy",
+            "7 exch cvs",
+            "7 10 3 -1 roll cvrs",
+            "(X) /ReusableStreamDecode filter exch readstring",
+            "(58) /ReusableStreamDecode filter exch readhexstring",
+            "(X\n) /ReusableStreamDecode filter exch readline",
+            "(*) exch { pop } exch /Category resourceforall",
+        ] {
+            // Not caught, the error stops the file with its name and the operator: the last one of `write`.
+            let op = write.rsplit(' ').next().unwrap();
+            let err = import(&eps(&format!("{s} {write}"))).unwrap_err();
+            assert!(err.contains(&format!("invalidaccess in `{op}`")), "{s} {write}: {err}");
+            check(&format!(
+                "/before {s} dup length string copy def mark {{ {s} {write} }} stopped /refused exch def cleartomark refused {s} before eq and"
+            ));
+        }
+        check(&format!("{s} wcheck not {s} rcheck and {s} dup length string copy wcheck and"));
+        check(&format!("/s {s} dup length string copy def s 0 88 put s 0 get 88 eq"));
+    }
+    // A refused read leaves the file where it was: its first byte comes next.
+    for read in ["readstring", "readhexstring", "readline"] {
+        check(&format!("/f (58\n) /ReusableStreamDecode filter def mark {{ f product {read} }} stopped cleartomark f read pop 53 eq"));
+    }
 }
 
 #[test]
@@ -1242,6 +1675,27 @@ fn flushfile_skips_the_data_of_a_filter() {
     blue("currentfile 0 (%%EndPacket) /SubFileDecode filter flushfile\n<?xml version=\"1.0\"?><x a=\"(\"/>\n%%EndPacket\n0 0 1 setrgbcolor");
 }
 
+/// The end of ASCII85 data, `~>`, may have white space between its two characters, as when a writer
+/// breaks its line there: the program goes on right after it, not after the next `~>` in the file
+/// (#13948). Anything else between them is damage, not an end.
+#[test]
+fn ascii85_data_ends_at_an_end_split_by_white_space() {
+    for gap in ["", "\n", "\r", "\r\n", " \t\x0c\n\n "] {
+        // Read for its bytes, then the art after it, up to a second block with its end on one line.
+        check(&format!(
+            "/f currentfile /ASCII85Decode filter def f 9 string readstring\n!!*-'~{gap}>\n\
+             not exch <00010203> eq and /ok exch def\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~>\nok"
+        ));
+        // Skipped, in a file being run.
+        check(&format!(
+            "/ok false def currentfile 0 (endstream) /SubFileDecode filter cvx exec\n\
+             currentfile /ASCII85Decode filter flushfile\n!!*-'~{gap}>\n/ok true def\nendstream\nok"
+        ));
+    }
+    check("{ (!!*-'~\nx>) /ASCII85Decode filter 9 string readstring } stopped");
+}
+
 /// Executable files are untrusted programs too: running one inside itself stops at the nesting
 /// limit, and the program's own file runs once. Type laid out in a loop (`cshow` on a long
 /// string, `stringwidth` in `loop`) counts against the operation budget like the loop itself.
@@ -1301,7 +1755,7 @@ fn read_counting(body: &str, secs: u64) -> (crate::Imported, u64, u64) {
 /// bounding box, and returns what `look` finds in the interpreter when the program has ended. It
 /// does not read the file's comments or make a document. The test fails when the program stops on
 /// an error.
-fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
+pub(super) fn run_looking<T>(body: &str, look: fn(&Interp) -> T) -> T {
     let file = eps(body);
     let ps = super::program(&file).unwrap();
     let mut doc = Document::new(100.0, 100.0);
@@ -1469,7 +1923,7 @@ fn shading_functions_in_shared_arrays_stop_at_the_limits() {
 fn fonts_only_measured_or_outlined_are_not_named_as_missing() {
     let r = read("/Nowhere-Bold 12 selectfont (Hi) stringwidth pop pop newpath 10 10 moveto (Hi) true charpath fill 10 10 80 80 rectfill");
     assert!(!objects(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Text(_))));
-    assert!(!r.warnings.iter().any(|w| w.starts_with(super::MISSING_FONTS_NOTE)), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| vectorcraft_text::UnavailableFonts::is_note(w)), "{:?}", r.warnings);
 }
 
 #[test]
@@ -1487,6 +1941,11 @@ fn cshow_runs_its_procedure_for_each_character() {
 /// strips of `per` rows, in either byte order, as the reference app writes its EPS previews:
 /// pixel (x, y) is entry `(x + y) % 3` of a red, green, blue map, at alpha `12 x`.
 fn palette_tiff(w: u16, h: u16, per: u16, big: bool) -> Vec<u8> {
+    palette_tiff_with(w, h, per, big, &[])
+}
+
+/// [`palette_tiff`] with the short-valued fields `extra` (tag, value) added to its directory.
+fn palette_tiff_with(w: u16, h: u16, per: u16, big: bool, extra: &[(u16, u16)]) -> Vec<u8> {
     let u16b = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
     let u32b = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
     // Shorts in an entry, left-justified.
@@ -1525,7 +1984,7 @@ fn palette_tiff(w: u16, h: u16, per: u16, big: bool) -> Vec<u8> {
     let ifd = out.len() as u32;
     out[4..8].copy_from_slice(&u32b(ifd));
     let n = strips.len() as u32;
-    let entries: [(u16, u16, u32, [u8; 4]); 12] = [
+    let mut entries = vec![
         (256, 3, 1, shorts(&[w])),
         (257, 3, 1, shorts(&[h])),
         (258, 3, 2, shorts(&[8, 8])),
@@ -1539,6 +1998,8 @@ fn palette_tiff(w: u16, h: u16, per: u16, big: bool) -> Vec<u8> {
         (320, 3, 768, u32b(map_at)),
         (338, 3, 1, shorts(&[1])),
     ];
+    entries.extend(extra.iter().map(|(tag, v)| (*tag, 3, 1, shorts(&[*v]))));
+    entries.sort_by_key(|e| e.0);
     out.extend(u16b(entries.len() as u16));
     for (tag, kind, count, field) in entries {
         out.extend(u16b(tag));
@@ -1612,22 +2073,149 @@ fn a_palette_alpha_preview_with_multiple_directories_keeps_its_colors() {
     }
 }
 
+/// The placed preview of the EPS whose program fails and whose TIFF preview is `tiff`, as RGBA.
+fn placed_preview(tiff: &[u8]) -> image::RgbaImage {
+    let ps = eps("0 0 1 setrgbcolor 10 10 80 80 rectfill frobnicate");
+    let r = import(&crate::dos_eps(&ps, tiff).unwrap()).unwrap();
+    assert!(r.preview);
+    assert_eq!(r.document.layers[0].extras().auto_layer_name, Some(1));
+    let o = objects(&r.document);
+    let NodeKind::Image(im) = &o[0].kind else { panic!("{:?}", o[0].kind) };
+    let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes).unwrap();
+    image::RgbaImage::from_raw(png.width(), png.height(), png.to_rgba8()).unwrap()
+}
+
+/// The byte offset of the value field of `tag`'s entry in the little-endian directory at `ifd`.
+fn entry_value_at(tiff: &[u8], ifd: usize, tag: u16) -> usize {
+    let n = usize::from(u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()));
+    (0..n).map(|i| ifd + 2 + 12 * i).find(|at| u16::from_le_bytes(tiff[*at..*at + 2].try_into().unwrap()) == tag).unwrap() + 8
+}
+
+#[test]
+fn a_palette_alpha_preview_shows_the_page_the_decoder_opens() {
+    // The first directory is a reduced-resolution copy (`NewSubfileType` 1) of the same size; the
+    // page after it has the same indexes with a blue, red, green colormap.
+    let mut tiff = palette_tiff_with(20, 10, 5, false, &[(254, 1)]);
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let len = 2 + 12 * usize::from(u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap())) + 4;
+    let map_at = tiff.len() as u32;
+    for (c, full) in [0xFFFF_u16, 0x8000, 0xFFFF].into_iter().enumerate() {
+        for i in 0..256 {
+            tiff.extend((if i == (c + 1) % 3 { full } else { 0 }).to_le_bytes());
+        }
+    }
+    let page = tiff.len();
+    tiff.extend_from_within(ifd..ifd + len);
+    tiff[ifd + len - 4..ifd + len].copy_from_slice(&(page as u32).to_le_bytes());
+    let (map_field, kind_field) = (entry_value_at(&tiff, page, 320), entry_value_at(&tiff, page, 254));
+    tiff[map_field..map_field + 4].copy_from_slice(&map_at.to_le_bytes());
+    tiff[kind_field..kind_field + 2].copy_from_slice(&0_u16.to_le_bytes());
+
+    let png = placed_preview(&tiff);
+    assert_eq!(png.dimensions(), (20, 10));
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (19, 9), (7, 4), (3, 6)] {
+        let [r, g, b] = [[0, 0, 255], [255, 0, 0], [0, 128, 0]][((x + y) % 3) as usize];
+        assert_eq!(png.get_pixel(x, y).0, [r, g, b, (x * 12) as u8], "({x}, {y})");
+    }
+}
+
+#[test]
+fn a_palette_page_past_the_size_limits_leaves_the_first_directory() {
+    // A 20 × 10 reduced-resolution palette copy (`NewSubfileType` 1) in one strip, then a page one
+    // pixel wider than the decoder allows and one row high, its alpha unspecified (`ExtraSamples` 0).
+    let mut tiff = palette_tiff_with(20, 10, 10, false, &[(254, 1)]);
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let len = 2 + 12 * usize::from(u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap())) + 4;
+    let wide = (1_u32 << 18) + 1;
+    let data_at = tiff.len() as u32;
+    tiff.resize(tiff.len() + 2 * wide as usize, 0);
+    let page = tiff.len();
+    tiff.extend_from_within(ifd..ifd + len);
+    tiff[ifd + len - 4..ifd + len].copy_from_slice(&(page as u32).to_le_bytes());
+    for (tag, kind, value) in [(254, 3_u16, 0), (256, 4, wide), (257, 3, 1), (273, 4, data_at), (278, 3, 1), (279, 4, 2 * wide), (338, 3, 0)] {
+        let field = entry_value_at(&tiff, page, tag);
+        tiff[field - 6..field - 4].copy_from_slice(&kind.to_le_bytes());
+        tiff[field..field + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert!(crate::tiff::palette_rgba(&tiff, Some(page), false).is_none());
+
+    let png = placed_preview(&tiff);
+    assert_eq!(png.dimensions(), (20, 10));
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (19, 9), (7, 4), (3, 6)] {
+        let [r, g, b] = [[255, 0, 0], [0, 128, 0], [0, 0, 255]][((x + y) % 3) as usize];
+        assert_eq!(png.get_pixel(x, y).0, [r, g, b, (x * 12) as u8], "({x}, {y})");
+    }
+}
+
+#[test]
+fn a_palette_alpha_preview_is_turned_upright_with_its_colors() {
+    // Each orientation with its upright size; the image is 20 × 10 as stored.
+    for (o, size) in [(2, (20, 10)), (3, (20, 10)), (6, (10, 20)), (8, (10, 20))] {
+        let png = placed_preview(&palette_tiff_with(20, 10, 5, false, &[(274, o)]));
+        assert_eq!(png.dimensions(), size, "{o}");
+        for (x, y) in [(0, 0), (1, 0), (2, 0), (size.0 - 1, size.1 - 1), (7, 4), (3, 6)] {
+            // The stored pixel upright (x, y) shows.
+            let (sx, sy) = match o {
+                2 => (19 - x, y),
+                3 => (19 - x, 9 - y),
+                6 => (y, 9 - x),
+                _ => (19 - y, x),
+            };
+            let [r, g, b] = [[255, 0, 0], [0, 128, 0], [0, 0, 255]][((sx + sy) % 3) as usize];
+            assert_eq!(png.get_pixel(x, y).0, [r, g, b, (sx * 12) as u8], "{o} ({x}, {y})");
+        }
+    }
+}
+
+/// `palette_tiff_with(20, 10, 5, false, ..)` with `Predictor` 2: each row's samples after its
+/// first pixel stored as the difference from the pixel to their left.
+fn differenced_palette_tiff() -> Vec<u8> {
+    let mut tiff = palette_tiff_with(20, 10, 5, false, &[(317, 2)]);
+    for y in 0..10 {
+        let row = 8 + y * 40;
+        for i in (2..40).rev() {
+            tiff[row + i] = tiff[row + i].wrapping_sub(tiff[row + i - 2]);
+        }
+    }
+    tiff
+}
+
+#[test]
+fn a_differenced_palette_alpha_preview_is_left_to_the_shared_decoder() {
+    // The stored differences are not read as palette indexes and alpha: the preview is what the
+    // shared decoder makes of the page.
+    let tiff = differenced_palette_tiff();
+    let decoded = craft_image_codecs::decode(&tiff).unwrap();
+    assert_eq!(placed_preview(&tiff).as_raw(), &decoded.to_rgba8());
+    for predictor in [2, 3] {
+        assert!(crate::tiff::palette_rgba(&palette_tiff_with(20, 10, 5, false, &[(317, predictor)]), None, false).is_none(), "{predictor}");
+    }
+    // A `Predictor` of 1 given twice is not the single value 1.
+    let mut twice = palette_tiff_with(20, 10, 5, false, &[(317, 1)]);
+    assert!(crate::tiff::palette_rgba(&twice, None, false).is_some());
+    let ifd = u32::from_le_bytes(twice[4..8].try_into().unwrap()) as usize;
+    let field = entry_value_at(&twice, ifd, 317);
+    twice[field - 4..field].copy_from_slice(&2_u32.to_le_bytes());
+    twice[field..field + 4].copy_from_slice(&[1, 0, 1, 0]);
+    assert!(crate::tiff::palette_rgba(&twice, None, false).is_none());
+}
+
 #[test]
 fn a_damaged_palette_preview_is_refused_without_panicking() {
     let tiff = palette_tiff(20, 10, 5, false);
-    assert!(crate::tiff::palette_rgba(&tiff).is_some());
+    assert!(crate::tiff::palette_rgba(&tiff, None, false).is_some());
     // Cut anywhere before the last entry's value (the directory is at the end): nothing.
     for cut in 0..tiff.len() - 6 {
-        assert!(crate::tiff::palette_rgba(&tiff[..cut]).is_none(), "{cut}");
+        assert!(crate::tiff::palette_rgba(&tiff[..cut], None, false).is_none(), "{cut}");
     }
     // Any byte changed: a picture or nothing.
-    for big in [false, true] {
-        let tiff = palette_tiff(20, 10, 5, big);
+    let variants = [palette_tiff(20, 10, 5, false), palette_tiff(20, 10, 5, true), differenced_palette_tiff()];
+    for tiff in variants {
         for at in 0..tiff.len() {
             for v in [0, 1, 2, 0x7f, 0x80, 0xff] {
                 let mut t = tiff.clone();
                 t[at] = v;
-                let _ = crate::tiff::palette_rgba(&t);
+                let _ = crate::tiff::palette_rgba(&t, None, false);
             }
         }
     }
@@ -1656,11 +2244,21 @@ fn big_operators_in_a_loop_run_out_of_the_budget() {
     for body in [
         format!("{strings} {{ a 0 b putinterval }} loop"),
         format!("{strings} {{ b a copy pop }} loop"),
+        format!("{strings} {{ a b eq pop }} loop"),
         "99990 { 0 } repeat { 99990 1 roll } loop".to_string(),
         "mark 99990 { 0 } repeat { counttomark pop } loop".to_string(),
     ] {
         runs_out_of_budget(&body);
     }
+}
+
+/// A dictionary keeps a copy of a string it is given as a key, and the copies count against the
+/// memory budget as the strings do: 300 keys of 4 MiB are over it.
+#[test]
+fn long_string_keys_count_against_the_memory_budget() {
+    let r = read_soon("0 0 10 10 rectfill /s 4194304 string def 300 { 1 dict s 0 put } repeat");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
 }
 
 /// #3568: an image dictionary with more data sources than colour components is a `rangecheck`.
@@ -1749,6 +2347,25 @@ fn linear_stops(n: &Node) -> (Vec<(f32, f32)>, Point, Point) {
     };
     let geom = g.geom.unwrap();
     (g.gradient.stops.iter().map(|s| (s.offset, level(&s.color))).collect(), geom.start, geom.end)
+}
+
+/// A diagonal gradient written in a unit square and stretched to its box, for `shfill` and as a
+/// pattern: each point has the color the file gives it.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    let axial = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    for body in [
+        format!("10 40 translate 80 20 scale 0 0 1 1 rectclip {axial} shfill"),
+        format!("<< /PatternType 2 /Shading {axial} >> [80 0 0 20 10 40] makepattern setpattern 10 40 80 20 rectfill"),
+    ] {
+        let o = objects(&read(&body).document);
+        let Some(Paint::Gradient(g)) = fill(&o[0]) else { panic!("{:?}", o[0]) };
+        let geom = g.geom.unwrap();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+            let at = geom.param_at(GradientKind::Linear, Point::new(10.0 + 80.0 * x, 60.0 - 20.0 * y));
+            assert!((at - (x + y) / 2.0).abs() < 1e-6, "{body}: {at} at {x}, {y} of the square");
+        }
+    }
 }
 
 #[test]

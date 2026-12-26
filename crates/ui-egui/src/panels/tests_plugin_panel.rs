@@ -514,6 +514,20 @@ fn a_panel_that_asks_is_sent_a_selection_event_when_the_selection_changes() {
     panel.app().run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
     panel.advance(1.0);
     assert_eq!(events(&mut panel), 0);
+    // Other anchors or segments picked on the same objects: an event each.
+    let id = panel.app().session.doc().unwrap().selection.objects[0].0;
+    for (command, params) in [
+        ("select.anchors", json!({"id": id, "anchors": [[0, 1]]})),
+        ("select.anchors", json!({"id": id, "anchors": [[0, 2]]})),
+        ("select.segments", json!({"id": id, "segments": [[0, 2]]})),
+    ] {
+        panel.app().run(command, params.clone()).unwrap();
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects.len(), 1, "the same object");
+        panel.advance(1.0);
+        assert_eq!(events(&mut panel), 1, "{command} {params}");
+        panel.advance(1.0);
+        assert_eq!(events(&mut panel), 0, "{command} {params}: once");
+    }
 
     // An answer with commands is refused and says why; the same selection isn't sent again.
     put(&mut panel.app(), tpl::returning(&asks, r#"{"panel":{},"commands":[{"command":"select.all"}]}"#));
@@ -539,6 +553,52 @@ const TYPING: &str = "test.ui.typing";
 
 fn draw_typing(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     plugin_panel::show(app, ui, &plugin_panel::panel_id(TYPING));
+}
+
+const THEME: &str = "test.ui.theme";
+
+fn draw_theme(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(THEME));
+}
+
+#[test]
+fn a_panel_receives_theme_changes_with_the_effective_light_dark_value() {
+    let mut app = app_with_rect();
+    app.run("prefs.set", json!({"key": "uiBrightness", "value": "dark"})).unwrap();
+    app.run("prefs.set", json!({"key": "uiContrast", "value": "standard"})).unwrap();
+    let manifest = tpl::panel(THEME, ALLOWLIST, r#"["theme"]"#);
+    put(
+        &mut app,
+        tpl::when_given_else(
+            &manifest,
+            tpl::Given::Input,
+            r#""event":{"dark":false,"type":"theme"}"#,
+            r#"{"panel":{"items":[{"type":"text","text":"Light theme event"}]}}"#,
+            r#"{"panel":{"items":[{"type":"text","text":"Initial panel"}]}}"#,
+        ),
+    );
+    app.run("window.pluginPanel", json!({"id": THEME})).unwrap();
+    let mut panel = Panel::new(app, draw_theme);
+    assert!(panel.shows("Initial panel"));
+    assert_eq!(events(&mut panel), 0, "opening supplies the initial theme baseline");
+    panel.app().run("prefs.set", json!({"key": "uiBrightness", "value": "light"})).unwrap();
+    assert_eq!(events(&mut panel), 1);
+    panel.frame();
+    assert!(panel.shows("Light theme event"));
+    panel.app().run("prefs.set", json!({"key": "uiContrast", "value": "high"})).unwrap();
+    assert_eq!(events(&mut panel), 0, "automatic refresh is throttled");
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 1, "contrast changes also refresh the panel");
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 0, "an unchanged theme sends no event");
+    craft::ui::testing::style::report_os_contrast(panel.ctx(), craft::theme::Contrast::High);
+    panel.app().run("prefs.set", json!({"key": "uiContrast", "value": "system"})).unwrap();
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 0, "System shows the same High contrast");
+    craft::ui::testing::style::report_os_contrast(panel.ctx(), craft::theme::Contrast::Standard);
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 1, "a change of the system's contrast also refreshes the panel");
+    panel.app().run("plugin.remove", json!({"id": THEME})).unwrap();
 }
 
 /// A selection event waits while a field is being typed in, and is sent once the edit ends.
@@ -848,3 +908,6 @@ fn a_plug_in_panel_shows_only_for_a_panel_plug_in_outside_presentation_mode() {
     app.run("window.panel.close", json!({"panel": panel})).unwrap();
     assert!(!open(&app, &panel));
 }
+
+mod events;
+mod tests_rich;

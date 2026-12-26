@@ -1,0 +1,1 @@
+Custom toolbars show the Export for Screens icon on the button that opens the export dialog. The File, Document, Print, Links, and Help command icon set contains 38 drawings after removal of the unused Save Metadata Template and Save Color Table drawings.

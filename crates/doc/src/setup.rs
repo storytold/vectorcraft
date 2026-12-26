@@ -335,6 +335,11 @@ pub struct DocSetup {
     /// <https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/pixel-preview-mode-for-web-graphics.html>
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub align_new_objects_to_pixel_grid: bool,
+    /// Don't Fill Open Paths: a path that is not closed draws, prints and exports without its fills,
+    /// which the object keeps (see [`crate::open_fills`]). Off by default and for documents from
+    /// before it, and saved only when on.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub dont_fill_open_paths: bool,
 }
 
 impl Default for DocSetup {
@@ -359,6 +364,7 @@ impl Default for DocSetup {
             background: Background::Transparent,
             system_layout: false,
             align_new_objects_to_pixel_grid: false,
+            dont_fill_open_paths: false,
         }
     }
 }

@@ -72,6 +72,28 @@ struct Wheel {
 #[cfg(target_arch = "wasm32")]
 pub type SharedPointers = Rc<RefCell<Pointers>>;
 
+/// Pointer Events angles in degrees, before conversion to the shared radians.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pose {
+    tilt: [i32; 2],
+    twist: i32,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl From<&web_sys::PointerEvent> for Pose {
+    fn from(event: &web_sys::PointerEvent) -> Self {
+        Self { tilt: [event.tilt_x(), event.tilt_y()], twist: event.twist() }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Coalesced {
+    pos: Pos2,
+    pressure: f32,
+    tangential: f32,
+    pose: Pose,
+}
+
 /// Browser-independent snapshot, also used by the routing regression tests.
 struct Input<'a> {
     pointer_type: &'a str,
@@ -80,6 +102,7 @@ struct Input<'a> {
     pressure: f32,
     /// Pointer Events' `tangentialPressure`, −1..1: an airbrush pen's finger wheel.
     tangential: f32,
+    pose: Pose,
     /// Whether the event names an element the pointer moved onto (`relatedTarget`): a pen leaving
     /// one element for another is still in its hover range.
     entered: bool,
@@ -112,10 +135,13 @@ impl Pointers {
     /// A pen pressed, moved or lifted with `pressure` and `wheel`, with the end it last pressed
     /// with. The source queues each reading, and the runtime pairs the readings with the frame's
     /// pointer moves, so each move written after its own reading keeps that reading's wheel.
-    fn pen_sample(&mut self, pressure: f32, wheel: Option<f32>) {
+    fn pen_sample(&mut self, pressure: f32, wheel: Option<f32>, pose: Pose) {
         let mut sample = PointerSample::new(pressure);
         sample.eraser = self.eraser;
         sample.wheel = wheel;
+        sample.tilt = pose.tilt.map(|angle| (angle.clamp(-90, 90) as f32).to_radians());
+        // Pointer Events twist is clockwise, the convention of the shared sample.
+        sample.rotation = (pose.twist.rem_euclid(360) as f32).to_radians();
         self.source.set(Some(sample));
         #[cfg(test)]
         self.readings.push(sample);
@@ -173,8 +199,8 @@ impl Pointers {
     /// Follow one pointer event; `true` if it was the pen's or a finger's (taken from eframe).
     ///
     /// `coalesced` holds the positions the pen reported since the last event, each with its
-    /// pressure and tangential pressure, the last one at `pos`.
-    fn feed(&mut self, kind: &str, e: &Input<'_>, pos: Pos2, coalesced: &[(Pos2, f32, f32)], on_canvas: bool) -> bool {
+    /// pressure, tangential pressure and pose, the last one at `pos`.
+    fn feed(&mut self, kind: &str, e: &Input<'_>, pos: Pos2, coalesced: &[Coalesced], on_canvas: bool) -> bool {
         let id = e.id;
         if e.pointer_type != "pen" && self.pen.is_none() && matches!(kind, "pointerdown" | "pointermove") {
             // Another pointer moved while no pen presses (a palm under a pen pressing is
@@ -204,25 +230,22 @@ impl Pointers {
                             self.eraser = end;
                         }
                         let wheel = self.wheel(id, e.tangential);
-                        self.pen_sample(e.pressure, wheel);
+                        self.pen_sample(e.pressure, wheel, e.pose);
                         self.pen = Some(id);
                         self.touch(PEN_DEVICE, id, TouchPhase::Start, pos, force);
                         self.press(id, pos, button, e.modifiers);
                     }
                     "pointermove" if self.pen == Some(id) => {
-                        // The positions the pen reported between two events (up to 240 a second
-                        // on an iPad), each with its pressure and wheel, so fast strokes keep
-                        // their curve.
-                        for &(at, pressure, tangential) in coalesced.iter().take(coalesced.len().saturating_sub(1)) {
+                        // A dispatched move can summarize its coalesced readings. Each actual
+                        // reading keeps its own position, pressure and pose.
+                        let fallback = [Coalesced { pos, pressure: e.pressure.clamp(0.0, 1.0), tangential: e.tangential, pose: e.pose }];
+                        let readings = if coalesced.is_empty() { &fallback[..] } else { coalesced };
+                        for &Coalesced { pos: at, pressure, tangential, pose } in readings {
                             let wheel = self.wheel(id, tangential);
-                            self.pen_sample(pressure, wheel);
+                            self.pen_sample(pressure, wheel, pose);
                             self.touch(PEN_DEVICE, id, TouchPhase::Move, at, Some(pressure));
                             self.events.push(Event::PointerMoved(at));
                         }
-                        let wheel = self.wheel(id, e.tangential);
-                        self.pen_sample(e.pressure, wheel);
-                        self.touch(PEN_DEVICE, id, TouchPhase::Move, pos, force);
-                        self.events.push(Event::PointerMoved(pos));
                     }
                     // Hovering (Apple Pencil hover): the pointer follows without pressing.
                     "pointermove" => {
@@ -235,7 +258,7 @@ impl Pointers {
                         // Pointer Events report no end while a pen hovers: it keeps the end it
                         // last pressed with.
                         let wheel = self.wheel(id, e.tangential);
-                        self.pen_sample(e.pressure, wheel);
+                        self.pen_sample(e.pressure, wheel, e.pose);
                         self.events.push(Event::PointerMoved(pos));
                     }
                     "pointerup" | "pointercancel" if self.pen == Some(id) => {
@@ -246,7 +269,7 @@ impl Pointers {
                             self.wheel = None;
                             (TouchPhase::Cancel, None)
                         };
-                        self.pen_sample(0.0, wheel);
+                        self.pen_sample(0.0, wheel, if kind == "pointerup" { e.pose } else { Pose::default() });
                         self.pen = None;
                         self.touch(PEN_DEVICE, id, phase, pos, None);
                         self.release(pos, e.modifiers);
@@ -335,7 +358,7 @@ pub fn install(runner: &eframe::WebRunner, canvas: &web_sys::HtmlCanvasElement, 
             let z = runner.egui_ctx().zoom_factor();
             let pos = egui::pos2((e.client_x() as f32 - rect.left() as f32) / z, (e.client_y() as f32 - rect.top() as f32) / z);
             let at = |x: i32, y: i32| egui::pos2((x as f32 - rect.left() as f32) / z, (y as f32 - rect.top() as f32) / z);
-            let coalesced: Vec<(Pos2, f32, f32)> = if kind == "pointermove"
+            let coalesced: Vec<Coalesced> = if kind == "pointermove"
                 && e.pointer_type() == "pen"
                 // Safari before 17 hasn't it, and calling a missing method would abort the app.
                 && js_sys::Reflect::has(&e, &"getCoalescedEvents".into()).unwrap_or(false)
@@ -343,7 +366,12 @@ pub fn install(runner: &eframe::WebRunner, canvas: &web_sys::HtmlCanvasElement, 
                 e.get_coalesced_events()
                     .iter()
                     .filter_map(|c| c.dyn_into::<web_sys::PointerEvent>().ok())
-                    .map(|c| (at(c.client_x(), c.client_y()), c.pressure().clamp(0.0, 1.0), c.tangential_pressure()))
+                    .map(|c| Coalesced {
+                        pos: at(c.client_x(), c.client_y()),
+                        pressure: c.pressure().clamp(0.0, 1.0),
+                        tangential: c.tangential_pressure(),
+                        pose: Pose::from(&c),
+                    })
                     .collect()
             } else {
                 vec![]
@@ -355,6 +383,7 @@ pub fn install(runner: &eframe::WebRunner, canvas: &web_sys::HtmlCanvasElement, 
                 button: e.button(),
                 pressure: e.pressure(),
                 tangential: e.tangential_pressure(),
+                pose: Pose::from(&e),
                 entered: e.related_target().is_some(),
                 // Same semantics as eframe's modifiers_from_mouse_event.
                 modifiers: egui::Modifiers {
@@ -404,7 +433,16 @@ mod tests {
     use super::*;
 
     fn input(pointer_type: &str, button: i16) -> Input<'_> {
-        Input { pointer_type, id: 7, button, pressure: 0.6, tangential: 0.0, entered: false, modifiers: egui::Modifiers::default() }
+        Input {
+            pointer_type,
+            id: 7,
+            button,
+            pressure: 0.6,
+            tangential: 0.0,
+            pose: Pose::default(),
+            entered: false,
+            modifiers: egui::Modifiers::default(),
+        }
     }
 
     fn reset() {
@@ -567,7 +605,16 @@ mod tests {
     }
 
     fn pen_at(button: i16, tangential: f32) -> Input<'static> {
-        Input { pointer_type: "pen", id: 7, button, pressure: 0.6, tangential, entered: false, modifiers: egui::Modifiers::default() }
+        Input {
+            pointer_type: "pen",
+            id: 7,
+            button,
+            pressure: 0.6,
+            tangential,
+            pose: Pose::default(),
+            entered: false,
+            modifiers: egui::Modifiers::default(),
+        }
     }
 
     /// The wheels of the readings written since the last call, in order.
@@ -600,21 +647,55 @@ mod tests {
         reset();
     }
 
-    /// The positions a fast stroke's event coalesced each get a reading with their own wheel and
-    /// pressure, in order, before their move, and the event's own position comes last with its own.
+    /// Each coalesced reading contributes its own pose, wheel and pressure. The parent
+    /// event supplies a reading only when there are no coalesced readings.
     #[test]
     fn coalesced_moves_keep_their_wheel() {
         reset();
         let mut p = Pointers::default();
         let (a, b, c) = (Pos2::new(1.0, 2.0), Pos2::new(3.0, 4.0), Pos2::new(5.0, 6.0));
         assert!(p.feed("pointerdown", &pen_at(0, -1.0), Pos2::ZERO, &[], true));
-        let coalesced = [(a, 0.3, -0.5), (b, 0.4, 0.5), (c, 0.5, 0.75)];
-        assert!(p.feed("pointermove", &pen_at(-1, 1.0), c, &coalesced, true));
+        let coalesced = [
+            Coalesced { pos: a, pressure: 0.3, tangential: -0.5, pose: Pose { tilt: [-20, 30], twist: 45 } },
+            Coalesced { pos: b, pressure: 0.4, tangential: 0.5, pose: Pose { tilt: [40, -15], twist: 270 } },
+            Coalesced { pos: c, pressure: 0.5, tangential: 0.75, pose: Pose { tilt: [5, -45], twist: 135 } },
+        ];
+        let movement = Input { pose: Pose { tilt: [10, 20], twist: 90 }, ..pen_at(-1, 1.0) };
+        assert!(p.feed("pointermove", &movement, c, &coalesced, true));
+        let d = Pos2::new(7.0, 8.0);
+        assert!(p.feed("pointermove", &movement, d, &[], true));
         let moved: Vec<Pos2> = p.take().into_iter().filter_map(|e| if let Event::PointerMoved(at) = e { Some(at) } else { None }).collect();
         let kept = std::mem::take(&mut p.readings);
-        assert_eq!(moved, [Pos2::ZERO, a, b, c]);
-        assert_eq!(kept.iter().map(|s| s.wheel).collect::<Vec<_>>(), [Some(0.0), Some(0.25), Some(0.75), Some(1.0)]);
-        assert_eq!(kept.iter().map(|s| s.pressure).collect::<Vec<_>>(), [0.6, 0.3, 0.4, 0.6], "each move keeps its pressure too");
+        assert_eq!(moved, [Pos2::ZERO, a, b, c, d]);
+        assert_eq!(kept.iter().map(|s| s.wheel).collect::<Vec<_>>(), [Some(0.0), Some(0.25), Some(0.75), Some(0.875), Some(1.0)]);
+        assert_eq!(kept.iter().map(|s| s.pressure).collect::<Vec<_>>(), [0.6, 0.3, 0.4, 0.5, 0.6], "each move keeps its pressure too");
+        assert_eq!(
+            kept.iter().map(|s| s.tilt).collect::<Vec<_>>(),
+            [[0.0, 0.0], [-20.0_f32, 30.0], [40.0, -15.0], [5.0, -45.0], [10.0, 20.0]].map(|axes| axes.map(f32::to_radians))
+        );
+        assert_eq!(kept.iter().map(|s| s.rotation).collect::<Vec<_>>(), [0.0_f32, 45.0, 270.0, 135.0, 90.0].map(f32::to_radians));
+        reset();
+    }
+
+    /// A canceled sample must not pass its final pose to the tools, unlike an ordinary lift.
+    #[test]
+    fn pen_lift_keeps_pose_and_cancel_clears_it() {
+        reset();
+        for kind in ["pointerup", "pointercancel"] {
+            let mut p = Pointers::default();
+            let input = Input { pose: Pose { tilt: [35, -25], twist: 180 }, ..pen_at(0, 0.0) };
+            assert!(p.feed("pointerdown", &input, Pos2::ZERO, &[], true));
+            assert!(p.feed(kind, &input, Pos2::ZERO, &[], true));
+            let [down, end] = p.readings.as_slice() else { panic!("expected press and release samples") };
+            assert_ne!(down.tilt, [0.0, 0.0]);
+            assert_ne!(down.rotation, 0.0);
+            assert_eq!(end.pressure, 0.0);
+            if kind == "pointercancel" {
+                assert_eq!((end.tilt, end.rotation), ([0.0, 0.0], 0.0));
+            } else {
+                assert_eq!((end.tilt, end.rotation), (down.tilt, down.rotation));
+            }
+        }
         reset();
     }
 

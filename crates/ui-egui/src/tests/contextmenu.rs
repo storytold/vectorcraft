@@ -21,6 +21,55 @@ fn rect(app: &mut VectorcraftApp, x: f64, y: f64) -> NodeId {
 }
 
 #[test]
+fn retype_menus_open_the_panel_without_converting_the_artwork() {
+    for context in [false, true] {
+        let mut app = crate::testing::windowed(app());
+        assert!(!has_command(&app, "ui.retype"), "the context menu needs a selection");
+        app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        assert!(menus::enabled(&app, "type.retype"));
+        let entries = if context {
+            menus::context_entries(&app)
+        } else {
+            let entries = menus::menu_entries(&app);
+            assert!(entries.iter().any(|e| e.path.first().is_some_and(|p| p == "Type") && e.command.as_deref() == Some("type.retype") && e.enabled));
+            entries.into_iter().filter(|e| e.path.first().is_some_and(|p| p == "Type")).collect()
+        };
+        let entry = entries.into_iter().find(|e| e.command.as_deref() == Some("ui.retype")).expect("the Retype panel command");
+        assert!(entry.enabled);
+        let st = app.session.active().unwrap();
+        let (before, selection) = (st.doc.clone(), st.selection.clone());
+        assert!(!crate::panel_docking::visible(&app, crate::panels::retype::ID));
+        menus::invoke(&mut app, entry.command.as_deref().unwrap(), entry.params);
+        assert!(crate::panel_docking::visible(&app, crate::panels::retype::ID));
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.selection, selection);
+    }
+}
+
+#[test]
+fn readable_image_selection_offers_matching_and_conversion() {
+    let mut app = app();
+    let image =
+        craft_image_codecs::Image::from_raw(8, 8, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0; 8 * 8 * 4])
+            .unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    assert!(has_command(&app, "ui.retype"));
+    assert!(menus::enabled(&app, "type.retype"));
+    assert!(menus::enabled(&app, "type.retypeFonts"));
+    // A readable image may have no letters. The panel remains available, with no matches.
+    let result = app.run("type.retypeFonts", json!({"installed": false})).unwrap();
+    assert_eq!(result["fonts"], json!([]));
+    assert_eq!(result["shapes"], 0);
+
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow"})).unwrap();
+    assert!(!has_command(&app, "ui.retype"));
+    assert!(menus::enabled(&app, "type.retype"));
+    assert!(!menus::enabled(&app, "type.retypeFonts"));
+}
+
+#[test]
 fn a_selected_graph_offers_data() {
     let mut app = crate::testing::windowed(app());
     let data_entry = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|entry| entry.label == "Data…");
@@ -43,6 +92,40 @@ fn a_selected_graph_offers_data() {
 
     app.run("select.none", json!({})).unwrap();
     assert!(data_entry(&app).is_none());
+}
+
+/// The context menu uses the same mutually exclusive Expand actions as the Object menu.
+#[test]
+fn the_context_menu_offers_the_applicable_expand_action() {
+    let mut app = crate::testing::windowed(app());
+    assert!(!has_command(&app, "ui.expandDialog"));
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    let rectangle = rect(&mut app, 10.0, 10.0);
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    assert!(has_command(&app, "ui.expandDialog"));
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    app.run("path.create", json!({"d": "M 20 100 L 180 100"})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+    app.run("effect.apply", json!({"effect": "distort.zigZag", "params": {"size": 10, "ridges": 6, "relative": false}})).unwrap();
+    assert!(!has_command(&app, "ui.expandDialog"));
+    let appearance = menus::context_entries(&app)
+        .into_iter()
+        .find(|e| e.command.as_deref() == Some("effect.expandAppearance"))
+        .expect("the applied effect can be expanded");
+    assert!(appearance.enabled);
+    menus::invoke(&mut app, appearance.command.as_deref().unwrap(), appearance.params);
+    assert!(!has_command(&app, "effect.expandAppearance"));
+
+    let expand = menus::context_entries(&app)
+        .into_iter()
+        .find(|e| e.command.as_deref() == Some("ui.expandDialog"))
+        .expect("the remaining stroke can be expanded");
+    assert!(expand.enabled);
+    menus::invoke(&mut app, expand.command.as_deref().unwrap(), expand.params);
+    assert!(app.any_dialog_open());
 }
 
 /// One headless frame of the canvas on an 800 × 600 window.
@@ -545,6 +628,63 @@ fn selected_type_has_apply_bullets() {
     menus::invoke(&mut app, "type.applyBullets", json!({}));
     let Some(NodeKind::Text(text)) = app.session.active().unwrap().doc.node(t).map(|n| &n.kind) else { panic!("text") };
     assert!(text.para_at(0).list.is_some());
+}
+
+/// Selected type has Add to Library in the context menu, which adds it to the current library as a text item, making a
+/// library when there is none. Other art, alone or selected with type, has no such item, and two type objects that are
+/// not one threaded text give the command's message.
+#[test]
+fn selected_type_has_add_to_library() {
+    let mut app = app();
+    let r = rect(&mut app, 0.0, 0.0);
+    let add = |app: &VectorcraftApp| menus::context_entries(app).into_iter().find(|e| e.command.as_deref() == Some("library.add"));
+    app.run("select.set", json!({"ids": [r.0]})).unwrap();
+    assert!(add(&app).is_none(), "a rectangle is not text");
+    let text = |app: &mut VectorcraftApp, y: f64, text: &str| {
+        app.run("text.create", json!({"x": 10, "y": y, "text": text})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (sale, price) = (text(&mut app, 200.0, "Sale"), text(&mut app, 250.0, "Price"));
+    app.run("select.set", json!({"ids": [r.0, sale]})).unwrap();
+    assert!(add(&app).is_none(), "type selected with other art");
+
+    app.run("select.set", json!({"ids": [sale]})).unwrap();
+    let e = add(&app).expect("Add to Library");
+    assert_eq!((e.path.is_empty(), e.label.as_str(), e.enabled), (true, "Add to Library", true));
+    assert!(app.session.libraries.current().is_none(), "no library yet");
+    menus::invoke(&mut app, "library.add", e.params.clone());
+    let current = app.session.libraries.current().expect("a library is made").to_string();
+    let names = |app: &VectorcraftApp, id: &str| app.session.libraries.get(id).unwrap().texts.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&app, &current), ["Sale"]);
+
+    let brand = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(app.session.libraries.current(), Some(brand.as_str()));
+    app.run("select.set", json!({"ids": [price]})).unwrap();
+    menus::invoke(&mut app, "library.add", e.params.clone());
+    assert_eq!(names(&app, &brand), ["Price"], "the current library takes it");
+    assert_eq!(names(&app, &current), ["Sale"], "the other library keeps its items");
+
+    app.run("select.set", json!({"ids": [sale, price]})).unwrap();
+    let e = add(&app).expect("Add to Library on two type objects");
+    let said = app.run("library.add", e.params.clone()).expect_err("two texts are not one item");
+    menus::invoke(&mut app, "library.add", e.params);
+    assert_eq!(app.ui.status, said, "the status bar shows the command's message");
+    assert_eq!(names(&app, &brand), ["Price"]);
+}
+
+/// A right-click on type with the Selection tool offers Add to Library in the menu that opens.
+#[test]
+fn right_click_on_type_offers_add_to_library() {
+    let mut app = app();
+    let id = NodeId(app.run("text.create", json!({"x": 20, "y": 60, "text": "Sale", "size": 24})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    assert!(!has(&app, "Add to Library"), "nothing is selected");
+    let p = word_at(&app, id, 0, 4);
+    click(&mut app, &ctx, p, PointerButton::Secondary);
+    assert!(app.ui.context_menu_at.is_some(), "the menu is open");
+    assert_eq!(app.session.active().unwrap().selection.objects, [id]);
+    assert!(has(&app, "Add to Library"), "{:?}", labels(&app));
 }
 
 /// Selected type has Bullets and Numbering › Apply Numbers in the context menu and the Type menu,

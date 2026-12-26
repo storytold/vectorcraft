@@ -1,0 +1,1 @@
+Create Font wraps settings, slider captions, section titles, glyph metrics, color palette, variation sequence, character set, and action rows in narrow dialogs so their controls stay reachable with the keyboard inside the vertically scrolling body. A drag narrows the dialog to 400 points at the least, VectorCraft's own limit; a narrower window shows it at the width of the window.

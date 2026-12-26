@@ -544,8 +544,10 @@ pub(crate) fn edited_attrs(fields: &DialogFields, opening: &Opening) -> Result<M
             attrs.insert(key.into(), json!(v.trim()));
         }
     }
-    if reset || ["font_family", "font_style"].iter().any(|key| d.get(key) != original_fields.get(*key)) {
+    // Spaces typed around a name leave the font as it was.
+    if reset || ["font_family", "font_style"].iter().any(|key| d.get(key) != original_fields.get(*key) && attrs.get(*key) != original.get(*key)) {
         attrs.remove("font_version");
+        attrs.remove("font_postscript");
         attrs.remove("fontAxes");
     }
     for key in NUMBERS {

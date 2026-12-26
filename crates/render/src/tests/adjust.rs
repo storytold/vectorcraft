@@ -110,6 +110,7 @@ fn a_group_recolours_its_members_and_type() {
     let inked: Vec<[u8; 4]> =
         (50..70).flat_map(|x| (50..90).map(move |y| (x, y))).map(|(x, y)| img.pixel(x, y)).filter(|p| p[0] < 128 || p[2] < 128).collect();
     assert!(inked.contains(&[0, 255, 0, 255]), "the type turns green too");
+    // test-lint: allow all-unguarded the line above finds an inked pixel
     assert!(inked.iter().all(|p| p[1] == 255 && p[0] == p[2]), "no red left: {:?}", inked.iter().find(|p| p[1] != 255 || p[0] != p[2]));
 }
 

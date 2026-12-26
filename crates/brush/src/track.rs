@@ -616,6 +616,8 @@ mod tests {
             // line's stretch of the track.
             let on_line: Vec<(Point, Vec2)> =
                 (0..=2000).map(|k| t.frame(t.len() * k as f64 / 2000.0)).filter(|(p, _)| (0.0..=200.0).contains(&p.x)).collect();
+            // The line is 200 pt long and the bend less than 8 pt.
+            assert!(on_line.len() > 1900, "bend first {bend_first}: {} of 2001 points on the line", on_line.len());
             let worst = on_line.iter().map(|(p, _)| p.y.abs()).fold(0.0, f64::max);
             assert!(worst <= 2.0 * tol, "bend first {bend_first}: the frame strays {worst:.4} pt off the line");
             // Along the line the tangent turns by no more than the line's flattening allows.

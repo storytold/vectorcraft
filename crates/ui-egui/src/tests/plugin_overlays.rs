@@ -62,6 +62,26 @@ fn the_canvas_draws_what_a_live_effect_shows() {
     vectorcraft_plugins::registry::remove("test.ui.overlay");
 }
 
+/// Installing a live-effect plug-in shows the overlays of objects that have its effect already,
+/// with no edit, and removing it takes them away.
+#[test]
+fn installing_a_plug_in_shows_its_overlays_without_an_edit() {
+    const ID: &str = "test.ui.overlay.installed";
+    let mut app = app();
+    install_showing(&mut app, ID);
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 60, "height": 60})).unwrap();
+    app.run("effect.apply", json!({"effect": format!("plugin.{ID}")})).unwrap();
+    let ctx = crate::testing::ui_context();
+    assert_eq!(drawn(&mut app, &ctx).len(), 1);
+    let revision = app.session.active().unwrap().revision;
+    assert!(vectorcraft_plugins::registry::remove(ID));
+    assert_eq!(drawn(&mut app, &ctx).len(), 0, "removed");
+    install_showing(&mut app, ID);
+    assert_eq!(drawn(&mut app, &ctx).len(), 1, "installed again");
+    assert_eq!(app.session.active().unwrap().revision, revision, "no edit");
+    vectorcraft_plugins::registry::remove(ID);
+}
+
 /// Overlays show where the canvas draws effects, which Layer Options decide as drawing does: not
 /// in a layer whose Preview is off (it draws in outline) nor in a template layer Hide Template
 /// hides, and in Outline view in a template layer, which stays in Preview.

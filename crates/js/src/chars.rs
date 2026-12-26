@@ -52,6 +52,12 @@ pub fn is_id_part(c: u32) -> bool {
     }
 }
 
+/// `name` is written as an identifier, without `\u` escapes; a reserved word is one too.
+pub fn is_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars().map(u32::from);
+    chars.next().is_some_and(is_id_start) && chars.all(is_id_part)
+}
+
 /// `Other_ID_Start` (Unicode PropList): characters kept in `ID_Start` though their category is
 /// not a letter.
 fn is_other_id_start(c: u32) -> bool {

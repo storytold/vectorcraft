@@ -10,8 +10,8 @@
 //! never changes the process's environment.
 //!
 //! These are VectorCraft's own values and rules: `$.appEncoding` is always UTF-8; `$.build` and
-//! `$.version` give VectorCraft's version, `$.engineName` is the name `#targetengine` gave, or
-//! `VectorCraft` without one, and `$.buildDate` is `null`; `$.flags` takes only 512, which turns
+//! `$.version` give VectorCraft's version, `$.engineName` is the name `#targetengine` or `#engine` gave,
+//! or `VectorCraft` without one, and `$.buildDate` is `null`; `$.flags` takes only 512, which turns
 //! localization on; `$.level` and `$.memCache` are 0 and `$.screens` is empty; `$.os` names the system without its version; `$.strict` is whether the
 //! realm reads scripts as strict mode code; `$.bp` and `$.colorPicker` throw, since scripts have no
 //! debugger and cannot show a dialog; `$.gc` does nothing, since the interpreter collects its own
@@ -41,7 +41,7 @@ pub const LOCALIZE_FLAG: f64 = 512.0;
 pub(crate) struct RunInfo {
     /// The realm reads scripts as strict mode code.
     pub strict: bool,
-    /// The name `#targetengine` gave the realm's engine.
+    /// The name `#targetengine` or `#engine` gave the realm's engine.
     pub engine: Option<String>,
 }
 

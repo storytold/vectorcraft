@@ -1,12 +1,14 @@
 use super::common::{
     PenRecord, SIZES, Sample, brush_region, path_kind, path_mut, path_of, poly_bounds, pressure_region, ranged, samples_param, size_profile,
-    stroke_paint, subpath_len, target_paths, within_input_bound,
+    smooth_blob_pressure, stroke_paint, subpath_len, target_paths, within_input_bound,
 };
+use super::tip::{PenTip, Variations, draw_random, tip_variations};
 use super::{
     Anchor, Appearance, BTreeSet, BoolOp, Cap, Color, Document, EngineError, FillRule, Join, NewArt, Node, NodeId, NodeKind, Paint, PathData, Point,
     Result, Selection, Session, SimplifyOptions, SubPath, Value, bad, insert_look, json, number_or, object_param, po, remove_each, str_param,
     switch_or,
 };
+use vectorcraft_brush::Variation;
 
 // ---------- Pencil / Paintbrush ----------
 
@@ -527,9 +529,29 @@ fn no_stroke(name: &str) -> EngineError {
 fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
         if st.brush.as_deref() != Some(name) {
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
+    }
+}
+
+/// The strokes of a Paintbrush click's dot (`path.freehand` with `dot: true`). A butt cap, dashes,
+/// a width profile or a brush paint nothing on a zero-length segment, and arrowheads have no
+/// direction there: each stroke gets a round cap and a plain, solid line of its weight, without
+/// what the new-art look carries of these.
+fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
+    for item in items {
+        if let vectorcraft_doc::AppearanceItem::Stroke(st) = item {
+            if st.cap == vectorcraft_doc::LineCap::Butt {
+                st.cap = vectorcraft_doc::LineCap::Round;
+            }
+            st.dash = None;
+            st.profile = None;
+            st.start_arrow = None;
+            st.end_arrow = None;
+            st.brush = None;
+            st.clear_brush_options();
+        }
     }
 }
 
@@ -567,6 +589,16 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     let extend = p.get("extend").filter(|v| !v.is_null());
     if extend.is_none() && p.get("connect").is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "connect needs extend"));
+    }
+    // A Paintbrush click's dot (General › Paintbrush Click Draws a Dot): one point, drawn as a new
+    // open path of one zero-length segment, which the renderer paints as a dot under a round or
+    // square cap.
+    let dot = switch_or(p, "dot", false, C)?;
+    if dot {
+        let redraw = p.get("redraw").is_some_and(|v| !v.is_null());
+        if pts.len() != 1 || !brush || brush_name.is_some() || closed || preview || extend.is_some() || redraw {
+            return Err(bad(C, "dot needs one point and style \"brush\", without a named brush, closed, preview, extend or redraw"));
+        }
     }
     if let Some(ext) = extend {
         let id = object_param(ext, "id", C)?.ok_or_else(|| bad(C, "extend needs id"))?;
@@ -820,10 +852,11 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             return Ok(json!({ "id": id.0 }));
         }
     }
-    if pts.len() < 2 {
-        return Err(bad(C, "need at least two points"));
-    }
-    let sp = stroke_subpath(&pts, fit_tol, closed);
+    let sp = match pts.as_slice() {
+        [at] if dot => SubPath::new(vec![Anchor::corner(*at), Anchor::corner(*at)], false),
+        _ if pts.len() < 2 => return Err(bad(C, "need at least two points")),
+        _ => stroke_subpath(&pts, fit_tol, closed),
+    };
     let fill = if filled { s.paint.fill.clone() } else { Paint::None };
     // A pencil path with a fill keeps a stroke of None (#1679); only one that would show nothing
     // gets black. A brush is its stroke.
@@ -832,11 +865,19 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
     if let Some(st) = look.appearance.stroke_mut() {
         pen.write(st);
     }
+    if dot {
+        dot_strokes(&mut look.appearance.items);
+    }
     if let Some(name) = brush_name {
         if !can_brush(&look.appearance) {
             return Err(no_stroke(name));
         }
         if let Some(st) = look.appearance.stroke_mut() {
+            // A width profile set before the stroke had this brush leaves the brush its own size, as
+            // when the brush is applied to a path.
+            if st.brush.as_deref() != Some(name) {
+                st.brush_uses_width_profile = false;
+            }
             st.brush = Some(name.to_string());
         }
     }
@@ -885,27 +926,26 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
     out
 }
 
-pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "path.blob";
-    let samples = samples_param(p, "points", C)?;
-    let size = ranged(p, "size", 10.0, SIZES, C)?;
-    let angle = number_or(p, "angle", 0.0, C)?;
-    if !(-180.0..=180.0).contains(&angle) {
-        return Err(bad(C, "`angle` must be from -180 to 180 degrees"));
+/// The area a Blob Brush stroke through `samples` paints with the tip `tip` (angle, roundness and
+/// size), which varies as `vary` says. With `fidelity`, the brush follows the stroke fitted to it.
+/// A value on Random is drawn once for the stroke, and one that follows something the pen did not
+/// give stays as it is.
+fn blob_region(samples: &[Sample], tip: [f64; 3], mut vary: Variations, fidelity: Option<f64>) -> Result<PathData> {
+    let pts: Vec<Point> = samples.iter().map(|s| s.pt).collect();
+    let tip = draw_random(tip, &mut vary, &pts);
+    let pen = PenRecord::of_samples(samples);
+    for (mode, variation) in &mut vary {
+        if pen.samples_of(*mode).is_empty() {
+            (*mode, *variation) = (Variation::Fixed, 0.0);
+        }
     }
-    let roundness = number_or(p, "roundness", 100.0, C)?;
-    if !(0.0..=100.0).contains(&roundness) {
-        return Err(bad(C, "`roundness` must be from 0 to 100%"));
+    let [angle, roundness, size] = tip;
+    // Turning a round tip leaves it as it is.
+    if roundness >= 100.0 && vary[1].0 == Variation::Fixed {
+        vary[0] = (Variation::Fixed, 0.0);
     }
-    // With `fidelity` (pt), the brush follows the stroke fitted by [`fit_freehand`], as a Pencil
-    // stroke is fitted. Without it, or when the fitted stroke has no length (a short stroke back to
-    // its start), the brush follows every point.
-    let fidelity = match p.get("fidelity") {
-        None | Some(Value::Null) => None,
-        Some(_) => Some(number_or(p, "fidelity", 0.0, C)?),
-    };
-    if fidelity.is_some_and(|f| !(vectorcraft_tools::draw2::MIN_FIDELITY..=100.0).contains(&f)) {
-        return Err(bad(C, "`fidelity` must be from 0.01 to 100 pt"));
+    if vectorcraft_tools::draw2::blob_paints_between_tips(vary.map(|(mode, _)| mode), roundness) {
+        return pen_blob_region(samples, &pts, PenTip { tip, vary, pen }, fidelity);
     }
     let tip = vectorcraft_tools::draw2::blob_tip(angle, roundness);
     let squash = tip.inverse();
@@ -921,13 +961,17 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect()
     } else {
-        samples.clone()
+        samples.to_vec()
     };
-    let pressure = size_profile(p, &mapped_samples, C)?;
-    let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
+    let mut pressure = size_profile(vary[2], &mapped_samples);
+    if vary[2].0 == Variation::Pressure
+        && let Some(fidelity) = fidelity
+        && let Some((profile, _)) = &mut pressure
+        && let Some(smoothed) = smooth_blob_pressure(samples, &mapped_samples, fidelity)
+    {
+        *profile = smoothed;
+    }
     let mapped_pts: Vec<Point> = mapped_samples.into_iter().map(|s| s.pt).collect();
-    // The widest the brush gets: the area merges look in.
-    let reach = pressure.as_ref().map_or(size, |(_, v)| size + v);
     let spine = |tol: Option<f64>| {
         let path = match tol {
             Some(tol) => PathData::single(fit_freehand(&pts, tol, false)),
@@ -959,7 +1003,59 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
             fitted.unwrap_or_else(|| brush_region(&mapped_pts, size))
         }
     };
-    let region = if roundness < 100.0 { region.transformed(tip) } else { region };
+    Ok(if roundness < 100.0 { region.transformed(tip) } else { region })
+}
+
+/// [`blob_region`] for a tip whose shape or angle follows the pen. A stroke whose points all lie at
+/// one place paints one dab with its first readings, as a click does.
+fn pen_blob_region(samples: &[Sample], pts: &[Point], mut tip: PenTip, fidelity: Option<f64>) -> Result<PathData> {
+    if let Some(fidelity) = fidelity
+        && let Some(smoothed) = smooth_blob_pressure(samples, samples, fidelity)
+    {
+        tip.pen.pressure = Some(smoothed);
+    }
+    if pts.len() > 1 {
+        let fitted = fidelity.map(|tol| fit_freehand(pts, tol, false));
+        for spine in fitted.into_iter().chain([SubPath::polyline(pts, false)]) {
+            let region = tip.region(&PathData::single(spine))?;
+            if !region.is_empty() {
+                return Ok(region);
+            }
+        }
+    }
+    Ok(pts.first().map(|at| tip.dab(*at)).unwrap_or_default())
+}
+
+pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.blob";
+    let samples = samples_param(p, "points", C)?;
+    if samples.iter().any(|q| !within_input_bound(q.pt)) {
+        return Err(bad(C, "x and y must be finite"));
+    }
+    let size = ranged(p, "size", 10.0, SIZES, C)?;
+    let angle = number_or(p, "angle", 0.0, C)?;
+    if !(-180.0..=180.0).contains(&angle) {
+        return Err(bad(C, "`angle` must be from -180 to 180 degrees"));
+    }
+    let roundness = number_or(p, "roundness", 100.0, C)?;
+    if !(0.0..=100.0).contains(&roundness) {
+        return Err(bad(C, "`roundness` must be from 0 to 100%"));
+    }
+    // With `fidelity` (pt), the brush follows the stroke fitted by [`fit_freehand`], as a Pencil
+    // stroke is fitted. Without it, or when the fitted stroke has no length (a short stroke back to
+    // its start), the brush follows every point.
+    let fidelity = match p.get("fidelity") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(number_or(p, "fidelity", 0.0, C)?),
+    };
+    if fidelity.is_some_and(|f| !(vectorcraft_tools::draw2::MIN_FIDELITY..=100.0).contains(&f)) {
+        return Err(bad(C, "`fidelity` must be from 0.01 to 100 pt"));
+    }
+    let vary = tip_variations(p, C)?;
+    let region = blob_region(&samples, [angle, roundness, size], vary, fidelity)?;
+    let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
+    // The widest the brush gets: the area merges look in.
+    let reach = size + vary[2].1;
     if region.is_empty() {
         return Err(EngineError::Other("empty brush stroke".into()));
     }

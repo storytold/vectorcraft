@@ -4,6 +4,7 @@
 //! a click on a circle or arc gives its radius. With Alt (Option on macOS) held, a Linear click or
 //! drag on a path measures the whole path's width or height instead. Escape cancels without
 //! leaving any artwork.
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use craft_geom::{BezPath, CubicBez, PathSeg, Point, Rect, Vec2, path::measured_arclen};
 use serde_json::{Value, json};
@@ -1092,6 +1093,7 @@ impl DimensionTool {
             source,
             orientation: Orientation::Aligned,
             moved: None,
+            inks: Default::default(),
         }
     }
     /// The dimension a target gives when dragged from.
@@ -1372,6 +1374,13 @@ impl Tool for DimensionTool {
     fn busy(&self) -> bool {
         self.pending.is_some() || !self.points.is_empty() || !self.lines.is_empty()
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() && self.press.is_none() {
+            self.hover = None;
+            self.snapped = None;
+            self.snap.clear();
+        }
+    }
     fn cursor(&self, _: &ToolContext, _: Point, _: Mods) -> Cursor {
         Cursor::Crosshair
     }
@@ -1548,7 +1557,7 @@ impl Tool for DimensionTool {
                         if cx.measurement_labels
                             && let Ok(text) = self.style.label(measured_arclen(&PathSeg::Cubic(c), 1e-6), false)
                         {
-                            out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text });
+                            out.push(Overlay::Measure { p: past_mark(cx, self.at), text });
                         }
                     }
                 }
@@ -1584,7 +1593,7 @@ impl Tool for DimensionTool {
                         if cx.measurement_labels
                             && let (Ok(w), Ok(h)) = (self.style.label(b.width(), false), self.style.label(b.height(), false))
                         {
-                            out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("W: {w}\nH: {h}") });
+                            out.push(Overlay::Measure { p: past_mark(cx, self.at), text: format!("W: {w}\nH: {h}") });
                         }
                     }
                 }
@@ -1672,6 +1681,10 @@ mod tests {
         let quarter_circumference = std::f64::consts::PI * 2.5;
         // Allow for the circle's cubic approximation and the rounding in the label.
         assert!((inches - quarter_circumference).abs() < 0.01, "expected about {quarter_circumference:.3} in, got {inches} in");
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty(), "idle segment highlight and measurements disappear when leaving the canvas");
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, 615.0, 105.0));
+        assert!(tool.overlays(&context).iter().any(|overlay| matches!(overlay, Overlay::Measure { .. })));
     }
 
     /// A dropped click picks nothing and keeps the point an earlier click picked. A dropped drag
@@ -1686,6 +1699,8 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Down, 400.0, 400.0));
         t.pointer(&c, &ev(PointerKind::Up, 400.0, 400.0));
         assert_eq!(t.points.len(), 1);
+        t.hover_ended(&c);
+        assert_eq!(t.points.len(), 1, "leaving the canvas keeps the first pick");
         // The engine sends the release after the drop.
         t.pointer(&c, &ev(PointerKind::Down, 450.0, 420.0));
         assert!(t.drop_press(&c).is_empty());
@@ -2352,6 +2367,13 @@ mod tests {
         }
     }
 
+    /// The Smart Guides of the point that the next click picks, all of them drawn.
+    fn drawn_guides(t: &DimensionTool, cx: &ToolContext) -> Vec<Overlay> {
+        let (guides, drawn) = (t.snap.guides().to_vec(), t.overlays(cx));
+        assert!(guides.iter().all(|guide| drawn.contains(guide)), "{guides:?} are not all in {drawn:?}");
+        guides
+    }
+
     /// With Use Preview Bounds on, hovering by a corner of a stroked path's preview bounds, or
     /// right on it, shows the anchor ring there.
     #[test]
@@ -2362,17 +2384,14 @@ mod tests {
         for (x, y) in [(101.0, 101.0), (99.5, 99.5)] {
             let mut t = DimensionTool::default();
             t.pointer(&c, &PointerEvent::new(PointerKind::Move, x, y));
-            let ring = t
-                .overlays(&c)
-                .into_iter()
-                .any(|o| matches!(o, Overlay::Anchor { p, filled: false, size, .. } if p.distance(Point::new(99.5, 99.5)) < 1e-9 && size == 10.0));
-            assert!(ring, "({x}, {y})");
-            let label = t
-                .snap
-                .guides()
+            let drawn = t.overlays(&c);
+            let ring = drawn
                 .iter()
-                .any(|o| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && p.distance(Point::new(99.5, 99.5)) < 1e-9));
-            assert!(label, "({x}, {y}): {:?}", t.snap.guides());
+                .any(|o| matches!(o, Overlay::Anchor { p, filled: false, size, .. } if p.distance(Point::new(99.5, 99.5)) < 1e-9 && *size == 10.0));
+            assert!(ring, "({x}, {y})");
+            let label =
+                drawn.iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && p.distance(Point::new(99.5, 99.5)) < 1e-9));
+            assert!(label, "({x}, {y}): {drawn:?}");
         }
     }
 
@@ -3050,7 +3069,7 @@ mod tests {
         let mut t = DimensionTool::default();
         // In line with the rectangle's center, 6 units right of its right edge.
         assert_eq!(t.snap_linear(&c, Point::new(206.0, 150.0)), (Point::new(206.0, 150.0), None));
-        assert!(!t.snap.guides().is_empty());
+        assert!(!drawn_guides(&t, &c).is_empty());
         // Off the guides, beside the edge: the closest point of the edge.
         let (on_edge, reference) = t.snap_linear(&c, Point::new(206.0, 170.5));
         assert!(on_edge.distance(Point::new(200.0, 170.5)) < 1e-4 && reference.is_none(), "{on_edge:?}");
@@ -3066,7 +3085,7 @@ mod tests {
         assert_eq!(t.snap_linear(&c, Point::new(207.0, 300.0)), (Point::new(207.0, 300.0), None), "away from the art");
         assert!(t.snap.guides().is_empty());
         assert_eq!(t.snap_linear(&c, Point::new(206.0, 150.0)), (Point::new(206.0, 150.0), None));
-        assert!(!t.snap.guides().is_empty());
+        assert!(!drawn_guides(&t, &c).is_empty());
         click(&mut t, 206.0, 150.0);
         let dim = t.pending.as_ref().expect("both points were picked");
         assert_eq!((dim.a, dim.b), (Point::new(206.0, 50.0), Point::new(206.0, 150.0)));
@@ -3112,13 +3131,14 @@ mod tests {
             assert_eq!(t.points, vec![(first, None)]);
             t
         };
-        let labeled = |t: &DimensionTool, label: &str| t.snap.guides().iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == label));
+        let labeled =
+            |t: &DimensionTool, c: &ToolContext, label: &str| t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == label));
         // The foot of the perpendicular from (300, 250) to the line is (360, 130), along no
         // construction guide angle from the first point.
         let mut t = picked(&c);
         let (q, reference) = t.snap_linear(&c, Point::new(361.0, 132.0));
         assert!(q.distance(Point::new(360.0, 130.0)) < 1e-4 && reference.is_none(), "{q:?}");
-        assert!(labeled(&t, "perpendicular"), "{:?}", t.snap.guides());
+        assert!(labeled(&t, &c, "perpendicular"), "{:?}", t.overlays(&c));
         // Where a line from the first point grazes the circle about (450, 400), radius 30.
         let (center, radius) = (Point::new(450.0, 400.0), 30.0);
         let away = first - center;
@@ -3127,13 +3147,27 @@ mod tests {
         let (q, _) = t.snap_linear(&c, touch + Vec2::new(0.5, 0.5));
         assert!((q.distance(center) - radius).abs() < 0.05, "{q:?} is on the circle");
         assert!(((q - first).normalize().dot((q - center).normalize())).abs() < 0.01, "{q:?} grazes the circle");
-        assert!(labeled(&t, "tangent"), "{:?}", t.snap.guides());
+        assert!(labeled(&t, &c, "tangent"), "{:?}", t.overlays(&c));
         // With both options off, the pointer near the foot lands on the closest point of the line
         // instead.
         let off = ToolContext { snap_perpendicular: false, snap_tangent: false, ..cx(&d, &s, &p) };
         let mut t = picked(&off);
         let (q, _) = t.snap_linear(&off, Point::new(361.0, 132.0));
-        assert!(q.distance(Point::new(360.0, 130.0)) > 0.5 && !labeled(&t, "perpendicular"), "{q:?}");
+        assert!(q.distance(Point::new(360.0, 130.0)) > 0.5 && !labeled(&t, &off, "perpendicular"), "{q:?}");
+    }
+
+    /// A pick on an anchor is labeled with Snap to Pixel on too, as other points on whole pixels are.
+    #[test]
+    fn a_pick_on_an_anchor_is_labeled_with_snap_to_pixel() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+        let mut t = DimensionTool::default();
+        let corner = Point::new(200.0, 200.0);
+        let (q, reference) = t.snap_linear(&c, Point::new(201.2, 200.9));
+        assert!(q == corner && reference.is_some(), "{q:?}");
+        let guides = drawn_smart_guides(&t, &c);
+        assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == corner && text == "anchor"), "{guides:?}");
     }
 
     /// After a first point picked on an anchor, the second point still lands on the construction
@@ -3151,7 +3185,7 @@ mod tests {
         // 1.5 units right and below the 45° guide up and to the right of the anchor.
         let (q, reference) = t.snap_linear(&c, Point::new(331.0, 72.0));
         assert!(q.distance(Point::new(329.5, 70.5)) < 1e-4 && reference.is_none(), "{q:?}");
-        assert!(!t.snap.guides().is_empty());
+        assert!(!drawn_guides(&t, &c).is_empty());
         // The same offset from a first point off the anchors stays at the pointer.
         let mut t = DimensionTool::default();
         for kind in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {

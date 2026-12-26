@@ -362,7 +362,32 @@ try {
   }
   $installDir = @($registry | Where-Object { $_[0] -eq '-1' -and $_[1] -eq "Software\$($policy.name)" -and $_[2] -eq 'InstallDir' -and $_[3] -eq '[INSTALLFOLDER]' })
   if ($installDir.Count -ne 1) { throw 'A context-sensitive installation-folder record is required.' }
-  Write-Output "PASS $($policy.name): $cases scope cases, folder preservation, action sequencing and registry contract. No installation performed."
+  # A taskbar pin is a copy of its shortcut that an update does not refresh. Every update changes the ProductCode, so
+  # an advertised target (a feature name in this table) or an Icon-table icon stops resolving for that copy.
+  $shortcuts = @(Read-Rows $database 'SELECT `Shortcut`, `Directory_`, `Target`, `Icon_` FROM `Shortcut`' 4)
+  foreach ($row in $shortcuts) {
+    if ($row[3]) { throw "Shortcut '$($row[0])' uses the MSI icon '$($row[3])', which an update removes. Leave Icon off to show the program's own icon." }
+    if ($row[2] -notmatch '^\[#[^\]]+\]$') { throw "Shortcut '$($row[0])' must link to an installed file, not to the advertised feature '$($row[2])'." }
+  }
+  foreach ($entry in $policy.shortcuts) {
+    if (@($shortcuts | Where-Object { $_[0] -eq $entry[0] -and $_[1] -eq $entry[1] -and $_[2] -eq $entry[2] }).Count -ne 1) {
+      throw "Lost or changed shortcut: $($entry[0])"
+    }
+  }
+  if ($shortcuts.Count -ne @($policy.shortcuts).Count) { throw 'The package has a shortcut that install-policy.json does not list.' }
+  # The old version goes first: removed after the new one, it deletes new files whose paths it installed with other component GUIDs.
+  # It goes inside the transaction, so an update that fails puts it back.
+  if (-not ($execute['InstallInitialize'] -lt $execute['RemoveExistingProducts'] -and $execute['RemoveExistingProducts'] -lt $execute['ProcessComponents'])) {
+    throw 'An update must remove the old version inside its transaction and before it installs the new one.'
+  }
+  # Deleting a shortcut takes its pin off the taskbar, so an update leaves the shortcuts for the next version to replace. An uninstall removes them.
+  $removal = @(Read-Rows $database 'SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''RemoveShortcuts''' 1)[0]
+  foreach ($case in @(@('', $true), @('{00000000-0000-0000-0000-000000000001}', $false))) {
+    Set-SessionProperty $session 'UPGRADINGPRODUCTCODE' $case[0]
+    # An empty condition evaluates to 3 (none), which runs the action.
+    if (($session.EvaluateCondition($removal[0]) -ne 0) -ne $case[1]) { throw "RemoveShortcuts must run in an uninstall and not in an update (condition: '$($removal[0])')." }
+  }
+  Write-Output "PASS $($policy.name): $cases scope cases, folder preservation, action sequencing, registry and shortcut contract. No installation performed."
 } finally {
   foreach ($com in @($session, $database, $installer)) {
     if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }

@@ -1,0 +1,1 @@
+The Swatches panel and Fill and Stroke popovers show each named color group as a folder in grid and list views. Click a folder or focus it and press Enter to see its swatches. Back returns to the root view and restores its search. Opening or leaving a folder adds no undo step.

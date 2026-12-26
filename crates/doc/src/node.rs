@@ -17,6 +17,7 @@ use crate::text::TextObject;
 mod attributes;
 mod changed;
 mod clip;
+mod clip_live;
 mod extras;
 mod ids;
 mod kind;
@@ -34,11 +35,12 @@ pub use attributes::{
 pub(crate) use changed::COUNTERPART_LOOKUPS;
 pub use changed::changed_nodes;
 pub use clip::{ClipPaint, Intersector, Uniter};
-pub use extras::{Extras, ExtrasMut, NodeExtras};
+pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, NodeExtras, ShapeSource};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
-pub use live_shape::{LiveShape, Scaling};
-pub use opacity::{Knockout, OpacityMask, whiten};
+pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
+pub use live_shape::{LiveShape, Scaling, ellipse_arc_with_anchors};
+pub use opacity::{Knockout, MaskId, OpacityMask, whiten};
 pub use ops::{flattens, keeps_gradient_fit};
 pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
@@ -59,7 +61,7 @@ fn one() -> f32 {
 /// the objects that have any of it: every undo step of an edit copies the nodes it changed, so a
 /// small node is a cheap step. Files keep the flat field list either way: a node is written field
 /// by field from where each lives, and read through a flat `NodeWire`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(from = "NodeWire")]
 pub struct Node {
     pub id: NodeId,
@@ -83,6 +85,41 @@ pub struct Node {
     /// The rarely set parts, read with [`Node::extras`] and changed with [`Node::extras_mut`]
     /// (public so that `Node { opacity: 1.0, ..node }` works).
     pub extras: Extras,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many nodes `==` read the fields of on this thread.
+    pub(crate) static NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes [`Node::transform`] transformed on this thread, descendants included.
+    pub(crate) static NODES_TRANSFORMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A node equals itself without its fields being read, so comparing two copies of a container
+/// reads only the children that the copies do not share. Other nodes are equal when every field is.
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        #[cfg(test)]
+        NODES_COMPARED.with(|c| c.set(c.get() + 1));
+        // Every field is named, so that a new one is not left out.
+        let Self { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = self;
+        *id == other.id
+            && *name == other.name
+            && *visible == other.visible
+            && *locked == other.locked
+            && *opacity == other.opacity
+            && *blend == other.blend
+            && *isolate == other.isolate
+            && *knockout == other.knockout
+            && *knockout_shape == other.knockout_shape
+            && *appearance == other.appearance
+            && *kind == other.kind
+            && *bbox_angle == other.bbox_angle
+            && *extras == other.extras
+    }
 }
 
 #[cfg(test)]

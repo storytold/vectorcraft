@@ -1,13 +1,15 @@
 use super::common::{
-    PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke,
-    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_cut_pieces, samples_param,
-    sibling_with, size_profile, target_paths, usize_opt,
+    PenRecord, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke, has_painted_stroke, ids_json,
+    path_mut, path_of, points_param, poly_bounds, pressure_disk, pressure_region, ranged, replace_cut_pieces, samples_param, sibling_with,
+    size_profile, target_paths, usize_opt,
 };
 use super::freehand::fit_freehand;
+use super::tip::{Variations, tip_variations};
 use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
-    Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po,
+    Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po, switch_or,
 };
+use crate::cmd::pathops::is_blend_key;
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
@@ -257,6 +259,80 @@ fn erase_outline_at(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool, ex
 
 // ---------- Scissors ----------
 
+/// Normalized arc-length fraction along `sp` where a Scissors cut lands (measured before cutting).
+fn cut_fraction(sp: &SubPath, anchor: Option<usize>, seg: Option<usize>, t: f64) -> Option<f64> {
+    use vectorcraft_tools::distort::pathutil::fraction_at;
+    match (anchor, seg) {
+        (Some(a), _) if a < sp.anchors.len() => Some(fraction_at(sp, a, 0.0)),
+        (None, Some(g)) if g < sp.segment_count() => {
+            if t <= 1e-6 {
+                Some(fraction_at(sp, g, 0.0))
+            } else if t >= 1.0 - 1e-6 {
+                Some(if sp.closed && g + 1 == sp.anchors.len() { 0.0 } else { fraction_at(sp, g, 1.0) })
+            } else {
+                Some(fraction_at(sp, g, t))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `id` owns its own stroke (not a member sharing a compound path's stroke).
+fn owns_stroke(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).is_none_or(|p| !matches!(d.node(p).map(|n| &n.kind), Some(NodeKind::Compound { .. })))
+}
+
+/// Rotate every variable-width stroke profile on a newly opened path so widths stay in place.
+fn rotate_stroke_profiles(d: &mut Document, id: NodeId, cut_t: f64) -> Result<()> {
+    use vectorcraft_doc::AppearanceItem;
+    let Some(n) = d.node_mut(id) else { return Ok(()) };
+    if !n.appearance.items.iter().any(|it| matches!(it, AppearanceItem::Stroke(st) if st.profile.is_some())) {
+        return Ok(());
+    }
+    for it in &mut n.appearance.items {
+        if let AppearanceItem::Stroke(st) = it
+            && let Some(prof) = st.profile.as_ref()
+        {
+            st.profile = Some(prof.rotated_to_open(cut_t, st.profile_start_norm()).map_err(|e| EngineError::Other(e.into()))?);
+            st.profile_start = 0.0;
+        }
+    }
+    Ok(())
+}
+
+/// Split every variable-width stroke profile across the two open pieces `left_id` and `right_id`.
+fn split_stroke_profiles(d: &mut Document, left_id: NodeId, right_id: NodeId, cut_t: f64) -> Result<()> {
+    use vectorcraft_doc::AppearanceItem;
+    let Some(left_node) = d.node(left_id) else { return Ok(()) };
+    let mut splits: Vec<(usize, vectorcraft_doc::WidthProfile, vectorcraft_doc::WidthProfile)> = Vec::new();
+    for (i, it) in left_node.appearance.items.iter().enumerate() {
+        let AppearanceItem::Stroke(st) = it else { continue };
+        let Some(prof) = st.profile.as_ref() else { continue };
+        let (l, r) = prof.split_at(cut_t).map_err(|e| EngineError::Other(e.into()))?;
+        splits.push((i, l, r));
+    }
+    if splits.is_empty() {
+        return Ok(());
+    }
+    if let Some(n) = d.node_mut(left_id) {
+        for (i, lp, _) in &splits {
+            if let Some(AppearanceItem::Stroke(st)) = n.appearance.items.get_mut(*i) {
+                st.profile = Some(lp.clone());
+                st.profile_start = 0.0;
+            }
+        }
+    }
+    if let Some(n) = d.node_mut(right_id) {
+        for (i, _, rp) in splits {
+            if let Some(AppearanceItem::Stroke(st)) = n.appearance.items.get_mut(i) {
+                st.profile = Some(rp);
+                st.profile_start = 0.0;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.split";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -273,9 +349,13 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
     if !(0.0..=1.0).contains(&t) {
         return Err(bad(C, "`t` must be from 0 to 1"));
     }
-    let ids = s.edit("Split Path", |d, sel| {
+    let cut_vsw = switch_or(p, "cutWidthProfile", false, C)?;
+    let edit_fn = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
+        let blend_key = is_blend_key(d, id);
+        let single_owner = owns_stroke(d, id);
         let path = path_mut(d, id)?;
         let mut sp = path.subpaths.get(si).cloned().ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+        let cut_t = cut_vsw.then(|| cut_fraction(&sp, anchor, seg, t)).flatten();
         let n = sp.anchors.len();
         let k = match (anchor, seg) {
             (Some(a), _) if a < n => a,
@@ -299,20 +379,30 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             sel.add(id);
             sel.anchors.entry(id).or_default().insert((si, 0));
         };
+        let single_subpath = path.subpaths.len() == 1;
         // The paths a cut makes keep the source's appearance with every stroke centered.
         if sp.closed {
             path.subpaths[si] = pieces.pop().ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             center_strokes(d, id);
+            if single_owner
+                && single_subpath
+                && let Some(ct) = cut_t
+            {
+                rotate_stroke_profiles(d, id, ct)?;
+            }
             pick(sel, id, si);
             return Ok(vec![id]);
         }
         let [left, right] = <[SubPath; 2]>::try_from(pieces).map_err(|_| EngineError::Other("cannot split an open path at its end point".into()))?;
-        if path.subpaths.len() == 1 {
+        if single_subpath && !blend_key {
             path.subpaths[0] = left;
             center_strokes(d, id);
             let node = sibling_with(d, id, PathData::single(right))?;
             let (parent, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
             let nid = d.insert(parent, idx + 1, node)?;
+            if single_owner && let Some(ct) = cut_t {
+                split_stroke_profiles(d, id, nid, ct)?;
+            }
             pick(sel, nid, 0);
             Ok(vec![id, nid])
         } else {
@@ -322,7 +412,8 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             pick(sel, id, si + 1);
             Ok(vec![id])
         }
-    })?;
+    };
+    let ids = if cut_vsw { s.edit_keeping_peer_profiles("Split Path", edit_fn)? } else { s.edit("Split Path", edit_fn)? };
     Ok(ids_json(&ids))
 }
 
@@ -396,11 +487,11 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     if !(1.0..=100.0).contains(&roundness) {
         return Err(bad(C, "`roundness` must be from 1 to 100%"));
     }
-    let vary = eraser_variations(p, C)?;
+    let vary = tip_variations(p, C)?;
     if varies_beyond_size_pressure(&vary) {
         return erase_varied(s, &samples, [angle, roundness, size], vary);
     }
-    let pressure = if vary[2].0 == Variation::Pressure { size_profile(p, &samples, C)? } else { None };
+    let pressure = size_profile(vary[2], &samples);
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let r = size / 2.0;
     // The tip's short axis (its narrowest with Pressure) sets the desired open-path sample spacing.
@@ -415,7 +506,9 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     // With Size set to Pressure the tip is as wide as the pen pressed: the area is the squashed
     // drag outlined at those widths, stretched back, and a point is under it when the area holds it.
     let pressed = match (&pressure, round.len() > 1) {
-        (Some((prof, v)), true) => Some(pressure_region(&PathData::single(SubPath::polyline(&round, false)), size, *v, prof)?.transformed(stretch)),
+        (Some((prof, v)), true) => Some(pressure_region(&PathData::single(SubPath::polyline(&round, false)), size, *v, prof)?.transformed(stretch))
+            .filter(|r| !r.is_empty())
+            .or_else(|| Some(pressure_disk(round[0], vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0))).transformed(stretch))),
         (Some((prof, v)), false) => Some(eraser_area(&pts, vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0)), angle, roundness)),
         (None, _) => None,
     };
@@ -423,7 +516,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let mut target_area = poly_bounds(&pts, reach);
     let sampled_region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
     let fitted = fidelity
-        .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
+        .filter(|_| vary.iter().all(|(mode, _)| *mode == Variation::Fixed))
         // A drag fitted much farther off than a narrow tip is wide would erase beside the drag.
         .map(|tol| tol.min(short / 4.0))
         .and_then(|tol| fit_cut_spine(&pts, tol).map(|spine| (spine, tol)))
@@ -502,8 +595,7 @@ fn eraser_spine_follows_drag(pts: &[Point], spine: &PathData, fidelity: f64) -> 
             if intervals >= f64::from(remaining) {
                 return false;
             }
-            let mut k = 0_u32;
-            while f64::from(k) <= intervals {
+            for k in 0..=intervals as u32 {
                 remaining -= 1;
                 let q = c.eval(f64::from(k) / intervals);
                 let start = last.saturating_sub(2);
@@ -512,7 +604,6 @@ fn eraser_spine_follows_drag(pts: &[Point], spine: &PathData, fidelity: f64) -> 
                     return false;
                 };
                 last = step;
-                k += 1;
             }
         }
     }
@@ -771,54 +862,18 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     apply_plan(s, "Eraser", plan)
 }
 
-/// The variation modes `path.eraseRegion` takes for each of `angleMode`, `roundnessMode` and
-/// `sizeMode`.
-const ERASER_MODES: &str = "\"fixed\", \"random\", \"pressure\", \"tilt\", \"bearing\", \"rotation\" or \"stylusWheel\"";
-
-/// Eraser Tool Options' Angle, Roundness and Size variations: for each of angle (`angleMode` with
-/// `angleVariation` in degrees, at most 180), roundness (`roundnessMode` with `roundnessVariation`
-/// in percent, at most 100) and size (`sizeMode` with `sizeVariation` in points, at most 1000), its
-/// mode and how far it varies either way. A mode left out or null is Fixed, and a variation left
-/// out or null is 0; any other mode, or a variation that is negative or past its most, is refused,
-/// in every mode.
-fn eraser_variations(p: &Value, cmd: &str) -> Result<[(Variation, f64); 3]> {
-    const KEYS: [(&str, &str, f64); 3] =
-        [("angleMode", "angleVariation", 180.0), ("roundnessMode", "roundnessVariation", 100.0), ("sizeMode", "sizeVariation", SIZE_VARIATIONS.1)];
-    let mut out = [(Variation::Fixed, 0.0); 3];
-    for (slot, (mode_key, var_key, most)) in out.iter_mut().zip(KEYS) {
-        let mode = match p.get(mode_key).filter(|v| !v.is_null()) {
-            None => Variation::Fixed,
-            Some(Value::String(id)) => Variation::parse(id).ok_or_else(|| bad(cmd, format!("{mode_key} is one of {ERASER_MODES}, not `{id}`")))?,
-            Some(other) => return Err(bad(cmd, format!("{mode_key} is one of {ERASER_MODES}, not {other}"))),
-        };
-        let variation = number_or(p, var_key, 0.0, cmd)?;
-        if !(variation.is_finite() && variation >= 0.0) {
-            return Err(bad(cmd, format!("{var_key} must be 0 or more")));
-        }
-        if variation > most {
-            // Size Variation is refused as path.blob refuses it.
-            return Err(match var_key {
-                "sizeVariation" => bad(cmd, format!("`{var_key}` must be from {} to {most}", SIZE_VARIATIONS.0)),
-                _ => bad(cmd, format!("{var_key} must be at most {most}")),
-            });
-        }
-        *slot = (mode, variation);
-    }
-    Ok(out)
-}
-
 /// Does any of the Eraser's Angle, Roundness and Size vary with something other than Size on
-/// Pressure? A mode whose variation is 0 does not vary.
-fn varies_beyond_size_pressure(vary: &[(Variation, f64); 3]) -> bool {
-    vary.iter().enumerate().any(|(i, (mode, v))| *v > 0.0 && *mode != Variation::Fixed && !(i == 2 && *mode == Variation::Pressure))
+/// Pressure?
+fn varies_beyond_size_pressure(vary: &Variations) -> bool {
+    vary.iter().enumerate().any(|(i, (mode, _))| *mode != Variation::Fixed && !(i == 2 && *mode == Variation::Pressure))
 }
 
-/// `path.eraseRegion` with its tip varying along the drag ([`eraser_variations`]): the area the
+/// `path.eraseRegion` with its tip varying along the drag ([`tip_variations`]): the area the
 /// tip covers is swept as a Calligraphic brush nib of the same angle, roundness, size, modes and
 /// variations, with what the pen recorded along the drag. Random draws one value for the drag
 /// and the pen modes follow the pen at each point; a drag without that recording (a mouse) takes
 /// the value itself. `tip`: the angle, roundness and size.
-fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Variation, f64); 3]) -> Result<Value> {
+fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: Variations) -> Result<Value> {
     let [angle, roundness, size] = tip;
     let mut pts: Vec<Point> = samples.iter().map(|s| s.pt).collect();
     // A press without a drag is a dab: a sweep needs some length.
@@ -828,7 +883,6 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
     // A nib's size is kept within 1296 pt and the stroke's width scales it: a larger tip is swept
     // at a fraction of its size on a stroke as many times wider.
     let [(am, av), (rm, rv), (sm, sv)] = vary;
-    let sv = if sm == Variation::Fixed { 0.0 } else { sv };
     let scale = ((size + sv) / Calligraphic::RANGES[2].1).max(1.0);
     let nib = Calligraphic {
         angle,

@@ -2,23 +2,11 @@
 //! `document.open` restores unless the pages changed elsewhere; `.ai` saves always carry it and
 //! `.ait` templates open from it untitled.
 
-use serde_json::{Value, json};
-
 use super::tests_svgedit::{comparable, rich};
 use super::*;
+use serde_json::{Value, json};
 
-fn b64(v: &Value) -> Vec<u8> {
-    vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap_or_else(|| panic!("no dataBase64 in {v}"))).unwrap()
-}
-
-fn open(s: &mut Session, name: &str, bytes: &[u8]) -> Value {
-    s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap()
-}
-
-/// The path of `name` in the test's folder `dir`.
-fn tmp(dir: &std::path::Path, name: &str) -> String {
-    dir.join(name).to_string_lossy().to_string()
-}
+include!("../../tests/support/cmd/fileio/tests_pdfedit.rs");
 
 /// `pdf` with `from` replaced by `to` (the same length).
 fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -30,59 +18,130 @@ fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn a_pdf_saved_with_preserve_editing_reopens_as_the_same_document() {
-    let mut s = rich();
-    let before = comparable(&s.doc().unwrap().doc);
-    // On in the default preset.
-    let v = s.execute("document.exportPdf", &json!({})).unwrap();
-    assert_eq!(v["warnings"].as_array().map(|w| w.iter().any(|w| w.as_str().unwrap().contains("Preserve"))), Some(false), "{v}");
-    let pdf = b64(&v);
-    let r = open(&mut s, "rich.pdf", &pdf);
-    assert_eq!((&r["warnings"], &r["restored"]), (&json!([]), &json!(true)), "{r}");
-    assert_eq!(comparable(&s.doc().unwrap().doc), before, "the document came back exactly");
-    assert_eq!(s.doc().unwrap().path, None, "a PDF is not saved over");
-    // Picking pages imports them as artwork.
-    let r = s.execute("document.open", &json!({"name": "rich.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf), "pages": "1"})).unwrap();
-    assert_eq!(r["restored"], false, "{r}");
-    // Off: the pages import as artwork.
+fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let inside = s.doc().unwrap().doc.art_bounds().unwrap();
+    let inside_pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    assert!(vectorcraft_pdf::editing(&inside_pdf).is_some());
+    assert!(!vectorcraft_pdf::has_illustrator_data(&inside_pdf, None));
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let frame = doc.artboards[0].rect;
+    let artwork = doc.art_bounds().unwrap();
+    assert!(inside.x1 < frame.x1 && frame.x1 < artwork.x1);
+
+    let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    let editor = load::load_with("pasteboard.pdf", &pdf, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(editor.editing_data, "{:?}", editor.warnings);
+    assert_eq!(editor.doc.artboards.len(), 1);
+    assert_eq!(editor.doc.artboards[0].rect, frame);
+    assert_eq!(editor.doc.art_bounds(), Some(artwork));
+    let mut paths = 0;
+    editor.doc.walk(|node| paths += usize::from(matches!(node.kind, vectorcraft_doc::NodeKind::Path { .. })));
+    assert_eq!(paths, 2);
+
+    let pages = vectorcraft_pdf::import(&pdf).unwrap();
+    assert_eq!(pages.artboards.len(), 1);
+    assert_eq!(pages.artboards[0].rect, frame);
+    assert_eq!(pages.art_bounds(), Some(inside));
+
     let plain = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": false})).unwrap());
+    assert!(!vectorcraft_pdf::has_illustrator_data(&plain, None));
     assert!(vectorcraft_pdf::editing(&plain).is_none());
-    assert_eq!(open(&mut s, "plain.pdf", &plain)["restored"], false);
-    // document.export and serialize take the same option.
-    let v = s.execute("document.serialize", &json!({"format": "pdf"})).unwrap();
-    assert!(vectorcraft_pdf::editing(&b64(&v)).is_some_and(|e| e.intact));
+
+    assert_eq!(open(&mut s, "pasteboard.pdf", &pdf)["restored"], true);
+    assert_eq!(s.doc().unwrap().doc.art_bounds(), Some(artwork));
 }
 
 #[test]
-fn opening_a_preserve_editing_pdf_without_editing_data_imports_its_pages() {
-    let mut s = rich();
-    assert!(!s.doc().unwrap().doc.symbols.is_empty());
-    let exported = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
-    let reopened = s
-        .execute(
-            "document.open",
-            &json!({
-                "name": "rich.pdf",
-                "dataBase64": exported["dataBase64"],
-                "cropTo": "media",
-                "editingData": false,
-            }),
-        )
-        .unwrap();
+fn an_editable_pdf_keeps_art_a_layer_effect_moves_to_the_pasteboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let frame = doc.artboards[0].rect;
+    let layer = doc.layers[0].id;
+    assert!(frame.contains_rect(doc.art_bounds().unwrap()));
+    s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "distort.transform", "params": {"moveH": 220}})).unwrap();
 
-    assert_eq!(reopened["restored"], false, "{reopened}");
-    assert!(s.doc().unwrap().doc.symbols.is_empty(), "the PDF page has no native symbol definitions");
+    let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    let editor = load::load_with("moved.pdf", &pdf, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(editor.editing_data, "{:?}", editor.warnings);
+    assert!(editor.doc.art_bounds().unwrap().x0 > frame.x1);
+}
+
+#[test]
+fn an_editable_pdf_keeps_hidden_pasteboard_art_in_groups_and_layers() {
+    for (grouped, hide_group) in [(true, false), (false, false), (true, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let inside = s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap()["id"].clone();
+        let outside = s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap()["id"].clone();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let hidden = if grouped {
+            let group = s.execute("object.group", &json!({"ids": [inside, outside]})).unwrap()["id"].clone();
+            if hide_group { group } else { outside }
+        } else {
+            s.execute("effect.apply", &json!({"ids": [layer.0], "effect": "blur.gaussian", "params": {"radius": 1}})).unwrap();
+            outside
+        };
+        s.execute("object.setProps", &json!({"ids": [hidden], "visible": false})).unwrap();
+
+        let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+        // The PDF page rasterizes the blur. Explicitly read the companion in that case
+        // so the page comparison does not hide whether the stored path survived.
+        let options = LoadOptions { native: false, trust_editing_data: !grouped, ..Default::default() };
+        let editor = load::load_with("hidden.pdf", &pdf, &options).unwrap();
+        assert!(editor.editing_data, "grouped={grouped}, hide_group={hide_group}: {:?}", editor.warnings);
+        let frame = editor.doc.artboards[0].rect;
+        let mut recovered = false;
+        editor.doc.walk(|node| {
+            if matches!(node.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                recovered |= node.geometric_bounds().is_some_and(|bounds| bounds.x0 > frame.x1);
+            }
+        });
+        assert!(recovered, "grouped={grouped}, hide_group={hide_group}");
+    }
+}
+
+#[test]
+fn an_unresolved_pdf_attachment_falls_back_to_the_pages_by_default() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let inside = s.doc().unwrap().doc.art_bounds().unwrap();
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+    let artwork = s.doc().unwrap().doc.art_bounds().unwrap();
+    let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    // Leave the file specification and its name readable, but remove its embedded-file entry.
+    let damaged = patched(&pdf, b"/EF", b"/XX");
+    let opened = vectorcraft_pdf::open_pdf(&damaged, None).unwrap();
+    assert!(opened.has_editing_file() && opened.editing().is_none());
+
+    let default = load::load_with("damaged.pdf", &damaged, &LoadOptions::default()).unwrap();
+    assert_eq!(default.warnings.first().map(String::as_str), Some(load::EDITING_DAMAGED));
+    assert!(!default.restored && !default.editing_data);
+    assert_eq!(default.doc.art_bounds(), Some(inside));
+
+    let editor = load::load_with("damaged.pdf", &damaged, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(editor.editing_data, "{:?}", editor.warnings);
+    assert_eq!(editor.doc.art_bounds(), Some(artwork));
 }
 
 #[test]
 fn pages_changed_elsewhere_open_as_artwork_with_a_warning() {
     let mut s = rich();
+    s.execute("shape.rectangle", &json!({"x": 320, "y": 20, "width": 20, "height": 20})).unwrap();
     let pdf = b64(&s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap());
+    assert!(vectorcraft_pdf::has_illustrator_data(&pdf, None));
     // Another app changes the artboard's height (300 × 200 pt).
     let edited = patched(&pdf, b"/MediaBox[0 0 300 200]", b"/MediaBox[0 0 300 201]");
     let r = open(&mut s, "edited.pdf", &edited);
     assert_eq!((&r["warnings"][0], &r["restored"]), (&json!(load::EDITING_STALE), &json!(false)), "{r}");
     assert!(s.doc().unwrap().doc.symbols.is_empty(), "plain import: no symbols");
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.height(), 201.0, "the edited page's crop");
     // Editing data that isn't a native document can't be read.
     let damaged = patched(&pdf, b"{\"format\":\"vectorcraft\"", b"{\"format\":\"vectorcrafX\"");
     let r = open(&mut s, "damaged.pdf", &damaged);
@@ -116,99 +175,6 @@ fn pages_changed_elsewhere_are_noticed_with_a_utf16_description() {
     }
 }
 
-#[test]
-fn the_legacy_payload_name_is_accepted() {
-    let mut s = rich();
-    let before = comparable(&s.doc().unwrap().doc);
-    let pdf = b64(&s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap());
-    let (name, legacy) = (format!("({})", vectorcraft_pdf::EDITING_FILE), format!("({})", vectorcraft_pdf::LEGACY_EDITING_FILE));
-    let legacy = format!("{legacy}{}", " ".repeat(name.len() - legacy.len()));
-    let mut old = pdf.clone();
-    while let Some(at) = old.windows(name.len()).position(|w| w == name.as_bytes()) {
-        old[at..at + name.len()].copy_from_slice(legacy.as_bytes());
-    }
-    assert!(!String::from_utf8_lossy(&old).contains(vectorcraft_pdf::EDITING_FILE));
-    assert_eq!(open(&mut s, "old.pdf", &old)["restored"], true);
-    assert_eq!(comparable(&s.doc().unwrap().doc), before);
-}
-
-#[test]
-fn ai_files_are_pdfs_that_save_and_reopen_editable() {
-    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
-    let mut s = rich();
-    let path = tmp(&scratch, "art.ai");
-    let r = s.execute("document.save", &json!({"path": path, "preserveEditing": false, "range": "1"})).unwrap();
-    assert_eq!(r["path"], path.as_str());
-    // As saved (Save stamps the File Info dates).
-    let before = comparable(&s.doc().unwrap().doc);
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"%PDF"), ".ai is PDF-compatible");
-    assert!(vectorcraft_pdf::editing(&bytes).is_some_and(|e| e.intact), "always carries the document");
-    assert_eq!(s.doc().unwrap().path.as_deref(), Some(path.as_str()), "the document takes the path");
-    // Reopening restores it and keeps the path: Save writes .ai again.
-    let r = s.execute("document.open", &json!({"path": path})).unwrap();
-    assert_eq!((&r["format"], &r["restored"]), (&json!("ai"), &json!(true)), "{r}");
-    assert_eq!(comparable(&s.doc().unwrap().doc), before);
-    assert_eq!(s.doc().unwrap().path.as_deref(), Some(path.as_str()));
-    s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
-    s.execute("document.save", &json!({})).unwrap();
-    let again = vectorcraft_pdf::editing(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(vectorcraft_format::load(&again.data).unwrap().layers, s.doc().unwrap().doc.layers);
-    // Save As also writes a plain PDF (the document then saves back as PDF); PNG stays an export.
-    assert_eq!(s.execute("document.save", &json!({"path": tmp(&scratch, "x.pdf")})).unwrap()["format"], "pdf");
-    assert!(s.execute("document.save", &json!({"path": tmp(&scratch, "x.png")})).is_err(), "PNG is written with document.export");
-    // A plain PDF named .ai opens as artwork, without a path to save over.
-    let plain = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": false})).unwrap());
-    let plain_path = tmp(&scratch, "plain.ai");
-    std::fs::write(&plain_path, plain).unwrap();
-    let r = s.execute("document.open", &json!({"path": plain_path})).unwrap();
-    assert_eq!(r["restored"], false);
-    assert_eq!(s.doc().unwrap().path, None);
-}
-
-/// #526: the exports (`document.export`, the CLI's `--export` and `convert`) write `.ai` as Save
-/// As does, leaving the document's own path alone.
-#[test]
-fn exports_write_ai_as_save_as_does() {
-    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
-    let mut s = rich();
-    let before = comparable(&s.doc().unwrap().doc);
-    let path = tmp(&scratch, "exported.ai");
-    let r = s.execute("document.export", &json!({"path": path})).unwrap();
-    assert_eq!(r["format"], "ai", "{r}");
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"%PDF") && vectorcraft_pdf::editing(&bytes).is_some_and(|e| e.intact), "PDF-compatible, carrying the document");
-    assert_eq!(s.doc().unwrap().path, None, "an export doesn't give the document a path");
-    let r = s.execute("document.open", &json!({"path": path})).unwrap();
-    assert_eq!((&r["format"], &r["restored"]), (&json!("ai"), &json!(true)), "{r}");
-    assert_eq!(comparable(&s.doc().unwrap().doc), before);
-    // Its options as Save As takes them; no path gives the bytes.
-    let r = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false})).unwrap();
-    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("without PDF content"))), "{r}");
-    assert!(b64(&r).starts_with(b"%PDF"));
-}
-
-/// A `.ai` with an artboard larger than 14,400 pt has its PDF page written with a `UserUnit`,
-/// and reopens at its size from its editing data and from its PDF part.
-#[test]
-fn an_ai_with_an_artboard_past_14400_pt_reopens_at_its_size() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 20000, "height": 10000})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 1000, "y": 1000, "width": 5000, "height": 3000})).unwrap();
-    let ai = b64(&s.execute("document.export", &json!({"format": "ai", "compress": false})).unwrap());
-    assert!(String::from_utf8_lossy(&ai).contains("/UserUnit 1.389"), "20,000 / 14,400 rounded up to the next thousandth");
-    let size = |s: &Session| {
-        let r = s.doc().unwrap().doc.artboards[0].rect;
-        (r.width().round(), r.height().round())
-    };
-    assert_eq!(open(&mut s, "big.ai", &ai)["restored"], true);
-    assert_eq!(size(&s), (20_000.0, 10_000.0));
-    // Picking its page opens the PDF part.
-    let r = s.execute("document.open", &json!({"name": "big.ai", "dataBase64": vectorcraft_format::base64_encode(&ai), "pages": "1"})).unwrap();
-    assert_eq!(r["restored"], false, "{r}");
-    assert_eq!(size(&s), (20_000.0, 10_000.0));
-}
-
 /// A page that a PDF 1.3 file can't hold (a side past 32,767 pt that isn't a whole number of
 /// points) fails the export before the thumbnails, the editing data and the flattening: the editing data is never asked for, and the flattener options, which the
 /// flattening would refuse, are never read.
@@ -227,205 +193,6 @@ fn a_page_too_long_for_pdf_1_3_fails_before_the_flattening() {
         "{e}"
     );
     assert!(!asked.get(), "the editing data is not made");
-}
-
-#[test]
-fn ait_templates_open_their_document_untitled() {
-    let mut s = rich();
-    let before = comparable(&s.doc().unwrap().doc);
-    // A never-saved document's .ai comes back as bytes.
-    let ai = b64(&s.execute("document.save", &json!({"format": "ai"})).unwrap());
-    assert!(ai.starts_with(b"%PDF"));
-    let r = open(&mut s, "brochure.ait", &ai);
-    assert_eq!((&r["format"], &r["restored"]), (&json!("ait"), &json!(true)), "{r}");
-    assert!(r["title"].as_str().unwrap().starts_with("Untitled-"), "{r}");
-    assert_eq!(s.doc().unwrap().path, None);
-    assert_eq!(comparable(&s.doc().unwrap().doc), before);
-}
-
-/// Save as Template writes a PDF-compatible `.ait` for a `.ait` path or `format: ait`, and New
-/// from Template opens it as an untitled copy of the document, layers and art included.
-#[test]
-fn save_as_template_writes_an_ait_that_new_from_template_opens_untitled() {
-    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
-    let mut s = rich();
-    s.execute("layer.new", &json!({"name": "Notes"})).unwrap();
-    s.execute("shape.ellipse", &json!({"x": 20, "y": 120, "width": 40, "height": 30})).unwrap();
-    let before = comparable(&s.doc().unwrap().doc);
-    assert_eq!(before.layers.len(), 2);
-    let path = tmp(&scratch, "brochure template.ait");
-    let r = s.execute("file.saveAsTemplate", &json!({"path": path})).unwrap();
-    assert_eq!(r["format"], "ait", "{r}");
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"%PDF") && vectorcraft_pdf::editing(&bytes).is_some_and(|e| e.intact), "PDF-compatible, carrying the document");
-    assert_eq!((s.doc().unwrap().path.as_deref(), s.doc().unwrap().is_dirty()), (None, true), "the document is unchanged");
-    let r = s.execute("file.newFromTemplate", &json!({"path": path})).unwrap();
-    assert_eq!(r["format"], "ait", "{r}");
-    assert!(r["title"].as_str().unwrap().starts_with("Untitled-"), "{r}");
-    assert_eq!(s.doc().unwrap().path, None);
-    assert_eq!(comparable(&s.doc().unwrap().doc), before);
-    // Without a path: the bytes and a name for the Templates folder.
-    let r = s.execute("file.saveAsTemplate", &json!({"format": "ait"})).unwrap();
-    assert_eq!(r["format"], "ait", "{r}");
-    assert!(r["name"].as_str().is_some_and(|n| n.ends_with(" template.ait")), "{r}");
-    assert!(vectorcraft_pdf::editing(&b64(&r)).is_some_and(|e| e.intact));
-}
-
-/// Save as Template writes a file named with its template format's extension: another format's
-/// extension is replaced and a name without one gets it; Save and Save As name the command that
-/// writes a `.ait`.
-#[test]
-fn save_as_template_names_its_file_after_the_template_format() {
-    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
-    let mut s = rich();
-    for (name, format, saved) in [
-        ("card.png", None, "card.vctemplate"),
-        ("card.vectorcraft", None, "card.vctemplate"),
-        ("card.ait", Some("template"), "card.vctemplate"),
-        ("card.pdf", Some("ait"), "card.ait"),
-        ("card v1.2", None, "card v1.2.vctemplate"),
-    ] {
-        let (typed, want) = (tmp(&scratch, &format!("named/{name}")), tmp(&scratch, &format!("named/{saved}")));
-        let _ = std::fs::create_dir_all(std::path::Path::new(&typed).parent().unwrap());
-        let _ = std::fs::remove_file(&typed);
-        let _ = std::fs::remove_file(&want);
-        let r = s.execute("file.saveAsTemplate", &json!({"path": typed, "format": format})).unwrap();
-        assert_eq!(r["path"], want.as_str(), "{name}: {r}");
-        let bytes = std::fs::read(&want).unwrap_or_else(|e| panic!("{name}: {saved} not written: {e}"));
-        let ait = saved.ends_with(".ait");
-        assert_eq!(bytes.starts_with(b"%PDF"), ait, "{name}");
-        assert!(ait || vectorcraft_format::load(&bytes).is_ok_and(|d| d.template), "{name}: a native template");
-        assert!(!std::path::Path::new(&typed).exists(), "{name}: nothing written under the typed name");
-    }
-    for (cmd, p) in [("file.saveAs", json!({"format": "ait"})), ("document.save", json!({"path": tmp(&scratch, "card.ait")}))] {
-        let e = s.execute(cmd, &p).unwrap_err().to_string();
-        assert!(e.contains("file.saveAsTemplate") && !e.contains("document.export"), "{cmd}: {e}");
-    }
-}
-
-/// Exports don't write a `.ait`: each export asked for one, by its path or `format`, answers an
-/// error that names `file.saveAsTemplate`, which writes it, and writes nothing. A format that
-/// nothing writes keeps its own error.
-#[test]
-fn exports_of_an_ait_name_save_as_template() {
-    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
-    let mut s = rich();
-    let path = tmp(&scratch, "exported.ait");
-    let _ = std::fs::remove_file(&path);
-    for (cmd, p) in [
-        ("document.export", json!({"path": path})),
-        ("document.export", json!({"format": "ait"})),
-        ("document.serialize", json!({"format": "ait"})),
-        ("document.exportSelection", json!({"path": path})),
-        ("document.exportForScreens", json!({"formats": [{"format": "ait"}]})),
-    ] {
-        let e = s.execute(cmd, &p).unwrap_err().to_string();
-        assert!(e.contains("PDF-compatible .ait template files are written by file.saveAsTemplate"), "{cmd} {p}: {e}");
-    }
-    assert!(!std::path::Path::new(&path).exists(), "nothing written");
-    assert_eq!(writable_format(Some("ps"), None).unwrap_err(), "PostScript files can be opened but not written (see document.formats)");
-}
-
-/// Save as Template refuses `aiVersion` 7 for a `.ait`, given in `options` or flat, and writes no
-/// file; `aiVersion` "pdf" writes the PDF-compatible template.
-#[test]
-fn save_as_template_refuses_a_legacy_ait() {
-    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
-    let mut s = rich();
-    let path = tmp(&scratch, "legacy-ait/card.ait");
-    let dir = std::path::Path::new(&path).parent().unwrap().to_path_buf();
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    for p in [
-        json!({"path": path, "options": {"aiVersion": "7"}}),
-        json!({"path": path, "format": "ait", "aiVersion": 7}),
-        json!({"format": "ait", "options": {"aiVersion": "7"}}),
-    ] {
-        let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
-        assert!(e.contains("aiVersion 7 writes legacy .ai files"), "{p}: {e}");
-    }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing written");
-    let r = s.execute("file.saveAsTemplate", &json!({"path": path, "options": {"aiVersion": "pdf"}})).unwrap();
-    assert_eq!(r["format"], "ait", "{r}");
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(bytes.starts_with(b"%PDF") && vectorcraft_pdf::editing(&bytes).is_some_and(|e| e.intact), "PDF-compatible, carrying the document");
-}
-
-#[test]
-fn standards_and_screens_leave_the_editing_data_out() {
-    let mut s = rich();
-    // Choosing PDF/A turns Preserve Editing off unless it is asked for, which PDF/A refuses.
-    let pdf_a = b64(&s.execute("document.exportPdf", &json!({"standard": "pdfA2b"})).unwrap());
-    assert!(vectorcraft_pdf::editing(&pdf_a).is_none());
-    let e = s.execute("document.exportPdf", &json!({"standard": "pdfA2b", "preserveEditing": true})).unwrap_err();
-    assert!(matches!(e, crate::EngineError::BadParams { .. }), "{e}");
-    // Export for Screens writes a PDF per artboard for viewing.
-    let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "pdf"}]})).unwrap();
-    let file = vectorcraft_format::base64_decode(r["files"][0]["dataBase64"].as_str().unwrap()).unwrap();
-    assert!(vectorcraft_pdf::editing(&file).is_none());
-}
-
-#[test]
-fn save_dialogs_offer_every_format_save_writes() {
-    let labels = |name: &str| save_filters(name).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
-    assert_eq!(labels("a.ai")[0], "PDF-compatible .ai");
-    assert_eq!(labels("a.vectorcraft").len(), SAVE_FORMATS.len());
-    assert_eq!(labels("a.svg")[0], "SVG");
-    assert!(labels("a.png").is_empty() && labels("noext").is_empty(), "exports pick their own name");
-    assert_eq!(save_format(Some("ai"), None).unwrap().id, "ai");
-    assert_eq!(save_format(None, Some("x.AI")).unwrap().id, "ai");
-    assert!(save_format(Some("png"), None).is_err());
-}
-
-#[test]
-fn a_pdf_of_some_artboards_carries_no_editing_data() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
-    for (range, kept) in [("2", false), ("1,3", false), ("3,2,1", false), ("1-3", true), ("all", true)] {
-        let v = s.execute("document.exportPdf", &json!({ "range": range })).unwrap();
-        assert_eq!(vectorcraft_pdf::editing(&b64(&v)).is_some(), kept, "{range}");
-        let warned = v["warnings"].as_array().unwrap().iter().any(|w| w == super::pdf::EDITING_NEEDS_EVERY_ARTBOARD);
-        assert_eq!(warned, !kept, "{range}: {v}");
-    }
-}
-
-#[test]
-fn ai_export_of_some_artboards_keeps_only_those_pages() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
-    let r = s.execute("document.export", &json!({"format": "ai", "range": "2"})).unwrap();
-    let bytes = b64(&r);
-    assert!(vectorcraft_pdf::editing(&bytes).is_none());
-    assert!(r["warnings"].as_array().unwrap().contains(&json!(super::pdf::EDITING_NEEDS_EVERY_ARTBOARD)));
-    open(&mut s, "one.ai", &bytes);
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"artboards": 3})).unwrap();
-    assert!(s.execute("document.export", &json!({"format": "ai", "range": "2", "pdfCompatible": false})).is_err());
-}
-
-#[test]
-fn ai_export_validates_options_even_when_editing_data_is_omitted() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"artboards": 3})).unwrap();
-    let before = comparable(&s.doc().unwrap().doc);
-    for command in ["document.export", "document.serialize"] {
-        for range in ["all", "2"] {
-            for option in ["includeLinked", "embedProfiles", "compress", "pdfCompatible"] {
-                let mut params = json!({"format": "ai", "range": range});
-                params[option] = json!("no");
-                assert!(s.execute(command, &params).is_err(), "{command}: {params}");
-                assert_eq!(comparable(&s.doc().unwrap().doc), before);
-            }
-            assert!(
-                s.execute(
-                    command,
-                    &json!({"format": "ai", "range": range, "includeLinked": false, "embedProfiles": false, "compress": false, "pdfCompatible": true})
-                )
-                .is_ok()
-            );
-        }
-    }
 }
 
 /// Two artboards, a visible 30 × 20 pt rectangle outside them at (180, 100) and a hidden one.
@@ -498,35 +265,6 @@ fn an_ai_of_the_arts_bounds_without_pdf_is_refused() {
     assert!(e.contains("no visible art"), "{e}");
 }
 
-/// Color Halftone's Max Radius is in pixels of the raster effects resolution since document
-/// version 3 (#3260). A PDF saved with Preserve Editing carries the native document, so one from
-/// before that opens with the radius converted, drawing the same dots; one saved since opens as
-/// it was.
-#[test]
-fn a_preserve_editing_pdf_opens_with_its_halftone_radius_in_pixels() {
-    let halftone = |old: bool| {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-        s.execute("document.rasterEffectsSettings", &json!({"resolution": 300})).unwrap();
-        let r = super::tests_svgedit::rect(&mut s, 10.0, 10.0);
-        s.execute("effect.apply", &json!({"effect": "pixelate.colorHalftone", "params": {"maxRadius": 8}, "ids": [r]})).unwrap();
-        if old {
-            // As VectorCraft 0.18 wrote it: the document model's version 1, the radius in points.
-            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).version = 1;
-        }
-        let pdf = b64(&s.execute("document.exportPdf", &json!({})).unwrap());
-        let opened = open(&mut s, "halftone.pdf", &pdf);
-        assert_eq!(opened["restored"], json!(true), "{opened}");
-        let d = &s.doc().unwrap().doc;
-        assert_eq!(d.version, vectorcraft_doc::FORMAT_VERSION);
-        let n = d.node(vectorcraft_doc::NodeId(r)).unwrap();
-        n.appearance.effects.iter().find(|e| e.id == "pixelate.colorHalftone").and_then(|e| e.params["maxRadius"].as_f64()).unwrap()
-    };
-    // 8 pt at 300 ppi are 33⅓ px.
-    assert!((halftone(true) - 8.0 * 300.0 / 72.0).abs() < 1e-9, "{}", halftone(true));
-    assert_eq!(halftone(false), 8.0);
-}
-
 /// The layers of `doc` as their names and the kinds and bounds of what they hold, rounded.
 fn outline(doc: &vectorcraft_doc::Document) -> Vec<String> {
     fn walk(nodes: &[std::sync::Arc<vectorcraft_doc::Node>], depth: usize, out: &mut Vec<String>) {
@@ -573,6 +311,84 @@ fn ai_files_carry_an_editing_copy_for_other_apps() {
     let r = s.execute("document.export", &json!({"format": "ai", "editingData": false})).unwrap();
     assert_eq!(vectorcraft_pdf::illustrator_data(&b64(&r), None), None);
     assert!(s.execute("document.export", &json!({"format": "ai", "editingData": "no"})).is_err());
+}
+
+/// The size in bytes of the ICC profile that the editing copy for other apps of the file `bytes`
+/// carries, if any.
+fn editing_copy_profile(bytes: &[u8]) -> Option<usize> {
+    let private = vectorcraft_pdf::illustrator_data(bytes, None).expect("the editing copy for other apps");
+    let program = vectorcraft_eps::decode_ai_private(private.as_slice()).unwrap();
+    let program = String::from_utf8_lossy(&program);
+    let (before, _) = program.split_once(" /Int (AI12 Document Profile Size)")?;
+    assert!(before.contains("(AI12 Document Profile Data)"));
+    Some(before.rsplit("%_").next().unwrap().parse().unwrap())
+}
+
+/// Saving a `.ai` file with `embedProfiles` on writes the profile assigned for the document's color
+/// mode into the editing copy for other apps, which still reads back, and off leaves it out.
+#[test]
+fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_pdfedit::embed_profiles_reaches_the_editing_copy_for_other_apps") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
+    for (mode, name) in [("rgb", cms::DISPLAY_P3), ("cmyk", cms::GENERIC_CMYK)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": mode})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 30})).unwrap();
+        s.execute("edit.assignProfile", &json!({mode: name})).unwrap();
+        let before = outline(&s.doc().unwrap().doc);
+        let size = Some(cms::icc_bytes(name).unwrap().len());
+        let path = tmp(&scratch, &format!("{mode}.ai"));
+        for (options, want) in [
+            (json!({"embedProfiles": true}), size),
+            (json!({"embedProfiles": false}), None),
+            (json!({"embedProfiles": true, "aiVersion": "14"}), size),
+            (json!({"embedProfiles": false, "aiVersion": "14"}), None),
+            (json!({"embedProfiles": true, "pdfCompatible": false}), size),
+        ] {
+            let mut p = options.clone();
+            p["path"] = json!(path);
+            s.execute("document.save", &p).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(editing_copy_profile(&bytes), want, "{mode} {options}");
+            assert_eq!(outline(&editing_copy(&bytes)), before, "{mode} {options}");
+        }
+        let exported = s.execute("document.export", &json!({"format": "ai"})).unwrap();
+        assert_eq!(editing_copy_profile(&b64(&exported)), size, "{mode}: on by default");
+        // No profile assigned: the working space isn't written as one.
+        s.execute("edit.assignProfile", &json!({mode: null})).unwrap();
+        let untagged = s.execute("document.export", &json!({"format": "ai"})).unwrap();
+        assert_eq!(editing_copy_profile(&b64(&untagged)), None, "{mode}");
+        s.execute("edit.assignProfile", &json!({mode: name})).unwrap();
+        // Art outside the artboard gives a PDF an editing copy too.
+        s.execute("shape.rectangle", &json!({"x": 220, "y": 20, "width": 40, "height": 30})).unwrap();
+        let pdf = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+        assert_eq!(editing_copy_profile(&b64(&pdf)), None, "{mode}: a PDF has output.profiles");
+    }
+}
+
+/// The editing copy's colors are in the saved document's own spaces, whichever document is in front
+/// while it is written.
+#[test]
+fn the_editing_copy_converts_colors_in_the_documents_own_spaces() {
+    use vectorcraft_color::{Color, Paint, cms};
+    let mut doc = vectorcraft_doc::Document::new(200.0, 100.0);
+    doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
+    // Lab is written as RGB numbers.
+    let paint = Paint::solid(Color::lab(60.0, 40.0, 20.0));
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Lab".into(), paint, global: false, spot: false });
+    let written = |front: &str| {
+        cms::with_active(cms::for_document(Some(front), None), || {
+            let (data, _) = super::pdf::editor_data("test", &doc, vectorcraft_eps::AiVersion::Current, true).unwrap();
+            let program = String::from_utf8_lossy(&vectorcraft_eps::decode_ai_private(data.data.as_slice()).unwrap()).into_owned();
+            // From the palette on: the header has the time of writing.
+            program.split_once("%AI5_BeginPalette").expect("a palette").1.to_string()
+        })
+    };
+    assert_eq!(written(cms::WIDE_GAMUT_RGB), written(cms::DISPLAY_P3));
 }
 
 /// A `.ai` whose editing copy for other apps differs from the VectorCraft document it carries (the
@@ -717,6 +533,7 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     for f in &files {
         let copy = editing_copy(&std::fs::read(f).unwrap());
         if f.ends_with("-2.ai") {
+            assert_eq!(copy.layers.len(), 2, "{f}");
             assert!(copy.layers.iter().all(|l| l.children().is_none_or(Vec::is_empty)), "{f} {:#?}", see_through_outline(&copy));
         } else {
             assert_eq!(see_through_outline(&copy), want, "{f}");
@@ -1020,14 +837,14 @@ fn gradient_session() -> Session {
     s.execute("paint.setFill", &json!({"ids": [e], "gradient": glow})).unwrap();
     let c = rect(&mut s, 190.0, 10.0, 90.0, 40.0);
     let two = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#000000"}]});
-    s.execute("paint.setStroke", &json!({"ids": [c], "gradient": two, "width": 6})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [c], "gradient": two})).unwrap();
     let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     s.execute("paint.setFill", &json!({"ids": [tile], "color": "#ff0000"})).unwrap();
     s.execute("paint.setStroke", &json!({"ids": [tile], "none": true})).unwrap();
     s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Dots", "edit": false})).unwrap();
     let p = rect(&mut s, 10.0, 70.0, 80.0, 40.0);
     s.execute("paint.setFill", &json!({"ids": [p], "swatch": "Dots"})).unwrap();
-    s.execute("paint.setStroke", &json!({"ids": [p], "swatch": "Dots", "width": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [p], "swatch": "Dots"})).unwrap();
     let turned = rect(&mut s, 100.0, 70.0, 80.0, 40.0);
     s.execute("paint.setFill", &json!({"ids": [turned], "swatch": "Dots"})).unwrap();
     // Turned 30° and scaled to half about (140, 90).

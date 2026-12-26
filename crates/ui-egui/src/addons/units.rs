@@ -151,7 +151,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, st: &Converter) -> Result<(), Stri
         // `object.setBounds` reports that nothing is selected.
         None => json!({ st.side.key(): pt }),
     };
-    let params = transform::with_pattern_switches(app, params);
+    let params = transform::panel_params(app, params);
     app.run("object.setBounds", params)?;
     Ok(())
 }
@@ -202,9 +202,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
     let mut failure = None;
     if let Some(text) = copy
-        && let Err(e) = app.clipboard.write_text(&text)
+        && let Err(e) = app.copy_text_now(&text)
     {
-        failure = Some(e.to_string());
+        failure = Some(e);
     }
     if read && let Err(e) = from_selection(app, &mut conv) {
         failure = Some(e);

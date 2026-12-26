@@ -593,6 +593,7 @@ fn a_scripts_folder_dialog_starts_in_the_folder_it_was_asked_from() {
     finish(&mut app);
     assert_eq!(app.session.script_report().map(|r| r["log"].clone()), Some(json!([[true, true]])));
     let requests = picker.requests();
+    assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|r| r.kind == PickKind::Folder), "{requests:?}");
     let starts_in_dir = |s: &Option<std::path::PathBuf>| s.as_ref().and_then(|s| std::fs::canonicalize(s).ok()) == std::fs::canonicalize(&dir).ok();
     assert!(matches!(requests.as_slice(), [first, second] if starts_in_dir(&first.directory) && second.directory.is_none()), "{requests:?}");

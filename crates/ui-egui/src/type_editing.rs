@@ -5,12 +5,14 @@
 //! arrival order, and reports whether the tool still shows marked text so the engine interrupts a composition the tool
 //! ended. The caret itself is still drawn by the tool's overlay.
 
+use std::collections::HashSet;
+
 // PLAN: assumed `craft = { workspace = true }` in this crate's Cargo.toml (owner: hub-w1); `craft_ui` does not re-export
 // the editor input types, so they come through the `craft::behavior` facade.
 use craft::behavior::{
     EditCommand, EditorInput, Granularity, Metrics, MoveMods, NavMove, PartKey, PressPhase, Sense, SurroundingUnit as ImeUnit, TextPos,
 };
-use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides};
+use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides, Trigger};
 use craft::ui::contract::{
     CommandSet, Commands as _, Common, Component, Cx, EditorStep, Focus as _, MeasureCx, NoValue, Outcome, PaintUi, PartsCx, Props as _,
     Remember as _, Role, Show as _,
@@ -28,7 +30,7 @@ use vectorcraft_tools::{Mods, SurroundingUnit, ToolKey};
 
 use crate::VectorcraftApp;
 // PLAN: assumed `toggle_face(app, Face) -> Result<Value, String>` and `Face` from `panels::character` (ty.S10).
-use crate::panels::character::{Face, text_copy, text_key, text_paste, toggle_face};
+use crate::panels::character::{Face, copy_or_cut_text, text_copy, text_key, text_paste, toggle_face};
 
 /// The part key of the editor part.
 const EDITOR: PartKey = PartKey::new("editor");
@@ -131,6 +133,96 @@ pub(crate) enum TypeEditorCommand {
     ResetHorizontalScale,
     #[command(label = "Create Outlines")]
     CreateOutlines,
+    #[command(label = "UPPERCASE")]
+    UpperCase,
+    #[command(label = "lowercase")]
+    LowerCase,
+    #[command(label = "Title Case")]
+    TitleCase,
+    #[command(label = "Sentence case")]
+    SentenceCase,
+    #[command(label = "6 pt")]
+    Size6,
+    #[command(label = "8 pt")]
+    Size8,
+    #[command(label = "9 pt")]
+    Size9,
+    #[command(label = "10 pt")]
+    Size10,
+    #[command(label = "11 pt")]
+    Size11,
+    #[command(label = "12 pt")]
+    Size12,
+    #[command(label = "14 pt")]
+    Size14,
+    #[command(label = "18 pt")]
+    Size18,
+    #[command(label = "24 pt")]
+    Size24,
+    #[command(label = "30 pt")]
+    Size30,
+    #[command(label = "36 pt")]
+    Size36,
+    #[command(label = "48 pt")]
+    Size48,
+    #[command(label = "60 pt")]
+    Size60,
+    #[command(label = "72 pt")]
+    Size72,
+    #[command(label = "Bullet")]
+    InsertBullet,
+    #[command(label = "Copyright Symbol")]
+    InsertCopyright,
+    #[command(label = "Ellipsis")]
+    InsertEllipsis,
+    #[command(label = "Paragraph Symbol")]
+    InsertParagraph,
+    #[command(label = "Registered Trademark Symbol")]
+    InsertRegistered,
+    #[command(label = "Section Symbol")]
+    InsertSection,
+    #[command(label = "Trademark Symbol")]
+    InsertTrademark,
+    #[command(label = "Em Dash")]
+    InsertEmDash,
+    #[command(label = "En Dash")]
+    InsertEnDash,
+    #[command(label = "Discretionary Hyphen")]
+    InsertDiscretionaryHyphen,
+    #[command(label = "Nonbreaking Hyphen")]
+    InsertNonBreakingHyphen,
+    #[command(label = "Double Left Quotation Marks")]
+    InsertDoubleLeftQuote,
+    #[command(label = "Double Right Quotation Marks")]
+    InsertDoubleRightQuote,
+    #[command(label = "Single Left Quotation Mark")]
+    InsertSingleLeftQuote,
+    #[command(label = "Single Right Quotation Mark")]
+    InsertSingleRightQuote,
+    #[command(label = "Em Space")]
+    InsertEmSpace,
+    #[command(label = "En Space")]
+    InsertEnSpace,
+    #[command(label = "Hair Space")]
+    InsertHairSpace,
+    #[command(label = "Sixth Space")]
+    InsertSixthSpace,
+    #[command(label = "Thin Space")]
+    InsertThinSpace,
+    #[command(label = "Nonbreaking Space")]
+    InsertNonBreakingSpace,
+    #[command(label = "Figure Space")]
+    InsertFigureSpace,
+    #[command(label = "Punctuation Space")]
+    InsertPunctuationSpace,
+    #[command(label = "Third Space")]
+    InsertThirdSpace,
+    #[command(label = "Quarter Space")]
+    InsertQuarterSpace,
+    #[command(label = "Forced Line Break")]
+    InsertForcedLineBreak,
+    #[command(label = "Tab")]
+    InsertTab,
     /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
     /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
     #[command(
@@ -161,11 +253,13 @@ pub(crate) enum TypeEditorCommand {
     StepDown,
 }
 
-/// The app command each of the Type tool's commands in [`TypeEditorCommand`] runs: production ran their chords while
-/// the tool typed, where a text field runs no shortcut (`TypingRule::AllWait`).
-// shortcut: only the Type tool's commands with a default chord are here; a chord the user gives another type command
+/// The entry key (`crate::keymap::command_of`) of the app command each of the Type tool's commands in
+/// [`TypeEditorCommand`] runs: production ran their chords while the tool typed, where a text field runs no shortcut
+/// (`TypingRule::AllWait`).
+// shortcut: only the Type tool's commands with a default chord and the items of Type › Change Case, Size and the Insert
+// submenus, which act on the selected characters or at the caret, are here; a chord the user gives another type command
 // runs only outside typing, add it here if that is asked for.
-const APP_COMMANDS: [(TypeEditorCommand, &str); 20] = [
+const APP_COMMANDS: [(TypeEditorCommand, &str); 65] = [
     (TypeEditorCommand::HiddenCharacters, "type.hiddenCharacters"),
     (TypeEditorCommand::AlignLeft, "type.alignLeft"),
     (TypeEditorCommand::AlignCenter, "type.alignCenter"),
@@ -186,21 +280,120 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 20] = [
     (TypeEditorCommand::ResetTracking, "type.resetTracking"),
     (TypeEditorCommand::ResetHorizontalScale, "type.resetHorizontalScale"),
     (TypeEditorCommand::CreateOutlines, "type.createOutlines"),
+    (TypeEditorCommand::UpperCase, r#"type.changeCase {"case":"upper"}"#),
+    (TypeEditorCommand::LowerCase, r#"type.changeCase {"case":"lower"}"#),
+    (TypeEditorCommand::TitleCase, r#"type.changeCase {"case":"title"}"#),
+    (TypeEditorCommand::SentenceCase, r#"type.changeCase {"case":"sentence"}"#),
+    (TypeEditorCommand::Size6, r#"text.setStyle {"size":6}"#),
+    (TypeEditorCommand::Size8, r#"text.setStyle {"size":8}"#),
+    (TypeEditorCommand::Size9, r#"text.setStyle {"size":9}"#),
+    (TypeEditorCommand::Size10, r#"text.setStyle {"size":10}"#),
+    (TypeEditorCommand::Size11, r#"text.setStyle {"size":11}"#),
+    (TypeEditorCommand::Size12, r#"text.setStyle {"size":12}"#),
+    (TypeEditorCommand::Size14, r#"text.setStyle {"size":14}"#),
+    (TypeEditorCommand::Size18, r#"text.setStyle {"size":18}"#),
+    (TypeEditorCommand::Size24, r#"text.setStyle {"size":24}"#),
+    (TypeEditorCommand::Size30, r#"text.setStyle {"size":30}"#),
+    (TypeEditorCommand::Size36, r#"text.setStyle {"size":36}"#),
+    (TypeEditorCommand::Size48, r#"text.setStyle {"size":48}"#),
+    (TypeEditorCommand::Size60, r#"text.setStyle {"size":60}"#),
+    (TypeEditorCommand::Size72, r#"text.setStyle {"size":72}"#),
+    (TypeEditorCommand::InsertBullet, r#"type.insert {"char":"bullet"}"#),
+    (TypeEditorCommand::InsertCopyright, r#"type.insert {"char":"copyright"}"#),
+    (TypeEditorCommand::InsertEllipsis, r#"type.insert {"char":"ellipsis"}"#),
+    (TypeEditorCommand::InsertParagraph, r#"type.insert {"char":"paragraph"}"#),
+    (TypeEditorCommand::InsertRegistered, r#"type.insert {"char":"registered"}"#),
+    (TypeEditorCommand::InsertSection, r#"type.insert {"char":"section"}"#),
+    (TypeEditorCommand::InsertTrademark, r#"type.insert {"char":"trademark"}"#),
+    (TypeEditorCommand::InsertEmDash, r#"type.insert {"char":"emDash"}"#),
+    (TypeEditorCommand::InsertEnDash, r#"type.insert {"char":"enDash"}"#),
+    (TypeEditorCommand::InsertDiscretionaryHyphen, r#"type.insert {"char":"discretionaryHyphen"}"#),
+    (TypeEditorCommand::InsertNonBreakingHyphen, r#"type.insert {"char":"nonBreakingHyphen"}"#),
+    (TypeEditorCommand::InsertDoubleLeftQuote, r#"type.insert {"char":"doubleLeftQuote"}"#),
+    (TypeEditorCommand::InsertDoubleRightQuote, r#"type.insert {"char":"doubleRightQuote"}"#),
+    (TypeEditorCommand::InsertSingleLeftQuote, r#"type.insert {"char":"singleLeftQuote"}"#),
+    (TypeEditorCommand::InsertSingleRightQuote, r#"type.insert {"char":"singleRightQuote"}"#),
+    (TypeEditorCommand::InsertEmSpace, r#"type.insert {"char":"emSpace"}"#),
+    (TypeEditorCommand::InsertEnSpace, r#"type.insert {"char":"enSpace"}"#),
+    (TypeEditorCommand::InsertHairSpace, r#"type.insert {"char":"hairSpace"}"#),
+    (TypeEditorCommand::InsertSixthSpace, r#"type.insert {"char":"sixthSpace"}"#),
+    (TypeEditorCommand::InsertThinSpace, r#"type.insert {"char":"thinSpace"}"#),
+    (TypeEditorCommand::InsertNonBreakingSpace, r#"type.insert {"char":"nonBreakingSpace"}"#),
+    (TypeEditorCommand::InsertFigureSpace, r#"type.insert {"char":"figureSpace"}"#),
+    (TypeEditorCommand::InsertPunctuationSpace, r#"type.insert {"char":"punctuationSpace"}"#),
+    (TypeEditorCommand::InsertThirdSpace, r#"type.insert {"char":"thirdSpace"}"#),
+    (TypeEditorCommand::InsertQuarterSpace, r#"type.insert {"char":"quarterSpace"}"#),
+    (TypeEditorCommand::InsertForcedLineBreak, r#"type.insert {"char":"forcedLineBreak"}"#),
+    (TypeEditorCommand::InsertTab, r#"type.insert {"char":"tab"}"#),
 ];
 
 /// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)
-/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it.
+/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it. A chord the user gives
+/// to one of the editor's own commands is that command's while the tool types ([`own_keys`]).
 pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
+    // A set can spell a key with params its own way (`type.changeCase {"case": "upper"}`), which the keymap reads too.
+    let respelled = |id: &str| {
+        let same = |key: &str| key.contains(' ') && CommandRef::parse_key(key).is_some_and(|command| command.key_text() == id);
+        overrides.iter().find(|(key, _)| same(key)).map(|(_, texts)| texts)
+    };
+    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's command has another.
+    let without_app = |binding: Binding| match &binding.scope {
+        Some(scope) if scope.is_app() => Binding::new(binding.trigger),
+        _ => binding,
+    };
+    let platform = crate::keymap::platform();
+    let own = own_keys(overrides);
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let given = |texts: &[String]| -> Vec<Binding> { crate::keymap::usable_bindings(texts, platform).map(without_app).collect() };
+    let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let keys = match overrides.get(id) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).collect(),
-                None => defs.iter().find(|def| def.command.id == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
+            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
+                None => defaults(id),
             };
+            keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
             (command.id(), keys)
         })
         .collect()
+}
+
+/// The shortcuts, as [`Trigger::effective`] gives them on this platform, that `overrides` give to the editor's own
+/// commands (Step, Commit) while the tool types, without the ones the keymap drops.
+pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
+    let platform = crate::keymap::platform();
+    // A chord a set gives such a command in another scope is free while the tool types.
+    let while_typing = |binding: &Binding| binding.scope.as_ref().is_none_or(|scope| scope.as_str() == TYPE_EDITOR_SCOPE.name());
+    let (defs, no_default) = (TypeEditorCommand::defs().unwrap_or_default(), TypeEditorCommand::no_default_on());
+    let mut own = HashSet::new();
+    let is_own = |command: &CommandRef| command.id.starts_with(TYPE_EDITOR_SCOPE.name()) && copied_command(command).is_none();
+    for (command, texts) in crate::keymap::read_entries(overrides).filter(|(command, _)| is_own(command)) {
+        let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
+        let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
+        let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
+        let bindings = crate::keymap::usable_bindings(texts, platform).filter(|binding| !binding.trigger.is_hold());
+        let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
+        // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
+        // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
+        let only = given.len() == 1;
+        own.extend(given.into_iter().filter(|trigger| only || !is_default(trigger)));
+    }
+    own
+}
+
+/// Whether the Type tool types, with no text field focused, in a set that has a shortcut of its own for one of the tool's
+/// commands: the native menu bar then leaves [`own_keys`] to the tool.
+pub(crate) fn keeps_own_keys(app: &VectorcraftApp) -> bool {
+    let field = || app.ui_ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).typing());
+    app.session.tool_wants_text() && app.shortcut_overrides.iter().any(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) && !field()
+}
+
+/// The entry key of the app command that `command` is the Type tool's copy of ([`APP_COMMANDS`]), `None` for any other
+/// command. A copy has its app command's shortcut and none of its own, so Keyboard Shortcuts lists the app command alone.
+pub(crate) fn copied_command(command: &CommandRef) -> Option<&'static str> {
+    TypeEditorCommand::from_ref(command)?.app_command()
 }
 
 // PLAN: `#[command(scope = ..)]` takes a string literal, so the scope is named here once and the set's own constant is
@@ -262,7 +455,7 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
         .into_iter()
         .filter_map(|def| {
             let (_, own) = TypeEditorCommand::from_ref(&def.command)?.character()?;
-            Some(def.defaults.into_iter().map(move |b| (b.trigger.chord, own)))
+            Some(def.defaults.into_iter().filter_map(move |b| Some((b.trigger.chord()?, own))))
         })
         .flatten()
         .collect();
@@ -295,9 +488,9 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
 /// The framework interrupts and discards the OS composition once the part reports `composing = false`.
 pub(crate) fn keep_marked_text(app: &mut VectorcraftApp) {
     let Some(m) = app.ime_marked.take() else { return };
-    if app.session.tool_composing() {
-        // Errors are already reported by the engine's interaction.
-        let _ = app.session.tool_typed_text(&m, app.view_info());
+    if app.session.tool_composing() && app.session.tool_typed_text(&m, app.view_info()).is_err() {
+        // The marked text is already in the document, so clearing the mark keeps it.
+        app.session.set_tool_option("unmark", &json!(true));
     }
 }
 
@@ -335,15 +528,63 @@ pub(crate) struct TypeEditor<'a> {
     ctx: egui::Context,
 }
 
+fn interrupt_marked_text(app: &mut VectorcraftApp, interrupt_ime: impl FnOnce()) {
+    app.ime_marked = None;
+    app.session.set_tool_option("unmark", &json!(true));
+    interrupt_ime();
+}
+
 impl<'a> TypeEditor<'a> {
     /// A part for the tool's caret at `caret`, the instance of [`TypeEditorCommand`]'s scope while it has the keys.
     fn new(app: &'a mut VectorcraftApp, caret: Rect, ctx: egui::Context) -> Self {
         TypeEditor { common: Common::new(), app, caret, ctx }.label(tl!("Type")).command_scope(TYPE_EDITOR_SCOPE)
     }
 
+    /// Applies a frame's inputs and commands in the order they came. After a refused surrounding deletion, or a refused
+    /// preedit that ended a composition, the text queued with the next IME commit is dropped, unless a later preedit in
+    /// the frame started a composition that the commit ends.
+    fn apply_steps(&mut self, steps: Vec<EditorStep<TypeEditorCommand>>, view: ViewInfo, pasted: Option<String>, mut interrupt_ime: impl FnMut()) {
+        // Inputs and commands in the order they came: once a command (Cmd+Enter) ended the edit, the frame's later
+        // typing is not the edit's, as production read the frame's keys in order.
+        let mut steps = steps.into_iter().peekable();
+        let mut drop_commit_text = false;
+        while let Some(step) = steps.next() {
+            match step {
+                EditorStep::Input(input) if self.app.session.tool_wants_text() => {
+                    // The IME queues a commit marker immediately before its replacement text. With nothing marked, the
+                    // tool would type that text beside the text the refusal left.
+                    if matches!(input, EditorInput::ImeCommit)
+                        && std::mem::take(&mut drop_commit_text)
+                        && !self.app.session.tool_composing()
+                        && matches!(steps.peek(), Some(EditorStep::Input(EditorInput::Text(_))))
+                    {
+                        let _ = steps.next();
+                    }
+                    drop_commit_text |= self.apply(input, view, pasted.clone(), &mut interrupt_ime);
+                }
+                EditorStep::Command(command, mut fired) => match command.app_command() {
+                    Some(id) => {
+                        fired.command = crate::keymap::command_of(id);
+                        crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
+                    }
+                    None => match command.step_key() {
+                        // The chord's Shift and command modifier go with it: the tool reads which attribute and how far.
+                        Some(key) if self.app.session.tool_wants_text() => {
+                            text_key(self.app, key, Mods { alt: true, shift: fired.mods.shift, cmd: fired.mods.cmd, ..Mods::default() });
+                        }
+                        Some(_) => {}
+                        None => self.run(command, view),
+                    },
+                },
+                _ => {}
+            }
+        }
+    }
+
     /// Applies one input of the editor part to the engine tool; a Paste types `pasted`, the text the paste delivered,
-    /// or else the clipboard's.
-    fn apply(&mut self, input: EditorInput, view: ViewInfo, pasted: Option<String>) {
+    /// or else the clipboard's. Returns true to drop queued IME commit text after a refused surrounding deletion
+    /// or a refused preedit that ended a composition.
+    fn apply(&mut self, input: EditorInput, view: ViewInfo, pasted: Option<String>, interrupt_ime: impl FnOnce()) -> bool {
         let app = &mut *self.app;
         match input {
             EditorInput::Text(text) => {
@@ -354,18 +595,32 @@ impl<'a> TypeEditor<'a> {
                 // The IME's cursor counts bytes of `text`; the tool counts characters.
                 let chars = |at: usize| text.get(..at).map_or_else(|| text.chars().count(), |head| head.chars().count());
                 let active = cursor.map(|r| chars(r.start)..chars(r.end));
-                app.ime_marked = Some(text.to_string()).filter(|t| !t.is_empty());
+                let was_composing = app.session.tool_composing();
                 let r = app.session.tool_preedit(&text, active, view);
+                let drop_commit_text = r.is_err() && was_composing;
+                if r.is_err() {
+                    interrupt_marked_text(app, interrupt_ime);
+                } else {
+                    app.ime_marked = Some(text.to_string()).filter(|t| !t.is_empty());
+                }
                 crate::canvas::apply_requests(app, r);
+                return drop_commit_text;
             }
             EditorInput::ImeCommit => app.ime_marked = None,
+            // The window lost the focus, and no commit follows.
+            EditorInput::EndComposition => keep_marked_text(app),
             EditorInput::DeleteSurrounding { before, after, unit, .. } => {
                 let unit = match unit {
                     ImeUnit::Bytes => SurroundingUnit::Bytes,
                     _ => SurroundingUnit::Chars,
                 };
                 let r = app.session.tool_ime_delete_surrounding(before, after, unit, view);
+                let refused = r.is_err();
+                if refused {
+                    interrupt_marked_text(app, interrupt_ime);
+                }
                 crate::canvas::apply_requests(app, r);
+                return refused;
             }
             EditorInput::Move(step, mods) => {
                 if let Some((key, mods)) = move_key(step, mods) {
@@ -384,12 +639,9 @@ impl<'a> TypeEditor<'a> {
                 EditCommand::Copy => {
                     text_copy(app, false);
                 }
-                EditCommand::Cut => {
-                    if text_copy(app, true) {
-                        text_key(app, ToolKey::Delete, Mods::default());
-                    }
-                }
-                EditCommand::Paste => text_paste(app, pasted, false),
+                EditCommand::Cut => drop(copy_or_cut_text(app, true)),
+                // The status bar already shows why a paste failed.
+                EditCommand::Paste => drop(text_paste(app, pasted, false)),
                 EditCommand::SelectAll => {
                     if let Err(e) = app.run("select.all", json!({})) {
                         app.status(e);
@@ -402,6 +654,7 @@ impl<'a> TypeEditor<'a> {
             // The press that selects is the tool's (the canvas hosts it).
             _ => {}
         }
+        false
     }
 
     /// Runs one command of [`TypeEditorCommand`].
@@ -501,28 +754,7 @@ impl Component for TypeEditor<'_> {
             keep_marked_text(self.app);
         }
         let view = self.app.view_info();
-        // Inputs and commands in the order they came: once a command (Cmd+Enter) ended the edit, the frame's later
-        // typing is not the edit's, as production read the frame's keys in order.
-        for step in steps {
-            match step {
-                EditorStep::Input(input) if self.app.session.tool_wants_text() => self.apply(input, view, pasted.clone()),
-                EditorStep::Command(command, mut fired) => match command.app_command() {
-                    Some(id) => {
-                        fired.command = CommandRef::new(id);
-                        crate::shortcuts::run_fired(self.app, &self.ctx, &fired);
-                    }
-                    None => match command.step_key() {
-                        // The chord's Shift and command modifier go with it: the tool reads which attribute and how far.
-                        Some(key) if self.app.session.tool_wants_text() => {
-                            text_key(self.app, key, Mods { alt: true, shift: fired.mods.shift, cmd: fired.mods.cmd, ..Mods::default() });
-                        }
-                        Some(_) => {}
-                        None => self.run(command, view),
-                    },
-                },
-                _ => {}
-            }
-        }
+        self.apply_steps(steps, view, pasted, || cx.ime_interrupt());
         for command in fired {
             if self.app.session.tool_wants_text() {
                 self.run(command, view);
@@ -544,7 +776,10 @@ impl Component for TypeEditor<'_> {
 /// Shows the editor part over the Type tool's caret while the tool edits text, before the tool host; returns the part's
 /// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition. The part is shown at
 /// the caret's rect and takes no room in the canvas's flow, as the canvas's other overlays are.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::Id> {
+///
+/// The keys of a pass go to what had the focus as it began. An edit that a script's run left starts without a press, so
+/// the text typed in its first pass is typed here when the canvas `canvas` had the keys ([`type_first_text`]).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<egui::Id>) -> Option<egui::Id> {
     if !app.session.tool_wants_text() || app.viewport_hidden(ui.ctx()) {
         return None;
     }
@@ -557,9 +792,32 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {
-        focus::request(ui.ctx(), FocusTarget::Id(out.response.id));
+        let left = app.session.script_left_text() && !app.dialog_has_keys() && canvas.is_some_and(|id| crate::canvas::canvas_has_keys(app, id));
+        if focus::request(ui.ctx(), FocusTarget::Id(out.response.id)) && left {
+            type_first_text(app, ui.ctx(), view);
+        }
     }
     Some(out.response.id)
+}
+
+/// Types the text of the pass's events in the edited text, and deletes there with Backspace and Delete, in the order they
+/// came. The keys run no command ([`crate::caches::CanvasCache::typed_first_text`]).
+fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
+    use egui::Event;
+    for event in ctx.input(|i| i.events.clone()) {
+        match event {
+            Event::Text(text) => {
+                app.canvas.typed_first_text = true;
+                let r = app.session.tool_typed_text(&text, view);
+                crate::canvas::apply_requests(app, r);
+            }
+            Event::Key { key: key @ (egui::Key::Backspace | egui::Key::Delete), pressed: true, modifiers, .. } if modifiers.is_none() => {
+                app.canvas.typed_first_text = true;
+                text_key(app, if key == egui::Key::Delete { ToolKey::Delete } else { ToolKey::Backspace }, Mods::default());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What [`keep_keys`] keeps between passes of the keys' way out of the edit.
@@ -632,5 +890,154 @@ pub(crate) fn keep_keys(app: &mut VectorcraftApp, ctx: &egui::Context, canvas: e
     };
     if back {
         focus::request(ctx, FocusTarget::Id(editor));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn refused_ime_surrounding_deletion_clears_the_mark() {
+        assert_ime_refused(3..4, EditorInput::delete_surrounding(0, 2), false);
+    }
+
+    #[test]
+    fn refused_ime_surrounding_deletion_drops_the_queued_replacement() {
+        assert_ime_refused(3..4, EditorInput::delete_surrounding(0, 2), true);
+    }
+
+    #[test]
+    fn refused_ime_preedit_clears_the_mark() {
+        assert_ime_refused(5..6, EditorInput::preedit("b", None), false);
+    }
+
+    /// The window losing the focus ends the composition even where the tool refuses to type the marked text again.
+    #[test]
+    fn refused_end_of_an_ime_composition_clears_the_mark() {
+        let (mut app, _) = ime_dialog_preview();
+        let view = app.view_info();
+        app.session.set_tool_option("select", &json!({"start": 3, "end": 4}));
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+        // Place the mark over text that flows into the next frame without the preview.
+        editor.app.session.set_tool_option("markedRange", &json!({"start": 5, "end": 6}));
+        assert!(editor.app.session.tool_composing());
+        let shown = editor.app.session.doc().unwrap().doc.clone();
+        editor.apply(EditorInput::EndComposition, view, None, || {});
+        assert!(!editor.app.session.tool_composing());
+        assert!(editor.app.ime_marked.is_none());
+        assert_eq!(editor.app.session.doc().unwrap().doc, shown, "the marked text stays as typed");
+    }
+
+    #[test]
+    fn refused_ime_preedit_drops_the_queued_commit_only_during_composition() {
+        for composing in [true, false] {
+            let (mut app, a) = ime_dialog_preview();
+            let view = app.view_info();
+            let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+            if composing {
+                editor.app.session.set_tool_option("select", &json!({"start": 3, "end": 4}));
+                editor.apply(EditorInput::preedit("a", None), view, None, || panic!("preedit fits in the editing frame"));
+                // Place the mark over text that flows into the next frame without the preview.
+                editor.app.session.set_tool_option("markedRange", &json!({"start": 5, "end": 6}));
+            } else {
+                editor.app.session.set_tool_option("select", &json!({"start": 6, "end": 6}));
+            }
+            assert_eq!(editor.app.session.tool_composing(), composing);
+            let before = editor.app.session.doc().unwrap().doc.story_text(vectorcraft_doc::NodeId(a));
+            let steps = [EditorInput::preedit("B", None), EditorInput::ImeCommit, EditorInput::Text("B".into())];
+            let mut interrupted = false;
+            editor.apply_steps(steps.into_iter().map(EditorStep::Input).collect(), view, None, || interrupted = true);
+            assert!(interrupted);
+            assert!(!editor.app.session.tool_composing());
+            assert!(editor.app.ime_marked.is_none());
+            editor.app.keep_typing().unwrap();
+            let after = editor.app.session.doc().unwrap().doc.story_text(vectorcraft_doc::NodeId(a));
+            let mut expected = before;
+            if !composing {
+                expected.insert(6, 'B');
+            }
+            assert_eq!(after, expected);
+        }
+    }
+
+    /// A commit after a refused surrounding deletion replaces the marked text of a preedit that composes again in the
+    /// same frame.
+    #[test]
+    fn ime_commit_after_a_resumed_composition_replaces_its_mark() {
+        let (mut app, a) = ime_dialog_preview();
+        let view = app.view_info();
+        app.session.set_tool_option("select", &json!({"start": 3, "end": 4}));
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+        let before = editor.app.session.doc().unwrap().doc.story_text(vectorcraft_doc::NodeId(a));
+        let inputs = [EditorInput::delete_surrounding(0, 2), EditorInput::preedit("b", None), EditorInput::ImeCommit, EditorInput::Text("c".into())];
+        editor.apply_steps(inputs.into_iter().map(EditorStep::Input).collect(), view, None, || {});
+        assert!(!editor.app.session.tool_composing(), "the commit ends the composition the second preedit started");
+        editor.app.keep_typing().unwrap();
+        let after = editor.app.session.doc().unwrap().doc.story_text(vectorcraft_doc::NodeId(a));
+        let mut expected = before;
+        expected.insert(4, 'c');
+        assert_eq!(after, expected);
+    }
+
+    fn ime_dialog_preview() -> (VectorcraftApp, u64) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        let view = app.view_info();
+        app.session.select_tool("type", view).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 3, "caret": 3}));
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap().unwrap();
+        (app, a)
+    }
+
+    fn assert_ime_refused(range: std::ops::Range<usize>, refused: EditorInput, queued_commit: bool) {
+        let (mut app, a) = ime_dialog_preview();
+        let view = app.view_info();
+        app.session.set_tool_option("select", &json!({"start": range.start, "end": range.end}));
+        let mut interrupted = false;
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        if matches!(&refused, EditorInput::DeleteSurrounding { .. }) {
+            editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+            assert!(editor.app.session.tool_composing());
+        } else {
+            editor.app.ime_marked = Some("a".into());
+        }
+        assert!(editor.app.ime_marked.is_some());
+        let shown = editor.app.session.doc().unwrap().doc.clone();
+        let mut steps = vec![EditorStep::Input(refused)];
+        if queued_commit {
+            steps.extend([EditorStep::Input(EditorInput::ImeCommit), EditorStep::Input(EditorInput::Text("X".into()))]);
+        }
+        editor.apply_steps(steps, view, None, || interrupted = true);
+        assert!(interrupted);
+        assert_eq!(editor.app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        assert!(editor.app.ime_marked.is_none());
+        assert!(!editor.app.session.tool_composing());
+        assert_eq!(editor.app.session.doc().unwrap().doc, shown);
+
+        if queued_commit {
+            editor.app.session.set_tool_option("select", &json!({"start": range.start, "end": range.end}));
+            let inputs = [
+                EditorInput::preedit("a", None),
+                EditorInput::delete_surrounding(0, 2),
+                EditorInput::Text("Y".into()),
+                EditorInput::ImeCommit,
+                EditorInput::Text("X".into()),
+                EditorInput::Text("Z".into()),
+            ];
+            editor.apply_steps(inputs.into_iter().map(EditorStep::Input).collect(), view, None, || {});
+            editor.app.keep_typing().unwrap();
+            let story = editor.app.session.doc().unwrap().doc.story_text(vectorcraft_doc::NodeId(a));
+            assert!(story.contains("YZ"));
+            assert!(!story.contains('X'));
+        }
     }
 }

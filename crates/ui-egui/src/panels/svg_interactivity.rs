@@ -126,7 +126,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let events = info.events.as_deref().unwrap_or_default();
     let names: Vec<Entry<String>> = SVG_EVENTS.iter().map(|e| Entry::new((*e).to_string(), *e)).collect();
     let mut pick = None;
-    Field::new(caption("Event:")).show(ui, |ui, _| {
+    Field::new(caption(tl_later!("Event:"))).show(ui, |ui, _| {
         let out = Select::new(caption("Event:"), Bind::given(event.to_string()), &names).enabled(info.has).show(ui);
         pick = out.events.committed().cloned();
     });
@@ -136,7 +136,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let script = info.events.as_ref().map(|l| l.iter().find(|(e, _)| e == event).map_or("", |(_, js)| js.as_str()));
     let shown = script.unwrap_or_default();
     let mut typed = None;
-    Field::new(caption("JavaScript:")).show(ui, |ui, _| {
+    Field::new(caption(tl_later!("JavaScript:"))).show(ui, |ui, _| {
         let out = TextField::new(caption("JavaScript:"), Bind::given(shown.to_string()))
             .lines(3)
             .submits()

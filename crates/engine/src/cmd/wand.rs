@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Magic Wand",
             [],
             None,
-            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings; subtract takes one inside a selected group out too, and the rest of that group stays selected → {count}",
+            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings; subtract takes one inside a selected group out too, and the rest of that group stays selected; with add and subtract, the selected paths that do not match keep their picked points and segments → {count}",
             has_doc,
             magic_wand
         ),
@@ -238,12 +238,16 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|i| inside.as_ref().is_none_or(|set| set.contains(i)))
         .filter(|i| st.doc.node(*i).is_some_and(|n| w.matches(&reference, n, mode)))
         .collect();
-    let ids: Vec<NodeId> = match str_param(p, "mode").unwrap_or("set") {
+    let change = str_param(p, "mode").unwrap_or("set");
+    if change == "subtract" {
+        hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
+    }
+    let matching: HashSet<NodeId> = hits.iter().copied().collect();
+    let ids: Vec<NodeId> = match change {
         "add" => added(&st.selection.objects, hits),
         // A hit inside a selected group leaves the rest of it selected.
         "subtract" => {
             let mut selection = st.selection.clone();
-            hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
             open_groups(&st.doc, &mut selection, &hits);
             subtracted(&selection.objects, hits)
         }
@@ -251,7 +255,16 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad("select.magicWand", format!("unknown mode `{other}` (set, add, subtract)"))),
     };
     let n = ids.len();
-    s.select(|_, sel| sel.set(ids))?;
+    // The paths left as they were keep their picked points and segments. A hit is selected as a whole object.
+    let kept: HashSet<NodeId> = ids.iter().copied().filter(|id| !matching.contains(id)).collect();
+    s.select(|_, sel| {
+        let (mut anchors, mut segments) = (std::mem::take(&mut sel.anchors), std::mem::take(&mut sel.segments));
+        let key_anchor = sel.key_anchor.filter(|(id, _)| kept.contains(id));
+        sel.set(ids);
+        anchors.retain(|id, _| kept.contains(id));
+        segments.retain(|id, _| kept.contains(id));
+        (sel.anchors, sel.segments, sel.key_anchor) = (anchors, segments, key_anchor);
+    })?;
     Ok(json!({ "count": n }))
 }
 
@@ -259,232 +272,37 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
-    fn rect(s: &mut Session, x: f64, fill: &str, stroke_w: f64) -> u64 {
-        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
-        s.execute("paint.setFill", &json!({"color": fill})).unwrap();
-        s.execute("stroke.set", &json!({"weight": stroke_w})).unwrap();
-        id
-    }
+    include!("../tests/support/cmd/wand/tests.rs");
 
-    fn selected(s: &Session) -> Vec<u64> {
-        let st = s.doc().unwrap();
-        st.selection.in_paint_order(&st.doc).iter().map(|i| i.0).collect()
-    }
-
+    /// With add and subtract, the selected paths that do not match keep their picked points and segments and the key
+    /// anchor. The matching objects, and every object with set, are selected as whole objects.
     #[test]
-    fn fill_tolerance_stroke_weight_and_modes() {
+    fn add_and_subtract_keep_the_picks_on_the_other_selected_paths() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
-        let a = rect(&mut s, 0.0, "#ffffff", 1.0);
-        let b = rect(&mut s, 20.0, "#fafafa", 4.0);
+        let a = rect(&mut s, 0.0, "#0000ff", 1.0);
+        let b = rect(&mut s, 20.0, "#ff0000", 1.0);
         let c = rect(&mut s, 40.0, "#ff0000", 1.0);
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b]);
-        s.execute("magicWand.set", &json!({"fillTolerance": 0})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a]);
-        s.execute("select.magicWand", &json!({"id": c, "mode": "add"})).unwrap();
-        assert_eq!(selected(&s), [a, c]);
-        // Stroke weight only (fill off): a and c share 1 pt.
-        s.execute("magicWand.set", &json!({"fillColor": false, "strokeWeight": true, "weightTolerance": 0.5})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, c]);
-        s.execute("select.magicWand", &json!({"id": a, "mode": "subtract"})).unwrap();
-        assert!(selected(&s).is_empty());
-        // Settings survive tool switches and reset to Illustrator's defaults.
-        s.select_tool("pen", Default::default()).unwrap();
-        assert_eq!(s.execute("magicWand.options", &json!({})).unwrap()["strokeWeight"], true);
-        assert_eq!(s.execute("magicWand.set", &json!({"reset": true})).unwrap(), json!(WandSettings::default()));
-    }
-
-    /// Alt-click on an object of a selected group: the objects like it leave the selection, and
-    /// the group's other objects stay selected.
-    #[test]
-    fn subtract_takes_objects_out_of_a_selected_group() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
-        let a = rect(&mut s, 0.0, "#ff0000", 1.0);
-        let b = rect(&mut s, 20.0, "#00ff00", 1.0);
-        let c = rect(&mut s, 40.0, "#ff0000", 1.0);
-        let other = rect(&mut s, 60.0, "#0000ff", 1.0);
-        s.execute("select.set", &json!({"ids": [a, b, c]})).unwrap();
-        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-        s.execute("select.set", &json!({"ids": [group, other]})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a, "mode": "subtract"})).unwrap();
-        assert_eq!(selected(&s), [b, other]);
-        // With no object of the group like the one clicked, the group stays selected whole.
-        s.execute("select.set", &json!({"ids": [group, other]})).unwrap();
-        s.execute("select.magicWand", &json!({"id": other, "mode": "subtract"})).unwrap();
-        assert_eq!(selected(&s), [group]);
-    }
-
-    #[test]
-    fn subtracting_a_locked_guide_keeps_its_group_selected() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({})).unwrap();
-        let guide = rect(&mut s, 0.0, "#ff0000", 1.0);
-        let sibling = rect(&mut s, 20.0, "#00ff00", 1.0);
-        s.execute("select.set", &json!({"ids": [guide, sibling]})).unwrap();
-        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let Some(NodeKind::Path { guide: flag, .. }) = doc.node_mut(NodeId(guide)).map(|n| &mut n.kind) else { panic!("a path") };
-        *flag = true;
-        s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
-        for (command, params) in [
-            ("select.anchorsMany", json!({"items": [{"id": guide, "anchors": [[0, 0]]}], "mode": "subtract"})),
-            ("select.magicWand", json!({"id": guide, "mode": "subtract"})),
-        ] {
-            s.execute("select.set", &json!({"ids": [group]})).unwrap();
-            s.execute(command, &params).unwrap();
-            assert_eq!(selected(&s), [group], "{command}");
+        let d = rect(&mut s, 60.0, "#0000ff", 1.0);
+        for (mode, want) in [("add", vec![a, b, c, d]), ("subtract", vec![a, d]), ("set", vec![b, c])] {
+            s.select(|_, sel| {
+                sel.set([a, b, d].map(NodeId));
+                sel.anchors.insert(NodeId(a), [(0, 0), (0, 1)].into());
+                sel.anchors.insert(NodeId(b), [(0, 2)].into());
+                sel.anchors.insert(NodeId(d), [(0, 1), (0, 2)].into());
+                sel.segments.insert(NodeId(d), [(0, 1)].into());
+                sel.key_anchor = Some((NodeId(a), (0, 1)));
+            })
+            .unwrap();
+            s.execute("select.magicWand", &json!({"id": c, "mode": mode})).unwrap();
+            assert_eq!(selected(&s), want, "{mode}");
+            let selection = &s.doc().unwrap().selection;
+            let keeps = mode != "set";
+            let anchors: Vec<u64> = selection.anchors.keys().map(|id| id.0).collect();
+            assert_eq!(anchors, if keeps { vec![a, d] } else { vec![] }, "{mode}: the paths with picked points");
+            assert_eq!(selection.segments.contains_key(&NodeId(d)), keeps, "{mode}: the picked segment");
+            assert_eq!(selection.key_anchor, keeps.then_some((NodeId(a), (0, 1))), "{mode}: the key anchor");
         }
-    }
-
-    #[test]
-    fn opacity_and_blending_mode() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
-        let a = rect(&mut s, 0.0, "#000000", 1.0);
-        let b = rect(&mut s, 20.0, "#000000", 1.0);
-        s.execute("select.set", &json!({"ids": [b]})).unwrap();
-        s.execute("transparency.set", &json!({"opacity": 50, "blend": "Multiply"})).unwrap();
-        s.execute("magicWand.set", &json!({"opacity": true})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a]);
-        s.execute("magicWand.set", &json!({"opacity": false, "blendingMode": true})).unwrap();
-        s.execute("select.magicWand", &json!({"id": b})).unwrap();
-        assert_eq!(selected(&s), [b]);
-    }
-
-    /// A 10 × 10 rectangle at `x` filled and stroked with the given colors (JSON color values).
-    fn painted(s: &mut Session, x: f64, fill: Value, stroke: Value) -> u64 {
-        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
-        s.execute("paint.setFill", &json!({ "color": fill })).unwrap();
-        s.execute("paint.setStroke", &json!({ "color": stroke })).unwrap();
-        id
-    }
-
-    fn cmyk(c: f64, m: f64, y: f64, k: f64) -> Value {
-        json!({"model": "cmyk", "c": c, "m": m, "y": y, "k": k})
-    }
-
-    #[test]
-    fn cmyk_document_compares_fill_and_stroke_colors_in_cmyk() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
-        let white = cmyk(0.0, 0.0, 0.0, 0.0);
-        let a = painted(&mut s, 0.0, cmyk(0.1, 0.0, 0.0, 0.0), white.clone());
-        let b = painted(&mut s, 20.0, cmyk(0.0, 0.0, 0.0, 0.0), white.clone());
-        let c = painted(&mut s, 40.0, cmyk(0.0, 0.1, 0.0, 0.0), white.clone());
-        // a to b is 10 points of cyan; a to c is 10 points of cyan and 10 of magenta (14.1).
-        s.execute("magicWand.set", &json!({"fillTolerance": 10})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b]);
-        s.execute("magicWand.set", &json!({"fillTolerance": 9.9})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a]);
-        s.execute("magicWand.set", &json!({"fillTolerance": 14.2})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b, c]);
-        // Stroke Color alone, the same rule: d's stroke is 5 points of black from a's.
-        let d = painted(&mut s, 60.0, cmyk(1.0, 1.0, 1.0, 1.0), cmyk(0.0, 0.0, 0.0, 0.05));
-        s.execute("magicWand.set", &json!({"fillColor": false, "strokeColor": true, "strokeTolerance": 5})).unwrap();
-        s.execute("select.magicWand", &json!({"id": d})).unwrap();
-        assert_eq!(selected(&s), [a, b, c, d]);
-        s.execute("magicWand.set", &json!({"strokeTolerance": 4.9})).unwrap();
-        s.execute("select.magicWand", &json!({"id": d})).unwrap();
-        assert_eq!(selected(&s), [d]);
-    }
-
-    #[test]
-    fn cmyk_document_compares_gray_as_black_ink() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
-        let none = cmyk(0.0, 0.0, 0.0, 0.0);
-        let a = painted(&mut s, 0.0, json!({"gray": 0.5}), none.clone());
-        let b = painted(&mut s, 20.0, cmyk(0.0, 0.0, 0.0, 0.5), none.clone());
-        let c = painted(&mut s, 40.0, cmyk(0.0, 0.0, 0.0, 0.6), none);
-        s.execute("magicWand.set", &json!({"fillTolerance": 0})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b]);
-        s.execute("magicWand.set", &json!({"fillTolerance": 10})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b, c]);
-    }
-
-    #[test]
-    fn rgb_document_keeps_the_rgb_distance() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
-        let a = rect(&mut s, 0.0, "#000000", 1.0);
-        let b = rect(&mut s, 20.0, "#0a0000", 1.0);
-        s.execute("magicWand.set", &json!({"fillTolerance": 10})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b]);
-        s.execute("magicWand.set", &json!({"fillTolerance": 9.9})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a]);
-        assert_eq!(s.execute("magicWand.set", &json!({"fillTolerance": 255})).unwrap()["fillTolerance"], 255.0);
-    }
-
-    #[test]
-    fn set_rejects_tolerances_out_of_range_and_changes_nothing() {
-        let mut s = Session::new();
-        // With no document the color range is the RGB one.
-        assert!(s.execute("magicWand.set", &json!({"fillTolerance": 256})).is_err());
-        s.execute("magicWand.set", &json!({"fillTolerance": 200})).unwrap();
-        s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
-        s.execute("magicWand.set", &json!({"fillTolerance": 40, "strokeTolerance": 50})).unwrap();
-        let before = s.execute("magicWand.options", &json!({})).unwrap();
-        for bad_value in [
-            json!({"fillTolerance": 101}),
-            json!({"strokeTolerance": 100.5}),
-            json!({"fillTolerance": -1}),
-            json!({"fillTolerance": "40"}),
-            json!({"weightTolerance": 1001}),
-            json!({"opacityTolerance": -0.5}),
-            json!({"fillColor": "yes"}),
-            json!({"fillTolerance": null}),
-            json!({"strokeColor": null}),
-            json!({"reset": "yes", "fillColor": false}),
-            json!({"reset": true, "fillTolerance": 101}),
-            json!({"fillColor": false, "strokeTolerance": 101}),
-        ] {
-            let e = s.execute("magicWand.set", &bad_value).unwrap_err().to_string();
-            assert!(e.contains("magicWand.set"), "{bad_value}: {e}");
-            assert_eq!(s.execute("magicWand.options", &json!({})).unwrap(), before, "{bad_value} changed the settings");
-        }
-        assert!(s.execute("magicWand.set", &json!({"fillTolerance": 101})).unwrap_err().to_string().contains("from 0 to 100"));
-        assert_eq!(s.execute("magicWand.set", &json!({"fillTolerance": 100})).unwrap()["fillTolerance"], 100.0);
-        // An omitted value keeps its setting.
-        assert_eq!(s.execute("magicWand.set", &json!({"strokeColor": true})).unwrap()["strokeTolerance"], 50.0);
-    }
-
-    #[test]
-    fn a_larger_rgb_tolerance_applies_as_100_in_a_cmyk_document_and_comes_back() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
-        s.execute("magicWand.set", &json!({"fillTolerance": 200, "strokeTolerance": 60})).unwrap();
-        s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
-        let o = s.execute("magicWand.options", &json!({})).unwrap();
-        assert_eq!((o["fillTolerance"].as_f64(), o["strokeTolerance"].as_f64()), (Some(100.0), Some(60.0)));
-        // Setting another field does not overwrite the stored fill tolerance.
-        assert_eq!(s.execute("magicWand.set", &json!({"opacity": true})).unwrap()["fillTolerance"], 100.0);
-        // 100 applies: two colors 100 points apart in one channel match, 100 apart in two do not.
-        let none = cmyk(0.0, 0.0, 0.0, 0.0);
-        let a = painted(&mut s, 0.0, cmyk(0.0, 0.0, 0.0, 0.0), none.clone());
-        let b = painted(&mut s, 20.0, cmyk(1.0, 0.0, 0.0, 0.0), none.clone());
-        let c = painted(&mut s, 40.0, cmyk(1.0, 1.0, 0.0, 0.0), none);
-        s.execute("magicWand.set", &json!({"opacity": false})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b]);
-        assert!(!selected(&s).contains(&c));
-        s.execute("document.activate", &json!({"index": 0})).unwrap();
-        assert_eq!(s.execute("magicWand.options", &json!({})).unwrap()["fillTolerance"], 200.0);
-        // Reset gives 32 in either mode.
-        s.execute("document.activate", &json!({"index": 1})).unwrap();
-        let o = s.execute("magicWand.set", &json!({"reset": true})).unwrap();
-        assert_eq!((o["fillTolerance"].as_f64(), o["strokeTolerance"].as_f64()), (Some(32.0), Some(32.0)));
     }
 
     /// [`paintable`] with the compound paths kept in a list and searched for each object's parent.
@@ -731,20 +549,5 @@ mod tests {
                 },
             );
         }
-    }
-
-    #[test]
-    fn isolation_mode_limits_the_wand_to_the_isolated_group() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
-        let a = rect(&mut s, 0.0, "#ff0000", 1.0);
-        let b = rect(&mut s, 20.0, "#ff0000", 1.0);
-        let outside = rect(&mut s, 40.0, "#ff0000", 1.0);
-        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-        let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-        s.execute("object.isolate", &json!({"id": g})).unwrap();
-        s.execute("select.magicWand", &json!({"id": a})).unwrap();
-        assert_eq!(selected(&s), [a, b]);
-        assert!(!selected(&s).contains(&outside));
     }
 }

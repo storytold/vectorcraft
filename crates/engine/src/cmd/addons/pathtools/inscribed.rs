@@ -82,7 +82,7 @@ fn inscribed_circle(s: &mut Session, _p: &Value) -> Result<Value> {
         for c in &circles {
             // Smaller by the curves' bulge, so the drawn circle stays inside where it touches.
             let (r, at) = (c.radius / (1.0 + CIRCLE_BULGE), c.center);
-            let live = LiveShape::Ellipse { w: 2.0 * r, h: 2.0 * r, pie: (0.0, 360.0), xf: Affine::translate((at.x - r, at.y - r)) };
+            let live = LiveShape::Ellipse { w: 2.0 * r, h: 2.0 * r, pie: (0.0, 360.0), xf: Affine::translate((at.x - r, at.y - r)), anchors: 4 };
             let kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
             let mut n = Node::new(d.alloc_id(), kind);
             look.apply(d, &mut n);

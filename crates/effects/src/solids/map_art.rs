@@ -13,6 +13,7 @@
 //! has one surface, its swept side (in a group, the side of the member with the longest profile).
 //! A map whose number is past the object's surfaces draws nothing.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use vectorcraft_three_d::{Extrude, FaceMap, Facet, MapCell, PlanarFace, SolidSurface, SurfaceKind, View};
 
 use super::{
-    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_SEAM, SURFACE_TOLERANCE, Unrolled, counterclockwise, map_path, pieces_of,
+    MAX_ELEMENTS, MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, NotMapped, SURFACE_SEAM, SURFACE_TOLERANCE, SymbolArt, Unrolled, counterclockwise, map_path,
     straight_pieces, takes_seam, triangle_map,
 };
 
@@ -207,7 +208,7 @@ pub(crate) struct SolidLayout {
     pub(crate) ends: Option<(Rect, Extrude, View)>,
 }
 
-/// What the mapped art of one object has drawn so far, against the limits its maps share.
+/// The drawing work of the mapped art of one object, against the limits its maps share.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MapBudget {
     elements: usize,
@@ -220,7 +221,8 @@ pub(crate) struct MapBudget {
 
 /// The maps of one 3D effect, with the document whose symbols they place.
 pub(crate) struct MapArt<'a> {
-    doc: &'a Document,
+    /// Reads survive drawing budget rollbacks.
+    symbols: RefCell<SymbolArt<'a>>,
     maps: Vec<SurfaceMap>,
     /// Shade Artwork: the mapped art takes the shading of its surface.
     pub(crate) shade: bool,
@@ -234,7 +236,12 @@ impl<'a> MapArt<'a> {
     pub(crate) fn of(doc: Option<&'a Document>, id: &str, p: &Value) -> Option<Self> {
         let maps = surface_maps(p);
         let flag = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
-        (takes_map_art(id) && !maps.is_empty()).then_some(Self { doc: doc?, maps, shade: flag(MAP_SHADE), invisible: flag(MAP_INVISIBLE) })
+        (takes_map_art(id) && !maps.is_empty()).then_some(Self {
+            symbols: RefCell::new(SymbolArt::new(Some(doc?))),
+            maps,
+            shade: flag(MAP_SHADE),
+            invisible: flag(MAP_INVISIBLE),
+        })
     }
 
     fn map_of(&self, index: usize) -> Option<&SurfaceMap> {
@@ -244,10 +251,10 @@ impl<'a> MapArt<'a> {
     /// The mapped art that falls on each of `facets`, one solid's facets in drawing order, for an
     /// object with id `id`: for each facet, the nodes to draw right after it. Only facets turned
     /// toward the viewer carry art. `shade` gives a color as its facet shades it, for Shade
-    /// Artwork. A map whose symbol the document does not have, or whose art is past the limits of
-    /// a graphic's art, draws nothing. `None` when the art is past the limits the maps of one
-    /// object share, or the copies of its paints take `copies` past the object's allowance: the
-    /// solid then draws without mapped art.
+    /// Artwork. A map whose symbol is missing or fails to read draws nothing. The maps share
+    /// a work limit for reading symbols. `None` when the art is past the drawing limits the maps
+    /// of one object share, or the copies of its paints take `copies` past the object's allowance:
+    /// the solid then draws without mapped art.
     pub(crate) fn parts(
         &self,
         id: NodeId,
@@ -286,7 +293,7 @@ impl<'a> MapArt<'a> {
 
     /// The art of map `m` on planar end `end` of a solid, drawn on its facet `f` through `map`,
     /// for an end whose bounds have center `center`: one clipping group, as a graphic on a cap is
-    /// drawn. `None` past the limits.
+    /// drawn. Empty for a missing symbol or one that fails to read. `None` past the drawing limits.
     #[allow(clippy::too_many_arguments)]
     fn end_art(
         &self,
@@ -299,8 +306,7 @@ impl<'a> MapArt<'a> {
         budget: &mut MapBudget,
         copies: &mut usize,
     ) -> Option<Vec<Arc<Node>>> {
-        let Some(symbol) = self.doc.symbols.iter().find(|s| s.name == m.symbol) else { return Some(vec![]) };
-        let Ok(pieces) = pieces_of(self.doc, symbol) else { return Some(vec![]) };
+        let Some(Ok(pieces)) = self.symbols.borrow_mut().pieces(&m.symbol) else { return Some(vec![]) };
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { return Some(vec![]) };
         let place = m.placement(bounds, center, end == PlanarFace::Back);
         let affine = map.local_affine(center).filter(|_| map.is_affine());
@@ -314,7 +320,7 @@ impl<'a> MapArt<'a> {
         let Some(local) = local else { return Some(vec![]) };
         let gradient_map = local * place;
         let mut children = vec![];
-        for piece in pieces {
+        for piece in pieces.iter() {
             let placed = piece.path.transformed(place);
             let least: usize = placed.subpaths.iter().map(|s| s.anchors.len()).sum();
             let before = budget.elements;
@@ -353,7 +359,7 @@ impl<'a> MapArt<'a> {
             if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
                 return None;
             }
-            children.push(Arc::new(piece_node(id, piece.paint, (piece.opacity, piece.blend), (mapped, rule), gradient_map, recolor, None)));
+            children.push(Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (mapped, rule), gradient_map, recolor, None)));
         }
         if children.is_empty() {
             return Some(vec![]);
@@ -369,16 +375,14 @@ impl<'a> MapArt<'a> {
     }
 
     /// The areas of map `m`'s symbol placed on `surface` laid out flat, cut into straight pieces.
-    /// Empty for a symbol the document does not have or whose art is past the limits of a
-    /// graphic's art. `None` when the pieces of the object's maps take more than
-    /// [`MAX_ELEMENTS`] points together.
+    /// Empty for a missing symbol or one that fails to read. `None` when the pieces of the object's
+    /// maps take more than [`MAX_ELEMENTS`] points together.
     fn unrolled(&self, m: &SurfaceMap, surface: &SolidSurface, budget: &mut MapBudget) -> Option<Vec<Unrolled>> {
-        let Some(symbol) = self.doc.symbols.iter().find(|s| s.name == m.symbol) else { return Some(vec![]) };
-        let Ok(art) = pieces_of(self.doc, symbol) else { return Some(vec![]) };
+        let Some(Ok(art)) = self.symbols.borrow_mut().pieces(&m.symbol) else { return Some(vec![]) };
         let Some(bounds) = art.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { return Some(vec![]) };
         let place = m.placement(bounds, flat_center(surface), false);
         let mut pieces = vec![];
-        for piece in art {
+        for piece in art.iter() {
             let placed = place * piece.path.to_bezpath();
             let mut polygons = straight_pieces(&placed, &mut budget.input)?;
             polygons.retain(|p| p.len() >= 3 && p.iter().all(|q| q.is_finite()));
@@ -389,13 +393,140 @@ impl<'a> MapArt<'a> {
                 boxes,
                 bounds,
                 rule: piece.rule,
-                paint: piece.paint,
+                paint: piece.paint.clone(),
                 opacity: piece.opacity,
                 blend: piece.blend,
                 place,
             });
         }
         Some(pieces)
+    }
+}
+
+/// The map on one numbered surface of a 3D (Classic) object's mesh ([`super::MeshGraphics::map`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshMap {
+    /// The maps of the whole effect whose symbols read. Every surface of one effect carries the same
+    /// list, so an export reads that effect's symbols with one reader, within one work limit.
+    pub maps: Arc<Vec<SurfaceMap>>,
+    /// The number of the surface, from 1.
+    pub surface: usize,
+}
+
+impl MeshMap {
+    /// The map of the surface.
+    pub fn placed(&self) -> Option<&SurfaceMap> {
+        self.maps.iter().find(|m| m.surface == self.surface)
+    }
+}
+
+/// The document whose symbols Map Art places on the meshes of an export, and whether some of that art
+/// was left out past the drawing limits ([`MeshMaps::within`]).
+pub(crate) struct MapSource<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) left_out: Cell<bool>,
+}
+
+impl<'a> MapSource<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, left_out: Cell::new(false) }
+    }
+}
+
+/// The maps of one 3D effect as its meshes carry them.
+pub(crate) struct MeshMaps {
+    maps: Arc<Vec<SurfaceMap>>,
+    /// The art of the symbol of each of `maps`, with its bounds.
+    art: Vec<(Arc<Vec<super::Piece>>, Rect)>,
+    /// Invisible Geometry: only the surfaces with a map are meshes, without their own paint.
+    pub(crate) bare: bool,
+}
+
+impl MeshMaps {
+    /// The maps of 3D effect `id` with parameters `p` whose symbols, in `doc`, read within the work
+    /// limit they share. `None` where the canvas draws the faces alone: without a document, for an
+    /// effect without maps, on the Wireframe surface, and, without Invisible Geometry, when no
+    /// symbol reads. A symbol without fills or strokes maps nothing.
+    pub(crate) fn of(doc: Option<&Document>, id: &str, p: &Value) -> Option<Self> {
+        let art = MapArt::of(doc, id, p)?;
+        if crate::solids::classic_shading(p).surface == vectorcraft_three_d::ClassicSurface::Wireframe {
+            return None;
+        }
+        let (mut symbols, mut maps, mut drawn) = (art.symbols.into_inner(), vec![], vec![]);
+        for m in art.maps {
+            let Some(Ok(pieces)) = symbols.pieces(&m.symbol) else { continue };
+            let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
+            maps.push(m);
+            drawn.push((pieces, bounds));
+        }
+        (art.invisible || !maps.is_empty()).then(|| Self { maps: Arc::new(maps), art: drawn, bare: art.invisible })
+    }
+
+    /// Does the mapped art fit the limits it is drawn within on the canvas? The art on the caps draws
+    /// at most [`MAX_ELEMENTS`] path elements together. That on the walls, the bevels or Revolve's
+    /// side takes at most as many points together, cut into straight pieces and within reach. The art
+    /// of each map is also at most as many path elements, the most one picture draws.
+    /// `surface` gives, by its number, the kind of a surface and its center laid out flat
+    /// ([`flat_center`]), and `None` past the object's surfaces, where a map draws nothing. Every
+    /// mapped surface counts, whichever way it faces, since the mesh holds them all.
+    pub(crate) fn fits(&self, surface: impl Fn(usize) -> Option<(SurfaceKind, Point)>) -> bool {
+        let (mut elements, mut points) = (0usize, 0usize);
+        self.maps.iter().zip(&self.art).all(|(m, (pieces, bounds))| {
+            let Some((kind, center)) = surface(m.surface) else { return true };
+            let drawn: usize = pieces.iter().map(|p| super::drawn_elements(&p.path, 1)).sum();
+            if matches!(kind, SurfaceKind::End(_)) {
+                elements = elements.saturating_add(drawn);
+                return elements <= MAX_ELEMENTS;
+            }
+            // The picture of the surface draws the art's paths whole ([`super::mesh_graphics_art`]).
+            if drawn > MAX_ELEMENTS {
+                return false;
+            }
+            let place = m.placement(*bounds, center, false);
+            pieces.iter().all(|piece| straight_pieces(&(place * piece.path.to_bezpath()), &mut points).is_some()) && points <= MAX_ELEMENTS
+        })
+    }
+
+    /// The maps to put on the meshes: these when their art [`fits`](Self::fits) the surfaces that
+    /// `surface` gives. Past the limits `source` notes that art was left out, and the faces are meshes
+    /// without it (`None`); with Invisible Geometry, which hides the faces, no surface is a mesh.
+    pub(crate) fn within(self, source: &MapSource, surface: impl Fn(usize) -> Option<(SurfaceKind, Point)>) -> Option<Self> {
+        if self.fits(surface) {
+            return Some(self);
+        }
+        source.left_out.set(true);
+        self.bare.then(|| Self { maps: Arc::default(), art: vec![], bare: true })
+    }
+
+    /// The map on the surface at `index`, counted from 0 through the object's surfaces.
+    pub(crate) fn on(&self, index: usize) -> Option<MeshMap> {
+        let map = MeshMap { maps: self.maps.clone(), surface: index + 1 };
+        map.placed().is_some().then_some(map)
+    }
+
+    /// The mesh of the surface that carries `map`, painted `color`. As on the canvas, the opacity of
+    /// the fill or stroke applies to the face and its mapped art together, so it is the object's
+    /// ([`super::MeshGraphics::object`]), with that of a gradient averaged into `color`. With
+    /// Invisible Geometry the face itself has no opacity, and a surface that the art's filled area does
+    /// not overlap (it lies past the surface or in a hole of it, or draws nothing) gives `None`.
+    pub(crate) fn mesh(
+        &self,
+        (mesh, art): (vectorcraft_three_d::Mesh, Vec<Point>),
+        map: MeshMap,
+        (face, center, unrolled): (PlanarFace, Point, bool),
+        color: [f32; 4],
+    ) -> Option<crate::SolidMesh> {
+        if self.bare {
+            let (m, (pieces, bounds)) = self.maps.iter().zip(&self.art).find(|(m, _)| m.surface == map.surface)?;
+            let place = m.placement(*bounds, center, face == PlanarFace::Back);
+            let placed = pieces.iter().filter(|piece| piece.draws).map(|piece| (piece.path.transformed(place), piece.rule));
+            if !crate::solids::reach::paths_reach(placed, &art, &mesh.triangles, &mut 0) {
+                return None;
+            }
+        }
+        let [r, g, b, alpha] = color;
+        let graphics = super::MeshGraphics { face, graphics: vec![], map: Some(map), center, unrolled, art, opacity: 1.0, object: alpha };
+        Some(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(mesh, [r, g, b, if self.bare { 0.0 } else { alpha }]) })
     }
 }
 

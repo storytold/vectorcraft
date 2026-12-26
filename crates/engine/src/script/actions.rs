@@ -283,6 +283,8 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
             break;
         }
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
+        super::dom::flush(h)?;
+        super::dom::settle_text_selection(h)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
         // A document whose active artboard the script chose, or whose artboards the script added or

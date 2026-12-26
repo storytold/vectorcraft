@@ -75,6 +75,36 @@ fn cancelling_output_choices_preserves_custom_ppi_and_the_diagnostic_report() {
     assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
 }
 
+#[test]
+fn print_scope_toggle_rechecks_the_saved_ignore_artboards_mode() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
+    app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 40, "height": 40 })).unwrap();
+    let outside = app.run("text.create", json!({ "x": 510, "y": 30, "text": "Label", "font": "Preflight UI Outside 918" })).unwrap()["id"].clone();
+    app.run("print.setup", json!({ "settings": { "artboards": "ignore" } })).unwrap();
+    app.ui.preflight_panel.options.output = 1;
+    app.ui.preflight_panel.options.active_only = true;
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, show);
+    let outside_found = |app: &VectorcraftApp| {
+        app.ui.preflight_panel.cache.report["findings"].as_array().unwrap().iter().any(|f| f["code"] == "missingFont" && f["ids"] == json!([outside]))
+    };
+    panel.frame();
+    assert!(!outside_found(&panel.app()));
+    panel.click("Use Print Artboard Settings");
+    panel.frame();
+    assert!(panel.app().ui.preflight_panel.options.saved_print_scope);
+    assert!(panel.app().ui.preflight_panel.cache.report["artboards"].is_null());
+    assert!(outside_found(&panel.app()));
+    panel.click("Use Print Artboard Settings");
+    panel.frame();
+    assert!(!panel.app().ui.preflight_panel.options.saved_print_scope);
+    assert!(panel.app().ui.preflight_panel.options.active_only, "the previously selected scope is retained");
+    assert_eq!(panel.app().ui.preflight_panel.cache.report["artboards"], json!([0]));
+    assert!(!outside_found(&panel.app()));
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+}
+
 /// The accessible name of the row of the first finding with `code`, as the list words it.
 fn row(app: &mut VectorcraftApp, code: &str) -> String {
     let report = app.session.execute("document.preflight", &json!({})).unwrap();

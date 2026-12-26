@@ -4,7 +4,7 @@
 //! a simple font without one whose `Encoding` is `WinAnsiEncoding`, from that encoding (ISO 32000-1
 //! §9.6.2, §9.6.6, §9.7.4.3, §9.10.3, Annex D.2).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -55,9 +55,18 @@ pub type FontWidths = BTreeMap<char, f32>;
 #[derive(Clone, Debug, Default)]
 pub struct PageWidths {
     fonts: Arc<HashMap<String, Arc<FontWidths>>>,
+    /// The PostScript names of the fonts whose programs the file carries (embeds).
+    embedded: Arc<BTreeSet<String>>,
 }
 
 impl PageWidths {
+    /// The PostScript names (without a subset prefix) of fonts named in the pages' resource
+    /// dictionaries whose programs the file carries: a `FontFile`, `FontFile2` or `FontFile3` stream
+    /// in the font's descriptor, or in its descendant's for a composite font (ISO 32000-1 §9.8.1, §9.9).
+    pub fn embedded(&self) -> impl Iterator<Item = &str> {
+        self.embedded.iter().map(String::as_str)
+    }
+
     /// Each character the pages set in the font of PostScript name `name` (exactly, without a
     /// subset prefix) and its width (at most 4096 characters): `None` when the pages set none in
     /// that font, or its subsets give a character two widths.
@@ -83,6 +92,8 @@ type CidWidths = Rc<[(u32, f32)]>;
 struct Walk {
     /// Each font's characters and widths; `None` when two subsets disagree.
     fonts: HashMap<String, Option<FontWidths>>,
+    /// The fonts whose programs the file carries ([`PageWidths::embedded`]).
+    embedded: BTreeSet<String>,
     /// The narrowest and widest width given each character of each font so far.
     bounds: HashMap<String, BTreeMap<char, (f32, f32)>>,
     /// The font dictionaries, form XObjects and resource dictionaries already looked at.
@@ -199,7 +210,22 @@ impl Walk {
 pub(crate) fn page_widths<'a>(pages: impl IntoIterator<Item = &'a Resources<'a>>) -> PageWidths {
     let walk = walk(pages);
     let fonts = walk.fonts.into_iter().filter_map(|(name, w)| Some((name, Arc::new(w.filter(|w| !w.is_empty())?)))).collect();
-    PageWidths { fonts: Arc::new(fonts) }
+    PageWidths { fonts: Arc::new(fonts), embedded: Arc::new(walk.embedded) }
+}
+
+/// The PostScript name of font `f` (without a subset prefix) when the file carries its program:
+/// its descriptor, or its descendant's for a composite font, holds a font file stream.
+fn embedded_name(f: &Dict<'_>) -> Option<String> {
+    let composite = f.get::<Name<'_>>(b"Subtype").is_some_and(|s| s.as_ref() == b"Type0");
+    let descriptor = if composite {
+        f.get::<Array<'_>>(b"DescendantFonts").and_then(|a| a.iter::<Dict<'_>>().next())?.get::<Dict<'_>>(b"FontDescriptor")?
+    } else {
+        f.get::<Dict<'_>>(b"FontDescriptor")?
+    };
+    if ![&b"FontFile"[..], b"FontFile2", b"FontFile3"].iter().any(|key| descriptor.get::<Stream<'_>>(key).is_some()) {
+        return None;
+    }
+    Some(without_subset_tag(&font_name(f)?).to_string())
 }
 
 /// Read the fonts of `pages` and of the forms they draw. Each resource dictionary is walked once,
@@ -215,9 +241,13 @@ fn walk<'a>(pages: impl IntoIterator<Item = &'a Resources<'a>>) -> Walk {
                     break;
                 }
                 let Some(f) = res.fonts.get::<Dict<'_>>(key.as_ref()) else { continue };
-                if w.seen_fonts.insert(dict_key(&f))
-                    && let Some((name, widths)) = font_widths(&f, &mut w)
-                {
+                if !w.seen_fonts.insert(dict_key(&f)) {
+                    continue;
+                }
+                if let Some(name) = embedded_name(&f) {
+                    w.embedded.insert(name);
+                }
+                if let Some((name, widths)) = font_widths(&f, &mut w) {
                     w.add(name, widths);
                 }
             }
@@ -443,6 +473,41 @@ mod tests {
         for none in ["ABCDEF+Sample-Regular", "Roman-Mac", "Drawn", "Clash", "Missing"] {
             assert_eq!(got(none), None, "{none}");
         }
+    }
+
+    /// The fonts whose programs the file carries are listed by PostScript name, a subset's prefix
+    /// aside: a simple font's descriptor and a composite font's descendant's hold the font file
+    /// stream. A font whose descriptor lacks a font file stream is omitted.
+    #[test]
+    fn the_pages_list_the_fonts_whose_programs_the_file_carries() {
+        let extra = first_extra(1);
+        let program = format!("{extra} 0 R");
+        let descriptor = |file: &str| format!("<< /Type /FontDescriptor /FontName /X /Flags 32 {file} >>");
+        let fonts = [
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Carried-Regular /Encoding /WinAnsiEncoding /FirstChar 65 /Widths [500] /FontDescriptor {} >>",
+                descriptor(&format!("/FontFile2 {program}"))
+            ),
+            format!(
+                "<< /Type /Font /Subtype /Type0 /BaseFont /GHIJKL+Wide-Bold-Identity-H /Encoding /Identity-H \
+                 /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /GHIJKL+Wide-Bold /W [1 [500]] /FontDescriptor {} >>] >>",
+                descriptor(&format!("/FontFile3 {program}"))
+            ),
+            simple("Type1", "Helvetica", "WinAnsiEncoding", 65, "500"),
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Described-Only /Encoding /WinAnsiEncoding /FirstChar 65 /Widths [500] /FontDescriptor {} >>",
+                descriptor("")
+            ),
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /Numeric-FontFile /Encoding /WinAnsiEncoding /FirstChar 65 /Widths [500] /FontDescriptor {} >>",
+                descriptor("/FontFile2 123")
+            ),
+        ];
+        let list: Vec<String> = fonts.iter().enumerate().map(|(i, f)| format!("/F{i} {f}")).collect();
+        let page = PdfPage { resources: format!("/Font << {} >>", list.join(" ")), ..PdfPage::new(100.0, 100.0, "") };
+        let file = pdf_with(&[page], &["<< /Length 4 >>\nstream\nfont\nendstream"], None);
+        let widths = crate::open_pdf(&file, None).unwrap().page_widths();
+        assert_eq!(widths.embedded().collect::<Vec<_>>(), ["Carried-Regular", "Wide-Bold"]);
     }
 
     /// [`super::walk`] of the pages of `file`.

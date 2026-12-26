@@ -1,7 +1,7 @@
 //! What live-effect plug-ins show besides their geometry ([`plugin_overlays`]): the overlays of the
 //! effects drawing runs, in the order it runs them, from the plug-ins' cache only, and never in
 //! what the renderer draws; and the objects drawing draws with their plug-ins
-//! ([`plugin_effect_objects`]).
+//! ([`PluginEffectObjects`]).
 
 use craft_geom::{Affine, PathData, Point, SubPath};
 use serde_json::json;
@@ -10,7 +10,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
 use vectorcraft_plugins::wat as tpl;
 
-use super::plugin_effect_objects;
+use super::{Arc, PluginEffectObjects};
 use crate::{RenderOptions, Renderer};
 
 /// What `n` shows ([`super::plugin_overlays`]), looked for afresh.
@@ -151,9 +151,122 @@ fn the_objects_drawn_with_their_plug_ins() {
         *template = true;
     }
     d.node_mut(layers[3]).unwrap().visible = false;
-    let objects = |opts: RenderOptions| plugin_effect_objects(&d, &opts).iter().map(|n| n.id).collect::<Vec<_>>();
+    let d = Arc::new(d);
+    let default = PluginEffectObjects::of_frame(None, &d, &RenderOptions::default());
+    // Found afresh, and from what another view of the document found.
+    let objects = |opts: RenderOptions| {
+        let found = ids(&PluginEffectObjects::of_frame(None, &d, &opts));
+        assert_eq!(ids(&PluginEffectObjects::of_frame(Some(&default), &d, &opts)), found);
+        found
+    };
     assert_eq!(objects(RenderOptions::default()), [a, in_group, c], "in stacking order");
     assert_eq!(objects(RenderOptions { hide_templates: true, ..Default::default() }), [a, in_group], "Hide Template");
     assert_eq!(objects(RenderOptions { outline: true, ..Default::default() }), [c], "Outline view");
     assert_eq!(objects(RenderOptions { skip_templates: true, ..Default::default() }), [a, in_group, b], "an export");
+}
+
+/// The ids of the objects `o` found, in stacking order.
+fn ids(o: &PluginEffectObjects) -> Vec<NodeId> {
+    o.objects().iter().map(|n| n.id).collect()
+}
+
+/// After each edit, what the last document found and the objects that changed give what looking at
+/// every object gives. Each edit looks at the objects it changed and what holds them only.
+#[test]
+fn an_edit_looks_at_what_it_changed_only() {
+    let mut d = Document::new(100.0, 100.0);
+    let (bottom, top) = (d.layers[0].id, d.add_layer(Some("Top")));
+    let new = |d: &mut Document, plugin: bool| {
+        let mut n = square();
+        n.id = d.alloc_id();
+        n.appearance.effects = if plugin { vec![plugin_effect("test.render.changed")] } else { vec![] };
+        n
+    };
+    // Every tenth of the bottom layer's 100 squares has the effect, and one in a group of 10.
+    let mut squares = Vec::new();
+    for i in 0..100 {
+        let n = new(&mut d, i % 10 == 0);
+        squares.push(d.insert(Some(bottom), usize::MAX, n).unwrap());
+    }
+    let members: Vec<Arc<Node>> = (0..10).map(|i| Arc::new(new(&mut d, i == 5))).collect();
+    let (group, member) = (d.alloc_id(), members[5].id);
+    d.insert(Some(bottom), usize::MAX, Node::group(group, members)).unwrap();
+    let other = new(&mut d, false);
+    d.insert(Some(top), 0, other).unwrap();
+
+    let opts = RenderOptions { dim_templates: true, ..Default::default() };
+    let first = Arc::new(d.clone());
+    let mut last = PluginEffectObjects::of_frame(None, &first, &opts);
+    assert_eq!((last.visited(), last.objects().len()), (114, 11), "every object of a first document");
+    // → how many objects the edit that made `d` had looked at, and how many are drawn with a plug-in.
+    let mut after = |d: &Document, what: &str| {
+        let d = Arc::new(d.clone());
+        let afresh = PluginEffectObjects::of_frame(None, &d, &opts);
+        last = PluginEffectObjects::of_frame(Some(&last), &d, &opts);
+        let (kept, all) = (last.objects(), afresh.objects());
+        assert_eq!(ids(&last), ids(&afresh), "{what}");
+        assert!(kept.iter().zip(&all).all(|(a, b)| Arc::ptr_eq(a, b)), "{what}: the document's own objects");
+        (last.visited(), kept.len())
+    };
+    assert_eq!(after(&d, "no edit"), (0, 11));
+    d.node_mut(squares[3]).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+    assert_eq!(after(&d, "an object without the effect moves"), (2, 11), "it and its layer");
+    d.node_mut(member).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+    assert_eq!(after(&d, "a group's member moves"), (3, 11), "it, its group and its layer");
+    d.node_mut(squares[4]).unwrap().appearance.effects = vec![plugin_effect("test.render.changed")];
+    assert_eq!(after(&d, "the effect is applied"), (2, 12));
+    d.node_mut(squares[10]).unwrap().appearance.effects[0].visible = false;
+    assert_eq!(after(&d, "the effect is hidden"), (2, 11));
+    let added = new(&mut d, true);
+    d.insert(Some(bottom), 0, added).unwrap();
+    assert_eq!(after(&d, "an object is added at the bottom"), (2, 12), "the others moved up one place");
+    d.remove(squares[20]).unwrap();
+    assert_eq!(after(&d, "an object is deleted"), (1, 11), "its layer");
+    // Group two squares, one with the effect: the same objects, in another place.
+    let grouped = [squares[30], squares[31]].map(|id| d.remove(id).unwrap()).to_vec();
+    let new_group = d.alloc_id();
+    d.insert(Some(bottom), usize::MAX, Node::group(new_group, grouped)).unwrap();
+    assert_eq!(after(&d, "two objects are grouped"), (4, 11), "they, their group and its layer");
+    // A layer that draws in outline, then in Preview again: everything in it is looked at.
+    let preview = |d: &mut Document, on: bool| {
+        if let NodeKind::Layer { preview, .. } = &mut d.node_mut(bottom).unwrap().kind {
+            *preview = on;
+        }
+    };
+    preview(&mut d, false);
+    assert_eq!(after(&d, "the layer's Preview goes off").1, 0);
+    preview(&mut d, true);
+    assert_eq!(after(&d, "the layer's Preview comes back").1, 11);
+    d.node_mut(bottom).unwrap().visible = false;
+    assert_eq!(after(&d, "the layer is hidden"), (1, 0));
+    d.node_mut(bottom).unwrap().visible = true;
+    assert_eq!(after(&d, "the layer is shown").1, 11);
+    // Undo: the document from before the edits, whose objects are the ones it had.
+    assert_eq!(after(&first, "the edits are undone").1, 11);
+}
+
+/// The instance a symbol is being edited from is left out of the frame, so entering symbol editing
+/// from an object looks at every object again.
+#[test]
+fn the_instance_a_symbol_is_edited_from_is_left_out() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let mut n = square();
+    n.id = d.alloc_id();
+    n.appearance.effects = vec![plugin_effect("test.render.instance")];
+    let id = d.insert(Some(layer), 0, n).unwrap();
+    let opts = RenderOptions { isolated: Some(layer), ..Default::default() };
+    let before = PluginEffectObjects::of_frame(None, &Arc::new(d.clone()), &opts);
+    assert_eq!(ids(&before), [id]);
+    d.symbol_edit = Some(vectorcraft_doc::SymbolEdit {
+        symbol: "S".into(),
+        layer,
+        instance: Some(id),
+        xf: Affine::IDENTITY,
+        group: false,
+        changed: false,
+        back_isolation: None,
+        back_layer: None,
+    });
+    assert!(ids(&PluginEffectObjects::of_frame(Some(&before), &Arc::new(d), &opts)).is_empty());
 }

@@ -100,7 +100,13 @@ pub(crate) fn build(lang: Lang, english_names: bool, listed: &menus::Listed) -> 
             // A saved proof setup keeps its file's name.
             let own_name = item.command == crate::dialogs::proof_setup::LOAD;
             let path = item.path.iter().map(|s| crate::i18n::tr(lang, s));
-            let name = if own_name { item.label.as_str() } else { crate::i18n::tr(lang, &item.label) };
+            // The item is named by its command or effect id first, as its menu names it.
+            let effect = menus::effect_item_label(&item.command, &item.params, lang);
+            let name = match &effect {
+                Some(label) => label.as_str(),
+                None if own_name => item.label.as_str(),
+                None => crate::i18n::tr_id(lang, &item.command, &item.label),
+            };
             let shown = path.chain(std::iter::once(name)).collect::<Vec<_>>().join(" › ");
             let haystack = format!("{}\n{}\n{}", english.to_lowercase(), shown.to_lowercase(), item.command.to_lowercase());
             Row { command: item.command, params: item.params, shown, haystack }
@@ -113,10 +119,10 @@ pub(crate) fn build(lang: Lang, english_names: bool, listed: &menus::Listed) -> 
 /// menus list ([`menus::Listed`]).
 pub(crate) type RowsKey = (&'static str, u64, bool, u64, bool, u64, u64);
 
-/// The rows that every word of `find` matches, in menu order.
-fn matches<'a>(rows: &'a [Row], find: &str) -> impl Iterator<Item = &'a Row> {
+/// The indices of rows that every word of `find` matches, in menu order.
+fn matches<'a>(rows: &'a [Row], find: &str) -> impl Iterator<Item = usize> + 'a {
     let words: Vec<String> = find.to_lowercase().split_whitespace().map(str::to_string).collect();
-    rows.iter().filter(move |r| words.iter().all(|w| r.haystack.contains(w.as_str())))
+    rows.iter().enumerate().filter_map(move |(at, row)| words.iter().all(|word| row.haystack.contains(word.as_str())).then_some(at))
 }
 
 /// Picks `row`.
@@ -128,7 +134,7 @@ fn pick(fields: &mut InsertMenuItemFields, row: &Row) {
 
 /// Find: picks the one row that `find` matches; with none or several, picks nothing and notes it.
 fn find(rows: &[Row], fields: &mut InsertMenuItemFields) {
-    let found: Vec<&Row> = matches(rows, &fields.find).take(2).collect();
+    let found: Vec<&Row> = matches(rows, &fields.find).take(2).map(|at| &rows[at]).collect();
     match found[..] {
         [row] => pick(fields, row),
         [] => fields.note = FindNote::NoMatch,
@@ -142,11 +148,20 @@ fn picked(fields: &InsertMenuItemFields, row: &Row) -> bool {
 }
 
 /// The texts of the list's rows as a collection source.
-struct Listed<'a>(&'a [String]);
+struct Listed<'a> {
+    rows: &'a [Row],
+    indices: &'a [usize],
+}
+
+impl<'a> Listed<'a> {
+    fn row(&self, at: usize) -> Option<&'a Row> {
+        self.rows.get(*self.indices.get(at)?)
+    }
+}
 
 impl DisplayOrder<usize> for Listed<'_> {
     fn len(&self) -> usize {
-        self.0.len()
+        self.indices.len()
     }
 
     fn key(&self, at: usize) -> usize {
@@ -154,11 +169,11 @@ impl DisplayOrder<usize> for Listed<'_> {
     }
 
     fn index_of(&self, key: &usize) -> Option<usize> {
-        (*key < self.0.len()).then_some(*key)
+        (*key < self.indices.len()).then_some(*key)
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|text| Cow::Borrowed(text.as_str()))
+        self.row(at).map(|row| Cow::Borrowed(row.shown.as_str()))
     }
 }
 
@@ -171,6 +186,8 @@ pub struct InsertMenuItemDialog {
     pub target: Target,
     form: Form<InsertMenuItemFields>,
     rows: Vec<Row>,
+    /// The Find text and indices of the rows it lists. Rebuilt when the text or source changes.
+    listed: Option<(String, Vec<usize>)>,
     /// What `rows` were built from; the pump builds them again when it changes.
     key: Option<RowsKey>,
 }
@@ -205,6 +222,7 @@ impl InsertMenuItemDialog {
     pub(crate) fn set_rows(&mut self, key: RowsKey, rows: Vec<Row>) {
         self.key = Some(key);
         self.rows = rows;
+        self.listed = None;
     }
 
     /// The items the list offers before Find narrows them.
@@ -223,6 +241,7 @@ pub fn open(app: &mut VectorcraftApp, target: Option<(usize, usize)>, step: Opti
         target: Target::new(target, step),
         form: Form::new(InsertMenuItemFields::default(), check),
         rows,
+        listed: None,
         key: Some(key),
     };
     open_or_say(app, dialog);
@@ -260,6 +279,7 @@ impl StackDialog for InsertMenuItemDialog {
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<InsertMenuItemFields>> {
         let rows = &self.rows;
         let rows_key = self.key;
+        let listed = &mut self.listed;
         self.form.show(ui, label("Insert Menu Item"), None, |ui, fields| {
             FieldGroup::new(label("Insert Menu Item")).show(ui, |ui, _| {
                 let before = fields.find.clone();
@@ -284,9 +304,12 @@ impl StackDialog for InsertMenuItemDialog {
                 if let Some(note) = note {
                     Text::new(label(note)).shade(Shade::Muted).show(ui);
                 }
-                let listed: Vec<&Row> = matches(rows, &fields.find).take(MAX_LISTED).collect();
-                let texts: Vec<String> = listed.iter().map(|row| row.shown.clone()).collect();
-                let selected = listed.iter().position(|row| picked(fields, row));
+                if listed.as_ref().is_some_and(|(query, _)| query != &fields.find) {
+                    *listed = None;
+                }
+                let (_, indices) = listed.get_or_insert_with(|| (fields.find.clone(), matches(rows, &fields.find).take(MAX_LISTED).collect()));
+                let listed = Listed { rows, indices };
+                let selected = indices.iter().position(|&at| picked(fields, &rows[at]));
                 let mut selection = selected.map_or_else(Selection::default, Selection::single);
                 List::<usize>::new(label("Menu Items"))
                     .select(SelectMode::Single)
@@ -294,10 +317,10 @@ impl StackDialog for InsertMenuItemDialog {
                     .selection(Bind::bound(&mut selection))
                     .sizing(Sizing::FillWidth)
                     .max_rows(8)
-                    .show_items(ui, &Listed(&texts), &mut |key, _| ListRow::new(texts.get(*key).cloned().unwrap_or_default()));
+                    .show_items(ui, &listed, &mut |key, _| ListRow::new(listed.row(*key).map(|row| row.shown.clone()).unwrap_or_default()));
                 let chosen = selection.items.first().copied();
                 if chosen != selected
-                    && let Some(row) = chosen.and_then(|at| listed.get(at))
+                    && let Some(row) = chosen.and_then(|at| listed.row(at))
                 {
                     pick(fields, row);
                 }
@@ -329,6 +352,8 @@ impl StackDialog for InsertMenuItemDialog {
         }
         Some(merged(fields, self.target.json()))
     }
+
+    super::batch::sets_all_or_none!(form.values, target);
 
     fn set_json_field(&mut self, ctx: &Context, field: &str, value: Value) -> Result<(), String> {
         match self.target.set_field(field, &value) {
@@ -366,6 +391,26 @@ mod tests {
         assert_eq!((f.note, f.command.as_str()), (FindNote::NoMatch, "object.ungroup"), "a failed Find keeps the pick");
     }
 
+    /// A refused batch keeps a folder in the params that the request may not read, which the listed fields leave out.
+    #[test]
+    fn a_refused_batch_keeps_params_the_request_may_not_read() {
+        let folder = crate::tests_folder::Folder::new("insert-menu-item-batch");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&folder], &[]).unwrap();
+        let params = json!({"values": {"recoveryFolder": "/outside/root/x"}});
+        let mut dialog = InsertMenuItemDialog {
+            id: dialog_id(KEY),
+            target: Target::new(None, None),
+            form: Form::new(InsertMenuItemFields { params: params.clone(), ..fields("", "prefs.set") }, check),
+            rows: Vec::new(),
+            listed: None,
+            key: None,
+        };
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+            crate::dialogs::batch::refused(&mut dialog, &[("find", json!("x")), ("step", json!("one"))]);
+        });
+        assert_eq!((dialog.form.values.find.as_str(), &dialog.form.values.params), ("", &params));
+    }
+
     #[test]
     fn arrow_navigation_inserts_the_command_after_the_selected_filtered_result() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -394,6 +439,7 @@ mod tests {
             target: Target::new(Some((0, 0)), None),
             form: Form::new(InsertMenuItemFields::default(), check),
             rows,
+            listed: None,
             key: None,
         };
         open_or_say(&mut panel.app(), dialog);
@@ -434,6 +480,7 @@ mod tests {
             target: Target::new(None, None),
             form: Form::new(InsertMenuItemFields::default(), check),
             rows,
+            listed: None,
             key: None,
         };
         open_or_say(&mut panel.app(), dialog);
@@ -541,10 +588,24 @@ mod tests {
         let group = rows.iter().find(|r| r.command == "object.group").unwrap();
         assert_eq!(group.shown, format!("{} › {}", crate::i18n::tr(de, "Object"), crate::i18n::tr(de, "Group")));
         for words in ["object group", group.shown.as_str(), "object.group"] {
-            assert!(matches(&rows, words).any(|r| r.command == "object.group"), "{words}");
+            assert!(matches(&rows, words).any(|at| rows[at].command == "object.group"), "{words}");
         }
         let shared = rows.iter().any(|r| rows.iter().any(|o| o.command == r.command && o.params != r.params));
         assert!(shared, "items that share a command are listed apart, by their params");
+    }
+
+    /// A row has the name its menu gives the item: a command or an effect whose id has its own
+    /// translation shows that one, not the translation of its English label.
+    #[test]
+    fn a_row_shows_the_translation_of_its_own_id() {
+        let pt = Lang::from_code("pt-br").unwrap();
+        let rows = build(pt, true, &menus::Listed::default());
+        for (id, english) in [("livePaint.merge", "Merge"), ("pathfinder.add", "Add")] {
+            let own = crate::i18n::tr_id(pt, id, english);
+            assert_ne!(own, crate::i18n::tr(pt, english), "{id} has its own translation");
+            let row = rows.iter().find(|r| r.command == id || r.params["effect"] == id).unwrap();
+            assert!(row.shown.ends_with(&format!(" › {own}")), "{id}: {}", row.shown);
+        }
     }
 
     /// A proof setup saved while the dialog is open is listed at once, by its file's name in every

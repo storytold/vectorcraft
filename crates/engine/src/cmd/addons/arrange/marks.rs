@@ -190,6 +190,9 @@ fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
         let placed = matches!(n.kind, NodeKind::Blend { .. }).then(|| {
             let mut art = vectorcraft_render::effects::expand_live_deep(Some(d), n);
             art.appearance = n.appearance.clone();
+            // A Pathfinder effect would combine the keys and steps in the group. Those of a blend with
+            // a 3D effect combine only its faces.
+            art.take_effects_as_group(n);
             art
         });
         let n = placed.as_ref().unwrap_or(n);

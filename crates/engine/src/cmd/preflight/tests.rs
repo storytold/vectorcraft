@@ -4,6 +4,8 @@ use serde_json::json;
 use super::CMYK_EXPORTS;
 use crate::Session;
 
+include!("../../tests/support/cmd/preflight/tests.rs");
+
 #[test]
 fn print_preflight_rechecks_prepared_art_when_plate_results_change() {
     use std::sync::Arc;
@@ -59,13 +61,6 @@ fn the_cmyk_check_exports_once_a_revision() {
     s.execute("document.preflight", &json!({ "artboards": [0] })).unwrap();
     s.execute("document.preflight", &json!({ "artboards": [1] })).unwrap();
     assert_eq!(exports(), before + 4, "each set of artboards");
-}
-
-/// A 4 × 4 PNG of one color.
-fn png(rgb: [u8; 3]) -> Vec<u8> {
-    let image = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, rgb.repeat(16))
-        .unwrap();
-    craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &Default::default()).unwrap()
 }
 
 /// A linked file that changes on disk, which the export reads, is checked again without an edit.

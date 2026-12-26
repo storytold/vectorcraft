@@ -4,7 +4,7 @@
 
 // PLAN: `mod variation;` in `dialogs.rs` belongs to hub-w2 (not in this set's Files table).
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, Help};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param};
 use craft::ui::pickers::Select;
@@ -32,6 +32,12 @@ pub(crate) fn variation_param(
         variation_rows(ui, fields, (key, &mode_key, &var_key), (unit, decimals as usize), (range, variation), offered)
     })
     .companions(keys)
+}
+
+/// The Variation field `field` of a value whose mode is `varies` (not Fixed), with a help line under it that says the
+/// value does not change while its Variation `spread` is 0. A Fixed mode, or a Variation above 0, leaves it as it is.
+pub(crate) fn zero_variation_help(field: Field<'_>, varies: bool, spread: f64) -> Field<'_> {
+    if varies && spread == 0.0 { field.help(Help::Text(tl!("At a Variation of 0, the value does not change.").into())) } else { field }
 }
 
 /// Draws the rows of [`variation_param`] over `fields` and writes back what the user changed.
@@ -68,7 +74,7 @@ fn variation_rows(
             }
             set_value = field(tl!("Value"), value, range, true, "value", ui);
         });
-        Field::new(tl!("Variation:")).id_salt("variation").show(ui, |ui, _| {
+        zero_variation_help(Field::new(tl!("Variation:")).id_salt("variation"), mode != Variation::Fixed, spread).show(ui, |ui, _| {
             set_spread = field(tl!("Variation"), spread, variation, mode != Variation::Fixed, "spread", ui);
         });
     });
@@ -99,12 +105,12 @@ mod tests {
         panel.app().dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().unwrap().fields().clone())
     }
 
-    /// The Eraser's first shared row is Angle; the Blob Brush has only the shared Size row.
-    /// Both offered mode lists and both numbers take real keyboard input through their tool dialog.
+    /// Angle is the first of the Eraser's and the Blob Brush's three shared rows. Its mode list and both
+    /// of its numbers take real keyboard input through each tool's dialog.
     #[test]
     fn cancelled_variation_controls_do_not_reach_the_eraser_or_blob_brush_options() {
         for (tool, key, initial, spread, typed, variation, accepted_mode) in
-            [("eraser", "angle", 17.0, 9.0, "37", "15", "random"), ("blobBrush", "size", 10.5, 2.5, "20.5", "4.5", "fixed")]
+            [("eraser", "angle", 17.0, 9.0, "37", "15", "random"), ("blobBrush", "angle", 25.0, 12.0, "-40", "30", "random")]
         {
             for (commit, save) in [(false, true), (true, true), (true, false)] {
                 let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));

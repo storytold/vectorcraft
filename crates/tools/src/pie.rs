@@ -7,7 +7,7 @@
 //! around the outline and snaps to one it comes near. The Selection tool hits the widgets and the
 //! canvas draws them from the same geometry.
 
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Line, ParamCurve, Point, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, Selection};
 
@@ -63,7 +63,7 @@ impl Ellipse {
     /// inverted.
     fn of(doc: &Document, id: NodeId) -> Option<(Self, (f64, f64))> {
         let NodeKind::Path { live, .. } = &doc.node(id)?.kind else { return None };
-        let Some(LiveShape::Ellipse { w, h, pie, xf }) = live.as_deref() else { return None };
+        let Some(LiveShape::Ellipse { w, h, pie, xf, .. }) = live.as_deref() else { return None };
         let finite = w.is_finite() && h.is_finite() && xf.as_coeffs().iter().all(|c| c.is_finite());
         let usable = finite && w.abs() > 1e-9 && h.abs() > 1e-9 && xf.determinant().abs() > 1e-12;
         usable.then_some((Self { w: *w, h: *h, xf: *xf }, *pie))
@@ -127,8 +127,30 @@ impl PieWidget {
                 continue;
             }
             let c = e.center();
+            let outline = doc.node(*id).and_then(|n| {
+                let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { return None };
+                let LiveShape::Ellipse { anchors, .. } = live.as_ref() else { return None };
+                // A slice has a center anchor in addition to its arc anchors.
+                let anchors = (*anchors).max(2) as usize;
+                (anchors < 4 && path.subpaths.first().is_some_and(|sub| sub.anchors.len() == anchors))
+                    .then(|| Affine::translate(-c.to_vec2()) * path.to_bezpath())
+            });
             for (which, deg) in [(PieEnd::End, end), (PieEnd::Start, start)] {
-                let on = e.point_at(deg);
+                let ideal = e.point_at(deg);
+                let on = outline
+                    .as_ref()
+                    .and_then(|outline| {
+                        let toward = ideal - c;
+                        let ray = Line::new(Point::ORIGIN, (toward * 2.0).to_point());
+                        let tolerance = toward.hypot() * 1e-9;
+                        outline.segments().find_map(|segment| {
+                            segment.intersect_line(ray).iter().find_map(|hit| {
+                                let point = ray.eval(hit.line_t);
+                                (hit.line_t > 0.0 && point.distance(segment.eval(hit.segment_t)) <= tolerance).then_some(c + point.to_vec2())
+                            })
+                        })
+                    })
+                    .unwrap_or(ideal);
                 let len = (on - c).hypot();
                 if len > 1e-9 {
                     out.push(Self { id: *id, end: which, on, at: on + (on - c) * (OFFSET_PX / zoom / len) });
@@ -170,6 +192,8 @@ pub fn double_click(cx: &ToolContext, p: Point) -> Option<Action> {
 pub struct PieDrag {
     widget: PieWidget,
     start: Point,
+    /// How far the widget lies from where the press found it ([`Self::on_resized`]): the drag keeps that offset.
+    offset: Vec2,
     began: bool,
     /// The angle the last preview set.
     angle: f64,
@@ -187,7 +211,16 @@ impl PieDrag {
     /// Start a drag when the press `ev` is on a pie widget of the selection.
     pub fn hit(cx: &ToolContext, ev: &PointerEvent) -> Option<Self> {
         let widget = PieWidget::at_point(cx, ev.pos)?;
-        Some(Self { widget, start: ev.pos, began: false, angle: 0.0, at: ev.pos, target: None })
+        Some(Self { widget, start: ev.pos, offset: Vec2::ZERO, began: false, angle: 0.0, at: ev.pos, target: None })
+    }
+
+    /// The drag of the same widget of the ellipse as it is `now`, for a press that also resized it
+    /// ([`crate::Tool::press_shown`]).
+    pub fn on_resized(self, now: &ToolContext) -> Self {
+        match PieWidget::for_tool(now).into_iter().find(|w| (w.id, w.end) == (self.widget.id, self.widget.end)) {
+            Some(widget) => Self { offset: widget.at - self.widget.at, widget, ..self },
+            None => self,
+        }
     }
 
     /// The ellipse each preview applies to (the document as the drag began, or as a command during
@@ -210,8 +243,9 @@ impl PieDrag {
             self.began = true;
             out.push(Action::Begin("Live Shape".into()));
         }
-        let raw = ellipse.angle_toward(p);
-        self.angle = cx.smart_guides.then(|| ellipse.snap_tick(p, cx.snap_tol(), other)).flatten().unwrap_or(raw);
+        let toward = p + self.offset;
+        let raw = ellipse.angle_toward(toward);
+        self.angle = cx.smart_guides.then(|| ellipse.snap_tick(toward, cx.snap_tol(), other)).flatten().unwrap_or(raw);
         self.target = Some((ellipse, other));
         self.at = p;
         let mut params = json!({ "id": self.widget.id.0 });
@@ -277,7 +311,7 @@ mod tests {
     /// A document holding a live `w` × `h` ellipse placed by `xf` with pie angles `pie`, and a
     /// selection of it.
     fn ellipse_doc(w: f64, h: f64, pie: (f64, f64), xf: Affine) -> (Document, NodeId, Selection) {
-        let live = LiveShape::Ellipse { w, h, pie, xf };
+        let live = LiveShape::Ellipse { w, h, pie, xf, anchors: 4 };
         let mut d = Document::new(500.0, 500.0);
         let l = d.layers[0].id;
         let id = d.alloc_id();
@@ -297,6 +331,36 @@ mod tests {
 
     fn near(a: Point, b: Point) -> bool {
         a.distance(b) < 1e-9
+    }
+
+    #[test]
+    fn a_whole_two_anchor_ellipse_places_pie_widgets_outside_the_drawn_outline() {
+        use craft_geom::kurbo::ParamCurveNearest;
+
+        for (pie, size, xf) in [
+            ((0.0, 360.0), 2_000.0, Affine::IDENTITY),
+            ((132.51, 132.51), 2_000.0, Affine::IDENTITY),
+            ((45.0, 45.0), 100.0, Affine::translate((900_000_000.0, 900_000_000.0))),
+        ] {
+            let (mut doc, id, selection) = ellipse_doc(size, size, pie, xf);
+            let node = doc.node_mut(id).unwrap();
+            let NodeKind::Path { path, live: Some(live), .. } = &mut node.kind else { panic!("expected a live ellipse") };
+            let LiveShape::Ellipse { anchors, .. } = live.as_mut() else { panic!("expected an ellipse") };
+            *anchors = 2;
+            *path = live.to_path();
+            let outline = path.to_bezpath();
+            let widgets = PieWidget::of(&doc, &selection, 1.0);
+            assert_eq!(widgets.len(), 2);
+            for widget in widgets {
+                let deg = if widget.end == PieEnd::End { pie.1 } else { pie.0 };
+                let (sin, cos) = deg.to_radians().sin_cos();
+                let direction = craft_geom::Vec2::new(cos, -sin);
+                let radial = widget.on - xf * Point::new(size / 2.0, size / 2.0);
+                assert!(radial.dot(direction) > 0.0 && radial.cross(direction).abs() < 1e-6, "{pie:?} {widget:?}");
+                assert!(outline.segments().any(|segment| segment.nearest(widget.on, 1e-9).distance_sq < 1e-12), "{pie:?} {widget:?}");
+                assert!(widget.at.distance(widget.on + direction * 12.0) < 1e-6);
+            }
+        }
     }
 
     #[test]

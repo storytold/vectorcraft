@@ -1,0 +1,5 @@
+The Properties panel shows its Align section when only ruler guides are selected, using the same alignment commands and More Align options button as for selected objects (`object.align`). The regression `selected_guides_show_align_buttons_that_align_them` covers a single guide, aligning two vertical guides to the leftmost guide, undo, and clearing the selection.
+
+With vertical and horizontal guides selected and no objects, `object.align` to the selection aligns the vertical guides within the span of the vertical ones and the horizontal guides within the span of the horizontal ones. Without `to` and without a key, it aligns them to the selection too. Align, Distribute Objects and Distribute Spacing to the artboard, called without `artboard`, choose the artboard under the center of those two spans. The regressions are `vertical_and_horizontal_guides_selected_alone_align_on_their_own_axis` and `guides_selected_alone_go_to_the_artboard_under_their_center`.
+
+Parity scores and estimates unchanged.

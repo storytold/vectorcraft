@@ -13,16 +13,17 @@ use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::objects_on_path::{Member, ObjectsOnPath, attachable_path};
 
-use super::{Affine, Document, NodeId, NodeKind, Obj, Reader, V};
+use super::containers::has_text_slot;
+use super::{Affine, Document, NodeId, NodeKind, Obj, Point, Reader, V};
 
 /// The constraint name of an Objects on Path record.
-const NAME: &str = "Adobe Align On Path"; // brand-ok: the record's name in the files
+pub(crate) const NAME: &str = "Adobe Align On Path"; // brand-ok: the record's name in the files
 /// Most records read from one file.
-const MAX_RECORDS: usize = 1000;
+pub(crate) const MAX_RECORDS: usize = 1000;
 /// Most objects one record names.
-const MAX_IDS: usize = 10_000;
+pub(crate) const MAX_IDS: usize = 10_000;
 /// Most objects whose ids are kept.
-const MAX_TAGGED: usize = 100_000;
+pub(crate) const MAX_TAGGED: usize = 100_000;
 /// The keys of `Constraint Dict` this reader reads; any other one leaves the group plain.
 const KNOWN: [&str; 6] = ["StartRangeFraction", "ConstraintArtData", "ObjectsOrder", "PivotPosition", "IsEquiSpaced", "Rotation"];
 
@@ -192,10 +193,17 @@ fn apply_one(doc: &mut Document, found: &OnPath, at: &HashMap<NodeId, Vec<usize>
     let mut members = Vec::with_capacity(placed.len());
     for (id, place, angle) in placed {
         // The frame the object is drawn in: turned by its angle (the document's y points down)
-        // about the center of its bounds.
+        // about the center of its bounds. Type has none until the text document fills its slot: its
+        // frame turns about the origin, and an object is placed alike from a frame turned about any
+        // point.
         #[cfg(test)]
         MEASURED.set(MEASURED.get() + 1);
-        let center = doc.node_at(place)?.geometric_bounds()?.center();
+        let object = doc.node_at(place)?;
+        let center = match object.geometric_bounds() {
+            Some(b) => b.center(),
+            None if has_text_slot(object) => Point::ZERO,
+            None => return None,
+        };
         members.push(Member { id, frame: Affine::rotate_about(angle, center), angle });
     }
     let on_path = ObjectsOnPath { path, members, pivot: r.pivot, rotate: r.rotate, spacing: None, start: 0.0 };

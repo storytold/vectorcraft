@@ -1,0 +1,1 @@
+The Parametric Shape panel exposes Slice Start and Slice End for rectangles, ellipses, polygons, stars and rings. The fields edit the selected parametric shape or set the next shape when none is selected. Enter keeps the edit and Escape restores the previous value.

@@ -1,0 +1,1 @@
+Define Grid shows and accepts small positive custom values in its Artboard and Real World scale fields, including values below 0.001. A scale entered in the dialog uses the same range and geometry validation as a scripted grid definition. The fields display the decimal places needed to distinguish their values, and confirming a valid edit applies the grid in one undo step.

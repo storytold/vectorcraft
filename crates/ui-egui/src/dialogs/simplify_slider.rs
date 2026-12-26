@@ -123,8 +123,7 @@ impl Strip {
     }
 
     /// Rolls back the edit the strip's preview began, also when its last preview was refused and nothing shows.
-    /// An edit whose preview another command replaced, or that a tool joined after a refused preview, is left as it
-    /// is.
+    /// An edit that replaced the preview or began after canceling it stays in progress.
     fn cancel(self, app: &mut VectorcraftApp) {
         if self.in_source(app)
             && app.session.active().and_then(|doc| doc.interaction.as_ref()).is_some_and(|it| match &it.preview {

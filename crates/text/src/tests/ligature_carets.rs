@@ -9,7 +9,7 @@ use vectorcraft_doc::{CharStyle, TextKind, TextObject};
 use crate::test_fonts::{
     LIGATURE_CARET_FAMILY, LIGATURE_CARET_GLYPH, VARIABLE_LIGATURE_CARET_FAMILY, VERTICAL_LIGATURE_CARET_FAMILY, lam_alef_family, lam_alef_font,
     ligature_caret_font, placed_ligature_caret_font, proportional_vertical_ligature_caret_font, source_sans_gid, variable_ligature_caret_font,
-    vertical_ligature_caret_font,
+    varied_advance_ligature_caret_font, vertical_ligature_caret_font,
 };
 use crate::*;
 
@@ -225,6 +225,48 @@ fn a_variable_ligature_caret_takes_its_delta() {
     let bold = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Bold").expect("the test font is added");
     assert_eq!(regular.ligature_carets(gid, 1), Some(vec![150.0]));
     assert_eq!(bold.ligature_carets(gid, 1), Some(vec![250.0]));
+}
+
+/// At a variable font's weight 490 (0.3 of the way to 700), a ligature caret with a variation delta
+/// is checked against the ligature's advance with its delta unrounded, from `HVAR` or from `gvar`:
+/// a caret a tenth of a unit inside that advance is used though the advance rounded to a whole unit
+/// ends before it, and a caret a fifth of a unit past it is not used though the rounded advance ends
+/// after it. The used caret's stop is its share of the unrounded advance.
+#[test]
+fn a_variable_ligature_caret_is_checked_against_the_unrounded_advance() {
+    let gid = u32::from(source_sans_gid(LIGATURE_CARET_GLYPH).expect("Source Sans 3 has the glyph"));
+    let plain = db_with(ligature_caret_font(None));
+    let width = plain.face(LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added").advance(gid);
+    // The caret starts one unit inside the ligature at the default weight.
+    let caret = i16::try_from(width as i64 - 1).expect("the advance fits a caret value");
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 490.0)]);
+    for hvar in [true, false] {
+        // (caret delta at 700, advance delta at 700): the caret and the unrounded advance at 490.
+        for (delta, advance_delta, used) in [(-96, -99, true), (-97, -101, false)] {
+            let font = varied_advance_ligature_caret_font(caret, delta, advance_delta, hvar).expect("the test font builds");
+            let db = FontDb::with_font_dirs(vec![]);
+            assert_eq!(db.add_font(font), 2, "Regular and Bold");
+            let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+            let face = db.instance(&regular, &axes);
+            let (x, advance) = (f64::from(caret) + f64::from(delta) * 0.3, width + f64::from(advance_delta) * 0.3);
+            let case = format!("HVAR {hvar}, caret {x}, advance {advance}");
+            assert_eq!(face.advance(gid), width - 30.0, "{case}: the advance rounds to a whole unit");
+            assert!((face.unrounded_advance(gid) - advance).abs() < 0.01, "{case}: {}", face.unrounded_advance(gid));
+            let carets = face.ligature_carets(gid, 1);
+            if !used {
+                assert_eq!(carets, None, "{case}: the caret past the advance is not used");
+                continue;
+            }
+            let Some([read]) = carets.as_deref() else { panic!("{case}: the caret inside the advance is used: {carets:?}") };
+            assert!((read - x).abs() < 0.01, "{case}: {read}");
+            let mut t = point("fi", VARIABLE_LIGATURE_CARET_FAMILY);
+            t.runs[0].style.font_axes = axes.clone();
+            let l = layout(&db, &t);
+            let Some(g) = l.glyphs.iter().find(|g| g.len == 2) else { panic!("{case}: f + i is one glyph: {:?}", l.glyphs) };
+            let &[(1, f)] = g.carets.as_slice() else { panic!("{case}: one inner stop: {:?}", g.carets) };
+            assert!((f - read / face.unrounded_advance(gid)).abs() < 1e-9 && f < 1.0, "{case}: {f}");
+        }
+    }
 }
 
 /// The font's ligature caret is where the caret, a click, arrow keys and the selection stop inside

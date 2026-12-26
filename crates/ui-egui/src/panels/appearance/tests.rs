@@ -1,7 +1,8 @@
 use super::*;
 use crate::i18n::LangExt as _;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
 use egui::vec2;
+use vectorcraft_color::Color;
 
 #[test]
 fn halftone_inline_editor_normalizes_stored_style_case() {
@@ -695,6 +696,106 @@ fn with_nothing_selected_it_lists_what_new_art_gets() {
     assert!(shown, "no {want:?}");
 }
 
+/// In a CMYK document the object's thumbnail and its Fill and Stroke swatches show out-of-gamut RGB and Lab paints as
+/// their nearest CMYK reproduction, a gradient's stops included; the object keeps the paints it has. An RGB document's
+/// panel shows them as they are.
+#[test]
+fn a_cmyk_documents_object_rows_show_printable_colors() {
+    let blue = Color::rgb8(0, 0, 255);
+    let lab = vectorcraft_color::cms::lab::srgb_to_lab([0.0, 1.0, 0.0]);
+    let green = Color::lab(lab.l, lab.a, lab.b);
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": crate::panels::color_json(&green), "keepModel": true})).unwrap();
+    let paints = |app: &VectorcraftApp| node(app).appearance.items.iter().map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let stored = paints(&app);
+    assert_eq!(stored.iter().filter_map(Paint::color).collect::<Vec<_>>(), [blue, green]);
+    let mut panel = Panel::new(app, show);
+    // The fill shows in the thumbnail and its swatch, the stroke in its swatch alone.
+    let printable = assert_shown_printable(&mut panel, blue, 2);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(panel.value("Fill swatch"), Some(crate::panels::srgba(&printable).to_hex()), "the swatch reads the color it shows");
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its paints");
+
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#0000ff"}]);
+    panel.app().run("paint.setFill", json!({"gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let stored = paints(&panel.app());
+    let Paint::Gradient(gradient) = &stored[0] else { panic!("a gradient fill") };
+    assert_eq!(gradient.gradient.stops[1].color, blue);
+    assert_shown_printable(&mut panel, blue, 2);
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its gradient");
+
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    panel.app().run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    panel.app().run("paint.setStroke", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(previews_of(&mut panel, blue), 2, "an RGB document shows the fill itself");
+    assert_eq!(previews_of(&mut panel, Color::rgb8(0, 255, 0)), 1, "an RGB document shows the stroke itself");
+}
+
+/// The swatch list a Fill swatch opens in a CMYK document shows out-of-gamut swatches, a gradient's stops included, as
+/// printable colors, and repaints when the CMYK profile changes while it is open. Picking one applies the swatch's own
+/// color.
+#[test]
+fn a_cmyk_documents_swatch_list_shows_printable_colors() {
+    if !crate::testing::in_own_process("panels::appearance::tests::a_cmyk_documents_swatch_list_shows_printable_colors") {
+        return;
+    }
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#00ff00"}]);
+    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill swatch");
+    panel.frame();
+    assert!(panel.shows("Vivid Blue") && panel.shows("Vivid Ramp"), "the list is open");
+    let shown = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    panel.app().run("edit.colorSettings", json!({"cmyk": vectorcraft_color::cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let again = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert_ne!(again, shown, "the other profile prints the colors differently");
+    panel.click("Vivid Blue");
+    assert_eq!(node(&panel.app()).appearance.fill_paint().color(), Some(blue), "the pick applies the stored color");
+}
+
+/// With nothing selected, the rows of a CMYK document show what new art gets as printable colors too.
+#[test]
+fn a_cmyk_documents_new_art_rows_show_printable_colors() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#00ff00", "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("No Selection"));
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    assert_shown_printable(&mut panel, blue, 2);
+    assert_shown_printable(&mut panel, green, 1);
+    let app = panel.app();
+    let stored = (app.session.paint.fill.color(), app.session.paint.stroke.color());
+    assert_eq!(stored, (Some(blue), Some(green)), "new art keeps its paints");
+}
+
+/// The Characters row of type in a CMYK document shows the characters' fill and stroke as printable colors.
+#[test]
+fn a_cmyk_documents_characters_row_shows_printable_colors() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let id = app.run("text.create", json!({"x": 0, "y": 60, "text": "AAA"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#00ff00", "keepModel": true})).unwrap();
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let characters = |app: &VectorcraftApp| [false, true].map(|stroke| node(app).proxy_paint_only(stroke, None).and_then(Paint::color));
+    assert_eq!(characters(&app), [Some(blue), Some(green)]);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Characters"));
+    assert_shown_printable(&mut panel, blue, 1);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(characters(&panel.app()), [Some(blue), Some(green)], "the characters keep their paints");
+}
+
 /// #4174: two circles with different fills and the same stroke, effect and opacity list the
 /// object row with their kind, the "Mixed Appearances" note and what they share: the stroke, the
 /// Feather and the opacity, not the fills. A path with type names them "Mixed Objects".
@@ -1097,6 +1198,43 @@ fn first_subject_is_the_node_the_document_holds() {
     assert!(std::sync::Arc::ptr_eq(&n, &held(&app)), "the targeted layer");
     app.run("select.none", json!({})).unwrap();
     assert!(first_subject(&app).is_none(), "nothing selected");
+}
+
+#[test]
+fn deleting_the_displayed_fill_targets_the_selected_group_when_its_child_was_selected_first() {
+    let mut app = app_with_a_selected_rectangle();
+    let child = node(&app).id;
+    let group = NodeId(app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap());
+    app.run("appearance.addStroke", json!({"id": group.0})).unwrap();
+    app.run("appearance.addFill", json!({"id": group.0})).unwrap();
+    app.run("appearance.setItem", json!({"id": group.0, "index": 0, "color": "#008800", "weight": 7})).unwrap();
+    app.run("appearance.setItem", json!({"id": group.0, "index": 1, "color": "#aa0000"})).unwrap();
+    app.run("appearance.setItem", json!({"id": child.0, "index": 0, "color": "#aa0000"})).unwrap();
+    app.run("select.set", json!({"ids": [child.0]})).unwrap();
+    app.run("select.add", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.subjects(), &[child, group]);
+    let child_appearance = st.doc.node(child).unwrap().appearance.clone();
+
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill");
+    panel.click("Delete Selected Item");
+
+    let app = panel.app();
+    let st = app.session.active().unwrap();
+    let remaining: Vec<_> = st.doc.node(group).unwrap().appearance.items.iter().map(|item| item.is_fill()).collect();
+    assert_eq!(remaining, vec![false], "deleting the displayed Fill must leave only the group's Stroke");
+    assert_eq!(st.doc.node(child).unwrap().appearance, child_appearance);
+    assert!(panel.shows("Contents"), "the selected group's stack includes its Contents row");
+    drop(app);
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("appearance.setItem", json!({"id": group.0, "index": 1, "opacity": 35})).unwrap();
+    panel.frame();
+    panel.click("Fill");
+    let app = panel.app();
+    assert_eq!(app.session.appearance_item(), Some(1));
+    assert_eq!(app.session.proxy_opacity(false), Some(0.35), "the Fill opacity reads the group's active row");
 }
 
 #[test]
@@ -1598,7 +1736,7 @@ fn type_path_review_thumbnail_refuses_character_appearance_drag() {
 }
 
 #[test]
-fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
+fn aligned_eye_edits_the_displayed_group_without_changing_its_selected_child() {
     let mut app = app_with_a_selected_rectangle();
     let child = node(&app).id.0;
     let sibling = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
@@ -1614,13 +1752,18 @@ fn review_aligned_eye_requires_the_displayed_anchor_to_be_editable() {
         rows.toggle_enabled(fill, &EYE)
     };
     app.run("select.set", json!({"ids": [child, group]})).unwrap();
-    assert!(app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).is_err());
-    assert!(!eye_enabled(&app));
+    let child_appearance = app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance.clone();
+    assert_eq!(node(&app).id.0, group.as_u64().unwrap(), "the displayed stack belongs to the effective group");
+    assert!(eye_enabled(&app));
     assert!(node(&app).appearance.items[0].visible());
+    app.run("appearance.setItem", json!({"index": 0, "visible": false, "aligned": true})).unwrap();
+    assert!(!node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
     app.run("select.set", json!({"ids": [group, child]})).unwrap();
     assert!(eye_enabled(&app));
-    toggle_eye(&mut app, RowKey::Item(0), false);
-    assert!(!node(&app).appearance.items[0].visible());
+    toggle_eye(&mut app, RowKey::Item(0), true);
+    assert!(node(&app).appearance.items[0].visible());
+    assert_eq!(app.session.active().unwrap().doc.node(NodeId(child)).unwrap().appearance, child_appearance);
 }
 
 #[test]

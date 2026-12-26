@@ -1,0 +1,1 @@
+Preferences › Guides & Grid › Grid › Snap Keyboard Nudges to Grid (off by default) makes a plain arrow key move the selection to the next gridline while Snap to Grid is on. Pixel-aligned artwork passes a gridline that is too near for it to reach, so it keeps moving on a grid finer than a pixel.

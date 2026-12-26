@@ -1,5 +1,6 @@
 //! Applying the edits a framework component reports to the document, one undo step per gesture.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId};
@@ -20,8 +21,8 @@ pub(crate) struct OpenScope {
     /// The journal's length and [`vectorcraft_engine::Journal::rewrites`] after the gesture's last
     /// run, or when the scope began.
     journaled: (usize, u64),
-    /// The document and its selection as the gesture's last run, or the scope's start, left them.
-    seen: Option<(Arc<Document>, Selection)>,
+    /// What the scope puts back, as the gesture's last run, or the scope's start, left it.
+    seen: Option<ScopeState>,
     /// The commands other callers ran in the scope that changed its document or selection, in order.
     others: Vec<OtherEdit>,
     /// Whether a change landed in the scope that cannot run again. That is the case for:
@@ -31,6 +32,9 @@ pub(crate) struct OpenScope {
     /// - several commands between two of the gesture's runs that changed the document;
     /// - a command that [`replayable_entry`] does not list.
     unplayable: bool,
+    /// Whether anything besides the gesture ran in the scope: another caller's command, whatever it changed, or a
+    /// change without one.
+    others_ran: bool,
 }
 
 /// The engine interaction an [`EditPath::Preview`] gesture opens and its last preview count.
@@ -95,10 +99,14 @@ fn journal_mark(app: &VectorcraftApp) -> (usize, u64) {
     (app.session.journal.len(), app.session.journal.rewrites())
 }
 
-/// The document with [`vectorcraft_engine::DocState::uid`] `uid` and its selection, as they are now.
-fn doc_state(app: &VectorcraftApp, uid: Option<u64>) -> Option<(Arc<Document>, Selection)> {
+/// A document, its selection and its character settings for new type, without a preview of others
+/// ([`vectorcraft_engine::DocState::chosen_new_type_attrs`]): what canceling an undo scope puts back.
+type ScopeState = (Arc<Document>, Selection, Arc<serde_json::Map<String, serde_json::Value>>);
+
+/// The [`ScopeState`] of the document with [`vectorcraft_engine::DocState::uid`] `uid`, as it is now.
+fn doc_state(app: &VectorcraftApp, uid: Option<u64>) -> Option<ScopeState> {
     let st = app.session.documents().iter().find(|st| Some(st.uid) == uid)?;
-    Some((st.doc.clone(), st.selection.clone()))
+    Some((st.doc.clone(), st.selection.clone(), st.chosen_new_type_attrs().clone()))
 }
 
 /// Whether ending a scope may run journal entry `command` again: a paint or stroke command, whose
@@ -122,10 +130,11 @@ fn replayable_entry((command, _): &JournalEntry) -> bool {
 }
 
 /// Notes in the scope of gesture `id` the command another caller ran since the gesture's last run
-/// when it changed the scope's document or selection, and any change that cannot run again
-/// ([`OpenScope::unplayable`]). A command that left the document and its selection as they were
-/// keeps its effect when the scope ends and is not run again; when it is not one [`replayable_entry`]
-/// lists and an earlier command is to run again, the scope keeps every edit.
+/// when it changed the scope's [`ScopeState`], and any change that cannot run again
+/// ([`OpenScope::unplayable`]). A command that left that state as it was keeps its effect when the
+/// scope ends and is not run again; when it is not one [`replayable_entry`] lists and an earlier
+/// command is to run again, the scope keeps every edit. Any of these also keeps the scope's undo step
+/// ([`OpenScope::others_ran`]).
 fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let Some((uid, (len, rewrites))) = app.edit_scopes.get(id).map(|open| (open.uid, open.journaled)) else { return };
     let (now_len, now_rewrites) = journal_mark(app);
@@ -134,23 +143,24 @@ fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let now = doc_state(app, uid);
     let Some(open) = app.edit_scopes.get_mut(id) else { return };
     let changed = match (&open.seen, &now) {
-        (Some((a, sa)), Some((b, sb))) => !(Arc::ptr_eq(a, b) || **a == **b) || sa != sb,
+        (Some((a, sa, ta)), Some((b, sb, tb))) => !(Arc::ptr_eq(a, b) || **a == **b) || sa != sb || ta != tb,
         (None, None) => false,
         _ => true,
     };
     let rewritten = now_rewrites != rewrites || now_len < len || entries.len() != now_len - len;
     let ran = entries.len();
     let unlisted = entries.iter().any(|entry| !replayable_entry(entry));
+    open.others_ran |= rewritten || changed || ran > 0;
     if rewritten || (unlisted && (changed || !open.others.is_empty())) || (changed && (ran != 1 || elsewhere)) {
         open.unplayable = true;
-    } else if changed && let (Some((before, _)), Some((after, _))) = (&open.seen, &now) {
+    } else if changed && let (Some((before, ..)), Some((after, ..))) = (&open.seen, &now) {
         open.others.push(OtherEdit { entry: entries[0].clone(), before: before.clone(), after: after.clone() });
     }
     open.journaled = (now_len, now_rewrites);
     open.seen = now;
 }
 
-/// Records in the scope of gesture `id` what the journal, the document and its selection are now.
+/// Records in the scope of gesture `id` what the journal and the scope's [`ScopeState`] are now.
 fn note_own_edit(app: &mut VectorcraftApp, id: &GestureId) {
     let Some(uid) = app.edit_scopes.get(id).map(|open| open.uid) else { return };
     let mark = journal_mark(app);
@@ -158,6 +168,28 @@ fn note_own_edit(app: &mut VectorcraftApp, id: &GestureId) {
     if let Some(open) = app.edit_scopes.get_mut(id) {
         open.journaled = mark;
         open.seen = now;
+    }
+}
+
+/// Ends the scope `open` with what it applied kept as one undo step, or none when it changed nothing
+/// ([`end_gesture_scope`]). When something else ran in the scope ([`OpenScope::others_ran`]) the step always stays: a
+/// dropped step takes the journal entries of that with it, and their effects may lie outside what the engine compares.
+fn keep_scope(app: &mut VectorcraftApp, open: OpenScope) {
+    if open.others_ran {
+        app.session.end_undo_scope(open.scope, false);
+    } else {
+        end_gesture_scope(app, open.scope);
+    }
+}
+
+/// Ends `scope`, in which only a gesture's own commands ran, as one undo step. A gesture that left everything as it
+/// began leaves no step ([`vectorcraft_engine::Session::end_undo_scope_dropping_unchanged`]), except while an action
+/// records: its steps come from the journal, and a value equal to this object's can change another one when it plays.
+fn end_gesture_scope(app: &mut VectorcraftApp, scope: UndoScope) {
+    if app.ui.recording.is_some() {
+        app.session.end_undo_scope(scope, false);
+    } else {
+        app.session.end_undo_scope_dropping_unchanged(scope);
     }
 }
 
@@ -249,7 +281,7 @@ fn owns_preview<V>(app: &VectorcraftApp, event: &EditEvent<V>) -> bool {
 /// `Set` arrives. The settled gesture's later values are ignored until it ends, so a relative value does not apply
 /// twice. Gradient Location and Tabs X use the removal paths to find their moved stops. The undo
 /// scopes that other gestures hold open on the [`EditPath::Scope`] path end the same way, each
-/// keeping what it applied as its own undo step.
+/// keeping what it applied as its own undo step ([`keep_scope`]).
 pub(crate) fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
     let scopes: Vec<GestureId> = app.edit_scopes.keys().filter(|other| Some(*other) != id).copied().collect();
     let previews: Vec<GestureId> = app.edit_previews.keys().filter(|other| Some(*other) != id).copied().collect();
@@ -261,9 +293,11 @@ pub(crate) fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&Gesture
         settle_open_preview(app, other);
     }
     for other in scopes {
+        note_other_edits(app, &other);
         if let Some(open) = app.edit_scopes.remove(&other) {
             app.settled_previews.insert(other);
-            app.session.end_undo_scope(open.scope, false);
+            keep_scope(app, open);
+            crate::panels::keep_settled_corner_edit(app, other);
         }
     }
 }
@@ -315,7 +349,7 @@ pub(crate) fn apply_event<V: Clone>(
                 let uid = app.session.active().map(|st| st.uid);
                 let journaled = journal_mark(app);
                 let seen = doc_state(app, uid);
-                app.edit_scopes.insert(*id, OpenScope { scope, uid, journaled, seen, others: vec![], unplayable: false });
+                app.edit_scopes.insert(*id, OpenScope { scope, uid, journaled, seen, others: vec![], unplayable: false, others_ran: false });
             }
         }
         EditEvent::Update { id, value, .. } => {
@@ -355,7 +389,7 @@ pub(crate) fn apply_event<V: Clone>(
                 Some(open) if !open.others.is_empty() => commit_scope(app, open, after, apply),
                 Some(open) => {
                     apply(app, after, Live::Released);
-                    app.session.end_undo_scope(open.scope, false);
+                    keep_scope(app, open);
                 }
                 None => apply(app, after, Live::Released),
             }
@@ -383,10 +417,10 @@ pub(crate) fn apply_event<V: Clone>(
 /// ([`OpenScope::unplayable`]), when replay would need another document to be active, or when it
 /// cannot reproduce the original effects, or rollback would cut another document's journal entries.
 /// Replays leave the session's paint defaults, active proxy, and remembered colors as they were
-/// immediately before the cancel.
+/// immediately before the cancel. A step that would change nothing goes as well ([`keep_scope`]).
 fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason) {
     if reason.document_moved() {
-        app.session.end_undo_scope(open.scope, false);
+        keep_scope(app, open);
     } else if let Some(open) = take_back_scope(app, open) {
         app.session.end_undo_scope(open.scope, false);
     }
@@ -395,16 +429,17 @@ fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason)
 /// Ends the scope `open` of a gesture that committed with value `after` while other callers ran
 /// commands in it ([`OpenScope::others`]): the scope's undo step is taken back, those commands run
 /// again, in order, each as its own undo step, and `after` is then applied as the gesture's one
-/// step. When those commands cannot run again ([`OpenScope::unplayable`], or another document is
-/// active, rollback would cut another document's journal entries, or replay fails or changes its
-/// effects), `after` is applied and the scope's step keeps every edit.
+/// step, or none when it changes nothing. When those commands cannot run again
+/// ([`OpenScope::unplayable`], or another document is active, rollback would cut another document's
+/// journal entries, or replay fails or changes its effects), `after` is applied and the scope's
+/// step keeps every edit.
 fn commit_scope<V>(app: &mut VectorcraftApp, open: OpenScope, after: &V, apply: &mut impl FnMut(&mut VectorcraftApp, &V, Live)) {
     match take_back_scope(app, open) {
         None => {
             let scope = app.session.begin_undo_scope();
             apply(app, after, Live::Released);
             if let Some(scope) = scope {
-                app.session.end_undo_scope(scope, false);
+                end_gesture_scope(app, scope);
             }
         }
         Some(open) => {
@@ -438,30 +473,31 @@ fn take_back_scope(app: &mut VectorcraftApp, open: OpenScope) -> Option<OpenScop
 
 /// Compare the writes, rather than just command names: every field changed by either run must
 /// end with the same value. Fields neither run changed may differ because the gesture is absent.
-/// Container shape changes are compared as a whole, conservatively keeping the combined step.
+/// A field left out of the file format at its default (an opacity of 100%) is compared as absent.
+/// Arrays whose length changes are compared as a whole, conservatively keeping the combined step.
 fn same_effect(original_before: &Document, original_after: &Document, before: &Document, after: &Document) -> bool {
-    fn writes(a: &serde_json::Value, b: &serde_json::Value, c: &serde_json::Value, d: &serde_json::Value) -> bool {
-        use serde_json::Value;
+    use serde_json::Value;
+    fn writes(a: Option<&Value>, b: Option<&Value>, c: Option<&Value>, d: Option<&Value>) -> bool {
         if (a == b && c == d) || b == d {
             return true;
         }
         match (a, b, c, d) {
-            (Value::Object(a), Value::Object(b), Value::Object(c), Value::Object(d))
-                if a.keys().eq(b.keys()) && a.keys().eq(c.keys()) && a.keys().eq(d.keys()) =>
-            {
-                a.iter().all(|(k, a)| writes(a, &b[k], &c[k], &d[k]))
+            (Some(Value::Object(a)), Some(Value::Object(b)), Some(Value::Object(c)), Some(Value::Object(d))) => {
+                // Each field once: a repeat would multiply at every level of the document.
+                let fields: BTreeSet<&String> = [a, b, c, d].into_iter().flat_map(|object| object.keys()).collect();
+                fields.into_iter().all(|k| writes(a.get(k), b.get(k), c.get(k), d.get(k)))
             }
-            (Value::Array(a), Value::Array(b), Value::Array(c), Value::Array(d))
+            (Some(Value::Array(a)), Some(Value::Array(b)), Some(Value::Array(c)), Some(Value::Array(d)))
                 if a.len() == b.len() && a.len() == c.len() && a.len() == d.len() =>
             {
-                a.iter().zip(b).zip(c).zip(d).all(|(((a, b), c), d)| writes(a, b, c, d))
+                a.iter().zip(b).zip(c).zip(d).all(|(((a, b), c), d)| writes(Some(a), Some(b), Some(c), Some(d)))
             }
             _ => false,
         }
     }
     let values = [original_before, original_after, before, after].map(serde_json::to_value);
     match values {
-        [Ok(a), Ok(b), Ok(c), Ok(d)] => writes(&a, &b, &c, &d),
+        [Ok(a), Ok(b), Ok(c), Ok(d)] => writes(Some(&a), Some(&b), Some(&c), Some(&d)),
         _ => false,
     }
 }
@@ -498,7 +534,7 @@ pub(crate) fn commit_panel_preview(
 
 /// Ends gestures whose component disappears while they run (`FrameOutput::removed_gestures`),
 /// whose `Cancel` never arrives. The Layers panel's sweep of a removed gesture ends first. Removed undo scopes end
-/// next, keeping their edits as steps,
+/// next, keeping their edits as steps ([`keep_scope`]),
 /// then the Gradient panel's Location field cleans up its tracked stop, then preview records end.
 /// Each removed preview record is removed. Its interaction commits only if the gesture still owns
 /// it, its last preview count matches the session's count, and no tool drag begins or joins it.
@@ -512,8 +548,10 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::tabs::end_removed_position(app, removed);
     for id in removed {
         app.settled_previews.remove(id);
+        note_other_edits(app, id);
         if let Some(open) = app.edit_scopes.remove(id) {
-            app.session.end_undo_scope(open.scope, false);
+            keep_scope(app, open);
+            crate::panels::keep_settled_corner_edit(app, *id);
         }
     }
     crate::panels::gradient::end_removed_location_scrub(app, removed);
@@ -1235,6 +1273,41 @@ mod tests {
         assert_eq!(steps(&a), base + 1);
     }
 
+    /// Character settings for new type that another caller chose during a scope gesture stay when the
+    /// gesture is canceled. Those the gesture chose go back.
+    #[test]
+    fn a_canceled_scope_keeps_new_type_settings_chosen_meanwhile() {
+        for meanwhile in [false, true] {
+            let mut a = app();
+            let scrub = |app: &mut VectorcraftApp, v: &f64, _: Live| {
+                app.run("text.newTypeStyle", json!({"tracking": v})).unwrap();
+            };
+            for event in [begin(1), update(1, 50.0)] {
+                apply_event(&mut a, &event, &EditPath::Scope, &mut { scrub });
+            }
+            if meanwhile {
+                a.run("text.newTypeStyle", json!({"size": 30})).unwrap();
+            }
+            apply_event(&mut a, &escape(), &EditPath::Scope, &mut { scrub });
+            let expected = if meanwhile { json!({"size": 30.0, "tracking": 50.0}) } else { json!({}) };
+            assert_eq!(a.run("text.newTypeStyle", json!({})).unwrap()["attrs"], expected);
+            assert_eq!(a.session.journal.iter().filter(|(id, _)| id == "text.newTypeStyle").count(), if meanwhile { 2 } else { 0 });
+        }
+    }
+
+    /// A dialog's preview of settings for new type is no choice of another caller's, so the canceled
+    /// gesture still goes back.
+    #[test]
+    fn a_canceled_scope_goes_back_under_a_preview_of_new_type_settings() {
+        let (mut a, uid, id) = rectangle_app();
+        let original = stroke_and_fill(&a, uid, id);
+        feed_stroke(&mut a, &[begin(1), update(1, 4.0)]);
+        a.session.begin_interaction("Warichu").unwrap();
+        a.session.preview("text.newTypeStyle", &json!({"tracking": 50})).unwrap();
+        feed_stroke(&mut a, &[escape()]);
+        assert_eq!(stroke_and_fill(&a, uid, id), original);
+    }
+
     /// A command another caller ran in another document stays as it is through a canceled scope
     /// gesture. A cancel with another document active keeps the scope's step with every edit in it.
     #[test]
@@ -1344,6 +1417,103 @@ mod tests {
         assert_eq!(stroke_and_fill(&a, uid, id), edited, "the scope keeps every edit");
         assert_eq!(steps(&a), base + 1);
         assert_eq!(a.session.journal.len(), journaled, "the batch stays in the journal once");
+    }
+
+    /// Feeds `events` of an opacity gesture on the Scope path. Each value sets half of it first, so every run edits.
+    fn feed_opacity(app: &mut VectorcraftApp, events: &[EditEvent<f64>]) {
+        for event in events {
+            apply_event(app, event, &EditPath::Scope, &mut |app, v, _| {
+                for opacity in [v / 2.0, *v] {
+                    app.run("object.setProps", json!({"opacity": opacity})).unwrap();
+                }
+            });
+        }
+    }
+
+    /// The ends of gesture 1 that keep its edits: its commit with `v`, a document that moved under it, another
+    /// gesture's value and its field going away.
+    const KEEPING_ENDS: [fn(&mut VectorcraftApp, f64); 4] = [
+        |app, v| feed_opacity(app, &[commit(1, v)]),
+        |app, _| feed_opacity(app, &[cancel(1, CancelReason::UndoDuringGesture)]),
+        |app, _| settle_other_preview(app, None),
+        |app, _| end_removed(app, &[GestureId::new(1)]),
+    ];
+
+    /// A scope gesture that ends on the value it began with leaves no undo step and no journal entry, and the redo
+    /// steps from before it stay. Ending on another value, it is one step.
+    #[test]
+    fn a_scope_gesture_that_returns_to_its_start_leaves_no_step() {
+        for (n, end) in KEEPING_ENDS.into_iter().enumerate() {
+            let (mut a, _, _) = rectangle_app();
+            a.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+            a.run("edit.undo", json!({})).unwrap();
+            let state = |a: &VectorcraftApp| {
+                let st = a.session.active().unwrap();
+                (st.history.undo.len(), st.history.redo.len(), a.session.journal.len(), st.history_restores)
+            };
+            let (before, doc) = (state(&a), a.session.active().unwrap().doc.clone());
+            feed_opacity(&mut a, &[begin(1), update(1, 60.0)]);
+            assert_ne!(a.session.active().unwrap().doc, doc, "end {n}: the gesture shows its value");
+            feed_opacity(&mut a, &[update(1, 100.0)]);
+            end(&mut a, 100.0);
+            assert!(a.edit_scopes.is_empty(), "end {n}");
+            assert_eq!(state(&a), before, "end {n}: undo and redo steps, journal entries and restores");
+            a.run("edit.redo", json!({})).unwrap();
+            assert_ne!(a.session.active().unwrap().doc, doc, "end {n}: Redo makes the earlier move again");
+
+            let (mut a, _, _) = rectangle_app();
+            let base = steps(&a);
+            feed_opacity(&mut a, &[begin(1), update(1, 60.0)]);
+            end(&mut a, 60.0);
+            assert_eq!(steps(&a), base + 1, "end {n}: another value is one step");
+        }
+    }
+
+    /// A scope gesture that returns to its start keeps its step when another caller ran a command in it whose effect
+    /// lies outside the document, so that command stays in the journal.
+    #[test]
+    fn a_scope_gesture_that_returns_to_its_start_keeps_another_callers_command() {
+        for (n, end) in KEEPING_ENDS.into_iter().enumerate() {
+            let (mut a, _, _) = rectangle_app();
+            let base = steps(&a);
+            feed_opacity(&mut a, &[begin(1), update(1, 60.0), update(1, 100.0)]);
+            a.run("edit.copy", json!({})).unwrap();
+            end(&mut a, 100.0);
+            assert_eq!(steps(&a), base + 1, "end {n}");
+            assert!(a.session.journal.iter().any(|(id, _)| id == "edit.copy"), "end {n}: Copy stays in the journal");
+        }
+    }
+
+    /// While an action records, a scope gesture that returns to its start keeps its step and its commands in the
+    /// journal, which the action's steps come from.
+    #[test]
+    fn a_scope_gesture_that_returns_to_its_start_stays_in_a_recording() {
+        for (n, end) in KEEPING_ENDS.into_iter().enumerate() {
+            let (mut a, _, _) = rectangle_app();
+            a.run(crate::panels::actions::START_RECORDING, json!({})).unwrap();
+            let (base, start) = (steps(&a), crate::panels::actions::recording_start(&a).unwrap());
+            feed_opacity(&mut a, &[begin(1), update(1, 60.0), update(1, 100.0)]);
+            end(&mut a, 100.0);
+            assert_eq!(steps(&a), base + 1, "end {n}");
+            let recorded = a.session.journal_for_action(start);
+            assert_eq!(recorded.last().map(|(id, p)| (id.as_str(), p["opacity"].as_f64())), Some(("object.setProps", Some(100.0))), "end {n}");
+        }
+    }
+
+    /// When a commit runs another caller's command again as its own step, the gesture adds a step only if its value
+    /// changes something.
+    #[test]
+    fn a_commit_that_changes_nothing_after_a_replayed_command_adds_no_step() {
+        for (value, added) in [(100.0, 1), (80.0, 2)] {
+            let (mut a, uid, id) = rectangle_app();
+            let fill = stroke_and_fill(&a, uid, id).1;
+            let base = steps(&a);
+            feed_opacity(&mut a, &[begin(1), update(1, 60.0)]);
+            a.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            feed_opacity(&mut a, &[commit(1, value)]);
+            assert_ne!(stroke_and_fill(&a, uid, id).1, fill, "{value}: the fill stays");
+            assert_eq!(steps(&a), base + added, "{value}");
+        }
     }
 
     /// A canceled scope gesture with no other command run in it is taken back with no step. After

@@ -36,9 +36,10 @@ fn rows(lengths: LengthUnits) -> Vec<Param> {
         .collect()
 }
 
-/// Open Tate-chu-yoko Settings on the characters the Character panel acts on.
+/// Open Tate-chu-yoko Settings on the characters the Character panel acts on, or for new type with
+/// no type selected.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
-    crate::panels::character::text_style(app).ok_or("select some type first")?;
+    crate::panels::character::char_style(app).ok_or("select some type first")?;
     let target = crate::panels::character::format_target_kept(app)?;
     let active = app.session.active().ok_or("no document")?;
     let (document, reverts) = (active.uid, active.reverts);
@@ -140,10 +141,17 @@ mod tests {
         driver::set(&mut app, "tcyUpDown", json!(9));
         driver::cancel(&mut app);
         assert_eq!(offsets(&app, id), [(3.0, -72.0)]);
-        // With no type selected the dialog does not open.
+        // With no type selected it sets new type, without an undo step.
         app.run("select.set", json!({"ids": []})).unwrap();
-        assert!(app.run("ui.tateChuYokoSettings", json!({})).is_err());
+        app.run("ui.tateChuYokoSettings", json!({})).unwrap();
+        assert_eq!(driver::fields(&app).number("tcyUpDown"), Some(0.0));
+        driver::set(&mut app, "tcyUpDown", json!(6));
+        driver::ok(&mut app);
         assert!(!driver::is_open(&app));
+        let style = crate::panels::character::char_style(&app).unwrap();
+        assert_eq!((style.tcy_up_down, style.tcy_left_right), (6.0, 0.0));
+        assert_eq!(offsets(&app, id), [(3.0, -72.0)]);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
     }
 
     /// A command the engine refuses keeps the dialog open and the characters unchanged.

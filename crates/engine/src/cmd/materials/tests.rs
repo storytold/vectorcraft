@@ -1,0 +1,170 @@
+use std::io::Cursor;
+
+use serde_json::{Value, json};
+use vectorcraft_doc::MaterialMapRole as Role;
+use vectorcraft_doc::NodeId;
+
+use crate::Session;
+
+include!("../../tests/support/cmd/materials/tests.rs");
+
+/// An Offset Path on the object after its 3D effect refuses a rendered material. One on the group around
+/// it does not: the object takes the material and has the warning that it draws shaded faces.
+#[test]
+fn an_effect_of_a_group_does_not_stop_a_material() {
+    for grouped in [false, true] {
+        let mut s = set_up();
+        let name = import(&mut s);
+        let id = NodeId(command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].as_u64().unwrap());
+        command(&mut s, "effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"shade":false}}));
+        if grouped {
+            command(&mut s, "object.group", json!({}));
+        }
+        command(&mut s, "effect.apply", json!({"effect":"path.offsetPath","item":null,"params":{"offset":5}}));
+        let applied = s.execute("material.apply", &json!({"name": name, "ids":[id.0]}));
+        assert_eq!(applied.is_ok(), grouped, "{applied:?}");
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(id).unwrap();
+        assert_eq!(vectorcraft_render::effects::rendered_warning(doc, node).is_some(), grouped);
+    }
+}
+
+/// The document would keep an AVIF map as it is, which only builds with the decoder could draw.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn avif_material_maps_are_refused() {
+    let avif = include_bytes!("../../../tests/fixtures/avif/quadrants.avif");
+    let mut s = set_up();
+    let name = import(&mut s);
+    let doc = s.doc().unwrap().doc.clone();
+    let map = json!({"name": name, "role": "baseColor", "dataBase64": vectorcraft_format::base64_encode(avif)});
+    let e = s.execute("material.setMap", &map).unwrap_err().to_string();
+    assert!(e.contains("read AVIF images"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &doc), "the map stays");
+    // A material package whose map is an AVIF file.
+    let exported = command(&mut s, "material.export", json!({"name": name, "format": "zip"}));
+    let zip = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let mut package = craft_zip::Archive::open(&zip, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let manifest = package.read("vectorcraft-material.json", 1 << 20).unwrap().unwrap();
+    let e = super::package::read_manifest(&manifest, |_| Ok(avif.to_vec())).err().unwrap();
+    assert!(e.contains("read AVIF images"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_material_reference_cannot_follow_a_link_outside_its_source_folder() {
+    let directory = vectorcraft_testkit::TempDir::new("material-external-reference");
+    let folder = directory.join("material");
+    std::fs::create_dir(&folder).unwrap();
+    let outside = directory.join("outside.png");
+    std::fs::write(&outside, png()).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("linked.png")).unwrap();
+    std::fs::write(folder.join("inside.png"), png()).unwrap();
+    assert_eq!(super::relative(&folder, "inside.png").unwrap(), png());
+    assert!(super::relative(&folder, "linked.png").is_err());
+    assert!(super::relative(&folder, "../outside.png").is_err());
+}
+
+/// A standalone MaterialX color3 input cannot carry base-color image alpha. Export it as
+/// a separate opacity map, multiplying it by any explicit opacity image exactly once.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+#[test]
+fn standalone_materialx_preserves_base_color_alpha_and_opacity() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let encode = |pixels: [[u8; 4]; 2]| {
+        let image = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(pixels[x as usize]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let base = encode([[255, 20, 20, 128], [20, 20, 255, 255]]);
+    let opacity = encode([[128, 128, 128, 255], [64, 64, 64, 255]]);
+    for (role, bytes) in [("baseColor", base), ("opacity", opacity)] {
+        command(&mut s, "material.setMap", json!({"name":name,"role":role,"dataBase64":vectorcraft_format::base64_encode(&bytes)}));
+    }
+    let mut surface = s.doc().unwrap().doc.material(&name).unwrap().surface.clone();
+    surface.base_color = Some([1.0, 1.0, 1.0, 0.5]);
+    command(&mut s, "material.set", json!({"name":name,"surface":surface}));
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let package = super::formats::import("Material.zip", bytes.clone(), |_| Err("Unexpected external map".into())).unwrap();
+    assert_eq!(package.preset.surface, surface, "retain original alpha and opacity maps in the package");
+    let mut archive = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let xml = archive.read("material.mtlx", 1 << 20).unwrap().unwrap();
+    let standalone = super::formats::import("material.mtlx", xml, |path| {
+        archive.read(path, 1 << 20).map_err(|e| e.to_string())?.ok_or_else(|| format!("Missing map {path}"))
+    })
+    .unwrap();
+    assert_eq!(standalone.preset.surface.base_color, surface.base_color);
+    assert!(standalone.warnings.is_empty(), "{:?}", standalone.warnings);
+    let map = |role| {
+        let blob = &standalone.images[&standalone.preset.surface.maps[&role].key];
+        vectorcraft_doc::decode::decode_within(&blob.bytes, 1 << 20).unwrap().unwrap().0
+    };
+    let base = map(Role::BaseColor).to_rgba8();
+    assert_eq!(base.get_pixel(0, 0).0, [255, 20, 20, 255]);
+    assert_eq!(base.get_pixel(1, 0).0, [20, 20, 255, 255]);
+    let opacity = map(Role::Opacity).to_luma16();
+    assert_eq!(opacity.get_pixel(0, 0).0[0], 16513);
+    assert_eq!(opacity.get_pixel(1, 0).0[0], 16448);
+
+    // The data-map sample is the decoded red channel, including for non-RGB files.
+    let cmyk = craft_image_codecs::Image::from_raw(
+        2,
+        1,
+        craft_image_codecs::ChannelLayout::Cmyk,
+        craft_image_codecs::SampleType::U8,
+        vec![0, 0, 0, 0, 0, 0, 0, 255],
+    )
+    .unwrap();
+    let cmyk = craft_image_codecs::encode(&cmyk, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    command(&mut s, "material.setMap", json!({"name":name,"role":"opacity","dataBase64":vectorcraft_format::base64_encode(&cmyk)}));
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let mut archive = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 16, max_total_bytes: 1 << 20 }).unwrap();
+    let xml = archive.read("material.mtlx", 1 << 20).unwrap().unwrap();
+    let imported = super::formats::import("material.mtlx", xml, |path| {
+        archive.read(path, 1 << 20).map_err(|e| e.to_string())?.ok_or_else(|| format!("Missing map {path}"))
+    })
+    .unwrap();
+    let opacity = &imported.images[&imported.preset.surface.maps[&Role::Opacity].key];
+    let (opacity, _) = vectorcraft_doc::decode::decode_within(&opacity.bytes, 1 << 20).unwrap().unwrap();
+    assert_eq!(opacity.to_luma16().get_pixel(0, 0).0[0], 32896);
+    assert_eq!(opacity.to_luma16().get_pixel(1, 0).0[0], 0);
+}
+
+#[test]
+fn material_glb_exchange_respects_archive_availability() {
+    let mut s = set_up();
+    let data = vectorcraft_format::base64_encode(&png());
+    #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+    {
+        let original = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("material.import", &json!({"name":"Sample.zip","dataBase64":data})).unwrap_err();
+        assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original));
+    }
+    let imported = command(&mut s, "material.import", json!({"name":"Sample.png","dataBase64":data}));
+    let name = imported["name"].as_str().unwrap();
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+    {
+        let original = s.doc().unwrap().doc.material(name).unwrap().surface.clone();
+        let archive = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+        let imported = command(&mut s, "material.import", json!({"name":"Copy.zip","materialName":"ZIP Copy","dataBase64":archive["dataBase64"]}));
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.material(imported["name"].as_str().unwrap()).unwrap().surface, original);
+    }
+    #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+    {
+        let error = s.execute("material.export", &json!({"name":name,"format":"zip"})).unwrap_err();
+        assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+    }
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"glb"}));
+    let imported = command(&mut s, "material.import", json!({"name":"Copy.glb","dataBase64":exported["dataBase64"]}));
+    let doc = &s.doc().unwrap().doc;
+    let copied = doc.material(imported["name"].as_str().unwrap()).unwrap();
+    assert!(copied.surface.maps.contains_key(&Role::BaseColor));
+}

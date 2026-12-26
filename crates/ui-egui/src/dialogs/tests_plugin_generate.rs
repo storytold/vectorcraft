@@ -142,6 +142,78 @@ fn editing_generated_art_resolves_saved_parameters_after_an_update() {
     assert_eq!(art(&app, generated.as_u64().unwrap()), ["Big"]);
 }
 
+/// OK in a generator's dialog draws with the answers another version of it, installed meanwhile,
+/// still takes, without the one of a parameter it lost. The dialog of Edit Generated Art… does the
+/// same, and a parameter whose type changed takes its default rather than the object's saved value.
+#[test]
+fn a_generator_replaced_while_its_dialog_is_open_draws_with_what_it_still_takes() {
+    let id = "test.ui.generator.replaced";
+    let mut app = app(id);
+    let install = |app: &mut VectorcraftApp, params: &str| {
+        let module = wat::parse_str(tpl::when_given_else(&tpl::generator(id, params), Given::Params, r#""size":20"#, BIG, SMALL)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module), "replace": true})).unwrap();
+    };
+    let wide = r#"{"size":{"type":"int","min":1,"max":100,"default":10},"turns":{"type":"int","min":1,"max":9,"default":3},"gone":{"type":"int","min":1,"max":100,"default":5}}"#;
+    let narrow = r#"{"size":{"type":"int","min":1,"max":20,"default":10},"turns":{"type":"bool","default":true}}"#;
+    install(&mut app, wide);
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let saved = app.run("plugin.generate", json!({"id": id, "params": {"size": 10}})).unwrap()["id"].clone();
+    assert_eq!(art(&app, saved.as_u64().unwrap()), ["Small"]);
+    for edit in [false, true] {
+        install(&mut app, wide);
+        match edit {
+            false => app.run("plugin.dialog", json!({"id": id})).unwrap(),
+            true => app.run(plugin::EDIT_COMMAND, json!({"id": saved})).unwrap(),
+        };
+        frame(&mut app);
+        set(&mut app, "size", json!(80));
+        install(&mut app, narrow);
+        let before = steps(&app);
+        try_confirm(&mut app).unwrap();
+        assert!(kind(&app).is_none());
+        assert_eq!(steps(&app), before + 1, "edit: {edit}");
+        let drawn = if edit { saved.as_u64().unwrap() } else { app.session.doc().unwrap().selection.objects[0].0 };
+        assert_eq!(art(&app, drawn), ["Big"], "edit: {edit}");
+        let info = app.run("plugin.generatedInfo", json!({"id": drawn})).unwrap();
+        assert_eq!(info["params"], json!({"size": 20, "turns": true}), "edit: {edit}");
+    }
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// OK in the dialog of Edit Generated Art… after another version of the generator brought back
+/// parameters the dialog has no row for: one the object's saved value no longer fits takes its
+/// default, and one it fits keeps the saved value, brought into range.
+#[test]
+fn edited_art_whose_generator_brings_a_parameter_back_keeps_or_replaces_the_saved_value() {
+    let id = "test.ui.generator.brought_back";
+    let mut app = app(id);
+    let install = |app: &mut VectorcraftApp, params: &str| {
+        let module = wat::parse_str(tpl::when_given_else(&tpl::generator(id, params), Given::Params, r#""size":20"#, BIG, SMALL)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module), "replace": true})).unwrap();
+    };
+    let size = r#""size":{"type":"int","min":1,"max":100,"default":10}"#;
+    let int = |max: i32| format!(r#"{{"type":"int","min":1,"max":{max},"default":3}}"#);
+    install(&mut app, &format!(r#"{{{size},"turns":{0},"rays":{0},"gone":{0}}}"#, int(9)));
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let params = json!({"size": 10, "turns": 7, "rays": 8, "gone": 9});
+    let saved = app.run("plugin.generate", json!({"id": id, "params": params})).unwrap()["id"].clone();
+
+    install(&mut app, &format!("{{{size}}}"));
+    app.run(plugin::EDIT_COMMAND, json!({"id": saved})).unwrap();
+    assert!(fields(&app).get("turns").is_none(), "the dialog has no row for it");
+    frame(&mut app);
+    set(&mut app, "size", json!(20));
+    install(&mut app, &format!(r#"{{{size},"turns":{{"type":"bool","default":true}},"rays":{}}}"#, int(5)));
+    let before = steps(&app);
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
+    assert_eq!(steps(&app), before + 1);
+    assert_eq!(art(&app, saved.as_u64().unwrap()), ["Big"]);
+    let info = app.run("plugin.generatedInfo", json!({"id": saved})).unwrap();
+    assert_eq!(info["params"], json!({"size": 20, "turns": true, "rays": 5}));
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// Edit Generated Art… is for one selected object: a generated art object selected with another
 /// object is not. OK in its dialog draws the object of the document it was opened in: after another
 /// document comes to the front, OK draws nothing there, closes the dialog and says why.

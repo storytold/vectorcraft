@@ -193,7 +193,7 @@ fn an_xmp_packet_nested_too_deep_leaves_the_information_dictionary() {
         let creator = format!("<dc:creator><rdf:Seq><rdf:li>{}Ada Lovelace{}</rdf:li></rdf:Seq></dc:creator>", "<a>".repeat(n), "</a>".repeat(n));
         packet(&description("", &creator))
     };
-    let author = |xmp: &str| file_info(&pdf(Some(INFO), Some(xmp)), None).unwrap().author;
+    let author = |xmp: &str| vectorcraft_testkit::with_stack(1 << 20, || file_info(&pdf(Some(INFO), Some(xmp)), None).unwrap().author);
     assert_eq!(author(&nested(250)).as_deref(), Some("Ada Lovelace"));
     assert_eq!(author(&nested(251)).as_deref(), Some("Grace Hopper"));
     // A million deep: 7 MB, within the longest packet read.

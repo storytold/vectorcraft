@@ -66,6 +66,20 @@ fn selectors_and_precedence() {
     );
 }
 
+/// Each at-rule is read up to its own end, whichever of `;` and `{` the rest of the sheet lacks.
+#[test]
+fn at_rules_are_read_once() {
+    const RULES: usize = 500;
+    for (at_rule, end) in [("@a{}", ""), ("@a;", ""), ("@a;", "rect{fill:red}")] {
+        let sheet = format!("{}{end}", at_rule.repeat(RULES));
+        let (mut rules, mut unsupported) = (vec![], vec![]);
+        let read = super::super::scan::bytes_read(|| parse_sheet(&sheet, &mut rules, &mut unsupported));
+        assert_eq!((rules.len(), unsupported.len()), (usize::from(!end.is_empty()), 0), "{at_rule} {end}");
+        assert!(read >= "@a;".len() * RULES, "the search for each end is counted: {read}");
+        assert!(read <= 2 * sheet.len(), "{read} bytes read of {}", sheet.len());
+    }
+}
+
 #[test]
 fn descendant_matching_does_not_backtrack_combinatorially() {
     // Many nested groups share class `a` and the first rule stacks eight descendant
@@ -352,6 +366,80 @@ fn not_rules_test_only_the_indexed_candidates() {
         let tests = selector_tests() - before;
         assert!(tests <= 3 * N as u64, "finding the :not() rules of {N} elements tested {tests} selectors");
     });
+}
+
+/// The block that the selectors of a rule share is read once however many of them match: for all elements
+/// where its bytes are counted, each match counting all of them, and for each element where the element's
+/// properties and those `:not()` rules set are worked out.
+#[test]
+fn a_block_is_read_once_for_all_its_selectors() {
+    const DECLARATIONS: u64 = 30;
+    let read = |selectors: u64, elements: u64| {
+        let list: Vec<String> = (0..selectors).map(|i| format!("rect:not(.c{i})")).collect();
+        // `p10:v;` and so on: 4 bytes of name and value each.
+        let block: String = (10..10 + DECLARATIONS).map(|i| format!("p{i}:v;")).collect();
+        let rects = "<rect/>".repeat(elements as usize);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{}{{{block}}}</style>{rects}</svg>"#, list.join(","));
+        let doc = roxmltree::Document::parse(&svg).unwrap();
+        let rects = || doc.descendants().filter(|n| n.has_tag_name("rect"));
+        let before = declarations_read();
+        let st = Styles::new(&doc);
+        for n in rects() {
+            assert_eq!(st.matched_bytes(n, 16, &mut 0, u64::MAX), Some(selectors * DECLARATIONS * (16 + 4)));
+        }
+        let measured = declarations_read() - before;
+        let before = declarations_read();
+        for n in rects() {
+            assert_eq!(st.declared(n).len() as u64, DECLARATIONS);
+        }
+        let declared = declarations_read() - before;
+        let before = declarations_read();
+        for n in rects() {
+            let set = st.set_by_not_rules(n);
+            assert_eq!(set.len() as u64, DECLARATIONS, "each property once");
+            assert_eq!(set.first(), Some(&("p10".to_string(), "v".to_string())));
+        }
+        (measured, declared, declarations_read() - before)
+    };
+    assert_eq!(read(20, 5), (DECLARATIONS, 5 * DECLARATIONS, 5 * DECLARATIONS));
+    assert_eq!(read(40, 10), (DECLARATIONS, 10 * DECLARATIONS, 10 * DECLARATIONS));
+}
+
+/// The block that the selectors of a rule share counts with the most specific of those that match an
+/// element, wherever it is in the list, and the last value of a property in the block wins.
+#[test]
+fn a_block_counts_with_its_most_specific_matching_selector() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            #r, rect { fill: red; fill: green }
+            rect, #r { stroke: red }
+            rect, #other { opacity: 0.5 }
+            rect.a { fill: blue; stroke: blue; opacity: 1 }
+            </style><rect id="r" class="a"/></svg>"#,
+        |doc, st| {
+            let own = |name: &str| st.own(by_id(doc, "r"), name);
+            assert_eq!(own("fill").as_deref(), Some("green"));
+            assert_eq!(own("stroke").as_deref(), Some("red"));
+            assert_eq!(own("opacity").as_deref(), Some("1"));
+        },
+    );
+}
+
+/// Rules that set the same properties in blocks of their own give each property once, in the order the
+/// first of them sets it, with the value of the last.
+#[test]
+fn not_rules_with_blocks_of_their_own_give_each_property_once() {
+    with_doc(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>
+            rect:not(.a), rect:not(.b) { fill: red; stroke: red }
+            rect:not(.c) { stroke: blue; opacity: 1 }
+            </style><rect id="r"/></svg>"#,
+        |doc, st| {
+            let set = st.set_by_not_rules(by_id(doc, "r"));
+            let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(set, [("fill", "red"), ("stroke", "blue"), ("opacity", "1")]);
+        },
+    );
 }
 
 #[test]

@@ -98,7 +98,7 @@ badge = "Continue"
 [[cursor]]
 id = "AnchorPoint"
 icon = "cursor-anchor-point"
-hotspot = [12.0, 6.0]
+hotspot = [12.0, 3.5]
 
 [[cursor]]
 id = "Curvature"
@@ -211,7 +211,7 @@ pointer = "Crosshair"
 [[cursor]]
 id = "Lasso"
 icon = "dc-lasso"
-hotspot = [4.3, 21.4]
+hotspot = [4.52, 20.65]
 
 [[cursor]]
 id = "MagicWand"
@@ -435,3 +435,33 @@ id = "SmartPen"
 icon = "cursor-pen-smart"
 hotspot = [2.0, 2.0]
 
+
+[[cursor]]
+id = "LineSegment"
+icon = "cursor-mark-line-segment"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "Arc"
+icon = "cursor-mark-arc"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "ThreePointArc"
+icon = "cursor-mark-three-point-arc"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "Spiral"
+icon = "cursor-mark-spiral"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "RectangularGrid"
+icon = "cursor-mark-rectangular-grid"
+pointer = "Crosshair"
+
+[[cursor]]
+id = "PolarGrid"
+icon = "cursor-mark-polar-grid"
+pointer = "Crosshair"

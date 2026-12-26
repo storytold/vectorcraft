@@ -100,6 +100,7 @@ fn a_linear_gradient_pads_with_its_stops_repeated_over_the_area() {
     assert_eq!((p.geom.start, p.geom.end), (Point::new(-10.0, 0.0), Point::new(30.0, 0.0)));
     let offsets: Vec<f32> = p.gradient.stops.iter().map(|s| s.offset).collect();
     assert_eq!(offsets, [0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0]);
+    // test-lint: allow all-unguarded the offsets asserted above are those of the 8 stops
     assert!(p.gradient.stops.iter().step_by(2).all(|s| s.color == Color::BLACK && (s.midpoint - 0.3).abs() < 1e-6));
     assert_eq!((p.gradient.spread, p.gradient.repeats), (GradientSpread::Pad, 1));
     // Every point gets the color the gradient gives it.
@@ -107,6 +108,7 @@ fn a_linear_gradient_pads_with_its_stops_repeated_over_the_area() {
         let q = Point::new(x, 5.0);
         let want = g.sample(g.spread_param(geom.param_at(GradientKind::Linear, q)) as f32).0;
         let got = p.gradient.sample(p.geom.param_at(GradientKind::Linear, q) as f32).0;
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(want.to_rgb().iter().zip(got.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-4), "{x}: {want:?} vs {got:?}");
     }
 }
@@ -134,6 +136,7 @@ fn reflected_and_repeated_hue_turns_keep_every_color() {
         vec![red, GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]
     };
     let near = |a: Color, b: Color, what: &str| {
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(a.to_rgb().iter().zip(b.to_rgb()).all(|(x, y)| (x - y).abs() < 1.0 / 255.0), "{what}: {a:?} vs {b:?}");
     };
     for method in [GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
@@ -257,6 +260,7 @@ fn the_innermost_level_is_found_between_samples() {
     for q in [Point::new(0.05, 7.8125), Point::new(0.1, 7.9)] {
         let want = g.sample(g.spread_param(geom.param_at(GradientKind::Radial, q)) as f32).0.to_rgb();
         let got = p.gradient.sample(p.geom.param_at(GradientKind::Radial, q) as f32).0.to_rgb();
+        // test-lint: allow all-unguarded want and got are [f32; 3]
         assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{q:?}: {want:?} vs {got:?}");
     }
 }
@@ -280,6 +284,7 @@ fn the_innermost_level_is_found_along_a_very_long_side() {
                 assert!((40.0..200.0).contains(&level), "{kind:?} {q:?}: level {level}");
                 let want = g.sample(g.spread_param(level) as f32).0.to_rgb();
                 let got = p.gradient.sample(p.geom.param_at(kind, q) as f32).0.to_rgb();
+                // test-lint: allow all-unguarded want and got are [f32; 3]
                 assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{kind:?} {q:?}: {want:?} vs {got:?}");
             }
         }
@@ -324,6 +329,7 @@ fn close_stops_are_written_only_where_they_stay_apart() {
         let q = Point::new(x, 0.1);
         let want = g.sample(g.spread_param(geom.param_at(GradientKind::Diamond, q)) as f32).0.to_rgb();
         let got = p.gradient.sample(p.geom.param_at(GradientKind::Diamond, q) as f32).0.to_rgb();
+        // test-lint: allow all-unguarded want and got are [f32; 3]
         assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{x}: {want:?} vs {got:?}");
     }
 }

@@ -8,6 +8,7 @@ mod alternates;
 mod axes;
 mod bidi;
 mod bitmaps;
+mod by_run;
 mod char_list;
 mod colr;
 mod combos;
@@ -23,17 +24,21 @@ mod inline;
 mod joiners;
 mod justify;
 mod kept_layouts;
+mod kern_order;
 mod kerning_before;
 mod ligature_carets;
 mod path_joins;
 mod recently_added;
+pub(crate) mod regular_style;
+mod restyle;
 mod ruby;
+mod scale_attributes;
 mod scripts;
 mod shape_plans;
 mod similar;
 mod snap;
 mod svg_glyphs;
-mod sysfonts;
+pub(crate) mod sysfonts;
 mod tsume;
 mod typo;
 mod variable;
@@ -295,12 +300,59 @@ fn an_aligned_line_leaves_its_last_characters_tracking_out_of_its_width() {
         assert!(near(start(&centred), (300.0 - (w - after)) / 2.0), "{tracking}: centred area type starts at {}", start(&centred));
         let right = area("Wave", st.clone(), frame, Justify::Right);
         assert!(near(end(&right) - after, 300.0), "{tracking}: right aligned area type ends {} past its edge", end(&right) - after - 300.0);
-        // A line that ends in a space keeps its last letter's tracking: the space comes after it.
+        // A line that ends in a space keeps its last letter's tracking: the space comes after it,
+        // and only the space's own tracking hangs past the edge.
         let spaced = area("Wave ", st, frame, Justify::Right);
         let l = layout(db(), &spaced);
-        let e = l.glyphs.iter().find(|g| g.byte == 3).unwrap();
-        assert!(near(e.origin.x + e.advance, 300.0), "{tracking}: before a space the line ends at {}", e.origin.x + e.advance);
+        let space = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+        assert!(
+            near(space.origin.x + space.advance - after, 300.0),
+            "{tracking}: the space ends {} past the edge",
+            space.origin.x + space.advance - after - 300.0
+        );
     }
+}
+
+/// Spaces typed before a paragraph's end or a forced line break count in an aligned line's width,
+/// all but the tracking after the last one, as the page of users' `.ai` files sets them: a centred
+/// line is centred with them and a right-aligned line ends them on its anchor.
+#[test]
+fn an_aligned_line_counts_the_spaces_typed_at_its_end() {
+    // 200/1000 of a 20 pt em.
+    let (st, after) = (CharStyle { tracking: 200.0, ..style(20.0) }, 4.0);
+    let aligned = |text: &str, justify: Justify| {
+        let mut o = point(text, st.clone());
+        o.para.justify = justify;
+        layout(db(), &o)
+    };
+    let bare = aligned("Zorbin", Justify::Center).glyphs[0].origin.x;
+    for (text, ending) in [("Zorbin  ", "a paragraph's end"), ("Zorbin  \u{2028}Zorbin", "a forced line break")] {
+        let lay = aligned(text, Justify::Center);
+        // The first line's glyphs up to its last space, each with its tracking.
+        let width: f64 = lay.glyphs.iter().filter(|g| g.line == 0 && g.byte < 8).map(|g| g.advance).sum::<f64>() - after;
+        let start = lay.glyphs[0].origin.x;
+        assert!(start < bare, "{ending}: the spaces move the line left of {bare}, to {start}");
+        assert!((start + width / 2.0).abs() < 1e-6, "{ending}: centred from {start}, not {}", -width / 2.0);
+        let lay = aligned(text, Justify::Right);
+        let last = lay.glyphs.iter().find(|g| g.byte == 7).unwrap();
+        let end = last.origin.x + last.advance - after;
+        assert!(end.abs() < 1e-6, "{ending}: right aligned, the spaces end {end} from the anchor");
+    }
+    // Desired word spacing scales a space's tracking with its advance: the tracking left out is
+    // the scaled one.
+    let mut spaced = point("Zorbin  ", st.clone());
+    spaced.para.justify = Justify::Right;
+    spaced.para.justification.word_spacing = [0.0, 50.0, 100.0];
+    let lay = layout(db(), &spaced);
+    let last = lay.glyphs.iter().find(|g| g.byte == 7).unwrap();
+    let end = last.origin.x + last.advance - after * 0.5;
+    assert!(end.abs() < 1e-6, "at 50% Desired word spacing the spaces end {end} from the anchor");
+    // In area type they count only as far as the frame has room: more spaces than fit take the
+    // line to the frame's left edge, not past it.
+    let frame = Rect::new(0.0, 0.0, 120.0, 100.0);
+    let lay = layout(db(), &area(&format!("Zorbin{}", " ".repeat(40)), st, frame, Justify::Right));
+    assert_eq!(lay.lines.len(), 1, "the spaces don't wrap");
+    assert!(lay.glyphs[0].origin.x.abs() < 1e-6, "the line starts {} from the frame's left edge", lay.glyphs[0].origin.x);
 }
 
 /// Right-aligned area type with a tab sets the text after its last tab as it sets a right-aligned
@@ -319,8 +371,9 @@ fn the_text_after_the_last_tab_of_right_aligned_type_leaves_its_last_tracking_ou
 /// Which lines leave the tracking after their last character out of their width
 /// (`LineInfo::trailing`): those a paragraph's end, a forced line break or a wrap ends, also a
 /// wrap at a space (the space hangs past the line). Spaces typed before a paragraph's end or a
-/// forced line break end the line themselves, and the letter before them keeps its tracking. So
-/// do a line a hyphen ends, one whose last character hangs (burasagari, Optical Margin
+/// forced line break end the line themselves, and the letter before them keeps its tracking; they
+/// count in the width, less the last one's tracking (negative `trailing`), but not a tab. The
+/// tracking stays in a line a hyphen ends, one whose last character hangs (burasagari, Optical Margin
 /// Alignment), a justified line, right-to-left lines and lines ending in a right-to-left run,
 /// vertical type and type on a path.
 #[test]
@@ -338,8 +391,12 @@ fn which_lines_leave_the_tracking_after_their_last_character_out() {
     assert_eq!(trailing(&area("Wave Wave", st.clone(), narrow, Justify::Center)), [t, t], "a wrap at a space");
     assert_eq!(trailing(&area("Wave-Wave", st.clone(), narrow, Justify::Center)), [t, t], "a wrap after a hyphen");
     assert_eq!(trailing(&centred("Wave\u{2028}Wave")), [t, t], "a forced line break");
-    assert_eq!(trailing(&centred("Wave \u{2028}Wave")), [0.0, t], "a space typed before a forced line break");
-    assert_eq!(trailing(&centred("Wave \nWave")), [0.0, t], "a space typed before a paragraph's end");
+    // A space typed at the end counts, all but its tracking: the alignment ends past `x1`.
+    let space = layout(db(), &centred("Wave ")).glyphs[4].advance - t;
+    assert_eq!(trailing(&centred("Wave \u{2028}Wave")), [-space, t], "a space typed before a forced line break");
+    assert_eq!(trailing(&centred("Wave \nWave")), [-space, t], "a space typed before a paragraph's end");
+    assert_eq!(trailing(&centred("Wave\t\nWave")), [0.0, t], "a tab typed before a paragraph's end");
+    assert_eq!(trailing(&centred("Wave \t\nWave")), [0.0, t], "a space and a tab typed before a paragraph's end");
     // Hyphenated: the hyphen ends the line, and has no tracking.
     let mut hyphenated = area("internationalization", st.clone(), Rect::new(0.0, 0.0, 120.0, 300.0), Justify::Right);
     hyphenated.para.hyphenate = true;
@@ -365,16 +422,223 @@ fn which_lines_leave_the_tracking_after_their_last_character_out() {
     let mut vertical = centred("Wave");
     vertical.vertical = true;
     assert_eq!(trailing(&vertical), [0.0], "vertical type");
-    // Type on a path, centred: as wide as all its advances.
+    // Type on a path: its line runs along the path, and its alignment leaves the tracking out
+    // along it (`a_line_on_a_path_leaves_its_last_characters_tracking_out`).
     let mut on_path = centred("Wave");
-    let w = width(&on_path);
+    on_path.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(500.0)), start: 0.0, end: None };
+    assert_eq!(trailing(&on_path), [0.0], "type on a path");
+}
+
+/// A straight path `len` long, left to right along y = 50.
+fn straight_path(len: f64) -> kurbo::BezPath {
     let mut line = kurbo::BezPath::new();
     line.move_to((0.0, 50.0));
-    line.line_to((500.0, 50.0));
-    on_path.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
-    let lay = layout(db(), &on_path);
-    assert_eq!(lay.lines[0].trailing, 0.0, "type on a path");
-    assert!((lay.glyphs[0].origin.x - (500.0 - w) / 2.0).abs() < 1e-6, "{}", lay.glyphs[0].origin.x);
+    line.line_to((len, 50.0));
+    line
+}
+
+/// Centred and right-aligned type on a path is aligned along the path without the tracking after
+/// its last character, as point type is: the page of users' `.ai` files centres tracked path type
+/// so. The tracking stays in the last glyph's advance, a line that ends in a space keeps it, and
+/// what fits on the path is as before.
+#[test]
+fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    // 200/1000 of a 20 pt em.
+    let (st, after) = (CharStyle { tracking: 200.0, ..style(20.0) }, 4.0);
+    let on_path = |text: &str, len: f64, justify: Justify| {
+        let mut o = point(text, st.clone());
+        o.para.justify = justify;
+        o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(len)), start: 0.0, end: None };
+        layout(db(), &o)
+    };
+    let end = |l: &TextLayout| {
+        let last = l.glyphs.last().unwrap();
+        last.origin.x + last.advance
+    };
+    let w = width(&point("Wave", st.clone()));
+    assert!(near(on_path("Wave", 500.0, Justify::Left).glyphs[0].origin.x, 0.0), "left aligned, it starts at the path's start");
+    let centred = on_path("Wave", 500.0, Justify::Center);
+    assert!(
+        near(centred.glyphs[0].origin.x, (500.0 - (w - after)) / 2.0),
+        "centred from {}, not {}",
+        centred.glyphs[0].origin.x,
+        (500.0 - (w - after)) / 2.0
+    );
+    assert!(near(end(&centred) - centred.glyphs[0].origin.x, w), "the last glyph keeps its tracking");
+    let right = on_path("Wave", 500.0, Justify::Right);
+    assert!(near(end(&right) - after, 500.0), "right aligned, the last glyph ends {} past the path's end", end(&right) - after - 500.0);
+    // A line that ends in a space is aligned with all its advances.
+    let spaced = on_path("Wave ", 500.0, Justify::Center);
+    assert!(
+        near(spaced.glyphs[0].origin.x, (500.0 - width(&point("Wave ", st.clone()))) / 2.0),
+        "before a space, centred from {}",
+        spaced.glyphs[0].origin.x
+    );
+    // A path just as long as the line holds all of it, centred or right aligned; one shorter, by
+    // less than that tracking, doesn't.
+    for justify in [Justify::Center, Justify::Right] {
+        let fits = on_path("Wave", w, justify);
+        assert!(!fits.overflow && fits.glyphs.len() == 4, "{justify:?}: a path as long as the line holds it");
+        let short = on_path("Wave", w - after / 2.0, justify);
+        assert!(short.overflow && short.glyphs.len() == 3, "{justify:?}: a path shorter than the line doesn't hold it");
+        assert!(near(short.glyphs[0].origin.x, 0.0), "{justify:?}: what fits starts at the path's start, not {}", short.glyphs[0].origin.x);
+    }
+    let plain = style(20.0);
+    // A last character whose tracking takes its advance to nothing still leaves the tracking out.
+    let w = width(&point("W", plain.clone()));
+    let mut o = point("WaveW", plain.clone());
+    o.runs = vec![TextRun::new("Wave", plain.clone()), TextRun::new("W", CharStyle { tracking: -w / 20.0 * 1000.0, ..plain.clone() })];
+    o.para.justify = Justify::Center;
+    let total = width(&o);
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(500.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(lay.glyphs[4].advance.abs() < 1e-9, "the last W takes {}", lay.glyphs[4].advance);
+    let start = lay.glyphs[0].origin.x;
+    assert!(near(start, (500.0 - (total + w)) / 2.0), "centred from {start}, not {}", (500.0 - (total + w)) / 2.0);
+}
+
+/// On an open path a centred or right-aligned line moves no further than keeps the middle of every
+/// glyph's step on the path, at its end and at its start, unless the text starts before the path.
+#[test]
+fn a_line_on_an_open_path_keeps_every_glyph_on_it() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    // On an open path the last glyph stays on it, even with more tracking than its width.
+    let wide = CharStyle { tracking: 2000.0, ..style(20.0) };
+    let mut o = point("Wil", wide.clone());
+    o.para.justify = Justify::Right;
+    let w = width(&point("Wil", wide));
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(w + 50.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    let (l, prev) = (&lay.glyphs[2], &lay.glyphs[1]);
+    assert!(l.origin.x > prev.origin.x + prev.advance - 1e-6, "the l starts {} after the i's step", l.origin.x - prev.origin.x - prev.advance);
+    assert!(
+        l.origin.x + l.advance / 2.0 <= w + 50.0 + 1e-6,
+        "the l's step is centred {} past the path's end",
+        l.origin.x + l.advance / 2.0 - w - 50.0
+    );
+    // A step that goes back leaves an earlier glyph's middle farthest along: the line moves no
+    // further than keeps it on the path, and every glyph follows on from the one before.
+    let (plain, back, on) = (style(20.0), CharStyle { tracking: -1500.0, ..style(20.0) }, CharStyle { tracking: 1500.0, ..style(20.0) });
+    let mut o = point("Wiii", plain.clone());
+    o.runs = vec![TextRun::new("Wi", plain.clone()), TextRun::new("i", back), TextRun::new("i", on)];
+    o.para.justify = Justify::Right;
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(300.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(!lay.overflow && lay.glyphs.len() == 4, "the path holds the line");
+    let second = lay.glyphs[1].origin.x + lay.glyphs[1].advance / 2.0;
+    assert!(second > lay.glyphs[3].origin.x + lay.glyphs[3].advance / 2.0, "the second glyph's middle is farther along than the last's");
+    assert!(near(second, 300.0), "the line moves until the second glyph's middle is at the path's end, not {second}");
+    for (a, b) in lay.glyphs.iter().zip(&lay.glyphs[1..]) {
+        assert!(near(b.origin.x, a.origin.x + a.advance), "a glyph starts {} from where the one before ends", b.origin.x - a.origin.x - a.advance);
+    }
+    // Negative tracking after the last character moves the line back: no further than keeps the
+    // nearest step's middle on the path, here the first's, whose step goes back.
+    let mut o = point("iWW", plain.clone());
+    o.runs = vec![
+        TextRun::new("i", CharStyle { tracking: -1000.0, ..plain.clone() }),
+        TextRun::new("W", plain.clone()),
+        TextRun::new("W", CharStyle { tracking: -200.0, ..plain.clone() }),
+    ];
+    o.para.justify = Justify::Right;
+    let total = width(&o);
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(total + 9.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(!lay.overflow && lay.glyphs.len() == 3 && lay.glyphs[0].advance < 0.0, "the path holds the line, its first step going back");
+    for (a, b) in lay.glyphs.iter().zip(&lay.glyphs[1..]) {
+        assert!(near(b.origin.x, a.origin.x + a.advance), "a glyph starts {} from where the one before ends", b.origin.x - a.origin.x - a.advance);
+    }
+    // The first glyph's middle at the path's start: the second glyph starts half its step before.
+    let second = lay.glyphs[1].origin.x;
+    assert!(
+        near(second, lay.glyphs[0].advance / 2.0),
+        "the line moves back until the first glyph's middle is at the path's start: the second starts at {second}"
+    );
+    // Text that starts before an open path hides the glyphs before it: no limit there.
+    let mut o = point("WWWWWWWW", plain.clone());
+    o.runs = vec![TextRun::new("WWWWWWW", plain.clone()), TextRun::new("W", CharStyle { tracking: -200.0, ..plain.clone() })];
+    o.para.justify = Justify::Right;
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(100.0)), start: -0.5, end: None };
+    let lay = layout(db(), &o);
+    assert!(lay.glyphs[0].origin.x + lay.glyphs[0].advance / 2.0 <= 0.0, "the first glyph's middle is before the path's start");
+    let last = lay.glyphs.last().unwrap();
+    assert!(
+        near(last.origin.x + last.advance + 4.0, 100.0),
+        "right aligned, the last glyph ends {} from the path's end",
+        last.origin.x + last.advance + 4.0 - 100.0
+    );
+}
+
+/// Right-aligned type on a path that overflows is placed with the tracking after its last character
+/// counted, also when right-to-left text after it makes the line keep the start of its text.
+#[test]
+fn overflowing_type_on_a_path_counts_its_last_tracking() {
+    // 200/1000 of a 20 pt em after each letter.
+    let st = CharStyle { tracking: 200.0, ..style(20.0) };
+    let w = width(&point("WW", st.clone()));
+    let mut o = point("WWW\u{5d0}", st);
+    o.para.justify = Justify::Right;
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(w + 1.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(lay.overflow && lay.glyphs.len() == 2 && lay.glyphs.iter().all(|g| g.byte < 2), "the first two W fit: {:?}", lay.lines);
+    let last = &lay.glyphs[1];
+    let end = last.origin.x + last.advance;
+    assert!((end - (w + 1.0)).abs() < 1e-6, "with its tracking, the second W ends {} from the path's end", end - w - 1.0);
+}
+
+/// With Spacing, type on a path is spaced from where the line starts: where it starts without the
+/// tracking after its last character when it fits, and with it when it doesn't.
+#[test]
+fn a_line_on_a_path_with_spacing_is_spaced_from_where_it_starts() {
+    let plain = style(20.0);
+    // With Spacing on an open path that bends near its end, the glyphs are spaced from where the
+    // line starts: right aligned, they sit as left-aligned type started there sits.
+    let mut bent = straight_path(300.0);
+    bent.quad_to((340.0, 50.0), (340.0, 90.0));
+    let bent = PathData::from_bezpath(&bent);
+    let len = craft_geom::ArcPath::new(&bent).len();
+    let mut o = point("Wavelengths", plain.clone());
+    o.runs = vec![TextRun::new("Wavelength", plain.clone()), TextRun::new("s", CharStyle { tracking: 2000.0, ..plain.clone() })];
+    o.para.justify = Justify::Right;
+    o.path_spacing = 10.0;
+    o.kind = TextKind::OnPath { path: bent.clone(), start: 0.0, end: None };
+    let right = layout(db(), &o);
+    let s0 = right.glyphs[0].origin.x;
+    assert!((right.glyphs[0].origin.y - 50.0).abs() < 1e-6 && s0 + right.glyphs[0].advance < 300.0, "the line starts on the straight part, at {s0}");
+    assert!(right.glyphs.last().unwrap().origin.y > 50.0 + 1e-3, "the line ends on the bend");
+    o.para.justify = Justify::Left;
+    o.kind = TextKind::OnPath { path: bent, start: s0 / len, end: None };
+    // (Left aligned, the tracking after the "s" runs past the path's end: it doesn't fit there.)
+    let left = layout(db(), &o);
+    assert_eq!(left.glyphs.len(), right.glyphs.len() - 1);
+    for (r, l) in right.glyphs.iter().zip(&left.glyphs) {
+        assert!((r.origin - l.origin).hypot() < 1e-6, "byte {}: right aligned at {:?}, left aligned from there at {:?}", r.byte, r.origin, l.origin);
+    }
+    // Text that doesn't fit is placed with the tracking counted, its glyphs spaced from there: with
+    // Spacing on a path that bends near its start, overflowing right-aligned type sits as
+    // left-aligned type does.
+    let bent = |straight: f64| {
+        let mut p = kurbo::BezPath::new();
+        p.move_to((0.0, 90.0));
+        p.quad_to((0.0, 50.0), (40.0, 50.0));
+        p.line_to((40.0 + straight, 50.0));
+        PathData::from_bezpath(&p)
+    };
+    let on = |o: &TextObject, path: PathData, justify: Justify| {
+        let mut o = o.clone();
+        o.para.justify = justify;
+        o.kind = TextKind::OnPath { path, start: 0.0, end: None };
+        layout(db(), &o)
+    };
+    let curve = craft_geom::ArcPath::new(&bent(0.0)).len();
+    let whole = on(&o, bent(400.0), Justify::Left).path_fill.unwrap().0;
+    // A path 10 pt shorter than the line: it fits with the tracking after the "s" left out.
+    let short = bent(whole - 10.0 - curve);
+    let (right, left) = (on(&o, short.clone(), Justify::Right), on(&o, short, Justify::Left));
+    assert!(right.overflow && left.overflow && right.glyphs.len() == left.glyphs.len(), "both overflow alike");
+    for (r, l) in right.glyphs.iter().zip(&left.glyphs) {
+        assert!((r.origin - l.origin).hypot() < 1e-6, "byte {}: overflowing right aligned at {:?}, left aligned at {:?}", r.byte, r.origin, l.origin);
+    }
 }
 
 /// Justification… Desired Glyph Scaling scales each glyph's advance with the tracking in it: an
@@ -393,7 +657,8 @@ fn an_aligned_line_leaves_out_its_last_tracking_as_glyph_scaling_sets_it() {
 }
 
 /// The factor tracking and manual kerning take from the Horizontal Scale: the scale in horizontal
-/// type, 1 in vertical type and for a scale that isn't a positive number.
+/// type, 1 in vertical type and for a scale that isn't a positive number. A character standing
+/// upright in vertical type takes the Vertical Scale instead.
 #[test]
 fn spacing_scale_is_the_horizontal_scale_of_horizontal_type() {
     let at = |h_scale: f64, vertical: bool| spacing_scale(&CharStyle { h_scale, ..style(20.0) }, vertical);
@@ -402,7 +667,9 @@ fn spacing_scale_is_the_horizontal_scale_of_horizontal_type() {
     assert_eq!(at(50.0, true), 1.0, "vertical type keeps the em");
     for junk in [0.0, -50.0, f64::NAN, f64::INFINITY] {
         assert_eq!(at(junk, false), 1.0, "{junk}");
+        assert_eq!(upright_spacing_scale(&CharStyle { v_scale: junk, ..style(20.0) }), 1.0, "{junk}");
     }
+    assert_eq!(upright_spacing_scale(&CharStyle { h_scale: 50.0, v_scale: 250.0, ..style(20.0) }), 2.5);
 }
 
 #[test]
@@ -426,6 +693,96 @@ fn underline_and_strikethrough_bars() {
     assert!(under.height() < 3.0 && strike.height() < 3.0);
     // No bars for plain text.
     assert!(decorations(&layout(db(), &point("ab", style(20.0))), db(), &point("ab", style(20.0))).is_empty());
+}
+
+/// The letter of [`db_with_cff`]'s added font, a single upright box: its `CFF2` outline runs against
+/// `glyf` ones, such as the stem of "I" in the default font.
+const CFF: char = crate::test_fonts::VARIED_VERTICAL_GLYPH;
+
+/// The bundled fonts and the family of [`CFF`]'s font.
+fn db_with_cff() -> FontDb {
+    let db = FontDb::with_font_dirs(vec![]);
+    assert!(db.add_font(crate::test_fonts::cff2_vertical_metrics_font(0, 0, false).expect("the test font builds")) > 0);
+    db
+}
+
+/// A 20 pt run of `ch` ([`CFF`] in its own font).
+fn plain_run(ch: char) -> TextRun {
+    let mut st = style(20.0);
+    if ch == CFF {
+        st.font_family = crate::test_fonts::VARIABLE_LIGATURE_CARET_FAMILY.into();
+    }
+    TextRun { text: ch.into(), style: st, inline: None }
+}
+
+fn struck_run(ch: char) -> TextRun {
+    let mut run = plain_run(ch);
+    run.style.strikethrough = true;
+    run
+}
+
+/// Glyph `g`'s outline as its font draws it, in text space.
+fn font_outline(db: &FontDb, g: &PositionedGlyph) -> kurbo::BezPath {
+    g.xf * (*db.outline(&db.face_by_id(g.font_id).unwrap(), g.gid)).clone()
+}
+
+/// `CFF` outlines run against `glyf` ones: under a strikethrough, a letter of either kind stays
+/// filled where the bar crosses it, in its run's path and in the whole type's, also when one type
+/// object has both.
+#[test]
+fn a_strikethrough_leaves_letters_of_either_outline_format_filled() {
+    let db = db_with_cff();
+    for runs in [vec![struck_run(CFF)], vec![struck_run('I')], vec![struck_run(CFF), struck_run('I')], vec![struck_run('I'), struck_run(CFF)]] {
+        let name: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let mut t = point("", style(20.0));
+        t.runs = runs;
+        let l = layout(&db, &t);
+        let bars = decorations(&l, &db, &t);
+        assert_eq!((l.glyphs.len(), bars.len()), (t.runs.len(), t.runs.len()), "{name}");
+        let mut whole = l.to_bezpath();
+        bars.iter().for_each(|(_, bar)| whole.extend(bar.iter()));
+        for (g, (_, bar)) in l.glyphs.iter().zip(&bars) {
+            // The bar is as long as the letter's advance, which can end before the middle of its outline.
+            let crossing = g.outline.bounding_box().intersect(bar.bounding_box()).center();
+            assert!(g.outline.winding(crossing) != 0 && bar.winding(crossing) != 0, "{name}, run {}: the bar crosses the letter", g.run);
+            let mut run = g.outline.clone();
+            run.extend(bar.iter());
+            assert_ne!(run.winding(crossing), 0, "{name}, run {}: no hole in its own path", g.run);
+            assert_ne!(whole.winding(crossing), 0, "{name}, run {}: no hole in the whole type's path", g.run);
+        }
+    }
+}
+
+/// Bars leave type whose outlines all run one way as its fonts draw it. In type that mixes both
+/// ways, the fewer letters are turned round, an undecorated run's too.
+#[test]
+fn bars_turn_only_the_fewer_letters_of_type_that_mixes_directions() {
+    let db = db_with_cff();
+    assert!(font_outline(&db, &layout(&db, &TextObject { runs: vec![plain_run(CFF)], ..point("", style(20.0)) }).glyphs[0]).area() < 0.0);
+    // The runs, and which of their letters are turned.
+    let cases = [
+        (vec![struck_run(CFF)], vec![false]),
+        (vec![struck_run('I')], vec![false]),
+        (vec![struck_run(CFF), plain_run('I'), plain_run(CFF)], vec![false, true, false]),
+        (vec![struck_run('I'), plain_run(CFF), plain_run('I')], vec![false, true, false]),
+        // Without bars nothing is turned.
+        (vec![plain_run(CFF), plain_run('I')], vec![false, false]),
+        // A struck line break draws no bar.
+        (vec![plain_run(CFF), plain_run('I'), struck_run('\n')], vec![false, false]),
+    ];
+    for (runs, turned) in cases {
+        let t = TextObject { runs, ..point("", style(20.0)) };
+        let l = layout(&db, &t);
+        let got: Vec<bool> = l.glyphs.iter().map(|g| g.outline.area() * font_outline(&db, g).area() < 0.0).collect();
+        assert_eq!(got, turned, "{:?}", t.plain_text());
+    }
+    // Vertical type and type on a path draw no bars: nothing is turned there either.
+    let mixed = TextObject { runs: vec![struck_run(CFF), struck_run('I')], ..point("", style(20.0)) };
+    let path = PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (200.0, 0.0)).to_path(0.1));
+    for t in [TextObject { vertical: true, ..mixed.clone() }, TextObject { kind: TextKind::OnPath { path, start: 0.0, end: None }, ..mixed }] {
+        let l = layout(&db, &t);
+        assert!(l.glyphs[0].outline.area() < 0.0 && l.glyphs[1].outline.area() > 0.0, "vertical {}", t.vertical);
+    }
 }
 
 #[test]
@@ -520,6 +877,229 @@ fn fit_source_lines_keeps_the_last_lines_the_source_sets() {
     assert!(!fit_source_lines(db(), &mut p, 9));
 }
 
+/// #2769: a source whose lines are each a little shorter than they are here sets a last line more
+/// than a descent past the frame's bottom: the frame grows from its bottom by the least that lays
+/// the source's lines out, and only as many as the source has.
+#[test]
+fn fit_lines_grows_the_frame_until_the_source_s_lines_fit() {
+    let text = "one\ntwo\nthree";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let need = tall.lines[2].baseline + tall.lines[2].descent;
+    // More than a descent short: fit_source_lines leaves it, fit_lines doesn't.
+    let frame = Rect::new(0.0, 0.0, 200.0, tall.lines[1].baseline + tall.lines[1].descent + 1.0);
+    let mut t = area(text, style(12.0), frame, Justify::Left);
+    assert!(!fit_source_lines(db(), &mut t, 3));
+    // A source with no more lines than fit leaves the frame as it is.
+    assert!(!fit_lines(db(), &mut t, 2));
+    assert!(fit_lines(db(), &mut t, 3));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 3);
+    let TextKind::Area { frame: grown } = &t.kind else { panic!("area type") };
+    let grown = grown.bounds().unwrap();
+    assert!(grown.y0 == frame.y0 && grown.y1 > need - 0.5 && grown.y1 < need + 0.5, "{grown:?}, needs {need}");
+    // Fitted, nothing more to do.
+    assert!(!fit_lines(db(), &mut t, 3));
+    // A source that sets two of the three lines keeps the third overset.
+    let mut t = area(text, style(12.0), frame, Justify::Left);
+    assert!(!fit_lines(db(), &mut t, 2));
+    // Point type and vertical type aren't fitted.
+    let mut p = point(text, style(12.0));
+    assert!(!fit_lines(db(), &mut p, 9));
+    let mut v = area(text, style(12.0), frame, Justify::Left);
+    v.vertical = true;
+    assert!(!fit_lines(db(), &mut v, 9));
+}
+
+/// #2769: in a frame of two columns, four lines alike gain their second line in each column at
+/// one height, so no height shows three. A source that sets three keeps its frame, rather than
+/// showing the fourth line it keeps overset; a source that sets four gets them.
+#[test]
+fn fit_lines_never_shows_more_lines_than_the_source() {
+    let text = "one\ntwo\nthree\nfour";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let frame = Rect::new(0.0, 0.0, 200.0, tall.lines[0].baseline + tall.lines[0].descent + 1.0);
+    let columns = |frame: Rect| {
+        let mut t = area(text, style(12.0), frame, Justify::Left);
+        (t.area.columns, t.area.gutter) = (2, 0.0);
+        t
+    };
+    let mut t = columns(frame);
+    assert_eq!(layout(db(), &t).lines.len(), 2);
+    let before = t.kind.clone();
+    assert!(!fit_lines(db(), &mut t, 3));
+    assert_eq!(t.kind, before);
+    assert!(fit_lines(db(), &mut t, 4));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 4);
+}
+
+/// #2769: the frame grows to the last line the source sets and leaves the lines after it overset,
+/// whether the growth by a descent shows none, some or all of the lines that are missing.
+#[test]
+fn fit_lines_goes_past_the_descent_and_leaves_the_source_s_overset_lines() {
+    let text = "one\ntwo\nthree\nfour\nfive";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let bottom = |line: usize| tall.lines[line].baseline + tall.lines[line].descent;
+    let frame = |height: f64| area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, height), Justify::Left);
+    let shown = |t: &TextObject| {
+        let laid = layout(db(), t);
+        (laid.lines.len(), laid.overflow)
+    };
+    // Two of the five lines show, and a descent more shows none: the source's third is the last.
+    let mut t = frame(bottom(1) + 1.0);
+    assert_eq!(shown(&t), (2, true));
+    assert!(fit_lines(db(), &mut t, 3));
+    assert_eq!(shown(&t), (3, true));
+    // A descent more shows the third line but not the source's fourth.
+    let short = bottom(2) - tall.lines[2].descent / 2.0;
+    let mut by_descent = frame(short);
+    assert!(fit_source_lines(db(), &mut by_descent, 4));
+    assert_eq!(shown(&by_descent), (3, true));
+    let mut t = frame(short);
+    assert!(fit_lines(db(), &mut t, 4));
+    assert_eq!(shown(&t), (4, true));
+    // A descent more shows all the source sets: the frame is the one it gives.
+    let mut t = frame(short);
+    assert!(fit_lines(db(), &mut t, 3));
+    assert_eq!(t.kind, by_descent.kind);
+}
+
+/// #2769: a frame of two rows, each too short for a line, shows nothing. It is taller than a line,
+/// so `fit_first_line` leaves it, and `fit_lines` grows it until the source's lines show. A source
+/// that sets no line in it keeps it as it is.
+#[test]
+fn fit_lines_grows_a_frame_of_rows_that_shows_no_line() {
+    let mut t = area("one\ntwo", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    (t.area.rows, t.area.row_gutter) = (2, Some(0.0));
+    let short = t.kind.clone();
+    assert!(layout(db(), &t).lines.is_empty());
+    assert!(!fit_first_line(db(), &mut t));
+    assert!(!fit_source_lines(db(), &mut t, 2));
+    assert!(!fit_lines(db(), &mut t, 0));
+    assert_eq!(t.kind, short);
+    assert!(fit_lines(db(), &mut t, 2));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 2);
+}
+
+/// #2769: a frame that narrows to a point has room for the second line only once it is much taller
+/// than that line needs, its sides steeper. It stays as it is.
+#[test]
+fn fit_lines_does_not_stretch_a_shaped_frame_far_past_its_lines() {
+    let mut boxed = area("i\ni", style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    (boxed.para.left_indent, boxed.para.right_indent) = (90.0, 90.0);
+    let tall = layout(db(), &boxed);
+    let wedge = |height: f64| {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((200.0, 0.0));
+        path.line_to((100.0, height));
+        path.close_path();
+        TextObject { kind: TextKind::Area { frame: PathData::from_bezpath(&path) }, ..boxed.clone() }
+    };
+    // A line needs room as wide as its ascent between the indents, across its whole height: the
+    // frame height at which each of the two lines has it.
+    let need = |line: usize| {
+        let l = &tall.lines[line];
+        (l.baseline + l.descent) * 200.0 / (200.0 - 180.0 - l.ascent)
+    };
+    let short = need(0) * 1.1;
+    let mut t = wedge(short);
+    let laid = layout(db(), &t);
+    assert!(laid.lines.len() == 1 && laid.overflow);
+    assert_eq!(layout(db(), &wedge(need(1) * 1.1)).lines.len(), 2);
+    assert!(need(1) - short > 100.0, "far more than the 14.4 pt a line takes");
+    let before = t.kind.clone();
+    assert!(!fit_lines(db(), &mut t, 2));
+    assert_eq!(t.kind, before);
+}
+
+/// The room the search gives a line is the line's own: a gap between two rows, each holding one
+/// line, adds nothing to it, and space around a paragraph does.
+#[test]
+fn a_line_s_room_leaves_out_the_gap_between_rows() {
+    use crate::layout::line_pitch;
+    let mut t = area("one\ntwo", style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    let together = layout(db(), &t);
+    let pitch = line_pitch(&t, &together);
+    (t.area.rows, t.area.row_gutter) = (2, Some(360.0));
+    let apart = layout(db(), &t);
+    assert_eq!(apart.lines.len(), 2);
+    assert!(apart.lines[1].baseline - apart.lines[0].baseline > 360.0);
+    assert_eq!(line_pitch(&t, &apart), pitch);
+    t.para.space_before = 30.0;
+    assert!(line_pitch(&t, &apart) > pitch + 29.0);
+}
+
+/// The search has room for lines set apart by a paragraph's Auto Leading share: at 500%, lines of
+/// 12 pt type are 60 pt apart, so the third is far past twice the room 120% would give.
+#[test]
+fn fit_lines_reaches_lines_a_large_auto_leading_sets_apart() {
+    let mut t = area("one\ntwo\nthree", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    t.para.justification.auto_leading = 500.0;
+    let laid = layout(db(), &t);
+    assert!(laid.lines.len() == 1 && laid.overflow);
+    assert!(fit_lines(db(), &mut t, 3));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 3);
+    assert!((fitted.lines[2].baseline - fitted.lines[0].baseline - 120.0).abs() < 1e-6);
+}
+
+/// A line takes its height whatever its leading: at 10% Auto Leading, 1 pt set or a Vertical Scale of
+/// 1000%, a frame of rows that shows no line still grows until each row has room for one.
+#[test]
+fn fit_lines_gives_a_line_of_tight_leading_its_height() {
+    let mut auto = area("one", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    (auto.area.rows, auto.area.row_gutter) = (4, Some(0.0));
+    let (mut set, mut tall) = (auto.clone(), auto.clone());
+    auto.para.justification.auto_leading = 10.0;
+    set.runs[0].style.leading = Some(1.0);
+    tall.runs[0].style.v_scale = 1000.0;
+    for mut t in [auto, set, tall] {
+        assert!(layout(db(), &t).lines.is_empty());
+        assert!(fit_lines(db(), &mut t, 1));
+        let fitted = layout(db(), &t);
+        assert!(!fitted.overflow && fitted.lines.len() == 1);
+    }
+}
+
+/// Each character's Auto leading is its own paragraph's share of its size, also where one run holds
+/// several paragraphs and where the last paragraph is empty.
+#[test]
+fn a_line_s_room_takes_each_paragraph_s_own_auto_leading() {
+    use crate::layout::line_pitch;
+    let share = |auto_leading: f64| {
+        let mut p = vectorcraft_doc::ParaStyle::default();
+        p.justification.auto_leading = auto_leading;
+        p
+    };
+    let pitch = |t: &TextObject| line_pitch(t, &layout(db(), t));
+    let frame = Rect::new(0.0, 0.0, 400.0, 400.0);
+    // One run over three paragraphs, the last one at 500%: 60 pt.
+    let mut t = area("one\ntwo\nthree", style(12.0), frame, Justify::Left);
+    t.set_paragraph_styles(vec![share(120.0), share(120.0), share(500.0)]);
+    assert!((pitch(&t) - 60.0).abs() < 1e-6, "{}", pitch(&t));
+    // The same with nothing in the last paragraph.
+    let mut t = area("one\ntwo\n", style(12.0), frame, Justify::Left);
+    t.set_paragraph_styles(vec![share(120.0), share(120.0), share(500.0)]);
+    assert!((pitch(&t) - 60.0).abs() < 1e-6, "{}", pitch(&t));
+    // Large type at 120% beside small type at 500% (30 pt): the large type's, not 500% of it.
+    let mut t = area("one\n", style(40.0), frame, Justify::Left);
+    t.runs.push(TextRun::new("two", style(6.0)));
+    t.set_paragraph_styles(vec![share(120.0), share(500.0)]);
+    assert!(pitch(&t) >= 48.0 && pitch(&t) < 80.0, "{}", pitch(&t));
+}
+
+/// Type that isn't missing lines is laid out once.
+#[test]
+fn fit_lines_lays_out_type_that_shows_its_lines_once() {
+    let text = "one\ntwo";
+    let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    let before = crate::test_fonts::layouts_on_this_thread();
+    assert!(!fit_lines(db(), &mut t, 9));
+    assert_eq!(crate::test_fonts::layouts_on_this_thread() - before, 1);
+}
+
 #[test]
 fn indents_and_paragraph_spacing() {
     let frame = Rect::new(0.0, 0.0, 200.0, 400.0);
@@ -595,6 +1175,158 @@ fn caret_mapping_round_trip() {
     assert!(t2.y > 0.0 && b2.y > 24.0);
     assert_eq!(hit_byte(&l, Point::new(1000.0, 24.0)), 13);
     assert_eq!(hit_byte(&l, Point::new(-50.0, -100.0)), 0);
+}
+
+/// Area type of 40 pt set with `leading`, tight enough that the bands of its lines overlap.
+fn overlapping_lines(text: &str, leading: f64) -> TextLayout {
+    let st = CharStyle { leading: Some(leading), ..style(40.0) };
+    layout(db(), &area(text, st, Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left))
+}
+
+/// The top and the bottom of a line's band.
+fn band(l: &LineInfo) -> (f64, f64) {
+    (l.baseline - l.ascent, l.baseline + l.descent)
+}
+
+/// Where the bands of two lines overlap, a click on a letter goes to that letter's line, and one on
+/// the blank canvas past the end of the shorter line above goes to that line's end.
+#[test]
+fn a_click_where_lines_overlap_goes_to_the_letter_under_it() {
+    let l = overlapping_lines("H\nHHHHHH", 20.0);
+    let below = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+    let ink = below.outline.bounding_box();
+    let (top, bottom) = (band(&l.lines[0]), band(&l.lines[1]));
+    assert!(ink.x0 > l.lines[0].x1 && ink.y0 + 1.0 < top.1, "setup: past the first line's end, in its band");
+
+    let blank = (bottom.0.max(top.0) + ink.y0) * 0.5;
+    assert!(bottom.0 < blank && blank < ink.y0, "setup: in the second line's band, above its letters");
+    assert_eq!(hit_byte(&l, Point::new(ink.center().x, blank)), 1, "past the end of the short line");
+
+    let on_letters = ink.y0 + 1.0;
+    assert_eq!(hit_byte(&l, Point::new(below.origin.x + below.advance * 0.25, on_letters)), 4, "on a letter of the second line");
+    assert_eq!(hit_byte(&l, Point::new(below.origin.x + 0.01, on_letters)), 4, "in the gap before that letter");
+
+    let first = l.glyphs[0].outline.bounding_box();
+    assert!(on_letters < first.y1, "setup: the letters of both lines overlap");
+    assert_eq!(hit_byte(&l, Point::new(l.glyphs[0].origin.x + l.glyphs[0].advance * 0.25, on_letters)), 0, "on letters of both lines");
+}
+
+/// Where lines overlap, a click on the space between two words, or on the spaces a line starts with,
+/// goes to their line, not to the end of a shorter line above it.
+#[test]
+fn a_click_on_a_space_where_lines_overlap_stays_on_its_line() {
+    for (text, at) in [("H\nHH HH", 4), ("H\n        HH", 8)] {
+        let l = overlapping_lines(text, 20.0);
+        let space = l.glyphs.iter().find(|g| g.byte == at).unwrap();
+        let letter = l.glyphs.last().unwrap().outline.bounding_box();
+        let p = Point::new(space.origin.x + space.advance * 0.25, letter.y0 + 1.0);
+        assert!(space.outline.elements().is_empty() && p.x > l.lines[0].x1, "setup: a space past the first line's end");
+        assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band");
+        assert_eq!(hit_byte(&l, p), at, "{text:?}");
+    }
+}
+
+/// Where a line of small letters that ends in a tall one overlaps the line above, a click under the
+/// line above and over the small letters goes to the line above.
+#[test]
+fn a_tall_letter_takes_no_clicks_over_the_small_letters_of_its_line() {
+    let st = |size| CharStyle { leading: Some(20.0), ..style(size) };
+    let mut t = area("", st(40.0), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    t.runs = vec![TextRun::new("HHHHHH\n", st(40.0)), TextRun::new("HHHH", st(8.0)), TextRun::new("H", st(40.0))];
+    let l = layout(db(), &t);
+    let ink = |byte| l.glyphs.iter().find(|g| g.byte == byte).unwrap().outline.bounding_box();
+    let tall = ink(11);
+    // Each click is over the first letter above: in its first half, then in its second.
+    for (byte, caret, what) in [(8, 0, "between small letters"), (10, 1, "beside the tall letter")] {
+        let small = ink(byte);
+        let p = Point::new(small.center().x, l.lines[0].baseline + 3.0);
+        assert!(p.y < band(&l.lines[0]).1, "setup: in the first line's band, below its letters");
+        assert!(tall.y0 < p.y && p.y < small.y0, "setup: above the small letters, at the tall letter's height");
+        assert_eq!(hit_byte(&l, p), caret, "{what}");
+    }
+}
+
+/// A letter raised by Baseline Shift into the bands of the lines above it takes the clicks on it.
+#[test]
+fn a_click_on_a_letter_raised_over_other_lines_goes_to_it() {
+    let st = CharStyle { leading: Some(12.0), ..style(10.0) };
+    let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    t.runs = vec![TextRun::new("H\nH\nHHHH", st.clone()), TextRun::new("H", CharStyle { baseline_shift: 20.0, ..st })];
+    let l = layout(db(), &t);
+    let raised = l.glyphs.last().unwrap();
+    let on = raised.outline.bounding_box().center();
+    assert!(raised.byte == 8 && on.x > l.lines[0].x1 && on.y < band(&l.lines[2]).0, "setup: above the band of its line");
+    let byte = hit_byte(&l, on);
+    assert!([raised.byte, raised.byte + raised.len].contains(&byte), "beside the raised letter: {byte}");
+}
+
+/// A wide letter turned upright by Character Rotation, far taller than its line, takes the clicks
+/// near its top and near its bottom.
+#[test]
+fn a_click_near_either_end_of_a_tall_turned_letter_goes_to_it() {
+    let st = CharStyle { leading: Some(20.0), ..style(20.0) };
+    let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    let turned = CharStyle { h_scale: 1200.0, rotation: -90.0, ..st.clone() };
+    t.runs = vec![TextRun::new("H\nH\nHH", st.clone()), TextRun::new("H", turned), TextRun::new("\nH", st)];
+    let l = layout(db(), &t);
+    let letter = l.glyphs.iter().find(|g| g.byte == 6).unwrap();
+    let ink = letter.outline.bounding_box();
+    assert!(ink.height() > 100.0 && ink.x0 > l.lines[0].x1, "setup: tall, past the ends of the other lines: {ink:?}");
+    for y in [ink.y0 + 2.0, ink.y1 - 2.0] {
+        let byte = hit_byte(&l, Point::new(ink.center().x, y));
+        assert!([letter.byte, letter.byte + letter.len].contains(&byte), "at {y}: {byte}");
+    }
+}
+
+/// Where lines overlap, the stroke painted above a letter counts as the letter.
+#[test]
+fn a_click_on_a_stroke_where_lines_overlap_goes_to_its_letter() {
+    use vectorcraft_doc::color::{Color, Paint};
+    let black = Paint::solid(Color::BLACK);
+    let st = CharStyle { leading: Some(20.0), stroke: black, stroke_width: 6.0, ..style(40.0) };
+    let mut t = area("H\nHHHHHH", st, Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
+    let l = layout(db(), &t);
+    let letter = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+    let p = Point::new(letter.origin.x + letter.advance * 0.25, letter.outline.bounding_box().y0 - 2.0);
+    assert!(p.x > l.lines[0].x1 && p.y > band(&l.lines[1]).0, "setup: past the first line's end, in both bands");
+    assert_eq!(hit_byte_of(&t, &l, p), 4, "on the stroke");
+    t.runs[0].style.stroke = Paint::None;
+    assert_eq!(hit_byte_of(&t, &l, p), 1, "without a stroke, past the end of the short line");
+}
+
+/// A click on an empty line between two lines of type goes to the empty line, though the band of the
+/// line below reaches there, down to the letters of that line.
+#[test]
+fn a_click_on_an_empty_line_goes_to_it_down_to_the_letters_below() {
+    let l = overlapping_lines("HHHH\n\nHHHH", 30.0);
+    let below = l.glyphs.iter().find(|g| g.byte == 7).unwrap();
+    let ink = below.outline.bounding_box();
+    let from = band(&l.lines[0]).1.max(band(&l.lines[2]).0);
+    assert!(from < ink.y0 && ink.y0 + 1.0 < band(&l.lines[1]).1, "setup: the empty line's band meets the letters below");
+    let x = below.origin.x + below.advance * 0.25;
+    assert_eq!(hit_byte(&l, Point::new(x, (from + ink.y0) * 0.5)), 5, "on the empty line");
+    assert_eq!(hit_byte(&l, Point::new(x, ink.y0 + 1.0)), 7, "on a letter below it");
+}
+
+#[test]
+fn opposite_text_directions_have_two_caret_positions_at_their_boundary() {
+    let text = "abc שלום";
+    let lay = layout(db(), &point(text, style(20.0)));
+    let boundary = text.find('ש').unwrap();
+    let (primary, _) = caret_position(&lay, boundary);
+    let (alternate_top, alternate_bottom, rtl) = alternate_caret_position(&lay, boundary).expect("two different edges");
+    assert!(rtl);
+    let space = lay.glyphs.iter().find(|g| g.len > 0 && g.byte + g.len == boundary).expect("preceding space");
+    let next = lay.glyphs.iter().find(|g| g.len > 0 && g.byte == boundary).expect("following Hebrew glyph");
+    assert!((alternate_top.x - (space.origin.x + space.advance)).abs() < 1e-6, "preceding trailing edge");
+    assert!((primary.x - (next.origin.x + next.advance)).abs() < 1e-6, "following leading edge");
+    assert!((primary.x - alternate_top.x).abs() > 1.0);
+    assert_eq!(alternate_top.x, alternate_bottom.x);
+    assert!(alternate_top.y < alternate_bottom.y);
+    assert!(alternate_caret_position(&lay, boundary + 'ש'.len_utf8()).is_none(), "within the RTL run");
+    assert!(alternate_caret_position(&lay, 1).is_none(), "within the LTR run");
+    assert!(alternate_caret_position(&lay, 0).is_none());
+    assert!(alternate_caret_position(&lay, text.len()).is_none());
 }
 
 #[test]
@@ -1319,6 +2051,7 @@ fn tab_leaders_line_up_from_line_to_line_and_stop_short_of_the_stop() {
     assert!(short.len() > long.len() && long.len() > 10, "{short:?} {long:?}");
     // The longer line's dots are the shorter line's last ones, at the same x.
     let tail = &short[short.len() - long.len()..];
+    // test-lint: allow all-unguarded tail is as long as long, which has more than 10 dots
     assert!(tail.iter().zip(&long).all(|(a, b)| (a - b).abs() < 1e-6), "{tail:?} {long:?}");
     assert!(short.last().is_some_and(|&x| x < 120.0));
 }
@@ -2146,7 +2879,9 @@ fn character_alignment_on_the_icf_lines_small_characters_up_with_the_largest_fac
     // No ideographs: the ICF is the em box.
     assert_eq!(db().face("Source Sans 3", "Regular").unwrap().icf_margins(), crate::IcfMargins::default());
     let Some(face) = db().face("Shippori Mincho", "Regular").filter(|f| f.family == "Shippori Mincho") else {
-        return; // no Japanese font here
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Shippori Mincho is required");
+        eprintln!("SKIPPED: character_alignment_on_the_icf_lines_small_characters_up_with_the_largest_face; needs Shippori Mincho");
+        return;
     };
     let m = face.icf_margins();
     assert!([m.top, m.bottom, m.right, m.left].iter().all(|x| *x > 0.01 && *x < 0.2), "{m:?}");
@@ -2183,8 +2918,10 @@ fn font_size_measures_the_font_height_reference() {
         for (r, h) in [(R::EmBox, 1.0), (R::CapHeight, cap), (R::XHeight, x), (R::IcfBox, HEIGHT_ICF)] {
             let mut t = point("Hx", st(HEIGHT_FAMILY, r));
             t.vertical = vertical_type;
+            assert_eq!(ems(&t).len(), 2, "{r:?} vertical {vertical_type}");
             assert!(ems(&t).iter().all(|e| near(*e, 20.0 / h)), "{r:?} vertical {vertical_type}: {:?}", ems(&t));
             t.runs[0].style.font_family = HEIGHTLESS_FAMILY.into();
+            assert_eq!(ems(&t).len(), 2, "{r:?} without the value, vertical {vertical_type}");
             assert!(ems(&t).iter().all(|e| near(*e, 20.0)), "{r:?} without the value, vertical {vertical_type}: {:?}", ems(&t));
         }
     }
@@ -2682,6 +3419,7 @@ fn thai_loanwords_stay_whole() {
     let word = text.find("โปรแกรม").unwrap();
     assert!(lines.len() > 1, "70 pt wraps the sentence: {lines:?}");
     assert!(lines.iter().any(|ln| ln.contains("โปรแกรม")), "one line holds the word: {lines:?}");
+    // test-lint: allow all-unguarded lines, asserted above, holds the text of each line
     assert!(l.lines.iter().all(|ln| ln.end <= word || ln.end >= word + "โปรแกรม".len()), "{lines:?}");
 }
 
@@ -3103,6 +3841,35 @@ fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
     assert_eq!(layout_and_ink(db(), &spaces).1, None);
 }
 
+/// The ink is boxed by line in area type and by neighboring letters on a path, and the boxes cover
+/// what `ink_bounds` measures.
+#[test]
+fn ink_boxes_follow_the_lines_and_the_path() {
+    let union = |boxes: &[Rect]| boxes.iter().copied().reduce(|a, b| a.union(b));
+    let laid = layout(db(), &area("H\n\nHH HH", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left));
+    let boxes = laid.ink_boxes(|_| 0.0);
+    let [short, long] = boxes[..] else { panic!("one box for each line with letters: {boxes:?}") };
+    assert!(short.x1 < long.x1 && short.y1 < long.y0, "{boxes:?}");
+    assert_eq!(union(&boxes), laid.ink_bounds());
+
+    // The paint of a run grows the boxes of its own letters alone.
+    let mut two_runs = area("H\n", style(20.0), Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
+    two_runs.runs.push(TextRun::new("HH", style(20.0)));
+    let laid = layout(db(), &two_runs);
+    let (plain, painted) = (laid.ink_boxes(|_| 0.0), laid.ink_boxes(|run| if run == 1 { 5.0 } else { 0.0 }));
+    assert_eq!(painted, [plain[0], plain[1].inflate(5.0, 5.0)]);
+
+    let circle = PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), 100.0).to_path(0.1));
+    for (text, count) in [("H", 1), ("HHHHHHHH", 7), ("  ", 0)] {
+        let mut t = point(text, style(20.0));
+        t.kind = TextKind::OnPath { path: circle.clone(), start: 0.0, end: None };
+        let laid = layout(db(), &t);
+        let boxes = laid.ink_boxes(|_| 0.0);
+        assert_eq!(boxes.len(), count, "{text:?}");
+        assert_eq!(union(&boxes), laid.ink_bounds(), "{text:?}");
+    }
+}
+
 #[test]
 fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
     let mut t = area(&LOREM.repeat(4), style(30.0), Rect::new(0.0, 0.0, 150.0, 200.0), Justify::Left);
@@ -3111,4 +3878,31 @@ fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
     assert!(laid.fit_scale < 1.0 && !laid.overflow, "the story has shrunk to fit");
     assert!(ink.is_some(), "the fitted story draws ink");
     assert_eq!(ink, laid.ink_bounds());
+}
+
+/// A frame whose top edge slopes a little (a rectangle turned a fraction of a degree) sets its
+/// first line as near its top as a level frame does, not a whole leading lower, and holds as many
+/// lines.
+#[test]
+fn a_frame_turned_a_little_keeps_its_first_line_at_its_top() {
+    let text = |frame: Rect| {
+        let mut t = area("First line\nSecond line\nThird line", style(10.0), frame, Justify::Left);
+        for r in &mut t.runs {
+            r.style.leading = Some(12.0);
+        }
+        t
+    };
+    // A frame the three lines just fill: a line lower, the last one no longer fits.
+    let roomy = layout(db(), &text(Rect::new(10.0, 10.0, 210.0, 110.0)));
+    let last = roomy.lines.last().map_or(0.0, |l| l.baseline + l.descent);
+    let frame = Rect::new(10.0, 10.0, 210.0, last + 1.0);
+    let level = text(frame);
+    assert!(!layout(db(), &level).overflow && layout(db(), &text(Rect::new(10.0, 10.0, 210.0, last - 1.0))).overflow);
+    let mut turned = level.clone();
+    let turn = Affine::rotate_about(0.0015, frame.center());
+    turned.kind = TextKind::Area { frame: PathData::from_bezpath(&(turn * frame.to_path(0.1))) };
+    let (a, b) = (layout(db(), &level), layout(db(), &turned));
+    let (first_a, first_b) = (a.lines[0].baseline, b.lines[0].baseline);
+    assert!((first_b - first_a).abs() < 1.0, "the turned frame's first line moves {}", first_b - first_a);
+    assert_eq!((a.lines.len(), a.overflow), (b.lines.len(), b.overflow));
 }

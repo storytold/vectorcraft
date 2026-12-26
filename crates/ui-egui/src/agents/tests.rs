@@ -48,7 +48,8 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
         into.lock().unwrap().push(settings.clone());
         Ok(())
     });
-    let agents = Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None);
+    let agents =
+        Agents::new(Some(base.join("settings")), "VectorCraft test".into(), switch, settings, save).with_default_folder(None).with_inline_jobs();
     let app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services).with_agents(agents));
     (app, saved)
 }
@@ -66,18 +67,16 @@ fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, m
         let r = c.call(&sent, params);
         let _ = done.send((c, r));
     });
-    loop {
+    let mut got = Err(TryRecvError::Empty);
+    vectorcraft_testkit::wait_until("the client's reply", || {
         app.run_control(&ctx);
         app.poll_input(&ctx);
-        match reply.try_recv() {
-            Ok((c, r)) => {
-                *client = Some(c);
-                return r;
-            }
-            Err(TryRecvError::Empty) => std::thread::yield_now(),
-            Err(TryRecvError::Disconnected) => panic!("the client thread for {method:?} stopped without a reply"),
-        }
-    }
+        got = reply.try_recv();
+        !matches!(got, Err(TryRecvError::Empty))
+    });
+    let (c, r) = got.unwrap_or_else(|_| panic!("the client thread for {method:?} stopped without a reply"));
+    *client = Some(c);
+    r
 }
 
 // With the launcher's switch naming VectorCraft, the window serves agents on loopback and publishes
@@ -142,6 +141,21 @@ fn without_the_flag_connect_agents_lets_agents_into_the_window() {
     super::sync(&mut app, &ctx);
     assert!(app.channel.is_none());
     assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// AI Integrations run with no settings, as the Command Palette and a toolbar button run it, opens
+// Preferences on its page; with settings it sets them and opens nothing.
+#[test]
+fn ai_integrations_without_settings_opens_its_preferences_page() {
+    let base = folders("page");
+    let (mut app, saved) = app_with_agents(&base, AgentSwitch::fixed(false, true));
+    crate::menus::invoke(&mut app, "prefs.agents", json!({"allowAgentControl": false}));
+    assert_eq!(saved.lock().unwrap().len(), 1, "{}", app.ui.status);
+    assert_eq!(crate::prefs_dialog::page(&app), None);
+    crate::menus::invoke(&mut app, "prefs.agents", json!({}));
+    assert_eq!(crate::prefs_dialog::page(&app), Some(super::PAGE_TITLE));
+    assert_eq!(saved.lock().unwrap().len(), 1, "opening the page saves nothing");
     let _ = std::fs::remove_dir_all(&base);
 }
 

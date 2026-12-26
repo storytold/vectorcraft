@@ -50,6 +50,260 @@ fn home_shows_over_open_documents_until_a_document_is_chosen() {
     assert!(app.ui.home.is_none());
 }
 
+/// Home disables commands that need to see the document, including when picked from the palette.
+/// File and window commands and plug-in installation stay available. An edit reveals the document.
+#[test]
+fn home_over_a_document_holds_back_the_commands_that_act_on_it() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 80, "y": 40, "width": 30, "height": 30})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let state = |app: &VectorcraftApp| {
+        let d = app.session.active().expect("the document is open");
+        (std::sync::Arc::clone(&d.doc), d.history.undo.len())
+    };
+    let (doc, undo) = state(&app);
+    let art = [
+        "edit.clear",
+        "paint.swap",
+        "align.horizontalLeft",
+        "ui.recolorDialog",
+        "view.zoomIn",
+        crate::dialogs::check_spelling::COMMAND,
+        "plugin.dialog",
+        "transparency.makeOpacityMask",
+        "ui.collectForExport",
+        "ui.symbolOptions",
+        "ui.newLayer",
+    ];
+    let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &json!({})).map(|(enabled, _)| enabled);
+    for id in art {
+        assert_eq!(menu_enabled(&app, id), Some(true), "on the document, {id} is on");
+    }
+    app.run("app.home", json!({})).unwrap();
+    for id in art {
+        assert_eq!(menu_enabled(&app, id), Some(false), "{id} is off under the Home screen");
+    }
+    // The menus, the palette and the panels share one availability check, so they agree under the Home screen.
+    let mask = "transparency.makeOpacityMask";
+    assert!(!crate::menus::enabled(&app, mask), "the Transparency panel's Make Opacity Mask is off under Home");
+    assert!(crate::palette::refusal(&app, &CommandRef::new(mask)).is_some(), "the palette holds back Make Opacity Mask");
+
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    crate::menus::model::refresh(&mut app, &ctx);
+    assert_eq!(app.menus.states.get(&CommandRef::new("edit.clear")).map(|state| state.is_enabled()), Some(false), "the Edit menu's Clear is off");
+    let time = ctx.input(|i| i.time);
+    let pick = Fired::new(CommandRef::new("edit.clear"), FireSource::Palette, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &pick);
+    let (after, after_undo) = state(&app);
+    assert!(std::sync::Arc::ptr_eq(&doc, &after) && after_undo == undo, "the palette leaves the covered document alone");
+    let key = Fired::new(CommandRef::new("paint.swap"), FireSource::Key, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &key);
+    let (after, after_undo) = state(&app);
+    assert!(std::sync::Arc::ptr_eq(&doc, &after) && after_undo == undo, "the shortcut leaves the covered document alone");
+    let click = Fired::new(CommandRef::new("ui.recolorDialog"), FireSource::Menu, FirePhase::Press, time);
+    crate::shortcuts::run_fired(&mut app, &ctx, &click);
+    assert!(!app.any_dialog_open(), "the menu leaves Recolor Artwork closed");
+    assert!(app.ui.home.is_some(), "the Home screen stays");
+    for id in ["file.saveForWeb", "file.close", "document.exportForOffice", "window.newWindow", "ui.installPlugin"] {
+        assert_eq!(menu_enabled(&app, id), Some(true), "{id} stays on under the Home screen");
+    }
+    // A run that changes nothing in the document leaves the Home screen up.
+    app.run("tool.select", json!({"tool": "pen"})).unwrap();
+    assert!(app.ui.home.is_some(), "choosing a tool keeps the Home screen");
+    // The toolbar's proxy runs Swap Fill and Stroke through the app: the document shows with the swap.
+    app.run("paint.swap", json!({})).unwrap();
+    let (swapped, swapped_undo) = state(&app);
+    assert!(!std::sync::Arc::ptr_eq(&doc, &swapped) && swapped_undo == undo + 1, "the swap is one undo step");
+    assert!(app.ui.home.is_none() && shows_document(&mut app), "the changed document shows");
+    for id in art {
+        assert_eq!(menu_enabled(&app, id), Some(true), "back on the document, {id} is on again");
+    }
+    // A File command that changes the covered document runs, and the document shows with the change.
+    app.run("app.home", json!({})).unwrap();
+    let (covered, _) = state(&app);
+    crate::menus::invoke(&mut app, "file.documentColorMode", json!({"mode": "cmyk"}));
+    let (converted, _) = state(&app);
+    assert!(!std::sync::Arc::ptr_eq(&covered, &converted), "the document is converted");
+    assert!(app.ui.home.is_none(), "the converted document shows");
+}
+
+#[test]
+fn home_holds_back_edit_original_for_a_selected_link() {
+    use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
+
+    let mut app = app_with_doc();
+    let files = crate::tests_folder::Folder::new("home-edit-original");
+    let path = files.file("linked.png", b"linked image");
+    let id = app
+        .session
+        .edit("Place linked image", |doc, _| {
+            let image = ImageObject {
+                key: "linked-image".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::scale(1.0),
+                link: Some(LinkInfo::new(&path)),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = doc.alloc_id();
+            doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+            Ok(id.0)
+        })
+        .unwrap();
+    app.run("select.all", json!({})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 0.0);
+
+    let params = json!({});
+    let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);
+    let list = json!({"links": [{"id": id, "linked": true, "status": "ok"}]});
+    assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(true));
+    assert!(crate::panels::links::can_edit_original(&app, &list));
+    assert!(crate::panels::links::can_go_to(&app, &list));
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(menu_enabled(&app, "links.editOriginal"), Some(false));
+    assert!(!crate::panels::links::can_edit_original(&app, &list));
+    assert!(!crate::panels::links::can_go_to(&app, &list), "Go To Link would change the covered view");
+    assert_eq!(menu_enabled(&app, "links.reveal"), Some(true));
+
+    // A double click on a Links row goes to the link without the footer's check: under Home it leaves the covered
+    // selection alone.
+    app.ui.home = None;
+    app.run("select.none", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    crate::panels::links::go_to(&mut app, id);
+    assert!(app.session.active().unwrap().selection.is_empty(), "Go To Link leaves the covered selection alone");
+    assert!(app.ui.home.is_some());
+}
+
+/// Under the Home screen, Escape with Escape Deselects on keeps the covered document's selection, and Show Guides is
+/// off; with the document shown Escape deselects, and with no document open Show Guides is on.
+#[test]
+fn home_keeps_the_covered_selection_when_escape_deselects_is_on() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.select_tool("selection");
+    app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    let selection = app.session.active().unwrap().selection.clone();
+    assert!(!selection.objects.is_empty());
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(crate::menus::shown_state(&app, "view.guides", &json!({})).map(|(enabled, _)| enabled), Some(false));
+
+    let escape = |app: &mut VectorcraftApp| {
+        let ctx = crate::testing::ui_context();
+        let event = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let raw = egui::RawInput { events: vec![event], focused: true, ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, |app, ui| crate::shortcuts::escape(app, ui.ctx()));
+    };
+    escape(&mut app);
+    assert_eq!(app.session.active().unwrap().selection, selection, "Escape keeps the covered selection");
+    app.ui.home = None;
+    escape(&mut app);
+    assert!(app.session.active().unwrap().selection.is_empty(), "Escape deselects when the document is shown");
+
+    let empty = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    assert_eq!(crate::menus::shown_state(&empty, "view.guides", &json!({})).map(|(enabled, _)| enabled), Some(true));
+}
+
+/// Escape under Home leaves full screen mode and preserves the covered selection, document and loaded Place cursor.
+#[test]
+fn home_escape_leaves_full_screen_with_the_place_cursor_loaded() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let file = json!({"name": "note.txt", "dataBase64": vectorcraft_format::base64_encode(b"A note")});
+    app.run("file.place.queue", json!({"files": [file]})).unwrap();
+    assert_eq!(app.session.tool_options()["count"], 1);
+    app.run("view.screenMode", json!({"mode": 1})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    assert_eq!(app.ui.screen_mode, 1);
+    assert!(crate::menus::home_covers_document(&app));
+    let covered = app.session.active().unwrap();
+    let doc = std::sync::Arc::clone(&covered.doc);
+    let selection = covered.selection.clone();
+    assert!(!selection.objects.is_empty());
+
+    let ctx = crate::testing::ui_context();
+    let event = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![event], focused: true, ..Default::default() };
+    crate::testing::part_frame(&mut app, &ctx, raw, |app, ui| crate::shortcuts::escape(app, ui.ctx()));
+
+    assert_eq!(app.ui.screen_mode, 0);
+    assert!(crate::menus::home_covers_document(&app));
+    let covered = app.session.active().unwrap();
+    assert_eq!(covered.selection, selection);
+    assert!(std::sync::Arc::ptr_eq(&covered.doc, &doc));
+    assert_eq!(app.session.tool_options()["count"], 1, "Escape keeps the Place cursor loaded");
+}
+
+/// A Pathfinder panel action makes a compound shape and reveals the document Home covered.
+#[test]
+fn a_panel_action_reveals_the_changed_document() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    assert!(app.ui.home.is_some(), "Home covers the document before the panel action");
+
+    crate::menus::invoke(&mut app, "object.compoundShape.make", json!({"mode": "add"}));
+
+    let d = app.session.active().expect("the document is open");
+    assert!(
+        d.selection.objects.iter().any(|id| d.doc.node(*id).is_some_and(|node| node.is_compound_shape())),
+        "the panel action makes a compound shape"
+    );
+    assert!(app.ui.home.is_none(), "the changed document is revealed");
+}
+
+/// A change made to the covered document outside the app's commands (here straight through the session) shows the
+/// document at the next frame; a frame with no change leaves the Home screen up.
+#[test]
+fn a_frame_reveals_a_document_edited_through_the_session() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("app.home", json!({})).unwrap();
+    let ctx = egui::Context::default();
+    app.tick(&ctx);
+    assert!(app.ui.home.is_some() && !shows_document(&mut app), "an unchanged document stays covered");
+    app.session.execute("paint.swap", &json!({})).unwrap();
+    app.tick(&ctx);
+    assert!(app.ui.home.is_none() && shows_document(&mut app), "the next frame shows the changed document");
+    assert!(app.ui.home_document.is_none(), "the covered copy is dropped once the Home screen closes");
+}
+
+/// A script that runs while the Home screen covers a document, a slice at a time, shows the document once a slice
+/// changes it; a script that changes nothing leaves the Home screen up.
+#[test]
+fn a_script_that_edits_the_covered_document_shows_it() {
+    let mut app = app_with_doc();
+    let run = |app: &mut VectorcraftApp, source: &str| {
+        app.session.script_frames = true;
+        app.run("script.run", json!({"source": source, "name": "c.js"})).unwrap();
+        let mut slices = 0;
+        while app.session.script_running() {
+            assert!(slices < 10_000, "the script ends");
+            crate::script_runs::poll(app);
+            slices += 1;
+        }
+    };
+    let doc = std::sync::Arc::clone(&app.session.active().expect("the document is open").doc);
+    app.run("app.home", json!({})).unwrap();
+    run(&mut app, "$.writeln('nothing to change')");
+    assert!(app.ui.home.is_some(), "a script that changes nothing leaves the Home screen up");
+    assert!(app.session.active().is_some_and(|d| std::sync::Arc::ptr_eq(&d.doc, &doc)));
+    run(&mut app, "app.activeDocument.pathItems.rectangle(10, 10, 20, 20);");
+    assert!(app.session.active().is_some_and(|d| !std::sync::Arc::ptr_eq(&d.doc, &doc)), "the script drew a rectangle");
+    assert!(app.ui.home.is_none() && shows_document(&mut app), "the changed document shows");
+}
+
 /// General › Show The Home Screen When No Documents Are Open (#394): off, an app with no document
 /// shows an empty window instead of the Home screen, and the Home button still opens it.
 #[test]
@@ -123,6 +377,69 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home.room(egui::vec2(1000.0, 2400.0));
     home.frame();
     home
+}
+
+fn home_with_a_saved_a4() -> (Panel, vectorcraft_engine::cmd::newdoc::DocSettings, vectorcraft_engine::cmd::newdoc::DocSettings) {
+    use vectorcraft_engine::cmd::newdoc;
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let builtin = newdoc::category(&app.session, "Print")
+        .and_then(|presets| presets.into_iter().find(|preset| preset.name == "A4"))
+        .expect("Print has the built-in A4 preset");
+    app.run("file.newPresets.save", json!({"name": "A4", "width": 111, "height": 73})).unwrap();
+    let saved = newdoc::find(&app.session, "A4").expect("the saved preset is addressable by name");
+    assert_eq!((saved.width, saved.height), (111.0, 73.0));
+    assert_ne!((saved.width, saved.height), (builtin.width, builtin.height));
+    (home_screen(app), builtin, saved)
+}
+
+#[test]
+fn home_builtin_template_details_survive_a_saved_name_collision() {
+    let (home, builtin, saved) = home_with_a_saved_a4();
+    let caption = format!("{}, {}", builtin.name, builtin.size_label());
+    assert!(home.shows(&caption), "Home describes the built-in A4 settings, not the saved preset");
+    assert!(home.in_view(&caption), "the built-in card is visible");
+    assert!(home.shows(&format!("{} (Saved), {}", saved.name, saved.size_label())), "the saved preset has its own card");
+}
+
+#[test]
+fn home_builtin_template_activation_survives_a_saved_name_collision() {
+    let (mut home, builtin, saved) = home_with_a_saved_a4();
+    // Activate the real card with either caption, so a wrong description does not hide a wrong action.
+    let caption = [format!("{}, {}", builtin.name, builtin.size_label()), format!("{}, {}", saved.name, saved.size_label())]
+        .into_iter()
+        .find(|caption| home.shows(caption))
+        .expect("Home shows an A4 card");
+    home.click(&caption);
+    let mut app = home.app();
+    assert_eq!(app.session.documents().len(), 1, "the card creates one document");
+    let doc = &app.session.active().expect("the created document is current").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!(
+        (page.width(), page.height(), doc.units, doc.color_mode),
+        (builtin.width, builtin.height, builtin.units, builtin.color_mode),
+        "the Home card creates the built-in A4 document"
+    );
+
+    app.run("file.new", json!({"preset": "A4"})).unwrap();
+    let doc = &app.session.active().expect("the named preset creates another document").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!((page.width(), page.height()), (saved.width, saved.height), "ordinary preset-name lookup still prefers the saved preset");
+}
+
+#[test]
+fn home_saved_template_activation_uses_the_saved_category() {
+    let (mut home, _, saved) = home_with_a_saved_a4();
+    let caption = format!("{} (Saved), {}", saved.name, saved.size_label());
+    home.click(&caption);
+    let app = home.app();
+    assert_eq!(app.session.documents().len(), 1);
+    let doc = &app.session.active().expect("the saved card makes a document").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!((page.width(), page.height(), doc.units, doc.color_mode), (saved.width, saved.height, saved.units, saved.color_mode));
+    let (_, params) = app.session.journal.iter().rev().find(|(command, _)| command == "file.new").expect("the saved card journals file.new");
+    assert_eq!(params["presetCategory"], "Saved");
+    assert_eq!(params["preset"], saved.name);
 }
 
 /// Where one frame of the whole window `size` big painted Home's title, after `events`.
@@ -206,6 +523,24 @@ fn home_lists_recent_files_and_a_click_opens_one() {
     let app = home.app();
     assert!(app.session.documents().is_empty());
     assert!(!app.ui.status.is_empty(), "a file that can't be opened says so");
+}
+
+/// Removing a recent file on the Home screen removes its resolved path too.
+#[test]
+fn home_remove_recent_drops_the_resolved_path() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Drawing.svg").to_string_lossy().into_owned();
+    std::fs::write(&path, "<svg/>").unwrap();
+    crate::io::note_recent(&mut app, &path);
+    assert!(app.ui.recent_keys.contains_key(&path));
+
+    let mut home = home_screen(app);
+    home.hover(&format!("Drawing.svg, {}", dir.path().display()));
+    home.click("Remove Drawing.svg from Recent");
+    let app = home.app();
+    assert!(!app.ui.recent_files.contains(&path));
+    assert!(!app.ui.recent_keys.contains_key(&path));
 }
 
 /// The Home screen heads its recent files "Recent Files", in the interface language where the catalog translates it.
@@ -416,6 +751,100 @@ fn saved_and_another(name: &str) -> (VectorcraftApp, std::path::PathBuf, String)
     (app, d, path)
 }
 
+/// Asking again for a file that is already open moves it to the top of Open Recent, as opening it
+/// did, under the spelling asked for, and lists it once.
+#[test]
+fn reopening_an_open_file_moves_it_to_the_top_of_open_recent() {
+    let (mut app, d, path) = saved_and_another("recent");
+    let elsewhere = d.join("elsewhere.svg").to_string_lossy().to_string();
+    crate::io::note_recent(&mut app, &elsewhere);
+    assert_eq!(app.ui.recent_files.first(), Some(&elsewhere));
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap()["activated"], true);
+    assert_eq!(app.ui.recent_files, [path.clone(), elsewhere.clone()], "the open file comes first");
+    crate::io::note_recent(&mut app, &elsewhere);
+    let other = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    assert_eq!(app.run("file.open", json!({"path": other})).unwrap()["activated"], true);
+    assert_eq!(app.ui.recent_files, [other, elsewhere], "listed once, as asked for");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// With two documents open from one file, asking for the file again stays on the one in front.
+#[test]
+fn reopening_a_file_open_twice_stays_on_the_copy_in_front() {
+    let (mut app, d, path) = saved_and_another("twice");
+    app.run("document.open", json!({"path": path})).unwrap();
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(2)));
+    assert_eq!(app.run("file.open", json!({"path": path})).unwrap()["activated"], true);
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(2)));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document opened at once, by path or dropped with its bytes, goes on Open Recent with one note
+/// of its path, not one from the open and another from its caller.
+#[test]
+fn a_document_opened_at_once_is_noted_once() {
+    let d = std::env::temp_dir().join(format!("vc-noted-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("drawing.svg").to_string_lossy().to_string();
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>";
+    std::fs::write(&path, svg).unwrap();
+    let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+    crate::io::RECENT_NOTES.set(0);
+    let r = crate::io::open_file(&mut app, &path, false).unwrap();
+    assert!(r["index"].is_u64(), "the document opened at once: {r}");
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "File › Open");
+    // A drop with no file reader opens the bytes it brings.
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    crate::io::RECENT_NOTES.set(0);
+    crate::place::drop_files(&mut app, vec![(crate::place::DropTarget::Open, ("drawing.svg".into(), Some(path.clone()), svg.to_vec()))]);
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "a drop");
+    // A dropped file that opens as no document is noted by the drop.
+    let script = d.join("check.jsx").to_string_lossy().to_string();
+    std::fs::write(&script, "alert('hi');\n").unwrap();
+    crate::io::RECENT_NOTES.set(0);
+    crate::place::drop_files(
+        &mut app,
+        vec![(crate::place::DropTarget::Open, ("check.jsx".into(), Some(script.clone()), b"alert('hi');\n".to_vec()))],
+    );
+    assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.first()), (1, Some(&script)), "a dropped script");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// With or without background opening, a file with import options goes on Open Recent once
+/// when its options are confirmed and it opens. Canceling leaves Open Recent empty.
+#[test]
+fn a_file_asking_import_options_is_noted_once_it_opens() {
+    use crate::tests::picks::{answer_dialog, cancel_dialog, open_dialogs};
+    let d = std::env::temp_dir().join(format!("vc-noted-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let path = d.join("notes.txt").to_string_lossy().to_string();
+    std::fs::write(&path, "one two").unwrap();
+    for (background, confirm) in [(false, false), (false, true), (true, false), (true, true)] {
+        let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::io::RECENT_NOTES.set(0);
+        crate::io::open_file(&mut app, &path, background).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let options = open_dialogs(&app).pop().expect("Text Import Options is asked").id;
+        assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.len()), (0, 0), "not noted while its options are asked");
+        if confirm {
+            answer_dialog(&mut app, options, &[], true);
+            assert_eq!(app.session.documents().len(), 1);
+            assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.as_slice()), (1, std::slice::from_ref(&path)), "confirmed");
+        } else {
+            cancel_dialog(&mut app, options);
+            assert_eq!(app.session.documents().len(), 0);
+            assert_eq!((crate::io::RECENT_NOTES.get(), app.ui.recent_files.len()), (0, 0), "canceled");
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// Home shown over the document asked for gives way to it, as it does to any other tab (#5369).
 #[test]
 fn reopening_the_active_document_closes_home() {
@@ -474,6 +903,117 @@ fn reopening_while_a_dialog_is_open_waits_for_it_to_close() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Open files asked for while a dialog is open come forward in the order they were last asked
+/// for once it closes: one asked for again waits once, under the spelling asked for last, so it
+/// ends up active and at the top of Open Recent.
+#[test]
+fn a_file_asked_for_again_while_a_dialog_is_open_comes_forward_last() {
+    let (mut app, d, path) = saved_and_another("queued-recent");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    let again = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    for asked in [&path, &other, &again] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    let queued: Vec<&str> = app.opening.activate.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(queued, [other.as_str(), again.as_str()], "the file asked for again waits once, last");
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(0)), "the file asked for last is active");
+    assert_eq!(app.ui.recent_files, [again, other], "and tops Open Recent, listed once");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A file asked for again after a dialog closes brings the earlier files forward first, then
+/// becomes active and tops Open Recent under its latest spelling before the request returns.
+#[test]
+fn a_file_asked_for_again_after_a_dialog_closes_comes_forward_last() {
+    let (mut app, d, path) = saved_and_another("queued-after-dialog");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    for asked in [&other, &path] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    close_prompt(&mut app, &ctx);
+    let again = d.join(".").join("doc.vectorcraft").to_string_lossy().to_string();
+    crate::io::RECENT_NOTES.set(0);
+    let result = app.run("file.open", json!({"path": again})).unwrap();
+    assert_eq!(result["activated"], true);
+    assert_eq!(result["index"], 0);
+    assert!(app.opening.activate.is_empty());
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(0)), "the file asked for last is active");
+    let recent = [again, other];
+    assert_eq!(app.ui.recent_files, recent, "the other file came forward first");
+    assert_eq!(crate::io::RECENT_NOTES.get(), 2, "each file came forward once");
+    crate::opening::poll(&mut app);
+    assert!(app.opening.activate.is_empty());
+    assert_eq!(app.session.active_index(), Some(0));
+    assert_eq!(app.ui.recent_files, recent);
+    assert_eq!(crate::io::RECENT_NOTES.get(), 2);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Reopening a document during a script returns the activation error and keeps the queued request.
+#[test]
+fn reopening_while_a_script_runs_returns_busy_and_preserves_the_queue() {
+    let (mut app, d, path) = saved_and_another("queued-during-script");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    assert_eq!(crate::io::open_reporting(&mut app, &other).unwrap(), serde_json::Value::Null);
+    close_prompt(&mut app, &ctx);
+
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "queued-open.js"})).unwrap();
+    assert!(app.session.script_running());
+    assert!(crate::opening::may_switch(&mut app));
+
+    for asked in [&path, &other] {
+        assert_eq!(app.run("file.open", json!({"path": asked})).unwrap_err(), vectorcraft_engine::SCRIPT_BUSY);
+        let queued: Vec<&str> = app.opening.activate.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(queued, [other.as_str()]);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A request replayed from the queue does not drop a newer one: a link asked for first and moved
+/// to the file asked for last before the dialog closes still leaves the file asked for last active.
+#[cfg(unix)]
+#[test]
+fn a_replayed_request_keeps_the_newer_ones() {
+    let (mut app, d, path) = saved_and_another("replay-keeps-newer");
+    let other = d.join("other.vectorcraft").to_string_lossy().to_string();
+    let last = d.join("last.vectorcraft").to_string_lossy().to_string();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": last})).unwrap();
+    app.run("file.new", json!({})).unwrap();
+    let link = d.join("link.vectorcraft");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let link = link.to_string_lossy().to_string();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    for asked in [&link, &other, &last] {
+        assert_eq!(crate::io::open_reporting(&mut app, asked).unwrap(), serde_json::Value::Null);
+    }
+    assert_eq!(app.opening.activate.len(), 3);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&last, &link).unwrap();
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(last.as_str()), "the file asked for last is active");
+    assert_eq!(app.ui.recent_files.first(), Some(&last), "the newest request's spelling tops Open Recent");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A document asked for under automation roots while a dialog is open comes to the front, or
 /// opens again, in those roots once the dialog closes, not in the scope of the frame that runs it
 /// (#5369): closed meanwhile and now a link to a file outside the roots, it is not read.
@@ -501,5 +1041,36 @@ fn a_queued_reopen_keeps_the_roots_it_was_asked_in() {
     close_prompt(&mut app, &ctx);
     crate::opening::poll(&mut app);
     assert_eq!(app.session.documents().len(), 1, "the file outside the roots is not opened");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A document asked for again while a dialog is open comes to the front in the roots it was asked
+/// for in last: asked for first without roots and then confined to a folder, and closed meanwhile
+/// and swapped for a link to a file outside that folder, it is not read.
+#[cfg(unix)]
+#[test]
+fn a_queued_reopen_asked_for_again_takes_the_later_roots() {
+    use vectorcraft_engine::file_access;
+    let (mut app, d, _) = saved_and_another("requeued-roots");
+    let (inside, outside) = (d.join("inside"), d.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let path = inside.join("doc.vectorcraft").to_string_lossy().to_string();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let ctx = crate::testing::ui_context();
+    open_prompt(&mut app, &ctx);
+    assert_eq!(crate::io::open_reporting(&mut app, &path).unwrap(), serde_json::Value::Null);
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[]).unwrap();
+    assert_eq!(file_access::confine(roots.as_ref(), || crate::io::open_reporting(&mut app, &path)).unwrap(), serde_json::Value::Null);
+    assert_eq!(app.opening.activate.len(), 1, "asked for once more, it waits once");
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    let away = outside.join("doc.vectorcraft");
+    std::fs::rename(&path, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &path).unwrap();
+    close_prompt(&mut app, &ctx);
+    crate::opening::poll(&mut app);
+    assert_eq!(app.session.documents().len(), 1, "the later request's roots apply, so the file outside them is not opened");
     let _ = std::fs::remove_dir_all(d);
 }

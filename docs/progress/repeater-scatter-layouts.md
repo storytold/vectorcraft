@@ -1,0 +1,1 @@
+The Repeater supports Random, Dispersed, Halton, Hammersley, and Scattered layouts. Set the number of copies, minimum separation, and Random Seed, or click Randomize to get a new arrangement in one undo step. The seed saves with the document.

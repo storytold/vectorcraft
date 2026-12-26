@@ -369,6 +369,104 @@ fn a_shiny_material_screens_a_highlight_over_its_faces() {
     }
 }
 
+fn studio() -> Value {
+    json!({"environment": "studio", "environmentRotation": 0, "environmentIntensity": 100})
+}
+
+fn check_params(id: &str, params: &Value) -> Result<(), String> {
+    validate_three_d_params(id, &crate::merged_params(id, params))
+}
+
+#[test]
+fn an_environment_takes_known_names_and_values_in_range() {
+    for id in TAKES {
+        for name in ["studio", "studioSoft", "studioContrast", "overcast", "sunset", "warehouse", "night"] {
+            assert_eq!(check_params(id, &json!({ "environment": name })), Ok(()), "{id} {name}");
+        }
+        for ok in
+            [json!({"environmentRotation": -180, "environmentIntensity": 0}), json!({"environmentRotation": 180, "environmentIntensity": 200.0})]
+        {
+            assert_eq!(check_params(id, &ok), Ok(()), "{id} {ok}");
+        }
+        for (bad, why) in [
+            (json!({"environment": "beach"}), "environment must be one of studio, studioSoft,"),
+            (json!({"environment": ""}), "environment must be one of"),
+            (json!({"environment": 1}), "environment must be one of"),
+            (json!({"environment": null}), "environment must be one of"),
+            (json!({"environmentRotation": 180.5}), "environmentRotation must be a number from -180 to 180"),
+            (json!({"environmentRotation": "90"}), "environmentRotation must be a number from -180 to 180"),
+            (json!({"environmentIntensity": -1}), "environmentIntensity must be a number from 0 to 200"),
+            (json!({"environmentIntensity": 201}), "environmentIntensity must be a number from 0 to 200"),
+            (json!({"environmentIntensity": null}), "environmentIntensity must be a number from 0 to 200"),
+        ] {
+            let Err(e) = check_params(id, &bad) else { panic!("{id} takes {bad}") };
+            assert!(e.contains(why), "{id} {bad}: {e}");
+        }
+    }
+    for id in [CLASSIC_EXTRUDE, CLASSIC_ROTATE, crate::CLASSIC_REVOLVE] {
+        assert!(check_params(id, &json!({"environment": "night"})).is_err(), "{id}");
+    }
+}
+
+/// The default environment, given or left out, draws the same art, and so does a loaded value that
+/// is out of range or of the wrong kind.
+#[test]
+fn the_default_environment_draws_as_before() {
+    for id in TAKES {
+        for material in [json!({}), json!({"roughness": 0.2, "metallic": 1.0})] {
+            let mut given = studio();
+            given[MATERIAL] = material.clone();
+            let plain = art(id, json!({ MATERIAL: material.clone() }));
+            assert_eq!(art(id, given), plain, "{id} {material}");
+            for bad in [json!({"environment": "beach"}), json!({"environmentRotation": 900}), json!({"environmentIntensity": "50"})] {
+                let mut loaded = bad.clone();
+                loaded[MATERIAL] = material.clone();
+                assert_eq!(loaded_art(id, loaded), plain, "{id} {material} {bad}");
+            }
+        }
+    }
+}
+
+/// Each environment setting changes a reflecting surface, a chosen environment lights the default
+/// material too, and neither Shading off nor Ambient Light 0% shows one.
+#[test]
+fn a_chosen_environment_is_reflected_in_proportion_to_ambient_light() {
+    let metal = json!({"roughness": 0.2, "metallic": 1.0});
+    // Seen from straight in front, so a face toward the viewer reflects the light behind the viewer.
+    let front = |id: &str, settings: [&Value; 2]| {
+        let mut params = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0});
+        for (key, value) in settings.into_iter().filter_map(Value::as_object).flatten() {
+            params[key] = value.clone();
+        }
+        art(id, params)
+    };
+    let none = json!({});
+    for id in TAKES {
+        for changed in [json!({"environment": "sunset"}), json!({"environmentRotation": -90}), json!({"environmentIntensity": 20})] {
+            let polished = json!({ MATERIAL: metal });
+            assert_ne!(front(id, [&changed, &polished]), front(id, [&none, &polished]), "{id} {changed}");
+            assert!(screened(&front(id, [&changed, &none])) > 0, "{id} {changed} on the default material");
+            let unshaded = json!({"shade": false});
+            assert_eq!(front(id, [&changed, &unshaded]), front(id, [&none, &unshaded]), "{id} {changed} unshaded");
+            for unlit in [json!({ MATERIAL: metal, "ambient": 0 }), json!({"ambient": 0})] {
+                assert_eq!(front(id, [&changed, &unlit]), front(id, [&none, &unlit]), "{id} {changed} {unlit}");
+            }
+        }
+    }
+}
+
+/// Wireframe mode draws the same edges in every environment.
+#[test]
+fn an_environment_leaves_the_wireframe_as_it_is() {
+    for id in TAKES {
+        let mut params = if id == EXTRUDE { extrude_scene() } else { json!({}) };
+        params["render"] = json!({"mode": "wireframe"});
+        let plain = art(id, params.clone());
+        params["environment"] = json!("night");
+        assert_eq!(art(id, params), plain, "{id}");
+    }
+}
+
 /// A surface painted with a pattern draws no material highlight, so no highlight covers the gaps
 /// between the pattern's tiles.
 #[test]

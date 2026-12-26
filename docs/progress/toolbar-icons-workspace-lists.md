@@ -1,0 +1,1 @@
+Custom toolbars show icons for Set Workspace Units, List Workspaces and List Toolbars. Their buttons showed the command's name before. The three drawings are in `vectorcraft-commands`. Tests: `crates/ui-egui/src/custom_toolbars/items/tests.rs`. Headline numbers unchanged.

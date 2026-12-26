@@ -1,14 +1,17 @@
-//! Tool cursors as framework cursors: the tools' [`Cursor`] names a look, [`tool_cursor`] maps it
-//! to the cursor service's system or painted cursor. `assets/cursors/map.toml` says which icon
-//! each icon-drawn cursor wears and where its hotspot sits ([`map`]); the glyphs the framework's
-//! catalog has no art for are the SVGs of [`CURSOR_ICONS`] (`assets/cursors`), which `build.rs`
-//! collects, so a polished file lands with no edit here.
+//! Tool cursors as framework cursors: the tools' [`Cursor`] names a look, [`tool_cursor`] maps it to
+//! the cursor service's system or painted cursor, and the glyphs the framework has no art for are
+//! the SVGs of [`CURSOR_ICONS`] (`assets/cursors`).
+
+// PLAN: this file needs the `craft` facade (feature `behavior`) in crates/ui-egui/Cargo.toml (not in this set's Files table).
 
 use craft::behavior as cb;
-use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph};
+use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph, RingTone};
+use craft::ui::canvas::ToolContext;
+use craft::ui::canvas_controls::brush::{BrushCursor, BrushCursorOptions, BrushTip, PaintingCursor, TipPose};
 use craft::ui::primitives::AppIcons;
+use craft_geom::Point;
 use egui::Vec2;
-use vectorcraft_tools::Cursor;
+use vectorcraft_tools::{Cursor, TipRing};
 
 pub(crate) mod export;
 mod map;
@@ -18,7 +21,8 @@ mod map;
 /// the app's icon set in the host build.
 /// The set of cursor glyphs the framework's catalog does not have. Every name starts with
 /// `cursor-` so the catalog and the app's icon set never hold the same name. `build.rs` lists
-/// every `*.svg` in `assets/cursors`. Registered beside the app's icon set in the host build.
+/// every `*.svg` in `assets/cursors` (or the kit's `cursors` under `VECTORCRAFT_CURSOR_KIT`).
+/// Registered beside the app's icon set in the host build.
 pub static CURSOR_ICONS: AppIcons = AppIcons::new("vectorcraft-cursors", None, include!(concat!(env!("OUT_DIR"), "/cursor_icons.rs")));
 
 /// Where the glyphs that start at the box's upper left have their tip, in the icon's 24-unit box.
@@ -31,11 +35,11 @@ const ERASER_END: Vec2 = Vec2::new(4.0, 20.0);
 /// The middle of the magic wand's tip, at its upper left.
 const WAND_TIP: Vec2 = Vec2::new(2.5, 2.5);
 /// The end of the lasso's rope, below its loop.
-const ROPE_END: Vec2 = Vec2::new(4.3, 21.4);
+const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
 /// Where the scissors' blades cross.
 const BLADES_CROSS: Vec2 = Vec2::new(9.5, 9.5);
-/// The middle of the Anchor Point caret's square.
-const CARET: Vec2 = Vec2::new(12.0, 6.0);
+/// The middle of the top edge of the Anchor Point caret's hollow square, the glyph's tip.
+const CARET: Vec2 = Vec2::new(12.0, 3.5);
 /// The blade's point of the knife, at the box's upper right.
 const BLADE_POINT: Vec2 = Vec2::new(20.0, 4.0);
 /// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
@@ -66,11 +70,6 @@ fn badged(badge: CursorBadge) -> cb::Cursor {
     PaintedCursor::badged(CursorIcon::Default, badge).into()
 }
 
-/// The pointer `pointer` with the small icon `mark` below and right of it, and an optional badge.
-fn marked_badged(pointer: PointerGlyph, mark: &'static str, badge: Option<CursorBadge>) -> cb::Cursor {
-    PaintedCursor::pointer_tool_badged(pointer, IconId::new(mark), badge).into()
-}
-
 /// The rotate pointer beside a box, at `octant` from the box's centre (0 up, clockwise in 45° steps).
 /// Its arc bends round the corner it is at, so it opens toward the centre: opposite the octant.
 fn turn_toward(octant: u8) -> cb::Cursor {
@@ -78,18 +77,57 @@ fn turn_toward(octant: u8) -> cb::Cursor {
     PaintedCursor::turn(Vec2::new(-angle.sin(), angle.cos())).into()
 }
 
+/// Whether the tool's brush tip ([`vectorcraft_tools::Tool::pointer_ring`]) takes the place of the cursor `c`. `precise`
+/// (Use Precise Cursors or Caps Lock) leaves the painting tools the crosshair alone. The liquify tools have the crosshair
+/// either way and keep the ring of Show Brush Size.
+pub(crate) fn takes_tip(c: Cursor, precise: bool) -> bool {
+    match c {
+        Cursor::Crosshair => true,
+        Cursor::BlobBrush | Cursor::Eraser | Cursor::Paintbrush | Cursor::PaintbrushClose => !precise,
+        _ => false,
+    }
+}
+
+/// The brush tip `ring` through `view` with its center marked, as one cursor: black on a white halo, so it reads on any
+/// art. The mark is the closing circle where the tool's cursor `c` closes a path, and else a cross. A painting tool's tip
+/// without the room for the cross leaves it out while its ring is short enough to show where its center is; a tool that
+/// aims with a crosshair keeps it at any size. Under a few points on screen the tip is a dot between the arms of a
+/// crosshair.
+pub(crate) fn tip_cursor(c: Cursor, ring: TipRing, cx: &ToolContext<'_>, view: &cb::CanvasView) -> cb::Cursor {
+    let tip = BrushTip::round(2.0 * ring.radius, ring.radius);
+    let options = BrushCursorOptions::new(PaintingCursor::NormalBrushTip).caps_lock_precise(false);
+    let badge = (c == Cursor::PaintbrushClose).then_some(CursorBadge::Close);
+    let axis = |x: f64, y: f64| view.map_vec((ring.map * Point::new(ring.radius * x, ring.radius * y)).to_vec2());
+    let (shortest, longest) = ellipse_radii(axis(1.0, 0.0), axis(0.0, 1.0));
+    // The cross and as much again between its arms and the ring.
+    let room = shortest >= 2.0 * PaintedCursor::CENTRE_ARM;
+    // The sides of a long flat tip run past the pointer like two lines, with nothing to tell where along them it is.
+    let long = longest > 8.0 * PaintedCursor::CENTRE_ARM;
+    let cross = badge.is_none() && (room || long || c == Cursor::Crosshair);
+    BrushCursor::new(&tip).pose(TipPose::from_linear(ring.map)).centre(cross).badge(badge).tone(RingTone::BlackOnWhite).cursor(cx, &options, view)
+}
+
+/// The shortest and the longest radius of the ellipse `u` cos t + `v` sin t.
+fn ellipse_radii(u: Vec2, v: Vec2) -> (f32, f32) {
+    // The singular values of the matrix with the columns `u` and `v`: their squares add up to `sum`, and their product
+    // is `area`.
+    let (sum, area) = (u.length_sq() + v.length_sq(), (u.x * v.y - u.y * v.x).abs());
+    let longest = ((sum + (sum * sum - 4.0 * area * area).max(0.0).sqrt()) / 2.0).sqrt();
+    (if longest > 0.0 { area / longest } else { 0.0 }, longest)
+}
+
 /// The cursor service's cursor for the tools' cursor `c`. An icon-drawn look comes from
 /// `assets/cursors/map.toml` first ([`map::find`]); a cursor the map has no row for keeps the
-/// look the match below draws. A tool whose glyph has a point of its own (a pencil's lead, a
-/// brush's bristles) is that glyph with the point on the pointer; a tool that aims at an exact
-/// spot and has none is a crosshair with a mark beside it: the tool's icon, or a simpler shape
-/// where that says what a press does (Slice, Blend, the Shape Builder). The marks do not follow
-/// Preferences › User Interface › Tool Icons, since Classic shows one icon for several of these
+/// look below. A tool whose glyph has a point of its own (a pencil's lead,
+/// a brush's bristles) is that glyph with the point on the pointer; a tool that aims at an exact spot and has none is
+/// a crosshair with a mark beside it: the tool's icon, a simpler shape where that says what a press does (Slice,
+/// Blend, the Shape Builder), or a small picture of what the tool draws (the line, arc, spiral and grid tools).
+/// The marks do not follow Preferences › User Interface › Tool Icons, since Classic shows one icon for several of these
 /// tools.
 pub fn tool_cursor(c: Cursor) -> cb::Cursor {
     match map::find(&c.design_id()) {
         Some(map::Art::Tool { icon, hotspot, badge }) => return tool(icon, hotspot, badge),
-        Some(map::Art::Pointer { pointer, icon, badge }) => return marked_badged(pointer, icon, badge),
+        Some(map::Art::Pointer { pointer, icon, badge }) => return PaintedCursor::pointer_tool_badged(pointer, IconId::new(icon), badge).into(),
         Some(map::Art::Badged { badge }) => return badged(badge),
         None => {}
     }
@@ -130,8 +168,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::TypeArea => PaintedCursor::type_on(false).into(),
         Cursor::TypeOnPath => PaintedCursor::type_on(true).into(),
         Cursor::Hand => PaintedCursor::Hand.into(),
-        // The framework draws the hand closed while the primary button is down.
-        Cursor::HandGrab => PaintedCursor::Hand.into(),
+        Cursor::HandGrab => PaintedCursor::Grabbing.into(),
         Cursor::ZoomIn => PaintedCursor::zoom(false).into(),
         Cursor::ZoomOut => PaintedCursor::zoom(true).into(),
         Cursor::Eyedropper => tool("pipette", HELD_TIP, None),
@@ -191,7 +228,13 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::ParametricShape => marked(Crosshair, "dc-parametric-shape"),
         Cursor::CornerTool => marked(Crosshair, "dc-corner-tool"),
         Cursor::SlideAnchor => marked(Crosshair, "dc-slide-anchor"),
-        // Only the centre: the tool draws the tip's outline round it, at the zoom.
+        Cursor::LineSegment => marked(Crosshair, "cursor-mark-line-segment"),
+        Cursor::Arc => marked(Crosshair, "cursor-mark-arc"),
+        Cursor::ThreePointArc => marked(Crosshair, "cursor-mark-three-point-arc"),
+        Cursor::Spiral => marked(Crosshair, "cursor-mark-spiral"),
+        Cursor::RectangularGrid => marked(Crosshair, "cursor-mark-rectangular-grid"),
+        Cursor::PolarGrid => marked(Crosshair, "cursor-mark-polar-grid"),
+        // Only the center: [`tip_cursor`] shows the tip round the pointer.
         Cursor::BlobBrush | Cursor::Eraser => PaintedCursor::circle(1.25).into(),
         Cursor::Knife => tool("dc-knife", BLADE_POINT, None),
         Cursor::LivePaintBucket => tool("paint-bucket", BUCKET_DROP, None),

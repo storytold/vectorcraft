@@ -1,0 +1,1 @@
+Native files and templates embed a preview of the first artboard by default, for file browsers and thumbnails; Save Options' Preview check box or `preview: false` leaves it out. A native file that holds a preview, before or after its document in the file, opens with the Preview option on.

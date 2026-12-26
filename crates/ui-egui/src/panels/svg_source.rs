@@ -43,9 +43,18 @@ impl Editor {
         }
     }
 
+    fn draft_for(&self, uid: u64) -> Option<&Draft> {
+        if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) }
+    }
+
     pub(crate) fn dirty_for(&self, uid: u64) -> bool {
-        let draft = if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) };
-        draft.is_some_and(Draft::dirty)
+        self.draft_for(uid).is_some_and(Draft::dirty)
+    }
+
+    /// Whether document `uid` has a draft that has not been tried yet. A draft whose last apply
+    /// failed is not pending: it waits for the next edit in the panel or a save the user asks for.
+    pub(crate) fn pending_for(&self, uid: u64) -> bool {
+        self.draft_for(uid).is_some_and(|draft| draft.try_at.is_some() && draft.draft != draft.source)
     }
 
     fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {
@@ -55,8 +64,9 @@ impl Editor {
         }
         let restored = self.parked.remove(&uid).unwrap_or_default();
         let leaving = std::mem::replace(&mut self.current, restored);
-        // A clean projection can be regenerated. Keep unsaved text for open documents.
-        if leaving.dirty()
+        // A clean projection can be regenerated. Keep typed text for open documents, also when its
+        // apply changed nothing and it no longer counts as unsaved.
+        if leaving.draft != leaving.source
             && let Some((previous, _)) = leaving.key
         {
             self.parked.insert(previous, leaving);
@@ -103,18 +113,33 @@ fn apply_pending(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) 
     }
 }
 
-/// Validate the save before applying a pending draft, then report any draft left out.
-pub(crate) fn flush_for_save(
+/// Validate against the confirmed document before discarding a dialog preview or applying a pending draft.
+/// Report any draft left out of the save.
+pub(crate) fn prepare_for_save(
     app: &mut VectorcraftApp,
     validate: impl FnOnce(&vectorcraft_engine::Session) -> vectorcraft_engine::Result<()>,
 ) -> vectorcraft_engine::Result<Option<&'static str>> {
-    let Some(key) = app.session.active().map(|st| (st.uid, st.revision)) else { return Ok(None) };
-    if !app.ui.svg_source_editor.dirty_for(key.0) {
+    let Some(st) = app.session.active() else { return Ok(None) };
+    let uid = st.uid;
+    let pending = app.ui.svg_source_editor.dirty_for(uid);
+    let preview = st.interaction.as_ref().is_some_and(|it| it.dialog_preview);
+    if !pending && !preview {
         return Ok(None);
     }
     validate(&app.session)?;
-    app.ui.svg_source_editor.show_document(key.0, app.session.documents());
+    let preview_identity = (preview && pending).then(|| st.svg_source_draft_identity());
+    app.session.discard_dialog_preview()?;
+    if !pending {
+        return Ok(None);
+    }
+    let st = app.session.doc()?;
+    let key = (uid, st.revision);
+    app.ui.svg_source_editor.show_document(uid, app.session.documents());
     let mut editor = std::mem::take(&mut app.ui.svg_source_editor.current);
+    // Allow this rollback alone. The draft still has to match the confirmed SVG exactly.
+    if preview_identity.as_deref() == Some(editor.identity.as_str()) {
+        editor.identity = st.svg_source_draft_identity();
+    }
     apply_pending(app, &mut editor, key);
     let omitted = editor.dirty();
     app.ui.svg_source_editor.current = editor;
@@ -269,6 +294,29 @@ mod tests {
     }
 
     #[test]
+    fn switching_documents_keeps_a_draft_that_changed_nothing() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let first = app.session.active().unwrap().uid;
+        let made = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        app.run("object.setPixelAligned", json!({"id":made["id"],"on":true})).unwrap();
+        // Pixel alignment puts the edited path back where it was.
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10.5 L50 10.5", "M10 10.7 L50 10.7"));
+        let typed = app.ui.svg_source_editor.current.draft.clone();
+        prepare_for_save(&mut app, |_| Ok(())).unwrap();
+        let editor = &app.ui.svg_source_editor;
+        assert!(editor.current.error.is_none() && !editor.dirty_for(first), "the apply changed nothing: {:?}", editor.current.error);
+        assert_eq!(editor.current.draft, typed, "the panel keeps the text while the document is in front");
+
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let second = app.session.active().unwrap().uid;
+        app.ui.svg_source_editor.show_document(second, app.session.documents());
+        assert!(!app.ui.svg_source_editor.dirty_for(first) && !app.ui.svg_source_editor.pending_for(first), "the kept text is not unsaved");
+        app.ui.svg_source_editor.show_document(first, app.session.documents());
+        assert_eq!(app.ui.svg_source_editor.current.draft, typed, "the text is back with its document");
+    }
+
+    #[test]
     fn restoring_base_svg_source_cancels_the_pending_edit_and_clears_its_error() {
         const SOURCE: &str = "SVG Source";
         const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
@@ -375,6 +423,38 @@ mod tests {
                 assert!(app.ui.status.starts_with("Saved ") && app.ui.status.contains("SVG Source draft"), "{}", app.ui.status);
             }
         }
+    }
+
+    /// Saving during a dialog preview writes the pending SVG Source draft and the confirmed position of previewed art.
+    #[test]
+    fn document_save_applies_a_pending_svg_source_draft_after_canceling_a_dialog_preview() {
+        let mut app = VectorcraftApp::new(
+            Session::new(),
+            crate::Services {
+                write: Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string()))),
+                ..Default::default()
+            },
+        );
+        app.session.prefs.background_save = false;
+        app.run("file.new", json!({"width": 120, "height": 100})).unwrap();
+        app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 30, "width": 20, "height": 20})).unwrap();
+        let target = vectorcraft_doc::NodeId(rect["id"].as_u64().unwrap());
+        let bounds = |doc: &vectorcraft_doc::Document| doc.bounds_of(&[target], false).unwrap();
+        let confirmed = bounds(&app.session.doc().unwrap().doc);
+        stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+
+        app.session.begin_interaction("Move").unwrap();
+        app.session.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        app.session.preview("object.move", &json!({"ids": [target.0], "dx": 30, "dy": 0})).unwrap();
+        assert_ne!(bounds(&app.session.doc().unwrap().doc), confirmed);
+
+        let dir = vectorcraft_testkit::TempDir::new("source-save-preview");
+        let path = dir.join("drawing.vectorcraft");
+        app.run("document.save", json!({"path": path})).unwrap();
+        let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(vectorcraft_svg::source::project(&written).source.contains("L70 10"));
+        assert_eq!(bounds(&written), confirmed);
     }
 
     #[test]

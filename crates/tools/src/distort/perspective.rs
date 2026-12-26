@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
 
 use crate::bbox::{Handle as BoxHandle, scale_for_drag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -476,8 +476,10 @@ impl PerspectiveGrid {
     }
 
     /// The plane-space bounds of the attached objects among `ids` lying on the plane of the first
-    /// one: (that plane, the first one's depth, bounds).
+    /// one: (that plane, the first one's depth, bounds). Symbol instances are measured by their
+    /// symbols' art.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
+        let symbols = doc.symbol_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
         for id in ids {
             let Some((pl, depth)) = self.attachment_of(doc, *id) else { continue };
@@ -485,7 +487,7 @@ impl PerspectiveGrid {
                 continue;
             }
             let hi = self.homography_at(pl, depth).and_then(|h| h.inverse());
-            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi)) else { continue };
+            let Some(b) = hi.zip(doc.node(*id)).and_then(|(hi, n)| mapped_bounds(n, &hi, &symbols)) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
@@ -638,6 +640,7 @@ impl PerspectiveGrid {
         }
         let step = |len: f64| {
             let mut s = self.cell;
+            #[allow(clippy::while_float, reason = "a spacing above zero doubles at most about 2,100 times")]
             while len / s > 120.0 {
                 s *= 2.0;
             }
@@ -657,13 +660,9 @@ impl PerspectiveGrid {
         self.widget_at(doc, tol, widget::WidgetPlace::default())
     }
 
-    /// Which widget control is at `p`.
-    pub fn widget_hit(&self, doc: &Document, tol: f64, p: Point) -> Option<Plane> {
-        let (faces, (c, r)) = self.widget(doc, tol);
-        if p.distance(c) <= r * 1.5 {
-            return Some(Plane::None);
-        }
-        faces.into_iter().find(|(_, q)| in_quad(q, p)).map(|(pl, _)| pl)
+    /// Which widget control is at `p` (headless placement, see [`Self::widget`]).
+    pub fn widget_hit(&self, doc: &Document, tol: f64, p: Point) -> Option<widget::WidgetHit> {
+        self.widget_hit_at(doc, tol, widget::WidgetPlace::default(), p)
     }
 
     /// The left, right and horizontal plane widgets: where each sits (on its plane: the middle of a
@@ -688,6 +687,8 @@ pub struct PlaneDrag {
     anchor: Point,
     press: Point,
     offset: f64,
+    /// The last preview copied the objects on the plane ([`ToolContext::drag_copies`]).
+    copies: bool,
 }
 
 impl PlaneDrag {
@@ -697,14 +698,15 @@ impl PlaneDrag {
             return None;
         }
         let (plane, anchor) = g.plane_widgets().into_iter().find(|(_, q)| q.distance(p) <= tol)?;
-        Some(Self { plane, anchor, press: p, offset: g.offset(plane) })
+        Some(Self { plane, anchor, press: p, offset: g.offset(plane), copies: false })
     }
 
     /// The preview for the pointer at `p`: Shift moves the objects on the plane with it, Alt copies
     /// them.
-    pub fn preview(&self, g: &PerspectiveGrid, p: Point, m: Mods) -> Option<Action> {
+    pub fn preview(&mut self, cx: &ToolContext, g: &PerspectiveGrid, p: Point, m: Mods) -> Option<Action> {
         let offset = g.depth_at(self.plane, self.offset, self.anchor, self.anchor + (p - self.press))?;
-        let objects = if m.alt {
+        self.copies = cx.drag_copies(m.alt, self.copies);
+        let objects = if self.copies {
             "copy"
         } else if m.shift {
             "move"
@@ -790,9 +792,11 @@ pub fn release(n: &mut Node) {
     }
 }
 
-/// The bounds of `n` mapped by `hi`: paths by their mapped curves, other objects by their boxes'
+/// The bounds of `n` mapped by `hi`: paths by their mapped curves, symbol instances by the corners
+/// of the box their art is drawn in ([`Node::projected_corners`]), or of [`Node::geometric_bounds`]
+/// when their projection puts part of that box behind the viewer, other objects by their boxes'
 /// corners. `None` when part of it maps beyond the horizon.
-fn mapped_bounds(n: &Node, hi: &Homography) -> Option<Rect> {
+fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut acc: Option<Rect> = None;
     let mut ok = true;
     n.walk(&mut |c| match &c.kind {
@@ -809,7 +813,16 @@ fn mapped_bounds(n: &Node, hi: &Homography) -> Option<Rect> {
             acc = craft_geom::union_opt(acc, path.bounds());
         }
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
-        _ => match c.geometric_bounds().map(|b| hi.map_rect_bbox(b)) {
+        NodeKind::SymbolInstance { .. } => {
+            let square = || c.geometric_bounds().map(|b| [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from));
+            for q in c.projected_corners(symbols).or_else(square).into_iter().flatten() {
+                match hi.apply(q) {
+                    Some(v) => acc = craft_geom::union_opt(acc, Some(Rect::from_points(v, v))),
+                    None => ok = false,
+                }
+            }
+        }
+        _ => match super::bounds_in_perspective(c, symbols).map(|b| hi.map_rect_bbox(b)) {
             Some(Some(b)) => acc = craft_geom::union_opt(acc, Some(b)),
             Some(None) => ok = false,
             None => {}
@@ -885,6 +898,20 @@ pub fn grid_overlays_in(doc: &Document, tol: f64, place: Option<widget::WidgetPl
         width: 1.5,
         dashed: false,
     });
+    // The Hide Grid button: an X in a square, unlike the dot's ring.
+    if let Some([a, b, c, d]) = g.hide_button_at(doc, tol, place) {
+        out.push(Overlay::Highlight { quad: [a, b, c, d], color: [0xff, 0xff, 0xff, 200] });
+        out.push(Overlay::Path { path: crate::xform::polygon(&[a, b, c, d], true), color: [0x40, 0x40, 0x40], width: 1.0, dashed: false });
+        let inset = |p: Point, q: Point| p.lerp(q, 0.25);
+        for (p, q) in [(a, c), (b, d)] {
+            out.push(Overlay::Path {
+                path: crate::xform::polygon(&[inset(p, q), inset(q, p)], false),
+                color: [0x20, 0x20, 0x20],
+                width: 1.5,
+                dashed: false,
+            });
+        }
+    }
     out.extend(plane_widget_overlays(&g, tol));
     out
 }
@@ -1217,7 +1244,159 @@ mod tests {
         assert_eq!(cmd, "perspective.grid.set");
         assert_eq!(v["vpLeft"], json!(g.vp_left - 40.0));
         assert_eq!(v["horizon"], json!(g.horizon + 10.0));
+        assert_eq!((&v["visible"], v.get("plane")), (&json!(true), None), "the active plane is not the handle's to set");
         assert!(!grid_overlays(&d, 1.0).is_empty());
+    }
+
+    /// A release where the last move was, with its keys, only commits the drag. One with another
+    /// Alt previews the drag again first, and one after no move at all is a click.
+    #[test]
+    fn a_release_previews_a_plane_drag_again_only_when_it_differs_from_the_last_move() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let (_, w) = PerspectiveGrid::effective(&d).plane_widgets().into_iter().find(|(pl, _)| *pl == Plane::Right).unwrap();
+        let to = w + Vec2::new(-12.0, 0.0);
+        let alt = Mods { alt: true, ..Default::default() };
+        let tools: [Box<dyn Tool>; 2] = [Box::new(PerspectiveGridTool::default()), Box::new(PerspectiveSelectionTool::default())];
+        for mut t in tools {
+            let mut send = |kind, at: Point, mods| t.pointer(&c, &PointerEvent::new(kind, at.x, at.y).with_mods(mods));
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+
+            send(PointerKind::Down, w, Mods::default());
+            send(PointerKind::Drag, to, Mods::default());
+            let acts = send(PointerKind::Up, to, alt);
+            let [Action::Preview(cmd, v), Action::Commit] = acts.as_slice() else { panic!("{acts:?}") };
+            assert_eq!((cmd.as_str(), &v["objects"]), ("perspective.plane.move", &json!("copy")));
+
+            // The next press starts afresh: its release elsewhere, with no move before it, moves nothing.
+            send(PointerKind::Down, w, Mods::default());
+            assert_eq!(send(PointerKind::Up, to, Mods::default()), vec![Action::Commit]);
+        }
+    }
+
+    #[test]
+    fn the_hide_grid_button_hides_the_grid_and_the_dot_only_clears_the_plane() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let g = PerspectiveGrid::effective(&d);
+        assert!(g.visible);
+        let centre = |q: &[Point; 4]| Point::new(q.iter().map(|p| p.x).sum::<f64>() / 4.0, q.iter().map(|p| p.y).sum::<f64>() / 4.0);
+        let hide = vec![Action::Exec("perspective.grid.show".into(), json!({"visible": false}))];
+        let clear = vec![Action::Exec("perspective.plane.set".into(), json!({"plane": "none"}))];
+        for zoom in [0.5, 1.0, 4.0] {
+            let screen = crate::ScreenFrame {
+                origin: Point::new(-120.0, 35.0),
+                right: Vec2::new(1.0 / zoom, 0.0),
+                down: Vec2::new(0.0, 1.0 / zoom),
+                size: (900.0, 640.0),
+                bars: (18.0, 18.0),
+            };
+            for corner in widget::WidgetCorner::ALL {
+                let mut c = cx(&d, &s, &p);
+                c.zoom = zoom;
+                c.screen = Some(screen);
+                c.plane_widget = Some(corner);
+                let place = widget::WidgetPlace { screen: Some(&screen), corner };
+                let x = centre(&g.hide_button_at(&d, c.tol(1.0), place).unwrap());
+                let (faces, (dot, dot_r)) = g.widget_at(&d, c.tol(1.0), place);
+                // The button is clear of the cube's faces and the dot.
+                assert!(faces.iter().all(|(_, q)| !in_quad(q, x)), "{zoom} {corner:?}");
+                assert!(x.distance(dot) > 20.0 / zoom, "{zoom} {corner:?}");
+                let what = format!("{zoom} {corner:?}");
+                // Its click area is 24 screen pixels across, inside the window clear of the scroll
+                // bars, and touches neither
+                // a face nor the dot's click area; a click near its edge, outside the drawn square,
+                // still hides.
+                let hit = g.hide_button_hit_at(&d, c.tol(1.0), place).unwrap();
+                assert!((hit[0].distance(hit[1]) * zoom - 24.0).abs() < 1e-6, "{what}");
+                let near = hit.map(|q| q.lerp(x, 1.0 / 24.0));
+                for q in near {
+                    assert!(faces.iter().all(|(_, f)| !in_quad(f, q)), "{what}");
+                    assert!(q.distance(dot) > dot_r * 1.5, "{what}");
+                    let s = Point::new((q.x - screen.origin.x) * zoom, (q.y - screen.origin.y) * zoom);
+                    let (w, h) = screen.clear_size();
+                    assert!(s.x > 0.0 && s.y > 0.0 && s.x < w && s.y < h, "{what}: {s:?}");
+                    assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, q.x, q.y)), hide, "{what}");
+                }
+                assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y)), hide, "{what}");
+                assert_eq!(PerspectiveSelectionTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y)), hide, "{what}");
+                assert_eq!(PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, dot.x, dot.y)), clear, "{what}");
+                assert_eq!(PerspectiveSelectionTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, dot.x, dot.y)), clear, "{what}");
+            }
+        }
+        // On a hidden grid, the Perspective Grid tool's press there shows the grid again.
+        let mut hidden = d.clone();
+        let mut h = g.clone();
+        h.visible = false;
+        h.store(&mut hidden);
+        let c = cx(&hidden, &s, &p);
+        let x = centre(&h.hide_button_at(&hidden, c.tol(1.0), widget::WidgetPlace::default()).unwrap());
+        let acts = PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x.x, x.y));
+        assert_eq!(acts.first(), Some(&Action::Exec("perspective.grid.show".into(), json!({"visible": true}))), "{acts:?}");
+        assert!(!acts.contains(&hide[0]), "{acts:?}");
+    }
+
+    #[test]
+    fn the_hide_grid_button_needs_room_in_the_window() {
+        let mut d = Document::new(800.0, 600.0);
+        grid(2).store(&mut d);
+        let (s, p) = (Selection::default(), paint());
+        let g = PerspectiveGrid::effective(&d);
+        let hide = Action::Exec("perspective.grid.show".into(), json!({"visible": false}));
+        // A window too narrow for the button's click area has no button: nothing draws it and a
+        // press where part of it would be does not hide the grid.
+        let narrow = crate::ScreenFrame {
+            origin: Point::new(0.0, 0.0),
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (68.0, 640.0),
+            bars: (0.0, 0.0),
+        };
+        for corner in widget::WidgetCorner::ALL {
+            let mut c = cx(&d, &s, &p);
+            c.screen = Some(narrow);
+            c.plane_widget = Some(corner);
+            let place = widget::WidgetPlace { screen: Some(&narrow), corner };
+            assert_eq!(g.hide_button_at(&d, c.tol(1.0), place), None, "{corner:?}");
+            assert_eq!(g.hide_button_hit_at(&d, c.tol(1.0), place), None, "{corner:?}");
+            let y = if matches!(corner, widget::WidgetCorner::BottomLeft | widget::WidgetCorner::BottomRight) { 600.0 } else { 40.0 };
+            for x in [66.0, 67.0] {
+                let x = if matches!(corner, widget::WidgetCorner::TopRight | widget::WidgetCorner::BottomRight) { 68.0 - x } else { x };
+                let acts = PerspectiveGridTool::default().pointer(&c, &PointerEvent::new(PointerKind::Down, x, y));
+                assert!(!acts.contains(&hide), "{corner:?} {x}: {acts:?}");
+            }
+            let overlays = grid_overlays_in(&d, c.tol(1.0), Some(place));
+            assert!(!overlays.iter().any(|o| matches!(o, Overlay::Highlight { color: [0xff, 0xff, 0xff, 200], .. })), "{corner:?}");
+        }
+        // On the left the click area reaches 88 pixels: an 89-pixel window holds it, an 87-pixel
+        // one doesn't, and neither does a 100-pixel one whose vertical scroll bar takes 13.
+        let fits = crate::ScreenFrame { size: (89.0, 640.0), ..narrow };
+        let short = crate::ScreenFrame { size: (100.0, 640.0), bars: (13.0, 0.0), ..narrow };
+        let shorter = crate::ScreenFrame { size: (87.0, 640.0), ..narrow };
+        assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&shorter), corner: widget::WidgetCorner::TopLeft }), None);
+        for corner in [widget::WidgetCorner::TopLeft, widget::WidgetCorner::BottomLeft] {
+            assert!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&fits), corner }).is_some(), "{corner:?}");
+            assert_eq!(g.hide_button_hit_at(&d, 1.0, widget::WidgetPlace { screen: Some(&short), corner }), None, "{corner:?}");
+        }
+        // In the bottom-right corner the widget and its button sit inside the scroll bars.
+        let wide = crate::ScreenFrame { size: (600.0, 400.0), ..narrow };
+        let barred = crate::ScreenFrame { bars: (13.0, 17.0), ..wide };
+        let at = |f: &crate::ScreenFrame| {
+            let place = widget::WidgetPlace { screen: Some(f), corner: widget::WidgetCorner::BottomRight };
+            (g.widget_at(&d, 1.0, place).1.0, g.hide_button_at(&d, 1.0, place).unwrap()[0])
+        };
+        let ((dot, x), (dot_b, x_b)) = (at(&wide), at(&barred));
+        assert!(dot_b.distance(Point::new(dot.x - 13.0, dot.y - 17.0)) < 1e-9, "{dot:?} {dot_b:?}");
+        assert!(x_b.distance(Point::new(x.x - 13.0, x.y - 17.0)) < 1e-9, "{x:?} {x_b:?}");
+        // Headless, nothing clips a press to the artboard, so a small one keeps the button.
+        let mut small = Document::new(80.0, 80.0);
+        grid(2).store(&mut small);
+        assert!(PerspectiveGrid::effective(&small).hide_button_hit_at(&small, 1.0, widget::WidgetPlace::default()).is_some());
     }
 
     #[test]
@@ -1290,6 +1469,35 @@ mod tests {
         d2.unknown.insert(DOC_KEY.into(), serde_json::to_value(&old).unwrap());
         grid(2).store(&mut d2);
         assert!(d2.node(id2).unwrap().extras().perspective.is_none());
+    }
+
+    /// The perspective box of a symbol instance is the box of its art, as for a path that lies
+    /// there, also when the instance is turned.
+    #[test]
+    fn plane_bounds_measure_a_symbol_instance_by_its_art() {
+        let (mut d, path) = doc_with_rect();
+        let layer = d.layers[0].id;
+        // The art is 50 pt square with its corner at (300, 20).
+        let art =
+            Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 20.0, 350.0, 70.0)), vectorcraft_doc::Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(art) });
+        // Both put the art at (100, 100)–(200, 200), where the path is.
+        let flat = Affine::new([2.0, 0.0, 0.0, 2.0, -500.0, 60.0]);
+        let turned = Affine::new([0.0, 2.0, -2.0, 0.0, 240.0, -500.0]);
+        grid(2).store(&mut d);
+        set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
+        let g = PerspectiveGrid::current(&d);
+        let want = g.plane_bounds(&d, &[path]).unwrap().2;
+        for xf in [flat, turned] {
+            let id = d.alloc_id();
+            let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+            set_attachment(&mut n, Plane::Left, 0.0);
+            d.insert(Some(layer), 0, n).unwrap();
+            let got = g.plane_bounds(&d, &[id]).unwrap().2;
+            for (a, b) in [(got.x0, want.x0), (got.y0, want.y0), (got.x1, want.x1), (got.y1, want.y1)] {
+                assert!((a - b).abs() < 1e-6, "{xf:?}: {got:?}, not {want:?}");
+            }
+        }
     }
 
     #[test]
@@ -1464,6 +1672,44 @@ mod tests {
         let Some(Action::Preview(_, raw_again)) = released.last() else { panic!("{released:?}") };
         assert_eq!(raw_again["to"], raw["to"]);
         assert!(raw_again.get("constrain").is_none());
+    }
+
+    /// A move on the plane and a drag of a plane widget, with either perspective tool, keep the
+    /// copy they have shown once Alt is let go only with [`ToolContext::alt_drag_keeps_copy`] on;
+    /// the next drag starts afresh. An Alt-press let go before the drag starts has shown no copy.
+    #[test]
+    fn perspective_drags_keep_their_copies_with_the_preference_on() {
+        let (mut d, id) = doc_with_rect();
+        grid(2).store(&mut d);
+        set_attachment(d.node_mut(id).unwrap(), Plane::Right, 0.0);
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mid = d.node(id).unwrap().geometric_bounds().unwrap().center();
+        let widget = PerspectiveGrid::current(&d).plane_widgets()[0].1;
+        let alt = Mods { alt: true, ..Default::default() };
+        for keeps in [false, true] {
+            let c = ToolContext { alt_drag_keeps_copy: keeps, ..cx(&d, &s, &p) };
+            for (selection_tool, at) in [(true, mid), (true, widget), (false, widget)] {
+                let mut t: Box<dyn Tool> =
+                    if selection_tool { Box::<PerspectiveSelectionTool>::default() } else { Box::<PerspectiveGridTool>::default() };
+                let mut copied = |kind, dx: f64, m: Mods| {
+                    let a = t.pointer(&c, &PointerEvent::new(kind, at.x + dx, at.y).with_mods(m));
+                    a.iter().find_map(|a| match a {
+                        Action::Preview(_, v) => Some(v["copy"] == true || v["objects"] == "copy"),
+                        _ => None,
+                    })
+                };
+                let what = format!("keeps: {keeps}, Selection tool: {selection_tool}, from {at:?}");
+                copied(PointerKind::Down, 0.0, alt);
+                assert_eq!(copied(PointerKind::Drag, 10.0, Mods::default()), Some(false), "{what}: let go before the drag");
+                assert_eq!(copied(PointerKind::Drag, 12.0, alt), Some(true), "{what}");
+                assert_eq!(copied(PointerKind::Drag, 14.0, Mods::default()), Some(keeps), "{what}: Alt let go");
+                copied(PointerKind::Up, 14.0, Mods::default());
+                copied(PointerKind::Down, 0.0, Mods::default());
+                assert_eq!(copied(PointerKind::Drag, 10.0, Mods::default()), Some(false), "{what}: the next drag");
+            }
+        }
     }
 
     #[test]

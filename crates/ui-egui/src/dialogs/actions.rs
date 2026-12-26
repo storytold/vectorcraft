@@ -359,14 +359,25 @@ fn push_app_data(app: &VectorcraftApp) {
     }
 }
 
-/// Files the folder picks the Batch dialog asked for with the identity of that opening.
-fn ask_batch_folders(app: &mut VectorcraftApp) {
+/// Files the folder and file picks the Batch dialog asked for with the identity of that opening.
+fn ask_batch_paths(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     let asked = dialogs.with(|host| host.get_mut::<BatchDialog>().map(BatchDialog::take_asked));
-    let Some((owner, folders)) = asked else { return };
-    for which in folders {
-        super::action_batch::ask_folder(app, owner.clone(), which);
+    let Some((owner, paths)) = asked else { return };
+    for which in paths {
+        super::action_batch::ask_path(app, owner.clone(), which);
     }
+}
+
+/// Takes the answer of a stop's message box: Continue plays the action on → whether Continue was the answer. The status
+/// bar shows the error of a step that fails.
+pub(crate) fn take_stop_answer(app: &mut VectorcraftApp) -> bool {
+    let Some(dialogs) = app.dialogs() else { return false };
+    let proceed = dialogs.with(|host| matches!(host.take::<StopMessage>(), Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed));
+    if proceed && let Err(message) = app.run(CONTINUE_PLAYBACK, json!({})) {
+        app.status(message);
+    }
+    proceed
 }
 
 /// Runs once a frame after the shell pass: gives the open dialogs the app data they show, answers
@@ -374,7 +385,7 @@ fn ask_batch_folders(app: &mut VectorcraftApp) {
 /// A pass answers only the OK filed in its own pass, so a second pass of the frame finds none.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     push_app_data(app);
-    ask_batch_folders(app);
+    ask_batch_paths(app);
     let mut answered = settle::<NewActionDialog>(app);
     answered |= settle::<SetOptionsDialog>(app);
     answered |= settle::<RecordStopDialog>(app);
@@ -382,16 +393,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     answered |= settle::<SelectObjectDialog>(app);
     answered |= settle::<super::action_playback::PlaybackDialog>(app);
     answered |= settle::<BatchDialog>(app);
-    if let Some(dialogs) = app.dialogs() {
-        let proceed =
-            dialogs.with(|host| matches!(host.take::<StopMessage>(), Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed));
-        if proceed {
-            if let Err(message) = app.run(CONTINUE_PLAYBACK, json!({})) {
-                app.status(message);
-            }
-            answered = true;
-        }
-    }
+    answered |= take_stop_answer(app);
     edits::take_answers(app);
     if answered {
         // The dialog that was answered closes (or shows its reason) in the next pass.

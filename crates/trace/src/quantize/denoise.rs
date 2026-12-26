@@ -153,10 +153,11 @@ pub(crate) fn denoise_nearest(labels: &mut [u16], w: usize, h: usize, min_area: 
             && let Some(mean) = mean_lab(head[id as usize], &next, source)
         {
             let to = |c: u16| distance(&mean, source.labs.get(c as usize));
-            if let Some(&(nearest, _)) = by_colour
+            if let Some((nearest, _, _)) = by_colour
                 .iter()
                 .filter(|&&(_, border)| border as f64 >= NEAREST_BORDER * longest as f64)
-                .min_by(|a, b| to(a.0).total_cmp(&to(b.0)).then(b.1.cmp(&a.1)))
+                .map(|&(label, border)| (label, border, to(label)))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then(b.1.cmp(&a.1)))
             {
                 chosen = nearest;
             }
@@ -447,6 +448,7 @@ mod tests {
         // The brown speck has 11 pixel edges against the ground and 1 against the ink: 1 < 0.1 × 11.
         let out = denoised_nearest(&labels, w, h, 15);
         assert_eq!(out[11 * w + 11], 0);
+        // test-lint: allow all-unguarded the slice holds the 16 pixels of the line
         assert!(out[10 * w + 13..10 * w + 29].iter().all(|&l| l == 1), "the line stays");
     }
 

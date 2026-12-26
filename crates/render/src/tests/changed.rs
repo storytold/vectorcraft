@@ -72,7 +72,10 @@ fn redraw(old: &Document, new: &Document) -> Changed {
 }
 
 /// `before` with `new` drawn again by `r` with `opts` only where `change` says, checked against
-/// `after`.
+/// `after`. The part drawn again has its own origin, and the rasterizer's coordinates round
+/// differently there: that part is checked exactly against the whole drawn from the same origin,
+/// and against `after` to within one level where a pixel differs from its neighbors (an edge or a
+/// ramp), exactly elsewhere. The pixels around the part are those of `after` exactly.
 fn patched(r: &mut Renderer, before: &Rendered, new: &Document, change: Changed, after: &Rendered, opts: &RenderOptions) {
     let mut patched = Rendered { width: W, height: H, pixels: before.pixels.clone() };
     match change {
@@ -80,16 +83,40 @@ fn patched(r: &mut Renderer, before: &Rendered, new: &Document, change: Changed,
         Changed::Nothing => {}
         Changed::Area(area) => {
             if let Some([x0, y0, x1, y1]) = view_pixels(area, view(), W, H) {
-                let part = r.render(new, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))) * view(), opts);
+                let from_corner = Affine::translate((-f64::from(x0), -f64::from(y0))) * view();
+                let part = r.render(new, x1 - x0, y1 - y0, from_corner, opts);
+                let whole = Renderer::new().render(new, W - x0, H - y0, from_corner, opts);
                 for y in 0..y1 - y0 {
                     let (from, to) = ((y * (x1 - x0) * 4) as usize, (((y0 + y) * W + x0) * 4) as usize);
                     let n = ((x1 - x0) * 4) as usize;
-                    patched.pixels[to..to + n].copy_from_slice(&part.pixels[from..from + n]);
+                    let drawn = &part.pixels[from..from + n];
+                    let expected = (y * (W - x0) * 4) as usize;
+                    assert!(drawn == &whole.pixels[expected..expected + n], "{change:?}: row {y} differs from the whole drawn from its corner");
+                    assert_drawn_alike(drawn, after, after, [x0, y0 + y], &format!("{change:?}: drawn again only there"));
+                    patched.pixels[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
                 }
             }
         }
     }
     assert!(patched.pixels == after.pixels, "{change:?}: drawn again only there, it differs from drawing it all");
+}
+
+/// Checks `row`, pixels of a part of a view drawn from an origin of its own, against the pixels of
+/// `whole` from (`x0`, `y`) on: to within one level where a pixel of `edges` differs from its
+/// neighbors (an edge or a ramp), which the part's coordinates can round differently, and exactly
+/// elsewhere. `edges` is `whole`, or the same view of the art in it that is not copied from a raster.
+pub(super) fn assert_drawn_alike(row: &[u8], whole: &Rendered, edges: &Rendered, [x0, y]: [u32; 2], what: &str) {
+    assert_eq!((edges.width, edges.height), (whole.width, whole.height));
+    for (i, got) in row.as_chunks::<4>().0.iter().enumerate() {
+        let x = x0 + i as u32;
+        let i = ((y * whole.width + x) * 4) as usize;
+        let want = &whole.pixels[i..i + 4];
+        let edge = |x: u32, y: u32| edges.pixels[((y * edges.width + x) * 4) as usize..][..4] != edges.pixels[i..i + 4];
+        let around = [(x.saturating_sub(1), y), ((x + 1).min(whole.width - 1), y), (x, y.saturating_sub(1)), (x, (y + 1).min(whole.height - 1))];
+        let level = u8::from(around.iter().any(|&(x, y)| edge(x, y)));
+        let near = got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= level);
+        assert!(near, "{what}, ({x}, {y}) is {got:?} instead of {want:?}");
+    }
 }
 
 fn area(c: Changed) -> Rect {
@@ -323,26 +350,46 @@ fn adding_removing_and_restacking_change_those_objects() {
 }
 
 /// A blur too wide for a raster of all of it is cropped to the frame. A part of the frame drawn
-/// again, during a drag too, draws it from that raster: the same pixels, and no preview at the
-/// drag's lower resolution.
+/// again during a drag draws it from that raster, with no preview at the drag's lower resolution.
+/// The part is checked exactly against the whole drawn from the part's corner by a renderer that
+/// also drew the frame, still and during a drag. Against the frame it is checked to within one
+/// level where the art over the blur changes, which the part's coordinates can round differently,
+/// and exactly elsewhere: the raster is copied on whole pixels.
 #[test]
 fn a_part_of_a_frame_draws_a_cropped_blur_from_the_frames_raster() {
     let (mut d, _) = document();
+    let over_blur = d.clone();
     let mut back = rect(&mut d, Rect::new(0.0, 0.0, 110.0, 80.0), Color::rgb(0.1, 0.3, 0.9));
     back.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 500.0}), visible: true });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, back).unwrap();
     let view = Affine::scale(2.0) * Affine::translate((-20.0, -15.0));
+    let still = RenderOptions::default();
+    let edges = Renderer::new().render(&over_blur, W, H, view, &still);
     let mut r = Renderer::new();
-    let whole = r.render(&d, W, H, view, &RenderOptions::default());
+    let whole = r.render(&d, W, H, view, &still);
     let [x0, y0, x1, y1] = [40, 30, 100, 80];
     let dragging = RenderOptions { interacting: true, dragging: true, ..Default::default() };
-    let part = r.render(&d, x1 - x0, y1 - y0, Affine::translate((-f64::from(x0), -f64::from(y0))) * view, &dragging);
+    let from_corner = Affine::translate((-f64::from(x0), -f64::from(y0))) * view;
+    let part = r.render(&d, x1 - x0, y1 - y0, from_corner, &dragging);
     assert_eq!(r.stats.previewed, 0, "drawn from the frame's raster");
-    for y in 0..y1 - y0 {
-        for x in 0..x1 - x0 {
-            assert_eq!(part.pixel(x, y), whole.pixel(x0 + x, y0 + y), "at {x}, {y}");
+    let n = ((x1 - x0) * 4) as usize;
+    for (opts, how) in [(&still, "still"), (&dragging, "during a drag")] {
+        let mut same = Renderer::new();
+        same.render(&d, W, H, view, &still);
+        let cornered = same.render(&d, W - x0, H - y0, from_corner, opts);
+        assert_eq!(same.stats.previewed, 0, "the whole from the part's corner, {how}, is drawn from the frame's raster");
+        for y in 0..y1 - y0 {
+            let (from, expected) = (y as usize * n, (y * (W - x0) * 4) as usize);
+            assert!(
+                part.pixels[from..from + n] == cornered.pixels[expected..expected + n],
+                "row {y} differs from the whole drawn from the part's corner, {how}"
+            );
         }
+    }
+    for y in 0..y1 - y0 {
+        let from = y as usize * n;
+        assert_drawn_alike(&part.pixels[from..from + n], &whole, &edges, [x0, y0 + y], "drawn from the frame's raster");
     }
 }
 
@@ -485,7 +532,7 @@ fn long_path(sub: SubPath, rule: FillRule, stroke: f64) -> (Document, NodeId) {
 }
 
 /// `d` with anchor `i` of the first subpath of path `id` and its handles moved by `by`.
-fn move_anchor(d: &Document, id: NodeId, i: usize, by: Vec2) -> Document {
+pub(super) fn move_anchor(d: &Document, id: NodeId, i: usize, by: Vec2) -> Document {
     let mut d = d.clone();
     if let Some(NodeKind::Path { path, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
         let a = &mut path.subpaths[0].anchors[i];
@@ -547,6 +594,336 @@ fn moving_an_anchor_of_a_stroked_path_changes_as_far_as_its_joints_reach() {
     }
     let a = area(redraw(&sq, &move_anchor(&sq, id, 279, Vec2::new(5.0, 2.0))));
     assert!(a.width() < 50.0, "{a:?}");
+}
+
+/// A document with a path through `start` and then 1,100 anchors on the line `run`, stroked black
+/// by `stroke`, and its id: a path with enough anchors to be measured only round those that moved.
+fn path_with_a_run(
+    start: &[(f64, f64)],
+    run: [(f64, f64); 2],
+    closed: bool,
+    stroke: impl FnOnce(&mut vectorcraft_doc::StrokeLayer),
+) -> (Document, NodeId) {
+    let [from, to] = run.map(Point::from);
+    let along = (0..1_100).map(|i| from.lerp(to, f64::from(i) / 1_099.0));
+    let anchors = start.iter().map(|&p| Point::from(p)).chain(along).map(Anchor::corner).collect();
+    let (mut d, id) = long_path(SubPath::new(anchors, closed), FillRule::NonZero, 2.0);
+    let look = &mut d.node_mut(id).unwrap().appearance;
+    look.fill_mut().unwrap().paint = Paint::None;
+    stroke(look.stroke_mut().unwrap());
+    (d, id)
+}
+
+/// Miter joins with a limit of 100.
+fn long_miters(st: &mut vectorcraft_doc::StrokeLayer) {
+    (st.join, st.miter_limit) = (vectorcraft_doc::LineJoin::Miter, 100.0);
+}
+
+/// A large miter limit that no corner uses adds nothing to what a moved anchor of a long path
+/// changes, whether the stroke is drawn at its own weight or widened to half an output pixel.
+#[test]
+fn moving_an_anchor_with_blunt_corners_changes_no_more_than_its_miters_paint() {
+    let top: Vec<_> = (1..9).map(|i| (f64::from(i) * 10.0, 20.0)).collect();
+    // Up to the anchor after the next one: the line there follows a slight turn.
+    let near = Rect::new(38.0, 18.0, 72.0, 26.0);
+    for weight in [2.0, 0.01] {
+        let (old, id) = path_with_a_run(&top, [(90.0, 20.0), (90.0, 70.0)], false, |st| {
+            long_miters(st);
+            st.width = weight;
+        });
+        // From (50, 20), between anchors at x 40 and 60.
+        let new = move_anchor(&old, id, 4, Vec2::new(0.0, 3.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        assert!(near.contains_rect(a), "{weight} pt wide: {a:?}");
+        if weight == 2.0 {
+            let a = area(redraw(&old, &new));
+            assert!(near.contains_rect(a), "{weight} pt wide: {a:?}");
+        }
+    }
+}
+
+/// The corner beside a moved anchor changes as far as its miter reaches, also when the two are apart
+/// by segments without length, and nothing past it does.
+#[test]
+fn moving_an_anchor_beside_a_sharp_corner_changes_its_whole_miter() {
+    for repeats in [1, 4, 100] {
+        // The corner at (60, 60) points right, and its miter ends 20 points from it.
+        let mut start = vec![(20.0, 75.0), (20.0, 60.0)];
+        start.extend(std::iter::repeat_n((60.0, 60.0), repeats));
+        let (old, id) = path_with_a_run(&start, [(20.0, 56.0), (20.0, 10.0)], false, long_miters);
+        let a = area(redraw(&old, &move_anchor(&old, id, 1, Vec2::new(0.0, 1.0))));
+        assert!(a.x1 > 79.5, "{repeats} anchors at the corner: {a:?}");
+        if repeats <= 4 {
+            assert!(a.x0 > 15.0 && a.x1 < 85.0 && a.y0 > 50.0, "{repeats} anchors at the corner: {a:?}");
+        }
+    }
+}
+
+/// A corner that turns sharp when the anchor beside it moves changes its new miter, and one that
+/// turns blunt its old one.
+#[test]
+fn a_miter_that_comes_or_goes_with_a_moved_anchor_changes() {
+    let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (20.0, 40.0)];
+    let (blunt, id) = path_with_a_run(&start, [(20.0, 38.0), (20.0, 10.0)], false, long_miters);
+    let sharp = move_anchor(&blunt, id, 3, Vec2::new(0.0, 16.0));
+    for (what, old, new) in [("comes", &blunt, &sharp), ("goes", &sharp, &blunt)] {
+        let a = area(redraw(old, new));
+        assert!(a.x1 > 79.5 && a.x1 < 85.0, "the miter {what}: {a:?}");
+    }
+}
+
+/// A line after a turn too slight for a join changes along its whole length, and after a turn with a
+/// join only where the join is.
+#[test]
+fn moving_an_anchor_changes_the_line_after_a_slight_turn() {
+    let start = [(10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (100.0, 20.0)];
+    for (weight, px, whole_line) in [(1.0, 1.0, true), (4.0, 1.0, false), (4e-4, 1e-5, true)] {
+        let (old, id) = path_with_a_run(&start, [(100.0, 25.0), (100.0, 70.0)], false, |st| st.width = weight);
+        // The turn at (30, 20) has a sine of 0.37. A quarter pixel of tolerance leaves out the join up
+        // to a sine of 0.5 at a weight of 1 and of 0.125 at a weight of 4. At 1e-5 points per pixel the
+        // tolerance stays at 1e-4 points, which leaves it out up to 0.5 at a weight of 4e-4.
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 4.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), px));
+        assert_eq!(a.x1 >= 100.0, whole_line, "{weight} pt wide: {a:?}");
+        // The view draws the thinnest one wider than the area at its own weight.
+        if px == 1.0 {
+            redraw(&old, &new);
+        }
+    }
+}
+
+/// The corner of a thin stroke beside a moved anchor changes as far as its miter reaches and no
+/// farther, at a curve as between lines.
+#[test]
+fn moving_an_anchor_beside_a_thin_curves_corner_changes_no_more_than_its_miter() {
+    let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (20.0, 50.0)];
+    // How far right the miter's tip at (60, 60) lies.
+    for (curved, tip) in [(true, 61.35), (false, 63.05)] {
+        let (mut old, id) = path_with_a_run(&start, [(20.0, 48.0), (20.0, 10.0)], false, |st| {
+            long_miters(st);
+            st.width = 0.75;
+        });
+        if curved && let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+            path.subpaths[0].anchors[2].h_out = Point::new(55.0, 57.0);
+        }
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        // The miter limit would let it reach 37.5.
+        assert!(a.x1 > tip - 0.1 && a.x1 < tip + 0.1, "curved {curved}: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// Two anchors on one point where a thin stroke's curves meet smoothly are not a corner, as one
+/// smooth anchor is not: a moved anchor beside them changes no more than the curves paint.
+#[test]
+fn moving_an_anchor_beside_a_repeated_smooth_anchor_changes_no_miter() {
+    for repeats in [1, 2] {
+        let mut start = vec![(20.0, 75.0), (20.0, 60.0)];
+        start.extend(std::iter::repeat_n((60.0, 60.0), repeats));
+        start.push((20.0, 50.0));
+        let (mut old, id) = path_with_a_run(&start, [(20.0, 48.0), (20.0, 10.0)], false, |st| {
+            long_miters(st);
+            st.width = 0.5;
+        });
+        if let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+            let anchors = &mut path.subpaths[0].anchors;
+            anchors[2].h_in = Point::new(59.9, 60.0);
+            anchors[1 + repeats].h_out = Point::new(60.1, 60.0);
+        }
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        // The handle ends at 60.1. The miter limit would let a miter reach 25.
+        assert!(a.x1 > 60.0 && a.x1 < 61.0, "{repeats} anchors on the point: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// A curve that runs on from a moved segment changes along its whole length.
+#[test]
+fn moving_an_anchor_changes_all_of_the_curve_its_segment_runs_on_into() {
+    let start = [(10.0, 20.0), (10.0, 40.0), (30.0, 40.0), (90.0, 40.0)];
+    let (mut old, id) = path_with_a_run(&start, [(90.0, 38.0), (90.0, 10.0)], false, |st| st.width = 0.75);
+    if let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+        let anchors = &mut path.subpaths[0].anchors;
+        anchors[1].h_out = Point::new(15.0, 44.0);
+        // Smooth, so that the second curve's lines depend on the first curve.
+        (anchors[2].h_in, anchors[2].h_out) = (Point::new(25.0, 40.0), Point::new(45.0, 40.0));
+        anchors[3].h_in = Point::new(75.0, 60.0);
+    }
+    let new = move_anchor(&old, id, 1, Vec2::new(0.0, -4.0));
+    let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+    assert!(a.x1 >= 90.0, "{a:?}");
+    redraw(&old, &new);
+}
+
+/// All of a stroke thinner than a pixel is outlined another way when its path gets its first curve or
+/// loses its last one, when a closed subpath becomes as narrow as the stroke, and, with inner lobes
+/// trimmed, when a curve turns tightly. Such an edit changes the whole path, and any other one only
+/// what is round the anchors that moved.
+#[test]
+fn a_moved_anchor_that_outlines_all_of_a_thin_stroke_another_way_changes_the_whole_path() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+    // The path runs down through this point, away from its curve and its triangle.
+    let far = Point::new(100.0, 60.0);
+    // Its second segment has the handles `handles`, and its closed triangle is `tall` points tall.
+    let shape = |d: &Document, id: NodeId, handles: [(f64, f64); 2], tall: f64| {
+        let mut d = d.clone();
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
+            let [out, back] = handles.map(Point::from);
+            (path.subpaths[0].anchors[1].h_out, path.subpaths[0].anchors[2].h_in) = (out, back);
+            path.subpaths[1].anchors[2] = Anchor::corner(Point::new(45.0, 50.0 + tall));
+        }
+        d
+    };
+    let gentle = [(23.0, 24.0), (27.0, 24.0)];
+    // A line has its handles on its ends.
+    let line = [(20.0, 20.0), (30.0, 20.0)];
+    let start = [(10.0, 20.0), line[0], line[1]];
+    for (what, weight, handles, tall, whole, whole_trimmed) in [
+        ("the last curve becomes a line", 0.75, line, 8.0, true, true),
+        ("the last curve of a wider stroke becomes a line", 2.0, line, 8.0, false, false),
+        ("a curve stays a curve", 0.75, [(23.0, 25.0), (27.0, 24.0)], 8.0, false, false),
+        ("the triangle becomes flat", 0.75, gentle, 0.5, true, true),
+        ("the triangle becomes lower", 0.75, gentle, 6.0, false, false),
+        ("a curve turns tightly", 0.75, [(45.0, 24.0), (27.0, 24.0)], 8.0, false, true),
+    ] {
+        let (mut base, id) = path_with_a_run(&start, [(100.0, 25.0), (100.0, 70.0)], false, |st| st.width = weight);
+        if let NodeKind::Path { path, .. } = &mut base.node_mut(id).unwrap().kind {
+            let triangle = [(40.0, 50.0), (50.0, 50.0), (45.0, 58.0)].map(|p| Anchor::corner(Point::from(p)));
+            path.subpaths.push(SubPath::new(triangle.to_vec(), true));
+        }
+        let (old, new) = (shape(&base, id, gentle, 8.0), shape(&base, id, handles, tall));
+        for (trim, whole) in [(false, whole), (true, whole_trimmed)] {
+            with_trim_inner_lobes(trim, || {
+                for (from, to) in [(&old, &new), (&new, &old)] {
+                    let a = area(Renderer::new().changed_at(from, to, &RenderOptions::default(), 1.0));
+                    assert_eq!(a.contains(far), whole, "{what}, trimmed {trim}: {a:?}");
+                    redraw(from, to);
+                }
+            });
+        }
+    }
+}
+
+/// A corner whose handle lies closer to it than a millionth of a point, so that its direction can be
+/// read in two ways, gets all the room the miter limit allows, and one with a longer handle no more
+/// than its miter.
+#[test]
+fn moving_an_anchor_beside_a_corner_with_a_tiny_handle_leaves_room_for_any_miter() {
+    let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (60.0, 40.0)];
+    for (handle, room) in [(5e-7, true), (5.0, false)] {
+        let (mut old, id) = path_with_a_run(&start, [(60.0, 38.0), (60.0, 10.0)], false, long_miters);
+        if let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+            path.subpaths[0].anchors[2].h_in = Point::new(60.0 - handle, 60.0);
+        }
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        // Half the weight times the limit is 100.
+        assert_eq!(a.x1 > 159.0, room, "handle {handle}: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// The sharp corner where a closed path starts and ends changes as far as its miter reaches, when it
+/// moves itself or an anchor on either side of it does.
+#[test]
+fn moving_an_anchor_at_the_seam_of_a_closed_path_changes_the_miter_there() {
+    // The corner at (60, 60) points right, and its miter ends 20 points from it.
+    let start = [(60.0, 60.0), (20.0, 62.0), (10.0, 62.0)];
+    let (old, id) = path_with_a_run(&start, [(10.0, 10.0), (20.0, 58.0)], true, long_miters);
+    let last = start.len() + 1_100 - 1;
+    for i in [0, 1, last] {
+        let a = area(redraw(&old, &move_anchor(&old, id, i, Vec2::new(0.0, 1.0))));
+        assert!(a.x1 > 79.5 && a.x1 < 90.0, "anchor {i}: {a:?}");
+    }
+}
+
+/// Many moved anchors change the whole path when they span most of it, and only what is round them
+/// when they lie close together, however many of its anchors they are.
+#[test]
+fn moving_many_anchors_changes_the_whole_path_only_where_they_span_most_of_it() {
+    let across = [(10.0, 10.0), (90.0, 70.0)];
+    let short = [(90.0, 20.0), (90.0, 30.0)];
+    // The first anchor and the last one stay, the first `count` of the run move, and `far` is on the
+    // path away from them.
+    for (what, start, run, count, far, whole) in [
+        ("over most of the path", (6.0, 7.0), across, 950, Point::new(89.0, 69.0), true),
+        ("over part of the path", (6.0, 7.0), across, 700, Point::new(89.0, 69.0), false),
+        ("close together", (10.0, 20.0), short, 1_099, Point::new(11.0, 20.0), false),
+    ] {
+        // A second anchor at the start keeps the line from there on out of the segments that move.
+        let start = [start, Point::from(start).lerp(Point::from(run[0]), 0.9).into()];
+        let (old, id) = path_with_a_run(&start, run, false, |_| {});
+        let mut new = old.clone();
+        if let NodeKind::Path { path, .. } = &mut new.node_mut(id).unwrap().kind {
+            for i in 0..count {
+                path.subpaths[0].anchors[start.len() + i].translate(Vec2::new(3.0, 0.0));
+            }
+        }
+        let a = area(redraw(&old, &new));
+        assert_eq!(a.contains(far), whole, "{count} anchors {what}: {a:?}");
+    }
+}
+
+/// A member of a compound path that moves changes only where it was and is, though all its anchors
+/// move, while the larger member that stays keeps its place.
+#[test]
+fn moving_all_anchors_of_a_small_member_changes_only_round_it() {
+    let mut old = Document::new(110.0, 80.0);
+    let l = old.layers[0].id;
+    let (outer, inner) = (old.alloc_id(), old.alloc_id());
+    let members = vec![
+        Arc::new(Node::path(outer, shapes::rectangle(Rect::new(10.0, 10.0, 100.0, 70.0)), Appearance::default())),
+        Arc::new(Node::path(inner, PathData::single(wavy(100, 8.0, 5.0)), Appearance::default())),
+    ];
+    let mut compound = Node::new(old.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::EvenOdd });
+    compound.appearance = Appearance::basic(Paint::solid(Color::rgb(0.8, 0.3, 0.1)), Paint::None, 0.0).into();
+    old.insert(Some(l), 0, compound).unwrap();
+    let mut new = old.clone();
+    if let NodeKind::Path { path, .. } = &mut new.node_mut(inner).unwrap().kind {
+        for i in 0..100 {
+            path.subpaths[0].anchors[i].translate(Vec2::new(3.0, 0.0));
+        }
+    }
+    let a = area(redraw(&old, &new));
+    assert!(a.width() < 25.0 && a.height() < 15.0, "{a:?}");
+}
+
+/// An object smaller than a quarter pixel, before or after an anchor of it moves, changes whole: the
+/// anchor can decide whether it is drawn at all.
+#[test]
+fn moving_an_anchor_of_an_object_too_small_to_see_changes_all_of_it() {
+    // The corner at (60, 60) points right. Half an output pixel of 1,000 points wide, the stroke has
+    // a miter there that ends 5,006 points from it, within the limit.
+    let start = [(10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (40.0, 20.0), (20.0, 58.0), (60.0, 60.0), (20.0, 62.0)];
+    let (old, id) = path_with_a_run(&start, [(20.0, 64.0), (20.0, 75.0)], false, long_miters);
+    let near = move_anchor(&old, id, 1, Vec2::new(0.0, 3.0));
+    // Taller than a quarter of 1,000 points.
+    let tall = move_anchor(&old, id, 1, Vec2::new(0.0, 400.0));
+    let (end, tip) = (Point::new(20.0, 74.0), Point::new(5_000.0, 60.0));
+    for (before, after, px, whole) in
+        [(&old, &near, 1.0, false), (&old, &near, 1_000.0, true), (&old, &tall, 1_000.0, true), (&tall, &old, 1_000.0, true)]
+    {
+        let a = area(Renderer::new().changed_at(before, after, &RenderOptions::default(), px));
+        for far in [end, tip] {
+            assert_eq!(a.contains(far), whole, "{far:?} at {px} points per pixel: {a:?}");
+        }
+    }
+}
+
+/// A stroke aligned inside a closed path reaches its whole weight in from a moved anchor.
+#[test]
+fn moving_an_anchor_of_a_stroke_aligned_inside_changes_its_whole_weight() {
+    let top: Vec<_> = (1..10).map(|i| (f64::from(i) * 10.0, 10.0)).collect();
+    let mut start = vec![(10.0, 70.0)];
+    start.extend(top);
+    let (old, id) = path_with_a_run(&start, [(100.0, 10.0), (100.0, 70.0)], true, |st| {
+        (st.join, st.align, st.width) = (vectorcraft_doc::LineJoin::Round, vectorcraft_doc::StrokeAlign::Inside, 12.0);
+    });
+    // From (50, 10) to (50, 13): the inner edge of the stroke is then at y 25 there.
+    let a = area(redraw(&old, &move_anchor(&old, id, 5, Vec2::new(0.0, 3.0))));
+    assert!(a.y1 > 24.5 && a.y1 < 30.0, "{a:?}");
 }
 
 /// A compound path with a hole changes only round the moved anchor of the member it moved in.
@@ -939,4 +1316,640 @@ fn an_edit_to_the_instance_symbol_editing_came_from_changes_nothing_on_screen() 
     let mut r = Renderer::new();
     r.render(&old, W, H, view(), &export);
     assert!(matches!(r.changed(&old, &new, &export), Changed::Area(_)), "an export draws it");
+}
+
+/// `doc` with each of `ids` moved by `by`.
+pub(super) fn moved_by(doc: &Document, ids: &[NodeId], by: (f64, f64)) -> Document {
+    let mut new = doc.clone();
+    for &id in ids {
+        new.node_mut(id).unwrap().transform(Affine::translate(by), false);
+    }
+    new
+}
+
+/// Objects that draw the same wherever they are, moved by one distance, are a rigid move: the
+/// outermost objects that moved, in the order they are drawn, and the distance. A group moved
+/// whole is one object, at half opacity too. Nothing moved is a move of no objects.
+#[test]
+fn objects_moved_by_one_distance_are_a_rigid_move() {
+    let (old, [loose, _, _, _, other]) = document();
+    let moved = moved_rigidly(&old, &moved_by(&old, &[other, loose], (7.0, 3.0))).expect("a rigid move");
+    assert_eq!(moved.ids, [loose, other], "in the order they are drawn");
+    assert!((moved.by - Vec2::new(7.0, 3.0)).hypot() < 1e-9, "{:?}", moved.by);
+    let group = old.layers[0].children().unwrap()[1].id;
+    let whole = moved_rigidly(&old, &moved_by(&old, &[group], (-4.0, 2.0))).map(|m| m.ids);
+    assert_eq!(whole, Some(vec![group]), "the group at half opacity moved whole");
+    assert_eq!(moved_rigidly(&old, &old.clone()).map(|m| m.ids), Some(vec![]), "nothing moved");
+}
+
+/// A move is not rigid when what moved draws differently elsewhere or with the art below it (a
+/// drop shadow, Multiply), when it is in a group that does not draw its members as they are (at
+/// half opacity, or clipped), when objects moved by different distances, when anything else
+/// changed, and in a CMYK document.
+#[test]
+fn a_move_that_draws_differently_elsewhere_is_not_rigid() {
+    let (old, [loose, member, clipped, shadowed, other]) = document();
+    let mut multiply = old.clone();
+    multiply.node_mut(loose).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    let mut apart = moved_by(&old, &[loose], (7.0, 3.0));
+    apart.node_mut(other).unwrap().transform(Affine::translate((7.0, 4.0)), false);
+    let mut recolored = moved_by(&old, &[loose], (7.0, 3.0));
+    *recolored.node_mut(other).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+    let mut cmyk = old.clone();
+    cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut isolated = old.clone();
+    let group = isolated.parent_of(member).unwrap();
+    let g = isolated.node_mut(group).unwrap();
+    (g.opacity, g.isolate) = (1.0, true);
+    let cases = [
+        ("a member of an isolated group", isolated.clone(), moved_by(&isolated, &[member], (7.0, 3.0))),
+        ("a drop shadow", old.clone(), moved_by(&old, &[shadowed], (7.0, 3.0))),
+        ("Multiply", multiply.clone(), moved_by(&multiply, &[loose], (7.0, 3.0))),
+        ("a member of a group at half opacity", old.clone(), moved_by(&old, &[member], (7.0, 3.0))),
+        ("clipped art", old.clone(), moved_by(&old, &[clipped], (7.0, 3.0))),
+        ("two distances", old.clone(), apart),
+        ("another change", old.clone(), recolored),
+        ("CMYK", cmyk.clone(), moved_by(&cmyk, &[loose], (7.0, 3.0))),
+    ];
+    let rigid: Vec<&str> = cases.iter().filter(|(_, a, b)| moved_rigidly(a, b).is_some()).map(|(name, ..)| *name).collect();
+    assert!(rigid.is_empty(), "taken as rigid moves: {rigid:?}");
+}
+
+/// The objects of a rigid move drawn on their own over the document without them give the pixels
+/// of the document drawn whole, within two levels where their anti-aliased edges are rounded once
+/// more. The document without them keeps every other object as it was. What the move covers is
+/// measured with each object drawn after the first one that moved and did not move itself: the
+/// members of the group at half opacity one by one, the clip group, the shadowed object, the purple
+/// object and the members of the last group, and nothing after the last group. The last group is
+/// marked as art that took the place of a symbol instance, which draws nothing.
+#[test]
+fn a_rigid_move_drawn_over_the_document_without_it_is_the_document() {
+    let (mut old, [loose, _, _, _, other]) = document();
+    let pieces = [Rect::new(34.0, 45.0, 42.0, 60.0), Rect::new(46.0, 50.0, 56.0, 65.0)].map(|r| Arc::new(rect(&mut old, r, Color::BLACK)));
+    let mut marked = Node::group(old.alloc_id(), pieces.to_vec());
+    marked.extras_mut().instance_art = true;
+    let marked = old.insert(Some(old.layers[0].id), usize::MAX, marked).unwrap();
+    let opts = RenderOptions::default();
+    for (ids, after) in [(vec![other], 2), (vec![loose], 7), (vec![marked], 0)] {
+        let new = moved_by(&old, &ids, (0.0, -3.0));
+        let moved = moved_rigidly(&old, &new).expect("a rigid move");
+        let DrawnAround { art, above, stacked } = Renderer::new().drawn_around(&new, &moved, &opts, 1.0 / 1.37);
+        assert!(!stacked, "{ids:?} is opaque");
+        let art = art.expect("the objects that moved draw");
+        let bounds = new.node(ids[0]).and_then(Node::geometric_bounds).expect("bounds");
+        assert!(art.contains(bounds.center()) && art.width() >= bounds.width(), "{ids:?}: {art:?} covers {bounds:?}");
+        assert_eq!(above.len(), after, "{ids:?}: {above:?}");
+        let without = moved.without(&new);
+        let kept: Vec<bool> =
+            new.layers[0].children().unwrap().iter().zip(without.layers[0].children().unwrap()).map(|(a, b)| Arc::ptr_eq(a, b)).collect();
+        assert_eq!(kept.iter().filter(|k| !**k).count(), 1, "{ids:?}: only the object that moved changes: {kept:?}");
+        let back = Renderer::new().render(&without, W, H, view(), &opts);
+        let alone = RenderOptions { hidden: moved.others(&new), ..opts.clone() };
+        let layer = Renderer::new().render(&new, W, H, view(), &alone);
+        let whole = Renderer::new().render(&new, W, H, view(), &opts);
+        // The levels off where the objects leave the rest clear or cover it whole, then at their edges.
+        let mut off = [0; 2];
+        for ((s, d), w) in layer.pixels.as_chunks::<4>().0.iter().zip(back.pixels.as_chunks::<4>().0).zip(whole.pixels.as_chunks::<4>().0) {
+            let keep = 255 - u32::from(s[3]);
+            let most = &mut off[usize::from((1..255).contains(&keep))];
+            for i in 0..4 {
+                let over = u32::from(s[i]) + (u32::from(d[i]) * keep + 127) / 255;
+                *most = over.min(255).abs_diff(u32::from(w[i])).max(*most);
+            }
+        }
+        assert!(off[0] == 0 && off[1] <= 2, "{ids:?}: drawn over the rest, the objects differ from the whole by {off:?} levels");
+    }
+}
+
+/// A stretched hairline fits in the drag bounds of type drawn directly or in a symbol instance.
+#[test]
+fn drag_bounds_cover_a_hairline_on_stretched_type() {
+    let mut old = Document::new(110.0, 80.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(5.0, 5.0, 25.0, 20.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let style = vectorcraft_doc::text::CharStyle {
+        size: 40.0,
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 0.01,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
+    let mut t = vectorcraft_doc::text::TextObject::point(Point::ZERO, "A", style);
+    let ink = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().expect("the type has ink");
+    t.cached_bounds = Some(ink);
+    let xf = Affine::translate((60.0 - 64.0 * ink.x0, 60.0)) * Affine::scale_non_uniform(64.0, 1.0 / 64.0);
+
+    for as_symbol in [false, true] {
+        let mut old = old.clone();
+        let mut t = t.clone();
+        let art = if as_symbol {
+            let text = Node::new(old.alloc_id(), NodeKind::Text(Box::new(t)));
+            old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+            let plain = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::translate((200.0, 60.0)) });
+            old.insert(Some(layer), 1, plain).unwrap();
+            Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf })
+        } else {
+            t.xf = xf;
+            Node::new(old.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        old.insert(Some(layer), usize::MAX, art).unwrap();
+        assert_drag_bounds_cover_leftmost_ink(&old, below, 1.0);
+    }
+}
+
+/// The tip of a hairline miter on an area type frame fits in the drag bounds at a distant zoom.
+#[test]
+fn drag_bounds_cover_a_hairline_on_a_type_path() {
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let anchors = [(8000.0, 3750.0), (4000.0, 4000.0), (8000.0, 4250.0)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    let mut t = vectorcraft_doc::text::TextObject::point(Point::ZERO, "", Default::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: PathData::single(SubPath::new(anchors, true)) };
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 20.0;
+    t.type_path_paint = Some(Box::new(appearance));
+    old.insert(Some(layer), 1, Node::new(NodeId(0), NodeKind::Text(Box::new(t)))).unwrap();
+    assert_drag_bounds_cover_leftmost_ink(&old, below, 100.0);
+}
+
+/// Drag bounds cover an inline miter and fall back to a whole frame for inline stroked type.
+#[test]
+fn drag_bounds_cover_a_hairline_in_an_inline_graphic() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let anchors = [(8000.0, 3750.0), (4000.0, 4000.0), (8000.0, 4250.0)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 20.0;
+    let art = Node::path(old.alloc_id(), PathData::single(SubPath::new(anchors, false)), appearance);
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+
+    let style = CharStyle { size: old.symbol_art_bounds("Mark").unwrap().height(), ..Default::default() };
+    let mut t = TextObject::point(Point::new(4000.0, 4000.0), "", style.clone());
+    t.runs[0] = TextRun::inline(InlineArt::new("Mark"), style);
+    let text = old.insert(Some(layer), 1, Node::new(NodeId(0), NodeKind::Text(Box::new(t)))).unwrap();
+    let mut cache_bounds = |t: &mut TextObject| {
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    };
+    old.resolve_inline_art_with(&mut cache_bounds);
+
+    let px = 100.0;
+    let leftmost = assert_drag_bounds_cover_leftmost_ink(&old, below, px);
+    let stored = Renderer::new().bounds_of(&old.symbol_boxes(), old.node_arc(text).unwrap()).unwrap();
+    assert!(leftmost > 0.0 && leftmost + 1.0 < stored.x0 / px, "the tip at x {leftmost} extends past {stored:?}");
+
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "A", style);
+    cache_bounds(&mut t);
+    old.symbols[0].art = Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))));
+    old.resolve_inline_art_with(&mut cache_bounds);
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), px);
+    assert!(around.above[0].x0 / px <= -1e9, "inline stroked type needs a whole frame");
+}
+
+/// Only the stroked type in a 9-slice symbol needs a whole frame.
+#[test]
+fn drag_bounds_fall_back_for_a_hairline_in_a_nine_slice_symbol() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let xf = Affine::translate((40.0, 60.0)) * Affine::scale_non_uniform(2.0, 1.0);
+    let instance = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+    old.insert(Some(layer), 1, instance).unwrap();
+    old.set_symbol_nine_slice("Type", Some(vectorcraft_doc::SymbolNineSlice::default()));
+
+    for stroke in [Paint::None, Paint::solid(Color::BLACK)] {
+        let stroked = !stroke.is_none();
+        let mut t = TextObject::point(Point::ZERO, "A", CharStyle { size: 40.0, stroke, stroke_width: 0.01, ..Default::default() });
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+        let art = Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))));
+        old.symbols = vec![vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art }];
+        assert!(old.symbol_slice_map("Type", xf).is_some());
+
+        let new = moved_by(&old, &[below], (4.0, 3.0));
+        let moved = moved_rigidly(&old, &new).unwrap();
+        let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
+        assert_eq!(around.above[0].x0 <= -1e9, stroked);
+    }
+}
+
+/// Stroked type in a repeat or blend needs a whole frame.
+#[test]
+fn drag_bounds_fall_back_for_a_hairline_in_a_repeat_or_blend() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let mut text = |x| {
+        let mut t = TextObject::point(Point::new(x, 60.0), "A", style.clone());
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+        Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))))
+    };
+    let first = text(40.0);
+    let second = text(100.0);
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![first.clone()], 4, Some(20.0)));
+    let blend = NodeKind::Blend { children: vec![first, second], spec: Default::default() };
+    let id = old.alloc_id();
+    for kind in [repeat, blend] {
+        let mut old = old.clone();
+        old.insert(Some(layer), 1, Node::new(id, kind)).unwrap();
+
+        let new = moved_by(&old, &[below], (4.0, 3.0));
+        let moved = moved_rigidly(&old, &new).unwrap();
+        let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
+        assert!(around.above[0].x0 <= -1e9);
+    }
+}
+
+/// A new scale walks the symbol again and shares the budget with earlier walks.
+#[test]
+fn drag_bounds_fall_back_when_symbol_art_walks_spend_the_budget() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let children = [Point::ZERO, Point::new(30.0, 0.0)]
+        .into_iter()
+        .map(|at| {
+            let mut t = TextObject::point(at, "A", style.clone());
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+            Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))))
+        })
+        .collect();
+    let art = Arc::new(Node::group(old.alloc_id(), children));
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art });
+    for (x, scale) in [(40.0, 1.0), (50.0, 1.0), (60.0, 2.0)] {
+        let xf = Affine::translate((x, 60.0)) * Affine::scale(scale);
+        let instance = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+        old.insert(Some(layer), usize::MAX, instance).unwrap();
+    }
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    // Three nodes fit once, but the second scale needs another three.
+    let around = Renderer::new().drawn_around_with_symbol_budget(&new, &moved, &RenderOptions::default(), 1.0, 5);
+    assert!(around.above[0].x0.abs() < 1e9 && around.above[1].x0.abs() < 1e9);
+    assert!(around.above[2].x0 <= -1e9);
+}
+
+/// An overridden instance can draw a hairline missing from its symbol, even inside another symbol.
+#[test]
+fn drag_bounds_fall_back_for_an_overridden_hairline_in_a_nested_symbol() {
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let mut art = rect(&mut old, Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    let stroke = art.appearance.stroke_mut().unwrap();
+    stroke.paint = Paint::None;
+    stroke.width = 0.01;
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(art) });
+    let instance = |id, name: &str| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    let mut changed = instance(old.alloc_id(), "Mark");
+    changed.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    let mut hidden = changed.clone();
+    hidden.id = old.alloc_id();
+    hidden.visible = false;
+    let visible = rect(&mut old, Rect::new(70.0, 40.0, 90.0, 60.0), Color::BLACK);
+    let mut group = Node::group(old.alloc_id(), vec![Arc::new(visible), Arc::new(hidden)]);
+    group.opacity = 0.5;
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(changed) });
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Group".into(), art: Arc::new(group) });
+    for name in ["Nested", "Mark", "Nested", "Group"] {
+        let n = instance(old.alloc_id(), name);
+        old.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 100.0);
+    assert!(around.above[0].x0 <= -1e9 && around.above[2].x0 <= -1e9);
+    assert!(around.above[1].x0.abs() < 1e9, "the plain instance fits in drag layers");
+    assert!(around.above[3].x0.abs() < 1e9, "the group with a hidden instance fits in drag layers");
+}
+
+/// A bounding crop can draw a widened hairline outside the placed document's box.
+#[test]
+fn drag_bounds_fall_back_for_a_hairline_in_a_bounding_crop() {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let p = PlacedDocument {
+        link: LinkInfo::new("drag-hairline.vectorcraft"),
+        key: "drag-hairline".into(),
+        bounding: true,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: Affine::translate((40.0, 40.0)),
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"drag hairline".to_vec());
+    let mut source = Document::new(40.0, 20.0);
+    let mut art = rect(&mut source, Rect::new(0.0, 0.0, 40.0, 20.0), Color::BLACK);
+    art.appearance.stroke_mut().unwrap().width = 0.01;
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (source, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    old.images.insert(p.key.clone(), blob);
+    old.insert(Some(layer), 1, Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 100.0);
+    assert!(around.above[0].x0 <= -1e9, "the bounding crop needs a whole frame");
+}
+
+#[test]
+fn drag_bounds_fall_back_for_a_plugin_effect_on_a_fill() {
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let mut above = rect(&mut old, Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    above.appearance.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+        id: vectorcraft_plugins::effect::effect_id("test.render.drag-reach"),
+        params: serde_json::json!({}),
+        visible: true,
+    });
+    old.insert(Some(layer), 1, above).unwrap();
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 100.0);
+    assert!(around.above[0].x0 <= -1e9, "the plug-in effect needs a whole frame");
+}
+
+/// Drag bounds include the miter limit of a hairline in brush art.
+#[test]
+fn drag_bounds_allow_a_hairline_brush_miter_above_500() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let mut art = rect(&mut old, Rect::new(0.0, 0.0, 40.0, 20.0), Color::BLACK);
+    let stroke = art.appearance.stroke_mut().unwrap();
+    stroke.width = 0.01;
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 1000.0;
+    let zero_width = vectorcraft_doc::StrokeLayer { width: 0.0, miter_limit: 1e9, ..stroke.clone() };
+    art.appearance.items.insert(1, vectorcraft_doc::AppearanceItem::Stroke(zero_width));
+    let brush = Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+    let mut brushed = rect(&mut old, Rect::new(4000.0, 4000.0, 8000.0, 5000.0), Color::BLACK);
+    brushed.appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+    vectorcraft_brush::store(&mut old, &[brush]);
+    let brushed = old.insert(Some(layer), 1, brushed).unwrap();
+
+    let px = 100.0;
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let mut r = Renderer::new();
+    let around = r.drawn_around(&new, &moved, &RenderOptions::default(), px);
+    let stored = r.bounds_of(&new.symbol_boxes(), new.node_arc(brushed).unwrap()).unwrap();
+    assert!(stored.x0 - around.above[0].x0 > px / 4.0 * 500.0);
+    assert!(around.above[0].x0.abs() < 1e9, "the bounds fit in drag layers");
+}
+
+/// Check the last object above the moved rectangle against its rendered left edge.
+fn assert_drag_bounds_cover_leftmost_ink(old: &Document, below: NodeId, px: f64) -> f64 {
+    let new = moved_by(old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(old, &new).unwrap();
+    let mut r = Renderer::new();
+    let view = Affine::scale(1.0 / px);
+    let around = r.drawn_around(&new, &moved, &RenderOptions::default(), px);
+    let bounds = view.transform_rect_bbox(*around.above.last().unwrap());
+    assert!(bounds.x0.abs() < 1e9, "the bounds fit in drag layers");
+    let alone = RenderOptions { hidden: [below].into_iter().collect(), ..Default::default() };
+    let rendered = r.render(&new, W, H, view, &alone);
+    let inked = rendered.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, rgba)| rgba[3] != 0);
+    let leftmost = inked.map(|(i, _)| i % W as usize).min().expect("the type draws") as f64;
+    assert!(bounds.x0 <= leftmost + 1.0, "the type draws from x {leftmost}, outside {bounds:?}");
+    leftmost
+}
+
+/// The rendered tip of a hairline miter fits in the drag bounds at a distant zoom, both when the
+/// path moves and when it draws above the moved art.
+#[test]
+fn drag_bounds_cover_a_hairline_miter_at_a_distant_zoom() {
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let anchors = [(8000.0, 3750.0), (4000.0, 4000.0), (8000.0, 4250.0)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    let path = PathData::single(SubPath::new(anchors, false));
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 20.0;
+    let miter = Node::path(old.alloc_id(), path, appearance);
+    let miter = old.insert(Some(layer), 1, miter).unwrap();
+
+    let px = 100.0;
+    let view = Affine::scale(1.0 / px);
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    for id in [miter, below] {
+        let new = moved_by(&old, &[id], (100.0, 0.0));
+        let moved = moved_rigidly(&old, &new).unwrap();
+        let around = r.drawn_around(&new, &moved, &opts, px);
+        let bounds = if id == miter { around.art.unwrap() } else { around.above[0] };
+        let device = view.transform_rect_bbox(bounds).inflate(1.0, 1.0);
+        let pixels = Rect::new(device.x0.floor(), device.y0.floor(), device.x1.ceil(), device.y1.ceil());
+        let alone = RenderOptions { hidden: [below].into_iter().collect(), ..opts.clone() };
+        let rendered = r.render(&new, W, H, view, &alone);
+        let leftmost = rendered
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, rgba)| rgba[3] != 0)
+            .map(|(i, _)| Point::new((i % W as usize) as f64 + 0.5, (i / W as usize) as f64 + 0.5))
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("the hairline draws");
+        assert!(pixels.contains(leftmost), "moved {id:?}: the rendered miter tip at {leftmost:?} lies outside {pixels:?}");
+    }
+
+    let measure = |old: &Document| {
+        let new = moved_by(old, &[below], (100.0, 0.0));
+        let moved = moved_rigidly(old, &new).unwrap();
+        let mut r = Renderer::new();
+        let bounds = r.drawn_around(&new, &moved, &opts, px).above[0];
+        let stored = r.bounds_of(&new.symbol_boxes(), new.node_arc(miter).unwrap()).unwrap();
+        (bounds.width(), bounds.width() - stored.width())
+    };
+    let (plain_width, plain_padding) = measure(&old);
+    old.node_mut(miter).unwrap().appearance.stroke_mut().unwrap().profile =
+        Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 2.0, 0.0), (1.0, 2.0, 0.0)] });
+    let (profile_width, profile_padding) = measure(&old);
+    assert!(profile_width > plain_width);
+    // Compare padding too, since the profile can change the stored box.
+    assert!(profile_padding > plain_padding + px);
+}
+
+/// What is drawn after the moved art is measured with the document's symbols as they are now: an
+/// instance this renderer measured before its symbol grew is measured again.
+#[test]
+fn an_instance_over_moved_art_is_measured_again_when_its_symbol_changes() {
+    let mut old = Document::new(W as f64, H as f64);
+    let l = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(5.0, 5.0, 25.0, 25.0), Color::BLACK);
+    let below = old.insert(Some(l), usize::MAX, below).unwrap();
+    let art = rect(&mut old, Rect::new(60.0, 20.0, 70.0, 30.0), Color::WHITE);
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
+    let inst = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    old.insert(Some(l), usize::MAX, inst).unwrap();
+    let mut r = Renderer::new();
+    let mut above = |old: &Document| {
+        let new = moved_by(old, &[below], (4.0, 3.0));
+        let moved = moved_rigidly(old, &new).expect("a rigid move");
+        let above = r.drawn_around(&new, &moved, &RenderOptions::default(), 1.0).above;
+        assert_eq!(above.len(), 1, "the instance: {above:?}");
+        above[0]
+    };
+    let small = above(&old);
+    let mut grown = old.clone();
+    let art = rect(&mut grown, Rect::new(10.0, 10.0, 90.0, 60.0), Color::WHITE);
+    grown.symbols[0].art = Arc::new(art);
+    let big = above(&grown);
+    assert!(!small.contains(Point::new(15.0, 15.0)) && big.contains(Point::new(15.0, 15.0)), "{small:?}, then {big:?}");
+}
+
+/// Moved art is stacked when three of its translucent paints share a point: three objects at half
+/// opacity, or one with a translucent fill and a member of a group among them. Two that overlap,
+/// three apart from each other, three opaque ones, and three in a group that is itself at half
+/// opacity, which draws as one, are not stacked. Nor are three of which one is hidden.
+#[test]
+fn moved_art_is_stacked_when_three_translucent_paints_share_a_point() {
+    let stacked = |x: [f64; 3], change: &dyn Fn(&mut [Node; 3]), group: Option<f32>, hide_member: bool| {
+        let mut d = Document::new(110.0, 80.0);
+        let l = d.layers[0].id;
+        let mut nodes = x.map(|x| rect(&mut d, Rect::new(x, 5.0, x + 20.0, 25.0), Color::BLACK));
+        change(&mut nodes);
+        let mut opts = RenderOptions::default();
+        if hide_member {
+            opts.hidden.insert(nodes[2].id);
+        }
+        let mut ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        if let Some(opacity) = group {
+            let mut g = Node::new(d.alloc_id(), NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false });
+            g.opacity = opacity;
+            ids = vec![g.id];
+            d.insert(Some(l), 0, g).unwrap();
+        } else {
+            for n in nodes {
+                d.insert(Some(l), usize::MAX, n).unwrap();
+            }
+        }
+        let new = moved_by(&d, &ids, (4.0, 3.0));
+        let moved = moved_rigidly(&d, &new).expect("a rigid move");
+        Renderer::new().drawn_around(&new, &moved, &opts, 1.0).stacked
+    };
+    let half = |nodes: &mut [Node; 3]| nodes.iter_mut().for_each(|n| n.opacity = 0.5);
+    let faded_fill = |nodes: &mut [Node; 3]| {
+        half(nodes);
+        nodes[1].opacity = 1.0;
+        for i in &mut nodes[1].appearance.items {
+            if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+                f.opacity = 0.5;
+            }
+        }
+    };
+    let one_hidden = |nodes: &mut [Node; 3]| {
+        half(nodes);
+        nodes[2].visible = false;
+    };
+    // Faded rows that draw nothing: a fill without paint, one at no opacity and a stroke of no width.
+    let unpainted = |nodes: &mut [Node; 3]| {
+        for n in nodes {
+            let mut empty = vectorcraft_doc::FillLayer::new(Paint::None);
+            empty.opacity = 0.5;
+            let mut clear = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            clear.opacity = 0.0;
+            let mut thin = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            thin.opacity = 0.5;
+            n.appearance.items.extend([
+                vectorcraft_doc::AppearanceItem::Fill(empty),
+                vectorcraft_doc::AppearanceItem::Fill(clear),
+                vectorcraft_doc::AppearanceItem::Stroke(thin),
+            ]);
+        }
+    };
+    let (over, apart) = ([5.0, 10.0, 15.0], [5.0, 40.0, 75.0]);
+    assert!(!stacked(over, &unpainted, None, false), "rows that draw nothing");
+    assert!(stacked(over, &half, None, false), "three at half opacity");
+    assert!(stacked(over, &faded_fill, Some(1.0), false), "three in a group, one by its fill");
+    assert!(!stacked([5.0, 10.0, 75.0], &half, None, false), "two overlap");
+    assert!(!stacked(apart, &half, None, false), "apart");
+    assert!(!stacked(over, &|_| {}, None, false), "opaque");
+    assert!(!stacked(over, &half, Some(0.5), false), "a group at half opacity draws as one");
+    assert!(!stacked(over, &one_hidden, Some(1.0), false), "one is hidden");
+    assert!(!stacked(over, &half, Some(1.0), true), "the frame leaves one member out");
+    let one_clear = |nodes: &mut [Node; 3]| {
+        half(nodes);
+        nodes[2].opacity = 0.0;
+    };
+    assert!(!stacked(over, &one_clear, Some(1.0), false), "one member is transparent");
+
+    let mut d = Document::new(110.0, 80.0);
+    let layer = d.layers[0].id;
+    let bounds = Rect::new(5.0, 5.0, 25.0, 25.0);
+    let mut mask = rect(&mut d, bounds, Color::WHITE);
+    let mask_id = mask.id;
+    mask.opacity = 0.5;
+    let mut art = rect(&mut d, bounds, Color::BLACK);
+    art.opacity = 0.5;
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    let group = d.insert(Some(layer), 0, group).unwrap();
+    let clip_stacked = |old: &Document| {
+        let new = moved_by(old, &[group], (4.0, 3.0));
+        let moved = moved_rigidly(old, &new).expect("a rigid move");
+        Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0).stacked
+    };
+    assert!(clip_stacked(&d), "the clipping fill and stroke overlap the clipped art");
+    d.node_mut(mask_id).unwrap().appearance.stroke_mut().unwrap().paint = Paint::None;
+    assert!(!clip_stacked(&d), "only the clipping fill and clipped art overlap");
+}
+
+#[test]
+fn moved_art_is_stacked_above_256_translucent_paints() {
+    for (count, stacked) in [(256, false), (257, true)] {
+        let mut old = Document::new(1040.0, 20.0);
+        let layer = old.layers[0].id;
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let x = f64::from(index) * 4.0;
+            let mut node = rect(&mut old, Rect::new(x, 1.0, x + 1.0, 2.0), Color::BLACK);
+            node.opacity = 0.5;
+            ids.push(old.insert(Some(layer), usize::MAX, node).unwrap());
+        }
+        let new = moved_by(&old, &ids, (0.0, 3.0));
+        let moved = moved_rigidly(&old, &new).expect("a rigid move");
+        let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
+        assert_eq!(around.stacked, stacked, "{count} separate translucent paints");
+    }
 }

@@ -358,6 +358,23 @@ mod tests {
         assert!(!lc(&app).0, "undo brings back absolute radii");
     }
 
+    /// #12608: a sheared square's corners are cut on its outline in the document, so a relative
+    /// radius is the percentage of each of those corners' maximum, acute and obtuse alike.
+    #[test]
+    fn relative_radius_on_a_sheared_square_is_a_percentage_of_each_corner() {
+        let (mut app, id) = app();
+        app.run("object.transform", json!({"matrix": [1, 0, 1, 1, 0, 0]})).unwrap();
+        app.run("ui.corners", json!({"id": id})).unwrap();
+        set(&app, "radii", json!("relative"));
+        set(&app, "radius", json!(25));
+        confirm(&mut app);
+        let LiveShape::Rectangle { radii, radii_relative: true, .. } = live(&app, id) else {
+            panic!("not a relative live rectangle: {:?}", live(&app, id))
+        };
+        let [a, b, c, d] = radii.map(|r| (r - 0.25).abs());
+        assert!(a.max(b).max(c).max(d) < 1e-9, "stored fractions: {radii:?}");
+    }
+
     #[test]
     fn a_live_radius_edit_applies_to_the_corners_that_opened_the_dialog() {
         use craft::ui::testing::Fixture;

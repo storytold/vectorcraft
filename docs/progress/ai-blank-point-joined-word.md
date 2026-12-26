@@ -1,0 +1,1 @@
+When a blank point text object sits beside two editable objects that the page draws as one word, opening the file keeps the two objects without adding the joined word again. The page is still checked for text the editing data does not account for.

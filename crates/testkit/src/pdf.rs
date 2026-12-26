@@ -57,6 +57,32 @@ pub fn pdf(pages: &[PdfPage], password: Option<&str>) -> Vec<u8> {
     pdf_with(pages, &[], password)
 }
 
+/// A CMYK ICC profile that no built-in profile or working space is: the built-in uncoated one
+/// with a made-up description, `label` (padded or cut to 11 characters) in place of the
+/// product name, in its ASCII and UTF-16 spellings alike.
+pub fn made_up_cmyk_profile(label: &str) -> Vec<u8> {
+    use vectorcraft_color::cms;
+    let mut icc = cms::icc_bytes(cms::FOGRA52_CMYK).expect("the built-in uncoated profile").to_vec();
+    let label = format!("{label:<11.11}");
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    for (from, to) in [("VectorCraft".as_bytes().to_vec(), label.as_bytes().to_vec()), (utf16("VectorCraft"), utf16(&label))] {
+        while let Some(at) = icc.windows(from.len()).position(|w| w == from) {
+            icc[at..at + from.len()].copy_from_slice(&to);
+        }
+    }
+    icc
+}
+
+/// An [`pdf_with`] extra object: a stream of the four-component ICC profile `icc`, for an
+/// `[/ICCBased n 0 R]` space.
+pub fn cmyk_profile_object(icc: &[u8]) -> String {
+    let hex: String = icc.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    format!("<< /N 4 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream", hex.len() + 1)
+}
+
 /// The object number of the first `extra` object of [`pdf_with`] for a file of `pages` pages.
 pub fn first_extra(pages: usize) -> usize {
     3 + 2 * pages

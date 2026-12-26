@@ -69,14 +69,14 @@ fn key(g: &GradientPaint, path: &BezPath, scale: f64, sampling: Sampling, cms: &
 impl Renderer {
     pub(crate) fn draw_contour(&mut self, ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, rule: FillRule, fill: bool) {
         let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
-        if draw(ctx, g, path, sampling) {
+        if draw(ctx, f, g, path, sampling) {
             self.stats.contour_fallbacks += 1;
         }
     }
 }
 
-/// Draw a contour, returning true when it painted its first stop as a fallback.
-fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, mut sampling: Sampling) -> bool {
+/// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback.
+fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
         return false;
@@ -91,7 +91,7 @@ fn draw(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, mut sampling
     let [a, b, c, d, _, _] = view.as_coeffs();
     // Quantized steps let redraws at nearby zooms use the same raster.
     let scale = 2.0f64.powf((4.0 * a.hypot(b).max(c.hypot(d)).log2()).ceil() / 4.0);
-    let adjusted = sampling.ink.gradient(&g.gradient).map(|gradient| GradientPaint { gradient, ..g.clone() });
+    let adjusted = f.gradient(&g.gradient).map(|gradient| GradientPaint { gradient, ..g.clone() });
     if adjusted.is_some() {
         sampling.ink = sampling.ink.base();
     }

@@ -1,0 +1,1 @@
+When Gap Detection is on, Shape Builder keeps gap pockets separate after a merge leaves a closed contour touching a neighbor. Live Paint and Shape Builder can bridge another narrow approach between those contours when the channel widens beyond the gap size on both sides before it closes.

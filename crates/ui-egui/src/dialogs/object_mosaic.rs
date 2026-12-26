@@ -579,6 +579,8 @@ impl StackDialog for ObjectMosaicDialog {
         }))
     }
 
+    super::batch::sets_all_or_none!(values, note, held);
+
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         let rejects = || FieldRefusal::Rejects(&value).message(field);
         let m = &mut self.values;
@@ -713,6 +715,19 @@ mod tests {
     fn select_image(app: &mut VectorcraftApp) {
         let id = image_id(app);
         app.run("select.set", json!({"ids": [id]})).unwrap();
+    }
+
+    /// A refused batch puts back a height that Constrain Ratio made follow the width.
+    #[test]
+    fn a_refused_batch_keeps_a_height_out_of_proportion() {
+        let mut app = app_with_image();
+        open(&mut app, &json!({})).unwrap();
+        for (field, value) in [("lock", json!(false)), ("constrain", json!("width")), ("width", json!(60)), ("height", json!(50))] {
+            set(&mut app, field, value).unwrap();
+        }
+        let before = fields(&mut app);
+        crate::dialogs::batch::refused_in::<ObjectMosaicDialog>(&app, &[("lock", json!(true)), ("rows", json!(2.5))]);
+        assert_eq!(fields(&mut app), before);
     }
 
     /// An image narrower than 0.1 pt opens with a new width of 0.1 pt, which OK makes.

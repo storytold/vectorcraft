@@ -52,9 +52,15 @@ impl RowsData {
         RowsData { libraries: swatches::library_entries(app), groups: swatch_groups(app), target: None }
     }
 
-    /// The lists for the active document, for rows that show the selection's settings.
-    pub(crate) fn of_selection(app: &VectorcraftApp) -> Self {
-        RowsData { target: Some(selection_target(app)), ..Self::of(app) }
+    /// Only the lists shown by the selected trace's current settings.
+    pub(crate) fn of_selection(app: &VectorcraftApp, params: &Value) -> Self {
+        let shows_library = params["mode"] == "color" && params["palette"] == "documentLibrary";
+        let shows_groups = shows_library && params["library"].as_str().unwrap_or(DOCUMENT_SWATCHES) == DOCUMENT_SWATCHES;
+        RowsData {
+            libraries: if shows_library { swatches::library_entries(app) } else { Vec::new() },
+            groups: if shows_groups { swatch_groups(app) } else { Vec::new() },
+            target: Some(selection_target(app)),
+        }
     }
 }
 
@@ -294,6 +300,11 @@ pub(crate) fn advanced_rows(ui: &mut Ui, params: &mut Value, data: &RowsData, _h
             out.picked();
         }
         slider_row(ui, params, data, Slider { default: 10.0, ..slider("strokeWidth", tl!("Stroke"), 1.0..=100.0, Some("px")) }, strokes, &mut out);
+        let on = params["variableWidth"].as_bool().unwrap_or(false);
+        if check(ui, tl!("Variable Width"), on, strokes) {
+            params["variableWidth"] = json!(!on);
+            out.picked();
+        }
     }
     // (Black and White has one colour and Flat Logo flat ones: no gradients to find.)
     let gradients = mode == "grayscale" || mode == "color";

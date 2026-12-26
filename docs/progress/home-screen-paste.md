@@ -1,0 +1,1 @@
+While the Home screen covers a document, a drawing tool's open value box takes no Paste and no typed digits. On the web, a picture pasted on the Home screen stays out of a document that shows before the page has read it, and one pasted in a document stays out of another document that replaced it, with a message in the status bar.

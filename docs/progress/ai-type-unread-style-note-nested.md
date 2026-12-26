@@ -1,0 +1,1 @@
+`.ai` and EPS editing data: the note that type came in without its art style's fills, strokes and effects now also appears for type on `%_` lines in a group whose own style is read, and for type whose look had one copy of it beside other type that is hidden or has no story. The note is decided once the document is built, so type that leaves with its group's contents gets none.

@@ -1,0 +1,559 @@
+use craft_geom::{Affine, Point, Rect};
+use vectorcraft_doc::repeater_template::template_name;
+
+use super::*;
+
+fn spec(session: &Session, id: NodeId) -> &vectorcraft_doc::RepeatSpec {
+    let document = &session.doc().unwrap().doc;
+    let NodeKind::Repeat(spec) = &document.node(id).unwrap().kind else { panic!("a Repeater") };
+    spec
+}
+
+fn name(session: &mut Session, id: NodeId, name: &str) {
+    session
+        .edit("Name template fixture", |doc, _| {
+            doc.node_mut(id).unwrap().name = Some(name.into());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn shape_repeater_offsets_its_guide_once_per_ring() {
+    let mut s = session();
+    let (_, source) = shapes(&mut s);
+    let center = s.doc().unwrap().doc.node(source).unwrap().geometric_bounds().unwrap().center();
+    let id = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "geometry": "shapes", "clipped": false,
+                "pathOptions": {"fixedCount": 8},
+                "shapeOptions": {"guide": "circle", "radius": 12, "ringSpacing": 10, "rings": 2}
+            }),
+        )
+        .unwrap(),
+    );
+    let radii = |s: &Session| -> Vec<f64> {
+        spec(s, id).transforms(Some(&s.doc().unwrap().doc)).iter().map(|m| (*m * center).distance(Point::new(50.0, 50.0))).collect()
+    };
+    let before = radii(&s);
+    assert_eq!(before.len(), 16);
+    assert!(before[..8].iter().all(|r| (*r - 12.0).abs() < 0.1), "{before:?}");
+    assert!(before[8..].iter().all(|r| (*r - 22.0).abs() < 0.25), "{before:?}");
+    s.execute("object.repeater.options", &json!({"shapeOptions": {"rings": 3}})).unwrap();
+    assert_eq!(radii(&s).len(), 24);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(radii(&s), before);
+}
+
+#[test]
+fn template_repeater_uses_one_matching_source_per_area_and_survives_reopen() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let small = rect(&mut s, 105.0, 0.0, 5.0, 10.0);
+    name(&mut s, small, "Tall");
+    let square = rect(&mut s, 120.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[square]);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Square Tile"})).unwrap());
+    s.edit("Edit the symbol's authored art", |doc, _| {
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).transform(Affine::translate((15.0, 18.0)) * Affine::scale_non_uniform(0.25, 1.5), false);
+        Ok(())
+    })
+    .unwrap();
+    let unused = rect(&mut s, 135.0, 0.0, 12.0, 8.0);
+    name(&mut s, unused, "Unused");
+    let left = rect(&mut s, 150.0, 0.0, 8.0, 20.0);
+    let right = rect(&mut s, 158.0, 0.0, 12.0, 20.0);
+    name(&mut s, left, "Tall");
+    name(&mut s, right, "Square Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0]})).unwrap());
+    let id = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids": [boundary.0, small.0, symbol.0, unused.0, template.0],
+                "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+            }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(info(&mut s)["templateAreas"], 2);
+    assert!(s.doc().unwrap().doc.node(template).is_some(), "the authored template remains editable");
+
+    let copies = |s: &Session| -> Vec<(String, Rect)> {
+        let document = &s.doc().unwrap().doc;
+        let symbols = document.symbol_boxes();
+        spec(s, id)
+            .expand(Some(document))
+            .iter()
+            .map(|copy| {
+                let children = copy.children().unwrap();
+                assert_eq!(children.len(), 1);
+                let source = &children[0];
+                (template_name(source).unwrap().to_owned(), source.geometric_bounds_with(&symbols).unwrap())
+            })
+            .collect()
+    };
+    let placed = copies(&s);
+    assert!(placed.iter().any(|(name, _)| name == "Tall") && placed.iter().any(|(name, _)| name == "Square Tile"), "{placed:?}");
+    assert!(placed.iter().all(|(name, bounds)| name != "Unused" && Rect::new(0.0, 0.0, 80.0, 40.0).contains(bounds.center())), "{placed:?}");
+
+    for (_, bounds) in placed.iter().filter(|(name, _)| name == "Square Tile") {
+        // The right area is four points to the right of the central 20-point tile's center.
+        let tile = (bounds.center() - Point::new(44.0, 20.0)) / 20.0;
+        assert!((tile.x - tile.x.round()).abs() < 1e-9, "{bounds:?}");
+        assert!((tile.y - tile.y.round()).abs() < 1e-9, "{bounds:?}");
+        assert!((bounds.height() - 20.0).abs() < 1e-9, "{bounds:?}");
+        assert!(bounds.width() < 4.0, "{bounds:?}");
+    }
+    let doc = &s.doc().unwrap().doc;
+    let visible = placed.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)).unwrap();
+    let bounds = doc.node(id).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap();
+    assert!(bounds.inflate(1e-9, 1e-9).contains_rect(visible), "{bounds:?} should enclose {visible:?}");
+
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "template.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(copies(&opened), placed);
+    assert!(s.execute("object.repeater.options", &json!({"templateId": null})).is_err(), "a Template needs its areas");
+    assert_eq!(copies(&s), placed, "an incomplete update leaves the layout intact");
+
+    // The area that takes the instance by its symbol's name keeps it when the symbol is renamed.
+    let undo = undo_steps(&s);
+    s.execute("symbol.options", &json!({"name": "Square Tile", "newName": "Badge"})).unwrap();
+    let mut renamed = placed.clone();
+    for (name, _) in renamed.iter_mut().filter(|(name, _)| name == "Square Tile") {
+        *name = "Badge".into();
+    }
+    assert_eq!(copies(&s), renamed, "the renamed symbol fills the same places");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(copies(&s), placed);
+}
+
+/// A symbol renamed to the name of an area that another object fills does not move the art of
+/// either area.
+#[test]
+fn a_symbol_renamed_to_another_areas_name_keeps_the_art_of_both_template_areas() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let square = rect(&mut s, 105.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[square]);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Tile"})).unwrap());
+    let badge = rect(&mut s, 120.0, 0.0, 10.0, 10.0);
+    name(&mut s, badge, "Badge");
+    let left = rect(&mut s, 150.0, 0.0, 10.0, 20.0);
+    name(&mut s, left, "Tile");
+    let right = rect(&mut s, 160.0, 0.0, 10.0, 20.0);
+    name(&mut s, right, "Badge");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0]})).unwrap());
+    // Unclipped: a clipped Repeater expands to one clip group instead of a group per copy.
+    let params = json!({
+        "ids": [boundary.0, symbol.0, badge.0],
+        "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+    });
+    let id = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    // Whether each copy shows the symbol, and where.
+    let copies = |s: &Session| -> Vec<(bool, Rect)> {
+        let document = &s.doc().unwrap().doc;
+        let symbols = document.symbol_boxes();
+        let shown = |source: &vectorcraft_doc::Node| matches!(source.kind, NodeKind::SymbolInstance { .. });
+        spec(s, id)
+            .expand(Some(document))
+            .iter()
+            .map(|copy| &copy.children().unwrap()[0])
+            .map(|source| (shown(source), source.geometric_bounds_with(&symbols).unwrap()))
+            .collect()
+    };
+    let placed = copies(&s);
+    assert!(placed.iter().any(|(symbol, _)| *symbol) && placed.iter().any(|(symbol, _)| !symbol), "{placed:?}");
+    s.execute("symbol.options", &json!({"name": "Tile", "newName": "Badge"})).unwrap();
+    assert_eq!(copies(&s), placed);
+}
+
+#[test]
+fn a_nested_repeater_cannot_lose_its_templates_only_source() {
+    let mut s = session();
+    let outer_boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+    name(&mut s, area, "Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let inner_boundary = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let inner = id_of(&s.execute("object.repeater.make", &json!({"ids": [inner_boundary.0, art.0], "boundary": inner_boundary.0})).unwrap());
+    name(&mut s, inner, "Tile");
+    // A ring wider than the boundary places no copies.
+    let params = json!({
+        "ids": [inner.0], "geometry": "shapes", "clipped": false,
+        "shapeOptions": {"guide": "circle", "radius": 500, "ringSpacing": 10, "rings": 1}
+    });
+    s.execute("object.repeater.options", &params).unwrap();
+    assert!(spec(&s, inner).expand(Some(&s.doc().unwrap().doc)).is_empty(), "the layout is valid and places nothing by itself");
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": inner.0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids": [outer_boundary.0, inner.0, template.0],
+            "boundary": outer_boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+        }),
+    )
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    let refused = [
+        s.execute("object.repeater.options", &params).is_err(),
+        s.execute("object.repeater.geometry.paste", &json!({"id": inner.0, "data": packet})).is_err(),
+    ];
+    assert_eq!(refused, [true; 2], "options, then paste");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    s.execute("object.repeater.options", &json!({"ids": [inner.0], "spaceX": 5})).unwrap();
+}
+
+/// A Template Repeater with one area, named "Tile", and `sources` as its shapes.
+fn tile_repeater(s: &mut Session, sources: &[NodeId]) -> NodeId {
+    let boundary = rect(s, 0.0, 0.0, 80.0, 40.0);
+    let area = rect(s, 150.0, 0.0, 20.0, 20.0);
+    name(s, area, "Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let ids: Vec<u64> = sources.iter().chain([&boundary, &template]).map(|id| id.0).collect();
+    let params = json!({"ids": ids, "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false});
+    id_of(&s.execute("object.repeater.make", &params).unwrap())
+}
+
+/// Run `command`, which the Template Repeater around its objects refuses, and check that it changes
+/// nothing.
+fn refused_by_template(s: &mut Session, command: &str, params: &Value) {
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(s);
+    let error = s.execute(command, params).unwrap_err().to_string();
+    assert!(error.contains("the Template Repeater around these objects"), "{command}: {error}");
+    assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    assert_eq!(undo_steps(s), steps, "{command}");
+}
+
+#[test]
+fn wrapping_a_templates_only_source_is_refused() {
+    let mut s = session();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    name(&mut s, art, "Tile");
+    let spare = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let outer = tile_repeater(&mut s, &[art, spare]);
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+
+    let nested = json!({"ids": [art.0, spare.0], "boundary": spare.0});
+    refused_by_template(&mut s, "object.repeater.make", &nested);
+    // The new Repeater goes where the outside boundary is, so the source leaves its Repeater.
+    refused_by_template(&mut s, "object.repeater.make", &json!({"ids": [art.0, outside.0], "boundary": outside.0}));
+    for command in ["object.repeat.grid", "object.repeat.radial", "object.repeat.mirror", "object.group"] {
+        refused_by_template(&mut s, command, &json!({"ids": [art.0]}));
+    }
+
+    // With another source for the area, the same command makes the nested Repeater.
+    let other = id_of(&s.execute("object.repeat.grid", &json!({"ids": [spare.0]})).unwrap());
+    name(&mut s, other, "Tile");
+    let inner = id_of(&s.execute("object.repeat.grid", &json!({"ids": [art.0]})).unwrap());
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(inner), Some(outer));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn commands_that_take_a_templates_only_source_into_a_new_object_are_refused() {
+    let mut s = session();
+    let [below, spare] = [60.0, 50.0].map(|side| rect(&mut s, 200.0, 0.0, side, side));
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    name(&mut s, art, "Tile");
+    let outer = tile_repeater(&mut s, &[below, spare, art]);
+
+    // The source is the top object, which leaves its place to become the mask or the envelope.
+    refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [spare.0, art.0]}));
+    refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [below.0, spare.0, art.0]}));
+    refused_by_template(&mut s, "object.envelope.makeWithTopObject", &json!({"ids": [spare.0, art.0]}));
+    refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [art.0]}));
+    refused_by_template(&mut s, "livePaint.make", &json!({"ids": [art.0]}));
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    let paint = id_of(&s.execute("livePaint.make", &json!({"ids": [outside.0]})).unwrap());
+    for command in ["livePaint.make", "livePaint.merge"] {
+        refused_by_template(&mut s, command, &json!({"ids": [paint.0, art.0]}));
+    }
+    refused_by_template(&mut s, "shaper.scribble", &json!({"ids": [art.0], "points": [[195, 5], [215, 5]]}));
+    select(&mut s, &[spare, art]);
+    refused_by_template(&mut s, "addon.arrange.groupOverlapping", &json!({}));
+
+    // With another source for the area, the top object becomes the mask.
+    name(&mut s, spare, "Tile");
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [spare.0, art.0]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(spare).unwrap().extras().mask.is_some());
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+/// The Layers panel does not offer Collect in New Layer for the row `layer.collectInNew` refuses: a
+/// Template Repeater's only source. It does once the Repeater has another source, and asking changes
+/// nothing.
+#[test]
+fn collect_in_new_layer_is_not_offered_for_a_templates_only_source() {
+    let mut s = session();
+    let [spare, art] = [50.0, 10.0].map(|side| rect(&mut s, 200.0, 0.0, side, side));
+    name(&mut s, art, "Tile");
+    tile_repeater(&mut s, &[spare, art]);
+    let before = s.doc().unwrap().doc.clone();
+    let offered = |s: &Session, id: NodeId| crate::cmd::can_collect_in_new(s.doc().unwrap(), &[id]);
+    assert!(!offered(&s, art));
+    assert!(offered(&s, spare), "the shape is not a source");
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[]), "no row");
+    assert_eq!(s.doc().unwrap().doc, before);
+    refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [art.0]}));
+
+    name(&mut s, spare, "Tile");
+    assert!(offered(&s, art));
+    s.execute("layer.collectInNew", &json!({"ids": [art.0]})).unwrap();
+}
+
+/// Taking the last original shape out of a Shaper Group removes the group once the edit is done, so
+/// the source goes with it.
+#[test]
+fn taking_the_last_original_of_a_shaper_source_is_refused() {
+    let mut s = session();
+    let below = rect(&mut s, 200.0, 50.0, 30.0, 30.0);
+    let [first, second] = [200.0, 210.0].map(|x| rect(&mut s, x, 0.0, 20.0, 20.0));
+    // The scribble starts in the first shape and ends in the second, so it merges them.
+    let scribble = json!({"ids": [first.0, second.0], "points": [[205, 10], [225, 10]]});
+    let shaper = id_of(&s.execute("shaper.scribble", &scribble).unwrap());
+    name(&mut s, shaper, "Tile");
+    let outer = tile_repeater(&mut s, &[shaper]);
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+
+    // The group keeps its other original, so it is still a source.
+    s.execute("layer.collectInNew", &json!({"ids": [first.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(shaper).is_some());
+    assert!(!spec(&s, outer).expand(Some(&s.doc().unwrap().doc)).is_empty());
+
+    refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [second.0]}));
+    assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[second]), "nor does the Layers panel offer it");
+    refused_by_template(&mut s, "object.group", &json!({"ids": [second.0, outside.0]}));
+    // The original is the top object, which leaves its place to become the mask or the envelope.
+    refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [below.0, second.0]}));
+    refused_by_template(&mut s, "object.envelope.makeWithTopObject", &json!({"ids": [below.0, second.0]}));
+    refused_by_template(&mut s, "shaper.releaseSource", &json!({"source": second.0}));
+
+    // Moved wholly outside the group's bounds, the original stays in the group, and the reply says why.
+    let around = s.doc().unwrap().doc.parent_of(second);
+    let moved = s.execute("object.transform", &json!({"ids": [second.0], "matrix": [1, 0, 0, 1, 0, 300], "releaseOutside": true})).unwrap();
+    assert!(moved["warning"].as_str().unwrap().contains("the Template Repeater around these objects"), "{moved}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(second).unwrap().geometric_bounds().unwrap().y0, 300.0);
+    assert_eq!(doc.parent_of(second), around);
+    assert!(doc.node(shaper).is_some());
+}
+
+#[test]
+fn moving_a_templates_only_source_to_a_layer_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    name(&mut s, art, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, art]);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+
+    select(&mut s, &[art]);
+    refused_by_template(&mut s, "object.arrange.sendToCurrentLayer", &json!({}));
+    refused_by_template(&mut s, "layer.move", &json!({"ids": [art.0], "target": layer.0}));
+    refused_by_template(&mut s, "node.move", &json!({"id": art.0, "parent": layer.0}));
+    refused_by_template(&mut s, "layer.merge", &json!({"ids": [art.0, layer.0]}));
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    select(&mut s, &[art, outside]);
+    refused_by_template(&mut s, "addon.arrange.match", &json!({"stacking": true}));
+
+    // A copy leaves the source where it is, and with another source for the area the move is made.
+    s.execute("layer.move", &json!({"ids": [art.0], "target": layer.0, "copy": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(art), Some(outer));
+    name(&mut s, spare, "Tile");
+    s.execute("node.move", &json!({"id": art.0, "parent": layer.0})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(art), Some(layer));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn releasing_a_templates_only_source_to_layers_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let group = id_of(&s.execute("object.group", &json!({"ids": [art.0]})).unwrap());
+    name(&mut s, group, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, group]);
+    for build in [false, true] {
+        refused_by_template(&mut s, "layer.releaseToLayers", &json!({"id": group.0, "build": build}));
+    }
+
+    // With another source for the area, the group is released.
+    name(&mut s, spare, "Tile");
+    s.execute("layer.releaseToLayers", &json!({"id": group.0})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(group).is_none());
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
+}
+
+#[test]
+fn clipping_a_templates_only_source_in_a_new_group_is_refused() {
+    let mut s = session();
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[art]);
+    let image = id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
+    name(&mut s, image, "Tile");
+    tile_repeater(&mut s, &[image]);
+    select(&mut s, &[image]);
+    refused_by_template(&mut s, "object.maskImage", &json!({}));
+
+    let path = rect(&mut s, 200.0, 100.0, 10.0, 10.0);
+    name(&mut s, path, "Tile");
+    tile_repeater(&mut s, &[path]);
+    select(&mut s, &[path]);
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    refused_by_template(&mut s, "shape.rectangle", &json!({"x": 202, "y": 102, "width": 5, "height": 5}));
+}
+
+#[test]
+fn grouping_checks_every_template_that_had_a_source() {
+    let mut s = session();
+    let sources = [0.0, 20.0, 40.0].map(|x| {
+        let id = rect(&mut s, 200.0 + x, 0.0, 10.0, 10.0);
+        name(&mut s, id, "Tile");
+        id
+    });
+    let [first, second, third] = sources;
+    let inner = tile_repeater(&mut s, &[first, second]);
+    tile_repeater(&mut s, &[inner, third]);
+    // The inner Repeater keeps `second`, and the outer one loses its only source.
+    refused_by_template(&mut s, "object.group", &json!({"ids": [first.0, third.0]}));
+    // A Repeater that already had no source does not stop the group.
+    name(&mut s, third, "Other");
+    s.execute("object.group", &json!({"ids": [first.0, third.0]})).unwrap();
+}
+
+#[test]
+fn a_nested_repeater_that_empties_a_named_source_is_refused() {
+    let mut s = session();
+    let boundary = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let tile = id_of(&s.execute("object.group", &json!({"ids": [boundary.0, art.0]})).unwrap());
+    name(&mut s, tile, "Tile");
+    tile_repeater(&mut s, &[tile]);
+    // A ring wider than the boundary places no copies, so the named group has nothing to draw.
+    let params = json!({
+        "ids": [boundary.0, art.0], "boundary": boundary.0, "geometry": "shapes", "clipped": false,
+        "shapeOptions": {"guide": "circle", "radius": 500, "ringSpacing": 10, "rings": 1}
+    });
+    refused_by_template(&mut s, "object.repeater.make", &params);
+    let inner = id_of(&s.execute("object.repeater.make", &json!({"ids": [boundary.0, art.0], "boundary": boundary.0})).unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(tile));
+}
+
+#[test]
+fn template_areas_leave_out_compound_clipping_paths() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let source = rect(&mut s, 105.0, 0.0, 10.0, 10.0);
+    name(&mut s, source, "Tile");
+    let area = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    name(&mut s, area, "Tile");
+    let outer = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let inner = rect(&mut s, 220.0, 20.0, 20.0, 20.0);
+    let clip = id_of(&s.execute("object.compoundPath.make", &json!({"ids": [outer.0, inner.0]})).unwrap());
+    name(&mut s, clip, "Clip");
+    // The compound, on top, becomes the group's clipping path.
+    let template = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [area.0, clip.0]})).unwrap());
+    let document = &s.doc().unwrap().doc;
+    let Some(NodeKind::Group { children, clip: true }) = document.node(template).map(|n| &n.kind) else { panic!("a clip group") };
+    assert!(children.iter().any(|child| matches!(child.kind, NodeKind::Compound { .. }) && child.is_clipping_path()));
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids": [boundary.0, source.0, template.0],
+            "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(info(&mut s)["templateAreas"], 1, "a compound clipping path is not an area, as a plain one is not");
+}
+
+#[test]
+fn template_uses_actual_symbol_area_dimensions_and_rejects_unplaceable_sources() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 105, "y1": 0, "x2": 120, "y2": 0})).unwrap());
+    name(&mut s, line, "Symbol Area");
+    let source = rect(&mut s, 125.0, 0.0, 10.0, 10.0);
+    name(&mut s, source, "Symbol Area");
+    let artwork = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[artwork]);
+    let area = id_of(&s.execute("symbol.new", &json!({"name": "Symbol Area"})).unwrap());
+    s.edit("Resize the template symbol art", |doc, _| {
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).transform(Affine::scale_non_uniform(0.5, 2.0), false);
+        Ok(())
+    })
+    .unwrap();
+    let expected = {
+        let doc = &s.doc().unwrap().doc;
+        doc.node(area).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap().size()
+    };
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let mut params = json!({"geometry": "template", "boundary": boundary.0, "templateId": template.0});
+    params["ids"] = json!([boundary.0, line.0, template.0]);
+    let before = undo_steps(&s);
+    assert!(s.execute("object.repeater.make", &params).is_err());
+    assert_eq!(undo_steps(&s), before);
+    assert!(s.doc().unwrap().doc.node(line).is_some());
+
+    params["ids"] = json!([boundary.0, source.0, template.0]);
+    let id = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    let RepeatKind::Repeater(grid) = &spec(&s, id).kind else { panic!("a Repeater") };
+    let areas = grid.template.as_ref().unwrap().areas();
+    assert_eq!(areas.len(), 1);
+    assert_eq!(areas[0].bounds.size(), expected);
+}
+
+#[test]
+fn recursion_merges_tiles_by_boundary_tone_before_optional_coloring() {
+    let mut s = session();
+    let (boundary, source) = shapes(&mut s);
+    let gradient = json!({
+        "kind": "linear", "start": [0, 50], "end": [100, 50],
+        "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]
+    });
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "gradient": gradient})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [boundary.0, source.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [source.0], "color": "#ff00ff"})).unwrap();
+    let id = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({"geometry": "recursion", "recursionOptions": {"minSize": 6.25, "maxSize": 50, "tolerance": 0.03}}),
+        )
+        .unwrap(),
+    );
+    let RepeatKind::Repeater(grid) = &spec(&s, id).kind else { panic!("a Repeater") };
+    assert!(grid.backdrop.sample.is_some(), "geometry alone requests a sample");
+    let detailed = info(&mut s)["copies"].as_u64().unwrap();
+
+    s.execute("object.repeater.options", &json!({"recursionOptions": {"tolerance": 1}})).unwrap();
+    let merged = info(&mut s)["copies"].as_u64().unwrap();
+    assert_eq!(merged, 4);
+    assert!(detailed > merged, "an intensity gradient gives smaller tiles");
+    let frame = render(&s);
+    let left = frame.pixel(25, 25);
+    assert!(left[0] > 220 && left[1] < 40 && left[2] > 220, "leave the source color: {left:?}");
+
+    s.execute("object.repeater.options", &json!({"recursionOptions": {"sampleColors": true}})).unwrap();
+    let frame = render(&s);
+    let (dark, light) = (frame.pixel(25, 25), frame.pixel(75, 25));
+    assert!(dark[0] < 110 && light[0] > 170 && dark[3] > 200 && light[3] > 200, "{dark:?}, {light:?}");
+    assert_eq!(info(&mut s)["copies"], merged, "coloring leaves placements unchanged");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ffffff"})).unwrap();
+    s.execute("object.repeater.options", &json!({"recursionOptions": {"tolerance": 0.03}})).unwrap();
+    assert_eq!(info(&mut s)["copies"], merged, "a live boundary edit refreshes the intensity sample");
+}

@@ -35,6 +35,7 @@ use super::cleanup::Positional;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_edits};
 use crate::menus::{Sep, c, cp};
+use crate::panels::color::indicator_paint;
 use crate::panels::empty_state;
 
 /// The panel's id (`window.panel {panel: "foldLines"}`).
@@ -382,6 +383,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let rows = &kept.rows;
     let source = Positional { rows, label: |row| role_label(&row.0) };
     // The four roles: the list is as tall as its rows, so the Fold Angle row, Check and Fold Preview show under them.
+    // Each thumbnail shows its swatch as the document's other paint previews do ([`indicator_paint`]).
     let out = List::<usize>::new(tl!("Fold line roles").to_string())
         .natural_height(true)
         .select(SelectMode::None)
@@ -389,7 +391,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .enabled(selected)
         .show_items(ui, &source, &mut |key, icx| match rows.get(*key) {
             Some((role, swatch, paint, count)) => {
-                let paint = paint.clone().unwrap_or(vectorcraft_color::Paint::None);
+                let paint = paint.as_ref().map_or(vectorcraft_color::Paint::None, |paint| indicator_paint(app, paint));
                 let name = swatch.clone();
                 icx.tip(move |ui| {
                     Text::new(name).show(ui);

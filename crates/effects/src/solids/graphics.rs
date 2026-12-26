@@ -24,14 +24,19 @@
 //! graphics with the back.
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::color::{BlendMode, GradientPaint, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes, VariantBases};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
+
+use map_art::{MeshMap, SurfaceMap};
 
 /// The effect parameter that holds the graphics.
 pub const GRAPHICS: &str = "graphics";
@@ -55,6 +60,13 @@ const MAX_NESTING: usize = 8;
 /// How deep the objects of a graphic's art may be, counting groups and the art of the symbols it
 /// places: as deep as an object may be drawn.
 const MAX_LEVELS: usize = 4 * vectorcraft_doc::MAX_DEPTH;
+
+/// The work budget for symbol reads in one 3D effect ([`SymbolArt`]), and the
+/// same limit as resolving the effect's own art.
+const MAX_WORK: usize = super::source::MAX_WORK;
+
+/// The error for a graphic's art past [`MAX_WORK`].
+const TOO_MANY_OBJECTS: &str = "A graphic's art holds too many objects: simplify the symbol's art";
 
 /// The error for graphics on a 3D effect that takes none.
 pub const NOT_TAKEN: &str = "Graphics map onto the Plane, Extrude, Revolve and Inflate object types";
@@ -219,17 +231,18 @@ pub fn missing_symbol(doc: &Document, p: &Value, old: Option<&Value>) -> Option<
     names(p).into_iter().find(|name| !doc.symbols.iter().any(|s| s.name == *name) && !kept.contains(name))
 }
 
-/// Does the art of the symbols the graphics in `p` name fit the limits? A graphic whose symbol
-/// `doc` does not have draws nothing and is not counted. With a perspective, each curve counts as
+/// Does the art of the symbols the graphics in `p` name fit the limits? A graphic with a missing
+/// symbol draws nothing and is skipped. With a perspective, each curve counts as
 /// the [`PERSPECTIVE_PIECES`] pieces it is cut into; without one, it counts once. The symbols Map
-/// Art places count with the graphics.
-pub fn validate_symbols(doc: &Document, p: &Value) -> Result<(), String> {
+/// Art places count with the graphics, and reading all of their art counts against one
+/// [`MAX_WORK`].
+pub(crate) fn validate_symbols(symbols: &mut SymbolArt<'_>, p: &Value) -> Result<(), String> {
     let curve = if super::view_options(p).perspective > 0.0 { PERSPECTIVE_PIECES } else { 1 };
     let mut elements = 0usize;
     let names = mapped_graphics(p).into_iter().map(|g| g.symbol).chain(map_art::surface_maps(p).into_iter().map(|m| m.symbol));
     for name in names {
-        let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) else { continue };
-        let pieces = pieces_of(doc, symbol)?;
+        let Some(pieces) = symbols.pieces(&name) else { continue };
+        let pieces = pieces?;
         elements = elements.saturating_add(pieces.iter().map(|p| drawn_elements(&p.path, curve)).sum());
         if elements > MAX_ELEMENTS {
             return Err("The graphics are too complex: simplify the symbols' art".into());
@@ -239,20 +252,20 @@ pub fn validate_symbols(doc: &Document, p: &Value) -> Result<(), String> {
 }
 
 /// Does the art Map Art in `p` places on the surfaces that `unrolled` gives a flat center for (by
-/// number, from 1; [`map_art::flat_center`]), with the symbols of `doc`, fit the limits as a wall, a
-/// bevel or Revolve's side draws it: each map's art placed about that center at its scale, cut into
-/// straight pieces, at most [`MAX_ELEMENTS`] points together and within reach? A map whose symbol
-/// `doc` does not have is not counted.
-pub fn validate_unrolled_symbols(doc: &Document, p: &Value, unrolled: &dyn Fn(usize) -> Option<Point>) -> Result<(), String> {
+/// number, from 1; [`map_art::flat_center`]) fit the limits as a wall, a bevel or Revolve's side
+/// draws it: each map's art placed about that center at its scale, cut into straight pieces, at
+/// most [`MAX_ELEMENTS`] points together and within reach, and read within one
+/// [`MAX_WORK`]? A map with a missing symbol is skipped.
+pub(crate) fn validate_unrolled_symbols(symbols: &mut SymbolArt<'_>, p: &Value, unrolled: &dyn Fn(usize) -> Option<Point>) -> Result<(), String> {
     const TOO_COMPLEX: &str = "The graphics are too complex: simplify the symbols' art";
     let mut points = 0usize;
     for m in map_art::surface_maps(p) {
         let Some(center) = unrolled(m.surface) else { continue };
-        let Some(symbol) = doc.symbols.iter().find(|s| s.name == m.symbol) else { continue };
-        let pieces = pieces_of(doc, symbol)?;
+        let Some(pieces) = symbols.pieces(&m.symbol) else { continue };
+        let pieces = pieces?;
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
         let place = m.placement(bounds, center, false);
-        for piece in &pieces {
+        for piece in pieces.iter() {
             straight_pieces(&(place * piece.path.to_bezpath()), &mut points).ok_or(TOO_COMPLEX)?;
         }
         if points > MAX_ELEMENTS {
@@ -276,15 +289,213 @@ struct Piece {
     paint: Paint,
     opacity: f32,
     blend: BlendMode,
+    /// Does it draw anything ([`draws`])? One that does not still counts in the bounds of the art.
+    draws: bool,
+}
+
+/// Does `paint` at `opacity` draw anything in `doc`? Not with no opacity, with a gradient that is
+/// clear all over, or with a pattern whose tile is [`blank`], which `blanks` remembers by the
+/// pattern's name. A pattern that `doc` does not have draws gray.
+fn draws(doc: &Document, paint: &Paint, opacity: f32, blanks: &mut HashMap<String, bool>) -> bool {
+    opacity > 0.0
+        && match paint {
+            Paint::None => false,
+            Paint::Solid { .. } => true,
+            Paint::Gradient(g) => !clear(g),
+            Paint::Pattern { pattern, .. } => {
+                if let Some(blank) = blanks.get(pattern) {
+                    return !blank;
+                }
+                let is_blank = doc.pattern(pattern).is_some_and(|p| p.art.iter().all(|n| blank(n)));
+                blanks.insert(pattern.clone(), is_blank);
+                !is_blank
+            }
+        }
+}
+
+/// Is `g` clear all over? One without stops is not.
+fn clear(g: &GradientPaint) -> bool {
+    !g.gradient.stops.is_empty() && !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)
+}
+
+/// Is `n`, art of a pattern's tile, plainly without anything to draw: hidden, at no opacity, or
+/// paths and plain groups of them without a fill or stroke that paints? A gradient that is
+/// [`clear`] paints nothing, except on a stroke with a brush, whose own art draws under it, and any
+/// pattern counts as painting. Any other object counts as drawing, and so does one with an effect.
+fn blank(n: &Node) -> bool {
+    let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    let faded = |i: &AppearanceItem| !brushed(i) && matches!(i.paint(), Paint::Gradient(g) if clear(g));
+    let bare = |i: &AppearanceItem| !crate::paints(i) || i.opacity() <= 0.0 || faded(i);
+    let unpainted = || n.appearance.effects.is_empty() && n.appearance.items.iter().all(|i| i.effects().is_empty() && bare(i));
+    !n.visible
+        || n.opacity <= 0.0
+        || match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
+            NodeKind::Group { children, clip: false } => unpainted() && children.iter().all(|c| blank(c)),
+            _ => false,
+        }
+}
+
+/// What reading or outlining one anchor or object of a graphic's art counts as, where cutting one
+/// point at a face counts as 1 ([`graphics_work`]).
+const ANCHOR_WORK: usize = 16;
+
+/// The bytes of a paint that take as long to copy as one point takes to cut.
+const COPIED_BYTES: usize = 16;
+
+thread_local! {
+    static GRAPHICS_WORK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The work done on this thread so far to read the art of mapped graphics and Map Art and to cut
+/// graphics at the faces of Revolve's, Extrude & Bevel's and Inflate's surfaces, in points cut. It
+/// only grows: a caller that checks many 3D effects compares it before and after each to bound them
+/// together. Each effect alone has the limits of its own art and cuts.
+pub fn graphics_work() -> u64 {
+    GRAPHICS_WORK.get()
+}
+
+/// Adds `steps` to [`graphics_work`].
+fn worked(steps: usize) {
+    GRAPHICS_WORK.set(GRAPHICS_WORK.get().saturating_add(u64::try_from(steps).unwrap_or(u64::MAX)));
+}
+
+/// The anchors of `path`.
+fn anchors(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).sum()
+}
+
+/// Cached symbol reads for one effect evaluation, or for the texture pictures of one 3D export
+/// ([`mesh_graphics_art`]). All reads share a work budget, and a read that exhausts it leaves later
+/// uncached reads without capacity.
+pub struct SymbolArt<'a> {
+    doc: Option<&'a Document>,
+    /// Work charged by successful and failed reads, capped at [`MAX_WORK`].
+    work: usize,
+    read: HashMap<&'a str, Result<Arc<Vec<Piece>>, String>>,
+    /// The art boxes that 9-slice guides cut, measured once for all reads.
+    boxes: Option<SymbolBoxes<'a>>,
+    /// The symbols whose art `boxes` may measure, already charged to `work`.
+    measured: HashSet<String>,
+}
+
+impl<'a> SymbolArt<'a> {
+    /// Start an evaluation with the document that supplies its symbols, if available.
+    pub fn new(doc: Option<&'a Document>) -> Self {
+        Self { doc, work: 0, read: HashMap::new(), boxes: doc.map(|d| d.symbol_boxes().quick()), measured: HashSet::new() }
+    }
+
+    /// The document used to resolve the effect's graphics.
+    pub(super) fn document(&self) -> Option<&'a Document> {
+        self.doc
+    }
+
+    /// The shared pieces of `name`, or its cached error. A missing symbol returns `None`.
+    fn pieces(&mut self, name: &str) -> Option<Result<Arc<Vec<Piece>>, String>> {
+        if let Some(read) = self.read.get(name) {
+            return Some(read.clone());
+        }
+        let (doc, boxes) = (self.doc?, self.boxes.as_ref()?);
+        worked(doc.symbols.len());
+        let symbol = doc.symbols.iter().find(|s| s.name == name)?;
+        let before = self.work;
+        // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
+        let mut reading = Reading { work: &mut self.work, boxes, measured: &mut self.measured, blanks: HashMap::new() };
+        let read = pieces_in(doc, symbol, &mut reading).map(Arc::new);
+        worked(self.work.saturating_sub(before).saturating_mul(ANCHOR_WORK));
+        self.read.insert(symbol.name.as_str(), read.clone());
+        Some(read)
+    }
 }
 
 /// The areas the art of `symbol` paints, back to front, at the symbol's natural size: the fills of
 /// its paths, compound paths and type (as outlines), and its strokes' outlines, through the symbol
-/// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden objects, guides, clipping paths and images are left out, and clipping
-/// groups draw their art unclipped.
-fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
-    fn walk(doc: &Document, n: &Node, outer: f32, xf: Affine, (depth, level): (usize, usize), out: &mut Vec<Piece>) -> Result<(), String> {
-        if !n.visible || n.is_guide() {
+/// instances it holds (with their changes to dynamic symbols, and through 9-slice guides). Hidden
+/// objects in the art, the original shapes of its Shaper groups, guides, clipping paths and images
+/// are left out, and clipping groups draw their art unclipped. The root of a symbol's art counts as
+/// visible, as an instance draws it.
+///
+/// The work of `cx` counts the objects visited so far, hidden ones included, the members of each
+/// compound path, and for each symbol instance the objects of the symbol's art, counted before that
+/// art is copied, plus the estimated objects created by 9-slice placement. The first instance of a
+/// symbol with 9-slice guides also counts the objects of every symbol art its guides are measured
+/// from, hidden ones included, once for all reads that share `cx`'s boxes. Callers that read several
+/// graphics share the count. Exceeding [`MAX_WORK`] exhausts the budget and returns an error,
+/// whether or not the art paints anything.
+fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Result<Vec<Piece>, String> {
+    fn spend(work: &mut usize, steps: u64) -> Result<(), String> {
+        let total = u64::try_from(*work).unwrap_or(u64::MAX).saturating_add(steps);
+        match usize::try_from(total) {
+            Ok(total) if total <= MAX_WORK => {
+                *work = total;
+                Ok(())
+            }
+            _ => {
+                *work = MAX_WORK;
+                Err(TOO_MANY_OBJECTS.into())
+            }
+        }
+    }
+    /// The objects of `art` with its opacity masks' art, including ruler guides, giving `placed`
+    /// the symbol of each instance among them outside unlinked masks, whose art the guides do not
+    /// measure or place. `None` as soon as the count passes `room`.
+    fn count_within(art: &Node, room: u64, placed: &mut dyn FnMut(&str)) -> Option<u64> {
+        let mut count = 0u64;
+        let flow = art.try_walk(&mut |c| {
+            count += 1;
+            if count > room {
+                return ControlFlow::Break(());
+            }
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+                placed(symbol);
+            }
+            if let Some(m) = &c.extras().mask {
+                let mut skip = |_: &str| {};
+                let placed: &mut dyn FnMut(&str) = if m.linked { &mut *placed } else { &mut skip };
+                match count_within(&m.art, room.saturating_sub(count), placed) {
+                    Some(k) => count += k,
+                    None => return ControlFlow::Break(()),
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        flow.is_continue().then_some(count)
+    }
+    /// Counts the objects of `art` as [`count_within`] does, stopping as soon as the count passes
+    /// what is left of [`MAX_WORK`].
+    fn spend_on_art(work: &mut usize, art: &Node, placed: &mut dyn FnMut(&str)) -> Result<(), String> {
+        let room = u64::try_from(MAX_WORK.saturating_sub(*work)).unwrap_or(u64::MAX);
+        let Some(count) = count_within(art, room, placed) else {
+            *work = MAX_WORK;
+            return Err(TOO_MANY_OBJECTS.into());
+        };
+        spend(work, count)
+    }
+    /// Counts the art that `cx`'s boxes measure to cut symbol `name` at its 9-slice guides: its own
+    /// art and the art of every symbol it places at any depth, each symbol once for all reads.
+    fn spend_on_boxes(name: &str, cx: &mut Reading<'_, '_>) -> Result<(), String> {
+        let mut todo = vec![name.to_owned()];
+        while let Some(name) = todo.pop() {
+            if !cx.measured.insert(name.clone()) {
+                continue;
+            }
+            let Some(s) = cx.boxes.symbol(&name) else { continue };
+            spend_on_art(cx.work, &s.art, &mut |placed| todo.push(placed.to_owned()))?;
+        }
+        Ok(())
+    }
+    fn walk(
+        doc: &Document,
+        n: &Node,
+        outer: f32,
+        xf: Affine,
+        (depth, level): (usize, usize),
+        out: &mut Vec<Piece>,
+        cx: &mut Reading<'_, '_>,
+    ) -> Result<(), String> {
+        spend(cx.work, 1)?;
+        // Level 1 is the root of the graphic's art, which draws whatever its visibility.
+        if (!n.visible && level > 1) || n.is_guide() {
             return Ok(());
         }
         if level > MAX_LEVELS {
@@ -294,6 +505,7 @@ fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
         let shape = match &n.kind {
             NodeKind::Path { path, rule, clipping: false, .. } => Some((path.clone(), *rule)),
             NodeKind::Compound { children, rule } => {
+                spend(cx.work, u64::try_from(children.len()).unwrap_or(u64::MAX))?;
                 Some((PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()), *rule))
             }
             NodeKind::Text(_) => {
@@ -301,7 +513,7 @@ fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
                     // The outlines take the type's place, with its opacity.
                     outlined.visible = true;
                     outlined.opacity = n.opacity;
-                    walk(doc, &outlined, outer, xf, (depth, level + 1), out)?;
+                    walk(doc, &outlined, outer, xf, (depth, level + 1), out, cx)?;
                 }
                 None
             }
@@ -312,22 +524,29 @@ fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
                     }
                     // The instance shows its own changes to a dynamic symbol's art, and a symbol
                     // with 9-slice guides is placed through them, as the canvas draws it. The
-                    // pieces are not clipped, so paths that cross a guide are cut at it.
+                    // pieces are not clipped, so paths that cross a guide are cut at it. The
+                    // symbol's objects are charged before its art is copied, the art its guides
+                    // are measured from before it is measured, and the placement estimate before
+                    // the guides place the art. Every read shares one set of measured boxes. The
+                    // estimate is within [`MAX_WORK`], below the most objects a placement makes.
+                    spend_on_art(cx.work, &s.art, &mut |_| {})?;
+                    if doc.symbol_nine_slice(symbol).is_some() {
+                        spend_on_boxes(symbol, cx)?;
+                    }
                     let art = vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n);
-                    if doc.symbol_slice_map(symbol, *at).is_some() {
-                        let Some(placed) = doc.place_symbol_art_unclipped(symbol, &art, *at) else {
-                            return Err("A graphic's art holds too many objects: simplify the symbol's art".into());
-                        };
-                        walk(doc, &placed, opacity, xf, (depth + 1, level + 1), out)?;
+                    if let Some(slices) = cx.boxes.slice_map(symbol, *at).map(|m| m.unclipped()) {
+                        spend(cx.work, slices.most_placed_with(&art, cx.boxes))?;
+                        let placed = slices.place_with(&art, cx.boxes);
+                        walk(doc, &placed, opacity, xf, (depth + 1, level + 1), out, cx)?;
                     } else {
-                        walk(doc, &art, opacity, xf * *at, (depth + 1, level + 1), out)?;
+                        walk(doc, &art, opacity, xf * *at, (depth + 1, level + 1), out, cx)?;
                     }
                 }
                 None
             }
             _ => {
-                for c in n.children().into_iter().flatten() {
-                    walk(doc, c, opacity, xf, (depth, level + 1), out)?;
+                for c in n.editing_children() {
+                    walk(doc, c, opacity, xf, (depth, level + 1), out, cx)?;
                 }
                 None
             }
@@ -336,6 +555,7 @@ fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
         // Symbol art keeps its strokes' widths as drawn while its geometry is scaled to the
         // symbol's square, so a stroke is outlined after the art takes its size.
         let path = path.transformed(xf);
+        worked(anchors(&path).saturating_mul(ANCHOR_WORK));
         for item in n.appearance.items.iter().filter(|i| i.visible()) {
             let (area, rule, paint, item_opacity, blend) = match item {
                 AppearanceItem::Fill(f) => (path.clone(), rule, f.paint.clone(), f.opacity, f.blend),
@@ -344,6 +564,7 @@ fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
                 }
                 AppearanceItem::Stroke(_) => continue,
             };
+            worked(anchors(&area).saturating_mul(ANCHOR_WORK).saturating_add(crate::revolve::paint_bytes(&paint) / COPIED_BYTES));
             if matches!(paint, Paint::None) || area.bounds().is_none() {
                 continue;
             }
@@ -357,13 +578,26 @@ fn pieces_of(doc: &Document, symbol: &Symbol) -> Result<Vec<Piece>, String> {
                 Paint::Pattern { xf: placed, .. } => *placed = xf * *placed,
                 Paint::None | Paint::Solid { .. } => {}
             }
-            out.push(Piece { path: area, rule, paint, opacity: opacity * item_opacity, blend });
+            let opacity = opacity * item_opacity;
+            let draws = draws(doc, &paint, opacity, &mut cx.blanks);
+            out.push(Piece { path: area, rule, paint, opacity, blend, draws });
         }
         Ok(())
     }
     let mut out = vec![];
-    walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out)?;
+    walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
     Ok(out)
+}
+
+/// The state [`pieces_in`] reads a symbol's art with: the work charged so far, the boxes that
+/// 9-slice guides are measured with, and the symbols whose art those boxes may measure that are
+/// already charged.
+struct Reading<'r, 'a> {
+    work: &'r mut usize,
+    boxes: &'r SymbolBoxes<'a>,
+    measured: &'r mut HashSet<String>,
+    /// Whether the tile of each pattern met so far is [`blank`].
+    blanks: HashMap<String, bool>,
 }
 
 /// `path` through `map`: exactly for an affine map, otherwise with each curve cut into
@@ -452,13 +686,13 @@ fn piece_to(out: &mut BezPath, s: CubicBez, map: &FaceMap, splits: usize) -> Opt
 /// object's solids that the viewer sees) through `map`, for an object whose bounds have
 /// center `center`: one clipping group of every such graphic, shaded with the first cap's light
 /// and material highlight.
-/// Pattern tiles keep their colors: the document's pattern draws them. A graphic whose symbol
-/// `doc` does not have draws nothing. `elements` counts the path elements
-/// the effect's graphics have drawn so far, after a perspective cuts their curves, and is shared by
-/// every call for one effect. `None` when there is nothing to draw or that count passes
-/// [`MAX_ELEMENTS`].
+/// Pattern tiles keep their colors: the document's pattern draws them. A graphic with a missing
+/// symbol draws nothing. `elements` counts the path elements
+/// the effect's graphics have drawn so far, after a perspective cuts their curves. Every call
+/// for one effect shares `elements` and `symbols`. `None` when there is nothing to draw or the
+/// element count passes [`MAX_ELEMENTS`].
 pub(super) fn face_art(
-    doc: Option<&Document>,
+    symbols: &mut SymbolArt<'_>,
     id: NodeId,
     graphics: &[MappedGraphic],
     (face, map): (PlanarFace, &FaceMap),
@@ -466,15 +700,12 @@ pub(super) fn face_art(
     caps: &[&Facet],
     elements: &mut usize,
 ) -> Option<Node> {
-    let doc = doc?;
     let light = caps.first()?.illumination;
     let highlight = caps.first()?.highlight.map(|h| h.flat.map(|v| v.clamp(0.0, 1.0) as f32));
     let affine = map.local_affine(center).filter(|_| map.is_affine());
     let mut children = vec![];
     for g in graphics.iter().filter(|g| g.face == face) {
-        let Some(symbol) = doc.symbols.iter().find(|s| s.name == g.symbol) else { continue };
-        // A symbol past the limits is left out; the other graphics still draw.
-        let Ok(pieces) = pieces_of(doc, symbol) else { continue };
+        let Some(Ok(pieces)) = symbols.pieces(&g.symbol) else { continue };
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
         let place = g.placement(bounds, center);
         // Gradients follow the face's map as it is near the graphic's center.
@@ -488,7 +719,7 @@ pub(super) fn face_art(
         });
         let Some(local) = local else { continue };
         let gradient_map = local * place;
-        for piece in pieces {
+        for piece in pieces.iter() {
             let placed = piece.path.transformed(place);
             // Each anchor draws at least one element. A perspective cuts curves into more, and
             // straight lines stay one each: the path may take what is left of the limit, and is
@@ -527,12 +758,15 @@ pub(super) fn face_art(
                 Err(NotMapped::Behind) => continue,
             };
             *elements = before.saturating_add(mapped.elements().len());
-            let mut paint = piece.paint;
+            let mut paint = piece.paint.clone();
             vectorcraft_doc::recolor::map_paint(&mut paint, &|c| {
-                let shaded = crate::lighting::shade(c, light);
-                let Some([hr, hg, hb]) = highlight else { return shaded };
-                let [r, g, b] = shaded.to_rgb();
-                vectorcraft_doc::color::Color::rgb(1.0 - (1.0 - r) * (1.0 - hr), 1.0 - (1.0 - g) * (1.0 - hg), 1.0 - (1.0 - b) * (1.0 - hb))
+                let mut shown = crate::lighting::lit_rgb(c.to_rgb(), light);
+                if let Some(highlight) = highlight {
+                    for (v, h) in shown.iter_mut().zip(highlight) {
+                        *v = 1.0 - (1.0 - *v) * (1.0 - h);
+                    }
+                }
+                vectorcraft_doc::color::Color::from_display_rgb(shown)
             });
             // A pattern's tiles follow the graphic onto the face, as its gradients do below.
             if let Paint::Pattern { xf, .. } = &mut paint {
@@ -567,53 +801,99 @@ pub(super) fn face_art(
     Some(Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(Node::group(id, children))], clip: true }))
 }
 
-/// The graphics on one planar face of a solid's mesh ([`super::SolidMesh`]): those mapped onto
-/// `face`, placed about `center` (the center of the bounds the solids were built with), and the
-/// point of the art's plane that each corner of the mesh shows (document coordinates of the art
-/// before its 3D effect, y down).
+/// The graphics on one face of a solid's mesh ([`super::SolidMesh`]): those mapped onto `face`,
+/// placed about `center`, or the symbol Map Art maps onto it, and the point each corner of the mesh
+/// shows. On a planar face, the points are of the art's plane (document coordinates of the art before
+/// its 3D effect, y down) and `center` is the center of the bounds the solids were built with, or for
+/// Map Art the center of the face's own. On Extrude & Bevel's side and Revolve's (face
+/// [`PlanarFace::Front`] there), the points are of the side unrolled, whose middle `center` is the
+/// origin. On a numbered wall or bevel of Extrude & Bevel (Classic) (face [`PlanarFace::Side`]) they
+/// are of that surface laid out flat, with `center` its middle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshGraphics {
     pub face: PlanarFace,
+    /// The graphics of the whole effect, on every face: [`mesh_graphics_art`] draws those on
+    /// `face`. Every face of one effect carries the same list, so an export reads that effect's
+    /// symbols with one reader, within one work limit.
     pub graphics: Vec<MappedGraphic>,
+    /// The symbol mapped onto the surface of a 3D (Classic) object, whose `graphics` are empty.
+    pub map: Option<MeshMap>,
     pub center: Point,
+    /// Are the points in `art` of a side unrolled, and not of the art's plane, where a gradient or
+    /// pattern lies ([`super::SolidMesh::paint`])?
+    pub unrolled: bool,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
-    /// The opacity of the fill or stroke the face is painted with, which the graphics take too, as
-    /// the canvas draws them; neither a gradient's stops nor the object's own opacity is in it.
+    /// On a planar face, the opacity of the fill or stroke the face is painted with, which the
+    /// graphics take too, as the canvas draws them; neither a gradient's stops nor the object's own
+    /// opacity is in it. 1 on a side.
     pub opacity: f32,
     /// The opacity of the object the face belongs to, which applies to the face and its graphics
-    /// together.
+    /// together. On a side, the opacity of the fill or stroke is in it too: the canvas draws the
+    /// side's graphics within its surface.
     pub object: f32,
 }
 
 impl MeshGraphics {
     /// The bounds of the art points of the mesh's corners; `None` without corners.
     pub fn art_bounds(&self) -> Option<Rect> {
-        let first = *self.art.first()?;
-        Some(self.art.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+        points_bounds(&self.art)
+    }
+
+    /// The symbols on the face, back to front, each with where its art goes for art of given bounds.
+    fn placed(&self) -> impl Iterator<Item = (&str, Placement<'_>)> {
+        let graphics = self.graphics.iter().filter(move |g| g.face == self.face).map(|g| (g.symbol.as_str(), Placement::Graphic(g)));
+        graphics.chain(self.map.as_ref().and_then(MeshMap::placed).map(|m| (m.symbol.as_str(), Placement::Map(m))))
     }
 }
 
-/// The art `graphics` draws on its face, flat in the art's plane, unshaded and unclipped: each
-/// graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to front, as one
-/// group of objects with id `id`. A graphic whose symbol `doc` does not have, or whose art is past
-/// the limits of [`pieces_of`], is left out, as the canvas leaves it out. `Ok(None)` when nothing
-/// is drawn; an error when the graphics' art draws more than [`MAX_ELEMENTS`] path elements
-/// together.
-pub fn mesh_graphics_art(doc: &Document, id: NodeId, graphics: &MeshGraphics) -> Result<Option<Node>, String> {
+/// How a symbol is placed on a face of a mesh: as a graphic, or by Map Art.
+enum Placement<'a> {
+    Graphic(&'a MappedGraphic),
+    Map(&'a SurfaceMap),
+}
+
+impl Placement<'_> {
+    /// Where art with bounds `art` goes on `face`.
+    fn of(&self, art: Rect, face: &MeshGraphics) -> Affine {
+        match self {
+            Placement::Graphic(g) => g.placement(art, face.center),
+            Placement::Map(m) => m.placement(art, face.center, face.face == PlanarFace::Back),
+        }
+    }
+}
+
+/// The bounds of `points`; `None` without any.
+pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
+    let first = *points.first()?;
+    Some(points.iter().fold(Rect::from_points(first, first), |r, p| r.union_pt(*p)))
+}
+
+/// The art `graphics` draws on its face, flat in the art's plane or on the side unrolled, unshaded
+/// and unclipped: the fills and stroke outlines of each graphic ([`MappedGraphic`]) or of the symbol
+/// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`. A
+/// graphic whose symbol the document of `symbols` does not have, or whose art is past the limits of
+/// [`pieces_in`], is left out, as the canvas leaves it out. So are fills and strokes that draw
+/// nothing, such as those with no opacity, though they count in the bounds the art is placed by.
+/// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
+/// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
+/// [`MAX_ELEMENTS`] path elements together.
+pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &MeshGraphics) -> Result<Option<Node>, String> {
     let mut children = vec![];
     let mut elements = 0usize;
-    for g in graphics.graphics.iter().filter(|g| g.face == graphics.face) {
-        let Some(symbol) = doc.symbols.iter().find(|s| s.name == g.symbol) else { continue };
-        let Ok(pieces) = pieces_of(doc, symbol) else { continue };
+    for (symbol, placement) in graphics.placed() {
+        let Some(Ok(pieces)) = symbols.pieces(symbol) else { continue };
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
-        let place = g.placement(bounds, graphics.center);
-        for piece in pieces {
+        let place = placement.of(bounds, graphics);
+        for piece in pieces.iter() {
             elements = elements.saturating_add(drawn_elements(&piece.path, 1));
             if elements > MAX_ELEMENTS {
                 return Err("The graphics are too complex: simplify the symbols' art".into());
             }
-            let mut paint = piece.paint;
+            if !piece.draws {
+                continue;
+            }
+            let mut paint = piece.paint.clone();
             if let Paint::Pattern { xf, .. } = &mut paint {
                 *xf = place * *xf;
             }
@@ -632,6 +912,14 @@ pub fn mesh_graphics_art(doc: &Document, id: NodeId, graphics: &MeshGraphics) ->
     Ok((!children.is_empty()).then(|| Node::group(id, children)))
 }
 
+/// Which graphics on `graphics`' face, or its mapped symbol, [`mesh_graphics_art`] would draw from
+/// `symbols`: for each one, in order, whether its symbol's art was read. The symbols are read as
+/// [`mesh_graphics_art`] reads them, within the same work limit, and their art is not placed. With
+/// the same `symbols`, faces with the same graphics, center and answer draw the same art.
+pub fn mesh_graphics_read(symbols: &mut SymbolArt<'_>, graphics: &MeshGraphics) -> Vec<bool> {
+    graphics.placed().map(|(symbol, _)| matches!(symbols.pieces(symbol), Some(Ok(_)))).collect()
+}
+
 /// One area of a graphic placed on Revolve's unrolled side surface, cut into straight pieces.
 struct Unrolled {
     polygons: Vec<Vec<Point>>,
@@ -648,30 +936,30 @@ struct Unrolled {
 
 /// The areas of `graphics` on `face` (the front, for Revolve's side; Extrude & Bevel's side;
 /// Inflate's front or back) placed on the unrolled side surface, or in the art's plane about the
-/// center of the object's bounds, cut into straight pieces. A graphic whose symbol `doc` does not
-/// have, or whose art is past the limits of [`pieces_of`], is left out. `None` when the pieces take
-/// more than [`MAX_ELEMENTS`] points together.
-fn unrolled(doc: &Document, graphics: &[MappedGraphic], face: PlanarFace) -> Option<Vec<Unrolled>> {
+/// center of the object's bounds, cut into straight pieces. A graphic with a missing symbol,
+/// or whose art is past the limits of [`pieces_in`], is left out. `None` when the pieces
+/// take more than [`MAX_ELEMENTS`] points together.
+fn unrolled(symbols: &mut SymbolArt<'_>, graphics: &[MappedGraphic], face: PlanarFace) -> Option<Vec<Unrolled>> {
     let mut pieces = vec![];
     let mut points = 0usize;
     for g in graphics.iter().filter(|g| g.face == face) {
-        let Some(symbol) = doc.symbols.iter().find(|s| s.name == g.symbol) else { continue };
-        let Ok(art) = pieces_of(doc, symbol) else { continue };
+        let Some(Ok(art)) = symbols.pieces(&g.symbol) else { continue };
         let Some(bounds) = art.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
         let place = g.placement(bounds, Point::ZERO);
-        for piece in art {
+        for piece in art.iter() {
             let placed = place * piece.path.to_bezpath();
             let mut polygons = straight_pieces(&placed, &mut points)?;
             polygons.retain(|p| p.len() >= 3 && p.iter().all(|q| q.is_finite()));
             let boxes: Vec<Rect> =
                 polygons.iter().filter_map(|polygon| polygon.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b))).collect();
             let Some(bounds) = boxes.iter().copied().reduce(|a, b| a.union(b)) else { continue };
+            worked(crate::revolve::paint_bytes(&piece.paint) / COPIED_BYTES);
             pieces.push(Unrolled {
                 polygons,
                 boxes,
                 bounds,
                 rule: piece.rule,
-                paint: piece.paint,
+                paint: piece.paint.clone(),
                 opacity: piece.opacity,
                 blend: piece.blend,
                 place,
@@ -728,15 +1016,16 @@ fn straight_pieces(path: &BezPath, points: &mut usize) -> Option<Vec<Vec<Point>>
         }
     }
     polygons.push(current);
+    worked(polygons.iter().map(Vec::len).sum());
     (*points <= MAX_ELEMENTS).then_some(polygons)
 }
 
 /// Do the graphics on `face` in parameters `p` (the front of Revolve; Extrude & Bevel's side;
-/// Inflate's front or back) fit the limits with the symbols of `doc`? Their art, cut into straight
+/// Inflate's front or back) fit the limits? Their art, cut into straight
 /// pieces on the surface, may take up to [`MAX_ELEMENTS`] points together.
-pub(crate) fn validate_surface_symbols(doc: &Document, p: &Value, face: PlanarFace) -> Result<(), String> {
+pub(crate) fn validate_surface_symbols(symbols: &mut SymbolArt<'_>, p: &Value, face: PlanarFace) -> Result<(), String> {
     let list = mapped_graphics(p);
-    if !list.iter().any(|g| g.face == face) || unrolled(doc, &list, face).is_some() {
+    if !list.iter().any(|g| g.face == face) || unrolled(symbols, &list, face).is_some() {
         return Ok(());
     }
     Err("The graphics are too complex: simplify the symbols' art".into())
@@ -835,14 +1124,15 @@ impl SurfaceFace for OnFace<'_> {
 /// surface that show their outside to the viewer carry a part, so a graphic narrows toward the
 /// silhouette, is hidden past it and is covered by the nearer faces drawn after it.
 /// `shade` gives the paint of a solid color on a face, as the surface under it is shaded; the
-/// colors of gradients and patterns are multiplied by the face's light. A graphic whose symbol
-/// `doc` does not have, or that is past the limits of its art, draws nothing. `None` past
+/// colors of gradients and patterns are multiplied by the face's light. A graphic with a missing
+/// symbol, or one whose art is past its limits, draws nothing. `None` past
 /// [`MAX_ELEMENTS`] points together before they are cut at the faces, [`MAX_SURFACE_POINTS`]
 /// after, [`MAX_SURFACE_CUTS`] points cut, or when the copies of their paints in the parts take
 /// `copies`, the bytes of the copies of the object's graphics so far, past Revolve's budget for
 /// them: commands refuse such graphics, and a loaded file draws the surface without them.
+/// The effect shares `symbols` across its surfaces.
 pub(crate) fn surface_parts<F: SurfaceFace>(
-    doc: Option<&Document>,
+    symbols: &mut SymbolArt<'_>,
     id: NodeId,
     (graphics, face): (&[MappedGraphic], PlanarFace),
     faces: &[F],
@@ -850,8 +1140,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
     copies: &mut usize,
 ) -> Option<Vec<Vec<Arc<Node>>>> {
     let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; faces.len()];
-    let Some(doc) = doc else { return Some(out) };
-    let pieces = unrolled(doc, graphics, face)?;
+    let pieces = unrolled(symbols, graphics, face)?;
     let Some(all) = pieces.iter().map(|p| p.bounds).reduce(|a, b| a.union(b)) else { return Some(out) };
     // Each piece listed in the buckets of the surface's x its bounds reach across.
     let width = (all.width() / SURFACE_BUCKETS as f64).max(1e-9);
@@ -865,6 +1154,9 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
     let mut seen = vec![usize::MAX; pieces.len()];
     let mut drawn = 0usize;
     let mut cut_points = 0usize;
+    // The pieces looked at to find those near each face.
+    let mut looked = 0usize;
+    let copied = *copies;
     let mut triangle_id = 0usize;
     for (face, parts) in faces.iter().zip(out.iter_mut()) {
         let Some(cell) = face.outer_cell() else { continue };
@@ -892,6 +1184,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             // The pieces near the triangle, each once, in the graphics' drawing order.
             let mut near = vec![];
             for b in buckets.get(bucket(reach.x0)..=bucket(reach.x1)).into_iter().flatten() {
+                looked = looked.saturating_add(b.len());
                 for &k in b {
                     let Some(slot) = seen.get_mut(k) else { continue };
                     if *slot != triangle_id {
@@ -973,6 +1266,8 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             }
         }
     }
+    let copied = copies.saturating_sub(copied) / COPIED_BYTES;
+    worked(faces.len().saturating_add(looked).saturating_add(cut_points).saturating_add(drawn).saturating_add(copied));
     Some(out)
 }
 
@@ -1135,8 +1430,7 @@ fn clip_to(polygon: &[Point], window: &[Point; 3]) -> Vec<Point> {
 
 /// The bounds of the art symbol `name` of `doc` draws as a graphic, in the symbol's coordinates.
 pub(super) fn art_bounds(doc: &Document, name: &str) -> Option<Rect> {
-    let symbol = doc.symbols.iter().find(|s| s.name == name)?;
-    pieces_of(doc, symbol).ok()?.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b))
+    SymbolArt::new(Some(doc)).pieces(name)?.ok()?.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b))
 }
 
 /// Where a 3D object's graphics are drawn: the bounds its solids are built with (the graphics'
@@ -1380,6 +1674,17 @@ impl GraphicFrame {
         }
     }
 
+    /// Does the object have `face`, with some of it turned toward the viewer?
+    pub(super) fn shows(&self, face: PlanarFace) -> bool {
+        if face == PlanarFace::Side {
+            return self.side.as_ref().is_some_and(|s| !s.pieces.is_empty());
+        }
+        match &self.membrane {
+            Some(membrane) => membrane.pieces.iter().any(|p| p.face == face),
+            None => self.map(face).is_some_and(|m| m.visible),
+        }
+    }
+
     /// The point of `face`'s plane that offset `(x, y)` names, as [`MappedGraphic`] places a
     /// graphic's center.
     fn art_point(&self, face: PlanarFace, (x, y): (f64, f64)) -> Point {
@@ -1459,14 +1764,8 @@ pub fn appearance_graphic_symbols(appearance: &Appearance) -> Vec<String> {
         .collect()
 }
 
-/// Makes the graphics of `n`'s 3D effects that name symbol `from` name `to` instead. Returns
-/// whether any changed.
-pub fn rename_graphic_symbol(n: &mut Node, from: &str, to: &str) -> bool {
-    // Checked first, so an appearance that names another symbol is not copied.
-    graphic_symbols(n).iter().any(|s| s == from) && rename_appearance_graphic_symbol(&mut n.appearance, from, to)
-}
-
-/// [`rename_graphic_symbol`] for the 3D effects in `appearance`: for a graphic style's appearance.
+/// Makes the graphics of the 3D effects in `appearance` that name symbol `from` name `to` instead.
+/// Returns whether any changed.
 pub fn rename_appearance_graphic_symbol(appearance: &mut Appearance, from: &str, to: &str) -> bool {
     if !appearance_graphic_symbols(appearance).iter().any(|s| s == from) {
         return false;
@@ -1494,27 +1793,75 @@ pub fn rename_appearance_graphic_symbol(appearance: &mut Appearance, from: &str,
     true
 }
 
-/// Does `n` or any object in it, opacity masks included, have a graphic that names symbol `from`?
-pub fn names_graphic_symbol(n: &Node, from: &str) -> bool {
-    let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= graphic_symbols(c).iter().any(|s| s == from));
-    found
+/// Does renaming symbol `from` to `to` change `n` itself, not the objects in it: does it name `from`
+/// as an instance, in an inline graphic of its type or in a graphic of its 3D effects or its type
+/// path's, or do the areas of its Repeater template take their art by that name (with `bases`)?
+fn names_symbol(n: &Node, from: &str, to: &str, bases: Option<&VariantBases>) -> bool {
+    let graphics = |appearance: &Appearance| appearance_graphic_symbols(appearance).iter().any(|s| s == from);
+    graphics(&n.appearance)
+        || match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol == from,
+            NodeKind::Text(t) => {
+                t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|inline| inline.symbol == from)
+                    || t.type_path_paint.as_deref().is_some_and(graphics)
+            }
+            NodeKind::Repeat(spec) => bases.is_some_and(|bases| spec.symbol_rename_moves_template_art(from, to, bases)),
+            _ => false,
+        }
 }
 
-/// [`rename_graphic_symbol`] for `n` and every object in it, at any depth, opacity masks included.
-/// Only the parts that name `from` are copied. Returns whether any changed.
-pub fn rename_graphic_symbol_in(n: &mut Node, from: &str, to: &str) -> bool {
-    let names = names_graphic_symbol;
-    let mut changed = rename_graphic_symbol(n, from, to);
-    if let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_deref_mut()).filter(|m| names(&m.art, from)) {
-        changed |= rename_graphic_symbol_in(Arc::make_mut(&mut mask.art), from, to);
+/// Makes `n` itself name symbol `to` wherever it names `from` ([`names_symbol`]). The areas
+/// of a Repeater template keep their art ([`vectorcraft_doc::RepeatSpec::keep_template_art`]).
+fn rename_symbol(n: &mut Node, from: &str, to: &str, bases: Option<&VariantBases>) {
+    // Checked first, so an appearance that names another symbol is not copied.
+    if graphic_symbols(n).iter().any(|s| s == from) {
+        rename_appearance_graphic_symbol(&mut n.appearance, from, to);
     }
-    if let Some(children) = n.children_mut() {
-        for c in children.iter_mut().filter(|c| names(c, from)) {
-            changed |= rename_graphic_symbol_in(Arc::make_mut(c), from, to);
+    match &mut n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if *symbol == from => *symbol = to.to_string(),
+        NodeKind::Text(t) => {
+            for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()).filter(|inline| inline.symbol == from) {
+                inline.symbol = to.to_string();
+            }
+            if let Some(appearance) = t.type_path_paint.as_deref_mut() {
+                rename_appearance_graphic_symbol(appearance, from, to);
+            }
+        }
+        NodeKind::Repeat(spec) => {
+            if let Some(bases) = bases.filter(|bases| spec.symbol_rename_moves_template_art(from, to, bases)) {
+                spec.keep_template_art(from, to, bases);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `n` with symbol `to` named wherever it or an object in it, at any depth and in opacity masks,
+/// names symbol `from` ([`names_symbol`]). `None` when nothing in it does. Only the objects on the
+/// way to a changed name are copied. `bases` gives the base symbols of the document's variants, whose
+/// instances fill the areas of a Repeater template by the base's name; with `None`, for a variant
+/// whose base keeps its name, the templates stay as they are.
+pub fn with_symbol_renamed(n: &Node, from: &str, to: &str, bases: Option<&VariantBases>) -> Option<Node> {
+    let mut out = names_symbol(n, from, to, bases).then(|| {
+        let mut renamed = n.clone();
+        rename_symbol(&mut renamed, from, to, bases);
+        renamed
+    });
+    if let Some(art) = n.extras().mask.as_deref().and_then(|mask| with_symbol_renamed(&mask.art, from, to, bases))
+        && let Some(mask) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|x| x.mask.as_deref_mut())
+    {
+        mask.art = Arc::new(art);
+    }
+    for i in 0..n.children().map_or(0, Vec::len) {
+        // From the copy when there is one: a Repeater can have named the instances in it.
+        let child = out.as_ref().unwrap_or(n).children().and_then(|children| children.get(i));
+        if let Some(child) = child.and_then(|child| with_symbol_renamed(child, from, to, bases))
+            && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = Arc::new(child);
         }
     }
-    changed
+    out
 }
 
 /// `p` with graphic `g` added at the end of its list.

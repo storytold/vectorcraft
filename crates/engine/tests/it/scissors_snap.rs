@@ -230,6 +230,52 @@ fn review_8655_scissors_session_feedback_is_the_committed_cut_endpoint() {
     }
 }
 
+fn review_8655_session_nearest_markers(overlays: &[Overlay]) -> Vec<Point> {
+    overlays
+        .iter()
+        .filter_map(|o| match o {
+            Overlay::Anchor { p, color, filled: true, size } if *color == vectorcraft_tools::draw2::FEEDBACK && *size == 7.0 => Some(*p),
+            _ => None,
+        })
+        .collect()
+}
+
+/// With Highlight Nearest Scissors Cut Point on, hovering away from a path highlights the
+/// nearest point that could be cut (solid); a press there cuts nothing and adds no undo
+/// step, and at an open path's end within reach nothing is marked.
+#[test]
+fn scissors_pref_on_highlights_the_nearest_point_and_press_away_cuts_nothing() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+    let rectangle = NodeId(session.execute("shape.rectangle", &json!({"x":100,"y":100,"width":100,"height":100})).unwrap()["id"].as_u64().unwrap());
+    session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap();
+    session.execute("select.set", &json!({"ids":[rectangle.0]})).unwrap();
+    let mut prefs = session.prefs.clone();
+    prefs.highlight_nearest_scissors_cut = true;
+    session.apply_prefs(prefs);
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let undo = session.doc().unwrap().history.undo.len();
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 150.0, 92.0), view).unwrap();
+    let overlays = session.overlays(view);
+    let nearest = review_8655_session_nearest_markers(&overlays);
+    assert_eq!(nearest.len(), 1, "{nearest:?}");
+    assert!(nearest[0].distance(Point::new(150.0, 100.0)) < 1e-6, "{nearest:?}");
+    assert!(review_8655_session_markers(&overlays).is_empty(), "no cut is under the pointer");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        session.pointer(&PointerEvent::new(kind, 150.0, 92.0), view).unwrap();
+    }
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document, "a press away from a path cuts nothing");
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo, "and adds no undo step");
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 300.0), view).unwrap();
+    let overlays = session.overlays(view);
+    assert!(review_8655_session_nearest_markers(&overlays).is_empty(), "a refused point within reach marks nothing");
+    assert!(review_8655_session_markers(&overlays).is_empty());
+}
+
 /// A click snapped to where another path's anchor sits on a horizontal line cuts the line (#11788):
 /// under the open end of a vertical line, which cannot be cut, whether the horizontal line is
 /// selected or not, and, when the horizontal line is selected, under the middle anchor of a V.

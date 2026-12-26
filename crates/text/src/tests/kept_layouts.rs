@@ -1,10 +1,12 @@
 //! Layouts kept for the first frame: found only for an equal text object at the same stamp, taken
 //! once, and limited in bytes.
 
+use std::sync::Arc;
+
 use craft_geom::PathData;
 use kurbo::{Affine, Point};
 use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
-use vectorcraft_doc::{CharStyle, Dash, RubySpan, TabAlign, TabStop, TextKind, TextObject, TextWrap, WrapShape};
+use vectorcraft_doc::{AreaFit, CharStyle, Dash, RubySpan, TabAlign, TabStop, TextKind, TextObject, TextWrap, WrapShape};
 
 use crate::kept::test_shelf::{FRAMES, PER_HASH, TestShelf, bytes_of, stamp};
 use crate::{FontDb, ListMarker, TextLayout, layout};
@@ -264,7 +266,7 @@ fn the_budget_counts_frames_paths_and_markers() {
     );
     area.kind = TextKind::Area { frame: PathData::from_bezpath(&wide) };
     let mut wrapped = t.clone();
-    wrapped.wrap = vec![WrapShape { path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
+    wrapped.wrap = vec![WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
     let mut paragraphs = t.clone();
     paragraphs.paras = vec![paragraphs.para.clone(); 100];
     let mut styled = t.clone();
@@ -299,6 +301,150 @@ fn the_budget_counts_frames_paths_and_markers() {
     ];
     let missed: Vec<&str> = counted.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();
     assert!(missed.is_empty(), "not counted: {missed:?}");
+}
+
+fn wrap_shape(x: f64) -> WrapShape {
+    let path = PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(x, 10.0, x + 20.0, 30.0), 0.1));
+    WrapShape { path, member_ends: Vec::new(), wrap: TextWrap::default() }
+}
+
+/// Area type around a wrap shape, shared at `stamp(1, true, 1)`.
+fn shared_area() -> (TestShelf, TextObject, Arc<TextLayout>) {
+    let at = stamp(1, true, 1);
+    let mut t = object("Type around a shape");
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 100.0, 50.0), 0.1)) };
+    t.wrap = vec![wrap_shape(40.0)];
+    let layout = Arc::new(laid_out(&t));
+    let mut shelf = TestShelf::default();
+    shelf.sharing_begin();
+    shelf.share(&t, at, at, &layout, BUDGET);
+    (shelf, t, layout)
+}
+
+#[test]
+fn a_shared_layout_is_read_again_and_again() {
+    let at = stamp(1, true, 1);
+    let (mut shelf, t, layout) = shared_area();
+    for _ in 0..3 {
+        assert!(Arc::ptr_eq(&shelf.shared(&t.clone(), at).unwrap(), &layout));
+    }
+    shelf.frame_begin();
+    shelf.frame_done();
+    assert!(shelf.shared(&t, at).is_some(), "a frame leaves it for the tool");
+}
+
+/// A change of a text object, and its name.
+type Change = (&'static str, fn(&mut TextObject));
+
+/// Every input of the key, changed on its own, finds no shared layout.
+#[test]
+fn a_changed_input_does_not_find_the_shared_layout() {
+    let at = stamp(1, true, 1);
+    let (shelf, t, _) = shared_area();
+    let changes: [Change; 17] = [
+        ("text", |t| t.runs[0].text = "Type around a shaPe".into()),
+        ("size", |t| t.runs[0].style.size += 1.0),
+        ("family", |t| t.runs[0].style.font_family = "Inter".into()),
+        ("style", |t| t.runs[0].style.font_style = "Bold".into()),
+        ("language", |t| t.runs[0].style.language = Some("tr".into())),
+        ("placement", |t| t.xf = Affine::scale(2.0)),
+        ("direction", |t| t.vertical = true),
+        ("paragraph", |t| t.para.first_line_indent = 3.0),
+        ("thread: continued paragraph", |t| t.first_para_continues = true),
+        ("thread: list count", |t| t.list_count = 4),
+        ("columns", |t| t.area.columns = 2),
+        ("fit", |t| t.area.fit = AreaFit::AutoHeight),
+        ("frame", |t| t.kind = TextKind::Point),
+        ("ruby", |t| t.ruby = vec![RubySpan::new(0, 1, "x")]),
+        ("a moved wrap shape", |t| t.wrap = vec![wrap_shape(50.0)]),
+        ("another wrap shape", |t| t.wrap.push(wrap_shape(70.0))),
+        ("no wrap shape", |t| t.wrap.clear()),
+    ];
+    for (name, change) in changes {
+        let mut other = t.clone();
+        change(&mut other);
+        assert!(shelf.shared(&other, at).is_none(), "{name}");
+    }
+    for (name, later) in [("fonts", stamp(2, true, 1)), ("system fallback", stamp(1, false, 1)), ("hyphenation exceptions", stamp(1, true, 2))] {
+        assert!(shelf.shared(&t, later).is_none(), "{name}");
+    }
+    assert!(shelf.shared(&t, at).is_some(), "the object itself still finds it");
+}
+
+#[test]
+fn a_layout_made_while_the_stamp_changed_is_not_shared() {
+    let (old, new) = (stamp(1, true, 1), stamp(2, true, 1));
+    let t = object("Type");
+    let mut shelf = TestShelf::default();
+    shelf.sharing_begin();
+    shelf.share(&t, old, new, &Arc::new(laid_out(&t)), BUDGET);
+    assert!(shelf.shared(&t, old).is_none() && shelf.shared(&t, new).is_none());
+}
+
+/// The limits of the kept layouts hold for the shared one: its bytes, and nothing whose memory is
+/// not counted.
+#[test]
+fn a_layout_past_the_limits_is_not_shared() {
+    let at = stamp(1, true, 1);
+    let t = object(&"Long text ".repeat(50));
+    let layout = Arc::new(laid_out(&t));
+    let budget = bytes_of(&t, &layout);
+    let mut shelf = TestShelf::default();
+    shelf.sharing_begin();
+    shelf.share(&t, at, at, &layout, budget - 1);
+    assert!(shelf.shared(&t, at).is_none(), "a byte past the budget");
+    let mut gradient = object("Type");
+    gradient.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    shelf.share(&gradient, at, at, &Arc::new(laid_out(&gradient)), BUDGET);
+    assert!(shelf.shared(&gradient, at).is_none(), "a gradient's stops are not counted");
+    let mut painted = object("Type");
+    painted.type_path_paint = Some(Box::default());
+    shelf.share(&painted, at, at, &Arc::new(laid_out(&painted)), BUDGET);
+    assert!(shelf.shared(&painted, at).is_none(), "a type path's own paint is not counted");
+    shelf.keep(&painted, at, at, laid_out(&painted), BUDGET);
+    assert!(shelf.take(&painted, at).is_none(), "nor kept for the first frame");
+    shelf.share(&t, at, at, &layout, budget);
+    assert!(shelf.shared(&t, at).is_some(), "within the budget");
+}
+
+/// A layout that is not shared still ends the one shared before it: nothing holds that one on.
+#[test]
+fn a_layout_that_is_not_shared_ends_the_one_before() {
+    let (at, later) = (stamp(1, true, 1), stamp(2, true, 1));
+    let (before, next) = (object("Type"), object("Types"));
+    let mut gradient = next.clone();
+    gradient.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let rejected = [("past the budget", &next, at, 0), ("memory not counted", &gradient, at, BUDGET), ("the fonts changed", &next, later, BUDGET)];
+    for (name, text, now, budget) in rejected {
+        let layout = Arc::new(laid_out(&before));
+        let mut shelf = TestShelf::default();
+        shelf.sharing_begin();
+        shelf.share(&before, at, at, &layout, BUDGET);
+        assert_eq!(Arc::strong_count(&layout), 2, "{name}: shared");
+        shelf.share(text, at, now, &Arc::new(laid_out(text)), budget);
+        assert_eq!(Arc::strong_count(&layout), 1, "{name}");
+    }
+}
+
+/// One layout is shared at a time, and only while a tool edits.
+#[test]
+fn the_shared_layout_goes_with_the_next_one_and_with_the_last_tool() {
+    let at = stamp(1, true, 1);
+    let (a, b) = (object("Type"), object("Types"));
+    let (la, lb) = (Arc::new(laid_out(&a)), Arc::new(laid_out(&b)));
+    let mut shelf = TestShelf::default();
+    shelf.share(&a, at, at, &la, BUDGET);
+    assert_eq!(Arc::strong_count(&la), 1, "no tool edits");
+    shelf.sharing_begin();
+    shelf.sharing_begin();
+    shelf.share(&a, at, at, &la, BUDGET);
+    shelf.share(&b, at, at, &lb, BUDGET);
+    assert_eq!((Arc::strong_count(&la), Arc::strong_count(&lb)), (1, 2), "the next one takes its place");
+    shelf.sharing_done();
+    assert!(shelf.shared(&b, at).is_some(), "the other tool still edits");
+    shelf.sharing_done();
+    assert_eq!(Arc::strong_count(&lb), 1);
+    assert!(shelf.shared(&b, at).is_none());
 }
 
 #[test]

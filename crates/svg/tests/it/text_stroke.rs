@@ -2,6 +2,7 @@
 //! from the first, and the object's own strokes drawn over the glyph outlines.
 
 use craft_geom::{Affine, Point};
+use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Dash, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, TextObject, TextRun};
 use vectorcraft_svg::{ExportOptions, export, import};
@@ -38,6 +39,89 @@ fn an_object_stroke_on_type_is_written_with_its_dashes() {
         assert!(svg.contains("stroke-dasharray=\"4 2\""), "{svg}");
         assert!(svg.contains("stroke-opacity=\"0.5\""), "{svg}");
         assert_eq!(svg.contains("<text"), !outline_text, "{svg}");
+    }
+}
+
+/// The number in attribute `name` of the only `<filter>` in `svg`.
+fn filter_attribute(svg: &str, name: &str) -> f64 {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let filters: Vec<_> = xml.descendants().filter(|n| n.tag_name().name() == "filter").collect();
+    assert_eq!(filters.len(), 1, "{svg}");
+    filters[0].attribute(name).unwrap().parse().unwrap()
+}
+
+/// A filter region cuts off what is outside it, so the region of a shadow, and that of an SVG
+/// filter that measures its region against the object, hold the miter spikes of character strokes:
+/// of type, of type in a group, a symbol and a nested symbol, and of type that clips a group.
+#[test]
+fn filter_regions_hold_the_miter_spikes_of_type() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, Symbol};
+
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 1, "y": 1, "blur": 0}), visible: true };
+    let measured = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feOffset dx="0"/></filter>"#;
+    let measured = Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": measured }), visible: true };
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    // The wedge's tip is at x = 110 and the spike's point at about x = 138.
+    let t = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
+    for what in ["type", "group", "symbol", "nested symbol", "clip group"] {
+        for effect in [&shadow, &measured] {
+            let mut d = text_doc(t.clone(), vec![]);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let text = d.node(id).unwrap().clone();
+            let mut n = match what {
+                "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+                "clip group" => {
+                    let mut g = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+                    g.set_clips(true);
+                    g
+                }
+                "symbol" | "nested symbol" => {
+                    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                    let wedge = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+                    if what == "symbol" {
+                        wedge
+                    } else {
+                        let outer = Node::group(d.alloc_id(), vec![Arc::new(wedge)]);
+                        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+                        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY })
+                    }
+                }
+                _ => text,
+            };
+            n.id = id;
+            n.appearance.effects.push(effect.clone());
+            *d.node_mut(id).unwrap() = n;
+            let svg = export(&d, &ExportOptions::default());
+            let right = filter_attribute(&svg, "x") + filter_attribute(&svg, "width");
+            assert!(right > 138.0, "{what}, {}: {right} in {svg}", effect.id);
+            // The region measured against the object is as large as the canvas measures it.
+            assert!(effect.id != "svg.filter" || right < 139.0, "{what}: {right} in {svg}");
+        }
+    }
+}
+
+/// In the turned or unevenly scaled user space of an SVG filter, the region grows by a miter spike on
+/// the side the spike is on, and by the weight of the stroke on the opposite one.
+#[test]
+fn a_turned_filter_region_grows_by_a_miter_spike_on_one_side() {
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let t = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
+    let xml = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feOffset dx="0"/></filter>"#;
+    // The spike's point is at x = 138.3 in the document, and the type and its stroke start at x = 36.
+    // The y axis of the first filter points left, and the x axis of the second counts 2 pt a unit.
+    let turned = ([0.0, 1.0, -1.0, 0.0], ["y", "height"], -138.3, -36.0);
+    let uneven = ([2.0, 0.0, 0.0, 1.0], ["x", "width"], 18.0, 69.15);
+    for (axes, [at, size], from, to) in [turned, uneven] {
+        let mut d = text_doc(t.clone(), vec![]);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let params = serde_json::json!({ "xml": xml, "axes": axes });
+        let effect = vectorcraft_doc::Effect { id: "svg.filter".into(), params, visible: true };
+        d.node_mut(id).unwrap().appearance.effects.push(effect);
+        let svg = export(&d, &ExportOptions::default());
+        let start = filter_attribute(&svg, at);
+        let end = start + filter_attribute(&svg, size);
+        assert!((start - from).abs() < 0.5 && (end - to).abs() < 0.5, "{at} from {start} to {end}, not {from} to {to}, in {svg}");
     }
 }
 
@@ -130,23 +214,51 @@ fn outlined_tiny_type_keeps_document_space_precision() {
     assert!((stroked.height() - fill.height()).abs() < 0.01, "{stroked:?} vs {fill:?}");
 }
 
+/// `glyph` set at `size` with a stroke of 0.15 times its size, dashed by `dash` (in sizes, fitted to
+/// corners), and shown `width` by `height` times larger: the exported outlines.
+fn enlarged_glyph(glyph: &str, size: f64, dash: Option<[f64; 2]>, (width, height): (f64, f64)) -> String {
+    let stroke_dash = dash.map(|d| Dash { pattern: d.map(|v| v * size).to_vec(), offset: 0.0, align_corners: true });
+    let style = CharStyle { size, fill: Paint::None, stroke_width: size * 0.15, stroke_cap: LineCap::Butt, stroke_dash, ..stroked() };
+    let mut text = TextObject::point(Point::new(60.0, 80.0), glyph, style);
+    text.xf *= Affine::scale_non_uniform(width / size, height / size);
+    export(&text_doc(text, vec![]), &ExportOptions { outline_text: true, ..Default::default() })
+}
+
+/// The pixels `svg` paints.
+fn painted(svg: &str) -> Vec<bool> {
+    use craft_svg::tree::draw::resvg;
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixels = resvg::tiny_skia::Pixmap::new(150, 110).unwrap();
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+    pixels.pixels().iter().map(|p| p.alpha() >= 128).collect()
+}
+
+/// Assert that `a` and `b` paint the same pixels, but for 2 in 100.
+fn assert_paints_alike(a: &str, b: &str) {
+    let (a, b) = (painted(a), painted(b));
+    let union = a.iter().zip(&b).filter(|(a, b)| **a || **b).count();
+    let difference = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+    assert!(union > 100 && difference * 100 < union * 2, "{difference} pixels differ out of {union}");
+}
+
 #[test]
 fn a_stretched_small_glyph_keeps_the_curves_of_its_stroke() {
-    use craft_svg::tree::draw::resvg;
-    let ink = |size| {
-        let style = CharStyle { size, fill: Paint::None, stroke_width: size * 0.15, stroke_dash: None, ..stroked() };
-        let mut text = TextObject::point(Point::new(60.0, 80.0), "O", style);
-        text.xf *= Affine::scale_non_uniform(42.0 / size, 14.0 / size);
-        let svg = export(&text_doc(text, vec![]), &ExportOptions { outline_text: true, ..Default::default() });
-        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
-        let mut pixels = resvg::tiny_skia::Pixmap::new(150, 110).unwrap();
-        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
-        pixels.pixels().iter().map(|p| p.alpha() >= 128).collect::<Vec<_>>()
-    };
-    let (tiny, ordinary) = (ink(0.014), ink(14.0));
-    let union = tiny.iter().zip(&ordinary).filter(|(a, b)| **a || **b).count();
-    let difference = tiny.iter().zip(&ordinary).filter(|(a, b)| a != b).count();
-    assert!(union > 100 && difference * 100 < union * 2, "{difference} pixels differ out of {union}");
+    let shown = |size| enlarged_glyph("O", size, None, (42.0, 14.0));
+    assert_paints_alike(&shown(0.014), &shown(14.0));
+}
+
+#[test]
+fn an_evenly_enlarged_small_glyph_keeps_its_fitted_dashes() {
+    let shown = |size| enlarged_glyph("O", size, Some([0.3, 0.4]), (56.0, 56.0));
+    assert_paints_alike(&shown(0.014), &shown(14.0));
+}
+
+/// The canvas draws a dash pattern too fine for the type's own size as a solid line.
+#[test]
+fn a_stretched_small_glyph_with_too_fine_dashes_has_a_solid_stroke() {
+    // Dashes of 0.0000007 pt and gaps of 0.00000098 pt in text space, 0.042 and 0.059 pt as shown.
+    let dashed = enlarged_glyph("H", 0.0014, Some([5e-4, 7e-4]), (84.0, 56.0));
+    assert_paints_alike(&dashed, &enlarged_glyph("H", 0.0014, None, (84.0, 56.0)));
 }
 
 #[test]
@@ -165,6 +277,42 @@ fn a_run_without_the_first_runs_stroke_resets_it() {
         &ExportOptions { outline_text: true, ..Default::default() },
     );
     assert!(svg.contains("stroke-linejoin=\"round\"") && svg.contains("stroke-dasharray=\"3 1\""), "{svg}");
+}
+
+/// The miter limit and weight of a path's stroke and of a text's come in within the ranges the
+/// Stroke panel takes, measured at the scale they are drawn at.
+#[test]
+fn imported_stroke_numbers_are_kept_in_range() {
+    let svg = |limit: &str, width: &str, scale: &str| {
+        let stroke = format!(r#"stroke="black" stroke-width="{width}" stroke-miterlimit="{limit}" transform="scale({scale})""#);
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><path d="M10 10H90V90" fill="none" {stroke}/><text x="20" y="100" {stroke}>Type</text></svg>"#
+        )
+    };
+    let strokes = |limit: &str, width: &str, scale: &str| {
+        let (mut path, mut text) = (None, None);
+        import(&svg(limit, width, scale)).unwrap().walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                text = Some((t.runs[0].style.stroke_miter_limit, t.runs[0].style.stroke_width));
+            } else if let Some(s) = n.appearance.stroke() {
+                path = Some((s.miter_limit, s.width));
+            }
+        });
+        (path.expect("a stroked path"), text.expect("stroked type"))
+    };
+    let max = vectorcraft_doc::MAX_COORD;
+    let (path, text) = strokes("7", "2", "1");
+    assert_eq!((path.0, text.0), (7.0, 7.0));
+    let near = 0.5..=5.0;
+    assert!(near.contains(&path.1) && near.contains(&text.1), "{path:?} {text:?}");
+    for (width, scale) in [("90000000", "1"), ("3900000", "4")] {
+        let (path, text) = strokes("100000", width, scale);
+        assert_eq!((path, text), ((500.0, max), (500.0, max)), "{width} at {scale}");
+    }
+    // Beyond the range before it is scaled down, and within it as drawn.
+    let (path, text) = strokes("100000", "8000000", "0.1");
+    let drawn = 5e5..=1e6;
+    assert!(drawn.contains(&path.1) && drawn.contains(&text.1), "{path:?} {text:?}");
 }
 
 /// Align Stroke on live type: the text stays live (filled, without the stroke) and the aligned

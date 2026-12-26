@@ -9,7 +9,9 @@ use std::sync::Arc;
 use craft_cdr::model::{self as cd, Pixels, Raster};
 use kurbo::{Affine, Point};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_color::cms::Cms;
+use vectorcraft_doc::source_icc::cmyk_source;
+use vectorcraft_doc::{ImageObject, Node, NodeKind};
 
 use super::shapes::{Builder, affine, blend};
 use crate::Result;
@@ -17,11 +19,19 @@ use crate::cmd::fileio::load::{RasterImage, as_png, err, stored};
 
 /// The colors of a 1-bit bitmap's foreground and background pixels as 8-bit sRGB, `None` for
 /// clear pixels; both `None` for a bitmap of another color model.
-type MonoColors = [Option<[u8; 3]>; 2];
+pub(super) type MonoColors = [Option<[u8; 3]>; 2];
+
+/// An image of the document: its key, width and height.
+pub(super) type StoredImage = (String, u32, u32);
 
 /// Bitmaps already stored, by the address of their pixels and the colors of their 1-bit pixels:
-/// the pixels kept alive, and the image's key and size, or `None` when it could not be stored.
-pub(super) type Stored = HashMap<(usize, MonoColors), (Arc<Raster>, Option<(String, u32, u32)>)>;
+/// the pixels kept alive, and the stored image, or `None` when it could not be stored.
+pub(super) type Stored = HashMap<(usize, MonoColors), (Arc<Raster>, Option<StoredImage>)>;
+
+/// The most pixels of 1-bit bitmaps stored again in other colors, all bitmaps together: seven more
+/// copies of an A4 page at 1,200 dpi. The reader limits the pixels of all bitmaps, but not how many
+/// colors a drawing shows one of them in. The value is VectorCraft's own.
+pub(super) const MAX_RECOLORED_PIXELS: u64 = 1 << 30;
 
 impl Builder {
     /// Bitmap `img` placed by `to_doc`, as an image of the document; `None` when it shows no
@@ -37,53 +47,75 @@ impl Builder {
             self.bitmaps_left_out += 1;
             return None;
         }
-        let colors: MonoColors = match (&r.pixels, &img.mono) {
-            (Pixels::Mono(_), Some(m)) => [m.foreground.as_ref().map(rgb8), m.background.as_ref().map(rgb8)],
-            // A 1-bit bitmap without colors shows black on white, as one with no fill or outline does.
-            (Pixels::Mono(_), None) => [Some([0; 3]), Some([255; 3])],
-            _ => [None, None],
-        };
-        if matches!(r.pixels, Pixels::Mono(_)) && colors == [None, None] {
-            return None;
-        }
-        let key = (Arc::as_ptr(r) as usize, colors);
-        let found = match self.bitmaps.get(&key) {
-            Some((_, found)) => found.clone(),
-            None => {
-                let found = match raster(r, colors) {
-                    Ok(RasterImage { key, blob, width, height, .. }) => {
-                        self.doc.images.insert(key.clone(), blob);
-                        Some((key, width, height))
-                    }
-                    Err(_) => None,
-                };
-                self.bitmaps.insert(key, (Arc::clone(r), found.clone()));
-                found
-            }
-        };
-        let Some((key, width, height)) = found else {
+        let colors = mono_colors(r, img.mono.as_ref())?;
+        let Some(stored) = self.stored_bitmap(r, colors) else {
             self.bitmaps_left_out += 1;
             return None;
         };
-        let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };
-        let mut n = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        let mut n = Node::new(self.doc.alloc_id(), image_kind(stored, xf));
         n.opacity = if img.opacity.is_finite() { img.opacity.clamp(0.0, 1.0) } else { 1.0 };
         n.blend = blend(img.blend);
         Some(Arc::new(n))
     }
+
+    /// The document image of bitmap `r` with its 1-bit pixels in `colors`, stored the first time:
+    /// its key and size. `None` when it can't be stored, or when a 1-bit bitmap already stored in
+    /// other colors would pass what [`MAX_RECOLORED_PIXELS`] still allows.
+    pub(super) fn stored_bitmap(&mut self, r: &Arc<Raster>, colors: MonoColors) -> Option<StoredImage> {
+        let at = Arc::as_ptr(r) as usize;
+        if let Some((_, found)) = self.bitmaps.get(&(at, colors)) {
+            return found.clone();
+        }
+        let again = !self.bitmaps_seen.insert(at);
+        if again {
+            self.recolored_left = self.recolored_left.checked_sub(u64::from(r.width) * u64::from(r.height))?;
+        }
+        let found = raster(r, colors).ok().map(|RasterImage { key, blob, width, height, .. }| {
+            self.doc.images.insert(key.clone(), blob);
+            (key, width, height)
+        });
+        self.bitmaps.insert((at, colors), (Arc::clone(r), found.clone()));
+        found
+    }
+}
+
+/// Whether bitmap `r` shows any pixels: a 1-bit bitmap that `mono` gives no color shows none.
+pub(super) fn shows_pixels(r: &Raster, mono: Option<&cd::Mono>) -> bool {
+    !matches!((&r.pixels, mono), (Pixels::Mono(_), Some(cd::Mono { foreground: None, background: None })))
+}
+
+/// The colors of the pixels of 1-bit bitmap `r` that `mono` gives; both `None` for a bitmap of
+/// another color model. `None` when a 1-bit bitmap shows no pixels.
+pub(super) fn mono_colors(r: &Raster, mono: Option<&cd::Mono>) -> Option<MonoColors> {
+    shows_pixels(r, mono).then(|| match (&r.pixels, mono) {
+        (Pixels::Mono(_), Some(m)) => [m.foreground.as_ref().map(rgb8), m.background.as_ref().map(rgb8)],
+        // A 1-bit bitmap without colors shows black on white, as one with no fill or outline does.
+        (Pixels::Mono(_), None) => [Some([0; 3]), Some([255; 3])],
+        _ => [None, None],
+    })
+}
+
+/// Stored image `stored` placed by `xf`, from pixel space.
+pub(super) fn image_kind((key, width, height): StoredImage, xf: Affine) -> NodeKind {
+    NodeKind::Image(Box::new(ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None }))
 }
 
 /// Color `c` of a 1-bit bitmap's pixels as 8-bit sRGB, converted as a fill of that color is shown.
 fn rgb8(c: &cd::Color) -> [u8; 3] {
     let color = match c {
         cd::Color::Rgb([r, g, b]) => Color::rgb(*r, *g, *b),
-        cd::Color::Cmyk([c, m, y, k]) => Color::cmyk(*c, *m, *y, *k),
+        cd::Color::Cmyk(inks) => return inks_rgb8(&cmyk_source(None), *inks),
         cd::Color::Gray(k) => Color::Gray { k: *k },
-        cd::Color::Registration => Color::cmyk(1.0, 1.0, 1.0, 1.0),
+        cd::Color::Registration => return inks_rgb8(&cmyk_source(None), [1.0; 4]),
         cd::Color::Spot { tint, look, .. } => look.map_or(Color::BLACK, |[r, g, b]| Color::rgb(r, g, b)).tinted(tint.clamp(0.0, 1.0)),
     };
     let [r, g, b, _] = color.to_rgba8(1.0);
     [r, g, b]
+}
+
+/// Ink amounts from 0 to 1 as 8-bit sRGB in the color settings `cms`.
+fn inks_rgb8(cms: &Cms, inks: [f32; 4]) -> [u8; 3] {
+    cms.cmyk_to_srgb(inks, false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 /// Pixels `r` stored for embedding, 1-bit pixels in `colors`. Fails when the pixels as RGBA would
@@ -128,19 +160,14 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
         Pixels::Cmyk(px) => {
             samples(4, px.len())?;
             // Opaque inks are kept as they are; with transparency, or past the size kept as
-            // inks, the pixels become sRGB in the active color settings.
+            // inks, the pixels become sRGB in the active color settings, which are noted.
             if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
                 let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
-                let tiff = ImageBlob::cmyk_tiff(&inks).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
+                let tiff = inks.into_cmyk_tiff(None, None).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
                 return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
             }
-            let cms = vectorcraft_color::cms::active();
-            let rgb: Vec<[u8; 3]> = px
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| cms.cmyk_to_srgb(c.map(|v| f32::from(v) / 255.0), false).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
-                .collect();
+            let cms = cmyk_source(None);
+            let rgb: Vec<[u8; 3]> = px.as_chunks::<4>().0.iter().map(|c| inks_rgb8(&cms, c.map(|v| f32::from(v) / 255.0))).collect();
             rgb_png(w, h, &rgb, alpha)
         }
         Pixels::Mono(bits) => {

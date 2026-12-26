@@ -137,19 +137,19 @@ fn create_new_set_names_a_set_that_recordings_go_into() {
     crate::dialogs::action_set_options::open_new(&mut app);
     set_dialog::<SetOptionsDialog>(&mut app, "name", json!("Print"));
     confirm_dialog::<SetOptionsDialog>(&mut app).unwrap();
-    assert_eq!((set_names(&app), counts(&app)), (vec!["Default Actions".to_string(), "Print".into()], vec![6, 0]));
+    assert_eq!((set_names(&app), counts(&app)), (vec!["Default Actions".to_string(), "Print".into()], vec![7, 0]));
     assert_eq!(current_set(&app).as_deref(), Some("Print"), "the new set is current");
     let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
     app.run(START_RECORDING, json!({})).unwrap();
     app.run("shape.rectangle", rect.clone()).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
-    assert_eq!(counts(&app), [6, 1], "recorded into the new set");
+    assert_eq!(counts(&app), [7, 1], "recorded into the new set");
     assert_eq!(action_names(&app, 1), ["Action 1"], "numbered within its set");
     select_set(&mut app, "Default Actions");
     app.run(START_RECORDING, json!({})).unwrap();
     app.run("shape.rectangle", rect).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
-    assert_eq!(counts(&app), [7, 1], "recorded into the set made current");
+    assert_eq!(counts(&app), [8, 1], "recorded into the set made current");
     let saved = serde_json::to_value(&app.ui).unwrap();
     let mut restored = new_app();
     restored.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap();
@@ -158,7 +158,7 @@ fn create_new_set_names_a_set_that_recordings_go_into() {
 }
 
 /// `ui.action.rename` renames the action at its set and action indexes and refuses a missing
-/// index or a name with nothing but spaces, renaming nothing.
+/// index, a name with nothing but spaces or the name of an action in any set, renaming nothing.
 #[test]
 fn rename_action_renames_one_action_and_refuses_bad_params() {
     let mut app = app_with_sets();
@@ -175,7 +175,15 @@ fn rename_action_renames_one_action_and_refuses_bad_params() {
     }
     assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0, "name": "   "})).unwrap_err(), "name is empty");
     assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0})).unwrap_err(), "name is empty");
+    let other_set = action_names(&app, 0).remove(0);
+    for name in ["Nudge Again", " Nudge Again ", &other_set] {
+        for command in [RENAME_ACTION, ACTION_OPTIONS] {
+            let error = app.run(command, json!({"set": 1, "action": 0, "name": name})).unwrap_err();
+            assert_eq!(error, "an action with this name already exists", "{command} {name}");
+        }
+    }
     assert_eq!(action_names(&app, 1), ["Push", "Nudge Again"], "a refused rename renames nothing");
+    assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0, "name": "Push"})).unwrap(), json!({"name": "Push"}), "its own name");
 }
 
 /// OK in Action Options or Set Options whose `set` or `action` field `ui.dialog.set` changed to
@@ -429,7 +437,9 @@ fn reset_append_adds_the_built_in_set_with_a_free_number_and_keeps_the_rest() {
     assert_eq!(current_set(&app), None);
     assert_eq!(app.run(RESET, json!({"mode": "append"})).unwrap(), json!({"changed": true, "mode": "append", "set": 3}));
     assert_eq!(set_names(&app), ["Default Actions", "Mine", "Default Actions 3", "Default Actions 2"]);
-    assert_eq!(counts(&app), [5, 2, 0, 6], "the sets there were stay as they were, the built-in actions are added");
+    assert_eq!(counts(&app), [6, 2, 0, 7], "the sets there were stay as they were, the built-in actions are added");
+    let names: Vec<&str> = app.ui.actions.actions().iter().map(|action| action.name.as_str()).collect();
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len(), "every action has a name of its own: {names:?}");
     assert_eq!(current_set(&app), None, "still no current set");
     select_set(&mut app, "Mine");
     crate::dialogs::action_batch::open(&mut app, 1, 0).unwrap();
@@ -633,7 +643,7 @@ fn new_action_asks_for_a_name_and_set_and_records_into_the_new_action() {
     );
     assert_eq!(fields, (Some("Mine".to_string()), json!("Action 3"), json!(0), json!("")), "the current set, a free name, no key or color");
     cancel_dialog::<NewActionDialog>(&mut app);
-    assert_eq!(counts(&app), [6, 2, 0], "Cancel adds nothing");
+    assert_eq!(counts(&app), [7, 2, 0], "Cancel adds nothing");
     assert_eq!(recording_set(&app), None, "and records nothing");
     crate::dialogs::action_new::open(&mut app).unwrap();
     set_dialog::<NewActionDialog>(&mut app, "set", json!(2));
@@ -647,7 +657,7 @@ fn new_action_asks_for_a_name_and_set_and_records_into_the_new_action() {
     app.run(STOP_RECORDING, json!({})).unwrap();
     let commands: Vec<String> = steps(&app, 2, 0).into_iter().map(|(c, _)| c).collect();
     assert_eq!(commands, ["shape.rectangle"], "the recorded steps, in the new action");
-    assert_eq!(counts(&app), [6, 2, 1], "Stop adds no other action");
+    assert_eq!(counts(&app), [7, 2, 1], "Stop adds no other action");
     app.run(NEW_ACTION, json!({"set": 2, "name": "Empty"})).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
     assert_eq!(action_names(&app, 2), ["Box", "Empty"]);
@@ -678,7 +688,7 @@ fn new_action_refuses_bad_params_and_adds_nothing() {
             assert_eq!(app.run(NEW_ACTION, json!({"set": 1, "name": "A", "key": key, "cmd": cmd})).unwrap_err(), want);
         }
     }
-    assert_eq!(counts(&app), [6, 2, 0], "nothing added");
+    assert_eq!(counts(&app), [7, 2, 0], "nothing added");
     assert_eq!(recording_set(&app), None, "nothing recording");
     // The dialog follows its set down, and closes with it.
     crate::dialogs::action_new::open(&mut app).unwrap();
@@ -697,7 +707,7 @@ fn new_action_refuses_bad_params_and_adds_nothing() {
     assert_eq!(app.run(NEW_ACTION, json!({"set": 0, "name": "B"})).unwrap_err(), "an action is already recording");
     assert_eq!(crate::dialogs::action_new::open(&mut app).unwrap_err(), "an action is already recording");
     assert!(!crate::dialogs::action_new::can_open(&app));
-    assert_eq!(counts(&app), [7], "one action added");
+    assert_eq!(counts(&app), [8], "one action added");
     app.run(STOP_RECORDING, json!({})).unwrap();
     app.ui.actions.clear_all();
     assert_eq!(crate::dialogs::action_new::open(&mut app).unwrap_err(), "no such action set");
@@ -896,6 +906,63 @@ fn collect_for_export_menu_items_insert_engine_steps() {
         assert_eq!(crate::panels::asset_export::selected(&app).len(), if multiple { ids.len() } else { 1 });
         assert_eq!(undo_steps(&app), undo + 1, "collecting the same art adds no undo step");
     }
+}
+
+/// An inserted Ungroup step holds `includeClipGroups` as Ungroup Keeps Clipping Masks sets it at insertion, and
+/// plays that way whatever the preference is at playback.
+#[test]
+fn an_inserted_ungroup_step_holds_the_ungroup_keeps_clipping_masks_setting() {
+    for on in [false, true] {
+        let (mut app, _, ids) = app_with_two_rectangles();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.ungroup"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.ungroup".to_string(), json!({"includeClipGroups": !on}))]);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": !on})).unwrap();
+        let clip = app.run("object.clippingMask.make", json!({"ids": ids})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [clip]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let kept = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(clip)).is_some();
+        assert_eq!(kept, on, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
+/// An inserted Object › Repeat › Release step holds `selectShapesOnly` as Select Only the Shapes When Releasing a
+/// Repeater sets it at insertion, and selects that way whatever the preference is at playback.
+#[test]
+fn an_inserted_repeat_release_step_holds_the_select_only_the_shapes_setting() {
+    for on in [false, true] {
+        let (mut app, _) = app_with_three_moves();
+        let shape = app.session.active().unwrap().selection.objects[0].0;
+        let boundary = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "repeaterReleaseSelectsShapes", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.repeat.release"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.repeat.release".to_string(), json!({"selectShapesOnly": on}))]);
+        app.run("prefs.set", json!({"key": "repeaterReleaseSelectsShapes", "value": !on})).unwrap();
+        let repeater = app.run("object.repeater.make", json!({"ids": [shape, boundary], "boundary": boundary})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let selected: BTreeSet<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let want = if on { BTreeSet::from([shape]) } else { BTreeSet::from([shape, boundary]) };
+        assert_eq!(selected, want, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
+/// An inserted Convert to Artboards step holds `offset` as Convert to Artboards Offset sets it at insertion, and plays
+/// with it whatever the preference is at playback.
+#[test]
+fn an_inserted_convert_to_artboards_step_holds_the_offset_setting() {
+    let (mut app, _, _) = app_with_two_rectangles();
+    clear_steps(&mut app, 0, 0);
+    app.run("prefs.set", json!({"key": "convertToArtboardsOffset", "value": 9})).unwrap();
+    app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "artboard.convertToArtboards"})).unwrap();
+    assert_eq!(steps(&app, 0, 0), [("artboard.convertToArtboards".to_string(), json!({"offset": 9.0}))]);
+    app.run("prefs.set", json!({"key": "convertToArtboardsOffset", "value": 0})).unwrap();
+    app.run("shape.rectangle", json!({"x": 900, "y": 0, "width": 200, "height": 100})).unwrap();
+    play(&mut app, 0, 0).unwrap();
+    let board = app.session.active().unwrap().doc.artboards.last().unwrap().rect;
+    assert_eq!((board.width(), board.height()), (218.0, 118.0));
 }
 
 /// Batch… refuses an action with an included View menu step, which acts on a document window,

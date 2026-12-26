@@ -46,6 +46,21 @@ impl Drop for Folder {
     }
 }
 
+/// Give the file at `path` an old modification time, which a link to it keeps. A link read within
+/// 2 s of its file's time keeps none, so two documents that read a new file one after the other can
+/// differ in it.
+pub(crate) fn settle(path: impl AsRef<std::path::Path>) {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
+/// The modification time each link of `doc` keeps.
+pub(crate) fn link_times(doc: &vectorcraft_doc::Document) -> Vec<Option<u64>> {
+    let mut times = vec![];
+    doc.clone().update_links(|link| times.push(link.modified));
+    times
+}
+
 #[test]
 fn a_folder_is_removed_when_its_test_ends() {
     let folder = Folder::new("ui-folder-ends");

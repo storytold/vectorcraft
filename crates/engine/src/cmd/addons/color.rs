@@ -15,8 +15,6 @@ mod nearest;
 mod print_fixes;
 mod random_fill;
 pub mod screen_marks;
-#[cfg(test)]
-mod tests;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind};
@@ -56,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Ink Fixes",
             ["Object", "Plug-ins", "Color Effects"],
             None,
-            "{scope?: \"selection\" (the selection, or `ids`; by default, the document while nothing is selected) | \"document\" (every layer), inkLimit?: total ink % 1..400 (0 or left out: off), excludePureBlack?: true (black-only and grey colours keep their ink), removeWhiteOverprint?: false (white fills and strokes, and colorized images with a white color, stop overprinting; a white linked to a spot swatch at a tint above 0% is an ink and keeps it), overprintBlack?: black % 1..100 (black-only and grey fills and strokes this dark or darker overprint, as edit.colors.overprintBlack; 0 or left out: off), textOnly?: false (Overprint Black on type only), fill?: true, stroke?: true, ids?: [id…]} prepare a CMYK document's inks for print as one undo step: CMYK colours (solid, gradient stops, gradient meshes) with more total ink than inkLimit are scaled down to it (colours of spot swatches and Registration stay), white overprint is removed and black overprint set. Refused in RGB documents (File › Document Color Mode › CMYK Color first). On a path directly in a graph series, the graph also stores a paint the ink limit changes on the topmost visible fill or stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, inkLimited: paints and meshes scaled, whiteOverprintRemoved: objects, blackOverprinted: objects}",
+            "{scope?: \"selection\" (the selection, or `ids`; by default, the document while nothing is selected) | \"document\" (every layer), inkLimit?: total ink % 1..400 (0 or left out: off), excludePureBlack?: true (black-only and grey colours keep their ink), removeWhiteOverprint?: false (white fills and strokes, and colorized images with a white color, stop overprinting; a white linked to a spot swatch at a tint above 0% is an ink and keeps it), overprintBlack?: black % 1..100 (black-only and grey fills and strokes this dark or darker overprint, as edit.colors.overprintBlack; 0 or left out: off), textOnly?: false (Overprint Black on type only), fill?: true, stroke?: true, ids?: [id…]} prepare a CMYK document's inks for print as one undo step: CMYK colours (solid, gradient stops, gradient meshes) with more total ink than inkLimit are scaled down to it (colours of spot swatches and Registration stay), white overprint is removed and black overprint set. Refused in RGB documents (File › Document Color Mode › CMYK Color first). On a path directly in a graph series, the graph also stores a paint or overprint this changes on the topmost visible fill or stroke, and on a graph label the new paint and overprint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, inkLimited: paints and meshes scaled, whiteOverprintRemoved: objects, blackOverprinted: objects}",
             has_doc,
             print_fixes::run
         ),
@@ -161,7 +159,7 @@ fn is_of_kind(d: &Document, n: &Node, kind: &str) -> bool {
 
 /// Are the encoded image `bytes` grayscale or 1-bit? Reads only the header.
 fn is_gray(bytes: &[u8]) -> bool {
-    craft_image_codecs::decode(bytes)
+    vectorcraft_doc::decode::decode_stored(bytes, &Default::default())
         .is_ok_and(|img| matches!(img.layout(), craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA))
 }
 
@@ -281,14 +279,10 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
     // The defaults for new art change the same way, as Swap Fill and Stroke changes them.
     let from = if to_stroke { s.paint.fill.clone() } else { s.paint.stroke.clone() };
     if !(skip_none && from.is_none()) {
-        if to_stroke {
-            if s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
-                s.paint.stroke_width = 1.0;
-            }
-            s.paint.stroke = from;
-        } else {
-            s.paint.fill = from;
+        if to_stroke && s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
+            s.paint.stroke_width = 1.0;
         }
+        s.paint.choose(!to_stroke, from);
     }
     Ok(json!({"objects": objects}))
 }

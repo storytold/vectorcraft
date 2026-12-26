@@ -304,6 +304,8 @@ pub struct BracketDrag {
     brackets: Brackets,
     which: Bracket,
     start: Point,
+    /// How far the bracket stands from where the press found it ([`Self::on_resized`]): the drag keeps that offset.
+    offset: Vec2,
     /// Where the press was along the path (a fraction of its length).
     grab: f64,
     began: bool,
@@ -334,7 +336,17 @@ impl BracketDrag {
         }
         let (brackets, which, _) = bracket_at(cx, ev.pos)?;
         let grab = brackets.fraction_at(ev.pos)?;
-        Some(Self { brackets, which, start: ev.pos, grab, began: false, fit: None, angle: None })
+        Some(Self { brackets, which, start: ev.pos, offset: Vec2::ZERO, grab, began: false, fit: None, angle: None })
+    }
+
+    /// The drag of the same bracket on the path as it is `now`, for a press that also resized it
+    /// ([`crate::Tool::press_shown`]).
+    pub fn on_resized(self, now: &ToolContext) -> Self {
+        let Some(brackets) = Brackets::of_node(now, self.brackets.id) else { return self };
+        let stands = |b: &Brackets| b.frame(b.at(self.which)).0;
+        let offset = stands(&brackets) - stands(&self.brackets);
+        let grab = brackets.fraction_at(self.start + offset).unwrap_or(self.grab);
+        Self { brackets, offset, grab, ..self }
     }
 
     pub fn drag(&mut self, cx: &ToolContext, p: Point, cmd: bool) -> Vec<Action> {
@@ -346,20 +358,11 @@ impl BracketDrag {
             self.began = true;
             out.push(Action::Begin("Move Type on a Path".into()));
         }
+        let p = p + self.offset;
         let Some(u) = self.brackets.fraction_at(p) else { return out };
         let placed = self.snapped(cx, p, u);
         out.push(Action::Preview("type.pathOptions".into(), self.params(cx, p, u, placed, cmd)));
         out
-    }
-
-    /// The circle or ellipse the path draws, with its ticks on the path, while Angle Ticks for Type
-    /// on a Path is on, measured the first time it is asked for.
-    fn fit(&mut self, cx: &ToolContext) -> Option<&Fit> {
-        if !cx.type_path_angle_ticks {
-            return None;
-        }
-        let brackets = &self.brackets;
-        self.fit.get_or_insert_with(|| brackets.fit()).as_ref()
     }
 
     /// The pointer's fraction `u` along the path, moved so that the dragged bracket lands on the
@@ -368,12 +371,13 @@ impl BracketDrag {
     /// brackets do not snap onto or past each other. Records the bracket's angle for the readout.
     fn snapped(&mut self, cx: &ToolContext, p: Point, u: f64) -> f64 {
         self.angle = None;
-        if !cx.smart_guides {
+        if !cx.smart_guides || !cx.type_path_angle_ticks {
             return u;
         }
-        let Some(fit) = self.fit(cx).cloned() else { return u };
-        let oval = fit.oval;
         let b = &self.brackets;
+        // Measure the circle or ellipse on the first request, then borrow its ticks for every drag.
+        let Some(fit) = self.fit.get_or_insert_with(|| b.fit()).as_ref() else { return u };
+        let oval = fit.oval;
         let (s, e) = b.span;
         // Where the bracket goes (a fraction past 1 or below 0 goes round the closed path).
         let moved = match self.which {
@@ -391,7 +395,7 @@ impl BracketDrag {
             Bracket::End => Some(s),
             _ => None,
         };
-        let others: Vec<f64> = other.map(angle).into_iter().collect();
+        let others = other.map(angle);
         // Whether fraction `f` lies within [`MIN_GAP`] of the path's length of the other bracket.
         let touches = |f: f64| {
             other.is_some_and(|o| {
@@ -408,7 +412,9 @@ impl BracketDrag {
             .into_iter()
             .filter_map(|deg| fit.tick(deg).map(|&(tick, f, q)| (tick, f, q.distance(at))))
             .min_by(|a, b| a.2.total_cmp(&b.2))
-            .filter(|&(tick, f, dist)| tol > 0.0 && dist <= tol && !reaches(here, tick, &others) && !reaches(here, angle(f), &others) && !touches(f));
+            .filter(|&(tick, f, dist)| {
+                tol > 0.0 && dist <= tol && !reaches(here, tick, others.as_slice()) && !reaches(here, angle(f), others.as_slice()) && !touches(f)
+            });
         let Some((tick, f, _)) = snap else {
             self.angle = Some((here, p));
             return u;
@@ -433,7 +439,7 @@ impl BracketDrag {
         // outside the ellipse fitted to it.
         let mut out = fit.oval.ticks_outside(cx, |deg| fit.tick(deg).map_or_else(|| fit.oval.point_at(deg), |t| t.2));
         if let Some((angle, at)) = self.angle.filter(|_| cx.measurement_labels) {
-            out.push(Overlay::Measure { p: at, text: format!("{angle:.1}°") });
+            out.push(Overlay::Measure { p: at - self.offset, text: format!("{angle:.1}°") });
         }
         out
     }

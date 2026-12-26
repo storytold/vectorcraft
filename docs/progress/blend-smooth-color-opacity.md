@@ -1,0 +1,1 @@
+Smooth Color counts a change of object, fill or stroke opacity like a color change, so a color fading to the same color at 0% opacity gets as many steps as a full color change. The steps' top fill fades its opacity when the keys' appearance stacks differ, as it does when they match (#13084).

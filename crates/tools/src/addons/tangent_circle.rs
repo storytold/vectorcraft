@@ -441,7 +441,8 @@ pub fn radius_circle(p: &Value, radius: f64) -> Option<Value> {
     if p.get("radius").and_then(Value::as_f64) == Some(radius) {
         let points = p.get("points")?;
         let [a, b, c] = points.as_array()?.as_slice() else { return None };
-        return [a, b, c].into_iter().all(|q| point_of(q).is_some()).then(|| json!({ "points": points }));
+        // The canvas may have become smaller since the click.
+        return crate::circle::circle_of(&[point_of(a)?, point_of(b)?, point_of(c)?]).map(|_| json!({ "points": points }));
     }
     let first = curve_of(p.get("first")?)?;
     // The second segment and at most one on either side of it.
@@ -1509,6 +1510,7 @@ mod tests {
         let l = pick_at(&cx, Point::new(300.0, 350.0), cx.pick_tol()).map(|p| p.id.0);
         let anchors: Vec<(u64, u64, u64, Point)> = steps[..2].iter().map(|(_, p)| inserted(&cx, p)).collect();
         let want = [(1, Point::new(300.0, 310.0)), (0, Point::new(290.0, 300.0))];
+        // test-lint: allow all-unguarded anchors holds the 2 anchors of the first 2 steps
         assert!(anchors.iter().zip(want).all(|(a, (seg, at))| Some(a.0) == l && a.1 == 0 && a.2 == seg && a.3.distance(at) < 1e-6), "{anchors:?}");
         assert_eq!((steps[2].0.as_str(), steps[3].0.as_str()), ("select.set", CIRCLE));
         // A circle touching both lines at their right ends: no anchor is added on top of an anchor,

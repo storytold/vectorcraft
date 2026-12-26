@@ -1,6 +1,7 @@
 use super::*;
 use crate::testutil::*;
 use crate::{Mods, PointerKind, ToolKey};
+use craft_geom::{Rect, shapes};
 use vectorcraft_doc::{Appearance, Node};
 
 /// A live 100 × 100 rectangle at (100, 100) with corner radius `r`.
@@ -66,13 +67,21 @@ fn widgets_sit_inside_each_corner() {
     assert!(CornerWidgets::of(&d, &Selection::default(), 1.0, true).is_none());
 }
 
-/// A sheared rectangle hides its widgets when either the mean scale leaves too little room for the inset or a
-/// transformed side is too short on screen. With enough room, all four widgets are at least one hit reach apart.
+/// A sheared rectangle's corners are measured on its outline in the document (#12608), so its widgets are those
+/// of a path with that outline: hidden while a side is too short on screen. With enough room, all four widgets
+/// are at least one hit reach apart.
 #[test]
 fn a_sheared_rectangles_corner_widgets_hide_until_there_is_room_for_the_inset() {
-    let (d, id) = live_rect(0.0, Affine::new([1.0, 0.0, 1.0, 0.1, 0.0, 0.0]));
+    let shear = Affine::new([1.0, 0.0, 1.0, 0.1, 0.0, 0.0]);
+    let (d, id) = live_rect(0.0, shear);
     let s = selected(id);
-    assert!(CornerWidgets::of(&d, &s, 0.35, true).is_none());
+    assert!(CornerWidgets::of(&d, &s, 0.25, true).is_none());
+    let outline = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).transformed(shear);
+    let (p, path_id) = doc_with(outline.clone(), Some(LiveShape::Path { base: outline, radii: vec![], kinds: vec![], radii_relative: false }));
+    for zoom in [0.35, 2.0] {
+        let shown = |d: &Document, id| CornerWidgets::of(d, &selected(id), zoom, true).map(|w| pts(&w));
+        assert_eq!(shown(&d, id), shown(&p, path_id), "at zoom {zoom}");
+    }
 
     let zoom = 2.0;
     let points = pts(&CornerWidgets::of(&d, &s, zoom, true).unwrap());
@@ -85,7 +94,7 @@ fn a_sheared_rectangles_corner_widgets_hide_until_there_is_room_for_the_inset() 
     }
 
     let (d, id) = live_rect(0.0, Affine::new([1.0, 0.0, 0.1, 0.1, 0.0, 0.0]));
-    assert!(CornerWidgets::of(&d, &selected(id), 1.0, true).is_none(), "a transformed side is too short despite passing the mean-scale check");
+    assert!(CornerWidgets::of(&d, &selected(id), 1.0, true).is_none(), "a side of the sheared outline is too short");
 }
 
 #[test]
@@ -94,6 +103,21 @@ fn corner_widgets_hide_when_the_transform_determinant_overflows() {
     let xf = Affine::new([1e200, 0.0, 1e110, 1e110, 0.0, 0.0]);
     let (d, id) = live_rect(0.0, xf);
     assert!(CornerWidgets::of(&d, &selected(id), 1.0, true).is_none());
+}
+
+#[test]
+fn selection_corner_widgets_remain_after_rounding_a_sheared_rectangle() {
+    let shear = Affine::translate((100.0, 100.0)) * Affine::new([2.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+    let (mut d, id) = live_rect(0.0, shear);
+    let s = selected(id);
+    let before = CornerWidgets::of(&d, &s, 1.0, false).unwrap();
+    assert_eq!(before.corners().len(), 4);
+    let NodeKind::Path { path, live, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("not a path") };
+    vectorcraft_doc::corners::set_corners(path, live, &[0, 1, 2, 3].into_iter().collect(), Some(15.0), None);
+    assert!(matches!(live.as_deref(), Some(LiveShape::Rectangle { .. })));
+    let after = CornerWidgets::of(&d, &s, 1.0, false).unwrap();
+    assert_eq!(after.corners(), before.corners());
+    assert_eq!(pts(&after).len(), 4);
 }
 
 #[test]

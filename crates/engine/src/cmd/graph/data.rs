@@ -1,91 +1,9 @@
 use super::edit::{regenerate, spec_of, target};
 use super::series::{switch_xy, transpose};
 use super::{Document, EngineError, GraphKind, GraphSpec, NodeId, Result, Session, Value, bad, json, switch_or, text_param};
+pub(crate) use vectorcraft_doc::graph::parse_csv;
 
 // ---------- data ----------
-
-/// One CSV cell: its text, and whether it was in straight quotes (a quoted number is a label, not a value).
-struct Cell {
-    text: String,
-    quoted: bool,
-}
-
-impl Cell {
-    fn number(&self) -> Option<f64> {
-        if self.quoted { None } else { self.text.parse::<f64>().ok().filter(|v| v.is_finite()) }
-    }
-}
-
-/// Split `s` at each `sep` outside straight quotes (a `""` inside quotes toggles twice, so stays inside).
-fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
-    let mut parts = vec![];
-    let mut quoted = false;
-    let mut start = 0;
-    for (i, ch) in s.char_indices() {
-        if ch == '"' {
-            quoted = !quoted;
-        } else if ch == sep && !quoted {
-            parts.push(s.get(start..i).unwrap_or_default());
-            start = i + ch.len_utf8();
-        }
-    }
-    parts.push(s.get(start..).unwrap_or_default());
-    parts
-}
-
-/// One CSV cell: a cell wholly in quotes keeps its inner text (`""` = `"`), others are trimmed.
-fn cell(c: &str) -> Cell {
-    let c = c.trim();
-    match c.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
-        Some(inner) => Cell { text: inner.replace("\"\"", "\""), quoted: true },
-        None => Cell { text: c.trim_matches('"').to_string(), quoted: false },
-    }
-}
-
-pub(crate) fn parse_csv(csv: &str) -> (Vec<String>, Vec<String>, Vec<Vec<Option<f64>>>) {
-    let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
-    // Records end at line breaks outside quotes; a record is tab-separated if it has a tab outside quotes.
-    let rows: Vec<Vec<Cell>> = split_unquoted(csv, '\n')
-        .into_iter()
-        .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            // A lone `""` line is a single blank value (`to_csv` writes it so the row isn't dropped as empty).
-            if l.trim() == "\"\"" {
-                return vec![Cell { text: String::new(), quoted: false }];
-            }
-            let tabs = split_unquoted(l, '\t');
-            let parts = if tabs.len() > 1 { tabs } else { split_unquoted(l, ',') };
-            parts.into_iter().map(cell).collect()
-        })
-        .collect();
-    let Some(first) = rows.first() else { return (vec![], vec![], vec![]) };
-    // A label is quoted or doesn't read as a number; an empty unquoted cell is a blank value.
-    let label = |c: &Cell| c.quoted || (c.number().is_none() && !c.text.is_empty());
-    // A header row has an empty first cell or a label after it, or is a label followed only by empty cells (`Year,,`).
-    // All-empty series names mean no legend.
-    let empty = |c: &Cell| c.text.is_empty() && !c.quoted;
-    let header = first.first().is_some_and(empty)
-        || first.iter().skip(1).any(label)
-        || (first.len() > 1 && first.first().is_some_and(label) && first.iter().skip(1).all(empty));
-    let mut series: Vec<String> = if header { first.iter().skip(1).map(|c| c.text.clone()).collect() } else { vec![] };
-    if series.iter().all(String::is_empty) {
-        series.clear();
-    }
-    let data = rows.get(usize::from(header)..).unwrap_or_default();
-    // The first column holds the category labels if any row starts with one; then it does for every row, so a
-    // row with an empty label doesn't shift its values one place left.
-    let labelled = data.iter().any(|r| r.first().is_some_and(label));
-    let mut categories = vec![];
-    let mut values = vec![];
-    for r in data {
-        if labelled {
-            categories.push(r.first().map(|c| c.text.clone()).unwrap_or_default());
-        }
-        values.push(r.iter().skip(labelled as usize).map(Cell::number).collect());
-    }
-    (series, categories, values)
-}
 
 pub(super) fn to_csv(g: &GraphSpec) -> String {
     g.to_csv()

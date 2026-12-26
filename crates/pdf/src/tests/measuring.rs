@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use vectorcraft_doc::{Knockout, Node, NodeId};
+use vectorcraft_doc::{Knockout, Node, NodeId, OpacityMask};
 
 use super::*;
 
@@ -10,6 +10,53 @@ fn measures(d: &Document) -> usize {
     crate::export::MEASURES.with(|m| m.set(0));
     export(d, &PdfOptions { created: Some(0), ..PdfOptions::default() }).expect("export");
     crate::export::MEASURES.with(std::cell::Cell::get)
+}
+
+/// The opacity masks drawn while `d` is exported (on this thread).
+fn masks_drawn(d: &Document) -> usize {
+    crate::export::MASKS_DRAWN.with(|n| n.set(0));
+    export(d, &PdfOptions { created: Some(0), ..PdfOptions::default() }).expect("export");
+    crate::export::MASKS_DRAWN.with(std::cell::Cell::get)
+}
+
+/// A clip group whose clipping path `clip` has a mask, whose art is a clip group like it, and so
+/// on for `levels` clipping paths.
+fn nested_clip_masks(clip: &Node, levels: usize) -> Node {
+    let mut art = (*square(10.0)).clone();
+    for _ in 0..levels {
+        let masked = clip.clone().with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        art = Node::group(NodeId(0), vec![Arc::new(masked), square(12.0)]);
+        art.set_clips(true);
+    }
+    art
+}
+
+/// The fill and the stroke of a clipping path are drawn through one drawing of its mask, so masks
+/// nested through painted clipping paths are drawn once each, whatever opens a group around them.
+#[test]
+fn masks_nested_through_painted_clipping_paths_are_drawn_once_each() {
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::WHITE), 4.0);
+    let clip = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill_and_stroke);
+    let mut translucent = clip.clone();
+    translucent.opacity = 0.5;
+    translucent.blend = BlendMode::Multiply;
+    for (what, clip) in [("opaque", clip), ("translucent", translucent)] {
+        for levels in 1..=5 {
+            let mut d = doc(200.0, 200.0);
+            add(&mut d, nested_clip_masks(&clip, levels));
+            assert_eq!(masks_drawn(&d), levels, "{what}, {levels} levels");
+        }
+    }
+}
+
+/// Two objects with a mask each, neither of them a clipping path, draw their own masks.
+#[test]
+fn objects_that_are_not_parts_of_a_clipping_path_draw_their_own_masks() {
+    let mut d = doc(200.0, 200.0);
+    for x in [10.0, 40.0] {
+        add(&mut d, (*square(x)).clone().with_mask(Some(Box::new(OpacityMask::new((*square(x)).clone(), true)))));
+    }
+    assert_eq!(masks_drawn(&d), 2);
 }
 
 fn square(x: f64) -> Arc<Node> {

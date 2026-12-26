@@ -18,13 +18,23 @@ fn bilinear(buf: &[Px16], w: usize, h: usize, x: f64, y: f64) -> [f32; 4] {
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
     let (xi, yi) = (x0 as isize, y0 as isize);
+    // Inside the raster, load both adjacent pixels from each row at once.
+    let rows = if xi >= 0 && yi >= 0 && xi as usize + 1 < w && yi as usize + 1 < h {
+        let i = yi as usize * w + xi as usize;
+        buf.get(i..i + 2).zip(buf.get(i + w..i + w + 2))
+    } else {
+        None
+    };
     let at = |cx: isize, cy: isize| -> [f32; 4] {
         if cx < 0 || cy < 0 || cx as usize >= w || cy as usize >= h {
             return [0.0; 4];
         }
         buf.get(cy as usize * w + cx as usize).map_or([0.0; 4], |p| p.map(f32::from))
     };
-    let (a, b, c, d) = (at(xi, yi), at(xi + 1, yi), at(xi, yi + 1), at(xi + 1, yi + 1));
+    let (a, b, c, d) = match rows {
+        Some(([a, b], [c, d])) => (a.map(f32::from), b.map(f32::from), c.map(f32::from), d.map(f32::from)),
+        _ => (at(xi, yi), at(xi + 1, yi), at(xi, yi + 1), at(xi + 1, yi + 1)),
+    };
     let (wa, wb, wc, wd) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
     std::array::from_fn(|i| a[i] * wa + b[i] * wb + c[i] * wc + d[i] * wd)
 }
@@ -243,5 +253,20 @@ pub(super) fn smart_edges(px: &mut [[u8; 4]], w: usize, h: usize, radius: f64, t
         } else if !overlay {
             *p = [0, 0, 0, a];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilinear_samples_interior_edges_and_incomplete_rows() {
+        let pixels = [[4, 8, 12, 16], [20, 24, 28, 32], [36, 40, 44, 48], [52, 56, 60, 64]];
+        assert_eq!(bilinear(&pixels, 2, 2, 0.25, 0.5), [24.0, 28.0, 32.0, 36.0]);
+        assert_eq!(bilinear(&pixels, 2, 2, 1.5, 0.5), [18.0, 20.0, 22.0, 24.0]);
+        assert_eq!(bilinear(&pixels, 2, 2, -0.5, 0.0), [2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(bilinear(&pixels[..3], 2, 2, 0.5, 0.5), [15.0, 18.0, 21.0, 24.0]);
+        assert_eq!(bilinear(&pixels, 2, 2, 2.0, 0.0), [0.0; 4]);
     }
 }

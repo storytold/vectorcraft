@@ -237,11 +237,12 @@ if has appimage; then
   fi
   APPDIR="$WORK/VectorCraft.AppDir"
   cp -R "$STAGE" "$APPDIR"
+  # AppRun starts usr/bin/vectorcraft-cli for a leading --cli or a vectorcraft-cli symlink, and
+  # usr/bin/vectorcraft otherwise: the GUI, or in a Nightly the launcher every other format uses,
+  # which finds the GUI at usr/bin/vectorcraft-bin.
+  install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
-    # A script, not a symlink: the same launcher every other format uses, which finds the GUI at
-    # usr/bin/vectorcraft-bin inside this AppDir.
-    install -Dm755 "$HERE/nightly-launch.sh" "$APPDIR/AppRun"
     sed -e "s|^Icon=$APP_ID$|Icon=$APPIMAGE_ID|" \
         -e "s|^Name=VectorCraft$|Name=VectorCraft Nightly|" \
         -e '/^MimeType=/d' \
@@ -256,7 +257,6 @@ if has appimage; then
     cp "$NIGHTLY_ICON" "$APPDIR/$APPIMAGE_ID.png"
     ln -s "$APPIMAGE_ID.png" "$APPDIR/.DirIcon"
   else
-    ln -s usr/bin/vectorcraft "$APPDIR/AppRun"
     cp "$HERE/$APP_ID.desktop" "$APPDIR/$APP_ID.desktop"
     cp "$ROOT/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$APPDIR/$APP_ID.png"
     ln -s "$APP_ID.png" "$APPDIR/.DirIcon"
@@ -326,6 +326,15 @@ fi
 
 if [[ -z "${CROSS_TARGET:-}" ]]; then
   "$STAGE/usr/bin/vectorcraft-cli" --version
+  if has appimage; then
+    if ! appimage_cli_version="$("$APPDIR/AppRun" --cli --version)" ||
+      [[ "$appimage_cli_version" != "vectorcraft-cli "* ]]; then
+      printf '%s\n' "$appimage_cli_version" >&2
+      echo 'AppRun --cli --version failed to produce the vectorcraft-cli version line.' >&2
+      exit 2
+    fi
+    printf '%s\n' "$appimage_cli_version"
+  fi
 elif [[ -n "${EMULATOR:-}" ]]; then
   "$EMULATOR" "$STAGE/usr/bin/vectorcraft-cli" --version
 fi

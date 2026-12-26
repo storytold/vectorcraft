@@ -513,6 +513,12 @@ pub fn saved_revision() -> u64 {
     saved().revision
 }
 
+/// Moves [`saved_revision`] on this test's thread with the listing left as it was.
+#[cfg(test)]
+pub(crate) fn bump_revision() {
+    saved().revision += 1;
+}
+
 /// View › Proof Setup's saved setups, each by its file's name, loading it with Proof Colors on.
 pub fn saved_items() -> Vec<Node> {
     saved().setups.iter().map(|&(name, ref path)| crate::menus::named(name, LOAD, json!({ "path": path }))).collect()

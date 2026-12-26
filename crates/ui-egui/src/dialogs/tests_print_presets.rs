@@ -220,7 +220,11 @@ fn presets_files_import_and_export() {
     pump(&mut app);
     press(&mut app, ManagerAction::Export);
     // The save panel suggests the preset's name.
-    assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Mine.vcprintpresets"));
+    assert!(picker.requests().last().and_then(|r| r.file_name.as_deref()).is_some_and(|name| crate::io::has_dated_settings_filename(
+        name,
+        "Mine",
+        "vcprintpresets"
+    )));
     picker.answer_saved(&file, None);
     let ctx = app.ui_ctx.clone().expect("the test app has a window");
     crate::tests_picks::poll(&mut app, &ctx);
@@ -235,7 +239,11 @@ fn presets_files_import_and_export() {
     app.run("ui.printPresetsDialog", json!({"selected": DEFAULT_PRESET})).unwrap();
     pump(&mut app);
     press(&mut app, ManagerAction::Export);
-    assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Default.vcprintpresets"));
+    assert!(picker.requests().last().and_then(|r| r.file_name.as_deref()).is_some_and(|name| crate::io::has_dated_settings_filename(
+        name,
+        "Default",
+        "vcprintpresets"
+    )));
     picker.cancel();
     let _ = std::fs::remove_dir_all(dir);
 }

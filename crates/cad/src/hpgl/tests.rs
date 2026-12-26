@@ -273,6 +273,9 @@ fn line_types_become_dash_patterns() {
     // LA sets the caps, joins and miter limit.
     let s = stroke(&leaves(&plot("IN;SP1;LA1,4,2,4,3,9;PD0,0,100,0;").document)[0]);
     assert_eq!((s.cap, s.join, s.miter_limit), (LineCap::Round, LineJoin::Round, 9.0));
+    // A miter limit above the Stroke panel's largest is that one.
+    let s = stroke(&leaves(&plot("IN;SP1;LA3,32767;PD0,0,100,0;").document)[0]);
+    assert_eq!(s.miter_limit, 500.0);
 }
 
 #[test]

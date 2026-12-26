@@ -35,6 +35,33 @@ fn a_corner_widget_double_click_with_a_shape_tool_requests_the_transform_panel()
     assert_eq!(h.session.doc().unwrap().history.undo.len(), steps, "no undo step");
 }
 
+/// `draw_shape` hands `live` to the ellipse: with 6 anchors it is a plain path without it and a live
+/// ellipse with it, and a `live` that is not true or false draws nothing.
+#[test]
+fn draw_shape_keeps_an_ellipse_of_six_anchors_live_when_asked() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 300, "height": 300}})).unwrap();
+    let args = |live: Option<Value>| {
+        let mut a = json!({"shape": "ellipse", "x": 50, "y": 50, "width": 100, "height": 60, "anchors": 6});
+        if let Some(live) = live {
+            a["live"] = live;
+        }
+        a
+    };
+    let drawn = |h: &Headless| {
+        let st = h.session.doc().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().live_shape().cloned()
+    };
+    ok(&mut h, "draw_shape", args(None));
+    assert_eq!(drawn(&h), None);
+    ok(&mut h, "draw_shape", args(Some(json!(true))));
+    assert!(matches!(drawn(&h), Some(vectorcraft_doc::LiveShape::Ellipse { anchors: 6, .. })), "{:?}", drawn(&h));
+    let objects = |h: &Headless| h.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+    let before = objects(&h);
+    assert!(call_tool(&mut h, "draw_shape", &args(Some(json!("yes")))).is_error);
+    assert_eq!(objects(&h), before);
+}
+
 /// The selected live polygon's sides, radius and transform.
 fn polygon(h: &mut Headless) -> (u32, f64, craft_geom::Affine) {
     let st = h.session.doc().unwrap();

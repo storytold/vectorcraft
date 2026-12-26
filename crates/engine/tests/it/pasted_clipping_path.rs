@@ -222,7 +222,7 @@ fn theme_picker_keeps_art_across_an_open_masks_closing_edge() {
     })
     .unwrap();
     run(&mut s, "paint.setFill", json!({"ids": [art.0], "none": true}));
-    run(&mut s, "paint.setStroke", json!({"ids": [art.0], "color": "#ff0000", "width": 0.4}));
+    run(&mut s, "paint.setStroke", json!({"ids": [art.0], "color": "#ff0000"}));
     assert_eq!(pick(&mut s, [1.0, 1.0, 5.0, 5.0]), json!(["rgb 255 0 0"]), "the stroke reaches the fill across the implicit closing edge");
     s.edit("empty mask", |d, _| {
         *d.node_mut(mask).unwrap().path_data_mut().unwrap() = craft_geom::PathData::default();

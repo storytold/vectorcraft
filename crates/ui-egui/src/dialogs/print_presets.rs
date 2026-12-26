@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::printpresets::{DEFAULT_PRESET, PRESET_EXTS, PRESET_FORMAT, changes};
 
 use super::preset_manager::{self, Detail, ManagerAction, ManagerEvent, ManagerRow, Source};
-use super::print::{changed_lines, labelled, open_preset, section_of};
+use super::print::{changed_lines, labelled, open_preset, paper_unit, section_of};
 use crate::VectorcraftApp;
 
 /// The key of the Print Presets dialog.
@@ -53,7 +53,8 @@ fn detail(app: &VectorcraftApp, name: &str) -> Vec<Detail> {
     let mut changed = settings.map(|s| changes(s, &Default::default())).unwrap_or_default();
     changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()).0);
     labelled(&mut changed);
-    let lines = changed_lines(&changed);
+    // Lengths in the unit the Print dialog opens with.
+    let lines = changed_lines(&changed, paper_unit(app));
     if lines.is_empty() {
         out.push(Detail::Note(tl!("None.").to_string()));
     }

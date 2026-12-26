@@ -70,10 +70,16 @@ pub(super) fn label_of(color: LayerColor) -> Option<LabelColor> {
     LABEL_LAYER_COLORS.iter().find(|(_, n)| n == name).map(|(label, _)| *label)
 }
 
-/// The name painted for a row in `lang`: a generated `<Kind>` name is translated, anything else is
+/// The name painted for a row in `lang`: generated `<Kind>` and EPS page names are translated, otherwise it is
 /// user data (an unnamed text object shows its text, which can look like `<Path>`; only an empty
 /// one is called `<Text>`).
 pub(super) fn painted_name(n: &Node, name: &str, lang: crate::i18n::Lang) -> String {
+    if let Some(number) = n.extras().auto_layer_name
+        && let Some(stored) = n.name.as_deref()
+        && stored == format!("Layer {number}")
+    {
+        return crate::i18n::numbered_label(lang, stored).into_owned();
+    }
     let generated = n.name.is_none() && !matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.text.is_empty()));
     if generated && let Some(inner) = name.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
         return format!("<{}>", crate::i18n::tr(lang, inner));
@@ -585,6 +591,13 @@ impl LayerRows {
         info
     }
 
+    /// The highlighted rows, then the selected ruler guides, then the spines of the selected blends.
+    pub(super) fn chosen(&self) -> Vec<RowId> {
+        let nodes = self.highlighted.iter().copied().map(RowId::Node);
+        let guides = self.guides.iter().map(|i| RowId::Guide(*i));
+        nodes.chain(guides).chain(self.blends.iter().map(|id| RowId::Spine(*id))).collect()
+    }
+
     fn guide_info(&self, i: usize) -> LayerInfo {
         let g = self.ruler.get(i);
         let vertical = g.is_some_and(|g| g.vertical);
@@ -656,7 +669,7 @@ impl LayerTree for LayerRows {
         matches!(id, RowId::Node(id) if self.open.contains(*id))
     }
 
-    fn effects_open(&self, _: &RowId) -> bool {
+    fn sub_rows_open(&self, _: &RowId, _: SubRowGroup) -> bool {
         false
     }
 
@@ -705,16 +718,15 @@ impl LayerTree for LayerRows {
         }
     }
 
-    /// The highlighted rows, else the current layer's; the selected ruler guides; the spines of the
-    /// selected blends.
+    /// The highlighted rows; the selected ruler guides; the spines of the selected blends; with none
+    /// of them, the current layer's row, so Delete in the rows never takes the current layer in
+    /// place of a selected guide or blend (#10599).
     fn selection(&self) -> LayerSelection<RowId> {
-        let mut rows: Vec<RowId> = self.highlighted.iter().copied().map(RowId::Node).collect();
+        let mut rows = self.chosen();
         let current = self.current.map(RowId::Node);
         if rows.is_empty() {
             rows.extend(current);
         }
-        rows.extend(self.guides.iter().map(|i| RowId::Guide(*i)));
-        rows.extend(self.blends.iter().map(|id| RowId::Spine(*id)));
         LayerSelection::new(rows, current, LayerPart::Pixels)
     }
 

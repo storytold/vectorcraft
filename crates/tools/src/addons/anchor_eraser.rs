@@ -46,18 +46,20 @@ impl Default for AnchorEraserTool {
 impl AnchorEraserTool {
     /// `addon.pathtools.erase`'s params for the stroke so far.
     fn params(&self, cx: &ToolContext) -> Value {
-        let points: Vec<Value> = self
+        let points = self
             .points
             .iter()
             .map(|(p, f)| if self.pressure && *f < 1.0 { json!([p.x, p.y, (f64::from(*f) * 1000.0).round() / 1000.0]) } else { json!([p.x, p.y]) })
             .collect();
-        json!({
-            "points": points,
+        let mut params = json!({
+            "points": null,
             "diameter": cx.tol(self.size).clamp(0.1, SIZE_RANGE.1),
             "tolerance": self.tolerance,
             "ignoreTolerance": self.mods.alt,
             "plain": self.mods.cmd,
-        })
+        });
+        params["points"] = Value::Array(points);
+        params
     }
 }
 
@@ -72,6 +74,10 @@ impl Tool for AnchorEraserTool {
 
     fn wants_samples(&self) -> bool {
         true
+    }
+
+    fn reads_pen(&self) -> bool {
+        self.pressure
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -224,7 +230,9 @@ mod tests {
         let mut t = AnchorEraserTool::default();
         t.set_option("size", &json!(40));
         t.set_option("tolerance", &json!(500));
+        assert!(!t.reads_pen(), "without the pressure");
         t.set_option("pressure", &json!(true));
+        assert!(t.reads_pen());
         assert_eq!(t.options(), json!({"size": 40.0, "tolerance": 100.0, "pressure": true}));
         let mut down = ev(PointerKind::Down, 10.0, 10.0);
         down.pressure = 0.5;

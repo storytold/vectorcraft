@@ -5,6 +5,8 @@ use vectorcraft_text::FontDb;
 use super::{COMMAND, DEFAULT_TEXT, MAX_CHARS};
 use crate::Session;
 
+include!("../../../../tests/support/cmd/addons/typetools/font_sheet/tests.rs");
+
 /// The bundled families, available on every platform.
 const BUNDLED: [&str; 3] = ["Inter", "Source Serif 4", "JetBrains Mono"];
 
@@ -12,10 +14,6 @@ fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     s
-}
-
-fn steps(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
 }
 
 fn group(s: &Session, r: &Value) -> Node {
@@ -302,8 +300,8 @@ fn coverage_checks_the_capitals_all_caps_draws() {
     let e = entries(&group(&s, &r));
     assert!(e[0].1.runs[0].style.all_caps);
     assert_eq!(e[0].1.plain_text(), text, "the sample keeps its own case");
-    // Layout picks the font for the character as typed, so one the font lacks still falls back
-    // when the font has its capitals.
+    // Layout picks the font for the capitals drawn, so a font that has them draws a character it
+    // lacks as typed.
     let uncased = (0x80..0x3000u32)
         .filter_map(char::from_u32)
         .find(|&c| {
@@ -311,8 +309,16 @@ fn coverage_checks_the_capitals_all_caps_draws() {
             !face.covers(c) && up != c.to_string() && up.chars().all(|u| face.covers(u))
         })
         .unwrap_or_else(|| panic!("Inter has every character whose capitals it has"));
-    let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": uncased.to_string()})).unwrap();
-    assert_eq!(r["fallback"], json!(["Inter"]), "{uncased:?}: {r}");
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
+    let e = entries(&group(&s, &r));
+    let drawn = vectorcraft_text::layout(FontDb::global(), &e[0].1);
+    assert!(!drawn.glyphs.is_empty() && drawn.glyphs.iter().all(|g| g.font_id == face.id() && g.gid != 0), "{uncased:?}");
+    // Without All Caps the same sample falls back.
+    s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"all_caps": false}}))
+        .unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!(r["fallback"], json!(["Inter", "CF Sheet Caps"]), "{uncased:?}: {r}");
 }
 
 /// Small Caps in the normal character style draws lowercase letters as capitals too, so a font with
@@ -341,6 +347,13 @@ fn coverage_checks_the_capitals_small_caps_draws() {
     assert_eq!(e.len(), 2);
     assert!(e[0].1.runs[0].style.small_caps.is_some());
     assert_eq!(r["fallback"], families, "{lower:?}: {r}");
+    // A font that has the capitals draws a lowercase letter it lacks as typed.
+    let uncased = (0x80..0x3000u32)
+        .filter_map(char::from_u32)
+        .find(|&c| c.is_lowercase() && !face.covers(c) && c.to_uppercase().all(|u| u != c && face.covers(u)))
+        .unwrap_or_else(|| panic!("Inter has every lowercase letter whose capitals it has"));
+    let r = s.execute(COMMAND, &json!({"families": families, "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
 }
 
 #[test]
@@ -593,55 +606,6 @@ fn reused_font_sheet_ink_includes_decorations_and_handles_blank_runs() {
             }
         }
     }
-}
-
-#[test]
-fn an_artboard_deletion_guard_checks_the_document_and_artboard_ids() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"artboards": 3})).unwrap();
-    let state = s.doc().unwrap();
-    let document = (state.uid, state.reverts);
-    let artboard = state.doc.artboards[1].id;
-    s.artboard_deletion_guard = Some(crate::ArtboardDeletionGuard { document, artboard, message: "The artboard is in use.".into() });
-    s.execute("artboard.delete", &json!({"index": 0})).unwrap();
-    let before = (s.doc().unwrap().doc.clone(), steps(&s));
-    for params in [json!({"index": 0}), json!({"indices": [1, 0]})] {
-        let error = s.execute("artboard.delete", &params).unwrap_err();
-        assert_eq!(error.to_string(), "The artboard is in use.");
-        assert_eq!(s.doc().unwrap().doc, before.0);
-        assert_eq!(steps(&s), before.1);
-    }
-    s.execute("file.new", &json!({"artboards": 2})).unwrap();
-    s.execute("artboard.delete", &json!({"index": 1})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "another document is not protected");
-    s.execute("document.activate", &json!({"index": 0})).unwrap();
-    s.doc_mut().unwrap().reverts += 1;
-    s.execute("artboard.delete", &json!({"index": 0})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "a reverted drawing is not protected");
-}
-
-/// Cut Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards keep the guarded artboard too.
-#[test]
-fn an_artboard_deletion_guard_covers_every_command_that_deletes_artboards() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"artboards": 3})).unwrap();
-    let state = s.doc().unwrap();
-    let document = (state.uid, state.reverts);
-    let artboard = state.doc.artboards[1].id;
-    s.artboard_deletion_guard = Some(crate::ArtboardDeletionGuard { document, artboard, message: "The artboard is in use.".into() });
-    let before = (s.doc().unwrap().doc.clone(), steps(&s));
-    for (command, params) in [
-        ("artboard.cut", json!({"index": 1})),
-        ("artboard.deleteEmpty", json!({})),
-        ("addon.cleanup.fix", json!({"kinds": ["emptyArtboards"], "scope": "document"})),
-    ] {
-        let error = s.execute(command, &params).unwrap_err();
-        assert_eq!(error.to_string(), "The artboard is in use.", "{command}");
-        assert_eq!(s.doc().unwrap().doc, before.0, "{command}");
-        assert_eq!(steps(&s), before.1, "{command}");
-    }
-    s.execute("artboard.cut", &json!({"index": 2})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2, "another artboard is cut");
 }
 
 #[test]

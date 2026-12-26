@@ -12,9 +12,6 @@ use super::super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_s
 use super::given;
 use crate::{EngineError, Result, Session};
 
-#[cfg(test)]
-mod tests;
-
 /// The command, and its undo step's name.
 const C: &str = "addon.pathtools.bridge";
 const LABEL: &str = "Smooth Bridge";

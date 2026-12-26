@@ -178,6 +178,3 @@ fn legend(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(json!({ "id": gid.0, "count": count }))
 }
-
-#[cfg(test)]
-mod tests;

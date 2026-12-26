@@ -41,11 +41,25 @@ pub enum Event {
     DocumentSaved,
     /// The current layer changed, or a layer was added, deleted, moved or given other options.
     LayerChanged,
+    /// The settled persistent content of a document changed.
+    DocumentChanged,
+    /// Another open document became active.
+    DocumentActivated,
+    /// A previously observed document closed.
+    DocumentClosed,
 }
 
 impl Event {
     /// Every event, in the order the docs list them.
-    pub const ALL: [Event; 4] = [Event::SelectionChanged, Event::DocumentOpened, Event::DocumentSaved, Event::LayerChanged];
+    pub const ALL: [Event; 7] = [
+        Event::SelectionChanged,
+        Event::DocumentOpened,
+        Event::DocumentSaved,
+        Event::LayerChanged,
+        Event::DocumentChanged,
+        Event::DocumentActivated,
+        Event::DocumentClosed,
+    ];
 
     /// Its name in a manifest's `events`, which is also the event's `type`.
     pub fn name(self) -> &'static str {
@@ -54,6 +68,9 @@ impl Event {
             Event::DocumentOpened => "document.opened",
             Event::DocumentSaved => "document.saved",
             Event::LayerChanged => "layer.changed",
+            Event::DocumentChanged => "document.changed",
+            Event::DocumentActivated => "document.activated",
+            Event::DocumentClosed => "document.closed",
         }
     }
 
@@ -63,9 +80,9 @@ impl Event {
     }
 
     /// Whether the event is still delivered when its document has closed before the delivery:
-    /// an open or a save is, a selection or layer change is not.
+    /// opens, saves and closes outlive their document.
     pub fn outlives_document(self) -> bool {
-        matches!(self, Event::DocumentOpened | Event::DocumentSaved)
+        matches!(self, Event::DocumentOpened | Event::DocumentSaved | Event::DocumentClosed)
     }
 }
 
@@ -75,7 +92,10 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for e in Event::ALL {
+        let names: [&str; Event::ALL.len()] =
+            ["selection.changed", "document.opened", "document.saved", "layer.changed", "document.changed", "document.activated", "document.closed"];
+        for (e, name) in Event::ALL.into_iter().zip(names) {
+            assert_eq!(e.name(), name);
             assert_eq!(Event::parse(e.name()), Some(e));
         }
         assert_eq!(Event::parse("selection.change"), None);

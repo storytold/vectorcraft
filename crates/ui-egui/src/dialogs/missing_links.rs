@@ -270,6 +270,8 @@ impl StackDialog for MissingLinksDialog {
         Some(json!({ "missing": missing, "modified": modified, "notes": notes, "applyToAll": self.edit.apply_to_all, "path": self.edit.path }))
     }
 
+    super::batch::sets_all_or_none!(edit, ignore, search_folder);
+
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "applyToAll" => self.edit.apply_to_all = flag_field(field, &value)?,
@@ -610,6 +612,17 @@ mod tests {
 
     fn row(n: u64) -> Value {
         json!({ "name": format!("{n}.png"), "path": format!("/gone/{n}.png"), "ids": [n] })
+    }
+
+    /// A refused batch leaves the Ignore answer and the folder to search as they were.
+    #[test]
+    fn a_refused_batch_sets_no_answer_and_no_search_folder() {
+        let (app, dir, _) = opened_without_links("refused-batch");
+        let batch = [("choice", json!("ignore")), ("searchFolder", json!("/elsewhere")), ("applyToAll", json!("yes"))];
+        crate::dialogs::batch::refused_in::<MissingLinksDialog>(&app, &batch);
+        let kept = app.dialogs().unwrap().with(|h| h.get::<MissingLinksDialog>().map(|d| (d.ignore, d.search_folder.clone())));
+        assert_eq!(kept, Some((false, String::new())));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn check_replacing_a_missing_file_stays_in_the_opening_drawing(native_picker: bool) {

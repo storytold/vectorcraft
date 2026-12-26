@@ -1,0 +1,1 @@
+PDF import keeps the plates of DeviceN images of three or four inks, process and spot, as one separated image with a swatch for each spot ink, when the image's tint transform copies each ink into CMYK channels of its own (part of #6348).

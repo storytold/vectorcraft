@@ -1,0 +1,1 @@
+Screen readers read a toolbar made with New Toolbar by its own name, and a torn-off tool strip by a name after its group's first tool, such as Pen Tool Group; each was read as Tools. The strip's panel in the dock has the same name.

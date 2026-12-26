@@ -38,6 +38,28 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// The gradients kept for a print plate follow a move between boxes and a warp of the linear
+/// gradients, when the fill and stroke themselves have no gradient.
+#[test]
+fn plate_sources_follow_boxes_and_warps() {
+    use craft_geom::{Affine, Point, Rect};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let placed = |x: f64| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
+        Some(Box::new(Paint::Gradient(Box::new(g))))
+    };
+    let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    a.fill_mut().unwrap().plate_source = placed(0.0);
+    a.stroke_mut().unwrap().plate_source = placed(-5.0);
+    let starts = |a: &Appearance| a.drawing_gradients().map(|g| g.geom.unwrap().start).collect::<Vec<_>>();
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 300.0, 100.0));
+    a.rebase_gradients(from, to);
+    assert_eq!(starts(&a), [Point::new(100.0, 0.0), Point::new(95.0, 0.0)]);
+    a.warp_linear_gradients(to, &|_| Affine::translate((0.0, 7.0)));
+    assert_eq!(starts(&a), [Point::new(100.0, 7.0), Point::new(95.0, 7.0)]);
+}
+
 #[test]
 fn items_by_index() {
     let mut a = Appearance::default_art();
@@ -159,6 +181,16 @@ fn angle_profiles_join_samples_the_shorter_way_round() {
     let spin = AngleProfile::from_samples((0..=40).map(|i| (f64::from(i) / 40.0, f64::from(i * 30) - 180.0))).unwrap();
     assert!((spin.points.last().unwrap().1 - 1380.0).abs() < 1e-9, "{spin:?}");
     assert!((spin.at(1.0) + 60.0).abs() < 1e-9 && spin.points.len() == 2, "{spin:?}");
+    // Half a turn goes counter-clockwise, whichever way its two ends round.
+    for from in [0.0, 0.02, -0.02, 90.01, -90.01, 179.98, -359.98] {
+        for to in [from + 180.0, from - 180.0] {
+            let half = AngleProfile::from_samples([(0.0, from), (1.0, to)]).unwrap();
+            assert!((half.points[1].1 - half.points[0].1 - 180.0).abs() < 1e-9, "{from}° to {to}°: {half:?}");
+        }
+    }
+    // A sample at ±180° reads exactly that after others, on the side it was reached from.
+    let to_the_end = AngleProfile::from_samples([(0.0, -90.01), (1.0, -180.0)]).unwrap();
+    assert_eq!((to_the_end.points[1].1, to_the_end.at(1.0)), (-180.0, 180.0));
     // Junk is dropped; nothing at all is no profile, and no profile reads 0°.
     let junk = AngleProfile::from_samples([(f64::NAN, 5.0), (0.5, f64::INFINITY), (0.2, 400.0)]).unwrap();
     assert_eq!(junk.points, vec![(0.2, 40.0)]);
@@ -214,6 +246,24 @@ fn strokes_without_pressure_round_trip_unchanged() {
     *ap.stroke_mut().unwrap() = posed;
     let st = ap.without_pressure().stroke().cloned().unwrap();
     assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation, st.wheel), (None, None, None, None, None));
+}
+
+/// The subpath of a stroke's end arrowhead is saved only when it is named, and stays behind when
+/// the stroke moves to other art. An index past the path's subpaths means the last one.
+#[test]
+fn a_strokes_end_arrow_subpath_round_trips_and_stays_with_its_path() {
+    let plain = StrokeLayer::new(Paint::None, 2.0);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("end_arrow_subpath").is_none(), "{json}");
+    assert_eq!(serde_json::from_value::<StrokeLayer>(json).unwrap(), plain);
+    let named = StrokeLayer { end_arrow_subpath: Some(1), ..plain.clone() };
+    let back: StrokeLayer = serde_json::from_value(serde_json::to_value(&named).unwrap()).unwrap();
+    assert_eq!(back, named);
+    assert_eq!([0, 1, 2, 3].map(|n| named.end_arrow_index(n)), [0, 0, 1, 1]);
+    assert_eq!([0, 1, 3].map(|n| plain.end_arrow_index(n)), [0, 0, 2]);
+    let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
+    *ap.stroke_mut().unwrap() = named;
+    assert_eq!(ap.without_pressure().stroke().unwrap().end_arrow_subpath, None);
 }
 
 /// The Lens profile's widths at its middle, a quarter of the way along and past its end.
@@ -567,4 +617,185 @@ fn aligned_rows_never_cross() {
     assert_eq!(align(&[1, 2], &[2, 1], |a, b| a == b).iter().filter(|m| m.is_some()).count(), 1);
     assert_eq!(align(&[1, 2, 3], &[9, 1, 3], |a, b| a == b), vec![Some(1), None, Some(2)]);
     assert_eq!(align::<i32>(&[], &[1], |a, b| a == b), Vec::<Option<usize>>::new());
+}
+
+/// A closed path's width profile with a width point at 0.25 (factor 6) and the stroke's weight
+/// held at 0.75, its seam pair snapped onto the loop through the two.
+fn smooth_loop() -> WidthProfile {
+    let mut points = vec![(0.0, 1.0, 1.0), (0.25, 6.0, 6.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+    WidthProfile::snap_seam(&mut points);
+    WidthProfile { points }
+}
+
+/// Slopes of the left side just after `t` and just before it, by finite differences.
+fn slopes_either_side(p: &WidthProfile, t: f64) -> (f64, f64) {
+    const H: f64 = 1e-6;
+    let at = |u: f64| p.at(u.rem_euclid(1.0)).0;
+    let wrap = |u: f64| if u <= 0.0 { 1.0 } else { u };
+    ((p.at(t + H).0 - at(t)) / H, (at(wrap(t)) - at(wrap(t) - H)) / H)
+}
+
+/// A seam snapped onto the loop through the other points takes the loop's width at the start, so
+/// it is neither the stroke's weight nor a step, and the width keeps its slope across the start.
+#[test]
+fn a_smooth_seam_keeps_the_width_and_its_slope_across_the_start() {
+    let p = smooth_loop();
+    assert!(p.smooth_seam() && !p.seam_is_weight());
+    let (first, last) = (p.points[0], p.points[3]);
+    assert_eq!((first.1, first.2), (last.1, last.2));
+    assert!(first.1 > 1.0 + 1e-3 && first.1 < 6.0, "{first:?}");
+    let (after, before) = slopes_either_side(&p, 0.0);
+    assert!((after - before).abs() < 1e-3 * after.abs().max(1.0), "{after} after the start, {before} before it");
+    // Two points half a turn apart: the width falls away from the wide one alike on both sides.
+    for d in [0.1, 0.2, 0.4] {
+        let (ahead, behind) = (p.at(0.25 + d).0, p.at((0.25 - d).rem_euclid(1.0)).0);
+        assert!((ahead - behind).abs() < 1e-9, "{ahead} vs {behind} at {d}");
+    }
+}
+
+/// Slope roots on a smooth seam read the loop. From 0.75 to 0.25, across the start, the width rises
+/// from 1 to 6 with a slope of 60u(1 - u), which is 7.5 at u = 0.1464 and 0.8536.
+#[test]
+fn slope_roots_read_the_loop_across_a_smooth_seam() {
+    let p = smooth_loop();
+    for (lo, hi, want) in [(0.0, 1.0, vec![0.17678, 0.82322]), (0.0, 0.2, vec![0.17678]), (0.8, 1.0, vec![0.82322])] {
+        let roots = p.slope_roots(true, lo, hi, 7.5);
+        for t in want {
+            assert!(roots.iter().any(|r| (r - t).abs() < 1e-5), "no {t} in {roots:?}");
+        }
+    }
+}
+
+/// The Profile list's own ends stay as they are on a closed path: a matched seam with its own
+/// width is not on the loop, so Lens keeps its pointed tip and Pinch its full ends.
+#[test]
+fn preset_seams_are_not_smooth() {
+    for id in ["lens", "pinch", "wave"] {
+        let p = WidthProfile::preset(id).unwrap();
+        assert!(!p.smooth_seam(), "{id}");
+    }
+    let lens = WidthProfile::lens();
+    assert_eq!(lens.at(0.0), (0.0, 0.0));
+    assert!((lens.at(0.25).0 - 0.625).abs() < 1e-12);
+}
+
+/// Moving where a smooth profile starts turns its points round the loop: the seam stays smooth and
+/// every width is the one that was there. A point that lands on the new start stays a point of
+/// the loop, just inside it.
+#[test]
+fn a_moved_start_keeps_a_smooth_seam_smooth() {
+    let p = smooth_loop();
+    for (start, near) in [(0.4, 1e-9), (0.75, 1e-2), (0.25, 1e-2)] {
+        let turned = p.shifted_by(start);
+        assert!(turned.smooth_seam(), "{start}: {:?}", turned.points);
+        assert_eq!(turned.points.len(), p.points.len(), "{start}");
+        for u in [0.05, 0.3, 0.4, 0.55, 0.8, 0.99] {
+            let (got, want) = (turned.at(u).0, p.at((u - start).rem_euclid(1.0)).0);
+            assert!((got - want).abs() < near, "{start} at {u}: {got}, not {want}");
+        }
+    }
+    // Points closer together than the inset keep their order, stay off the seam and make no step.
+    for gap in [2e-5, 1.5e-6, 1.05e-6, 5e-7] {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (0.25 + gap, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert!(turned.smooth_seam(), "{:?}", turned.points);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0]);
+        assert!(turned.points[2].0 - turned.points[1].0 > 1e-7, "{gap}: {:?}", turned.points);
+    }
+    // A step that lands on the new start, or whose halves lie either side of the place where points
+    // count as on it, stays one step.
+    for (a, b) in [(0.25, 0.25), (0.249_998_999_8, 0.249_999_000_2)] {
+        let mut points = vec![(0.0, 1.0, 1.0), (a, 2.0, 2.0), (b, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
+        assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
+    }
+}
+
+/// A stroke's weight, miter limit, dashes and opacity are kept within their ranges, those in range
+/// as they are, and the stroke then reads back as it was saved.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = crate::MAX_COORD;
+    let dash = |pattern: &[f64], offset: f64| Dash { pattern: pattern.to_vec(), offset, align_corners: false };
+    for (width, want) in [(2.5, 2.5), (0.0, 0.0), (-3.0, 0.0), (1e30, max), (f64::INFINITY, max), (f64::NAN, 0.0)] {
+        let mut st = StrokeLayer::new(Paint::None, width);
+        st.keep_in_range();
+        assert_eq!(st.width, want, "{width}");
+    }
+    for (limit, want) in [(4.0, 4.0), (1.0, 1.0), (500.0, 500.0), (0.5, 1.0), (501.0, 500.0), (f64::INFINITY, 500.0), (f64::NAN, 10.0)] {
+        assert_eq!(miter_limit_in_range(limit), want, "{limit}");
+    }
+    for (opacity, want) in [(0.25, 0.25), (-1.0, 0.0), (5.0, 1.0), (f32::INFINITY, 1.0), (f32::NAN, 1.0)] {
+        let mut st = StrokeLayer { opacity, ..StrokeLayer::new(Paint::None, 1.0) };
+        st.keep_in_range();
+        assert_eq!(st.opacity, want, "{opacity}");
+    }
+    let mut st = StrokeLayer { opacity: f32::INFINITY, miter_limit: f64::INFINITY, ..StrokeLayer::new(Paint::None, f64::INFINITY) };
+    st.dash = Some(dash(&[4.0, f64::INFINITY], 0.0));
+    st.keep_in_range();
+    assert_eq!((st.width, st.miter_limit, st.opacity), (max, 500.0, 1.0));
+    assert_eq!(st.dash, None);
+    let saved = serde_json::to_string(&st).unwrap();
+    assert_eq!(serde_json::from_str::<StrokeLayer>(&saved).unwrap(), st, "{saved}");
+}
+
+/// Dashes and their offset are kept within the range of a document's coordinates.
+#[test]
+fn dashes_are_kept_in_range() {
+    let max = crate::MAX_COORD;
+    let dash = |pattern: &[f64], offset: f64| Dash { pattern: pattern.to_vec(), offset, align_corners: true };
+    for d in [dash(&[4.0, 2.0], 1.0), dash(&[3.0], -max), dash(&[max, 1.0], max), dash(&[], 0.0), dash(&[0.0, 0.0], 0.0)] {
+        assert_eq!(d.clone().in_range(), Some(d));
+    }
+    // An offset beyond the range is the equal one nearest 0, and a longer dash is cut.
+    assert_eq!(dash(&[4.0, 2.0], 6_000_003.0).in_range(), Some(dash(&[4.0, 2.0], 3.0)));
+    assert_eq!(dash(&[1e30, 2.0], 0.0).in_range(), Some(dash(&[max, 2.0], 0.0)));
+    for d in [
+        dash(&[4.0, 2.0], f64::INFINITY),
+        dash(&[4.0, 2.0], f64::NAN),
+        dash(&[f64::INFINITY, 2.0], 0.0),
+        dash(&[f64::NAN, 2.0], 0.0),
+        dash(&[-4.0, 2.0], 0.0),
+    ] {
+        assert_eq!(d.clone().in_range(), None, "{d:?}");
+    }
+}
+
+/// A miter limit saved as null, as JSON holds an infinite one, reads as the largest one; the
+/// other values read as they are saved.
+#[test]
+fn a_null_miter_limit_reads_as_the_largest() {
+    let read = |v: serde_json::Value| {
+        let mut saved = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        saved["miter_limit"] = v;
+        serde_json::from_str::<StrokeLayer>(&saved.to_string()).map(|st| st.miter_limit)
+    };
+    assert_eq!(read(serde_json::json!(f64::INFINITY)).unwrap(), 500.0);
+    assert_eq!(read(serde_json::Value::Null).unwrap(), 500.0);
+    assert_eq!(read(serde_json::json!(4)).unwrap(), 4.0);
+    assert_eq!(read(serde_json::json!(900.5)).unwrap(), 900.5);
+    assert!(read(serde_json::json!("4")).is_err());
+    let missing = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+    assert!(missing.get("miter_limit").is_none());
+    assert_eq!(serde_json::from_value::<StrokeLayer>(missing).unwrap().miter_limit, 10.0);
+}
+
+#[test]
+fn profile_start_normalizes_on_deserialize_and_omits_default_on_save() {
+    for (raw, want, omit) in [(None, 0.0, true), (Some(1.0), 0.0, true), (Some(1.25), 0.25, false), (Some(-0.25), 0.75, false)] {
+        let mut val = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        if let Some(v) = raw {
+            val["profile_start"] = serde_json::json!(v);
+        }
+        let st: StrokeLayer = serde_json::from_value(val).unwrap();
+        assert!((st.profile_start - want).abs() < 1e-12, "raw={raw:?}: got {}", st.profile_start);
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved.get("profile_start").is_none(), omit, "saved={saved}");
+        if !omit {
+            assert!((saved["profile_start"].as_f64().unwrap() - want).abs() < 1e-12);
+        }
+    }
 }

@@ -121,7 +121,7 @@ fn an_optional_chain_cannot_be_assigned_constructed_or_tagged() {
 fn a_long_chain_and_deep_parentheses_are_bounded() {
     let src = format!("var o = {{}}; o.o = o; o{} === o", "?.o".repeat(20_000));
     truth(&src);
-    syntax(&format!("var a; {}a?.b{}", "(".repeat(500), ")".repeat(500)));
+    crate::tests::with_stack(1 << 20, || syntax(&format!("var a; {}a?.b{}", "(".repeat(500), ")".repeat(500))));
 }
 
 // ---- nullish coalescing ----

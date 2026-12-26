@@ -64,6 +64,8 @@ fn deleting_opposite_rectangle_segments_makes_independent_styled_objects_and_und
                 *path = PathData::single(SubPath::new(run, false));
                 *live = None;
             }
+            // A piece is no live rectangle any more, and the note on it says that its anchors were edited.
+            expected.edit_attrs(|a| a.data.push(("vc-shape-tools".into(), "\"edited\"".into())));
             assert_eq!(st.doc.node(piece).unwrap(), &expected, "{command}");
         }
         let rendered = render_artboard(&st.doc);

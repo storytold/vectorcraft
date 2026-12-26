@@ -1,0 +1,1 @@
+Text used as a clipping path on a perspective plane follows the same projected glyph outlines as its painted appearance, including live geometry effects. The canvas and exported clipping paths use the projected region. Editing the type still shows its flat glyphs while the projection is suspended.

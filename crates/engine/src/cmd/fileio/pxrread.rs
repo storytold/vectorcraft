@@ -37,6 +37,16 @@ pub(super) fn is_pxr(bytes: &[u8]) -> bool {
     bytes.starts_with(&MAGIC)
 }
 
+/// Is R the only color channel of Pixar picture `bytes`, so that it is gray? It is read as RGB.
+pub(super) fn is_gray(bytes: &[u8]) -> bool {
+    bytes.get(424..426).is_some_and(|format| only_red(u16::from_le_bytes([format[0], format[1]])))
+}
+
+/// Is R the only color channel in the picture format field `format`?
+fn only_red(format: u16) -> bool {
+    format & 0b1110 == 0b1000
+}
+
 /// How one tile's samples are stored and how they become pixels.
 struct Layout {
     /// The channel indices (0 R, 1 G, 2 B, 3 A) the file stores, in the order it stores them.
@@ -112,8 +122,7 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<image::RgbaImage, S
     }
     let stored: Vec<usize> = CHANNELS.iter().enumerate().filter(|(_, bit)| format & **bit != 0).map(|(i, _)| i).collect();
     let wide = storage % 2 == 1;
-    let layout =
-        Layout { gray: format & 0b1110 == 0b1000, matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
+    let layout = Layout { gray: only_red(format), matted: alpha_mode == 0, alpha: format & 1 != 0, sample: if wide { 2 } else { 1 }, wide, stored };
     let (across, down) = (w.div_ceil(tile_w), h.div_ceil(tile_h));
     // A table end past the largest address is past the end of the file too.
     let table_end = across.checked_mul(down).and_then(|n| n.checked_mul(8)).and_then(|n| n.checked_add(HEADER)).ok_or(TRUNCATED)?;

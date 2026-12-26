@@ -1,0 +1,1 @@
+Flatten Transparency and Flattener Preview take the art in a layer's sublayers: a layer given by id stands for the art in its sublayers at any depth, and a report on the whole document counts each sublayer directly in a layer as one object.

@@ -108,6 +108,8 @@ pub struct Progress {
     /// Folders not entered (other apps', the system's, hidden ones, ones too deep, ones whose
     /// contents aren't on the disk, ones whose names can't be read).
     pub skipped: u64,
+    /// Those of [`Self::skipped`] not entered only because they are deeper than [`Limits::depth`].
+    pub deep: u64,
     /// Folders and files that couldn't be read.
     pub unreadable: u64,
     /// How long it ran, or has been running.
@@ -213,16 +215,15 @@ impl Pool {
 /// The threads of every search.
 static POOL: Pool = Pool::new(MAX_LIVE);
 
-/// The walker threads for a search: the logical CPUs less one and less the renderer's threads,
-/// from 2 to 8.
+/// The walker threads for a search: the logical CPUs the process may use, less one and less the
+/// renderer's threads, counting at most half the CPUs for the renderer; from 2 to 8.
 pub fn threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
-    threads_for(cpus, usize::from(vectorcraft_render::default_threads()))
+    threads_for(vectorcraft_render::usable_threads(), usize::from(vectorcraft_render::default_threads()))
 }
 
 /// [`threads`] on `cpus` logical CPUs with `render` renderer threads.
 pub(crate) fn threads_for(cpus: usize, render: usize) -> usize {
-    cpus.saturating_sub(1 + render).clamp(2, MAX_THREADS)
+    cpus.saturating_sub(1 + render.min(cpus / 2)).clamp(2, MAX_THREADS)
 }
 
 /// A running (or ended) search. Dropping it stops it.
@@ -260,6 +261,7 @@ impl Search {
             files: w.files,
             read: s.read.load(Ordering::Relaxed).min(s.limits.files),
             skipped: w.skipped,
+            deep: w.deep,
             unreadable: w.unreadable,
             seconds: if w.end.is_some() { w.seconds } else { s.elapsed().as_secs_f64() },
         }
@@ -405,6 +407,7 @@ struct Walk {
     folders: u64,
     files: u64,
     skipped: u64,
+    deep: u64,
     unreadable: u64,
     /// The home folder was queued from a system's root ([`Rules::home_below`]).
     home_queued: bool,
@@ -489,7 +492,7 @@ impl Shared {
     /// List one folder: queue its subfolders, then read the files [`Visitor::wants`] accepts.
     fn list(&self, dir: &Path, depth: u32) {
         let Some(rules) = self.rules.get() else { return };
-        let (mut skipped, mut unreadable, mut files) = (0, 0, 0);
+        let (mut skipped, mut deep, mut unreadable, mut files) = (0, 0, 0, 0);
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
@@ -557,8 +560,13 @@ impl Shared {
             }
             let path = entry.path();
             let (hidden, offline) = hidden_and_offline(&entry);
-            if depth >= self.limits.depth || name.starts_with('.') || hidden || offline || rules.never_in(&listed, &name) || rules.is_refused(&path) {
+            if name.starts_with('.') || hidden || offline || rules.never_in(&listed, &name) || rules.is_refused(&path) {
                 skipped += 1;
+                continue;
+            }
+            if depth >= self.limits.depth {
+                skipped += 1;
+                deep += 1;
                 continue;
             }
             queue.push((path, depth + 1));
@@ -571,6 +579,7 @@ impl Shared {
             let mut w = self.lock();
             w.files += files;
             w.skipped += skipped;
+            w.deep += deep;
             w.unreadable += unreadable;
             if w.end.is_none() {
                 if w.stack.len() + queue.len() > self.limits.folders {

@@ -199,11 +199,10 @@ fn shaded(c: Color, tone: f64, spec: f64, shade: Option<Color>) -> Color {
     let base = c.to_rgb();
     let dark = shade.map_or(base, |s| s.to_rgb());
     let (tone, spec) = (tone as f32, spec as f32);
-    let [r, g, b] = [0, 1, 2].map(|i| {
+    Color::from_display_rgb([0, 1, 2].map(|i| {
         let mixed = dark[i] + (base[i] - dark[i]) * tone;
         (mixed + (1.0 - mixed) * spec).clamp(0.0, 1.0)
-    });
-    Color::rgb(r, g, b)
+    }))
 }
 
 /// Whether Preserve Spot Colors applies with parameters `p`: `preserveSpotColors` is on and the

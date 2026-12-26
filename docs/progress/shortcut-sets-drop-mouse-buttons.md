@@ -1,0 +1,1 @@
+Keyboard shortcut sets do not take mouse-button bindings: Keyboard Shortcuts and `shortcuts.set` refuse one, Import Shortcut Set and `shortcuts.import` refuse a set that has one, and a saved set that already has one loses it when the settings load, so the entry gets its default shortcuts back, except those the set gives to another entry.

@@ -163,7 +163,9 @@ fn rotated_transform_damage(scale_h: f64) {
         s.execute("object.blend.make", &json!({"ids": [keys[0].0, keys[1].0], "steps": 3, "orientation": "path"})).unwrap()["id"].as_u64().unwrap(),
     );
     live(&s, blend, keys, false);
-    let path = NodeId(s.execute("path.create", &json!({"d": "M264 160 L264 320"})).unwrap()["id"].as_u64().unwrap());
+    // Down and then right: Align to Path turns what sits on the second stretch, the last key
+    // included, a quarter turn from the rail's direction at the first key.
+    let path = NodeId(s.execute("path.create", &json!({"d": "M264 160 L264 320 L424 320"})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [blend.0, path.0]})).unwrap();
     let before = serde_json::to_value(s.doc().unwrap().doc.as_ref()).unwrap();
     let mut retained = (cpu(), None);
@@ -175,9 +177,9 @@ fn rotated_transform_damage(scale_h: f64) {
     let n = s.doc().unwrap().doc.node(blend).unwrap();
     let NodeKind::Blend { spec, .. } = &n.kind else { panic!("INPUT: the fixture must remain a live blend") };
     let spine = spec.spine.as_ref().unwrap().bounds().unwrap();
-    assert!(spine.width().abs() < 1e-8 && (spine.height() - 160.0).abs() < 1e-8, "INPUT: this is the fixed vertical rail");
+    assert!((spine.width() - 160.0).abs() < 1e-8 && (spine.height() - 160.0).abs() < 1e-8, "INPUT: this is the fixed bent rail");
     let expanded = vectorcraft_render::expand_live(n);
-    let placed = expanded.iter().find(|n| n.id == keys[0]).unwrap();
+    let placed = expanded.iter().find(|n| n.id == keys[1]).unwrap();
     let b = placed.geometric_bounds().unwrap();
     assert!((b.width() - 80.0).abs() < 1e-8 && (b.height() - 8.0).abs() < 1e-8, "INPUT: Align to Path must really turn the key by 90 degrees");
     assert_eq!(placed.appearance.effects.len(), 1);

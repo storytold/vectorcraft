@@ -34,6 +34,9 @@ pub struct Printers {
     pub for_printer: bool,
     /// The print queue makes the copies: jobs hold one (`file.print`'s `spoolerCopies`).
     pub spooler_copies: bool,
+    /// The print route draws the pages in RGB: a CMYK document's jobs are written in sRGB
+    /// (`file.print`'s `documentColors`).
+    pub draws_in_srgb: bool,
 }
 
 impl Printers {
@@ -71,7 +74,12 @@ impl Printers {
             }
             names.push(name);
         }
-        Self { names, default, for_printer, spooler_copies: false }
+        Self { names, default, for_printer, spooler_copies: false, draws_in_srgb: false }
+    }
+
+    /// These printers, whose print route draws the pages in RGB when `draws_in_srgb` is set.
+    pub fn with_srgb_drawing(self, draws_in_srgb: bool) -> Self {
+        Self { draws_in_srgb, ..self }
     }
 
     /// These printers, whose print queue makes the copies when `spooler_copies` is set.

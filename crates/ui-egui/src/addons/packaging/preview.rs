@@ -424,6 +424,7 @@ impl View {
         // A render of an older revision is of no use once this one is wanted.
         queue.reprioritize(|_, _| None);
         queue.submit(key, Priority::VISIBLE, move |_| {
+            let doc = doc.without_template_sublayers();
             let img = with_trim_inner_lobes(key.trim & 1 != 0, || vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts));
             Print::new(region, img.width, img.height, img.pixels)
         });
