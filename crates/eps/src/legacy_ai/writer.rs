@@ -1135,8 +1135,9 @@ impl<'a> Writer<'a> {
         if !(invertible(t.xf) || enlarged()) {
             return;
         }
-        // Written as text or as outlines, the type keeps its drawn sizes but not the setting.
-        if t.dynamic_text && matches!(t.kind, TextKind::OnPath { .. }) {
+        // Written as text or as outlines, the type keeps its drawn sizes and word spacing but not the
+        // setting.
+        if t.dynamic_text && !matches!(t.kind, TextKind::Point) {
             self.warn(DYNAMIC_TEXT);
         }
         let as_text = !self.outline_text && writable(self.doc, t);

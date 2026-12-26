@@ -3886,7 +3886,7 @@ fn paragraph_settings_that_do_not_fit_are_left_out_with_a_warning() {
 }
 
 /// Area type with Dynamic Text (Block) on is written with the word spacing it is drawn with, its word
-/// gap, in place of its paragraphs' own.
+/// gap, in place of its paragraphs' own, with the warning that Dynamic Text itself is lost.
 #[test]
 fn the_word_gap_of_block_type_is_written_as_its_word_spacing() {
     use vectorcraft_doc::TextKind;
@@ -3897,7 +3897,9 @@ fn the_word_gap_of_block_type_is_written_as_its_word_spacing() {
         t.set_paragraph_styles(vec![ParaStyle::default(), own]);
         (t.dynamic_text, t.area.word_gap) = (true, 250.0);
     });
-    assert_eq!(setting_lines(&write(&doc).bytes), ["80 250 250 TW", "250 250 280 TW"]);
+    let out = write(&doc);
+    assert!(out.warnings.iter().any(|w| w == DYNAMIC_TEXT), "{:?}", out.warnings);
+    assert_eq!(setting_lines(&out.bytes), ["80 250 250 TW", "250 250 280 TW"]);
 }
 
 /// A paragraph's first 1,024 tab stops, the most the reader reads in one definition, are written, the
