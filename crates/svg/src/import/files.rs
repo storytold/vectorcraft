@@ -869,7 +869,8 @@ impl Files {
                     Some(Source::Svg(file)) => self.svg(&file.text.clone(), Some(file), opts),
                     // `data:` without a comma: not a URL usvg decodes.
                     None if is_data(&link) => leave_out(&self.unreadable, true),
-                    None if self.in_data_url() => leave_out(&self.not_held, true),
+                    // `#id` leads into the SVG image, not to another one.
+                    None if self.in_data_url() => leave_out(&self.not_held, !link.trim_start().starts_with('#')),
                     // A warning for the limit covers each capped image href in this file.
                     None => leave_out(&self.linked_from_filter, !self.is_capped_link(&link) && self.is_from_filter(&link)),
                 }
