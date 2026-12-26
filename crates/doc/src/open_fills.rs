@@ -174,7 +174,7 @@ pub(crate) fn settle_stroke(ap: &mut Appearance) {
 /// Give `n`, an object of a symbol's art, an instance's own fill `p`. An open path draws it no more
 /// than its symbol's, and it paints the closed subpaths of a path with both and of a group's members
 /// ([`OpenFill::Members`]). It decides whether the path is an unpainted one ([`OpenFill::Outline`]).
-pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint) {
+pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint, source: &Paint) {
     let bounds = if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) { n.geometric_bounds() } else { None };
     let ap = &mut n.appearance;
     let stroked = ap.items.iter().any(paints_stroke);
@@ -187,6 +187,9 @@ pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint) {
         return;
     }
     ap.set_fill(p.clone());
+    if let Some(kept) = ap.fill_mut().and_then(|f| f.plate_source.as_deref_mut()) {
+        kept.clone_from(source);
+    }
     if !ap.fill().is_some_and(|f| f.open == OpenFill::Members) {
         return;
     }

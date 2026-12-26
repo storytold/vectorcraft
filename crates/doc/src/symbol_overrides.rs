@@ -48,21 +48,10 @@ impl SymbolOverride {
     /// Put this override's changes on object `n`.
     fn apply(&self, n: &mut Node, plate_fill: Option<&Paint>, plate_stroke: Option<&Paint>) {
         if let NodeKind::Text(t) = &mut n.kind {
-            for r in &mut t.runs {
-                if let Some(p) = &self.fill {
-                    r.style.fill = p.clone();
-                }
-                if let Some(p) = &self.stroke {
-                    // A painted stroke on characters without a weight gets 1 pt, as a path's does.
-                    if !p.is_none() && r.style.stroke_width == 0.0 {
-                        r.style.stroke_width = 1.0;
-                    }
-                    r.style.stroke = p.clone();
-                }
-            }
+            self.apply_text(t, plate_fill, plate_stroke);
         } else {
             if let Some(p) = &self.fill {
-                crate::open_fills::set_instance_fill(n, p);
+                crate::open_fills::set_instance_fill(n, p, plate_fill.unwrap_or(p));
                 if n.extras().plate_stain.is_some() || (plate_fill.is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
                     let source = plate_fill.unwrap_or(p);
                     n.extras_mut().plate_stain = source.color().map(|_| Box::new(source.clone()));
@@ -79,8 +68,12 @@ impl SymbolOverride {
                 }
                 n.appearance.set_stroke(p.clone());
                 crate::open_fills::settle_stroke(&mut n.appearance);
-                if let Some(stroke) = n.appearance.stroke_mut().filter(|stroke| stroke.brush.is_some()) {
-                    stroke.plate_source = plate_stroke.cloned().map(Box::new);
+                if let Some(stroke) = n.appearance.stroke_mut() {
+                    if stroke.brush.is_some() {
+                        stroke.plate_source = plate_stroke.cloned().map(Box::new);
+                    } else if let Some(source) = stroke.plate_source.as_deref_mut() {
+                        source.clone_from(plate_stroke.unwrap_or(p));
+                    }
                 }
             }
         }
@@ -89,6 +82,27 @@ impl SymbolOverride {
         }
         if let Some(b) = self.blend {
             n.blend = b;
+        }
+    }
+
+    fn apply_text(&self, t: &mut crate::TextObject, plate_fill: Option<&Paint>, plate_stroke: Option<&Paint>) {
+        for r in &mut t.runs {
+            if let Some(p) = &self.fill {
+                r.style.fill.clone_from(p);
+                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
+                    source.clone_from(plate_fill.unwrap_or(p));
+                }
+            }
+            if let Some(p) = &self.stroke {
+                // A painted stroke on characters without a weight gets 1 pt, as a path's does.
+                if !p.is_none() && r.style.stroke_width == 0.0 {
+                    r.style.stroke_width = 1.0;
+                }
+                r.style.stroke.clone_from(p);
+                if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
+                    source.clone_from(plate_stroke.unwrap_or(p));
+                }
+            }
         }
     }
 }
@@ -847,23 +861,39 @@ mod tests {
     #[test]
     fn a_stroke_on_type_without_a_weight_gets_one_point() {
         let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
-        let style = crate::CharStyle { stroke: Paint::None, stroke_width: 0.0, ..crate::CharStyle::default() };
+        let black = Paint::solid(Color::BLACK);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let style = crate::CharStyle {
+            fill_plate_source: Some(Box::new(black.clone())),
+            stroke_plate_source: Some(Box::new(black.clone())),
+            stroke: Paint::None,
+            stroke_width: 0.0,
+            ..crate::CharStyle::default()
+        };
         let text = Node::new(NodeId(2), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::ZERO, "Hi", style))));
         let mut a = Node::group(NodeId(1), vec![Arc::new(text)]);
-        apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
+        let changes = [SymbolOverride { path: vec![0], fill: Some(red.clone()), stroke: Some(red.clone()), ..Default::default() }];
+        apply_with_plate_paints(&mut a, &changes, &[Some(cyan.clone())], &[Some(cyan.clone())]);
         let Some(NodeKind::Text(t)) = part(&a, &[0]).map(|n| &n.kind) else { panic!("type") };
         assert_eq!(t.runs.len(), 1);
         assert!(t.runs.iter().all(|r| r.style.stroke == red && r.style.stroke_width == 1.0), "the stroke draws at 1 pt");
+        assert_eq!(t.runs[0].style.fill_plate_source.as_deref(), Some(&cyan));
+        assert_eq!(t.runs[0].style.stroke_plate_source.as_deref(), Some(&cyan));
 
         // A path whose stroke has neither paint nor weight gets 1 pt too.
         let mut ap = Appearance::default_art();
         if let Some(s) = ap.stroke_mut() {
             (s.paint, s.width) = (Paint::None, 0.0);
+            s.plate_source = Some(Box::new(black.clone()));
         }
+        ap.fill_mut().unwrap().plate_source = Some(Box::new(black));
         let path = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
         let mut a = Node::group(NodeId(1), vec![Arc::new(path)]);
-        apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
-        assert_eq!(part(&a, &[0]).unwrap().appearance.stroke_width(), 1.0);
+        apply(&mut a, &changes);
+        let ap = &part(&a, &[0]).unwrap().appearance;
+        assert_eq!(ap.stroke_width(), 1.0);
+        assert_eq!(ap.stroke().unwrap().plate_source.as_deref(), Some(&red));
+        assert_eq!(ap.fill().unwrap().plate_source.as_deref(), Some(&red));
     }
 
     /// A symbol whose art is a group holding a square from 0 to 10 with a 2 pt stroke and type

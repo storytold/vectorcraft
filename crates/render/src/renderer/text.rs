@@ -347,12 +347,13 @@ impl Renderer {
                 }
             }
         }
-        let original_colours = separation_glyph_colours(f, n, t, g);
-        let colours = original_colours.as_ref().unwrap_or(&g.colours);
+        let original = separation_glyph_colours(f, n, t, g);
+        let colours = original.as_ref().map_or(&g.colours, |glyphs| &glyphs.colours);
+        let images = original.as_ref().and_then(|glyphs| glyphs.images.as_ref()).unwrap_or(&g.images);
         for (i, run) in t.runs.iter().enumerate() {
             let (overprint_fill, overprint_stroke) = overprints_for_run((i, run));
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
-            for (image, to_text) in g.images.of(i) {
+            for (image, to_text) in images.of(i) {
                 overprint(ctx, false);
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
@@ -963,11 +964,17 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
     vello_cpu::color::PremulRgba8 { r: scale(p.r).min(a), g: scale(p.g).min(a), b: scale(p.b).min(a), a }
 }
 
-/// The foreground of a COLR glyph comes from the original run. Its ink is
+struct SeparationGlyphs {
+    colours: RunItems<Arc<Node>>,
+    images: Option<RunItems<(Arc<vectorcraft_text::GlyphImage>, Affine)>>,
+}
+
+/// The foreground of a COLR glyph comes from the original run, including when the layers are
+/// rasterized into a bitmap from retained run paints. Its ink is
 /// separated once along with the glyph's font palette. Type in art made while drawing is not in the
 /// document, so its runs keep the paints they had ([`proof::separate_generated`]).
-fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<RunItems<Arc<Node>>> {
-    if g.colours.is_empty() || f.unseparated.is_none() {
+fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<SeparationGlyphs> {
+    if (g.colours.is_empty() && g.images.is_empty()) || f.unseparated.is_none() {
         return None;
     }
     let mut source = t.clone();
@@ -981,6 +988,9 @@ fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom
         }
     }
     if !kept {
+        if g.colours.is_empty() {
+            return None;
+        }
         let NodeKind::Text(original) = &f.unseparated_node(node.id)?.kind else { return None };
         if original.runs.len() != t.runs.len() {
             return None;
@@ -995,5 +1005,12 @@ fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom
         layout.snap_to_pixels(xf);
     }
     let colours = layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect();
-    Some(RunItems::new(colours))
+    let images = kept.then(|| {
+        let items = layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| {
+            let (image, xf) = g.placed_image()?;
+            Some((g.run, (Arc::clone(image), xf)))
+        });
+        RunItems::new(items.collect())
+    });
+    Some(SeparationGlyphs { colours: RunItems::new(colours), images })
 }

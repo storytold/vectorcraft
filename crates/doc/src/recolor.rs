@@ -48,12 +48,12 @@ impl Reach {
     pub const ALL: Reach = Reach { fill: true, stroke: true, images: true };
 }
 
-/// Recolour `n` and everything inside it through `v`: the paints of its fills and strokes and of
+/// Recolor `n` and everything inside it through `v`: the paints of its fills and strokes and of
 /// its text runs (its type path too when [`ColorVisitor::type_paths`] says so), its gradient-mesh
 /// points and an embedded image's pixels (linked and colorized images keep their pixels), with its
-/// color mask. The source paints kept on a separation plate follow. Members
-/// that change are replaced by copies; the others stay shared. Returns the number of paints, meshes
-/// and images that changed.
+/// color mask. This also recolors the separation source paints on appearance rows and text runs,
+/// and the retained instance stain. Members that change are replaced by copies, and the others
+/// stay shared. Returns the number of paints, meshes and images that changed.
 pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usize {
     let mut changed = 0;
     let colorized = matches!(&n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some();

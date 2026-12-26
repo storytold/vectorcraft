@@ -5900,9 +5900,14 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             }
             None => {
                 r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
-                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
-                    move_paint(source, boxes.as_ref(), near);
-                }
+                lerp_run_source(
+                    &mut r.style.fill_plate_source,
+                    sx.fill_plate_source.as_deref(),
+                    sy.fill_plate_source.as_deref(),
+                    tf,
+                    boxes.as_ref(),
+                    near,
+                );
             }
         }
         match painted_against_none(
@@ -5936,9 +5941,14 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
                 r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
-                if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
-                    move_paint(source, boxes.as_ref(), near);
-                }
+                lerp_run_source(
+                    &mut r.style.stroke_plate_source,
+                    sx.stroke_plate_source.as_deref(),
+                    sy.stroke_plate_source.as_deref(),
+                    tf,
+                    boxes.as_ref(),
+                    near,
+                );
             }
         }
         let size = lerp_f64(sx.size, sy.size, t);
@@ -5949,6 +5959,15 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         o.cached_bounds = None;
         o.cached_baselines.clear();
         o.cached_ink = None;
+    }
+}
+
+/// Blend two retained run paints, or move the copied paint with its run.
+fn lerp_run_source(out: &mut Option<Box<Paint>>, a: Option<&Paint>, b: Option<&Paint>, t: f32, boxes: Option<&StepBoxes>, near: Side) {
+    if let (Some(a), Some(b)) = (a, b) {
+        *out = Some(Box::new(lerp_paint_on(a, b, t, boxes)));
+    } else if let Some(source) = out.as_deref_mut() {
+        move_paint(source, boxes, near);
     }
 }
 
@@ -10162,6 +10181,27 @@ mod tests {
             assert_eq!(sources(&empty, &cleared, t), (Some(red.clone()), Some(blue.clone())), "the front key supplies both at {t}");
             assert_eq!(sources(&cleared, &empty, t), (Some(red.clone()), None), "the back key's stroke is hidden at {t}");
         }
+    }
+
+    #[test]
+    fn text_steps_mix_paired_plate_sources() {
+        let ink = |k| Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k));
+        let key = |k| {
+            let style = crate::CharStyle {
+                fill_plate_source: Some(Box::new(ink(k))),
+                stroke_plate_source: Some(Box::new(ink(k))),
+                stroke_width: 1.0,
+                ..Default::default()
+            };
+            Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Hi", style))))
+        };
+        let (a, b) = (key(0.2), key(1.0));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.5);
+        let NodeKind::Text(text) = &step.kind else { panic!("a text step") };
+        let style = &text.runs[0].style;
+        let mixed = lerp_paint(&ink(0.2), &ink(1.0), 0.5);
+        assert_eq!(style.fill_plate_source.as_deref(), Some(&mixed));
+        assert_eq!(style.stroke_plate_source.as_deref(), Some(&mixed));
     }
 
     /// A step that draws the front key's stroke against a back key with no stroke paint puts the
