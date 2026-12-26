@@ -146,8 +146,8 @@ impl Document {
     /// Visit every color that can link to a swatch (solid paints and gradient stops of fills,
     /// strokes and text runs, and the gradient mesh points that do link to one) in the art (opacity masks included), symbol definitions, graph
     /// designs, pattern tiles and the tile that pattern editing's Cancel puts back, graphic styles,
-    /// character styles' fill and stroke and the swatches themselves (tint swatches, gradient
-    /// swatches' stops).
+    /// character styles' fill and stroke, those paragraph styles give their characters, and the
+    /// swatches themselves (tint swatches, gradient swatches' stops).
     /// `f(colour, link, tint)` may change them and returns true when it did
     /// ([`Paint::map_links`]). Only nodes holding a changed paint (and the paths to them) are
     /// copied. Returns the number of changed paints.
@@ -161,10 +161,19 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(w.paint.map_links(f));
         }
-        let mut g = relink(f);
-        for def in &mut self.char_styles {
+        n + self.map_style_paints(&mut relink(f))
+    }
+
+    /// Apply `f` to the fill and stroke of the character styles, and to those the paragraph styles
+    /// give their characters. Returns the number of changed paints.
+    fn map_style_paints(&mut self, f: &mut PaintFn) -> usize {
+        let mut n = 0;
+        // Paragraph styles without character attributes stay shared with other copies.
+        let held = self.para_styles.iter().any(|s| !s.char_attrs.is_empty());
+        let paras: &mut [crate::TextStyleDef] = if held { &mut self.para_styles } else { &mut [] };
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(paras.iter_mut().map(|s| &mut s.char_attrs)) {
             for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, &mut g));
+                n += usize::from(map_style_paint(attrs, key, f));
             }
         }
         n
@@ -173,8 +182,8 @@ impl Document {
     /// Visit every paint in the places [`Document::map_solid_paints`] visits (fills, strokes, text
     /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
-    /// editing's Cancel puts back; graphic styles; the swatches; character styles' fill and
-    /// stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
+    /// editing's Cancel puts back; graphic styles; the swatches; character and paragraph styles'
+    /// fill and stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
     /// solid paint. `f(paint)` gives the paint to put in its place (a mesh point takes a solid one
     /// only), or `None` to keep it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
     /// of changed paints.
@@ -188,12 +197,36 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(replace_paint(&mut w.paint, f));
         }
-        for def in &mut self.char_styles {
-            for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, f));
+        n + self.map_style_paints(f)
+    }
+
+    /// Limits how many swatches the paints that [`Document::map_paints`] visits link to, the art's
+    /// first: the first `max` linked keep their links, and a paint, gradient stop or gradient linked
+    /// to another keeps its color without the link. Links to Registration stay and don't count.
+    /// Returns the names still linked and the names of the links removed.
+    pub fn limit_linked_swatches(&mut self, max: usize) -> (HashSet<String>, HashSet<String>) {
+        let (mut kept, mut cut) = (HashSet::new(), HashSet::new());
+        let mut limit = |link: &mut Option<String>| {
+            let Some(name) = link.as_deref() else { return false };
+            if name == REGISTRATION || kept.contains(name) {
+                return false;
             }
-        }
-        n
+            if kept.len() < max {
+                kept.insert(name.to_string());
+                return false;
+            }
+            cut.extend(link.take());
+            true
+        };
+        self.map_paints(&mut |p| {
+            let mut p = p.clone();
+            let mut changed = p.map_links(&mut |_, link, _| limit(link));
+            if let Paint::Gradient(g) = &mut p {
+                changed |= limit(&mut g.swatch);
+            }
+            changed.then_some(p)
+        });
+        (kept, cut)
     }
 
     /// [`Document::map_paints`] limited to the node trees: the art, symbol definitions, graph
@@ -238,24 +271,27 @@ impl Document {
     /// tiles and graphic styles (fills, strokes and text runs), and the colour of every
     /// gradient-mesh point as a solid paint. A graph's default black legend fill is left out.
     pub fn visit_paints(&self, f: &mut dyn FnMut(&Paint)) {
-        let mut tree = |n: &Node| {
-            walk_with_masks(n, &mut |m| {
-                node_paints(m).chain(override_paints(m)).for_each(&mut *f);
-                let default_legend = default_legend_fill(m);
-                graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
-                if let NodeKind::Mesh(mesh) = &m.kind {
-                    mesh.points.iter().for_each(|p| f(&p.paint()));
-                }
-            })
-        };
         self.layers
             .iter()
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .for_each(|n| tree(n));
+            .for_each(|n| visit_node_paints(n, f));
         self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
     }
+}
+
+/// [`Document::visit_paints`] for art a document keeps outside its trees, such as the art of a
+/// brush: every paint of `n` and its subtree (opacity masks included).
+pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
+    walk_with_masks(n, &mut |m| {
+        node_paints(m).chain(override_paints(m)).for_each(&mut *f);
+        let default_legend = default_legend_fill(m);
+        graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
+        if let NodeKind::Mesh(mesh) = &m.kind {
+            mesh.points.iter().for_each(|p| f(&p.paint()));
+        }
+    });
 }
 
 /// The default name of a solid swatch: its values in its own colour model ("C=10 M=20 Y=30 K=0",
@@ -635,6 +671,11 @@ pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
     }
 }
 
+/// [`map_node_paints`] for a shared node, which stays shared when no paint changes.
+pub fn map_shared_paints(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+    map_tree(n, f)
+}
+
 fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
@@ -659,6 +700,47 @@ mod tests {
 
     fn linked(color: Color, name: &str) -> Paint {
         Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
+    }
+
+    /// The first swatches linked keep their links, Registration's always, and a swatch linked again
+    /// counts once. Past the limit a paint, a gradient stop and a gradient keep their colors only.
+    #[test]
+    fn swatch_links_past_the_limit_are_removed() {
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let mut stops = vec![vectorcraft_color::GradientStop::new(0.0, red), vectorcraft_color::GradientStop::new(1.0, red)];
+        stops[0].swatch = Some("A".into());
+        stops[1].swatch = Some("D".into());
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Linear, stops));
+        gradient.swatch = Some("Fade".into());
+        let half = Paint::Solid { color: red, swatch: Some("C".into()), tint: 0.5 };
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut ids = vec![];
+        for paint in [
+            linked(red, "A"),
+            linked(red, REGISTRATION),
+            linked(red, "A"),
+            linked(red, "B"),
+            half,
+            Paint::Gradient(Box::new(gradient)),
+            linked(red, "B"),
+        ] {
+            let id = d.alloc_id();
+            let r = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            d.insert(Some(layer), usize::MAX, Node::path(id, r, Appearance::basic(paint, Paint::None, 0.0))).unwrap();
+            ids.push(id);
+        }
+
+        let (kept, cut) = d.limit_linked_swatches(2);
+        assert_eq!(kept, HashSet::from(["A", "B"].map(String::from)));
+        assert_eq!(cut, HashSet::from(["C", "D", "Fade"].map(String::from)));
+        let paint = |i: usize| node_paints(d.node(ids[i]).unwrap()).next().unwrap().clone();
+        let links = [(0, "A"), (1, REGISTRATION), (2, "A"), (3, "B"), (6, "B")];
+        assert!(links.iter().all(|(i, name)| paint(*i) == linked(red, name)));
+        assert_eq!(paint(4), Paint::solid(red));
+        let Paint::Gradient(g) = paint(5) else { panic!("{:?}", paint(5)) };
+        assert_eq!(g.swatch, None);
+        assert_eq!(g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect::<Vec<_>>(), [Some("A"), None]);
     }
 
     /// A document with a grouped global swatch "Brand", a rectangle filled with it and an unlinked one.

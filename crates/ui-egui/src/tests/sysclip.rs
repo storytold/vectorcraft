@@ -56,12 +56,21 @@ pub(super) struct Board {
     copy_before_bitmap_read: Option<Vec<Flavour>>,
     /// Another app copies this right before the app's next read of text alone.
     copy_before_text_read: Option<Vec<Flavour>>,
+    /// Another app copies this right after the app's next read that gives this type.
+    copy_after_type: Option<(&'static str, Vec<Flavour>)>,
+    /// The work of every read prepared for later reads what the clipboard holds when it runs.
+    defer_reads: bool,
     /// A read of a bitmap alone moves the change counter and leaves what the clipboard holds as it
     /// is, as when the app that copied supplies the bitmap only once it is asked for (delayed
     /// rendering).
     render_on_bitmap_read: bool,
     /// Start the bitmap transfer only when the returned work runs.
     defer_bitmap_read: bool,
+    /// The other apps' formats and the text are read only when the returned work runs, as the
+    /// clipboards of macOS and Linux read them.
+    defer_public_reads: bool,
+    /// Once the app has read the text, asking for these formats finds the clipboard busy.
+    busy_after_text_read: Option<&'static [&'static str]>,
     /// The file-list transfer started by the deferred paste still occupies the text reader.
     busy_text_probe: bool,
     /// Text observation made after a deferred bitmap transfer fails.
@@ -162,6 +171,12 @@ impl ClipboardBackend for Fake {
                 b.copy_elsewhere(copied);
             }
         }
+        if let Some(f) = &found {
+            let mut b = self.board();
+            if let Some((_, copied)) = b.copy_after_type.take_if(|(mime, _)| *mime == f.mime) {
+                b.copy_elsewhere(copied);
+            }
+        }
         Ok(found.map(|f| {
             // A bitmap found as "any bitmap" comes back raw, as a backend reads one.
             let any_bitmap = f.mime.starts_with("image/") && f.mime != SVG && mimes.contains(&BITMAP) && !mimes.contains(&f.mime);
@@ -173,9 +188,25 @@ impl ClipboardBackend for Fake {
     }
 
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        {
+            let b = self.board();
+            if b.text_reads > 0 && b.busy_after_text_read.is_some_and(|busy| mimes == busy) {
+                return Err(ClipboardError::Busy);
+            }
+        }
         if mimes == [BITMAP] && self.board().defer_bitmap_read {
             let mut backend = Fake(Arc::clone(&self.0));
             return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
+        }
+        let defer = {
+            let b = self.board();
+            b.defer_reads || (b.defer_public_reads && (mimes == PUBLIC_ORDER || mimes == [TEXT]))
+        };
+        if defer {
+            let held = self.find(mimes).is_some();
+            let mut backend = Fake(Arc::clone(&self.0));
+            let mimes: Vec<String> = mimes.iter().map(|m| (*m).to_string()).collect();
+            return Ok(held.then(|| -> TryLaterRead { Box::new(move || backend.read(&mimes.iter().map(String::as_str).collect::<Vec<_>>(), limit)) }));
         }
         Ok(self.read(mimes, limit)?.map(|f| -> TryLaterRead { Box::new(move || Ok(Some(f))) }))
     }
@@ -213,6 +244,10 @@ impl ClipboardBackend for Fake {
             return mimes.contains(&TEXT) && self.find(&[TEXT]).is_some();
         }
         self.find(mimes).is_some()
+    }
+
+    fn formats(&mut self) -> Vec<String> {
+        self.board().flavours.iter().map(|f| f.mime.to_string()).collect()
     }
 }
 
@@ -295,12 +330,39 @@ pub(super) fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
     board.lock().unwrap().busy_text_probe = busy;
 }
 
+/// Another app copies `flavours` right before the app's next read of text alone.
+pub(super) fn copy_before_next_text_read(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_before_text_read = Some(flavours);
+}
+
+/// The other apps' formats and the text are read only when the work of a deferred read runs.
+pub(super) fn defer_public_reads(board: &Arc<Mutex<Board>>) {
+    board.lock().unwrap().defer_public_reads = true;
+}
+
+/// Another app opens the clipboard once the app has read its text: asking for `mimes` is then busy.
+pub(super) fn busy_after_text_read(board: &Arc<Mutex<Board>>, mimes: &'static [&'static str]) {
+    board.lock().unwrap().busy_after_text_read = Some(mimes);
+}
+
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with
 /// `keep_others`, the formats other than text are written.
 pub(super) fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others: bool) {
     let mut b = board.lock().unwrap();
     b.partial = true;
     b.partial_keeps_others = keep_others;
+}
+
+/// Another app copies `flavours` right after the app's next read that gives data of type `mime`.
+pub(super) fn copy_after_read_of(board: &Arc<Mutex<Board>>, mime: &'static str, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_after_type = Some((mime, flavours));
+}
+
+/// With `defer`, the reads the app prepares for later give what the clipboard holds as they run.
+pub(super) fn defer_reads(board: &Arc<Mutex<Board>>, defer: bool) {
+    board.lock().unwrap().defer_reads = defer;
 }
 
 /// Another app copies `data` of type `mime` while the app's next write tries to open the
@@ -651,12 +713,13 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     let mut limits = ClipboardLimits::DEFAULT;
     limits.app_bytes = 64;
     let mut cb = Clipboard::new(MemoryClipboard::default()).limits(limits);
-    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &Arc::default()));
+    let notes = Arc::default();
+    let (parts, _) = crate::sysclip::rendered(crate::sysclip::copy_parts(&clip, true, false, false, &notes), &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Ok(Written::Written));
     let held: Vec<_> = [PRIVATE, OBJECTS, SVG, PNG, TEXT].into_iter().filter(|mime| cb.has(&[mime])).collect();
     assert_eq!(held, [SVG, PNG, TEXT]);
 
-    let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)]);
+    let (parts, _) = crate::sysclip::rendered(vec![CopyPart::later(SVG, || None)], &notes);
     assert_eq!(cb.copy(ClipCopy::new(parts)), Err(ClipboardError::NoFormat));
     assert!(cb.has(&[SVG, PNG, TEXT]), "the clipboard keeps the earlier copy");
 }
@@ -852,7 +915,7 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
     copy_rect(&mut app);
     drop(hold);
     background::wait_all(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT]);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT]);
     let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
     copy_elsewhere(&board, vec![(EMF, emf)]);
     run(&mut app, "edit.paste", json!({}));
@@ -866,6 +929,63 @@ fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
         });
     }
     assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
+}
+
+/// The metafile stays between the PDF and the PNG when On Copy: PDF is on, and comes first of the
+/// formats other apps read when both preferences are off, for Copy and for Cut.
+#[test]
+fn the_metafile_comes_before_the_picture_with_any_clipboard_preferences() {
+    let (mut app, board) = app();
+    app.session.clipboard_metafile = true;
+    run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PDF, EMF, PNG, TEXT]);
+    run(&mut app, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
+    run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+    run(&mut app, "edit.cut", json!({}));
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, EMF, PNG]);
+}
+
+/// The metafile of art it can't show as it looks (50% opacity, a blending mode, an opacity mask)
+/// goes after the PNG, for Copy and for Cut, made on the worker or at once, and
+/// `clipboard.flavours` lists the same order, the text last. Type keeps the metafile first: its note
+/// is about editing.
+#[test]
+fn a_metafile_that_changes_the_look_comes_after_the_picture() {
+    let picture_first = [PRIVATE, OBJECTS, SVG, PNG, EMF, TEXT];
+    let metafile_first = [PRIVATE, OBJECTS, SVG, EMF, PNG, TEXT];
+    let square = |app: &mut VectorcraftApp, x: i32| {
+        let id = run(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 20}))["id"].clone();
+        run(app, "paint.setFill", json!({"color": "#ff0000"}));
+        id
+    };
+    for worker in [false, true] {
+        let (mut app, board) = if worker { app_with_worker() } else { app() };
+        app.session.clipboard_metafile = true;
+        let words = run(&mut app, "text.create", json!({"x": 20, "y": 200, "text": "Words"}))["id"].clone();
+        let (faint, blended) = (square(&mut app, 10), square(&mut app, 60));
+        let (art, mask) = (square(&mut app, 110), square(&mut app, 120));
+        run(&mut app, "transparency.set", json!({"ids": [faint], "opacity": 50}));
+        run(&mut app, "transparency.set", json!({"ids": [blended], "blend": "multiply"}));
+        let masked = run(&mut app, "transparency.makeOpacityMask", json!({"ids": [art, mask]}))["id"].clone();
+        for (what, id, order) in [
+            ("50% opacity", faint, picture_first),
+            ("a blending mode", blended, picture_first),
+            ("an opacity mask", masked, picture_first),
+            ("type", words, metafile_first),
+        ] {
+            run(&mut app, "select.set", json!({"ids": [id]}));
+            for command in ["edit.copy", "edit.cut"] {
+                run(&mut app, command, json!({}));
+                background::wait_all(&mut app);
+                assert_eq!(written(&board), order, "worker {worker}: {command} of {what}");
+                let listed: Vec<_> = order.into_iter().filter(|m| ![PRIVATE, OBJECTS].contains(m)).collect();
+                assert_eq!(run(&mut app, "clipboard.flavours", json!({}))["flavours"], json!(listed), "worker {worker}: {command} of {what}");
+            }
+        }
+    }
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
@@ -1769,7 +1889,7 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
 
 /// The flavour Paste reads from the system clipboard, at once or (`defer`) through the work that
 /// finishes the read off the UI thread.
-fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
+pub(super) fn system_read(app: &mut VectorcraftApp, defer: bool) -> Result<Option<Flavour>, String> {
     match app.adopt_system_clipboard_or_defer(defer)? {
         Some(make) => make().0.map(|f| f.map(SystemPaste::into_flavour)),
         None => Ok(None),

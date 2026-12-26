@@ -36,6 +36,7 @@ use craft::ui::display::{Badge, Elide, Shade, Spinner, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, show_notes_again, text_field};
 use crate::VectorcraftApp;
@@ -92,6 +93,8 @@ pub(crate) struct FindLinksDialog {
     request: Option<Request>,
     search_folder: String,
     asked: Asked<()>,
+    /// The file-access scope the search started in, which its files are read in.
+    scope: ScopeHandle,
     can_pick: bool,
     /// The folder of the document, when it was saved: where Copy copies to.
     copy_folder: Option<String>,
@@ -106,6 +109,7 @@ impl FindLinksDialog {
             request: None,
             search_folder: String::new(),
             asked: Asked::default(),
+            scope: ScopeHandle::capture(),
             can_pick: file_asks::can(app, PickKind::Folder),
         }
     }
@@ -244,6 +248,8 @@ impl StackDialog for FindLinksDialog {
     fn json_fields(&self) -> Option<Value> {
         Some(Value::Object(self.fields.clone()))
     }
+
+    super::batch::sets_all_or_none!(fields, search_folder);
 
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
@@ -525,17 +531,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if d.request.is_none() && text(&d.fields, "state") != "searching" {
             return None;
         }
-        Some((d.fields.clone(), d.request.take()))
+        let request = d.request.take();
+        if matches!(request, Some(Request::Search(_))) {
+            d.scope = ScopeHandle::capture();
+        }
+        Some((d.fields.clone(), request, d.scope.clone()))
     });
-    let Some((mut fields, request)) = taken else {
+    let Some((mut fields, request, scope)) = taken else {
         return;
     };
     let before = fields.clone();
     let done = match request {
         Some(Request::Search(folder)) => start_search(app, &mut fields, &folder),
-        Some(Request::Stop) => app.run("links.findFiles", json!({ "stop": true })).map(|_| follow(app, &mut fields)),
+        Some(Request::Stop) => app.run("links.findFiles", json!({ "stop": true })).map(|_| scope.run(|| follow(app, &mut fields))),
         None => {
-            follow(app, &mut fields);
+            scope.run(|| follow(app, &mut fields));
             Ok(())
         }
     };

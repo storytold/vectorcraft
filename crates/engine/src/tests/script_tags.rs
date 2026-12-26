@@ -6,37 +6,7 @@ use vectorcraft_doc::{MAX_TAG_TEXT, MAX_TAGS, ObjectTag};
 
 use crate::*;
 
-fn run(s: &mut Session, source: &str) -> Result<Value> {
-    s.execute("script.run", &json!({"source": source, "name": "t.js"}))
-}
-
-/// What the run logged.
-fn log(s: &mut Session, source: &str) -> Vec<Value> {
-    let r = run(s, source).unwrap_or_else(|e| panic!("{source}: {e}"));
-    r["log"].as_array().cloned().unwrap_or_default()
-}
-
-/// The message of the run's failure.
-fn failure(s: &mut Session, source: &str) -> String {
-    run(s, source).map(|r| panic!("{source} ran: {r}")).unwrap_err().to_string()
-}
-
-fn rect(s: &mut Session, x: f64, y: f64) -> NodeId {
-    NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap())
-}
-
-/// A document with two rectangles.
-fn doc() -> (Session, NodeId, NodeId) {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    let a = rect(&mut s, 10.0, 20.0);
-    let b = rect(&mut s, 100.0, 100.0);
-    (s, a, b)
-}
-
-fn undo_steps(s: &Session) -> usize {
-    s.active().unwrap().history.undo.len()
-}
+include!("support/script_tags.rs");
 
 fn tags(s: &Session, id: NodeId) -> Vec<(String, String)> {
     let d = &s.active().unwrap().doc;
@@ -146,70 +116,6 @@ fn an_object_takes_at_most_64_tags() {
     let e = failure(&mut s, "app.activeDocument.pageItems[1].tags.add();");
     assert!(e.contains("64 tags"), "{e}");
     assert_eq!(tags(&s, a).len(), MAX_TAGS);
-}
-
-#[test]
-fn a_tag_goes_stale_when_it_or_its_item_is_deleted() {
-    let (mut s, a, b) = doc();
-    s.execute("object.tag.add", &json!({"id": a.0, "name": "x"})).unwrap();
-    s.execute("object.tag.add", &json!({"id": b.0, "name": "y"})).unwrap();
-    let e = failure(&mut s, "var t = app.activeDocument.pageItems[0].tags[0]; t.remove(); t.name;");
-    assert!(e.contains("Stale tag"), "{e}");
-    // `typename` throws too, on a deleted tag and on the tags of a deleted item (each failed run
-    // put the document back).
-    let e = failure(&mut s, "var t = app.activeDocument.pageItems[0].tags[0]; t.remove(); t.typename;");
-    assert!(e.contains("Stale tag"), "{e}");
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[1], all = i.tags; i.remove(); all.typename;");
-    assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[1], t = i.tags[0], all = i.tags; i.remove(); all.length;");
-    assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[1], t = i.tags[0]; i.remove(); t.value;");
-    assert!(e.contains("Stale page item"), "{e}");
-    // A tag added after another was deleted does not take the deleted one's place.
-    let e = failure(&mut s, "var all = app.activeDocument.pageItems[0].tags, t = all[0]; t.remove(); all.add(); t.name;");
-    assert!(e.contains("Stale tag"), "{e}");
-    // Nor after the run undoes the add: the undone document's next id does not give the tag's id
-    // out again.
-    let e = failure(&mut s, "var all = app.activeDocument.pageItems[0].tags, t = all.add(); vc.run('edit.undo'); all.add().name = 'u'; t.name;");
-    assert!(e.contains("Stale tag"), "{e}");
-    // Nor when the deleted tag's id was ahead of the document's next id (a tag pasted from
-    // another document).
-    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let ahead = d.peek_next_id() + 2;
-    d.node_mut(a).unwrap().edit_attrs(|at| at.tags = vec![ObjectTag { id: ahead, name: "p".into(), value: String::new() }]);
-    let e = failure(&mut s, "var all = app.activeDocument.pageItems[0].tags, t = all[0]; t.remove(); all.add(); all.add(); all.add(); t.name;");
-    assert!(e.contains("Stale tag"), "{e}");
-}
-
-#[test]
-fn tag_commands_check_their_params_and_skip_unchanged_edits() {
-    let (mut s, a, _) = doc();
-    let tag = s.execute("object.tag.add", &json!({"id": a.0, "name": "k"})).unwrap()["tag"].as_u64().unwrap();
-    let before = undo_steps(&s);
-    assert_eq!(s.execute("object.tag.set", &json!({"id": a.0, "tag": tag, "name": "k"})).unwrap()["changed"], false);
-    assert_eq!(s.execute("object.tag.removeAll", &json!({"ids": []})).unwrap()["changed"], 0);
-    assert_eq!(undo_steps(&s), before);
-    let too_long = "x".repeat(MAX_TAG_TEXT + 1);
-    for (id, p) in [
-        ("object.tag.add", json!({"id": a.0, "name": too_long})),
-        ("object.tag.add", json!({"id": a.0, "value": 3})),
-        ("object.tag.add", json!({"id": a.0, "name": null})),
-        ("object.tag.set", json!({"id": a.0, "tag": tag, "name": null, "value": "updated"})),
-        ("object.tag.set", json!({"id": a.0, "tag": tag, "value": null})),
-        ("object.tag.add", json!({"id": 999_999})),
-        ("object.tag.add", json!({"id": "1"})),
-        ("object.tag.set", json!({"id": a.0, "tag": tag})),
-        ("object.tag.set", json!({"id": a.0, "tag": tag + 1, "name": "n"})),
-        ("object.tag.remove", json!({"id": a.0, "tag": -1})),
-        ("object.tag.removeAll", json!({"ids": [999_999]})),
-        ("object.tags", json!({})),
-    ] {
-        assert!(s.execute(id, &p).is_err(), "{id} {p}");
-    }
-    let layer = s.active().unwrap().doc.layers[0].id;
-    assert!(s.execute("object.tag.add", &json!({"id": layer.0})).is_err());
-    assert_eq!(undo_steps(&s), before);
-    assert_eq!(s.execute("object.tags", &json!({"id": a.0})).unwrap(), json!({"tags": [{"tag": tag, "name": "k", "value": ""}]}));
 }
 
 #[test]
