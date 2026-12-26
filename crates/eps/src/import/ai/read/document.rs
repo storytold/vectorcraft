@@ -1297,19 +1297,23 @@ impl<'a> Reader<'a> {
 
     /// VectorCraft's own entries in a group's dictionary `o`, which say what the group stands for
     /// ([`LayerMark`]). One that isn't on a group, or that can't be read, says nothing. A group that the
-    /// file refers to, by its XML id or from an asset, isn't only a layer's art: it stays in the document.
+    /// file refers to, by its XML id or from an asset, isn't only a layer's art: it stays in the document
+    /// ([`Self::layer_mask`]). A group can have several dictionaries, and any of them can refer to it.
     fn layer_mark(&mut self, o: &Obj) {
+        let referred = o.xml_uid().is_some() || self.asset_may_list(o);
         let mark = if o.nums(crate::ai_editing::LAYER_MASK_KEY).first() == Some(&1.0) {
-            if o.xml_uid().is_some() || self.asset_may_list(o) {
-                return;
-            }
-            LayerMark::Art
-        } else if let Some(settings) = o.text(crate::ai_editing::SUBLAYER_KEY).and_then(|text| serde_json::from_str(&text).ok()) {
-            LayerMark::Sublayer(settings)
+            (!referred).then_some(LayerMark::Art)
         } else {
-            return;
+            o.text(crate::ai_editing::SUBLAYER_KEY).and_then(|text| serde_json::from_str(&text).ok()).map(LayerMark::Sublayer)
         };
-        if let Some(id) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.id) {
+        if !referred && mark.is_none() {
+            return;
+        }
+        let Some(id) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.id) else { return };
+        if referred {
+            self.referred_groups.insert(id);
+        }
+        if let Some(mark) = mark {
             self.layer_marks.insert(id, mark);
         }
     }

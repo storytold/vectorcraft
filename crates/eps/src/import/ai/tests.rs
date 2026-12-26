@@ -147,6 +147,36 @@ fn a_group_marked_as_a_layers_art_stays_when_the_file_refers_to_it() {
     assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::Path { .. }));
 }
 
+/// A group marked as all of a layer's art also stays when another of its dictionaries is the one that
+/// refers to it, before or after the mark and with or without the mark again. Several dictionaries that
+/// don't refer to it change nothing.
+#[test]
+fn a_group_marked_as_a_layers_art_stays_when_another_of_its_dictionaries_refers_to_it() {
+    let red = format!("{RED}{}f\n", rect_path(10.0, 10.0, 40.0, 40.0));
+    let two = |first: &str, second: &str| {
+        let dictionary = |entries: &str| format!("%_/ArtDictionary :\n{entries}%_;\n%_\n");
+        read_ok(&layer(&format!("0 A\nu\n{red}U\n{}{}9 () XW\n", dictionary(first), dictionary(second))))
+    };
+    let art = format!("{LAYER_ART}{GRAY_MASK}");
+    let xml = "%_/XMLUID : (XMLID_1_) ; (AI10_ArtUID) ,\n%_() /String (AIArtName) ,\n";
+    let id = "%_5 /Real (artId) ,\n";
+    for entry in [xml, id] {
+        let again = format!("{LAYER_ART}{entry}");
+        for (first, second) in [(art.as_str(), entry), (art.as_str(), again.as_str()), (entry, art.as_str())] {
+            let r = two(first, second);
+            let [group] = r.doc.layers[0].children().unwrap().as_slice() else { panic!("one object in the layer") };
+            assert!(matches!(group.kind, NodeKind::Group { .. }) && group.extras().mask.is_some(), "{first} then {second}: {group:?}");
+            assert!(r.doc.layers[0].extras().mask.is_none(), "the mask is the group's: {first} then {second}");
+            if entry == xml {
+                assert_eq!(r.xml_ids.get("XMLID_1_"), Some(&Some(group.id)), "{first} then {second}");
+            }
+        }
+    }
+    let r = two(&art, LAYER_ART);
+    assert!(r.doc.layers[0].extras().mask.is_some(), "nothing refers to the group");
+    assert!(matches!(r.doc.layers[0].children().unwrap()[0].kind, NodeKind::Path { .. }));
+}
+
 /// The settings of a sublayer in a masked layer's art are taken as far as they can be read: a color
 /// that isn't a preset is the first one, and images are dimmed to 100 % at most. A group whose
 /// settings can't be read stays a group. The sublayer keeps its settings also when the layer's art is
