@@ -12,6 +12,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
 use super::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
+use crate::session::each_text_where;
 
 /// Share the copy budget for stored-art writeback and automatic layer reflow
 /// across all roots and passes of one edit.
@@ -328,16 +329,29 @@ pub(crate) fn refresh_all_after_measurement(before: Option<&Document>, doc: &mut
 /// shapes. So does type with shapes made elsewhere ([`Pass::Measured`]). Art whose shapes stay is still
 /// shared.
 pub(crate) fn refresh_stored_after_measurement(before: &Document, doc: &mut Document) -> Option<&'static str> {
+    if !super::repeater::stored_art_has_wrap(doc) {
+        return None;
+    }
+    refresh_stored_within(before, doc, left_by_layers(doc, MAX_WRAP_WORK))
+}
+
+/// What the wrap work of `doc`'s layers leaves of `most`.
+fn left_by_layers(doc: &Document, most: usize) -> usize {
+    most.saturating_sub(vectorcraft_doc::text::wrap_copy_units(doc))
+}
+
+/// [`refresh_stored_after_measurement`] for a clipboard, whose layers keep the shapes of their type: all
+/// of the limit is for the stored art.
+pub(crate) fn refresh_stored_alone_after_measurement(before: &Document, doc: &mut Document) -> Option<&'static str> {
     refresh_stored_within(before, doc, MAX_WRAP_WORK)
 }
 
-/// [`refresh_stored_after_measurement`] with room for `most` of the work.
+/// [`refresh_stored_after_measurement`] with room for `most` of the work, all of it for the stored art.
 fn refresh_stored_within(before: &Document, doc: &mut Document, most: usize) -> Option<&'static str> {
     if !super::repeater::stored_art_has_wrap(doc) {
         return None;
     }
-    let left = most.saturating_sub(vectorcraft_doc::text::wrap_copy_units(doc));
-    let mut budget = WrapRefreshBudget(left, Pass::Measured);
+    let mut budget = WrapRefreshBudget(most, Pass::Measured);
     let mut resolved: Option<Document> = None;
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let wrapped = super::repeater::refresh_stored_inline_wrap(resolved.as_ref().unwrap_or(before), doc, &mut budget);
@@ -353,6 +367,43 @@ fn refresh_stored_within(before: &Document, doc: &mut Document, most: usize) -> 
         resolved = Some(snapshot);
     }
     None
+}
+
+/// Resolves Text Wrap in the art that one command adds to a document, within one [`MAX_WRAP_WORK`].
+/// A call that exceeds the limit restores all its art, and later calls keep their shapes.
+pub(crate) struct AddedWrap {
+    budget: WrapRefreshBudget,
+    /// Says that the call that exceeded the limit kept all its shapes.
+    pub(crate) warning: Option<&'static str>,
+}
+
+impl AddedWrap {
+    pub(crate) fn new() -> Self {
+        Self { budget: WrapRefreshBudget::after_measurement(), warning: None }
+    }
+
+    /// Resolve Text Wrap in art added to `doc`'s symbols, graph designs or patterns, once its type is
+    /// measured: a library or a file gives the shapes that its own fonts made. `added` calls its closure
+    /// on that art in the document it is handed. Art that measuring would leave ([`Pass::Measured`])
+    /// keeps its shapes. If this call exceeds the limit, restore all its art and set a warning so
+    /// inline layout sees the same symbol sizes as before the call.
+    pub(crate) fn resolve(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
+        let mut wraps = false;
+        added(doc, &mut |art| vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| wraps |= n.extras().wrap.is_some()));
+        if !wraps || self.warning.is_some() {
+            return;
+        }
+        let snapshot = doc.clone();
+        let mut before = snapshot.clone();
+        // Type that is another node than in `doc` counts as changed.
+        added(&mut before, &mut |art| {
+            each_text_where(art, &mut |_| true, &mut |_| {});
+        });
+        if super::repeater::refresh_stored_inline_wrap(&before, doc, &mut self.budget).is_err() {
+            *doc = snapshot;
+            self.warning = Some(KEPT_SHAPES);
+        }
+    }
 }
 
 /// A wrap object can contain type. Its saved outline may have been measured in a different
@@ -786,10 +837,12 @@ mod tests {
         let (frame, source) = (NodeId(area_type(&mut s)), NodeId(ellipse(&mut s)));
         s.execute("object.textWrap.make", &json!({"ids": [source.0]})).unwrap();
         let mut before = (*s.doc().unwrap().doc).clone();
-        // The wrap object of the symbols is the ellipse grouped with type, which has no bounds here.
+        // The wrap object of the symbols is the ellipse grouped with type measured inside the ellipse's
+        // box, so the shape is as wide as the ellipse.
         let mut ellipse = before.node(source).unwrap().clone();
         let wrap = ellipse.extras_mut().wrap.take();
-        let label = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+        let mut label = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Label", Default::default());
+        label.cached_bounds = Some(craft_geom::Rect::new(190.0, 140.0, 210.0, 160.0));
         let label = vectorcraft_doc::Node::new(before.alloc_id(), NodeKind::Text(Box::new(label)));
         let mut object = vectorcraft_doc::Node::group(before.alloc_id(), vec![Arc::new(ellipse), Arc::new(label)]);
         object.extras_mut().wrap = wrap;
@@ -815,13 +868,30 @@ mod tests {
         let layers = vectorcraft_doc::text::wrap_copy_units(&measured);
         let each = vectorcraft_doc::text::symbol_wrap_copy_units(&measured.symbols[0].art, true);
         assert!(layers > 0 && each > 0);
+        let within = |doc: &mut vectorcraft_doc::Document, most| super::refresh_stored_within(&before, doc, super::left_by_layers(&measured, most));
         let mut room = measured.clone();
-        assert_eq!(super::refresh_stored_within(&before, &mut room, layers + 2 * each), None);
+        assert_eq!(within(&mut room, layers + 2 * each), None);
         assert_eq!(shapes(&room), (100.0, 100.0));
         let mut full = measured.clone();
-        assert_eq!(super::refresh_stored_within(&before, &mut full, layers + 2 * each - 1), Some(super::KEPT_SHAPES));
+        assert_eq!(within(&mut full, layers + 2 * each - 1), Some(super::KEPT_SHAPES));
         assert_eq!(shapes(&full), (100.0, 300.0));
         assert!(Arc::ptr_eq(&full.symbols[1].art, &measured.symbols[1].art));
+        // The symbols that one command adds share the work too.
+        let mut added = measured.clone();
+        let mut wrap = super::AddedWrap { budget: super::WrapRefreshBudget(2 * each - 1, super::Pass::Measured), warning: None };
+        for (i, warning) in [None, Some(super::KEPT_SHAPES)].into_iter().enumerate() {
+            wrap.resolve(&mut added, |doc, art| art(&mut doc.symbols[i].art));
+            assert_eq!(wrap.warning, warning, "symbol {i}");
+        }
+        assert_eq!(shapes(&added), (100.0, 300.0));
+
+        let mut added = measured.clone();
+        let mut wrap = super::AddedWrap { budget: super::WrapRefreshBudget(2 * each - 1, super::Pass::Measured), warning: None };
+        wrap.resolve(&mut added, |doc, art| doc.symbols.iter_mut().for_each(|s| art(&mut s.art)));
+        assert_eq!(wrap.warning, Some(super::KEPT_SHAPES));
+        for (added, measured) in added.symbols.iter().zip(&measured.symbols) {
+            assert!(Arc::ptr_eq(&added.art, &measured.art));
+        }
     }
 
     #[test]

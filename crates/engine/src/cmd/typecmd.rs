@@ -673,14 +673,7 @@ where
     if !same(&unfitted(a), &unfitted(b)) {
         return false;
     }
-    let mut sizes = std::collections::HashMap::new();
-    for n in a.iter().chain(b) {
-        let mut note = |t: &TextObject| {
-            sizes.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).filter_map(|i| Some((i.symbol.clone(), i.bounds?))));
-            false
-        };
-        has_text_where(n, &mut note);
-    }
+    let sizes = inline_sizes(a, b);
     let mut fit = |t: &mut TextObject| {
         if !fits_itself(t) {
             return t.normalize_paras();
@@ -692,6 +685,19 @@ where
     };
     let (a, b) = (changed(a, &mut waits, &mut fit), changed(b, &mut waits, &mut fit));
     same(&a, &b)
+}
+
+/// The sizes that the inline graphics in `a` and `b` have, by the symbol they show.
+pub(crate) fn inline_sizes(a: &[Arc<Node>], b: &[Arc<Node>]) -> std::collections::HashMap<String, craft_geom::Rect> {
+    let mut sizes = std::collections::HashMap::new();
+    for n in a.iter().chain(b) {
+        let mut note = |t: &TextObject| {
+            sizes.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).filter_map(|i| Some((i.symbol.clone(), i.bounds?))));
+            false
+        };
+        has_text_where(n, &mut note);
+    }
+    sizes
 }
 
 /// Take out of `t` what laying it out sets, to compare it without a layout: the top and height of

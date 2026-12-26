@@ -26,22 +26,22 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind,
-    PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art, name_template_sources,
+    PatternDef, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, TextObject, TextStyleDef, comparable_art, name_template_sources,
     name_template_sources_in,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::inline::symbols_sized;
-use super::super::repeater::{refresh_stored_inline_wrap, stored_art_has_wrap};
+use super::super::repeater::stored_art_has_wrap;
 use super::super::textstyles::same_def;
-use super::super::textwrap::WrapRefreshBudget;
-use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
+use super::super::textwrap::AddedWrap;
+use super::super::typecmd::{inline_sizes, refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
 use super::super::{EngineError, Result, bad, unique_name};
 use super::Clipboard;
-use crate::session::remeasure_tree;
+use crate::session::{each_text_where, remeasure_tree};
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1177,34 +1177,45 @@ pub(in crate::cmd) fn same_but_ids(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     a == b || (a.len() == b.len() && (same(a, b) || same_once_fitted(a, b, same)))
 }
 
-/// The art of a definition with its type measured and wrapped in the fonts now. A document's
-/// definitions are; a library's keep what the fonts gave when it was read or saved. `None` for art
-/// without a wrap object.
-pub(in crate::cmd) fn wrapped_now(art: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
-    let mut before = Document::new(1.0, 1.0);
-    before.patterns = vec![PatternDef::new("", art.to_vec())];
-    if !stored_art_has_wrap(&before) {
+/// The art of a definition with its type measured and wrapped in the fonts now, whatever shapes it is
+/// stored with and whether its type is measured already. An inline graphic without a size has the one
+/// `sizes` gives its symbol. Past the work limit the art keeps its shapes. `None` for art without a
+/// wrap object.
+fn wrapped_now(art: &[Arc<Node>], sizes: &HashMap<String, craft_geom::Rect>) -> Option<Vec<Arc<Node>>> {
+    let mut now = Document::new(1.0, 1.0);
+    now.patterns = vec![PatternDef::new("", art.to_vec())];
+    if !stored_art_has_wrap(&now) {
         return None;
     }
-    let mut now = before.clone();
+    let mut lacks_size = |t: &TextObject| t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| i.bounds.is_none());
+    let mut size = |t: &mut TextObject| {
+        for i in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+            i.bounds = i.bounds.or_else(|| sizes.get(&i.symbol).copied());
+        }
+    };
     for n in now.patterns.iter_mut().flat_map(|p| &mut p.art) {
+        each_text_where(n, &mut lacks_size, &mut size);
         remeasure_tree(n);
     }
-    // The inline graphics keep their sizes: the symbols they show are not here. Past the work limit
-    // the art keeps its shapes.
-    let _ = refresh_stored_inline_wrap(&before, &mut now, &mut WrapRefreshBudget::after_measurement());
+    AddedWrap::new().resolve(&mut now, |d, art| d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).for_each(art));
     now.patterns.pop().map(|p| p.art)
 }
 
-/// [`same_but_ids`] for the art of definitions: art with wrap objects is also the same once both are
-/// [`wrapped_now`].
-pub(in crate::cmd) fn same_definition(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
-    same_but_ids(a, b) || (a.len() == b.len() && wrapped_now(a).zip(wrapped_now(b)).is_some_and(|(a, b)| same_but_ids(&a, &b)))
+/// Are `a` and `b`, the art of two definitions with wrap objects, the same by `same` once both are
+/// wrapped in the fonts now ([`wrapped_now`])? An inline graphic without a size has the size that one
+/// of the same symbol in the other art has.
+pub(in crate::cmd) fn same_wrapped_now(a: &[Arc<Node>], b: &[Arc<Node>], same: impl Fn(&[Arc<Node>], &[Arc<Node>]) -> bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let sizes = inline_sizes(a, b);
+    wrapped_now(a, &sizes).is_some_and(|a| wrapped_now(b, &sizes).is_some_and(|b| same(&a, &b)))
 }
 
-/// Do graph designs `a` and `b` draw a column with the same art ([`same_definition`])?
-fn same_design(a: &GraphDesign, b: &GraphDesign) -> bool {
-    Arc::ptr_eq(&a.art, &b.art) || same_definition(std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
+/// [`same_but_ids`] for the art of definitions: art with wrap objects is also the same once both are
+/// wrapped in the fonts now ([`same_wrapped_now`]).
+pub(in crate::cmd) fn same_definition(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    same_but_ids(a, b) || same_wrapped_now(a, b, same_but_ids)
 }
 
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
@@ -1323,7 +1334,14 @@ impl<'c> Def<'c> {
             Def::Symbol(s, options) => d.symbols.iter().any(|x| {
                 x.name == name
                     && options.is_none_or(|o| SymbolOptions::of(d, name) == *o)
-                    && same_symbol_art(r, &as_copied(d, &x.art), &s.art, clipboard.redrawn_art(d, &s.art, false, out).as_ref())
+                    && {
+                        let ours = as_copied(d, &x.art);
+                        let redrawn = clipboard.redrawn_art(d, &s.art, false, out, false);
+                        same_symbol_art(r, &ours, &s.art, redrawn.as_ref())
+                            || clipboard
+                                .redrawn_art(d, &s.art, false, out, true)
+                                .is_some_and(|art| same_symbol_art(r, &ours, &s.art, Some(&art)))
+                    }
             }),
             Def::Pattern(p) => {
                 let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
@@ -1512,12 +1530,16 @@ pub(crate) struct Imported {
     /// `{kind, from, to}` for every resource the pasted objects now know under another name: added
     /// renamed, or a copy added renamed by an earlier paste.
     pub renamed: Vec<Value>,
-    /// File-font resources refused while binding pasted type.
+    /// File-font resources refused while binding pasted type, and Text Wrap shapes kept past the limit
+    /// on that work.
     pub warnings: Vec<String>,
     /// The graph designs the pasted graphs draw with that the document has under the same name
-    /// and that would draw them otherwise than the art they were pasted with: the document keeps
-    /// its own, and the pasted graphs are drawn again with it.
+    /// and that would draw them differently from their copied art. The document keeps its own
+    /// design or adds one whose type wraps differently in the current fonts.
     pub kept_designs: BTreeSet<String>,
+    /// Whether the pattern library's reuse check finds a different design after comparing both
+    /// designs with their wrap shapes resolved in the current fonts.
+    pub keeps_different_design: bool,
     /// The names of the symbols added to the document, whose art may hold graphs that draw with
     /// [`Self::kept_designs`].
     pub added_symbols: BTreeSet<String>,
@@ -1547,10 +1569,12 @@ impl Imported {
     /// no layouts, and until it has, an instance's box, a tile's art and an inline graphic are
     /// measured by an estimate. The art `d` had already is left as it is. In the art of symbols and
     /// patterns, type that shows symbols inline is laid out as the edit ends
-    /// ([`refresh_bounds_but_inline`]). In a graph design it is laid out here, around symbols of their
-    /// final sizes ([`symbols_sized`]): the same edit can draw a graph with the design, scaled by the
-    /// box of its art.
-    pub(crate) fn lay_out_added(&self, d: &mut Document) {
+    /// ([`refresh_bounds_but_inline`]). Resolve wrap in added symbols and patterns before measuring
+    /// graph designs around symbols at their final sizes ([`symbols_sized`]). Then resolve wrap in the
+    /// added designs, using the same work limit. A design past the limit keeps its saved wrap shapes
+    /// and its measured inline sizes. Designs whose wrap changes are marked in [`Self::kept_designs`],
+    /// and graphs in the added symbols that use those designs are drawn again here.
+    pub(crate) fn lay_out_added(&mut self, d: &mut Document, wrap: &mut AddedWrap) {
         if self.added_symbols.is_empty() && self.added_patterns.is_empty() && self.added_designs.is_empty() {
             return;
         }
@@ -1558,6 +1582,10 @@ impl Imported {
         refresh_bounds_but_inline(d, |d, lay| {
             d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| lay(&mut s.art));
             d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(lay);
+        });
+        wrap.resolve(d, |d, art| {
+            d.symbols.iter_mut().filter(|s| self.added_symbols.contains(&s.name)).for_each(|s| art(&mut s.art));
+            d.patterns.iter_mut().filter(|p| self.added_patterns.contains(&p.name)).flat_map(|p| p.art.iter_mut()).for_each(art);
         });
         let sized = (!self.added_designs.is_empty() && !self.added_symbols.is_empty()).then(|| symbols_sized(d));
         for i in 0..d.graph_designs.len() {
@@ -1567,7 +1595,33 @@ impl Imported {
                 d.graph_designs[i].art = art;
             }
         }
+        let measured: Vec<Arc<Node>> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
+        wrap.resolve(d, |d, art| {
+            d.graph_designs.iter_mut().filter(|g| self.added_designs.contains(&g.name)).for_each(|g| art(&mut g.art));
+        });
+        let changed: BTreeSet<String> =
+            d.graph_designs.iter().zip(&measured).filter(|(g, measured)| !Arc::ptr_eq(&g.art, measured)).map(|(g, _)| g.name.clone()).collect();
+        if !changed.is_empty() {
+            crate::cmd::graph::redraw_symbols_with_designs(d, &self.added_symbols, &changed);
+            self.kept_designs.extend(changed);
+        }
+        if let Some(warning) = wrap.warning {
+            log::warn!("{warning}");
+            self.warnings.push(warning.into());
+        }
     }
+
+    /// Give the reply `out` of a command that adds resources from a library the warnings of the import.
+    pub(crate) fn warn(warnings: &[String], out: &mut Value) {
+        if !warnings.is_empty() {
+            let warning = warnings.join("; ");
+            out["warning"] = json!(match out["warning"].as_str() {
+                Some(existing) => format!("{existing}; {warning}"),
+                None => warning,
+            });
+        }
+    }
+
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
     /// or white of `d`'s color mode. Fonts the copy carries are bound to the faces `d` holds.
@@ -1724,8 +1778,8 @@ impl Clipboard {
     /// document's are, while its image blobs are still the document's own under their keys. The type
     /// in the art added is laid out ([`Imported::lay_out_added`]).
     pub(crate) fn import_into(&self, d: &mut Document, choices: &SwatchChoices, same_doc: bool) -> Result<Imported> {
-        let out = self.try_import_into(d, choices, same_doc)?;
-        out.lay_out_added(d);
+        let mut out = self.try_import_into(d, choices, same_doc)?;
+        out.lay_out_added(d, &mut AddedWrap::new());
         Ok(out)
     }
 
@@ -1766,8 +1820,8 @@ impl Clipboard {
     /// other is matched on its own ([`loop_groups`]). Pasted back into its own document
     /// (`same_doc`), each definition of a loop is the document's of its name.
     fn import_used(&self, d: &mut Document, used: &Used, choices: &SwatchChoices, same_doc: bool) -> Result<Imported> {
-        let out = self.import_used_with_images(d, used, choices, same_doc, same_doc)?;
-        out.lay_out_added(d);
+        let mut out = self.import_used_with_images(d, used, choices, same_doc, same_doc)?;
+        out.lay_out_added(d, &mut AddedWrap::new());
         Ok(out)
     }
 
@@ -1885,19 +1939,25 @@ impl Clipboard {
                     };
                     // A symbol whose graphs the paste draws again with the document's designs is the
                     // document's one that holds its art drawn that way (an earlier paste added it).
-                    let redrawn = (!fresh
+                    let compares = !fresh
                         && !(same_doc && d.symbols.iter().any(|s| s.name == def.name))
-                        && d.symbols.iter().any(|s| copy_of(&def.name, &s.name)))
-                    .then(|| self.redrawn_art(d, &def.art, same_doc, &out))
-                    .flatten();
+                        && d.symbols.iter().any(|s| copy_of(&def.name, &s.name));
+                    let redrawn = compares.then(|| self.redrawn_art(d, &def.art, same_doc, &out, false)).flatten();
                     let ours: HashMap<String, Arc<Node>> =
                         d.symbols.iter().filter(|s| !fresh && copy_of(&def.name, &s.name)).map(|s| (s.name.clone(), as_copied(d, &s.art))).collect();
                     let r = &out.relink;
-                    let p = place(&mut d.symbols, def, same_doc, |a, b| {
+                    let names = || d.symbols.iter().map(|s| s.name.as_str());
+                    let matches_art = |n: &str, redrawn: Option<&Arc<Node>>| {
                         !fresh
-                            && options.is_none_or(|o| theirs.get(&a.name) == Some(o))
-                            && ours.get(&a.name).is_some_and(|art| same_symbol_art(r, art, &b.art, redrawn.as_ref()))
+                            && options.is_none_or(|o| theirs.get(n) == Some(o))
+                            && ours.get(n).is_some_and(|art| same_symbol_art(r, art, &def.art, redrawn))
+                    };
+                    // A copy whose graphs redraw for their wrap shapes can also match a held symbol.
+                    let matched = existing(&def.name, names(), same_doc, |n| matches_art(n, redrawn.as_ref())).or_else(|| {
+                        let art = compares.then(|| self.redrawn_art(d, &def.art, same_doc, &out, true)).flatten()?;
+                        existing(&def.name, names(), same_doc, |n| matches_art(n, Some(&art)))
                     });
+                    let p = matched.unwrap_or_else(|| place(&mut d.symbols, def, same_doc, |_, _| false));
                     if let Some(name) = p.new_name(&def.name) {
                         if let Some(o) = options {
                             o.give(d, &name);
@@ -2426,28 +2486,37 @@ impl Clipboard {
     }
 
     /// Whether design `ours` of document `d` would draw a pasted graph differently.
-    fn design_differs(&self, d: &Document, ours: &GraphDesign, same_doc: bool, out: &Imported) -> bool {
-        let copied = GraphDesign { name: ours.name.clone(), art: as_copied(d, &ours.art) };
-        let named = |g: &GraphDesign| {
-            let mut g = g.clone();
-            name_template_sources_in(&mut g.art, &|name| self.symbol_variants.get(name).map(|v| v.of.as_str()));
-            g
-        };
-        self.graph_designs.iter().find(|g| g.name == ours.name).is_none_or(|g| !same_design(&named(g), &copied))
-            || self.design_moved(&ours.name, same_doc, out)
+    /// With `as_drawn`, compare the saved wrap shapes. For reuse, compare the designs
+    /// with their wrap shapes resolved in the current fonts.
+    fn design_differs(&self, d: &Document, ours: &GraphDesign, same_doc: bool, out: &Imported, as_drawn: bool) -> bool {
+        let copied = as_copied(d, &ours.art);
+        self.graph_designs.iter().find(|g| g.name == ours.name).is_none_or(|g| {
+            if as_drawn && self.rewrapped_designs.contains(&g.name) {
+                return true;
+            }
+            let mut art = Arc::clone(&g.art);
+            name_template_sources_in(&mut art, &|name| self.symbol_variants.get(name).map(|v| v.of.as_str()));
+            let (a, b) = (std::slice::from_ref(&art), std::slice::from_ref(&copied));
+            let same = if as_drawn { same_but_ids(a, b) } else { same_definition(a, b) };
+            !same
+        }) || self.design_moved(&ours.name, same_doc, out)
     }
 
     /// Symbol art `art` relinked as `out` has placed its resources, with its graphs drawn again with
     /// the designs of `d` that draw them otherwise ([`Self::design_differs`]), as a paste that adds
     /// the symbol draws it, to compare ([`same_symbol_art`]). `None` when no graph of it draws with
     /// such a design.
-    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported) -> Option<Arc<Node>> {
+    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported, as_drawn: bool) -> Option<Arc<Node>> {
         let names = crate::cmd::graph::drawn_designs(art);
         if names.is_empty() {
             return None;
         }
-        let differs: BTreeSet<String> =
-            d.graph_designs.iter().filter(|x| names.contains(&x.name) && self.design_differs(d, x, same_doc, out)).map(|x| x.name.clone()).collect();
+        let differs: BTreeSet<String> = d
+            .graph_designs
+            .iter()
+            .filter(|x| names.contains(&x.name) && self.design_differs(d, x, same_doc, out, as_drawn))
+            .map(|x| x.name.clone())
+            .collect();
         if differs.is_empty() {
             return None;
         }
@@ -2471,12 +2540,14 @@ impl Clipboard {
         // and made again), or, from another document, the same art when a resource came in renamed
         // or a swatch took the document's color, that the design's art uses. (An SVG filter effect
         // carries its definition, so a filter that draws otherwise makes the art differ.)
-        let named = used.names.get(&Res::GraphDesign).into_iter().flatten();
-        let kept: Vec<String> = named
-            .filter(|n| d.graph_designs.iter().find(|x| x.name == **n).is_some_and(|x| self.design_differs(d, x, same_doc, out)))
-            .cloned()
-            .collect();
-        out.kept_designs.extend(kept);
+        for name in used.names.get(&Res::GraphDesign).into_iter().flatten() {
+            if let Some(design) = d.graph_designs.iter().find(|g| g.name == *name)
+                && self.design_differs(d, design, same_doc, out, true)
+            {
+                out.kept_designs.insert(name.clone());
+                out.keeps_different_design = out.keeps_different_design || self.design_differs(d, design, same_doc, out, false);
+            }
+        }
         for g in self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)) {
             if d.graph_designs.iter().any(|x| x.name == g.name) {
                 out.placed(Res::GraphDesign, &g.name, &Placed::Existing);
@@ -2491,6 +2562,9 @@ impl Clipboard {
             d.graph_designs.push(GraphDesign { name: g.name.clone(), art: Arc::new(art) });
             out.placed(Res::GraphDesign, &g.name, &Placed::Added);
             out.added_designs.insert(g.name.clone());
+            if self.rewrapped_designs.contains(&g.name) {
+                out.kept_designs.insert(g.name.clone());
+            }
         }
         Ok(())
     }
@@ -2606,8 +2680,8 @@ pub(crate) struct LoadedStyle {
 /// a pattern added under a free name and a pattern follows a style renamed on the way in. A style
 /// `d` has under its name, or a numbered copy of it ("Body 2"), that is the same once relinked is
 /// used; any other is added under a free name. → each style of `src` placed, in order, character
-/// styles first. An error, as [`Clipboard::import_into`] gives.
-pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, paras: bool) -> Result<Vec<LoadedStyle>> {
+/// styles first, and the warnings of the import. An error, as [`Clipboard::import_into`] gives.
+pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, paras: bool) -> Result<(Vec<LoadedStyle>, Vec<String>)> {
     let library = OnceCell::new();
     let used = Used::of_text_styles(&Defs::of(src, &library), chars, paras);
     let clip = Clipboard::with_used(src, &used, &library, vec![]);
@@ -2625,7 +2699,7 @@ pub(crate) fn import_text_styles(src: &Document, d: &mut Document, chars: bool, 
             placed.push(LoadedStyle { para, name, added });
         }
     }
-    Ok(placed)
+    Ok((placed, out.warnings))
 }
 
 /// Add to `d` the swatches, patterns, symbols and brushes (and what their art uses) that the
@@ -2639,7 +2713,7 @@ pub(crate) fn import_looks(
     d: &mut Document,
     look: &Appearance,
     attrs: &Map<String, Value>,
-) -> Result<(Appearance, Map<String, Value>)> {
+) -> Result<(Appearance, Map<String, Value>, Vec<String>)> {
     import_looks_with(src, d, look, attrs, &SwatchChoices::default())
 }
 
@@ -2650,7 +2724,7 @@ fn import_looks_with(
     look: &Appearance,
     attrs: &Map<String, Value>,
     choices: &SwatchChoices,
-) -> Result<(Appearance, Map<String, Value>)> {
+) -> Result<(Appearance, Map<String, Value>, Vec<String>)> {
     let library = OnceCell::new();
     let defs = Defs::of(src, &library);
     let mut used = Used::default();
@@ -2665,7 +2739,7 @@ fn import_looks_with(
     let (mut look, mut attrs) = (look.clone(), attrs.clone());
     out.relink.appearance(&mut look);
     out.relink.attrs(&mut attrs);
-    Ok((look, attrs))
+    Ok((look, attrs, out.warnings))
 }
 
 /// The character attributes of `attrs` that paint with a pattern, without its font and other paints.
@@ -2677,10 +2751,10 @@ fn pattern_paints(attrs: &Map<String, Value>) -> Map<String, Value> {
 /// Add to `d` the patterns that the character attributes `attrs` paint with, from `src`
 /// ([`pattern_resources`]), and relink `attrs` to them. A global or spot color of their art keeps
 /// its color, under a number where `d` gives its name another one.
-pub(crate) fn import_patterns(src: &Document, d: &mut Document, attrs: &mut Map<String, Value>) -> Result<()> {
-    let (_, paints) = import_looks_with(src, d, &Appearance::default(), &pattern_paints(attrs), &SwatchChoices::add_all())?;
+pub(crate) fn import_patterns(src: &Document, d: &mut Document, attrs: &mut Map<String, Value>) -> Result<Vec<String>> {
+    let (_, paints, warnings) = import_looks_with(src, d, &Appearance::default(), &pattern_paints(attrs), &SwatchChoices::add_all())?;
     attrs.extend(paints);
-    Ok(())
+    Ok(warnings)
 }
 
 /// A document holding the patterns that the character attributes `attrs` of `src` paint with and
@@ -2976,6 +3050,23 @@ mod tests {
         assert!(!same_definition(&art(1, 20.0, 6.0, true), &art(10, 20.0, 9.0, true)), "other options");
         assert!(same_definition(&art(1, 20.0, 6.0, false), &art(10, 20.0, 6.0, false)));
         assert!(!same_definition(&art(1, 20.0, 6.0, false), &art(10, 30.0, 6.0, false)), "no wrap object to make them from");
+        // A document's own art is measured already, and can still have the shapes it was stored with.
+        let mut measured = art(1, 20.0, 6.0, true);
+        assert!(remeasure_tree(&mut measured[0]));
+        assert!(same_definition(&measured, &art(10, 30.0, 6.0, true)));
+        assert!(!same_definition(&measured, &art(10, 30.0, 9.0, true)), "other options");
+        // In a document the inline graphics have the sizes of their symbols, which a library's lack.
+        let showing = |id: u64, width: f64, bounds: Option<craft_geom::Rect>| {
+            let mut art = art(id, width, 6.0, true);
+            let object = &mut Arc::make_mut(&mut art[0]).children_mut().unwrap()[1];
+            let NodeKind::Text(label) = &mut Arc::make_mut(object).kind else { panic!("expected type") };
+            let mut mark = vectorcraft_doc::InlineArt::new("Mark");
+            mark.bounds = bounds;
+            label.runs.push(vectorcraft_doc::TextRun::inline(mark, Default::default()));
+            art
+        };
+        let sized = showing(1, 20.0, Some(craft_geom::Rect::new(0.0, 0.0, 60.0, 10.0)));
+        assert!(same_definition(&sized, &showing(10, 30.0, None)));
     }
 
     /// Brushes whose art differs in its ids only are the same; another shape is not.

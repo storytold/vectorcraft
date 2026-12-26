@@ -1180,20 +1180,25 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
         remeasure_tree(tree);
     }
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+    let measured: Vec<_> = d.graph_designs.iter().map(|g| Arc::clone(&g.art)).collect();
     // Symbols, graph designs, patterns and opacity masks are copied whole, with the wrap objects of
-    // their area type.
-    let stored = cmd::textwrap::refresh_stored_after_measurement(&before, &mut d);
-    // Area type copied with its wrap objects follows the type in them. The clipboard holds objects
-    // of several layers in one, where type can lie under wrap objects of another layer: then it
-    // keeps its shapes until it is pasted.
-    let objects = if cmd::textwrap::wrapped_as_stored(&before) { cmd::textwrap::refresh_after_measurement(&mut d) } else { None };
+    // their area type. Area type copied with its wrap objects follows the type in them. The clipboard
+    // holds objects of several layers in one, where type can lie under wrap objects of another layer:
+    // then it keeps its shapes until it is pasted.
+    let (stored, objects) = if cmd::textwrap::wrapped_as_stored(&before) {
+        (cmd::textwrap::refresh_stored_after_measurement(&before, &mut d), cmd::textwrap::refresh_after_measurement(&mut d))
+    } else {
+        (cmd::textwrap::refresh_stored_alone_after_measurement(&before, &mut d), None)
+    };
+    let mut rewrapped_designs = clip.rewrapped_designs.clone();
+    rewrapped_designs.extend(d.graph_designs.iter().zip(&measured).filter(|(g, art)| !Arc::ptr_eq(&g.art, art)).map(|(g, _)| g.name.clone()));
     if let Some(warning) = stored.or(objects) {
         log::warn!("{warning}");
     }
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
-    Some(clip.with_type_of(d))
+    Some(Clipboard { rewrapped_designs, ..clip.with_type_of(d) })
 }
 
 /// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →

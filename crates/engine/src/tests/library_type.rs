@@ -8,8 +8,8 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{
-    Appearance, AreaFit, CharStyle, Document, GraphDesign, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol, TextKind, TextObject,
-    TextRun,
+    Appearance, AreaFit, CharStyle, Document, GraphDesign, GraphicStyle, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol,
+    TextKind, TextObject, TextRun, TextWrap, WrapShape,
 };
 
 use crate::cmd::typecmd::MEASURED;
@@ -264,6 +264,183 @@ fn a_library_graphic_styles_pattern_shows_the_documents_symbol_inline() {
     let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": lib, "name": "Lettered"}));
     assert_eq!(r["existing"], json!(["Lettered"]), "{r}");
     assert_eq!(doc(&s).patterns.len(), 1);
+}
+
+/// The width of the wrap shape that a file stores for the type of [`wrapped_art`].
+const STORED: f64 = 150.0;
+
+/// Area type below point type that it wraps around, with the shape that a wider font gave it.
+fn wrapped_art(id: u64) -> Vec<Arc<Node>> {
+    let mut area = type_object("words around a label");
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 180.0, 150.0)) };
+    let path = shapes::rectangle(Rect::new(0.0, -16.0, STORED, 8.0));
+    area.wrap = vec![WrapShape { path, member_ends: vec![], wrap: TextWrap::default() }];
+    let mut label = Node::new(NodeId(id + 1), NodeKind::Text(Box::new(type_object(NARROW))));
+    label.extras_mut().wrap = Some(TextWrap::default());
+    vec![node(id, area), Arc::new(label)]
+}
+
+/// The area type of [`wrapped_art`] wraps around the label as it is laid out, not in the shape stored.
+fn assert_wraps_now(art: &[Arc<Node>]) {
+    let label = text_of(&art[1]);
+    assert_laid_out(label);
+    let wrap = &text_of(&art[0]).wrap;
+    assert_eq!(wrap.len(), 1);
+    let (shape, label) = (wrap[0].path.bounds().unwrap(), label.bounds().unwrap());
+    assert!((shape.width() - label.width()).abs() < 1e-6 && shape.width() < STORED - 1.0, "{shape:?} around {label:?}");
+}
+
+fn first_column(graph: &Node) -> &Node {
+    let series = graph.children().unwrap().iter().find(|n| n.extras().series_index == Some(0)).unwrap();
+    &series.children().unwrap()[0]
+}
+
+fn graph_with_saved_wrap(s: &mut Session) -> Clipboard {
+    let id = run(s, "graph.create", json!({"type": "column", "x": 20, "y": 20, "width": 150, "height": 120, "rows": [[4], [8]]}))["id"]
+        .as_u64()
+        .unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(Node::group(NodeId(3000), wrapped_art(3001))) });
+    run(s, "select.set", json!({"ids": [id]}));
+    run(s, "graph.column", json!({"design": "Bar"}));
+    let column = first_column(doc(s).node(NodeId(id)).unwrap()).id;
+    // A name on the generated column distinguishes a redraw from a copy of the saved art.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(column).unwrap().name = Some("Saved column".into());
+    run(s, "select.set", json!({"ids": [id]}));
+    run(s, "edit.copy", json!({}));
+    assert_eq!(first_column(&s.clipboard.nodes[0]).name.as_deref(), Some("Saved column"));
+    s.clipboard.clone()
+}
+
+fn assert_column_is_redrawn(s: &mut Session) {
+    let pasted = run(s, "edit.pasteInPlace", json!({}));
+    let id = pasted["ids"][0].as_u64().unwrap();
+    let graph = doc(s).node(NodeId(id)).unwrap();
+    assert_ne!(first_column(graph).name.as_deref(), Some("Saved column"));
+}
+
+#[test]
+fn a_pasted_graph_draws_with_the_wrap_shapes_resolved_by_private_decode() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    let read = Clipboard::from_private(&clip.to_private()).unwrap();
+    let read = Clipboard::from_private(&read.to_private()).unwrap();
+    assert_wraps_now(read.graph_designs[0].art.children().unwrap());
+    assert_eq!(first_column(&read.nodes[0]).name.as_deref(), Some("Saved column"));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    s.clipboard = read;
+    assert_column_is_redrawn(&mut s);
+}
+
+#[test]
+fn a_pasted_graph_draws_with_the_wrap_shapes_of_the_design_already_held() {
+    let mut s = session();
+    let clip = graph_with_saved_wrap(&mut s);
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    s.clipboard = clip.clone();
+    assert_column_is_redrawn(&mut s);
+    let held = doc(&s).graph_designs[0].art.children().unwrap();
+    assert_wraps_now(held);
+    assert_ne!(text_of(&clip.graph_designs[0].art.children().unwrap()[0]).wrap, text_of(&held[0]).wrap);
+    s.clipboard = clip;
+    assert_column_is_redrawn(&mut s);
+    assert_eq!(doc(&s).graph_designs.len(), 1);
+}
+
+/// A library symbol's type wraps around the type above it as the fonts here draw that, and the symbol
+/// is not added twice.
+#[test]
+fn a_library_symbols_type_wraps_in_the_fonts_of_the_session() {
+    let mut s = session();
+    let card = Symbol { name: "Card".into(), art: Arc::new(Node::group(NodeId(1000), wrapped_art(1001))), dynamic: false };
+    let lib = load_symbols(&mut s, "Cards", vec![card]);
+    run(&mut s, "symbol.addFromLibrary", json!({"library": lib, "name": "Card"}));
+    let added = doc(&s).symbols.clone();
+    assert_eq!(added.len(), 1);
+    assert_wraps_now(added[0].art.children().unwrap());
+    lay_out_again(&mut s);
+    assert_eq!(doc(&s).symbols, added);
+    assert_all_are_known(&mut s, &lib, &json!(["Card"]));
+}
+
+/// Art whose wrap shapes would copy too many outlines.
+fn art_past_the_wrap_limit() -> Vec<Arc<Node>> {
+    let mut parts = vec![];
+    for id in 0..100 {
+        parts.push(Arc::new(Node::new(NodeId(1100 + id), wrapped_art(1000)[0].kind.clone())));
+    }
+    let mut path = shapes::rectangle(Rect::new(0.0, -16.0, 40.0, 8.0));
+    path.subpaths.resize(4100, path.subpaths[0].clone());
+    // Grouped with type, whose outline fonts change.
+    let outline = Arc::new(Node::path(NodeId(1300), path, Appearance::default()));
+    let mut object = Node::group(NodeId(1302), vec![outline, node(1301, type_object(NARROW))]);
+    object.extras_mut().wrap = Some(TextWrap::default());
+    parts.push(Arc::new(object));
+    parts
+}
+
+/// A library symbol whose wrap shapes would copy too many outlines is added with the shapes it is
+/// stored with, and the reply says so.
+#[test]
+fn a_library_symbol_past_the_wrap_limit_is_added_with_a_warning() {
+    let mut s = session();
+    let heavy = Symbol { name: "Heavy".into(), art: Arc::new(Node::group(NodeId(1000), art_past_the_wrap_limit())), dynamic: false };
+    let lib = load_symbols(&mut s, "Heavy", vec![heavy]);
+    let r = run(&mut s, "symbol.addFromLibrary", json!({"library": lib, "name": "Heavy"}));
+    assert_eq!(r["added"], json!(["Heavy"]), "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+    let children = doc(&s).symbols[0].art.children().unwrap();
+    let widths: Vec<f64> = children[..100].iter().map(|n| text_of(n).wrap[0].path.bounds().unwrap().width()).collect();
+    assert_eq!(widths, [STORED; 100]);
+}
+
+#[test]
+fn library_use_reports_a_pattern_past_the_wrap_limit() {
+    let bytes = file(|d| {
+        push_pattern(d, "Heavy");
+        d.patterns[0].art = art_past_the_wrap_limit();
+        let mut appearance = Appearance::default();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Heavy"));
+        let layer = d.layers[0].id;
+        let path = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
+        d.insert(Some(layer), 0, path).unwrap();
+    });
+    let mut s = session();
+    let data = vectorcraft_format::base64_encode(&bytes);
+    let r = run(&mut s, "library.use", json!({"kind": "fillPattern", "recorded": {"pattern": "Heavy", "data": data}}));
+    assert_eq!(r["pattern"], "Heavy");
+    assert!(r["warning"].as_str().unwrap().contains("Text Wrap"), "{r}");
+}
+
+/// The type in the tile of a library graphic style wraps in the fonts here, and the style and its
+/// pattern are not added twice, also when the document's tile has shapes that yet other fonts made.
+#[test]
+fn a_library_graphic_style_with_wrapped_type_is_not_added_twice() {
+    let bytes = file(|d| {
+        push_pattern(d, "Letters");
+        d.patterns[0].art = wrapped_art(2000);
+        let mut appearance = Appearance::default();
+        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Letters"));
+        d.graphic_styles.push(GraphicStyle::new("Lettered", appearance));
+    });
+    let mut s = session();
+    let data = vectorcraft_format::base64_encode(&bytes);
+    let lib = run(&mut s, "graphicStyle.loadLibrary", json!({"dataBase64": data, "name": "kit.vectorcraft"}))["library"].clone();
+    let p = json!({"library": lib, "name": "Lettered"});
+    assert_eq!(run(&mut s, "graphicStyle.addFromLibrary", p.clone())["added"], json!(["Lettered"]));
+    assert_eq!(doc(&s).patterns.len(), 1);
+    assert_wraps_now(&doc(&s).patterns[0].art);
+    let styles = doc(&s).graphic_styles.len();
+    for other_fonts in [false, true] {
+        if other_fonts {
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Text(area) = &mut Arc::make_mut(&mut d.patterns[0].art[0]).kind else { panic!("expected area type") };
+            area.wrap[0].path = shapes::rectangle(Rect::new(0.0, -16.0, STORED + 10.0, 8.0));
+        }
+        let r = run(&mut s, "graphicStyle.addFromLibrary", p.clone());
+        assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Lettered"])), "{r}");
+        assert_eq!((doc(&s).patterns.len(), doc(&s).graphic_styles.len()), (1, styles), "other fonts: {other_fonts}");
+    }
 }
 
 #[test]

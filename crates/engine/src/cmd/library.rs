@@ -33,6 +33,7 @@ use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
 use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
+use super::clipboard::resources::Imported;
 use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::history::Holds;
@@ -1032,7 +1033,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: as symbol.addFromLibrary} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
             has_doc,
             use_item
         ),
@@ -1077,7 +1078,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Character Styles",
             [],
             None,
-            "{library?, item: a character style's name, recorded?: the style as it was when added (recorded in the journal so a replay matches)} add a library character style to the document's character styles without applying it (no text needs to be selected): a document style of that name with the same attributes is reused, a name taken by different attributes gets a number; a color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; its patterns come along as library.use brings them; a new style is one undo step, a reused one none unless it gets back a pattern the document lost → {style: its name in the document, existing: bool}",
+            "{library?, item: a character style's name, recorded?: the style as it was when added (recorded in the journal so a replay matches)} add a library character style to the document's character styles without applying it (no text needs to be selected): a document style of that name with the same attributes is reused, a name taken by different attributes gets a number; a color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; its patterns come along as library.use brings them; a new style is one undo step, a reused one none unless it gets back a pattern the document lost → {style: its name in the document, existing: bool, warning?: as symbol.addFromLibrary}",
             has_doc,
             add_to_char_styles
         ),
@@ -1983,15 +1984,17 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::FillPattern | Kind::StrokePattern => {
             let stroke = to_stroke(p, kind)?;
             let only = super::paint::defaults_only(s, p, C, stroke)?;
-            let pattern = use_pattern(s, &data, stroke, only)?;
-            Ok(json!({ "kind": if stroke { "strokePattern" } else { "fillPattern" }, "pattern": pattern }))
+            let (pattern, warnings) = use_pattern(s, &data, stroke, only)?;
+            let mut out = json!({ "kind": if stroke { "strokePattern" } else { "fillPattern" }, "pattern": pattern });
+            Imported::warn(&warnings, &mut out);
+            Ok(out)
         }
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
             let map = |key: &str| data.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
             let mut item = StyleAttrs { attrs: map("attrs"), chars: if para { map("charAttrs") } else { Map::new() } };
-            let added = relink_style(s, &data, if para { &mut item.chars } else { &mut item.attrs }, C)?;
+            let (added, warnings) = relink_style(s, &data, if para { &mut item.chars } else { &mut item.attrs }, C)?;
             let doc = added.as_ref().unwrap_or(&s.doc()?.doc);
             // Compared in the form the document stores them in.
             let item = super::textstyles::stored_style_attrs(doc, para, &item).unwrap_or(item);
@@ -2012,7 +2015,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 s.execute(&format!("{prefix}.apply"), &json!({ "name": style }))
             })?;
-            Ok(json!({ "kind": if para { "paraStyle" } else { "charStyle" }, "style": style }))
+            let mut out = json!({ "kind": if para { "paraStyle" } else { "charStyle" }, "style": style });
+            Imported::warn(&warnings, &mut out);
+            Ok(out)
         }
         Kind::Text => text::use_text(s, p, &data),
     }
@@ -2099,7 +2104,7 @@ fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_do
 /// the item brings has, gets a number), and paint the selection's fill (`stroke`: stroke) and the
 /// default with it (with `only`, only the default), one undo step → the pattern's name in the
 /// document.
-fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Result<String> {
+fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Result<(String, Vec<String>)> {
     const C: &str = "library.use";
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
@@ -2160,22 +2165,25 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         |d: &vectorcraft_doc::Document| d.swatches_iter().any(|w| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == target));
     let added = imported.added > 0 || !has_swatch(&probe);
     drop(probe);
-    in_one_step(s, |s| {
-        if added {
+    let warnings = in_one_step(s, |s| {
+        let warnings = if added {
             s.edit("Add to Swatches", |d, _| {
-                clip.import_into(d, &choices, false)?;
+                let imported = clip.import_into(d, &choices, false)?;
                 if !has_swatch(d) {
                     let swatch = d.free_swatch_name(&target);
                     d.swatches.push(vectorcraft_color::Swatch { name: swatch, paint: paint.clone(), global: false, spot: false });
                 }
-                Ok(())
-            })?;
-        }
+                Ok(imported.warnings)
+            })?
+        } else {
+            imported.warnings
+        };
         // The pattern itself, not a swatch of its name (a color swatch can share it); `swatch` keeps
         // the placement of a pattern the targets already have, as picking its swatch does.
-        super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)
+        super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)?;
+        Ok(warnings)
     })?;
-    Ok(target)
+    Ok((target, warnings))
 }
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
@@ -2283,28 +2291,29 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
     let mut attrs = data.get("attrs").and_then(Value::as_object).cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
-    let added = relink_style(s, &data, &mut attrs, C)?;
+    let (added, warnings) = relink_style(s, &data, &mut attrs, C)?;
     let doc = added.as_ref().unwrap_or(&s.doc()?.doc);
     // Compared in the form the document stores them in.
     let item = StyleAttrs { attrs, chars: Map::new() };
     let StyleAttrs { attrs, .. } = super::textstyles::stored_style_attrs(doc, false, &item).unwrap_or(item);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
     let same = super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| super::textstyles::same_style(false, &a, &attrs));
-    if same && added.is_none() {
-        return Ok(json!({ "style": name, "existing": true }));
-    }
     let style = if same { name } else { free_style_name(doc, false, &name) };
-    in_one_step(s, |s| {
-        // The document's own style of that name gets back a pattern the document no longer holds.
-        if let Some(added) = added {
-            add_patterns(s, added)?;
-        }
-        if !same {
-            s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
-        }
-        Ok(())
-    })?;
-    Ok(json!({ "style": style, "existing": same }))
+    if !same || added.is_some() {
+        in_one_step(s, |s| {
+            // The document's own style of that name gets back a pattern the document no longer holds.
+            if let Some(added) = added {
+                add_patterns(s, added)?;
+            }
+            if !same {
+                s.execute("charStyle.new", &json!({ "name": style, "attrs": attrs }))?;
+            }
+            Ok(())
+        })?;
+    }
+    let mut out = json!({ "style": style, "existing": same });
+    Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 /// Library style `t` as the journal records it: `{name, attrs, charAttrs?, data?}`.
@@ -2323,11 +2332,11 @@ fn recorded_style(t: &LibraryStyle) -> Value {
 /// the active document: colors as [`unlink_missing_swatches`] does, and patterns as
 /// [`import_patterns`](super::clipboard::resources::import_patterns) does (the same pattern there is
 /// used, any other comes in under a free name with what its art uses) → that document with the
-/// patterns it lacked, or `None` when it lacked none.
-fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<Option<vectorcraft_doc::Document>> {
+/// patterns it lacked, or `None` when it lacked none, and the import warnings.
+fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<(Option<Document>, Vec<String>)> {
     let Some(data) = str_param(item, "data").filter(|d| !d.is_empty()) else {
         unlink_missing_swatches(&s.doc()?.doc, attrs);
-        return Ok(None);
+        return Ok((None, vec![]));
     };
     let src = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
     // The typing `s.edit` would settle first is settled now, so the document [`add_patterns`]
@@ -2337,11 +2346,11 @@ fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, c
     }
     let doc = &s.doc()?.doc;
     let mut with: vectorcraft_doc::Document = (**doc).clone();
-    super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
+    let warnings = super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
     // After the import: a link to a swatch the patterns bring stays, now and when the style is used
     // again.
     unlink_missing_swatches(&with, attrs);
-    Ok((with != **doc).then_some(with))
+    Ok(((with != **doc).then_some(with), warnings))
 }
 
 /// The document [`LibraryStyle::data`] holds.

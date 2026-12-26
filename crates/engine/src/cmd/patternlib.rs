@@ -15,6 +15,7 @@ use super::Result;
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
 use super::swatchlib::LibraryInfo;
+use super::textwrap::AddedWrap;
 
 /// Names that swatches and patterns coming in under a numbered name skip, each with the library
 /// swatch it is reserved for ([`SwatchChoices::reserving`]).
@@ -102,10 +103,23 @@ pub(crate) type SwatchNames = Vec<(String, String)>;
 /// to Swatches adds such a color, so that the pattern keeps the library's colors. Those colors
 /// merge instead when that reuses a pattern of `d` that keeping them would add again
 /// ([`probe_import`]). A swatch that comes in under a numbered name skips the names in
-/// `reserved`.
-pub(crate) fn import(d: &mut Document, lib: &Document, name: &str, reserved: &Reserved) -> Result<(String, SwatchNames, SwatchNames)> {
-    let (imported, added, reused) = try_import(d, lib, name, reserved)?;
-    imported.lay_out_added(d);
+/// `reserved`. The import's warnings go to `warnings`, and `wrap` is shared by the imports of one
+/// command.
+pub(crate) fn import(
+    d: &mut Document,
+    lib: &Document,
+    name: &str,
+    reserved: &Reserved,
+    wrap: &mut AddedWrap,
+    warnings: &mut Vec<String>,
+) -> Result<(String, SwatchNames, SwatchNames)> {
+    let (mut imported, added, reused) = try_import(d, lib, name, reserved)?;
+    imported.lay_out_added(d, wrap);
+    for warning in std::mem::take(&mut imported.warnings) {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     Ok((imported_name(&imported, name), added, reused))
 }
 
@@ -240,7 +254,7 @@ pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> 
 /// graph with another graph design. A spot swatch of another name is another ink.
 pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
     let other_ink = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_none_or(|w| w.spot);
-    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.kept_designs.is_empty() && !i.renamed.iter().any(other_ink))
+    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && !i.keeps_different_design && !i.renamed.iter().any(other_ink))
 }
 
 /// Whether `n` is `name` or a numbered copy of it ("Dots 2").

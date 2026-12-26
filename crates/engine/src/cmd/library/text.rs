@@ -274,7 +274,7 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
     let frames = super::super::panelcmds::story_frames(s, id);
     let story_start: usize = frames.iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(f)).map(|(_, n)| n).sum();
     let elsewhere = if a == b && clear.is_empty() { editing_elsewhere(s, id, &frames) } else { None };
-    let at = s.edit(INLINE_LABEL, |d, _| {
+    let (at, warnings) = s.edit(INLINE_LABEL, |d, _| {
         let mut imported = kept.import_into(d, &choices, false)?;
         let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         let mut node = kept.nodes.first().cloned().ok_or_else(|| bad(C, "the library item is damaged"))?;
@@ -298,7 +298,7 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         let copied = t.fragment_from_document_at(copied, near);
         let at = edit::paste_range(t, a, b, &copied, continues);
         refresh_bounds(t);
-        Ok(at)
+        Ok((at, imported.warnings))
     })?;
     if let Some(editing) = elsewhere {
         keep_editing_place(s, id, editing, &frames, (story_start + a, at.saturating_sub(a)));
@@ -312,7 +312,9 @@ fn place_inline(s: &mut Session, p: &Value, kept: &Clipboard) -> Result<Value> {
         // A replay selects the frame the caret went to.
         super::super::panelcmds::keep_changed_selection(s, id, at.saturating_sub(1), 1, false)?;
     }
-    Ok(json!({ "id": frame.0, "caret": local }))
+    let mut out = json!({ "id": frame.0, "caret": local });
+    super::Imported::warn(&warnings, &mut out);
+    Ok(out)
 }
 
 /// The frame the Type tool edits, its anchor and its caret, when that is another of the `frames` of the story of `id`.

@@ -170,6 +170,8 @@ pub struct Clipboard {
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
+    /// Names of graph designs whose art the private clipboard resolves with new wrap shapes.
+    pub rewrapped_designs: BTreeSet<String>,
     /// The composite fonts the objects' type, graph labels, dimensions and text styles name.
     pub composite_fonts: Vec<vectorcraft_doc::CompositeFont>,
     /// The artboard the objects were copied from (none when they lie on no artboard; the first of
@@ -808,6 +810,7 @@ impl Clipboard {
             normal_type: self.normal_type.clone(),
             brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
+            rewrapped_designs: self.rewrapped_designs.clone(),
             composite_fonts: d.composite_fonts.to_vec(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),

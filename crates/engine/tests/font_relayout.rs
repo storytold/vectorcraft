@@ -799,6 +799,7 @@ fn stored_text_wrap_follows_type_measured_again() {
     s.doc_mut().unwrap().mark_saved();
     let steps = s.doc().unwrap().history.undo.len();
     let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    let private = s.clipboard.to_private();
 
     install(&mut s, FAMILY);
     let own = on_layer(&s);
@@ -816,10 +817,14 @@ fn stored_text_wrap_follows_type_measured_again() {
         assert!(close(wrap, own), "opened, {what}: {wrap:?} instead of {own:?}");
     }
 
-    let copied = s.clipboard.symbols.iter().find(|x| x.name == "Card").expect("the instance's symbol is copied");
-    let copied_mask = s.clipboard.nodes.iter().find(|n| n.extras().mask.is_some()).expect("the masked object is copied");
-    for (what, wrap) in [("symbol", wrap_bounds([&copied.art])), ("mask", wrap_bounds([&mask_of(copied_mask)]))] {
-        assert!(close(wrap, own), "copied, {what}: {wrap:?} instead of {own:?}");
+    // The copy, and the copy as another process reads it that has the font.
+    let read = vectorcraft_engine::Clipboard::from_private(&private).unwrap();
+    for (from, clipboard) in [("copied", &s.clipboard), ("read", &read)] {
+        let copied = clipboard.symbols.iter().find(|x| x.name == "Card").expect("the instance's symbol is copied");
+        let copied_mask = clipboard.nodes.iter().find(|n| n.extras().mask.is_some()).expect("the masked object is copied");
+        for (what, wrap) in [("symbol", wrap_bounds([&copied.art])), ("mask", wrap_bounds([&mask_of(copied_mask)]))] {
+            assert!(close(wrap, own), "{from}, {what}: {wrap:?} instead of {own:?}");
+        }
     }
 }
 
