@@ -43,7 +43,7 @@ use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -582,7 +582,7 @@ impl TypeTool {
                     && let Some(q) = Quotes::typed_as_straight(c)
                 {
                     let (mut before, next) = self.chars_around(cx);
-                    if setup.quotes.opens_after(before) {
+                    if before.opens {
                         return Some(setup.quotes.apply(&q.to_string(), &mut before, next));
                     }
                 }
@@ -599,7 +599,7 @@ impl TypeTool {
         if !cx.typed_from_keyboard || !setup.typographers_quotes {
             return None;
         }
-        let ([before, Some(quote)], _) = self.chars_around(cx) else { return None };
+        let [before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
         if !setup.quotes.closed_as_apostrophe(before, quote, s.chars().next()) {
             return None;
         }
@@ -613,15 +613,15 @@ impl TypeTool {
         (look(at) == look(start)).then_some(at)
     }
 
-    /// The two characters before the selection of the edited plain text and the one after it, read
-    /// run by run without copying the text.
-    fn chars_around(&self, cx: &ToolContext) -> ([Option<char>; 2], Option<char>) {
+    /// The edited plain text before the selection, as a quote typed there sees it, and the character
+    /// after the selection, read run by run without copying the text.
+    fn chars_around(&self, cx: &ToolContext) -> (QuoteContext, Option<char>) {
         let (start, end) = self.sel();
-        let mut before = [None, None];
+        let mut before = QuoteContext::default();
         let mut at = 0usize;
         for c in self.plain_segments(cx).unwrap_or_default().into_iter().flat_map(str::chars) {
             if at < start {
-                before = [before[1], Some(c)];
+                cx.doc.setup.quotes.read(c, &mut before);
             } else if at >= end {
                 return (before, Some(c));
             }

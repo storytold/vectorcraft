@@ -9,8 +9,8 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
-    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TabAlign, TabStop, TextKind, TextObject,
-    TextRun,
+    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, QuoteContext, Quotes, TabAlign, TabStop, TextKind,
+    TextObject, TextRun,
 };
 use vectorcraft_text::LineInfo;
 
@@ -493,8 +493,8 @@ struct PunctCounts {
 /// The text before the run being rewritten, across the runs of one text object.
 #[derive(Default)]
 struct PunctState {
-    /// The two characters before the run, the nearer one last.
-    before: [Option<char>; 2],
+    /// The characters before the run. Without Smart Quotes, only the last two are kept.
+    before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
     /// An inline graphic comes right before the run.
@@ -666,7 +666,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        let before = if st.after_graphic { None } else { st.before[1] };
+        let before = if st.after_graphic { None } else { st.before.chars[1] };
         s = expert_fractions(&s, before, next, &mut covers, &mut n.fractions);
     }
     st.after_graphic = false;
@@ -680,7 +680,7 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
             out
         }
         None => {
-            st.before = s.chars().fold(st.before, |[_, prev], c| [prev, Some(c)]);
+            st.before.chars = s.chars().fold(st.before.chars, |[_, prev], c| [prev, Some(c)]);
             s
         }
     }

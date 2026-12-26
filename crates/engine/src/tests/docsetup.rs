@@ -363,6 +363,19 @@ fn a_typed_quote_that_also_closes_double_quotes_stays_a_quote() {
     }
 }
 
+/// Three quotes typed in a row open, and the three after the letter close, as Smart Punctuation has
+/// them, also where the opening single quote is the character that closes double quotes.
+#[test]
+fn quotes_typed_in_a_row_open_and_close_as_smart_punctuation_has_them() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"quotes": {"double": "„“", "single": "“”"}})).unwrap();
+    let typed = type_at(&mut s, 50.0, 50.0, &["\"", "'", "\"", "a", "\"", "'", "\""]);
+    assert_eq!(text(&s, typed).plain_text(), "„“„a“”“");
+    let id = create_text(&mut s, "\"'\"a\"'\"");
+    s.execute("type.smartPunctuation", &json!({"scope": "document"})).unwrap();
+    assert_eq!(text(&s, id).plain_text(), "„“„a“”“");
+}
+
 /// A letter typed after a closing quote makes it an apostrophe also when the tool holds copied type
 /// of that letter: only a paste takes the copied formatting.
 #[test]
