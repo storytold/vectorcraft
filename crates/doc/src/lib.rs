@@ -125,9 +125,9 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
-    normalize_profile_start, stroke_width_in_range,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, MeshCorner,
+    MeshInks, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range, with_mesh_inks,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;

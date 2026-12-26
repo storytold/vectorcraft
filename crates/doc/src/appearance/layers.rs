@@ -52,6 +52,10 @@ pub struct FillLayer {
     /// independently of object ids; serialization and paint evaluation leave it out.
     #[serde(skip)]
     pub source_inks: super::PaintSources,
+    /// The inks of a piece of a gradient mesh that one swatch link can't hold, kept while a
+    /// separation is prepared ([`super::with_mesh_inks`]). Never saved.
+    #[serde(skip)]
+    pub mesh_inks: Option<std::sync::Arc<super::MeshInks>>,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -87,6 +91,7 @@ impl FillLayer {
             paint,
             plate_source: None,
             source_inks: None,
+            mesh_inks: None,
             opacity: 1.0,
             blend: BlendMode::Normal,
             visible: true,

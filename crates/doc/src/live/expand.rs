@@ -1126,14 +1126,16 @@ pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
 pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
     let mut patch = None;
     let mut sources = None;
+    let mut corner_inks = None;
     pieces
         .into_iter()
         .map(|q| {
             // Pieces of one patch share attribution, including after envelopes move them.
             if patch != Some(q.patch) {
                 let (r, c) = q.patch;
+                let corners = [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)];
                 sources = crate::symbol_overrides::source_inks(|| {
-                    [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)]
+                    corners
                         .into_iter()
                         .map(|i| {
                             let p = &m.points[i];
@@ -1141,15 +1143,23 @@ pub fn mesh_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>) -> Vec<Node> {
                         })
                         .collect()
                 });
+                corner_inks = crate::appearance::kept_corners(|| {
+                    corners.map(|i| {
+                        let p = &m.points[i];
+                        (p.color, p.swatch.clone(), p.tint)
+                    })
+                });
                 patch = Some(q.patch);
             }
             let lost = sources
                 .as_ref()
                 .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
                 .cloned();
+            let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
+            fl.mesh_inks = mesh_inks;
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);

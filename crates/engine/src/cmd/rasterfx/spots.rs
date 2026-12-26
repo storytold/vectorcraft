@@ -9,7 +9,8 @@ use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint, cms};
-use vectorcraft_doc::inks::{spot_color, tree_blends_on_spot_ink, visit_node_colors};
+use vectorcraft_doc::inks::{StopPlates, spot_color, tree_blends_on_spot_ink, visit_node_colors};
+use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::MAX_PLATES;
 use vectorcraft_doc::symbol_overrides::root_shown;
@@ -213,7 +214,14 @@ impl Found {
             return true;
         }
         let (blend, brushed) = match item {
-            AppearanceItem::Fill(l) => (l.blend, false),
+            AppearanceItem::Fill(l) => {
+                if let Some((corners, _)) = l.mesh_inks.as_ref().and_then(|inks| inks.of(&l.paint)) {
+                    self.inks.extend(corners.iter().filter_map(|(_, swatch, tint)| {
+                        swatch.as_ref().filter(|name| *tint > 0.0 && spot_color(d, name).is_some()).cloned()
+                    }));
+                }
+                (l.blend, false)
+            }
             AppearanceItem::Stroke(l) => (l.blend, l.brush.is_some()),
         };
         // A brush's art has colors of its own.
@@ -328,20 +336,20 @@ fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
 /// Recolor `n` and its members as the plate of spot ink `ink`, or in process colors
 /// (`None`). `white` takes the images a plate shows in white (no ink), by key.
 fn recolor(d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<String, ImageBlob>) {
+    recolor_mesh_pieces(d, n, ink);
     let c = cms::active();
     visit_node_colors(n, &mut |color, swatch, tint, plates| {
         let name = swatch.as_deref();
-        let spot = name.is_some_and(|s| spot_color(d, s).is_some());
         *color = match ink {
             Some(ink) => {
-                let amount = if (spot && name == Some(ink)) || name == Some(REGISTRATION) { *tint } else { 0.0 };
-                let gray = if amount.is_finite() { 1.0 - amount.clamp(0.0, 1.0) } else { 1.0 };
+                let gray = 1.0 - plate_amount(d, ink, name, *tint);
                 let [r, g, b] = c.srgb_to_rgb([gray; 3]);
                 Color::Rgb { r, g, b }
             }
-            // A gradient stop's process plates print with its spot tint.
-            None if spot => plates.map_or(Color::WHITE, |[c, m, y, k]| Color::cmyk(c, m, y, k)),
-            None => return,
+            None => {
+                let Some(process) = process_for_spot(d, name, *plates) else { return };
+                process
+            }
         };
         (*swatch, *tint, *plates) = (None, 1.0, None);
     });
@@ -349,6 +357,43 @@ fn recolor(d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<S
         uncolor(d, n, white);
         // Changes no mode that `blends_inks` takes.
         tree_blends_on_spot_ink(n);
+    }
+}
+
+/// How much of spot ink `ink` a color linked to `name` at `tint` prints, 0..1.
+fn plate_amount(d: &Document, ink: &str, name: Option<&str>, tint: f32) -> f32 {
+    let prints = name == Some(REGISTRATION) || (name == Some(ink) && spot_color(d, ink).is_some());
+    if prints && tint.is_finite() { tint.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// The process colors of a color linked to spot ink `name`: a gradient stop's `plates`, which print
+/// with its tint, or none. `None` for another color, which stays as it is.
+fn process_for_spot(d: &Document, name: Option<&str>, plates: StopPlates) -> Option<Color> {
+    spot_color(d, name?)?;
+    Some(plates.map_or(Color::WHITE, |[c, m, y, k]| Color::cmyk(c, m, y, k)))
+}
+
+/// [`recolor`] the pieces of `n` and its members that mix inks ([`vectorcraft_doc::FillLayer::mesh_inks`])
+/// by the inks at the corners of their mesh patch.
+fn recolor_mesh_pieces(d: &Document, n: &mut Node, ink: Option<&str>) {
+    for item in &mut n.appearance.items {
+        let AppearanceItem::Fill(fill) = item else { continue };
+        let Some(inks) = fill.mesh_inks.take() else { continue };
+        let Some((corners, weights)) = inks.of(&fill.paint) else { continue };
+        fill.paint = if let Some(ink) = ink {
+            let tint = corners.iter().zip(weights).map(|((_, name, tint), w)| plate_amount(d, ink, name.as_deref(), *tint) * w).sum();
+            // Registration carries the mixed coverage through the regular plate recolor.
+            Paint::Solid { color: Color::BLACK, swatch: Some(REGISTRATION.into()), tint }
+        } else {
+            let colors = corners.each_ref().map(|(color, name, tint)| {
+                let name = name.as_deref();
+                process_for_spot(d, name, None).map_or((*color, name, *tint), |color| (color, None, 1.0))
+            });
+            Paint::solid(GradientMesh::mix_colors(colors, weights.map(f64::from)).0)
+        };
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        recolor_mesh_pieces(d, Arc::make_mut(child), ink);
     }
 }
 

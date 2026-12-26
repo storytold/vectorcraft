@@ -243,8 +243,19 @@ impl SeparationLosses {
     }
 }
 
+/// Run `run`, which bakes effects of `doc` for a print job with `set`. In separations, the pieces
+/// that it cuts gradient meshes into keep the inks they mix ([`vectorcraft_doc::with_mesh_inks`]),
+/// for the plates to print.
+pub fn keeping_mesh_inks<T>(doc: &Document, set: &PrintSettings, run: impl FnOnce() -> T) -> T {
+    if set.output.mode == OutputMode::Separations { plates::with_mesh_plates(doc, set, run) } else { run() }
+}
+
 /// The printed document and what its separation art lost.
 fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
+    keeping_mesh_inks(doc, set, || prepare_art(doc, set))
+}
+
+fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
     let mut kept = doc.with_open_fills_hidden().into_owned();
@@ -266,7 +277,7 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
 /// The caller must render raster effects first, as for [`printed_document`], and render the
 /// returned document with character overprints enabled.
 pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
-    let printed = printed_document(doc, set);
+    let printed = plates::with_mesh_plates(doc, set, || printed_document(doc, set));
     Separator::new(&printed, set, false).plate(ink)
 }
 

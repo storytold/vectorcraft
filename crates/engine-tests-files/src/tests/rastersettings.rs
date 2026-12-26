@@ -1349,6 +1349,55 @@ fn flat_for_print(d: &Document, output: &Value) -> Document {
     crate::flatten_raster_effects_for_print(d, &set).unwrap()
 }
 
+fn cut_spot_mesh(d: &mut Document) -> vectorcraft_doc::Node {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint, Swatch};
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+
+    let gold = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+    d.swatches.push(Swatch { name: "Mesh Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let bounds = shapes::rectangle(Rect::new(200.0, 50.0, 360.0, 110.0));
+    let mut mesh = GradientMesh::for_path(&bounds, 1, 1, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+    for r in 0..=1 {
+        let i = mesh.idx(r, 0);
+        mesh.points[i].set_paint(&Paint::Solid { color: gold, swatch: Some("Mesh Gold".into()), tint: 1.0 });
+    }
+    let mut n = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Mesh(mesh));
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true });
+    n
+}
+
+fn check_cut_mesh_spot_plate(d: &Document) {
+    use craft_geom::Rect;
+    let output = json!({"mode": "separations"});
+    let flat = flat_for_print(d, &output);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({ "output": output })).unwrap();
+    let plate = vectorcraft_pdf::plate_document(&flat, &set, "Mesh Gold");
+    let page = vectorcraft_testkit::raster::render_region(&plate, Rect::new(0.0, 0.0, 400.0, 200.0), 1.0);
+    let [left, right] = [210, 350].map(|x| page.over_white(x, 80)[0]);
+    assert!(left < 80 && right > 200, "{left}, {right}");
+}
+
+/// Rendering the shadow of one object leaves the spot ink of a cut mesh on the ink's plate.
+#[test]
+fn separations_keep_the_spot_ink_of_a_cut_mesh_beside_a_raster_effect() {
+    let mut s = session();
+    shadowed(&mut s);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    let n = cut_spot_mesh(&mut d);
+    d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    check_cut_mesh_spot_plate(&d);
+}
+
+#[test]
+fn separations_keep_the_spot_ink_of_a_cut_mesh_with_its_own_blur() {
+    let mut d = Document::clone(&session().doc().unwrap().doc);
+    let mut n = cut_spot_mesh(&mut d);
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+    d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    check_cut_mesh_spot_plate(&d);
+}
+
 /// A glow blends with the ink on the ink's plate as Normal does, and with the process colors in
 /// its own mode, where the ink prints on a plate of its own.
 #[test]

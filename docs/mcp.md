@@ -28256,7 +28256,8 @@ way to colour or fade several points at once. `object.mesh.setPointColor` and `o
 by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch that does not exist, and a `tint` without
 `swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
 points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
-at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
+at their tint, separations print a spot ink's tints on its plate, also when a geometry effect cuts the mesh into pieces
+that mix it with other colors, and new lines between them take the tint between.
 Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading holds at most
 8 inks in PDF 1.3 and 1.4 files and 32 in later versions, process inks included, and writes RGB and Lab points in their
 CMYK amounts. A mesh that draws with more is written in process colors, with a warning. A mesh that mixes a

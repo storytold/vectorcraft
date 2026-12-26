@@ -1616,6 +1616,51 @@ mod tests {
         assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
     }
 
+    /// The pieces of a patch keep its corners and how much of each they show, during a separation and
+    /// for swatches with a plate only. Two inks of one color are told apart, and nothing is saved.
+    #[test]
+    fn mesh_pieces_keep_the_inks_they_mix_during_a_separation() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 1, ink, MeshAppearance::Flat, 0.0).unwrap();
+        for (c, name) in ["Gold", "Rust"].into_iter().enumerate() {
+            for r in 0..=1 {
+                let i = m.idx(r, c);
+                m.points[i].set_paint(&Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 });
+            }
+        }
+        let fill = |n: &Node| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.clone(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let plain = mesh_quad_nodes(&m, 8);
+        assert_eq!(plain.len(), 1, "one color, one piece");
+        assert!(fill(&plain[0]).mesh_inks.is_none());
+        let converted = crate::with_mesh_inks(|_| false, || mesh_quad_nodes(&m, 8));
+        assert!(converted.len() == 1 && fill(&converted[0]).mesh_inks.is_none(), "no swatch has a plate");
+
+        let kept = crate::with_mesh_inks(|name| name == "Gold", || mesh_quad_nodes(&m, 8));
+        assert_eq!(kept.len(), 64, "the tint of Gold changes over the patch");
+        let gold: Vec<f32> = kept
+            .iter()
+            .map(|n| {
+                let f = fill(n);
+                let inks = f.mesh_inks.as_ref().unwrap();
+                let (corners, weights) = inks.of(&f.paint).unwrap();
+                assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{weights:?}");
+                assert!(inks.of(&Paint::solid(Color::BLACK)).is_none(), "a recolored piece has other inks");
+                corners.iter().zip(weights).filter(|((_, name, _), _)| name.as_deref() == Some("Gold")).map(|(_, w)| w).sum()
+            })
+            .collect();
+        for (i, share) in gold.iter().enumerate() {
+            let want = 1.0 - ((i % 8) as f32 + 0.5) / 8.0;
+            assert!((share - want).abs() < 1e-6, "piece {i}: {share}, not {want}");
+        }
+        let saved = serde_json::to_string(&kept[0]).unwrap();
+        assert!(!saved.contains("Gold"), "{saved}");
+        assert_eq!(mesh_quad_nodes(&m, 8), plain, "nothing is kept after the separation");
+    }
+
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
     /// deletes nothing (it indexed past the points, a panic).
     #[test]
