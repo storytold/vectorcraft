@@ -10534,7 +10534,8 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.insertMenuItem {set?, action?, step?, command, params?}` inserts a menu item's command as a step
   without running it. `command` and `params` (default: `{}`) must be those of an item in the menus that can be a step:
   an item that runs a document command, or a View menu item that the app runs itself (Outline, Pixel Preview, Trim
-  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, and the show, hide and snap items), without
+  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, Keep Bounding Box Square to the Page, and
+  the show, hide and snap items), without
   opening a dialog first, outside the File, Window and Help menus, and not Undo, Redo, a Paste command, Object › Image
   Trace › Make or Make and Expand (the menu traces off the UI thread, with progress and Cancel), Object › Pattern ›
   Make or Edit Pattern (the menu also opens the Pattern Options panel), a preference
@@ -16078,6 +16079,8 @@ A saved step without `basis` plays along the page's axes. `object.transformAgain
 Reflect dialogs, the flips of the Transform and Properties panels and the `transform` tool act along the page's axes. The
 two panels' flips and the Transform panel's Scale by Percentage use the reference point of the bounds square to the page, or,
 with Use Registration Point for Symbol on and one symbol instance selected, the symbol's registration point.
+`ui.transform.flipHorizontal` and `ui.transform.flipVertical` take `basis: "page"` (the default) or `"box"`, which acts
+along the box at its kept angle, about the panel's reference point on that box.
 The Scale tool and the Reflect tool's default axis and Shift steps follow the box; a Reflect axis drawn with the tool is
 the line drawn on the page.
 
@@ -16093,16 +16096,21 @@ point, and the Selection, Free Transform, Scale, Reflect and Shear tools go by t
 or several. A side handle then changes the width or the height on the page, which slants a turned object. Objects keep the
 angle of their bounding box, so turning the preference off shows the turned boxes again, and changing the preference
 makes no undo step. The Rotate fields still show the kept angle, and a value typed there turns the object to that angle. Object ›
-Transform › Rotate Bounding Box… and Reset Bounding Box change the kept angle, and `document.inspect` reports it.
+Transform › Rotate Bounding Box… and Reset Bounding Box change the kept angle, `document.inspect` reports it, and
+`view.rotateToSelection` turns the view to it. During a Free Distort or Perspective Distort drag the canvas shows the
+distorted corners, and the box is square to the page again at the release.
 Transform commands do not read the preference: `basis: "box"` and `pivot: "box"` mean the box at the kept angle, so a saved
 transform does the same with the preference on or off. `select.markSizeReference` marks the size of the box as it is shown.
 `object.rotate` and `object.shear` take `pivot: "page"` to act about the
 center of the bounds square to the page, and the Rotate and Shear dialogs send it while the preference is on. With it,
 `object.rotate` still turns a single live shape about the center it was drawn about.
+`view.boundingBoxStaysSquare` (desktop app, View › Keep Bounding Box Square to the Page) turns the preference on and off and
+returns the new state. It takes no parameters and has no default shortcut. Its button is beside the flips in the
+Properties and Transform panels, and in the Control bar with the Selection and Free Transform tools while there is room.
 
 The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
 selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
-turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
+turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned, unless `boundingBoxStaysSquare` is on. The size shown beside the pointer
 during a handle drag is the projection of the dragged box onto the page axes. A W or H typed in the panels or Control
 bar applies `object.setBounds` with `basis: "page"` to size the selection about its page-aligned reference point.
 Those numeric previews pass `clampPreview: false` so they can go below the handle drag minimum.

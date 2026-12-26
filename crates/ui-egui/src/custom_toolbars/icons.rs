@@ -698,6 +698,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("view.globalRulers", "dc-global-rulers"),
     ("view.videoRulers", "dc-video-rulers"),
     ("view.boundingBox", "dc-show-bounding-box"),
+    (crate::panels::transform::SQUARE_BOX, crate::panels::transform::SQUARE_BOX_ICON),
     ("view.transparencyGrid", "dc-transparency-grid"),
     ("view.showMissingLinks", "dc-missing-links"),
     ("view.textThreads", "dc-show-text-threads"),

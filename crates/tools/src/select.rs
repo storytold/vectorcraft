@@ -1268,10 +1268,12 @@ pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
 
 /// The params of the `object.setBounds` that gives [`selection_box`] the size of `rect`, a box in
 /// its frame, with its reference point `reference` kept in place. With [`ToolContext::square_box`],
-/// objects that keep an angle are sized on the page.
+/// objects that keep an angle are sized on the page. A preview runs on the document as the drag
+/// began, so the angle the objects had there decides: a preview can change that of some of them.
 pub(crate) fn box_size_params(cx: &ToolContext, rect: Rect, reference: usize) -> Value {
     let mut params = json!({ "width": rect.width(), "height": rect.height(), "reference": reference, "copy": false });
-    if cx.square_box && shown_selection(cx.doc, cx.selection).bbox_angle(&measurement_ids(cx)) != 0.0 {
+    let began = cx.interaction_doc.unwrap_or(cx.doc);
+    if cx.square_box && shown_selection(began, cx.selection).bbox_angle(&outermost(began, &cx.selection.objects)) != 0.0 {
         params["basis"] = json!("page");
     }
     params

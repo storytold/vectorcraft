@@ -176,7 +176,7 @@ pub struct CanvasCache {
     /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
     /// Square to the Page is on.
     pub(crate) selection_angle: Option<((u64, u64), f64)>,
-    /// The page-aligned panel readout, keyed as `selection_box` is.
+    /// The page-aligned panel readout, keyed as `selection_box` is without the last preference.
     pub selection_page_bounds: Option<(SelectionBoxKey, Option<vectorcraft_effects::preview::PageBoundsReadout>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,

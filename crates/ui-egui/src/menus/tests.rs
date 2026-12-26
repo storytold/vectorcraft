@@ -2487,11 +2487,34 @@ fn precise_cursors_command_toggles_the_preference() {
 #[test]
 fn the_preference_toggles_refuse_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-    for id in ["view.preciseCursors", "file.saveToFileAutomatically"] {
+    for id in ["view.preciseCursors", "view.boundingBoxStaysSquare", "file.saveToFileAutomatically"] {
         assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
     }
     assert!(!app.session.prefs.use_precise_cursors);
+    assert!(!app.session.prefs.bounding_box_stays_square);
     assert!(!app.session.prefs.save_to_file_automatically);
+}
+
+/// View › Keep Bounding Box Square to the Page is checked while the preference is on, is no undo step, has no
+/// default key and can be a step of an action.
+#[test]
+fn keep_bounding_box_square_is_a_checked_view_item() {
+    const ID: &str = "view.boundingBoxStaysSquare";
+    let mut app = app_with_a_rectangle();
+    let menu = menu_nodes("View");
+    let rows = command_rows(&menu);
+    let at = |id: &str| rows.iter().position(|(_, row, _)| *row == id).expect("a row of the View menu");
+    assert_eq!(at(ID), at("view.boundingBox") + 1, "it follows Hide Bounding Box");
+    let steps = app.session.active().unwrap().history.undo.len();
+    for on in [true, false] {
+        assert_eq!(app.run(ID, json!({})), Ok(json!(on)));
+        assert_eq!((app.session.prefs.bounding_box_stays_square, checked(&app, ID, &Value::Null)), (on, Some(on)));
+    }
+    app.run("prefs.set", json!({"key": "boundingBoxStaysSquare", "value": true})).unwrap();
+    assert_eq!(checked(&app, ID, &Value::Null), Some(true), "the check follows a change made in Preferences");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    assert!(UI_COMMANDS.iter().any(|c| c.0 == ID && c.2.is_empty()), "assignable, no default key");
+    assert!(plays_in_app(ID));
 }
 
 /// The command is listed in Edit › Keyboard Shortcuts without a key and takes one the user types; with the

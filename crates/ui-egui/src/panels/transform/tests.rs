@@ -1451,6 +1451,34 @@ fn menu_flips_keep_the_reference_point() {
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, -20.0, 220.0, 30.0));
 }
 
+/// The Keep Bounding Box Square to the Page button beside the flips of the Transform and Properties panels
+/// turns the preference on and off, follows a change made elsewhere, and leaves the art and the undo steps alone.
+#[test]
+fn the_square_box_button_shows_and_sets_the_preference() {
+    let name = "Keep Bounding Box Square to the Page";
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut p = Panel::new(turned_triangle(30.0), draw);
+        let state = |p: &Panel| {
+            let app = p.app();
+            let st = app.session.active().unwrap();
+            (st.doc.clone(), st.history.undo.len())
+        };
+        let before = state(&p);
+        assert!(!p.selected(name), "off by default");
+        for on in [true, false] {
+            p.click(name);
+            p.frame();
+            assert_eq!((p.app().session.prefs.bounding_box_stays_square, p.selected(name)), (on, on));
+            let turned = p.app().selection_box().unwrap().angle;
+            assert!((turned - if on { 0.0 } else { 30.0 }).abs() < 1e-6, "on {on}: the box stands at {turned}°");
+        }
+        set_pref(&mut p.app(), "boundingBoxStaysSquare", true);
+        p.frame();
+        assert!(p.selected(name), "it follows the preference");
+        assert!(state(&p) == before, "no edit and no undo step");
+    }
+}
+
 /// The panel's flip buttons mirror a turned selection along the page's axes about the reference point of
 /// the box square to the page, which X and Y show, with its bounding box still turned and after Reset
 /// Bounding Box. A turned box flips with the selection.

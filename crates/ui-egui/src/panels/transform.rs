@@ -975,6 +975,19 @@ pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
 /// selection's bounding box is turned.
 pub(crate) const FLIP_BUTTONS: [(&str, &str); 2] = [(FLIP_HORIZONTAL, FLIP_LEFT_RIGHT_ICON), (FLIP_VERTICAL, FLIP_TOP_BOTTOM_ICON)];
 
+/// View › Keep Bounding Box Square to the Page (`boundingBoxStaysSquare`).
+pub(crate) const SQUARE_BOX: &str = "view.boundingBoxStaysSquare";
+
+/// The icon of [`SQUARE_BOX`]: a tilted shape inside an upright box.
+pub(crate) const SQUARE_BOX_ICON: &str = "dc-square-bounding-box";
+
+/// The Keep Bounding Box Square to the Page button beside the flips and in the Control bar, which looks
+/// pressed while the preference is on.
+pub(crate) fn square_box_button(app: &VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.prefs.bounding_box_stays_square;
+    IconButton::command(IconId::new(SQUARE_BOX_ICON), SQUARE_BOX).label(tl!("Keep Bounding Box Square to the Page")).selected(on).show(ui);
+}
+
 /// Whether the panel shows the object controls, whose options have two display sizes.
 pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
     app.session.active().is_some() && tool_artboard(app).is_none() && selected_guides(app).is_none()
@@ -1004,6 +1017,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         for (flip, icon) in FLIP_BUTTONS {
             IconButton::command(IconId::new(icon), flip).show(ui);
         }
+        square_box_button(app, ui);
     });
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)

@@ -2908,8 +2908,45 @@ fn the_handles_of_a_box_kept_square_scale_along_the_page() {
     }
 }
 
-/// With the bounding box kept square to the page, the Scale, Shear and Reflect tools act along the
-/// page's axes about the center of the page bounds.
+/// A handle drag of a box kept square to the page scales along the page at every step. The first
+/// step here turns the rectangle's own box and leaves the type area's, so the two no longer share an
+/// angle; a drag through several steps ends as one that goes straight to its last point.
+#[test]
+fn a_handle_drag_of_a_box_kept_square_scales_along_the_page_at_every_step() {
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    let dragged = |steps: &[f64]| {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+        let area = json!({"width": 80, "height": 60});
+        let text = id_of(&s.execute("text.create", &json!({"x": 260, "y": 100, "size": 12, "area": area, "text": "Turn"})).unwrap());
+        sel(&mut s, &[a, text]);
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        for (key, value) in [("usePreviewBounds", true), ("realTimeDrawing", true)] {
+            s.execute("prefs.set", &json!({"key": key, "value": value})).unwrap();
+        }
+        keep_square(&mut s, true);
+        let b = s.shown_box(&[a, text]).unwrap().rect;
+        s.select_tool("selection", v).unwrap();
+        let at = |dx: f64| Point::new(b.x1 + dx, b.center().y);
+        s.pointer(&PointerEvent::new(PointerKind::Down, at(0.0).x, at(0.0).y), v).unwrap();
+        for (i, dx) in steps.iter().enumerate() {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, at(*dx).x, at(*dx).y), v).unwrap();
+            if i == 0 {
+                assert!((angle(&s, a) - angle(&s, text)).abs() > 1.0, "the first step sets the two boxes at different angles");
+            }
+        }
+        let end = at(*steps.last().unwrap());
+        s.pointer(&PointerEvent::new(PointerKind::Up, end.x, end.y), v).unwrap();
+        anchors(&s, a)
+    };
+    let (straight, stepped) = (dragged(&[60.0]), dragged(&[20.0, 40.0, 60.0]));
+    for (a, b) in straight.iter().zip(&stepped) {
+        assert!(a.distance(*b) < 1e-6, "{straight:?} in one step, {stepped:?} in three");
+    }
+}
+
+/// With the bounding box kept square to the page, the Scale and Shear tools act along the page's axes
+/// about the center of the page bounds.
 #[test]
 fn the_transform_tools_follow_a_box_kept_square() {
     let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };

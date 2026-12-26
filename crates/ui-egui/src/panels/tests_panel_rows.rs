@@ -207,6 +207,23 @@ fn a_rule_parts_distribute_spacing_and_align_to_in_a_wide_align_panel() {
     assert_eq!(between, 1, "no single rule between the spacing field {field:?} and Align To {to:?}");
 }
 
+#[test]
+fn the_flip_and_square_box_buttons_stay_whole_in_a_narrow_panel() {
+    let square = "Keep Bounding Box Square to the Page";
+    let rows: [(&str, &[&str]); 2] = [
+        ("properties", &["Flip Along Horizontal Axis", "Flip Along Vertical Axis", square, "More Options"]),
+        ("transform", &["Flip Horizontal", "Flip Vertical", square]),
+    ];
+    for (panel, names) in rows {
+        let wide = floated(app_with_rect(), panel, "en", Place::Floating(600.0), names);
+        for name in names {
+            assert!(!wide.middles(&[name]).is_empty(), "{panel}: no {name}");
+        }
+        let cut = floated(app_with_rect(), panel, "en", Place::Floating(PANEL_MIN_WIDTH), names).cut_off(&wide, names);
+        assert!(cut.is_empty(), "{panel}, cut off: {cut:?}");
+    }
+}
+
 /// The last control of each Align panel row.
 const ALIGN_ROW_ENDS: [&str; 4] = ["Vertical Align Bottom", "Horizontal Distribute Right", "Distribute Spacing", "Align to Artboard"];
 

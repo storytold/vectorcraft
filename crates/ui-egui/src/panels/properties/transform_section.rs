@@ -20,7 +20,8 @@ use crate::VectorcraftApp;
 use crate::panels::{self, first_selected, transform};
 
 /// The Transform section for the selection: its position and size about the reference point, the
-/// rotation, the two flips and the More Options popover, then the rows of a selected live shape.
+/// rotation, the two flips, Keep Bounding Box Square to the Page and the More Options popover, then the
+/// rows of a selected live shape.
 /// "No Selection" in place of the section when nothing is selected.
 pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
@@ -47,6 +48,7 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             {
                 IconButton::command(IconId::new(icon), flip).label(label).show(ui);
             }
+            transform::square_box_button(app, ui);
             more_options(app, ui);
         });
         if let Some(angle) = selected_segment_angle(app) {
