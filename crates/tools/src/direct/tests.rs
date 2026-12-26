@@ -5424,15 +5424,16 @@ fn select_behind_is_measured_once_for_a_point() {
 fn a_hover_on_a_clipped_path_measures_only_the_segments_near_the_pointer() {
     let (d, _, _, art) = doc_with_masked_square();
     let away = (0..300).map(|i| Point::new(600.0 + f64::from(i % 2) * 40.0, 100.0 + f64::from(i)));
-    let points: Vec<Point> = [Point::new(420.0, 450.0), Point::new(480.0, 450.0)].into_iter().chain(away).collect();
+    // The first segment runs out of the mask at (500, 450); the others lie outside it, away from there.
+    let points: Vec<Point> = [Point::new(420.0, 450.0), Point::new(510.0, 450.0)].into_iter().chain(away).collect();
     let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
     let outline = ToolContext { outline: true, ..c };
     for (c, looked_at) in [(c, 1), (outline, 0)] {
         let before = MEASURED_SEGMENTS.get();
-        let hit = Masks::new(&c).nearest_segment(art, &path, Point::new(450.0, 451.0), c.pick_tol());
-        assert_eq!(hit.map(|(si, seg, _)| (si, seg)), Some((0, 0)), "outline: {}", c.outline);
+        let hit = Masks::new(&c).nearest_segment(art, &path, Point::new(502.0, 450.0), c.pick_tol());
+        assert!(matches!(hit, Some((0, 0, ..))), "{hit:?}, outline: {}", c.outline);
         assert_eq!(MEASURED_SEGMENTS.get() - before, looked_at, "outline: {}", c.outline);
     }
 }
@@ -5448,7 +5449,7 @@ fn a_clipped_curve_is_taken_far_from_its_anchors() {
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
     let bulge = path.subpaths[0].segment(0).eval(0.5);
-    let (si, seg, t) = Masks::new(&c).nearest_segment(art, &path, bulge + Vec2::new(0.0, 1.0), c.pick_tol()).unwrap();
+    let (si, seg, t, ..) = Masks::new(&c).nearest_segment(art, &path, bulge + Vec2::new(0.0, 1.0), c.pick_tol()).unwrap();
     assert_eq!((si, seg), (0, 0));
     assert!((t - 0.5).abs() < 1e-3, "{t}");
 }

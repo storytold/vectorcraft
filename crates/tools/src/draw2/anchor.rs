@@ -582,6 +582,7 @@ impl AnchorTool {
                 let mut subpath_segment: Option<(ScissorsCut, (bool, f64))> = None;
                 for seg in 0..sp.segment_count() {
                     let c = sp.segment(seg);
+                    // Before the masks are prepared, for a path with no segment in reach.
                     if !may_reach(c, p, tol) {
                         continue;
                     }

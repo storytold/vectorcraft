@@ -819,12 +819,14 @@ impl<'a, 'd> Masks<'a, 'd> {
         let first = innermost_picked(self.cx, &chain).unwrap_or(0).max(inside);
         let counted = chain.get(first..)?;
         let key = counted.windows(2).rev().find_map(|pair| clipping_child(doc, pair))?;
+        // Outline view leaves none of them.
+        let any = |masks: Rc<AncestorClips>| (!masks.is_empty()).then_some(masks);
         if let Some(masks) = self.prepared.borrow().get(&key) {
-            return Some(masks.clone());
+            return any(masks.clone());
         }
         let masks = Rc::new(AncestorClips::as_drawn_where(doc, id, self.cx.selection_hit_options(), |id| counted.contains(&id)));
         self.prepared.borrow_mut().insert(key, masks.clone());
-        Some(masks)
+        any(masks)
     }
 
     /// Whether a press may take a point of object `id`, given where it is drawn. The masks are looked
@@ -839,10 +841,9 @@ impl<'a, 'd> Masks<'a, 'd> {
     /// same distance, the first one wins.
     pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64)> {
         let (si, seg, t, ..) = path.nearest(p).filter(|(.., d)| *d <= tol)?;
-        let Some(masks) = self.around(id).filter(|masks| !masks.is_empty()) else { return Some((si, seg, t)) };
+        let Some(masks) = self.around(id) else { return Some((si, seg, t)) };
         let segments = path.subpaths.iter().enumerate().flat_map(|(si, sp)| (0..sp.segment_count()).map(move |seg| (si, seg, sp.segment(seg))));
-        let near = segments.filter(|(.., c)| may_reach(*c, p, tol));
-        let shown = near.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
+        let shown = segments.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
         shown.min_by(|a, b| a.3.total_cmp(&b.3)).map(|(si, seg, t, _)| (si, seg, t))
     }
 }
@@ -1117,10 +1118,13 @@ thread_local! {
 }
 
 /// The point nearest to `p`, within `tol`, of the parts of segment `c` that `masks` show: (its place
-/// on the segment, its distance from `p`). With no masks, of the whole segment. Callers that go through
-/// many segments first pass over those out of reach ([`may_reach`]).
+/// on the segment, its distance from `p`). With no masks, of the whole segment. A segment out of
+/// reach ([`may_reach`]) is not measured.
 pub(crate) fn nearest_shown(masks: Option<&AncestorClips>, c: CubicBez, p: Point, tol: f64) -> Option<(f64, f64)> {
     use craft_geom::kurbo::ParamCurveNearest;
+    if !may_reach(c, p, tol) {
+        return None;
+    }
     #[cfg(test)]
     MEASURED_SEGMENTS.set(MEASURED_SEGMENTS.get() + 1);
     let near = c.nearest(p, 1e-6);
