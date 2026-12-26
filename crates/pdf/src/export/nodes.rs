@@ -3411,7 +3411,7 @@ mod tests {
             let mut exporter = Exporter::new(&doc, &settings);
             exporter.tile_work = vectorcraft_effects::TileWork::with_limit(visible);
             exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(masks);
-            exporter.shared_masks.extend(mask.map(|id| (id, None)));
+            exporter.shared_masks.extend(mask.map(|id| (id, SharedMask { area: None, drawn: None })));
             let mut pdf = krilla::Document::new();
             let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
             let mut surface = Surface::page(written.surface(), 100.0);
