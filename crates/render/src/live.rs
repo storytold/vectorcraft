@@ -226,7 +226,11 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
             let mapped = mapped_symbols(c);
             let inline = runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()));
             for symbol in instance.into_iter().chain(inline).chain(mapped.iter().map(String::as_str)) {
-                if let Some(s) = symbols.symbol(symbol) {
+                let found = symbols.symbol(symbol);
+                // Two names that share one art, of which one or the other has a symbol, show it in
+                // different places.
+                found.is_some().hash(h);
+                if let Some(s) = found {
                     (Arc::as_ptr(&s.art) as usize).hash(h);
                     // Names that share the same art can place it differently.
                     doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);

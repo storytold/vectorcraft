@@ -175,6 +175,35 @@ fn the_faces_of_an_overprinting_fill_knock_out_in_overprint_preview() {
     }
 }
 
+/// A mapped symbol names two others that share one art, of which the document has one. A kept
+/// renderer draws that art where the instance with a symbol is after the other name takes the art.
+#[test]
+fn a_kept_renderer_follows_which_of_two_mapped_names_has_a_symbol() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let [normal, ..] = views();
+    let shared = Arc::new(rect(1010, Rect::new(0.0, 0.0, 20.0, 20.0), YELLOW, false));
+    let half = |id: u64, name: &str, x: f64| {
+        Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, 0.0)) }))
+    };
+    for (id, params) in mapping_effects("Both") {
+        let mut d = mapped(id, &params);
+        let base = Arc::new(rect(1011, Rect::new(0.0, 0.0, 40.0, 20.0), MAGENTA, false));
+        let both = Node::group(NodeId(1012), vec![base, half(1013, "Left", 0.0), half(1014, "Right", 20.0)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Both".into(), art: Arc::new(both) });
+        let named = |name: &str| {
+            let mut d = d.clone();
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::clone(&shared) });
+            d
+        };
+        let mut r = Renderer::new();
+        for (name, yellow, plain) in [("Left", (20, 30), (40, 30)), ("Right", (40, 30), (20, 30))] {
+            let image = frame(&mut r, &named(name), &normal);
+            assert!(is_yellow(at(&image, yellow)), "{id}, {name}: {:?}", at(&image, yellow));
+            assert!(!is_yellow(at(&image, plain)), "{id}, {name}: {:?}", at(&image, plain));
+        }
+    }
+}
+
 /// One renderer makes the art of a 3D object with a mapped symbol once for an unchanged document.
 /// It draws what a new renderer draws after the symbol is edited, another plate is shown, and
 /// Overprint Preview is turned off and on.
