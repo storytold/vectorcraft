@@ -224,7 +224,7 @@ To let the agent work in the open VectorCraft window, turn on agents in *Edit â€
 that page copies this command with your install's path in it:
 
 ```sh
-claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
 To run without a window and keep the agent to one project's files, give both folders, as existing absolute
