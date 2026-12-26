@@ -306,8 +306,10 @@ private editing data. VectorCraft:
   are drawn, are written as their steps with a warning, as are blends inside objects with geometry or Pathfinder
   effects or a group's own fills and strokes, blends in opacity masks, pattern tiles, symbols and art cut to a
   clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live
-  objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and every blend
-  on a large canvas. Objects on Path groups are written live, with their path, their objects in order along it, Pivot
+  objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and blends on
+  a large canvas that make another number of steps at the tenth of their size they are written at (a small blend in
+  Smooth Color, or a Specified Distance under 0.1 pt), which are written as the steps they make at their own size.
+  Objects on Path groups are written live, with their path, their objects in order along it, Pivot
   and Rotate. A group with a Space value or a start of its own, with a sheared object, with a reflected object and a
   Pivot other than the center, with an object without a size or scaled to almost none, with a blend, envelope,
   gradient mesh or other live object than a graph, symbol instance or live shape as an object, with type that has an
