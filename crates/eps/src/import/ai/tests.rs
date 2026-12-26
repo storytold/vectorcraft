@@ -13396,6 +13396,31 @@ fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
     }
 }
 
+/// An envelope of type whose style isn't read doesn't wait for its type, also when its opacity mask,
+/// read before the style, holds an envelope of type that does.
+#[test]
+fn an_envelope_of_type_without_its_style_does_not_wait_beside_one_in_its_mask() {
+    // GUARDS: the envelope waited without its drawn art, since the one in the mask was the last to wait.
+    let drawn = envelope_content();
+    let hidden = |story: u32| -> String {
+        let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &format!("{drawn}{}", slot_object(story)), 2, &drawn);
+        own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect()
+    };
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", hidden(4));
+    let look = format!("0 Ae\nu\n{drawn}U\n6 () XW\n");
+    // A style the file doesn't hold, and one that a group takes and an envelope doesn't.
+    for style in ["Missing", "PF"] {
+        let r = read_ok(&(pathfinder_styles(0, 0.5) + &layer(&format!("{look}{}{mask}1 ({style}) XW\n", hidden(3)))));
+        let mut waiting = vec![];
+        for envelope in &r.warped_type.envelopes {
+            envelope.inner.iter().for_each(|n| n.walk(&mut |n| waiting.extend(slot_of(n.name.as_deref()).flatten())));
+        }
+        assert_eq!(waiting, [4], "{style}: {:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w == super::envelope::TYPE_DRAWN), "{style}: {:?}", r.warnings);
+        assert!(art(&r.doc).iter().all(|n| n.appearance.effects.is_empty()), "{style}: {:#?}", art(&r.doc));
+    }
+}
+
 /// The filter of a Gaussian Blur of `radius` points in a file of 72 pixels per inch.
 fn gaussian_blur(radius: f64) -> String {
     format!(

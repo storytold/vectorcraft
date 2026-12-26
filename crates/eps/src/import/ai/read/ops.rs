@@ -1010,7 +1010,8 @@ impl<'a> Reader<'a> {
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
         // An envelope of type is the group of its drawn art until its type is laid out, and then takes
         // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
-        let waits = self.typed_envelopes.last().is_some_and(|e| e.drawn == object.id);
+        // It isn't the last that waits when its opacity mask holds others.
+        let waits = self.typed_envelopes.iter().any(|e| e.drawn == object.id);
         let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
         let reads = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || waits && !st.reads_on_envelopes());
         // A group with drawn looks put back in it is checked against its own look below.
@@ -1265,10 +1266,11 @@ impl<'a> Reader<'a> {
         self.leave_type_hidden(object.id);
     }
 
-    /// The last envelope of type, where `drawn` is its drawn art, can't be made without that art: its
+    /// The envelope of type whose drawn art is `drawn`, if one is, can't be made without that art: its
     /// type stays, hidden.
     fn leave_type_hidden(&mut self, drawn: NodeId) {
-        if self.typed_envelopes.pop_if(|e| e.drawn == drawn).is_some() {
+        if let Some(at) = self.typed_envelopes.iter().rposition(|e| e.drawn == drawn) {
+            self.typed_envelopes.remove(at);
             self.warn(crate::import::ai::envelope::TYPE_DRAWN);
         }
     }
