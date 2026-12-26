@@ -4953,17 +4953,26 @@ fn a_stroke_that_paints_nothing_leaves_the_others_to_stretch() {
     }
 }
 
-/// Undashed subpaths each count the width profile toward the Art brush outline limit.
+/// Undashed subpaths each count the width profile toward the Art brush outline limit. Strokes past the
+/// limit stay strokes, except under an uneven width profile of the brush stroke.
 #[test]
 fn undashed_subpaths_each_count_the_width_profile() {
     let mut path = BezPath::new();
     for y in 0..128u16 {
-        path.move_to((0.0, f64::from(y)));
-        path.line_to((1.0, f64::from(y)));
+        path.move_to((0.0, 2.0 * f64::from(y)));
+        path.line_to((1.0, 2.0 * f64::from(y)));
     }
     let points = (0..128).map(|i| (f64::from(i) / 127.0, 1.0, 0.5 + f64::from(i) / 127.0)).collect();
     let mut art = stroked_art(&path, 1.0, |s| s.set_width_profile(Some(vectorcraft_doc::WidthProfile { points })));
     assert!(!warp::strokes_bend(&art));
+    let mut uneven = stroke(1.0);
+    uneven.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let brush = art_brush(art.clone(), ArtScale::Stretch);
+    for (name, st, kept) in [("no profile", stroke(1.0), 1), ("an uneven profile", uneven, 0)] {
+        let pieces = stroke_pieces(&Document::new(100.0, 100.0), &brush, &line(0.0, 0.0, 100.0, 0.0), &st);
+        assert!(!pieces.is_empty(), "{name}");
+        assert_eq!(kept_strokes(&pieces).len(), kept, "{name}");
+    }
     art.appearance.stroke_mut().unwrap().set_width_profile(None);
     assert!(warp::strokes_bend(&art));
 }
@@ -4996,7 +5005,7 @@ fn a_stroke_in_an_art_brush_stretches_with_its_art() {
         assert_eq!(hits(&out, &[(100.0, 2.9), (202.8, 2.8)]), [true, corner], "{cap:?}");
     }
 
-    // The stroke's upright halfway along is half a unit to each side: 10 along the path. Its corners
+    // The stroke's upright halfway along is one unit to each side: 20 along the path. Its corners
     // are 1 by 1 at the join, 20 long and 3 high.
     let mut step = line(0.0, 0.0, 5.0, 0.0);
     step.line_to((5.0, 10.0));
