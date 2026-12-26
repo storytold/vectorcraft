@@ -549,7 +549,9 @@ impl Renderer {
         let in_inks = mixed.is_some() && f.ink.is_plane();
         // Runs written along the curves of Smooth midpoints keep the amounts of ink on a plane.
         let keeps_inks = f.ink.is_plane() && g.is_spread() && !g.painted_midpoints().is_straight() && g.has_ink_colors();
-        let mixes = mixed.as_ref().map_or(u64::from(keeps_inks), |g| stops_key(g, in_inks));
+        let on_screen = f.ink.base() == Ink::Display && f.opts.proof.is_none();
+        let own = u64::from(keeps_inks) + 2 * u64::from(on_screen);
+        let mixes = mixed.as_ref().map_or(own, |g| stops_key(g, in_inks).wrapping_add(own));
         let make = || -> Slices {
             #[cfg(test)]
             SLICES_MADE.with(|n| n.set(n.get() + 1));
@@ -557,7 +559,12 @@ impl Renderer {
             // Reach a pixel past the stroke, so its antialiased edge has colour under it.
             let slices = effects::stroke::gradient_slices(bp, rule, st, tol, f.px + tol, f.px);
             let run = mixed.as_ref().unwrap_or(g);
-            let unrolled = if in_inks || keeps_inks { run.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS) } else { run.unrolled() };
+            let mut unrolled =
+                if in_inks || keeps_inks { run.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS) } else { run.unrolled() };
+            // On screen no slice needs its inks, so the curve between two swatches stays.
+            if on_screen && unrolled.straightens(run) {
+                unrolled = std::borrow::Cow::Owned(run.without_links().unrolled().into_owned());
+            }
             Arc::new(
                 slices
                     .into_iter()

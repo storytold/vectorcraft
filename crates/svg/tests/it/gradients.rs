@@ -175,18 +175,34 @@ fn smooth_midpoints_come_back() {
         let (shown, own) = (split[0].sample(t).0.to_rgb()[0], want.sample(t).0.to_rgb()[0]);
         assert!((shown - own).abs() < 0.01, "at {t}: {shown} is not {own}");
     }
+    // Without the stops on either side of the midpoint's own, the file shows two straight mixes.
+    let few: Vec<&str> = svg.lines().filter(|l| !l.contains("0.8 smooth") || l.contains("offset=\"0.8\"")).collect();
+    let few = imported_gradients(&few.join("\n"));
+    assert_eq!((few[0].midpoints, few[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, 3));
+    let shown = few[0].sample(0.5).0.to_rgb()[0];
+    assert!((shown - 0.3137).abs() < 0.01, "{shown}");
 }
 
 /// Beside a Smooth midpoint, the stop of a Straight one an edited file has stays a stop: folded, it
 /// would take the gradient's Smooth curve.
 #[test]
 fn a_straight_midpoint_beside_a_smooth_one_keeps_its_look() {
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+    let (white, black) = (GradientStop { midpoint: 0.8, ..GradientStop::new(0.5, Color::WHITE) }, GradientStop::new(1.0, Color::BLACK));
+    let curve: String = vectorcraft_color::MidpointCurve::Smooth
+        .stops_between(&white, &black)
+        .into_iter()
+        .map(|(offset, v)| {
+            let gray = (255.0 * (1.0 - v)).round() as u8;
+            format!("<stop offset=\"{offset:.6}\" stop-color=\"#{gray:02x}{gray:02x}{gray:02x}\" data-vc-midpoint=\"0.8 smooth\"/>")
+        })
+        .collect();
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
   <defs><linearGradient id="g"><stop stop-color="#000"/><stop offset="0.4" stop-color="#808080" data-vc-midpoint="0.8"/>
-    <stop offset="0.5" stop-color="#fff"/><stop offset="0.9" stop-color="#808080" data-vc-midpoint="0.8 smooth"/>
-    <stop offset="1" stop-color="#000"/></linearGradient></defs>
-  <rect width="100" height="100" fill="url(#g)"/></svg>"##;
-    let read = imported_gradients(svg);
+    <stop offset="0.5" stop-color="#fff"/>{curve}<stop offset="1" stop-color="#000"/></linearGradient></defs>
+  <rect width="100" height="100" fill="url(#g)"/></svg>"##
+    );
+    let read = imported_gradients(&svg);
     assert_eq!(read.len(), 1);
     let stops: Vec<(f32, f32)> = read[0].stops.iter().map(|s| (s.offset, s.midpoint)).collect();
     assert_eq!(stops, [(0.0, 0.5), (0.4, 0.5), (0.5, 0.8), (1.0, 0.5)]);
