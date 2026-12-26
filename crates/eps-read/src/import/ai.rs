@@ -92,7 +92,8 @@ pub use read::{
 };
 pub(crate) use read::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub(crate) use read::{
-    default_black, free_swatch_name, join_and, read_locks, read_over_page, read_program, scale_perspective, slot_frame, slot_of, take_plane,
+    default_black, free_swatch_name, join_and, listed_inks, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame,
+    slot_of, take_plane,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use style::ART_STYLE_PARSES;
