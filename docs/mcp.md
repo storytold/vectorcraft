@@ -7791,9 +7791,12 @@ rules for these objects:
   value is used.
 - `convertToLocalTime()`, `convertToUTCTime()` and `setLocalTimeZone()` change an `XMPDateTime` in place. The first two keep
   the instant, and the third keeps the other fields. `getDate()` gives a `Date`, to the millisecond, and `compareTo(other)`
-  gives -1, 0 or 1. Local time is the one the script's `Date` uses, which is UTC. A value without a time zone counts as local time,
-  except that two such values are compared by their fields. A conversion to a year outside 0 to 9999 throws and leaves the
-  value as it was.
+  gives -1, 0 or 1. Local time is the one the script's `Date` uses: the computer's time zone, or the browser's in the web build,
+  with daylight saving time at each date's own offset, and UTC when the zone cannot be read. A local time that a clock change
+  repeats or skips is read with the offset before the change. A `.js` script reads an ISO date and time without an offset
+  as local time, and a `.jsx` script reads it as UTC. An `XMPDateTime` without a time zone counts as local time, with the
+  offset rounded to the minute, except that two such values are compared by their fields. A conversion to a year outside
+  0 to 9999 throws and leaves the value as it was.
 - `getProperty(ns, path, XMPConst.XMPDATE)` gives an `XMPProperty` whose `value` is an `XMPDateTime`, and throws when the
   property is not a date. `setProperty(ns, path, value, 0, XMPConst.XMPDATE)` stores an `XMPDateTime`, a `Date` or the text of a
   date, and throws for anything else; the value type can also be the fourth argument. A member that takes a value also

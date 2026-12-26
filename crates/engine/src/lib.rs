@@ -585,6 +585,9 @@ pub struct Session {
     /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
     /// member checked its options and its file.
     pub(crate) script_unfenced: Option<&'static str>,
+    /// The offset of local time from UTC that the next run's `Date` and `XMPDateTime` use:
+    /// [`script::local_time::system`], the computer's time zone, unless it is changed.
+    pub script_local_offset: script::local_time::LocalOffset,
     /// The printers the frontend lists for the next run, which takes them: `app.printerList` and
     /// `Document.print` to a printer read them. `None`: scripts cannot print to a printer here.
     pub script_printers: Option<script::printing::Printers>,

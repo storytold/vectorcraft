@@ -60,6 +60,9 @@
 //! `app.saveWorkspace` and the other workspace methods change the run's copy of the frontend's
 //! workspaces; the session holds the changes of a run that is kept, for the frontend to make
 //! ([`workspaces`]).
+//!
+//! Local time in a script is that of [`Session::script_local_offset`], the computer's by default
+//! ([`local_time`]).
 
 pub mod actions;
 pub mod console;
@@ -67,6 +70,7 @@ pub mod dialogs;
 pub mod dollar;
 pub mod dom;
 pub mod include;
+pub mod local_time;
 pub mod palettes;
 pub mod printing;
 pub mod scriptui;
@@ -2691,6 +2695,7 @@ impl Session {
         };
         realm.share_interrupt(&self.script_stop);
         realm.set_data_limits(DataLimits::default());
+        realm.set_time_zone(self.script_local_offset);
         self.script_runs += 1;
         let host = Rc::new(Host {
             session: Rc::new(RefCell::new(Session::new())),

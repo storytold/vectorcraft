@@ -424,8 +424,8 @@ pub(crate) struct Interp {
     /// Bytes of the copies [`Self::get_own_property`] made flattening the rope of a String
     /// object, which the heap's total adds before the next limit check.
     flattened: std::cell::Cell<usize>,
-    /// Fuel for the units those copies took and the rope nodes it read in place, which the next
-    /// step takes.
+    /// Fuel for copying string units, reading rope nodes in place, and asking the host for
+    /// offsets through [`Self::local_offset`]. [`Self::use_fuel`] takes this fuel with its own unit.
     pub(crate) flattened_fuel: std::cell::Cell<u64>,
     /// The global code's default XML namespace URI (ECMA-357 section 12.1).
     pub(crate) xml_default_uri: Key,
@@ -980,7 +980,8 @@ impl Interp {
 
     // ---- running ----
 
-    /// Takes a unit of fuel and checks the interrupt flag.
+    /// Takes one unit of fuel, checks the interrupt flag, then charges any fuel owed in
+    /// [`Self::flattened_fuel`].
     pub(crate) fn use_fuel(&mut self) -> JsResult<()> {
         if self.fuel == 0 {
             return Err(Abrupt::Limit(LimitKind::Fuel));
@@ -989,12 +990,17 @@ impl Interp {
         if self.interrupt.load(Ordering::Relaxed) {
             return Err(Abrupt::Limit(LimitKind::Interrupted));
         }
+        let owed = self.flattened_fuel.replace(0);
+        if self.fuel < owed {
+            self.fuel = 0;
+            return Err(Abrupt::Limit(LimitKind::Fuel));
+        }
+        self.fuel -= owed;
         Ok(())
     }
 
     fn tick(&mut self) -> JsResult<()> {
         self.use_fuel()?;
-        crate::regexp_vm::use_fuel_n(self, self.flattened_fuel.replace(0))?;
         self.settle_held();
         if self.heap.bytes > self.gc_threshold {
             self.collect_garbage();
@@ -2049,9 +2055,9 @@ impl Interp {
                             self.flattened_fuel.set(owed.saturating_add(visited));
                             unit
                         } else {
-                            // Flattening copies the units. The run ends here when the fuel for
-                            // the copy is not left; otherwise the next step takes it, and the
-                            // next limit check adds the copy's bytes.
+                            // Flattening copies the units. The run ends here if fuel cannot cover
+                            // the copy. Otherwise use_fuel charges it, and the next heap limit
+                            // check adds the copy's bytes.
                             let fuel = owed.saturating_add((s.len() / crate::string_builtins::UNITS_PER_FUEL) as u64 + 1);
                             if fuel > self.fuel {
                                 return Err(Abrupt::Limit(LimitKind::Fuel));

@@ -297,6 +297,7 @@ impl Session {
             script_palettes: Default::default(),
             overprint_after_run: false,
             script_unfenced: None,
+            script_local_offset: crate::script::local_time::system,
             script_printers: None,
             script_prints: Vec::new(),
             script_workspaces: None,
