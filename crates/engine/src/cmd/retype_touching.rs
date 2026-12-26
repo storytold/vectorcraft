@@ -51,9 +51,10 @@ const SAME_BORDER: f64 = 0.02;
 const SPECK: f64 = 0.02;
 /// A letter may be turned this much from the image, radians: a scan lies slightly askew.
 const ASKEW: f64 = 0.1;
-/// How many matched letters beside a part its letters must agree with, and how far from it one may
-/// lie, over the part's height: letters farther along its row can be of another text.
+/// The most matched letters beside a part that set its line: more than half of them must agree on it.
 const MAX_BESIDE: usize = 3;
+/// How far from a part a letter beside it may lie, over the part's height: letters farther along its
+/// row can be of another text.
 const BESIDE: f64 = 1.0;
 /// Two readings whose cuts all lie within this share of the part's height are one.
 const SAME_CUT: f64 = 0.1;
@@ -803,16 +804,17 @@ fn fits(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<Fit> {
     out
 }
 
-/// The glyphs that set the font, size, turn and baseline `part` may be read at: those of the matched
-/// letter beside it that the others there agree with, in each font it fits.
+/// The glyphs that set the font, size, turn and baseline `part` may be read at: those of each
+/// matched letter beside it that more than half of the letters there agree with.
 fn anchors(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<GlyphMatch> {
     let beside: Vec<Vec<GlyphMatch>> = part
         .beside
         .iter()
         .map(|i| s.pieces.get(*i).map_or_else(Vec::new, |pc| glyphs(s, index, &part.faces, part.turn, &pc.path)))
         .collect();
-    let Some((closest, rest)) = beside.split_first() else { return vec![] };
-    closest.iter().filter(|a| rest.iter().all(|ms| ms.iter().any(|m| on_one_line(a, m, s.tolerance)))).cloned().collect()
+    // A glyph agrees with itself, so its own letter counts.
+    let agreeing = |a: &GlyphMatch| beside.iter().filter(|ms| ms.iter().any(|m| on_one_line(a, m, s.tolerance))).count();
+    beside.iter().flatten().filter(|a| 2 * agreeing(a) > beside.len()).cloned().collect()
 }
 
 /// The lines starting at `first`, with every glyph agreeing with it and with one common anchor

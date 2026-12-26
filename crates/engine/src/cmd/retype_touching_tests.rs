@@ -185,6 +185,53 @@ fn each_beside_letter_must_match_the_anchor_face() {
 }
 
 #[test]
+fn a_majority_of_beside_letters_sets_the_anchor_line() {
+    let d = document();
+    let pieces = [
+        piece(0, touching("do", 36.0)),
+        piece(1, Affine::translate((40.0, 0.0)) * glyph('n', 36.0)),
+        piece(2, Affine::translate((60.0, 0.0)) * glyph('B', 36.0)),
+        piece(3, Affine::translate((80.0, -6.0)) * glyph('n', 18.0)),
+    ];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
+    let face = sans();
+    let keys: Vec<_> = pieces[1..].iter().map(|pc| super::near_key(&pc.path).unwrap()).collect();
+    let index = RetypeIndex::build_near_in(bundled(), vec![face.clone()], &BTreeSet::new(), &keys, None);
+    let (faces, beside) = (vec![face], vec![3]);
+    let mut part = Part { piece: 0, turn: 0.0, height: 24.0, borders: vec![], runs: vec![], faces, beside, limited: false };
+    assert!(!anchors(&search, &part, &index).is_empty(), "the raised letter matches on its own");
+    for beside in [vec![3, 1, 2], vec![1, 3, 2], vec![1, 2, 3]] {
+        part.beside = beside;
+        let line = anchors(&search, &part, &index);
+        assert!(!line.is_empty(), "no anchors with beside letters {:?}", part.beside);
+        for m in &line {
+            assert!(m.origin.y.abs() < 2.0, "baseline at {:?}", m.origin);
+            assert!((m.scale * m.face.units_per_em() - 36.0).abs() < 2.0, "scale {}", m.scale);
+        }
+    }
+    part.beside = vec![1, 3];
+    assert!(anchors(&search, &part, &index).is_empty());
+}
+
+#[test]
+fn every_beside_letter_most_others_agree_with_is_an_anchor() {
+    let d = document();
+    // Baselines 1.3 points apart agree at this size, and those 2.6 points apart do not.
+    let raised = |n: u64, up: f64| piece(n, Affine::translate((20.0 * n as f64, -up)) * glyph('n', 36.0));
+    let pieces = [raised(0, 0.0), raised(1, 1.3), raised(2, 2.6)];
+    let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
+    let face = sans();
+    let keys = [super::near_key(&pieces[0].path).unwrap()];
+    let index = RetypeIndex::build_near_in(bundled(), vec![face.clone()], &BTreeSet::new(), &keys, None);
+    let (faces, beside) = (vec![face], vec![0, 1, 2]);
+    let part = Part { piece: 0, turn: 0.0, height: 24.0, borders: vec![], runs: vec![], faces, beside, limited: false };
+    let line = anchors(&search, &part, &index);
+    for y in [0.0, -1.3, -2.6] {
+        assert!(line.iter().any(|m| (m.origin.y - y).abs() < 0.3), "no anchor on the baseline {y}");
+    }
+}
+
+#[test]
 fn a_whole_glyph_in_an_images_matched_face_takes_precedence_over_its_runs() {
     let d = document();
     let pieces = [piece(0, glyph('m', 36.0)), comb(1, 12)];
