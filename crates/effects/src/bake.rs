@@ -35,7 +35,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, K
 use crate::distort::{transform_move, transform_offsets};
 use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
-    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
+    as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, move_clip_appearance,
     outline_nested_text, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::{TooComplex, try_outline_region};
@@ -1684,7 +1684,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     // Keep guides at the outer level after frame artwork, the glyph clip and character strokes.
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
-    knockout_inside(&mut m, &mut inner);
+    move_clip_appearance(n, &mut m, &mut inner);
     match &mut m.kind {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();

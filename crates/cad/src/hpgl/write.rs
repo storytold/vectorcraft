@@ -1205,14 +1205,14 @@ impl<'a> Walk<'a> {
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
         let clips_as_type = first.clips_as_type();
         let grouped_type = clips_as_type && matches!(first.kind, NodeKind::Group { .. });
-        let stroked_frames = if clips_as_type && paint.stroke.is_some() { stroked_type_frames(doc, brushes, first) } else { HashSet::new() };
+        let stroked_members = if clips_as_type && paint.stroke.is_some() { stroked_clip_members(doc, brushes, first) } else { HashSet::new() };
         let outline = vectorcraft_effects::clip_outline(first);
         let mut spread_asked = false;
         if let Some(fill) = &mut paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
             let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
             let outer = std::mem::replace(&mut self.fill_clip, clip);
-            if paint.stroke.is_none() || (grouped_type && retain_type_pass(fill, &stroked_frames, false)) {
+            if paint.stroke.is_none() || (grouped_type && retain_type_pass(fill, &stroked_members, false)) {
                 self.node(fill, false);
             } else if !self.spreads.is_empty() && !clips_as_type && first.visible && first.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
@@ -1245,7 +1245,7 @@ impl<'a> Walk<'a> {
         if let Some(stroke) = &paint.stroke {
             if clips_as_type {
                 let mut above = (**first).clone();
-                if retain_type_pass(&mut above, &stroked_frames, true) {
+                if retain_type_pass(&mut above, &stroked_members, true) {
                     self.node(&above, false);
                 }
             } else if first.extras().clip_pieces {
@@ -1681,29 +1681,29 @@ fn type_stroke(n: &Node) -> bool {
     }
 }
 
-/// The type frames whose strokes determine their plotting pass.
-fn stroked_type_frames(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> HashSet<NodeId> {
-    let mut frames = HashSet::new();
-    n.walk(&mut |frame| {
-        if matches!(frame.kind, NodeKind::Text(_)) && (top_stroke(doc, brushes, frame).is_some() || type_stroke(frame)) {
-            frames.insert(frame.id);
+/// The clipping members whose strokes determine their plotting pass.
+fn stroked_clip_members(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> HashSet<NodeId> {
+    let mut stroked = HashSet::new();
+    n.walk(&mut |member| {
+        if top_stroke(doc, brushes, member).is_some() || (matches!(member.kind, NodeKind::Text(_)) && type_stroke(member)) {
+            stroked.insert(member.id);
         }
     });
-    frames
+    stroked
 }
 
-/// Keep fill-only type below the clipped art and stroked type above it, with the frames drawn separately.
-fn retain_type_pass(n: &mut Node, stroked_frames: &HashSet<NodeId>, above: bool) -> bool {
+/// Keep fill-only members below the clipped art and stroked members above it, with type frames drawn separately.
+fn retain_type_pass(n: &mut Node, stroked_members: &HashSet<NodeId>, above: bool) -> bool {
     match &mut n.kind {
         NodeKind::Text(t) => {
             t.type_path_paint = None;
-            stroked_frames.contains(&n.id) == above
+            stroked_members.contains(&n.id) == above
         }
         NodeKind::Group { children, clip: false } => {
-            children.retain_mut(|c| retain_type_pass(Arc::make_mut(c), stroked_frames, above));
+            children.retain_mut(|c| retain_type_pass(Arc::make_mut(c), stroked_members, above));
             !children.is_empty()
         }
-        _ => above,
+        _ => stroked_members.contains(&n.id) == above,
     }
 }
 

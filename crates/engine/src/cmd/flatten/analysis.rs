@@ -2402,8 +2402,7 @@ fn prepare_clipping_pieces(n: &mut Node, selected: &mut dyn FnMut(&Node) -> bool
     extracts
 }
 
-/// Whether what the type in `group` that `outlined` holds for paints is beside what the other type there
-/// paints, so that it can move under or over that without a change.
+/// Whether the paint that moves out of `group` stays clear of the type that remains.
 fn stays_apart(d: &Document, group: &Node, outlined: &dyn Fn(NodeId) -> bool) -> bool {
     let (mut moves, mut stays) = (vec![], vec![]);
     let mut known = true;
@@ -2413,20 +2412,26 @@ fn stays_apart(d: &Document, group: &Node, outlined: &dyn Fn(NodeId) -> bool) ->
         {
             known = false;
         }
-        if !known || !n.visible || !matches!(n.kind, NodeKind::Text(_)) {
+        if !known || !n.visible || n.opacity <= 0.0 || n.is_ruler_guide() {
             return;
         }
-        let paint = n.clip_paint();
-        let parts = [paint.background, paint.fill, paint.stroke];
+        let is_type = matches!(n.kind, NodeKind::Text(_));
+        let paint;
+        let parts = if is_type {
+            paint = n.clip_paint();
+            [paint.background.as_ref(), paint.fill.as_ref(), paint.stroke.as_ref()]
+        } else {
+            [n.appearance.paints_members().then_some(n), None, None]
+        };
         let mut drawn = None;
-        for part in parts.iter().flatten() {
+        for part in parts.into_iter().flatten() {
             let Some(bounds) = vectorcraft_render::painted_bounds(d, part).filter(finite) else {
                 known = false;
                 return;
             };
             drawn = craft_geom::union_opt(drawn, Some(bounds));
         }
-        let boxes: &mut Vec<Rect> = if outlined(n.id) { &mut moves } else { &mut stays };
+        let boxes: &mut Vec<Rect> = if !is_type || outlined(n.id) { &mut moves } else { &mut stays };
         boxes.extend(drawn);
     });
     known && !moves.iter().any(|a| stays.iter().any(|b| a.overlaps(*b)))
@@ -3322,6 +3327,26 @@ mod tests {
             visible: true,
         });
         assert!(!stays_apart(&d, &shadowed, &outlined));
+    }
+
+    #[test]
+    fn clipping_type_cannot_move_apart_when_copied_path_paint_reaches_a_remaining_frame() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{TextKind, TextObject};
+
+        let frame = |id: u64, x: f64| {
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "", Default::default());
+            text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)) };
+            text.type_path_paint = Some(Box::new(Appearance::default_art()));
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(text))))
+        };
+        let d = Document::new(100.0, 100.0);
+        let outlined = |id: NodeId| id == NodeId(1);
+        let path = Node::path(NodeId(3), craft_geom::shapes::rectangle(Rect::new(42.0, 5.0, 48.0, 15.0)), Appearance::default());
+        let mut group = Node::group(NodeId(4), vec![frame(1, 0.0), Arc::new(path), frame(2, 30.0)]);
+        assert!(stays_apart(&d, &group, &outlined));
+        Arc::make_mut(&mut group.children_mut().unwrap()[1]).appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+        assert!(!stays_apart(&d, &group, &outlined));
     }
 
     #[test]

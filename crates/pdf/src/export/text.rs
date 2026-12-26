@@ -248,8 +248,8 @@ impl Exporter<'_> {
                 }
                 self.node(s, &node, page, true);
                 if let Tagging::Inside(shown) = &mut self.tagging {
-                    shown.inline.push((ig.byte, std::mem::take(&mut shown.nested)));
-                    shown.nested_nodes.clear();
+                    let text = shown.nested.drain(..).map(|(_, text)| text).collect::<Vec<_>>().join(" ");
+                    shown.inline.push((ig.byte, text));
                 }
             }
             self.inline_depth -= 1;
@@ -271,7 +271,9 @@ impl Exporter<'_> {
         let again = match self.tagging {
             Tagging::Off => return None,
             Tagging::Again(index) => Some(index),
-            Tagging::AgainFrom(from) => (from..).zip(self.tags.iter().skip(from as usize)).find(|(_, tag)| tag.node == n.id).map(|(index, _)| index),
+            Tagging::Reserved(from) | Tagging::AgainFrom(from) => {
+                (from..).zip(self.tags.iter().skip(from as usize)).find(|(_, tag)| tag.node == n.id).map(|(index, _)| index)
+            }
             Tagging::Inside(ref shown) if shown.skip_nested.contains(&n.id) => return Some(std::mem::take(&mut self.tagging)),
             Tagging::On | Tagging::Inside(_) => None,
         };
@@ -312,10 +314,10 @@ impl Exporter<'_> {
         let Tagging::Inside(shown) = std::mem::replace(&mut self.tagging, outer) else { return };
         match &mut self.tagging {
             Tagging::Off => {}
-            Tagging::On | Tagging::Again(_) | Tagging::AgainFrom(_) => {
+            Tagging::On | Tagging::Reserved(_) | Tagging::Again(_) | Tagging::AgainFrom(_) => {
                 if let Some(index) = shown.tag {
                     // A second pass can write the same characters again.
-                    if (!shown.written || !matches!(self.tagging, Tagging::On))
+                    if (!shown.written || matches!(self.tagging, Tagging::Again(_) | Tagging::AgainFrom(_)))
                         && let Some(tag) = self.tags.get_mut(index as usize)
                     {
                         tag.actual = Some(shown_text(&t.plain_text(), layout, shown.inline));
@@ -331,11 +333,7 @@ impl Exporter<'_> {
                 }
                 // Inline graphics are drawn after the text around them, out of its reading order.
                 around.written = false;
-                if !around.nested.is_empty() {
-                    around.nested.push(' ');
-                }
-                around.nested.push_str(&characters);
-                around.nested_nodes.push(id);
+                around.nested.push((id, characters));
             }
         }
     }

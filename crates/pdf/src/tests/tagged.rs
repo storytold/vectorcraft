@@ -383,6 +383,26 @@ fn a_type_clip_of_several_filled_and_stroked_frames_has_a_paragraph_for_each() {
 }
 
 #[test]
+fn a_type_clip_reads_stroke_only_frames_in_group_order() {
+    let frames = [(101, 30.0, "Stroked"), (102, 45.0, ""), (103, 60.0, "Filled")].map(|(id, y, text)| {
+        let mut frame = type_at(y, text);
+        frame.id = NodeId(id);
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
+        if id == 101 {
+            t.runs[0].style.fill = Paint::None;
+            t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+            t.runs[0].style.stroke_width = 1.0;
+        }
+        Arc::new(frame)
+    });
+    let mut clip = Node::group(NodeId(104), frames.to_vec());
+    clip.extras_mut().clip_pieces = true;
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| (p.actual.as_deref(), p.places)).collect::<Vec<_>>(), [(Some("Stroked"), 1), (Some("Filled"), 1)]);
+}
+
+#[test]
 fn a_type_clip_whose_passes_both_write_text_is_read_once() {
     let mut clip = type_at(30.0, "Clip");
     clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
@@ -611,7 +631,7 @@ fn both_paint_passes_of_an_inline_clipping_story_contribute_text_once() {
     text.runs.push(TextRun::new(" after", style()));
     let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(text)))]);
 
-    let frames = [(30.0, "Filled", style().fill), (60.0, "Stroked", Paint::None)].map(|(y, text, fill)| {
+    let frames = [(30.0, "Stroked", Paint::None), (60.0, "Filled", style().fill)].map(|(y, text, fill)| {
         let mut frame = type_at(y, text);
         frame.id = d.alloc_id();
         let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
@@ -629,7 +649,7 @@ fn both_paint_passes_of_an_inline_clipping_story_contribute_text_once() {
 
     let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": true}})));
     let [outer] = &paragraphs[..] else { panic!("one paragraph") };
-    assert_eq!(outer.actual.as_deref(), Some("Before Filled Stroked after"));
+    assert_eq!(outer.actual.as_deref(), Some("Before Stroked Filled after"));
 }
 
 #[test]

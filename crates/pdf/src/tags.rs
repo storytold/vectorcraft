@@ -43,7 +43,9 @@ pub(crate) enum Tagging {
     On,
     /// Another pass of a type object uses its existing tag.
     Again(u32),
-    /// Another pass of a group of type objects, whose first pass made the tags from this index on.
+    /// The first pass of a clipping group uses its reserved tags from this index on.
+    Reserved(u32),
+    /// Another pass of a group of type objects with tags from this index on.
     /// Each one uses its existing tag, or is marked as a new one when it has none there.
     AgainFrom(u32),
     /// They stand in an inline graphic of the type object being drawn, and belong to it.
@@ -71,10 +73,8 @@ pub(crate) struct Shown {
     pub written: bool,
     /// The characters in each inline graphic drawn so far, by the graphic's place in the text.
     pub inline: Vec<(usize, String)>,
-    /// The characters in the inline graphic being drawn.
-    pub nested: String,
-    /// The type objects whose characters are in `nested`.
-    pub nested_nodes: Vec<NodeId>,
+    /// The type objects and their characters in the inline graphic being drawn.
+    pub nested: Vec<(NodeId, String)>,
     /// Objects whose characters an earlier clipping paint pass records.
     pub skip_nested: Vec<NodeId>,
 }

@@ -783,6 +783,24 @@ fn a_clipping_group_of_painted_type_plots_as_its_type_does() {
     }
 }
 
+#[test]
+fn a_fill_only_path_in_a_type_clip_plots_below_the_clipped_art() {
+    let d = doc_with(|d| {
+        let blue = filled(d, rect(10.0, 10.0, 90.0, 60.0), Color::rgb8(0, 0, 255));
+        let style =
+            CharStyle { size: 30.0, fill: Paint::None, stroke: Paint::solid(Color::rgb8(255, 0, 0)), stroke_width: 1.0, ..Default::default() };
+        let text = TextObject::point(Point::new(100.0, 40.0), "O", style);
+        let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(blue)]);
+        mask.extras_mut().clip_pieces = true;
+        let art = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::BLACK);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        group.set_clips(true);
+        vec![group]
+    });
+    assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0], [255, 0, 0]]);
+}
+
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
 /// path no color: here only the blue fill's outline is drawn.
 #[test]
