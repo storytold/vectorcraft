@@ -520,11 +520,11 @@ fn export_held(
 }
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
-/// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image was
-/// left out for the limit on image data ([`Writer::image_effects_cut`]), or other art or a panel's
-/// symbol, pattern or brush for the object limit ([`Writer::image_effects_crowd`],
-/// [`Writer::image_effects_crowd_panels`]). At the object limit the graphs are written as their art
-/// first, which looks the same.
+/// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image, or
+/// the shadow, glow, feather or blur of one, was left out for the limit on image data
+/// ([`Writer::image_effects_cut`]), or such an effect, other art or a panel's symbol, pattern or brush
+/// for the object limit ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`]). At
+/// the object limit the graphs are written as their art first, which looks the same.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,

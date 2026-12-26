@@ -808,20 +808,24 @@ impl Writer<'_> {
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that
-    /// on objects.
+    /// on objects. One object counts as missing when the number needed is unknown.
     pub(super) fn leave_out(&mut self, anchors: bool) {
         self.warn(OBJECT_LIMIT);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.left_out_anchors += usize::from(anchors);
         self.missing_anchors += usize::from(anchors);
     }
 
-    /// The art written since `c` was taken out, and something else is written in its place: what was
-    /// left out of it isn't missing from the art it is in ([`Writer::replaced`]) or from the copy
-    /// ([`Writer::missing_anchors`]).
+    /// Something else is written in place of the art taken out since `c`. Art left out of the first
+    /// attempt no longer counts as missing from its parent ([`Writer::replaced`]) or from the copy
+    /// ([`Writer::missing_anchors`]). Its objects and image data no longer count as missing
+    /// ([`Writer::objects_left_out`], [`Writer::image_bytes_left_out`]).
     pub(super) fn replaced_since(&mut self, c: Charges) {
         self.replaced = c.replaced + (self.left_out - c.left_out);
         self.missing_anchors = c.missing_anchors;
+        self.objects_left_out = c.objects_left_out;
+        self.image_bytes_left_out = c.image_bytes_left_out;
     }
 
     /// The art written since `c` was taken out, and is written again another way: none of it counts as

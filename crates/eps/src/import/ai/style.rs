@@ -198,7 +198,7 @@ pub(super) struct ArtStyle {
     /// Feather, Round Corners, Scribble, Convert to Shape, the Path effects (Offset Path, Outline Object, Outline Stroke),
     /// Bas Relief read from its settings block, Gaussian Blur (but an object other than type whose
     /// style paints a gradient that isn't its own keeps its drawn look: `read::ops`' `styled`; and only
-    /// where the blur draws in the file's order: [`style`]) and
+    /// where the blur draws in the file's order: [`blur_in_order`]) and
     /// some Distort & Transform effects ([`any_object_takes`]) on the object
     /// (and Pathfinder effects when it has no fills or strokes): what any object is read with. Type takes the other plain styles too (its drawn look
     /// can't be retyped), paths and compound paths [`Self::stacked`] ones; other objects keep their drawn look, which is the app's own rendering.
@@ -215,10 +215,10 @@ pub(super) struct ArtStyle {
     /// paints: what a path or compound path is read with when each gradient and pattern is placed as
     /// its drawn look has it (`read::ops`' `styled`).
     pub stacked: bool,
-    /// It is one Warp, or one or several Transforms (with copies too), on the whole object, alone or
-    /// with [`RASTER_EFFECTS`] in the order VectorCraft draws a blur in ([`style`]), over fills and
-    /// strokes that paint nothing and have no effects of their own: what an image is read with when
-    /// it draws with its Warp or its Transforms as its drawn look (`read::ops`' `styled`).
+    /// It is one or several Warps and Transforms (with copies too), in any order, on the whole object,
+    /// alone or with [`RASTER_EFFECTS`] in an order VectorCraft draws a blur in ([`blur_in_order`]), over
+    /// fills and strokes that paint nothing and have no effects of their own: what an image is read
+    /// with when it draws with its Warps and Transforms as its drawn look (`read::ops`' `styled`).
     pub image_shape: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
@@ -2143,13 +2143,42 @@ fn any_object_takes(e: &Effect) -> bool {
 /// with them whatever its drawn look, which is drawn without them.
 pub(crate) const RASTER_EFFECTS: [&str; 5] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather", "blur.gaussian"];
 
-/// Are `effects` one Warp, or one or several Transforms, with any number of [`RASTER_EFFECTS`]?
+/// Are `effects` one or several Warps and Transforms, in any order, with any number of
+/// [`RASTER_EFFECTS`]?
 fn reshapes_images(effects: &[Effect]) -> bool {
-    let shapes: Vec<&Effect> = effects.iter().filter(|e| !RASTER_EFFECTS.contains(&e.id.as_str())).collect();
-    match shapes.as_slice() {
-        [e] if e.id.starts_with("warp.") => true,
-        shapes => !shapes.is_empty() && shapes.iter().all(|e| e.id == "distort.transform"),
+    let mut shapes = effects.iter().filter(|e| !RASTER_EFFECTS.contains(&e.id.as_str())).peekable();
+    shapes.peek().is_some() && shapes.all(|e| e.id.starts_with("warp.") || e.id == "distort.transform")
+}
+
+/// Does a Gaussian Blur among `effects`, on the whole object, draw in VectorCraft in the order they
+/// are listed in? VectorCraft bends and reshapes an object before it blurs it, casts its shadows and
+/// glows from the unblurred object and feathers to its unblurred outline. A blur listed before an
+/// effect that reshapes or a Feather, or with a shadow or glow, would draw otherwise than the file
+/// has it. A Transform is no such effect on an image (`image`): the blur moves, turns and scales with
+/// the art, and each copy carries it, so a blur may be listed before one that [`scales_evenly`]
+/// (`image_look`'s `blurs_follow` checks what depends on the image).
+fn blur_in_order(effects: &[Effect], image: bool) -> bool {
+    let shown = || effects.iter().filter(|e| e.visible);
+    let casts = |e: &Effect| matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow");
+    let mut from_blur = shown().skip_while(|e| e.id != "blur.gaussian").peekable();
+    if from_blur.peek().is_none() {
+        return true;
     }
+    !shown().any(casts)
+        && from_blur.all(|e| match e.id.as_str() {
+            "stylize.feather" => false,
+            "distort.transform" => image && scales_evenly(e),
+            id => !vectorcraft_effects::is_geometry(id),
+        })
+}
+
+/// Does Transform `e` scale the object by the same factor in every direction, mirrored or not, or not
+/// at all with Transform Objects off? VectorCraft scales a blur's radius by one factor, and what the
+/// blur painted scaled more one way than the other isn't such a blur.
+fn scales_evenly(e: &Effect) -> bool {
+    let size = |key: &str| e.params[key].as_f64().unwrap_or(100.0).abs();
+    let (h, v) = (size("scaleH"), size("scaleV"));
+    e.params["objects"].as_bool() == Some(false) || (h - v).abs() <= 1e-6 * h.max(v)
 }
 
 /// Does every Bas Relief filter in `filters` have a settings block, so that it reads from its
@@ -2230,18 +2259,10 @@ fn style(filters: &[Filter]) -> ArtStyle {
     st.plain = b.plain;
     let bas_relief = bas_relief_read(filters);
     let count = |stroke: bool| st.items.iter().filter(|i| matches!(i, StyleItem::Stroke { .. }) == stroke).count();
-    // VectorCraft reshapes an object before it blurs it, casts its shadows and glows from the
-    // unblurred object and feathers to its unblurred outline. A blur listed before an effect that
-    // reshapes or a Feather, or with a shadow or glow, would draw otherwise than the file has it.
-    let shown = || st.effects.iter().filter(|e| e.visible);
-    let blur_in_order = shown().skip_while(|e| e.id != "blur.gaussian").enumerate().all(|(n, e)| {
-        let casts = |e: &Effect| matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow");
-        (n > 0 || !shown().any(casts)) && !vectorcraft_effects::is_geometry(&e.id) && e.id != "stylize.feather"
-    });
     // What a blur's pixels measure in a document at another scale than 1 isn't known. A blur that is
     // off draws nothing.
     let blur_unscaled = filters.iter().filter(|f| f.name == GAUSSIAN && f.visible).all(|f| f.params.get("PrevDocScale").is_none_or(|v| *v == 1.0));
-    let blur_as_drawn = blur_in_order && blur_unscaled;
+    let blur_as_drawn = blur_unscaled && blur_in_order(&st.effects, false);
     let simple = st.plain
         && blur_as_drawn
         && count(true) <= 1
@@ -2272,7 +2293,8 @@ fn style(filters: &[Filter]) -> ArtStyle {
         // look's are (why isn't established).
         && (st.effects.is_empty() || !st.items.iter().any(|i| matches!(i, StyleItem::Pattern { .. })));
     st.image_shape = st.plain
-        && blur_as_drawn
+        && blur_unscaled
+        && blur_in_order(&st.effects, true)
         && reshapes_images(&st.effects)
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| l.effects.is_empty());

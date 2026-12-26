@@ -237,12 +237,21 @@ struct Charges {
     /// The images written without their Warp for lack of a check, and those in the definitions written.
     drawn_warps: usize,
     kept_drawn_warps: usize,
-    /// [`Writer::image_shape_bytes`], and those in the definitions written.
-    image_shape_bytes: usize,
-    kept_image_shape_bytes: usize,
-    /// [`Writer::image_effects_short`], and those of them in the definitions written.
+    /// [`Writer::image_shapes`], and those in the definitions written.
+    image_shapes: ImageRoom,
+    kept_image_shapes: ImageRoom,
+    /// [`Writer::objects_left_out`] and [`Writer::image_bytes_left_out`].
+    objects_left_out: usize,
+    image_bytes_left_out: usize,
+    /// [`Writer::image_effects_short`] and [`Writer::image_effects_crowded`], and those of them in the
+    /// definitions written.
     image_effects_short: usize,
     kept_image_effects_short: usize,
+    image_effects_crowded: usize,
+    kept_image_effects_crowded: usize,
+    /// [`Writer::shaped_effects_written`], and how many of them are in the definitions written.
+    shaped_effects_written: usize,
+    kept_shaped_effects_written: usize,
     /// [`Writer::effects_left_out`], and those of them in the definitions written.
     effects_left_out: usize,
     kept_effects_left_out: usize,
@@ -276,12 +285,40 @@ struct EnvelopeContents {
 /// for a Warp alone ([`Writer::check_left`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImageEffects {
-    /// Those with shadows, glows, feathers, blurs and Transforms, and with a Warp beside the others.
+    /// Those with shadows, glows, feathers, blurs and Transforms, with a Warp beside the others, with
+    /// several Warps, and with a Warp under an opacity mask.
     All,
     /// Those with shadows, glows, feathers and blurs alone.
     Raster,
     /// None.
     None,
+}
+
+/// Room within the object limit and the limit on image data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ImageRoom {
+    objects: usize,
+    bytes: usize,
+}
+
+impl ImageRoom {
+    /// `self` with `other` added.
+    fn plus(self, other: Self) -> Self {
+        Self { objects: self.objects.saturating_add(other.objects), bytes: self.bytes.saturating_add(other.bytes) }
+    }
+
+    /// `self` with `other` taken off.
+    fn less(self, other: Self) -> Self {
+        Self { objects: self.objects.saturating_sub(other.objects), bytes: self.bytes.saturating_sub(other.bytes) }
+    }
+}
+
+/// The room that the art of opacity masks taken out again took: all of it, and the part of it in
+/// [`Writer::image_shapes`].
+#[derive(Clone, Copy, Default)]
+struct MaskRoom {
+    total: ImageRoom,
+    shapes: ImageRoom,
 }
 
 pub(super) struct Writer<'a> {
@@ -388,17 +425,34 @@ pub(super) struct Writer<'a> {
     pub(super) image_effects: ImageEffects,
     /// An image was written so with shadows, glows, feathers and blurs alone.
     image_effects_written: bool,
-    /// An image was written so with Transforms, or with a Warp and such effects.
+    /// An image was written so with Transforms, or with a Warp and such effects, another Warp or an
+    /// opacity mask.
     image_shapes_written: bool,
-    /// The image data of those images themselves, beside the data of their drawn looks.
-    image_shape_bytes: usize,
-    /// Those bytes in the pattern and symbol definitions written.
-    definition_image_shape_bytes: usize,
+    /// What those images take beside their drawn looks: the image itself and the group of the look.
+    image_shapes: ImageRoom,
+    /// That room in the pattern and symbol definitions written.
+    definition_image_shapes: ImageRoom,
+    /// Room returned when opacity mask art is cut for a limit, including the share of its shaped images.
+    mask_taken_out: MaskRoom,
     /// How many images with shadows, glows, feathers and blurs alone were written without them for the
-    /// limit on image data, which has room for them without [`Self::image_shape_bytes`].
+    /// limit on image data, where there is room for them without [`Self::image_shapes`]
+    /// ([`Self::room_without_shapes`]), and how many of them are in the pattern and symbol definitions
+    /// written.
     image_effects_short: usize,
-    /// How many of those are in the pattern and symbol definitions written.
     definition_image_effects_short: usize,
+    /// The same for the object limit alone.
+    image_effects_crowded: usize,
+    definition_image_effects_crowded: usize,
+    /// How many images with Transforms or a Warp also have shadows, glows, feathers or blurs that
+    /// their drawn looks leave out, and how many of them are in the definitions written.
+    shaped_effects_written: usize,
+    definition_shaped_effects_written: usize,
+    /// The objects needed by art left out for a limit. A refusal without an object count needs at
+    /// least one. Art written again another way no longer counts ([`Self::replaced_since`]).
+    objects_left_out: usize,
+    /// The image data of images left out for the limit on it. Images written again another way no
+    /// longer count ([`Self::replaced_since`]).
+    image_bytes_left_out: usize,
     /// How many objects were written without their effects ([`Self::effects`], [`EFFECTS`]), and how
     /// many of them are in the pattern and symbol definitions written.
     effects_left_out: usize,
@@ -420,8 +474,8 @@ pub(super) struct Writer<'a> {
     definition_compared: usize,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
     definition_checks: usize,
-    /// How many images with a Warp or Transforms were written as their drawn look with no check left
-    /// ([`Self::check_left`]), and how many of them are in those definitions.
+    /// How many images with a Warp or Transforms were written as their drawn look with too few checks
+    /// left ([`Self::check_left`]), and how many of them are in those definitions.
     drawn_warps: usize,
     definition_drawn_warps: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
@@ -642,8 +696,9 @@ pub(super) struct Writer<'a> {
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
-    /// How many more envelopes and images with a Warp or Transforms may be written live: as many as
-    /// the reader checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
+    /// How many more checks envelopes and images with a Warp or Transforms written live may take: as
+    /// many as the reader makes in one file ([`crate::import::ENVELOPE_CHECKS`]), one for an envelope
+    /// and one or more for an image ([`crate::import::image_checks`]).
     checks_left: usize,
     /// How many more objects with a Transform that makes copies may be written live, and how much
     /// those may hold: as much as the reader checks in one file.
@@ -858,10 +913,17 @@ impl<'a> Writer<'a> {
             image_effects: ImageEffects::All,
             image_effects_written: false,
             image_shapes_written: false,
-            image_shape_bytes: 0,
-            definition_image_shape_bytes: 0,
+            image_shapes: ImageRoom::default(),
+            definition_image_shapes: ImageRoom::default(),
+            mask_taken_out: MaskRoom::default(),
             image_effects_short: 0,
             definition_image_effects_short: 0,
+            image_effects_crowded: 0,
+            definition_image_effects_crowded: 0,
+            shaped_effects_written: 0,
+            definition_shaped_effects_written: 0,
+            objects_left_out: 0,
+            image_bytes_left_out: 0,
             effects_left_out: 0,
             definition_effects_left_out: 0,
             image_left_out: false,
@@ -929,10 +991,13 @@ impl<'a> Writer<'a> {
 
     /// Whether `count` more objects may be written: the objects written so far, counted as the
     /// reader counts them ([`object_count`]; a copy of a gradient mesh counts as its patches), stay
-    /// within [`Self::max_objects`]. Past it the art is left out, with a warning.
+    /// within [`Self::max_objects`]. Past it the art is left out, with a warning, and all `count`
+    /// objects count as missing.
     fn take_objects(&mut self, count: usize) -> bool {
         if !self.has_room(count) {
-            self.leave_out(false);
+            self.warn(OBJECT_LIMIT);
+            self.left_out += 1;
+            self.objects_left_out = self.objects_left_out.saturating_add(count);
             return false;
         }
         self.objects += count;
@@ -952,8 +1017,7 @@ impl<'a> Writer<'a> {
         }
         let paint = own_paint_objects(self.doc, n);
         if !self.has_room(paint.saturating_add(1)) {
-            self.warn(OBJECT_LIMIT);
-            self.left_out += 1;
+            self.leave_out(false);
             return None;
         }
         vectorcraft_effects::evaluate_container(Some(self.doc), n)
@@ -1009,10 +1073,16 @@ impl<'a> Writer<'a> {
             kept_checks: self.definition_checks,
             drawn_warps: self.drawn_warps,
             kept_drawn_warps: self.definition_drawn_warps,
-            image_shape_bytes: self.image_shape_bytes,
-            kept_image_shape_bytes: self.definition_image_shape_bytes,
+            image_shapes: self.image_shapes,
+            kept_image_shapes: self.definition_image_shapes,
+            objects_left_out: self.objects_left_out,
+            image_bytes_left_out: self.image_bytes_left_out,
             image_effects_short: self.image_effects_short,
             kept_image_effects_short: self.definition_image_effects_short,
+            image_effects_crowded: self.image_effects_crowded,
+            kept_image_effects_crowded: self.definition_image_effects_crowded,
+            shaped_effects_written: self.shaped_effects_written,
+            kept_shaped_effects_written: self.definition_shaped_effects_written,
             effects_left_out: self.effects_left_out,
             kept_effects_left_out: self.definition_effects_left_out,
             painted: self.painted,
@@ -1041,19 +1111,65 @@ impl<'a> Writer<'a> {
     /// [`Self::fewer_image_effects`] when data that holds images with effects twice or more left an
     /// image out for the limit on image data, or went past it with the first copies of other images:
     /// without those effects the limit may have room for every image. So too where Transforms and Warps
-    /// left no room for the shadows, glows, feathers and blurs of another image.
+    /// left no room in it for the shadows, glows, feathers and blurs of another image
+    /// ([`Self::shapes_cost`]).
     pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
         let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
-        let short = self.image_shapes_written && self.image_effects_short > 0;
-        self.fewer_image_effects().filter(|_| cut || short)
+        self.fewer_image_effects().filter(|_| cut || self.shapes_cost(self.image_effects_short))
     }
 
     /// [`Self::fewer_image_effects`] when data that holds images with effects, which take two more
     /// objects each, left art out for the object limit with nothing else written in its place
     /// ([`Self::replaced`]): there is room for more of it without those effects. Art left out for the
-    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count.
+    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count. So too where Transforms and
+    /// Warps left no room for the shadows, glows, feathers and blurs of another image
+    /// ([`Self::shapes_cost`]).
     pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
-        self.fewer_image_effects().filter(|_| self.left_out.saturating_sub(self.replaced) > self.missing_anchors)
+        let cut = self.left_out.saturating_sub(self.replaced) > self.missing_anchors;
+        self.fewer_image_effects().filter(|_| cut || self.shapes_cost(self.image_effects_crowded))
+    }
+
+    /// Whether the images with Transforms or a Warp are written as their drawn looks for `short` other
+    /// images without room for their shadows, glows, feathers and blurs. Not when one of the first has
+    /// such effects too, which it would lose.
+    fn shapes_cost(&self, short: usize) -> bool {
+        self.image_shapes_written && short > 0 && self.shaped_effects_written == 0
+    }
+
+    /// Count an image written without its effects that has room for them without
+    /// [`Self::image_shapes`], for the limit on image data or, when it lacked no `data`, for the object
+    /// limit.
+    fn count_short(&mut self, data: bool) {
+        if data {
+            self.image_effects_short += 1;
+        } else {
+            self.image_effects_crowded += 1;
+        }
+    }
+
+    /// Whether `more` would fit if shaped images in the written art and in `mask_shapes` took only
+    /// the room of their drawn looks. Returns `false` without such images.
+    fn room_without_shapes(&self, more: ImageRoom, mask_shapes: ImageRoom) -> bool {
+        let shapes = self.image_shapes.plus(mask_shapes);
+        let needed = ImageRoom { objects: self.objects, bytes: self.payload_bytes }.plus(more).less(shapes);
+        shapes != ImageRoom::default() && needed.objects <= self.max_objects && needed.bytes <= images::max_image_data()
+    }
+
+    /// The room that art still missing since `c` needs: the objects it asks for and its image data.
+    fn missing_since(&self, c: Charges) -> ImageRoom {
+        let objects = self.objects_left_out.saturating_sub(c.objects_left_out);
+        ImageRoom { objects, bytes: self.image_bytes_left_out - c.image_bytes_left_out }
+    }
+
+    /// Discard the image window and count its bytes and clipping objects as missing.
+    /// [`Self::write_whole`] counts the image object and the additional bytes the whole copy needs.
+    fn discard_image_window(&mut self, c: Charges, lines: &str) {
+        let before = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+        self.give_back(c, lines);
+        let after = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+        let returned = before.less(after);
+        self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(returned.bytes);
+        self.objects_left_out = self.objects_left_out.saturating_add(returned.objects.saturating_sub(1));
     }
 
     /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
@@ -1086,8 +1202,10 @@ impl<'a> Writer<'a> {
         self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
-        self.definition_image_shape_bytes = c.kept_image_shape_bytes + (self.image_shape_bytes - c.image_shape_bytes);
+        self.definition_image_shapes = c.kept_image_shapes.plus(self.image_shapes.less(c.image_shapes));
         self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
+        self.definition_image_effects_crowded = c.kept_image_effects_crowded + (self.image_effects_crowded - c.image_effects_crowded);
+        self.definition_shaped_effects_written = c.kept_shaped_effects_written + (self.shaped_effects_written - c.shaped_effects_written);
         self.definition_effects_left_out = c.kept_effects_left_out + (self.effects_left_out - c.effects_left_out);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
@@ -1100,12 +1218,15 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects, symbol art and anchors of copies
     /// charged since, the mesh patches and piece stops its gradients used, the objects counted as
     /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
-    /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]),
-    /// and the document's own meshes ([`Self::own_meshes`]) are given back, except those of the
-    /// definitions written since, and the images `lines` marks are emptied (the others keep their
-    /// indices) and no longer count in [`Self::payload_bytes`]. An image whose whole copies are all
-    /// among them is no longer written whole ([`Self::whole_images`]), nor one whose previews are as a
-    /// placed file ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
+    /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]), the
+    /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images they left no
+    /// room for their effects ([`Self::image_effects_short`], [`Self::image_effects_crowded`]), the
+    /// shaped images with effects ([`Self::shaped_effects_written`]) and the document's own meshes
+    /// ([`Self::own_meshes`]) are given back, except those of the definitions
+    /// written since, and the images `lines` marks are emptied (the others keep their indices) and no
+    /// longer count in [`Self::payload_bytes`]. An image whose whole copies are all among them is no
+    /// longer written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
+    /// ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
     /// [`Self::check_left`] go when no Repeater or image they are about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
@@ -1116,13 +1237,16 @@ impl<'a> Writer<'a> {
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
-        self.image_shape_bytes = c.image_shape_bytes + (self.definition_image_shape_bytes - c.kept_image_shape_bytes);
+        self.image_shapes = c.image_shapes.plus(self.definition_image_shapes.less(c.kept_image_shapes));
         if self.drawn_warps == 0 {
             self.warnings.retain(|w| w != styles::WARPED_IMAGES);
         }
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
+        self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
+        self.image_effects_crowded = c.image_effects_crowded + (self.definition_image_effects_crowded - c.kept_image_effects_crowded);
+        self.shaped_effects_written = c.shaped_effects_written + (self.definition_shaped_effects_written - c.kept_shaped_effects_written);
         self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
@@ -1653,7 +1777,7 @@ impl<'a> Writer<'a> {
                 && !self.write_whole(w)
             {
                 let lines = self.body.split_off(start);
-                self.give_back(charged, &lines);
+                self.discard_image_window(charged, &lines);
                 self.bound.truncate(bound);
                 self.assets_back(assets);
                 self.gs = None;
@@ -1999,6 +2123,18 @@ impl<'a> Writer<'a> {
         !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
     }
 
+    /// Is `art`, an opacity mask's, a plain group: not a clipping one, without a transparency, name,
+    /// lock, opacity mask or art style of its own? [`Self::mask`] writes the members of one alone,
+    /// unless it has one member.
+    fn plain_mask_root(&self, art: &Node) -> bool {
+        matches!(art.kind, NodeKind::Group { clip: false, .. })
+            && Xy::of(art) == Xy::PLAIN
+            && !art.locked
+            && art.name.as_deref().is_none_or(str::is_empty)
+            && art.extras().mask.is_none()
+            && !self.styled.contains_key(&art.id)
+    }
+
     /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
     fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
         let mut art = mask.art.clone();
@@ -2094,6 +2230,7 @@ impl<'a> Writer<'a> {
     /// definition, or an object cut with its art style ([`styles::Styling::Cut`]), leaves none out by
     /// itself: it is written another way ([`Self::replaced_since`]).
     fn mask(&mut self, m: &OpacityMask) -> bool {
+        let mask_taken_out = self.mask_taken_out;
         self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
@@ -2112,13 +2249,7 @@ impl<'a> Writer<'a> {
         // of one object is written as a group, because the reader makes one shown object the art.
         // A group that may be written with its art style is written as one object, and so is one that
         // is written with the style of what its applied Pathfinder effects leave.
-        let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
-            && Xy::of(&art) == Xy::PLAIN
-            && art.visible
-            && !art.locked
-            && art.name.as_deref().is_none_or(str::is_empty)
-            && art.extras().mask.is_none()
-            && !self.styled.contains_key(&art.id);
+        let plain = self.plain_mask_root(&art);
         let applied = plain && !self.in_look && self.applied_style(&art).is_some();
         let plain = plain && !applied;
         let members = match art.children() {
@@ -2146,7 +2277,12 @@ impl<'a> Writer<'a> {
         self.shown = shown_by;
         if self.art_left_out_since(charges) {
             // The art isn't written, nor are the variable bindings of its objects or its type's stories.
+            let before = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+            let shapes_before = self.image_shapes;
             self.give_back(charges, &lines);
+            let after = ImageRoom { objects: self.objects, bytes: self.payload_bytes };
+            self.mask_taken_out.total = self.mask_taken_out.total.plus(before.less(after));
+            self.mask_taken_out.shapes = self.mask_taken_out.shapes.plus(shapes_before.less(self.image_shapes));
             self.bound.truncate(bound);
             self.assets_back(assets);
             self.texts_back(texts, typed);
@@ -2155,6 +2291,7 @@ impl<'a> Writer<'a> {
             // which take one object less than the group.
             if applied && !self.applied_groups.contains(&art.id) {
                 self.forget_left_out(charges);
+                self.mask_taken_out = mask_taken_out;
                 return self.mask(m);
             }
             return false;

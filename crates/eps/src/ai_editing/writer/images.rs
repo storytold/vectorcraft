@@ -464,18 +464,23 @@ impl Writer<'_> {
     /// can be written with an art style whose drawn look holds the image too
     /// ([`Self::styled_object`]): its pixels can be read. `None` for an image whose alpha channel
     /// opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask would
-    /// hide the effects around the image, and Transforms don't move it.
+    /// hide the effects around the image, and Warps and Transforms don't bend or move it.
     pub(super) fn style_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<usize> {
+        self.written_image_bytes(n, im).and_then(|(bytes, masked)| (!masked).then_some(bytes))
+    }
+
+    /// The bytes of one copy of image `im` of node `n`, as [`Self::image`] writes it, and whether its
+    /// alpha channel opens as an opacity mask. `None` when its pixels can't be read.
+    pub(super) fn written_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<(usize, bool)> {
         let doc = self.doc;
         let blob = doc.image_blob(im)?;
         let read = self.samples(blob)?;
         let placed = self.image_placed(im);
         let written = self.colorized(n, blob, &read, placed).unwrap_or(read);
         let samples = &written.0;
-        if !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_))) {
-            return None;
-        }
-        Some(if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) })
+        let masked = !placed && samples.alpha.is_some() && (samples.kind == 4 || matches!(samples.form, Form::Ink(_)));
+        let bytes = if placed { preview_bytes(samples) } else { samples.raster_bytes(samples.width, samples.height) };
+        Some((bytes, masked))
     }
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
@@ -497,7 +502,7 @@ impl Writer<'_> {
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
         let older = self.version.number().is_some();
-        let placed = self.image_placed(im);
+        let placed = im.link.is_some() && self.places_links();
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -546,6 +551,7 @@ impl Writer<'_> {
         let text = file.saturating_add(color);
         self.image_text_made(text);
         if !self.take_art(1 + clipping, anchors.saturating_add(text)) {
+            self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(bytes);
             return false;
         }
         if *deep {
@@ -836,13 +842,16 @@ impl Writer<'_> {
         }
         self.warn(IMAGE_DATA);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.image_left_out = true;
+        self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(bytes);
         false
     }
 
-    /// The copy `w`, written as a window, written whole in its place, with fresh samples; its
-    /// window's samples are emptied. False, changing nothing, where the whole copy would go past the
-    /// limit on image data ([`Self::image_data_fits`]).
+    /// Replace the window `w` with the whole image and empty the window's samples.
+    /// Return false if the whole copy exceeds the image data limit. [`Self::image_data_fits`] counts
+    /// one missing image object and the additional bytes. The caller discards the window and
+    /// counts its bytes and clipping objects with [`Self::discard_image_window`].
     pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
         let window = self.payloads.get(w.payload).map_or(0, Vec::len);
         let samples = &w.samples.0;
