@@ -13666,15 +13666,18 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order; refused for the clipping path of another clip group or clipping layer, or for a sublayer that
-  is a clipping path, and off in the menu then; the clipping masks of the emptied layers are released, and so is
-  that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become
-  ordinary objects in their places),
+  stacking order; refused for the clipping path of another clip group or clipping layer, for a sublayer that
+  is a clipping path, or when art would leave a clipping path or go into one. Rows can merge between shown layers of
+  the same clipping path when those layers have no effects, the clipping path has no Pathfinder effect other than Trap,
+  and neither they nor the clipping path has a clipping mask of its own. The menu turns Merge Selected off when the
+  rows are refused. The clipping masks of the emptied layers are released, and so is that of the layer merged into when
+  an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
   clipping masks are released as by `layer.merge`),
-  `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
-  sources group of a Live Paint group or a Shaper Group, for the last path such a group can be drawn from while shown
-  ones with no size stay, for a Shaper Group's last shown path while hidden ones stay, and while an opacity mask is
+  `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for art that would
+  leave a clipping path or go into one, as by `layer.merge`, for art of a clipping path that a Pathfinder effect other
+  than Trap combines, for the sources group of a Live Paint group or a Shaper Group, for the last path such a group
+  can be drawn from while shown ones with no size stay, for a Shaper Group's last shown path while hidden ones stay, and while an opacity mask is
   edited; a Live Paint group left with only hidden paths has no faces or edges, as after `layer.move`; in isolation
   mode both menus turn it off when the new layer would go outside the isolated art), `layer.releaseToLayers {id?, build?}` and
   `layer.releaseToLayersBuild` (each object of a layer or group in a sublayer of its own; Build adds up copies;

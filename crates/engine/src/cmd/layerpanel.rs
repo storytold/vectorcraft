@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, or for a sublayer that is a clipping path. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, for a sublayer that is a clipping path, or when art would leave a clipping path or go into one (rows can merge between layers of one clipping path when those layers are shown, have no effects, the clipping path has no Pathfinder effect other than Trap, and no layer up to and including the clipping path has a clipping mask of its own). The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
             has_doc,
             merge
         ),
@@ -231,15 +231,61 @@ fn template(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `id` is the clipping path of the clip group or clipping layer that holds it.
-fn is_clipping_path(d: &Document, id: NodeId) -> bool {
+pub(super) fn is_clipping_path(d: &Document, id: NodeId) -> bool {
     d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
 }
 
-/// Whether group `id` is a clipping path, or is inside one, in the layer holding it. Its objects going
-/// into sublayers of that layer would leave the clipping mask without them.
+/// The clipping paths that the art of a layer or group is in.
+pub(super) struct ClippingPathsAround {
+    holder: Option<NodeId>,
+    /// From the outermost to the innermost, which may be the holder.
+    paths: Vec<NodeId>,
+    /// Whether the innermost clipping path takes its shape from every shown object of the holder, as
+    /// that object is. Each container below the clipping path is a shown layer without effects.
+    /// The clipping path and those layers have no clipping masks of their own. The clipping path has
+    /// no Pathfinder effect other than Trap that combines its objects.
+    direct: bool,
+    /// Whether a container from the outermost clipping path through the holder, inclusive,
+    /// has a Pathfinder effect other than Trap.
+    combined: bool,
+}
+
+impl ClippingPathsAround {
+    /// Of the art directly in `holder` (`None`: the top level).
+    pub(super) fn of(d: &Document, holder: Option<NodeId>) -> Self {
+        let chain = holder.and_then(|id| d.ancestry(id)).unwrap_or_default();
+        let paths: Vec<NodeId> = chain.iter().copied().filter(|id| is_clipping_path(d, *id)).collect();
+        let innermost = paths.last().copied();
+        let combines = |id: Option<NodeId>| id.and_then(|id| d.node(id)).is_some_and(vectorcraft_render::effects::cuts_members);
+        let plain_layer = |id: &NodeId| {
+            d.node(*id).is_some_and(|n| {
+                n.is_layer()
+                    && n.visible
+                    && !n.clips()
+                    && n.appearance.effects.is_empty()
+                    && n.appearance.items.iter().all(|item| item.effects().is_empty())
+            })
+        };
+        let path_clips = innermost.and_then(|id| d.node(id)).is_some_and(Node::clips);
+        let direct = !path_clips && !combines(innermost) && chain.iter().rev().take_while(|id| Some(**id) != innermost).all(plain_layer);
+        let combined = paths.first().is_some_and(|outermost| chain.iter().skip_while(|id| *id != outermost).any(|id| combines(Some(*id))));
+        Self { holder, paths, direct, combined }
+    }
+
+    /// Whether art can go from `from` into this layer, or into a new layer in it, with every clipping
+    /// path keeping its shape. Both layers can be outside every clipping path. Inside clipping paths,
+    /// they must share the same clipping paths and be the same layer or both be direct layers.
+    /// The destination must also have no combining Pathfinder effect in its clipping path ancestry.
+    /// Hidden art and guides made from paths count as art: they join the shape once shown or released.
+    pub(super) fn keep_shape(&self, from: &Self) -> bool {
+        self.paths == from.paths && (self.paths.is_empty() || !self.combined && (self.holder == from.holder || self.direct && from.direct))
+    }
+}
+
+/// Whether group `id` is a clipping path, or is inside one. The clipping path would lose its objects,
+/// or would also take its shape from the art that a clip group in it clips.
 fn in_clipping_path(d: &Document, id: NodeId) -> bool {
-    let layer = d.layer_containing(id);
-    d.ancestry(id).is_some_and(|chain| chain.into_iter().rev().take_while(|a| Some(*a) != layer).any(|a| is_clipping_path(d, a)))
+    !ClippingPathsAround::of(d, Some(id)).paths.is_empty()
 }
 
 /// Objects released from a layer or group, from bottom to top. A clipping layer keeps its first child.
@@ -327,6 +373,27 @@ fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>)> {
     // stays in place. Merging a sublayer moves its children up and removes the sublayer.
     if others.iter().any(|o| is_clipping_path(d, *o) && (d.parent_of(*o) != Some(into) || is_layer(o))) {
         return Err(bad(C, "a clipping path stays in its layer or clip group; release the clipping mask first"));
+    }
+    // A listed layer gives the art in it, and another row leaves its layer or group. An empty layer
+    // outside every clipping path gives none.
+    let target = ClippingPathsAround::of(d, Some(into));
+    let keeps = |o: &NodeId| {
+        let node = d.node(*o);
+        if node.is_some_and(Node::is_ruler_guide) {
+            return true;
+        }
+        let layer = node.filter(|n| n.is_layer());
+        let holder = if layer.is_some() { Some(*o) } else { d.parent_of(*o) };
+        // An object directly in the target keeps its place as an operand of the clipping path.
+        if holder == Some(into) {
+            return true;
+        }
+        let from = ClippingPathsAround::of(d, holder);
+        let empty = layer.is_some_and(|n| n.children().is_none_or(|c| c.iter().all(|c| c.is_ruler_guide())));
+        target.keep_shape(&from) || empty && from.paths.is_empty()
+    };
+    if !others.iter().all(keeps) {
+        return Err(bad(C, "art stays in its clipping path, and other art stays out of it; release the clipping mask first"));
     }
     Ok((into, others))
 }
