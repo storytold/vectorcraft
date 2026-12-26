@@ -177,7 +177,7 @@ fn reserve(folder: &Path, gib: usize, limit: usize, jobs: impl FnOnce() -> Optio
     // Returns the token the first time this compile has to wait.
     let mut waits = || {
         if let Some(server) = jobs.take().and_then(|jobs| jobs()) {
-            returned = server.release().then_some(Returned(server));
+            returned = server.release().then(|| Returned(server));
         }
     };
     let queue = match Held::try_lock(open(QUEUE)?)? {
@@ -366,8 +366,9 @@ mod tests {
         assert_eq!(at_once(dir.path(), 9).len(), 3);
     }
 
-    /// The job server of the pipe `ends`, as a process that inherited them finds it.
-    #[cfg(unix)]
+    /// The job server of the two ends of a pipe, as a process that inherited them finds it. FreeBSD
+    /// has no `/dev/fd` file for them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn server((read, write): &(std::io::PipeReader, std::io::PipeWriter)) -> JobServer {
         use std::os::fd::AsRawFd;
         let (read, write) = (read.as_raw_fd(), write.as_raw_fd());
@@ -375,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn a_compile_that_waits_returns_its_token_and_takes_one_before_it_starts() {
         use std::io::{Read, Write};
         let dir = tempfile::tempdir().unwrap();
