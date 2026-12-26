@@ -640,6 +640,16 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
     walk.holds(n, in_blend, Bent::default(), None)
 }
 
+/// What `expand` makes of live object `n` for a writer, and whether distorted Repeaters lose their
+/// boundary's effects in it: those that baking left live ([`holds_distorted_repeater`]), and those of
+/// placed files whose baked art did not fit ([`crate::files_shown_unbaked`]).
+pub fn expand_finding_undistorted<T>(doc: &Document, n: &Node, written: WrittenArt, expand: impl FnOnce() -> T) -> (T, bool) {
+    let live = holds_distorted_repeater(doc, n, written);
+    let before = crate::live::files_shown_unbaked();
+    let art = expand();
+    (art, live || crate::live::files_shown_unbaked() != before)
+}
+
 /// Where the copies of distorted Repeaters are in the expanded art of a live object
 /// ([`expand_with_undistorted_copies`]), for a writer that can leave part of the art out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -751,12 +761,13 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 /// charged either for what draws nothing ([`undrawn`]), unless a blend's steps can show it
 /// ([`Place`]). `n` is the object that [`bake_object`] is baking. `symbol_art`: the art of the symbol
 /// of an `n` that is an instance, which is looked through in place of `n`. The steps show nothing in
-/// it that is hidden or at 0% opacity there.
+/// it that is hidden or at 0% opacity there. Placed files whose Repeaters are baked already show their
+/// own art where the baked art does not fit ([`crate::files_shown_unbaked`]).
 fn with_repeaters_charged(
     d: &Document,
     n: &Node,
     symbol_art: Option<&Node>,
-    evaluate: impl FnOnce() -> Option<Node>,
+    evaluate: impl Fn() -> Option<Node>,
 ) -> Result<Option<Node>, RepeaterRefused> {
     // Which hidden objects count is for `undrawn` to tell.
     let written = charged_art(writes_hidden());
@@ -766,12 +777,16 @@ fn with_repeaters_charged(
     // and the blend's steps do not show the hidden objects in it.
     let in_blend = symbol_art.is_none() && (place == Place::InBlend || (place == Place::InKey && (!n.visible || n.opacity <= 0.0)));
     let art = symbol_art.unwrap_or(n);
-    if IN_REPEATER.with(|c| c.get()) || omitted || !(holds_repeater(d, art, in_blend, written) || shows_repeater_symbol(art, in_blend)) {
+    if IN_REPEATER.with(|c| c.get()) || omitted {
         return Ok(evaluate());
+    }
+    if !(holds_repeater(d, art, in_blend, written) || shows_repeater_symbol(art, in_blend)) {
+        return Ok(crate::live::files_that_fit(Some(d), evaluate, |_| true));
     }
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let _inside = InRepeater::enter();
+    let evaluate = || crate::live::files_that_fit(Some(d), evaluate, |_| true);
     let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, undrawn, in_blend, evaluate);
     if !matches!(art, Some(None)) {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
@@ -988,8 +1003,8 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
 /// symbols, as their instances and the inline graphics in type show it. What the export does not write is
 /// left out ([`unwritten`]), and hidden objects in a bake that places no symbols, except in a blend. So
 /// are clipping paths, in which a placed document clips by its frame. `clear`: also those at 0% opacity
-/// ([`undrawn`]), those among the original shapes of a Shaper group and those among the sources of a
-/// Template Repeater that no area draws. `masks`: also those in enabled opacity masks.
+/// ([`undrawn`]), those among the original shapes of a Shaper group, those in a Repeater that makes no
+/// copies and those among the sources of a Template Repeater that no area draws. `masks`: also those in enabled opacity masks.
 fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
     /// A symbol, with the paths of the objects in its art that an instance gives an opacity
     /// ([`symbol_overrides::SymbolOverride::path`]), and whether that hides them. Without them where
@@ -1107,6 +1122,7 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
                     }
                     return;
                 }
+                NodeKind::Repeat(r) if !self.clear && r.instances(Some(self.doc)) == 0 => return,
                 NodeKind::Repeat(r) if !self.clear => r.drawn_art(Some(self.doc)),
                 NodeKind::Repeat(r) => Cow::Borrowed(r.repeated()),
                 _ => Cow::Borrowed(n.children().map_or(&[][..], Vec::as_slice)),
@@ -1170,7 +1186,8 @@ struct PlacedFiles {
     /// The files that draw, as [`shown_files`] gives them.
     drawn: Vec<(String, usize)>,
     /// The files only at 0% opacity, in opacity masks that the export leaves out, among the original
-    /// shapes of a Shaper group, or among the sources that a Template Repeater does not draw.
+    /// shapes of a Shaper group, in a Repeater that makes no copies, or among the sources that a
+    /// Template Repeater does not draw.
     others: Vec<(String, usize)>,
     /// [`PLACED_NODES`] and [`DROPPED_NODES`] for the art of the files, which has a count of its own:
     /// the instances in it take nothing from what those of the document may hold.

@@ -506,7 +506,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let effects_left_out = rasterfx::bake_losses();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };

@@ -2717,10 +2717,11 @@ impl Writer<'_> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { hidden: self.opts.hidden_layers, masks: !self.tiny(), ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                let expand = || vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
+                let (g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
+                if undistorted {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
-                let g = vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.instance_xf);
                 self.wrapped = isolated;
                 self.node_body(&g);
             }
@@ -3374,5 +3375,64 @@ mod stroke_placement_tests {
             assert!(!nested.ordinary && !nested.inline);
             assert_eq!(NESTED_STROKE_VISITS.get(), symbols.len());
         });
+    }
+}
+
+#[cfg(test)]
+mod placed_art_tests {
+    use super::*;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeId, PlacedDocument};
+    use vectorcraft_effects::REPEATER_UNDISTORTED;
+
+    /// A document prepared for export that places a file with a red square, of which baking made
+    /// `baked` blue ones.
+    fn with_placed_file(baked: Option<usize>) -> Document {
+        let square = |color| {
+            let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), look))
+        };
+        let p = PlacedDocument {
+            link: LinkInfo::new("squares.vectorcraft"),
+            key: "svg-baked-too-large".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let art = Node::group(NodeId(0), vec![square(Color::rgb8(255, 0, 0))]);
+        let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+        let (key, layer) = (p.key.clone(), d.layers[0].id);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(layer), 0, placed).unwrap();
+        let mut d = d.with_placed_art().into_owned();
+        if let Some(n) = baked {
+            d.bake_placed_art(&key, Node::group(NodeId(0), vec![square(Color::rgb8(0, 0, 255)); n]));
+        }
+        d
+    }
+
+    /// A placement whose baked art makes more objects than an expansion may is written as the file has
+    /// it, with a warning.
+    #[test]
+    fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+        let written = |d: &Document, room| {
+            let write = || super::super::write(d, &Default::default(), None, "", None).0;
+            let out = vectorcraft_doc::live::with_generation_budget(room, write);
+            let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
+            (out.svg, warned)
+        };
+        let (own, baked) = (with_placed_file(None), with_placed_file(Some(200)));
+        let (plain, warned) = written(&own, 1_000);
+        assert!(plain.contains("#ff0000") && !warned);
+        let (all, warned) = written(&baked, 1_000);
+        assert!(all.contains("#0000ff") && !all.contains("#ff0000") && !warned);
+        assert_eq!(written(&baked, 150), (plain, true));
     }
 }

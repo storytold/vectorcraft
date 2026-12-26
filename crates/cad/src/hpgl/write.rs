@@ -1092,9 +1092,11 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let art = vectorcraft_effects::expand_live(Some(self.doc), n);
-                let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
-                if self.generated.saturating_add(count) > MAX_GENERATED {
+                let left = MAX_GENERATED - self.generated;
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
+                let ((art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
+                if count > left {
                     self.generated = MAX_GENERATED;
                     self.warn(LIVE_LEFT_OUT);
                     return;
@@ -1103,8 +1105,7 @@ impl<'a> Walk<'a> {
                 self.nest += 1;
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
-                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
-                if (!unsure || self.runs.len() > before) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                if undistorted && (!unsure || self.runs.len() > before) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }

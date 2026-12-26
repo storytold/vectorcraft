@@ -21,6 +21,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -151,7 +152,8 @@ impl PlacedDocument {
     }
 
     /// Reserve the read artwork before copying and transforming it for live expansion. Art that
-    /// `place` gives stands for the file's art as placed.
+    /// `place` gives stands for the file's art as placed. Baked art counts for [`largest_baked_use`]
+    /// even when the reservation fails.
     pub(crate) fn art_in_budget(
         &self,
         n: &Node,
@@ -164,9 +166,13 @@ impl PlacedDocument {
         }
         let (read, scoped_brushes) = self.art_read(doc);
         let read = read?;
-        let baked = doc.and_then(|d| d.baked_placed_art(&self.key)).map(Arc::as_ref);
+        let baked = doc.and_then(|d| d.baked(&self.key));
         let around = n.extras().placed_around.as_deref().copied();
-        let file = FileArt { placed: self, read: &read, xf: self.art_xf(read.frame)?, around, baked, scoped_brushes };
+        let xf = self.art_xf(read.frame)?;
+        if let Some(baked) = baked {
+            LARGEST_BAKED_USE.set(LARGEST_BAKED_USE.get().map(|most| most.max(Some(baked.count))));
+        }
+        let file = FileArt { placed: self, read: &read, xf, around, baked: baked.map(|b| b.art.as_ref()), scoped_brushes };
         if reserve.is_some_and(|charge| !charge(file.source().count_with_masks())) {
             return None;
         }
@@ -1026,11 +1032,19 @@ type MountedSwatchLinks = BTreeMap<String, Arc<PlacedSwatchLinks>>;
 /// Placement dependencies of resources owned by a higher layer, such as stored brushes.
 pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 
+/// What baking made of the art of a placed file.
+#[derive(Clone)]
+struct BakedArt {
+    art: Arc<Node>,
+    /// [`Node::count`] of `art`, which each placement of the file is charged.
+    count: usize,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PlacedReads {
     files: Arc<PlacementFiles>,
     /// What baking made of the art of files in `files` ([`Document::bake_placed_art`]).
-    baked: Arc<BTreeMap<String, Arc<Node>>>,
+    baked: Arc<BTreeMap<String, BakedArt>>,
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     pub(crate) symbol_guides: Arc<BTreeMap<String, SymbolNineSlice>>,
     unsliced_symbols: Arc<BTreeSet<String>>,
@@ -1388,6 +1402,54 @@ impl Drop for BrushOwners {
     fn drop(&mut self) {
         BRUSH_OWNERS.with(|b| b.set(self.0));
     }
+}
+
+thread_local! {
+    /// The largest baked count allowed on this thread, or `None` to hide all baked art.
+    static MOST_BAKED: Cell<Option<usize>> = const { Cell::new(Some(usize::MAX)) };
+    /// The largest count in the current scope. The outer option is absent outside a scope.
+    static LARGEST_BAKED_USE: Cell<Option<Option<usize>>> = const { Cell::new(None) };
+}
+
+/// Limits baked art on the current thread and restores the previous limit on drop.
+#[must_use]
+pub struct SourceArt {
+    previous: Option<usize>,
+    _thread_bound: PhantomData<*const ()>,
+}
+
+impl SourceArt {
+    /// Use source art for every file.
+    pub fn show() -> Self {
+        Self { previous: MOST_BAKED.replace(None), _thread_bound: PhantomData }
+    }
+
+    /// Also use source art for files with more than `most` baked objects ([`Node::count`]).
+    pub fn past(most: usize) -> Self {
+        Self { previous: MOST_BAKED.replace(MOST_BAKED.get().map(|limit| limit.min(most))), _thread_bound: PhantomData }
+    }
+}
+
+impl Drop for SourceArt {
+    fn drop(&mut self) {
+        MOST_BAKED.set(self.previous);
+    }
+}
+
+/// Run `run` and return its result and the largest baked count requested by a placed document on
+/// this thread. Requests count even if the art does not fit, including requests in nested calls.
+pub fn largest_baked_use<T>(run: impl FnOnce() -> T) -> (T, Option<usize>) {
+    struct Scope(Option<Option<usize>>);
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let largest = LARGEST_BAKED_USE.get().flatten();
+            LARGEST_BAKED_USE.set(self.0.map(|prior| prior.max(largest)));
+        }
+    }
+
+    let _scope = Scope(LARGEST_BAKED_USE.replace(Some(None)));
+    (run(), LARGEST_BAKED_USE.get().flatten())
 }
 
 /// `p`'s file as read already (else its preview's), without reading it.
@@ -1906,8 +1968,8 @@ impl Document {
     /// resources of the file have there. The images that baking made come with it from `source`, whose
     /// pixels this document may have changed under their own keys.
     fn bake_alias(&mut self, source: &Document, original: &str, key: &str) {
-        let Some(art) = source.placed_reads.baked.get(original) else { return };
-        let mut art = (**art).clone();
+        let Some(baked) = source.placed_reads.baked.get(original) else { return };
+        let mut art = (*baked.art).clone();
         map_resources(&mut art, &mut |name, resource| {
             if let Some(renamed) = name_under(name, original, key) {
                 *name = renamed;
@@ -1948,10 +2010,24 @@ impl Document {
 
     /// What [`Self::bake_placed_art`] set for the file mounted under `key`. `None` where brushed strokes
     /// are to name their files ([`BrushOwners`]) and those of the baked art do not, because it was baked
-    /// before [`Self::scope_placed_brushes`].
+    /// before [`Self::scope_placed_brushes`], and where a [`SourceArt`] of this thread hides it.
     pub fn baked_placed_art(&self, key: &str) -> Option<&Arc<Node>> {
+        self.baked(key).map(|baked| &baked.art)
+    }
+
+    /// [`Node::count`] of [`Self::baked_placed_art`], counted once when it was set.
+    pub fn baked_placed_count(&self, key: &str) -> Option<usize> {
+        self.baked(key).map(|baked| baked.count)
+    }
+
+    /// Whether [`Self::baked_placed_art`] gives art for any file.
+    pub fn shows_baked_art(&self) -> bool {
+        self.placed_reads.baked.keys().any(|key| self.baked(key).is_some())
+    }
+
+    fn baked(&self, key: &str) -> Option<&BakedArt> {
         let named = self.placed_reads.brush_dependencies.is_some() || !names_brush_owners();
-        self.placed_reads.baked.get(key).filter(|_| named)
+        self.placed_reads.baked.get(key).filter(|baked| named && MOST_BAKED.get().is_some_and(|limit| baked.count <= limit))
     }
 
     /// The files that this prepared document read.
@@ -1964,7 +2040,8 @@ impl Document {
     /// draws the file itself. Mounting another read of the file under `key` drops `art`.
     pub fn bake_placed_art(&mut self, key: &str, art: Node) {
         if matches!(self.placed_reads.files.get(key), Some(Some(_))) {
-            Arc::make_mut(&mut self.placed_reads.baked).insert(key.to_owned(), Arc::new(art));
+            let baked = BakedArt { count: art.count(), art: Arc::new(art) };
+            Arc::make_mut(&mut self.placed_reads.baked).insert(key.to_owned(), baked);
         }
     }
 
@@ -2741,6 +2818,29 @@ mod tests {
         assert_eq!(p.mounted_art(&d).unwrap().0, art(20.0));
         assert_eq!(p.mounted_source_art(&d).unwrap().0, art(10.0));
         assert_eq!(*d.mounted_placement(&p).unwrap().art, art(10.0), "the read stays");
+
+        // Its count goes with it: the group and what is in it.
+        assert_eq!(d.baked_placed_count(key), Some(2));
+        let two = Node::group(NodeId(0), vec![Arc::new(square(20.0)), Arc::new(square(5.0))]);
+        d.bake_placed_art(key, two);
+        assert_eq!(d.baked_placed_count(key), Some(3));
+        d.bake_placed_art(key, art(20.0));
+
+        let source = SourceArt::show();
+        assert!(d.baked_placed_art(key).is_none() && d.baked_placed_count(key).is_none() && !d.shows_baked_art());
+        assert_eq!(largest_baked_use(|| shown(&d)), (Rect::new(10.0, 20.0, 30.0, 30.0), None));
+        // The outer guard still hides the art when the inner guard would allow it.
+        let count_past = |most| {
+            let _source = SourceArt::past(most);
+            d.baked_placed_count(key)
+        };
+        assert_eq!(count_past(2), None);
+        drop(source);
+        assert_eq!([1, 2].map(count_past), [None, Some(2)]);
+        assert!(d.shows_baked_art());
+        let ((bounds, inner), outer) = largest_baked_use(|| largest_baked_use(|| shown(&d)));
+        assert_eq!(bounds, Rect::new(10.0, 20.0, 50.0, 40.0));
+        assert_eq!((inner, outer), (Some(2), Some(2)));
 
         // Where strokes are to name their files, the art of the file is shown.
         let owners = BrushOwners::name();

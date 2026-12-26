@@ -117,6 +117,51 @@ fn write(doc: &Document) -> LegacyAiOutput {
     write_with(doc, LegacyAiOptions::default())
 }
 
+/// A placed file whose baked art makes more objects than an expansion may is written as the file has
+/// it, with a warning.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+    use vectorcraft_doc::NodeId;
+    let squares = |fill: Paint, n| {
+        let look = Appearance::basic(fill, Paint::None, 0.0);
+        let square = Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), look));
+        Node::group(NodeId(0), vec![square; n])
+    };
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("squares.vectorcraft"),
+        key: "legacy-ai-baked-too-large".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let key = p.key.clone();
+    let blob = ImageBlob::new("application/json", vec![48]);
+    let read = (Document::new(100.0, 100.0), squares(red(), 1), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.clone(), blob);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(p)))).unwrap();
+    let own = d.with_placed_art().into_owned();
+    let mut baked = own.clone();
+    baked.bake_placed_art(&key, squares(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 200));
+    let written = |d: &Document, room| {
+        vectorcraft_doc::live::with_generation_budget(room, || {
+            let mut w = Writer::new(d, Affine::IDENTITY, &LegacyAiOptions::default());
+            assert!(w.layer(&d.layers[0]));
+            (w.body, w.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED))
+        })
+    };
+    let (plain, warned) = written(&own, 1_000);
+    assert!(!warned);
+    let (all, warned) = written(&baked, 1_000);
+    assert!(all.len() > plain.len() && !warned);
+    assert_eq!(written(&baked, 150), (plain, true));
+}
+
 /// The format has no conic gradient: a conic fill, and a conic stroke (written as its filled
 /// outline), are solid wedges clipped to the shape, with a warning, and print as the canvas
 /// draws them ([`write`] runs the file).

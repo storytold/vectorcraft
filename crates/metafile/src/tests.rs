@@ -2050,6 +2050,40 @@ fn a_distorted_repeater_in_tiles_is_reported_only_where_the_tiles_are_written() 
     }
 }
 
+/// A placed file whose baked art makes more objects than an expansion may is written as the file has
+/// it, with a warning.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+    let squares = |fill: Paint, n| {
+        let square = Arc::new(path(shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), fill, Paint::None, 0.0));
+        Node::group(NodeId(0), vec![square; n])
+    };
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("squares.vectorcraft"),
+        key: "metafile-baked-too-large".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    let read = (Document::new(100.0, 100.0), squares(red(), 1), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(p.clone())))]);
+    d.images.insert(p.key.clone(), blob);
+    let mut d = d.with_placed_art().into_owned();
+    d.bake_placed_art(&p.key, squares(blue(), 200));
+    for (room, reds, blues) in [(1_000, 0, 200), (150, 1, 0)] {
+        let run = || crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let (ops, warnings) = vectorcraft_doc::live::with_generation_budget(room, run);
+        let filled = |color: [u8; 3]| ops.iter().filter(|op| matches!(op, crate::scene::Op::Fill { rgb, .. } if *rgb == color)).count();
+        assert_eq!((filled([255, 0, 0]), filled([0, 0, 255])), (reds, blues), "room for {room}");
+        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), reds > 0, "room for {room}: {warnings:?}");
+    }
+}
+
 /// An image in a pattern's tiles that can't be decoded still has its warning after the tiles are
 /// written a second time, when the image comes from the cache of the first pass.
 #[test]

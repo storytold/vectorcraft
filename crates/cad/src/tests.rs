@@ -83,6 +83,58 @@ fn path(d: &mut Document, p: PathData, fill: Paint, stroke: Paint, width: f64) -
     Node::path(d.alloc_id(), p, Appearance::basic(fill, stroke, width))
 }
 
+/// A document prepared for export that places a file `key` with one line, of which baking made `baked`
+/// lines.
+pub(crate) fn with_placed_file(key: &str, baked: Option<usize>) -> Document {
+    let lines = |n: usize| {
+        let line = |i: usize| {
+            let y = 1.0 + i as f64 * 0.05;
+            let bp = craft_geom::BezPath::from_svg(&format!("M10 {y} L60 {y}")).unwrap();
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+            Arc::new(Node::path(vectorcraft_doc::NodeId(0), PathData::from_bezpath(&bp), look))
+        };
+        Node::group(vectorcraft_doc::NodeId(0), (0..n).map(line).collect())
+    };
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("lines.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    let read = (Document::new(100.0, 100.0), lines(1), Rect::new(0.0, 0.0, 100.0, 100.0));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+    let d = doc_with(|d| {
+        d.images.insert(p.key.clone(), blob);
+        vec![Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))]
+    });
+    let mut d = d.with_placed_art().into_owned();
+    if let Some(n) = baked {
+        d.bake_placed_art(key, lines(n));
+    }
+    d
+}
+
+/// A placed file whose baked art makes more objects than an expansion may is written as the file has
+/// it, with a warning.
+#[test]
+fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
+    let written = |baked, room| {
+        let d = with_placed_file("dxf-baked-too-large", baked);
+        let out = vectorcraft_doc::live::with_generation_budget(room, || crate::scene::Scene::new(&d, &opts(&d)).run());
+        (kinds(&out), out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED))
+    };
+    let (own, warned) = written(None, 1_000);
+    assert!(!own.is_empty() && !warned);
+    let (all, warned) = written(Some(200), 1_000);
+    assert!(all.len() > own.len() && !warned);
+    assert_eq!(written(Some(200), 150), (own, true));
+}
+
 /// The options with the first artboard as the region, in points.
 fn opts(d: &Document) -> DxfOptions {
     DxfOptions { region: d.artboards[0].rect, unit: Unit::Points, ..DxfOptions::default() }

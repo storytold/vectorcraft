@@ -6,13 +6,13 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do; the effects in a placed document's art follow its placement.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::image_quad::{Density, max_stretch};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
-use vectorcraft_doc::placed_document::{FileArt, rebase_materialized_art};
+use vectorcraft_doc::placed_document::{FileArt, SourceArt, largest_baked_use, rebase_materialized_art};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::bake::bake_appearance_for_effects;
@@ -184,9 +184,69 @@ fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> 
     with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
 }
 
+thread_local! {
+    /// [`files_shown_unbaked`].
+    static UNBAKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts expansions on this thread that fell back to source art for placed files because baked art
+/// did not fit. Writers compare the count before and after expanding ([`crate::REPEATER_UNDISTORTED`]).
+pub fn files_shown_unbaked() -> u64 {
+    UNBAKED.get()
+}
+
+/// Maximum retries with a lower baked count limit before using source art for every file.
+pub(crate) const MAX_BAKED_LIMITS: usize = 8;
+
+/// Expand with the current baked art limit. If the budget or `fits` rejects the result, retry
+/// with a limit below the largest baked count requested in that attempt. Keep the first result
+/// that fits or requests no baked art. Use source art for every file if the retries run out.
+/// Only the kept result spends the budget. Skip retries when the budget starts empty.
+pub(crate) fn files_that_fit<T>(doc: Option<&Document>, expand: impl Fn() -> T, fits: impl Fn(&T) -> bool) -> T {
+    if live::generation_left() == Some(0) || !doc.is_some_and(Document::shows_baked_art) {
+        return expand();
+    }
+    let attempt = || {
+        live::undoing_failed_work(|| {
+            let refusals = live::generation_refusals();
+            let (art, largest) = largest_baked_use(&expand);
+            match largest {
+                Some(most) if live::generation_refusals() != refusals || !fits(&art) => Err(most),
+                _ => Ok(art),
+            }
+        })
+    };
+    let mut most = match attempt() {
+        Ok(art) => return art,
+        Err(most) => most,
+    };
+    UNBAKED.set(UNBAKED.get() + 1);
+    for _ in 0..MAX_BAKED_LIMITS {
+        let _source = most.checked_sub(1).map_or_else(SourceArt::show, SourceArt::past);
+        match attempt() {
+            Ok(art) => return art,
+            Err(next) => most = next,
+        }
+    }
+    let _source = SourceArt::show();
+    expand()
+}
+
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
-    with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
+    files_that_fit(doc, || with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h)), |_| true)
+}
+
+/// [`expand_live`] for a writer that takes at most `most` objects of the art, with how many it has.
+/// Placed files whose baked art takes more show their own art instead ([`files_shown_unbaked`]), which
+/// can still be too much.
+pub fn expand_live_counted(doc: &Document, n: &Node, most: u64) -> (Vec<Node>, u64) {
+    let expand = || {
+        let art = with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_live_hooks(n, h));
+        let count = art.iter().map(|c| c.count() as u64).sum::<u64>();
+        (art, count)
+    };
+    files_that_fit(Some(doc), expand, |(_, count)| *count <= most)
 }
 
 /// [`expand_live_for_drawing`] making at most `left` objects, opacity masks included, which it takes
@@ -294,22 +354,24 @@ pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node
 }
 
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
-/// what the exporters write for live objects.
+/// what the exporters write for live objects. Where the baked art of placed files does not fit in the
+/// budget, they show their own art ([`files_shown_unbaked`]), as in [`expand_live_deep_placed`] and
+/// [`expand_live_deep_mounted`].
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
+    files_that_fit(doc, || with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h)), |_| true)
 }
 
 /// [`expand_live_deep`] for a writer that draws the art under `placed` (in an instance or a
 /// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
 /// ones placed directly.
 pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
-    for_page(placed, 1, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
+    for_page(doc, placed, 1, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
 }
 
 /// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
 pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) -> Node {
-    for_page(placed, 1, |density| {
+    for_page(doc, placed, 1, |density| {
         with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h }))
     })
 }
@@ -318,8 +380,14 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) 
 /// When that many pieces do not fit the budget of an evaluation, which then leaves art out, or the art
 /// takes more than one part in `share` of what is left of a budget the caller set, the images are cut
 /// as in art of its own size instead. That budget is then charged for that art only. Where it leaves
-/// nothing out, what the finer cut left out is not counted ([`live::generation_refusals`]).
-fn for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
+/// nothing out, what the finer cut left out is not counted ([`live::generation_refusals`]). The
+/// placed files of `doc` show their own art where their baked art does not fit ([`files_that_fit`]).
+fn for_page(doc: &Document, placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
+    files_that_fit(Some(doc), || cut_for_page(placed, share, &expand), |_| true)
+}
+
+/// [`for_page`] with the placed files as they are shown now.
+fn cut_for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
     let density = Density::page_at(max_stretch(placed));
     let (before, left) = (live::generation_refusals(), live::generation_left());
     let art = expand(Some(density));
@@ -348,14 +416,14 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 /// `placed` as [`expand_live_deep_placed`] does. Images cut finely leave three quarters of the budget
 /// around the caller, which the writer charges for the mounted placements when it draws them.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
-    for_page(placed, 4, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
+    for_page(doc, placed, 4, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
 }
 
 /// [`expand_live_deep_mounted`] for blend object `n` whose steps knock each other out: its group
 /// has [`vectorcraft_doc::Knockout::On`] where that shows, and each live object in the steps is one
 /// element ([`Hooks::in_knockout`]).
 pub fn expand_knockout_blend_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
-    for_page(placed, 4, |density| {
+    for_page(doc, placed, 4, |density| {
         with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { in_knockout: Some(true), density, ..h }))
     })
 }
@@ -771,7 +839,7 @@ mod tests {
                 let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
                 Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
             };
-            let art = for_page(Affine::scale(scale), 1, cut);
+            let art = cut_for_page(Affine::scale(scale), 1, cut);
             let children = art.children().unwrap();
             assert_eq!(live::generation_refusals() == before, children.len() == 2, "only art that is left out counts, at {scale}");
             (children.len(), children[0].geometric_bounds().unwrap().height())
@@ -795,7 +863,7 @@ mod tests {
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
                 };
-                for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
+                cut_for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
             };
             assert_eq!((made(6), live::generation_left()), (6, Some(4)));
             assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
@@ -814,7 +882,7 @@ mod tests {
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..pieces).map(|_| Arc::new(square.clone())).collect())
                 };
-                let art = for_page(Affine::scale(4.0), share, cut);
+                let art = cut_for_page(Affine::scale(4.0), share, cut);
                 assert_eq!((art.children().unwrap().len(), live::generation_left()), (pieces, Some(20 - pieces)), "{fine} pieces of 1/{share}");
             });
         }

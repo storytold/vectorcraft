@@ -956,11 +956,15 @@ impl Exporter<'_> {
             NodeKind::Mesh(m) if self.mesh(s, m) => return,
             _ => {}
         }
-        if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
-            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-        }
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
-            let (g, piece) = self.evaluated(n, masked);
+            let (doc, unbaked) = (self.doc, vectorcraft_effects::files_shown_unbaked());
+            let evaluate = || self.evaluated(n, masked);
+            let ((g, piece), undistorted) = vectorcraft_effects::expand_finding_undistorted(doc, n, Default::default(), evaluate);
+            if undistorted {
+                self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
+            // Files without what baking made of them may not match a knockout mask of the same art.
+            self.mask_art_left_out |= self.in_knockout_mask && vectorcraft_effects::files_shown_unbaked() != unbaked;
             let outer = piece.map(|p| self.piece_image.replace(*p));
             if let Some(children) = g.children() {
                 // Only a blend object gets here with this set, and the caller sets it back.
@@ -1049,16 +1053,16 @@ impl Exporter<'_> {
         vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
             use vectorcraft_doc::live::{charge_generated, generation_left};
             const EXCEEDED: &str = "placed artwork exceeded the live expansion limit";
-            let made = self.doc.baked_placed_art(&p.key);
+            let made = self.doc.baked_placed_count(&p.key);
             // Together with the placed document itself. A refused charge leaves nothing for the other art.
-            let baked = made.filter(|art| generation_left().is_none_or(|left| art.count() < left));
+            let baked = made.filter(|count| generation_left().is_none_or(|left| *count < left));
             if made.is_some() && baked.is_none() {
                 // The art of the file has none of the effects that baking applied, so a knockout mask of it
                 // may not match what it masks.
                 self.mask_art_left_out |= self.in_knockout_mask;
                 self.warn(EXCEEDED);
             }
-            if !charge_generated(1) || !charge_generated(baked.unwrap_or(&read.art).count()) {
+            if !charge_generated(1) || !charge_generated(baked.unwrap_or_else(|| read.art.count())) {
                 self.mask_art_left_out |= self.in_knockout_mask;
                 self.warn(EXCEEDED);
                 return;
