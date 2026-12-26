@@ -300,9 +300,10 @@ impl<'a> Device<'a> for Builder<'_> {
         // the other.
         let in_knockout = self.open_groups.draws_elements();
         let shows = |cell: &String| self.cell_blends.contains_key(cell) || (in_knockout && !self.opaque_cells.contains(cell));
-        let apart = self.masks_stroke_apart()
-            || (tiled
-                && (opacity < 0.999 || cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if shows(pattern))));
+        let tiled_apart = tiled
+            && (opacity < 0.999 || cell_blend != BlendMode::Normal || matches!(&paint, super::Paint::Pattern { pattern, .. } if shows(pattern)));
+        let masked_apart = !tiled_apart && self.masks_stroke_apart();
+        let apart = tiled_apart || masked_apart;
         let rows = self.blends_rows();
         // How large the stroke is, or the area it paints instead.
         let mean = mean_scale(transform);
@@ -379,10 +380,14 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
                 // of the same outline) becomes one object: a path with a fill and a live stroke.
+                let on_fill = filled.is_some();
                 if let Some(last) = filled.filter(|_| !apart) {
                     stroke_filled(last, pd, st, rows);
                     self.warn_shared_mask();
                     return;
+                }
+                if on_fill && masked_apart {
+                    self.count_split_stroke();
                 }
                 let mut n = Node::path(self.id(), pd, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
                 n.blend = cell_blend;
@@ -815,11 +820,6 @@ impl<'a> Device<'a> for Builder<'_> {
         // A span's glyphs are stroked within it: a stroke after it goes over none of them.
         if self.actual.end() {
             self.end_fills();
-            // Strokes that come in as outlines over the span's line are under what is drawn after it.
-            if self.text.as_ref().is_some_and(|line| !line.outlined.is_empty()) {
-                self.end_text();
-                self.glyphs.close();
-            }
         }
     }
 
