@@ -889,9 +889,10 @@ fn ready(app: &VectorcraftApp, i: usize) -> bool {
         Waits::All => !bg.jobs.is_empty() || !before.is_empty(),
         Waits::Document => bg.running_for(queued.doc) || before.iter().any(|q| q.doc == queued.doc),
     };
-    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it.
+    // A save that starts a flow, or a copy, follows the save that still compares its file or asks about it, and one with
+    // a package that asks whether to replace the file picked for it.
     #[cfg(not(target_arch = "wasm32"))]
-    let busy = busy || (!queued.key.is_empty() && crate::io::save::flow_asks(app, queued.doc));
+    let busy = busy || (!queued.key.is_empty() && (crate::io::save::flow_asks(app, queued.doc) || app.file_asks.holds_save(queued.doc)));
     !busy && !crate::io::save::held(app, queued.doc)
 }
 

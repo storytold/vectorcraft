@@ -110,6 +110,12 @@ impl FileAsks {
         }
     }
 
+    /// Whether a replace question holds a save of document `uid` that something follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_save(&self, uid: u64) -> bool {
+        self.replacing.iter().any(|r| r.follow.as_ref().is_some_and(|(doc, _)| *doc == uid))
+    }
+
     /// Whether something follows a save that a replace question holds.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn followed(&self) -> bool {

@@ -1230,7 +1230,8 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     if portal_renamed(&answered, &path) {
         let name = confirm_portal_name(app, &answered, &path);
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
-        return ask_again(app, mode, &params, ask, target, retrying, (name, folder));
+        // The picker opens again before the document's work that waited for this save.
+        return background::ahead(app, |app| ask_again(app, mode, &params, ask, target, retrying, (name, folder)));
     }
     replaces_unasked(app, &answered, &path, move |app, path| {
         let r = finish_picked(app, mode, &params, ask, &path, retrying, false)?;
