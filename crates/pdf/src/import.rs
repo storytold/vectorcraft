@@ -38,6 +38,7 @@ mod actual_text;
 mod actual_text_parts;
 mod builder;
 mod cid;
+mod cover;
 mod device;
 mod entry;
 mod reshaped;
