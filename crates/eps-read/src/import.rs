@@ -49,6 +49,7 @@ mod obj;
 mod predefined_cmap;
 mod preview;
 mod shading;
+mod symbol;
 mod text;
 mod type1;
 mod type42;
