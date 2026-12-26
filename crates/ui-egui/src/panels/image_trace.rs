@@ -102,6 +102,9 @@ pub(crate) struct TraceUi {
     synced: Value,
     /// The document contents and object `synced` came from.
     object: Option<ObjectKey>,
+    /// The Image Trace object the settings came from is gone with its document or by Revert. Its AI Enlarge setting is
+    /// still among them until [`sync_with_object`] takes it out.
+    object_gone: bool,
     /// Preview was off at the panel's last frame.
     preview_off: bool,
     /// The settings that wait for objects no longer selected, by document contents and object: the preset,
@@ -130,9 +133,33 @@ impl ImageTraceUi {
     pub(crate) fn retain_open_drawings(&mut self, open: &[u64]) {
         self.shown.drafts.retain(|(uid, _, _), _| open.contains(uid));
         if self.shown.object.is_some_and(|(uid, _, _)| !open.contains(&uid)) {
-            self.shown.object = None;
-            self.shown.synced = Value::Null;
+            self.shown.forget_object();
         }
+    }
+
+    /// The preset and the settings the panel shows, to tell later whether they changed.
+    pub(crate) fn settings(&self) -> Value {
+        json!([self.shown.preset, self.shown.params])
+    }
+}
+
+impl TraceUi {
+    /// The object shown is gone: nothing is read from it any more.
+    fn forget_object(&mut self) {
+        self.object_gone |= !self.synced.is_null();
+        self.object = None;
+        self.synced = Value::Null;
+    }
+}
+
+/// A trace that the panel started on the object `node` of the document `doc` is done, and AI Enlarge was set to `on`
+/// elsewhere for it: the panel shows that too when it has a setting of its own for the object.
+pub(crate) fn enlarge_was_set(app: &mut VectorcraftApp, doc: u64, node: NodeId, on: bool) {
+    let st = &mut app.ui.image_trace_panel.shown;
+    if st.object.is_some_and(|(uid, _, id)| (uid, id) == (doc, node))
+        && let Some(own) = st.params.get_mut("enlarge")
+    {
+        *own = json!(on);
     }
 }
 
@@ -720,6 +747,7 @@ fn adopt(st: &mut TraceUi, target: &Target) {
         }
         st.synced = stored.clone();
         st.object = target.object_key();
+        st.object_gone = false;
     }
 }
 
@@ -797,8 +825,7 @@ fn discard_retired_drafts(st: &mut TraceUi, document: Option<(u64, u64)>) {
     let Some((uid, reverts)) = document else { return };
     st.drafts.retain(|(doc, generation, _), _| *doc != uid || *generation == reverts);
     if st.object.is_some_and(|(doc, generation, _)| doc == uid && generation != reverts) {
-        st.object = None;
-        st.synced = Value::Null;
+        st.forget_object();
     }
 }
 
@@ -821,9 +848,10 @@ fn sync_with_object(st: &mut TraceUi, target: &Target, all: &[Preset], changes: 
         st.drafts.insert(left, (st.preset.clone(), st.params.clone(), st.synced.clone()));
     }
     // A plain image (or nothing) keeps the panel's settings, which no longer wait for the object left.
-    if stored.is_none() && object != st.object {
+    let object_gone = std::mem::take(&mut st.object_gone);
+    if stored.is_none() && (object != st.object || object_gone) {
         // AI Enlarge was the setting of the object left: the image has its preset's, else the preference.
-        if !st.synced.is_null()
+        if (object_gone || !st.synced.is_null())
             && let Some(params) = st.params.as_object_mut()
         {
             params.remove("enlarge");
