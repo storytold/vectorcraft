@@ -431,7 +431,7 @@ mod tests {
             let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Steps(steps), ..Default::default() };
             let blend = Node::new(NodeId(5), NodeKind::Blend { children, spec: Box::new(spec) });
             let mut children = vec![Arc::new(blend), Arc::new(placement(&mut d, 10, GraphDesign::MAX_NODES))];
-            children.extend(vec![Arc::new(square(9, Rect::new(0.0, 0.0, 5.0, 5.0))); plain]);
+            children.extend((0..plain).map(|_| Arc::new(square(9, Rect::new(0.0, 0.0, 5.0, 5.0)))));
             design(&mut d, "Coin", Node::new(NodeId(8), NodeKind::Group { children, clip: true }));
             d.fix_next_id();
 
