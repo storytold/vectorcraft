@@ -30,6 +30,8 @@ pub(in crate::ai_editing) const CONIC: &str =
     "conic gradients are written as linear gradients along their vector, with the same stops, in the editing data for other apps";
 pub(in crate::ai_editing) const STOP_LINKS: &str =
     "gradient stops linked to global process colors are written as their colors in the editing data for other apps";
+pub(in crate::ai_editing) const STOP_MIXES: &str = "gradient stops that mix a spot ink with process inks are written in process colors as they look, without their spot ink, in the editing data for other apps";
+pub(in crate::ai_editing) const MIXES_PAST_LIMIT: &str = "gradients omit the stops that show spot inks printed over each other when adding all of them would exceed the 256-stop limit, in the editing data for other apps";
 /// The length of a linear gradient's caps (`Bc`): the canvas's side.
 const CAP: f64 = super::super::CANVAS_SIZE as f64;
 
@@ -319,15 +321,17 @@ impl Writer<'_> {
         let doc = self.doc;
         for sw in doc.swatches_iter() {
             // As `swatch_paint` writes it: one mixed by the Perceptual method or around the hue
-            // wheel as the stops on its curve, and the stops of one that repeats or reflects
-            // repeated.
+            // wheel as the stops on its curve, the stops of one that repeats or reflects repeated,
+            // and those that mix a spot ink with process inks in process colors.
             if let Paint::Gradient(g) = &sw.paint
                 && let stops = curve_as_stops(&g.gradient)
                 && let gradient = stops.unrolled_within(crate::import::MAX_GRADIENT_STOPS)
                 && writable_gradient(&gradient)
                 && !self.gradients.has_name(&sw.name)
             {
-                self.gradients.push(GradientDef { name: sw.name.clone(), gradient: gradient.into_owned(), swatch: true, used: false });
+                let process = self.mixed_ink_ramps.get(doc, &gradient);
+                let gradient = process.map_or_else(|| gradient.into_owned(), |(process, _)| process);
+                self.gradients.push(GradientDef { name: sw.name.clone(), gradient, swatch: true, used: false });
             }
         }
     }
@@ -406,7 +410,22 @@ impl Writer<'_> {
             self.warn(GRADIENT_SHAPES);
             return Paint::solid(average(&g.gradient));
         }
+        if let Some(process) = self.without_mixed_inks(&g.gradient) {
+            g.gradient = process;
+        }
         Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..g }))
+    }
+
+    /// `g` with its stops that mix a spot ink with process inks in process colors
+    /// ([`ai_ops::without_mixed_inks`]), with a warning ([`STOP_MIXES`]), and another
+    /// ([`MIXES_PAST_LIMIT`]) when the stops it needs don't all fit. `None` when it has no such stop.
+    pub(super) fn without_mixed_inks(&mut self, g: &Gradient) -> Option<Gradient> {
+        let (process, left_out) = self.mixed_ink_ramps.get(self.doc, g)?;
+        self.warn(STOP_MIXES);
+        if left_out {
+            self.warn(MIXES_PAST_LIMIT);
+        }
+        Some(process)
     }
 
     /// The warnings for gradient `g`, mixed by the Perceptual method or around the hue wheel,
@@ -941,7 +960,7 @@ impl Writer<'_> {
     pub(super) fn swatch_paint(&mut self, s: &mut String, sw: &vectorcraft_color::swatch::Swatch) -> bool {
         // A gradient swatch has no placement: one that repeats or reflects holds its stops repeated
         // along its vector, and one mixed by the Perceptual method or around the hue wheel the stops
-        // on its curve.
+        // on its curve. Stops that mix a spot ink with process inks are in process colors.
         let stops = match &sw.paint {
             Paint::Gradient(g) => Some(curve_as_stops(&g.gradient)),
             _ => None,
@@ -956,7 +975,9 @@ impl Writer<'_> {
                     self.warn(SPREAD);
                 }
                 let swatch = Some(sw.name.as_str());
-                let name = self.define_gradient(unrolled.as_deref().unwrap_or(&g.gradient), swatch);
+                let written = unrolled.as_deref().unwrap_or(&g.gradient);
+                let process = self.without_mixed_inks(written);
+                let name = self.define_gradient(process.as_ref().unwrap_or(written), swatch);
                 s.push_str("Bb\n");
                 if written_radial(g.gradient.kind) {
                     s.push_str("0 0 0 0 Bh\n");

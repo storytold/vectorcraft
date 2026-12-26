@@ -425,7 +425,8 @@ private editing data. VectorCraft:
   stroke with a see-through gradient crosses itself, its pieces are drawn over each other, so the crossing is more opaque
   than on the canvas. Gradients that dither are written without dither's noise, Perceptual gradients and
   gradients mixed around the hue wheel as classic gradients of the stops on their curve in process colors (at most
-  256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
+  256), and gradient stops linked to global process colors, and those that mix a spot ink with process inks, as their
+  colors, each with a warning. Opacity masks on
   layers, the placement of pattern swatches that
   flatten their pattern to a line or a point or whose numbers are too large or too small, and the effects of objects written without an art style, other than geometry
   effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and

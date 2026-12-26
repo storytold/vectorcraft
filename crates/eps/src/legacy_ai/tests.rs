@@ -332,6 +332,44 @@ fn perceptual_gradients_are_written_with_the_stops_on_their_curve() {
     assert!(text.contains("%%DocumentCustomColors: (Night)"), "{text}");
 }
 
+/// A gradient stop that mixes a spot ink with process inks is written in process colors as it
+/// looks, with a warning, in the definition named after the gradient's swatch; the stop of the spot
+/// ink alone beside it keeps its link, and the colors between them are the same.
+#[test]
+fn stops_that_mix_a_spot_ink_with_process_inks_are_written_as_they_look() {
+    let ink = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+    let mut doc = Document::new(200.0, 100.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    let mixed = GradientStop {
+        swatch: Some("Ink".into()),
+        tint: 0.5,
+        plates: Some([0.0, 0.0, 0.0, 0.4]),
+        ..GradientStop::new(0.0, Color::cmyk(0.0, 0.3, 0.5, 0.4))
+    };
+    let plain = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, ink) };
+    let want = Gradient::new(GradientKind::Linear, vec![mixed, plain]);
+    let g = GradientPaint { swatch: Some("Dusk".into()), ..GradientPaint::new(want.clone()) };
+    let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), Paint::Gradient(Box::new(g)), Paint::None);
+    let l = doc.layers[0].id;
+    doc.insert(Some(l), 0, n).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings.iter().filter(|w| *w == STOP_MIXES).count(), 1, "{:?}", out.warnings);
+    let text = String::from_utf8_lossy(&out.bytes).into_owned();
+    let (def, written) = definition(&text, "Dusk");
+    assert_eq!((written, def.matches("(Ink)").count()), (2, 1), "{def}");
+    let read = crate::import(&out.bytes).unwrap().document;
+    let Paint::Gradient(back) = children(&read.layers[0])[0].appearance.fill_paint() else { panic!("no gradient") };
+    let links: Vec<Option<&str>> = back.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(links, [None, Some("Ink")]);
+    for k in 0..=100 {
+        let t = k as f32 / 100.0;
+        let (a, b) = (want.sample(t).0.to_rgb(), back.gradient.sample(t).0.to_rgb());
+        for (x, y) in a.iter().zip(b) {
+            assert!((x - y).abs() < 0.03, "at {t}: {a:?} vs {b:?}");
+        }
+    }
+}
+
 /// A radial gradient repeated out from a center far from the shape is written with its ramp points
 /// (percent) to five decimals, so its runs keep their places hundreds of runs out.
 #[test]

@@ -18,11 +18,13 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, FillLayer, Node, No
 
 use super::copies::anchor_count;
 use super::meshes::patch_objects;
-use super::paints::{SPREAD, curve_as_stops, writable_gradient};
+use super::paints::{MIXES_PAST_LIMIT, SPREAD, STOP_MIXES, curve_as_stops, writable_gradient};
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
+use crate::ai_ops::without_mixed_inks;
 
 pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are written as gradient meshes, and gradients along or across strokes as pieces of the stroke filled with linear gradients, in the editing data for other apps";
+const MIXES_PAST_PIECE_BUDGET: &str = "stroke gradients omit the stops that show spot inks printed over each other when the stroke pieces can't hold all of them, in the editing data for other apps";
 
 /// The most patches along the longer side of the box a freeform gradient's mesh covers, and the
 /// least size of one, in document units.
@@ -142,9 +144,23 @@ impl Writer<'_> {
         if pieces.is_empty() || pieces.len() > most {
             return false;
         }
-        // A stroke whose gradient is a swatch's keeps its pieces linked to it.
-        let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
-        let Some((art, shown)) = piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS.min(self.piece_stops)) else { return false };
+        // Stops that mix a spot ink with process inks are in process colors before the ramp is cut.
+        let ramp: &Gradient = &ramp;
+        let stops_left = MAX_PIECE_STOPS.min(self.piece_stops);
+        let nodes = |ramp: &Gradient| {
+            // A stroke whose gradient is a swatch's keeps its pieces linked to it.
+            let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.clone()) };
+            piece_nodes(&pieces, &whole, grow, s.overprint, stops_left)
+        };
+        let mut process = without_mixed_inks(self.doc, ramp, crate::import::MAX_GRADIENT_STOPS);
+        let mut art = nodes(process.as_ref().map_or(ramp, |(process, _)| process));
+        // Pieces that can't hold the stops added between two spot inks are written without them.
+        let past_piece_budget = art.is_none() && process.is_some();
+        if past_piece_budget {
+            process = without_mixed_inks(self.doc, ramp, 0);
+            art = nodes(process.as_ref().map_or(ramp, |(process, _)| process));
+        }
+        let Some((art, shown)) = art else { return false };
         let Some(art) = self.fitted_art(outline, FillRule::NonZero, art) else { return false };
         self.piece_stops -= shown;
         self.wrote_gradient_art = true;
@@ -154,6 +170,14 @@ impl Writer<'_> {
         }
         if spread {
             self.warn(SPREAD);
+        }
+        if let Some((_, left_out)) = process {
+            self.warn(STOP_MIXES);
+            if past_piece_budget {
+                self.warn(MIXES_PAST_PIECE_BUDGET);
+            } else if left_out {
+                self.warn(MIXES_PAST_LIMIT);
+            }
         }
         self.warn(GRADIENT_ART);
         self.clipped_art(&art, xy);
@@ -424,6 +448,38 @@ mod tests {
         let (outline, pieces, average) = copy(all - 1);
         assert!(outline > 0 && outline < all, "{outline} anchors of {all}");
         assert_eq!((pieces, average), (false, true));
+    }
+
+    /// The pieces of a stroke whose gradient runs from a stop that mixes a spot ink with process
+    /// inks to one of another spot ink show the colors of the two printed over each other. Without
+    /// room for their stops they are written without them, with a warning, not as the average color.
+    #[test]
+    fn a_strokes_pieces_keep_the_overlap_of_two_inks_while_its_stops_fit() {
+        let mut doc = Document::new(200.0, 100.0);
+        let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        for name in ["First", "Second"] {
+            doc.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(black), global: true, spot: true });
+        }
+        let ink = |offset, name: &str| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, black) };
+        let mixed = GradientStop { plates: Some([0.3, 0.0, 0.0, 0.0]), color: Color::cmyk(0.3, 0.0, 0.0, 1.0), ..ink(0.0, "First") };
+        let g = Gradient::new(GradientKind::Linear, vec![mixed, ink(1.0, "Second")]);
+        let st = StrokeLayer { paint: Paint::Gradient(Box::new(GradientPaint::new(g))), ..along(4.0) };
+        let path = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 60.0));
+        let stroked = Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+        // The stops the pieces show with room for `room`, and whether some were left out.
+        let written = |room: usize| {
+            let mut w = Writer { piece_stops: room, ..Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)) };
+            w.node(&stroked);
+            let warned = |text: &str| w.warnings.iter().any(|x| x == text);
+            assert!(warned(GRADIENT_ART) && warned(STOP_MIXES) && !warned(super::super::GRADIENTS), "room for {room}: {:?}", w.warnings);
+            assert!(!warned(MIXES_PAST_LIMIT), "room for {room}: {:?}", w.warnings);
+            (room - w.piece_stops, warned(MIXES_PAST_PIECE_BUDGET))
+        };
+        let (all, left_out) = written(MAX_FILE_STOPS);
+        assert!(all > 60 && !left_out, "{all} stops");
+        assert_eq!(written(all), (all, false));
+        let (fewer, left_out) = written(all - 1);
+        assert!(fewer < 30 && left_out, "{fewer} of {all} stops");
     }
 
     /// The mesh patches and piece stops of an opacity mask's art are free again when the mask is

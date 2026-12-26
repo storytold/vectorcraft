@@ -3,10 +3,14 @@
 //! Format Specification, version 7.0, §5.3, §5.4 and §6), and the colors they write in place of
 //! the paint they can't hold.
 
+use std::collections::HashMap;
+
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
-use vectorcraft_color::{Color, Gradient, Paint};
+use vectorcraft_color::{Color, Gradient, GradientStop, Paint};
+use vectorcraft_doc::inks::shown_gradient;
 use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
 
+use crate::gradient_key::gradient_key;
 use crate::ps;
 
 /// One subpath's points, taken into art space by `xf`: `m`, then a line or curve to each point
@@ -177,6 +181,109 @@ pub(crate) fn average(g: &Gradient) -> Color {
     Color::rgb(r, green, b)
 }
 
+/// Does `stop` print process inks with a tint of a spot swatch of `doc` ([`GradientStop::plates`])?
+fn mixes_inks(doc: &Document, stop: &GradientStop) -> bool {
+    stop.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)) && stop.swatch.as_deref().and_then(|name| doc.swatch(name)).is_some_and(|sw| sw.spot)
+}
+
+/// A gradient, what [`without_mixed_inks`] makes of it and its flag.
+struct MixedInkRamp {
+    source: Gradient,
+    converted: Gradient,
+    left_out: bool,
+}
+
+/// Maximum combined stop count of the source and converted ramps in the cache.
+const MAX_CACHED_MIXED_INK_STOPS: usize = 65_536;
+
+/// Gradients converted by [`without_mixed_inks`], cached by their key ([`gradient_key`])
+/// and the document whose swatches their stops name.
+#[derive(Default)]
+pub(crate) struct MixedInkRamps {
+    ramps: HashMap<(u64, *const Document), Vec<MixedInkRamp>>,
+    stop_count: usize,
+}
+
+impl MixedInkRamps {
+    /// [`without_mixed_inks`] of `g`, with no more stops than the `.ai` reader reads.
+    pub(crate) fn get(&mut self, doc: &Document, g: &Gradient) -> Option<(Gradient, bool)> {
+        if !g.stops.iter().any(|s| mixes_inks(doc, s)) {
+            return None;
+        }
+        let key = (gradient_key(g), std::ptr::from_ref(doc));
+        if let Some(ramp) = self.ramps.get(&key).and_then(|ramps| ramps.iter().find(|ramp| ramp.source == *g)) {
+            return Some((ramp.converted.clone(), ramp.left_out));
+        }
+        let (converted, left_out) = mixed_ink_ramp(doc, g, crate::import::MAX_GRADIENT_STOPS);
+        let stops = g.stops.len() + converted.stops.len();
+        if self.stop_count + stops > MAX_CACHED_MIXED_INK_STOPS {
+            self.ramps.clear();
+            self.stop_count = 0;
+        }
+        if stops <= MAX_CACHED_MIXED_INK_STOPS {
+            self.ramps.entry(key).or_default().push(MixedInkRamp { source: g.clone(), converted: converted.clone(), left_out });
+            self.stop_count += stops;
+        }
+        Some((converted, left_out))
+    }
+}
+
+/// `g` as the `.ai` forms hold it when it has stops that mix a spot ink with process inks
+/// ([`mixes_inks`]), as a stop there is a tint of a spot ink or a process color: each such stop is
+/// the color it shows, without a link. Where it lies beside a stop of another spot ink, the colors
+/// the canvas shows between the two ([`shown_gradient`]) become stops of their own if every added
+/// stop fits within `most`. Otherwise, none are added, the original midpoints are kept, and the
+/// flag is true. The other stops keep their links. `None` when `g` has no stop that mixes inks.
+pub(crate) fn without_mixed_inks(doc: &Document, g: &Gradient, most: usize) -> Option<(Gradient, bool)> {
+    if !g.stops.iter().any(|s| mixes_inks(doc, s)) {
+        return None;
+    }
+    Some(mixed_ink_ramp(doc, g, most))
+}
+
+/// Converts mixed stops to their displayed colors. If the overlap stops exceed the budget,
+/// keeps only the original stops and their midpoints, and sets the flag.
+fn mixed_ink_ramp(doc: &Document, g: &Gradient, most: usize) -> (Gradient, bool) {
+    let mut whole = g.clone();
+    whole.sort();
+    let added = stops_with_ink_overlap(doc, &whole, most.saturating_sub(whole.stops.len()));
+    let left_out = added.is_none();
+    if let Some(stops) = added {
+        whole.stops = stops;
+    }
+    for stop in &mut whole.stops {
+        if mixes_inks(doc, stop) {
+            stop.set_color(stop.color, None);
+        }
+    }
+    (whole, left_out)
+}
+
+/// Adds the overlap stops to a sorted gradient, stopping at the first segment that exceeds the remaining room.
+fn stops_with_ink_overlap(doc: &Document, g: &Gradient, mut room: usize) -> Option<Vec<GradientStop>> {
+    let mut stops = Vec::with_capacity(g.stops.len());
+    for (i, s) in g.stops.iter().enumerate() {
+        let mut stop = s.clone();
+        let next = g.stops.get(i + 1).filter(|next| mixes_inks(doc, s) || mixes_inks(doc, next));
+        let pair = next.map(|next| vec![s.clone(), next.clone()]);
+        let shown = pair.and_then(|pair| shown_gradient(doc, &Gradient { method: g.method, ..Gradient::new(g.kind, pair) }));
+        let between = match shown.as_ref().map(|shown| shown.stops.as_slice()) {
+            Some([first, between @ .., _]) => {
+                if between.len() > room {
+                    return None;
+                }
+                stop.midpoint = first.midpoint;
+                between
+            }
+            _ => &[],
+        };
+        room -= between.len();
+        stops.push(stop);
+        stops.extend_from_slice(between);
+    }
+    Some(stops)
+}
+
 /// The pixels an image's part keeps past the edge of the region that shows it, on each side: as
 /// many as smoothing reads from beside a pixel, and one more.
 const WINDOW_MARGIN: f64 = 2.0;
@@ -261,4 +368,51 @@ pub(crate) fn line_style(s: &mut String, st: &StrokeLayer) {
     };
     let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| dash_pattern(&d.pattern).map(|p| (p, d.offset)));
     ps::push_line_style(s, st.width, cap, join, st.miter_limit, dash);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Objects that share a gradient whose stops mix inks take the ramp converted for the first,
+    /// and the ramps kept for them have no more stops than the cache holds.
+    #[test]
+    fn mixed_ink_ramps_are_reused_and_cached_within_the_stop_limit() {
+        let mut doc = Document::new(20.0, 20.0);
+        let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+        let mut ramp = Gradient::default();
+        ramp.stops[0].swatch = Some("Ink".into());
+        ramp.stops[0].plates = Some([0.3, 0.0, 0.0, 0.0]);
+        let second_ramp = ramp.clone();
+        let mut cache = MixedInkRamps::default();
+        let (converted, left_out) = cache.get(&doc, &ramp).unwrap();
+        assert!(!left_out);
+        assert!(converted.stops[0].swatch.is_none());
+
+        // Mark the stored result so the second use can distinguish it from a fresh conversion.
+        let stored = &mut cache.ramps.get_mut(&(gradient_key(&ramp), std::ptr::from_ref(&doc))).unwrap()[0];
+        stored.left_out = true;
+        assert_eq!(cache.get(&doc, &second_ramp), Some((converted.clone(), true)));
+
+        let small_count = ramp.stops.len() + converted.stops.len();
+        assert_eq!(cache.stop_count, small_count);
+
+        let mut full_ramp = ramp.clone();
+        let plain_stop = ramp.stops[1].clone();
+        full_ramp.stops.resize(MAX_CACHED_MIXED_INK_STOPS / 2, plain_stop.clone());
+        cache.get(&doc, &full_ramp).unwrap();
+        assert_eq!(cache.stop_count, MAX_CACHED_MIXED_INK_STOPS);
+
+        assert_eq!(cache.get(&doc, &ramp), Some((converted, false)));
+        assert_eq!(cache.stop_count, small_count);
+        assert_eq!(cache.ramps.len(), 1);
+        assert!(cache.ramps.contains_key(&(gradient_key(&ramp), std::ptr::from_ref(&doc))));
+
+        full_ramp.stops.push(plain_stop);
+        let (converted, _) = cache.get(&doc, &full_ramp).unwrap();
+        assert!(converted.stops[0].swatch.is_none());
+        assert_eq!(cache.stop_count, 0);
+        assert!(cache.ramps.is_empty());
+    }
 }

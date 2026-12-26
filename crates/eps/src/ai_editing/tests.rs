@@ -4995,6 +4995,164 @@ fn hue_gradients_report_the_links_their_curve_drops() {
     assert_eq!(out.warnings, [writer::GRADIENT_HUE, writer::STOP_LINKS]);
 }
 
+/// A 200 × 100 document with the spot swatches `spots`: a gradient swatch `Shade` of `g`, and a
+/// rectangle filled with the swatch and stroked with `g`, not linked to it.
+fn shaded_with_spots(g: &Gradient, spots: &[(&str, Color)]) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    for &(name, color) in spots {
+        doc.swatches.push(Swatch { name: name.into(), paint: solid(color), global: true, spot: true });
+    }
+    let shade = gradient_paint(g.clone(), None, None);
+    doc.swatches.push(Swatch { name: "Shade".into(), paint: shade.clone(), global: false, spot: false });
+    let fill = FillLayer::new(gradient_paint(g.clone(), None, Some("Shade")));
+    let items = vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(StrokeLayer::new(shade, 4.0))];
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), items);
+    put(&mut doc, n);
+    doc
+}
+
+/// A stop at `offset` that shows `color`: spot color `name` at `tint` with the process inks `plates`.
+fn mixed_ink_stop(offset: f32, color: Color, (name, tint): (&str, f32), plates: [f32; 4]) -> GradientStop {
+    GradientStop { swatch: Some(name.into()), tint, plates: Some(plates), ..GradientStop::new(offset, color) }
+}
+
+/// A gradient stop that mixes a spot ink with process inks is written in process colors as it
+/// looks, with one warning, in fills, strokes and gradient swatches; the stop of the spot ink alone
+/// beside it keeps its link, and the colors between them are the same.
+#[test]
+fn stops_that_mix_a_spot_ink_with_process_inks_are_written_as_they_look() {
+    let shown = Color::cmyk(0.0, 0.3, 0.5, 0.4);
+    let mixed = mixed_ink_stop(0.0, shown, ("Ink", 0.5), [0.0, 0.0, 0.0, 0.4]);
+    let plain = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, INK) };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        let want = Gradient::new(kind, vec![mixed.clone(), plain.clone()]);
+        let doc = shaded_with_spots(&want, &[("Ink", INK)]);
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::STOP_MIXES], "{kind:?}");
+        let back = read_back(&doc);
+        let items = &back.layers[0].children().unwrap()[0].appearance.items;
+        let swatch = &back.swatch("Shade").unwrap().paint;
+        for (what, p, link) in [("the fill", items[0].paint(), Some("Shade")), ("the stroke", items[1].paint(), None), ("the swatch", swatch, None)] {
+            let Paint::Gradient(g) = p else { panic!("{kind:?}, {what}: {p:?}") };
+            assert_eq!(g.swatch.as_deref(), link, "{kind:?}, {what}");
+            let links: Vec<(Option<&str>, f32)> = g.gradient.stops.iter().map(|s| (s.swatch.as_deref(), s.tint)).collect();
+            assert_eq!(links, [(None, 1.0), (Some("Ink"), 1.0)], "{kind:?}, {what}");
+            assert_eq!(color(&g.gradient.stops[0].color), color(&shown), "{kind:?}, {what}");
+            same_curve(&want, &g.gradient, &format!("{kind:?}, {what}"));
+        }
+    }
+    // The pieces of a stroke with the gradient along it.
+    let mut doc = shaded_with_spots(&sunset(), &[("Ink", INK)]);
+    let mut st = StrokeLayer::new(gradient_paint(Gradient::new(GradientKind::Linear, vec![mixed, plain]), None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(30.0, 30.0, 60.0, 60.0)), vec![AppearanceItem::Stroke(st)]);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRADIENT_ART), "{:?}", out.warnings);
+    assert_eq!(out.warnings.iter().filter(|w| *w == writer::STOP_MIXES).count(), 1, "{:?}", out.warnings);
+}
+
+/// A stop of a spot ink alone, also one that holds no more than zero amounts of the process inks,
+/// is written as its spot ink and tint, without a warning.
+#[test]
+fn stops_of_a_spot_ink_alone_keep_it() {
+    let half = mixed_ink_stop(0.0, INK.tinted(0.5), ("Ink", 0.5), [0.0; 4]);
+    let zero = Gradient::new(GradientKind::Linear, vec![half.clone(), GradientStop::new(1.0, Color::BLACK)]);
+    let none = Gradient::new(GradientKind::Linear, vec![GradientStop { plates: None, ..half }, GradientStop::new(1.0, Color::BLACK)]);
+    let doc = shaded_with_spots(&none, &[("Ink", INK)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(text.contains("0 0.6 1 0 (Ink) 0.5 3 1 6 50 0 Bs\n"), "{text}");
+    assert_eq!(program(&shaded_with_spots(&zero, &[("Ink", INK)])), text);
+}
+
+/// Between a stop that mixes a spot ink with process inks and one of another spot ink, the colors
+/// the canvas shows, the two inks printed over each other, are written as stops of their own.
+#[test]
+fn a_mixed_stop_beside_another_spot_ink_keeps_the_overlap_of_the_two() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let mixed = mixed_ink_stop(0.0, Color::cmyk(0.3, 0.0, 0.0, 1.0), ("First", 1.0), [0.3, 0.0, 0.0, 0.0]);
+    let g = Gradient::new(GradientKind::Linear, vec![mixed, GradientStop { swatch: Some("Second".into()), ..GradientStop::new(1.0, black) }]);
+    for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+        let mut doc = shaded_with_spots(&g, &[("First", black), ("Second", black)]);
+        doc.color_mode = mode;
+        let want = vectorcraft_doc::inks::shown_gradient(&doc, &g).unwrap();
+        let back = read_back(&doc);
+        let Paint::Gradient(got) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("{mode:?}: no gradient") };
+        assert_eq!(got.gradient.stops.len(), want.stops.len(), "{mode:?}");
+        let links: Vec<&str> = got.gradient.stops.iter().filter_map(|s| s.swatch.as_deref()).collect();
+        assert_eq!(links, ["Second"], "{mode:?}");
+        same_curve(&want, &got.gradient, &format!("{mode:?}"));
+    }
+}
+
+/// The stops written between two spot inks leave a gradient with no more stops than the reader
+/// reads. If any of the added stops would exceed that limit, only the original stops and their
+/// midpoints are written, and the writer warns.
+#[test]
+fn mixed_stops_stay_within_the_stops_the_reader_reads() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let spots = [("First", black), ("Second", black)];
+    let most = crate::import::MAX_GRADIENT_STOPS;
+    for (n, adds) in [(2, true), (3, true), (150, false), (most, false)] {
+        let stops = (0..n)
+            .map(|i| {
+                let name = if i % 2 == 0 { "First" } else { "Second" };
+                let mut stop = mixed_ink_stop(i as f32 / (n - 1) as f32, Color::cmyk(0.3, 0.0, 0.0, 1.0), (name, 1.0), [0.3, 0.0, 0.0, 0.0]);
+                stop.midpoint = 0.25;
+                stop
+            })
+            .collect();
+        let doc = shaded_with_spots(&Gradient::new(GradientKind::Linear, stops), &spots);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        let want: &[&str] = if adds { &[writer::STOP_MIXES] } else { &[writer::STOP_MIXES, writer::MIXES_PAST_LIMIT] };
+        assert_eq!(warnings, want, "{n}");
+        let back = read_back(&doc);
+        let Paint::Gradient(got) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("{n}: no gradient") };
+        let written = &got.gradient.stops;
+        assert!((n..=most).contains(&written.len()), "{n}: {} stops", written.len());
+        assert_eq!(written.len() > n, adds, "{n}: {} stops", written.len());
+        assert_eq!(written.iter().filter(|s| s.swatch.is_some()).count(), 0, "{n}");
+        if !adds {
+            assert!(written.iter().all(|s| s.midpoint == 0.25), "{n}");
+        }
+    }
+}
+
+/// When the stops for overlapping inks don't fit across all repeats, every band keeps the
+/// original stop colors and the writer warns.
+#[test]
+fn a_repeating_mixed_ink_gradient_keeps_matching_bands_at_the_stop_limit() {
+    use vectorcraft_color::{GradientGeom, GradientSpread};
+
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let shown = Color::cmyk(0.3, 0.0, 0.0, 1.0);
+    let mixed = mixed_ink_stop(0.0, shown, ("First", 1.0), [0.3, 0.0, 0.0, 0.0]);
+    let spot = GradientStop { swatch: Some("Second".into()), ..GradientStop::new(1.0, black) };
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 100, ..Gradient::new(GradientKind::Linear, vec![mixed, spot]) };
+    let geom = GradientGeom { start: craft_geom::Point::new(20.0, 50.0), end: craft_geom::Point::new(120.0, 50.0), aspect: 1.0, focal: None };
+    let mut doc = Document::new(200.0, 100.0);
+    for name in ["First", "Second"] {
+        doc.swatches.push(Swatch { name: name.into(), paint: solid(black), global: true, spot: true });
+    }
+    let fill = FillLayer::new(gradient_paint(g, Some(geom), None));
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 80.0)), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, n);
+
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    let [spread, mixes, limit] = warnings.as_slice() else { panic!("{warnings:?}") };
+    assert!(spread.starts_with("gradients that repeat or reflect are written with their stops repeated"), "{spread}");
+    assert_eq!((mixes.as_str(), limit.as_str()), (writer::STOP_MIXES, writer::MIXES_PAST_LIMIT));
+
+    let (back, _) = crate::ai_alone(&p.data).unwrap();
+    let Paint::Gradient(got) = back.layers[0].children().unwrap()[0].appearance.items[0].paint() else { panic!("no gradient") };
+    let stops = &got.gradient.stops;
+    assert_eq!(stops.len(), 200);
+    let band_colors = |band: &[GradientStop]| [color(&band[0].color), color(&band[1].color)];
+    assert_eq!(band_colors(&stops[..2]), [color(&shown), color(&black)]);
+    assert_eq!(band_colors(&stops[..2]), band_colors(&stops[stops.len() - 2..]));
+}
+
 /// `doc` with a shape over `r` filled with pattern `name`.
 fn filled_with(doc: &mut Document, name: &str, r: Rect) {
     let fill = FillLayer::new(Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY });
