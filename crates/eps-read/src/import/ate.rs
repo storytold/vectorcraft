@@ -4217,7 +4217,9 @@ mod tests {
         assert!(!graded.left_out(), "a style asks for no copy of a gradient");
         let dots = TypePaint::of(dots_at((1.0, 2.0)), 0);
         let paints = HashMap::from([("Dots".to_string(), dots.clone())]);
-        let char_sheets = vec![read(format!("/0 (Title) /6 << /53 {} >>", black("Dots")).as_bytes()).unwrap()];
+        // The first sheet is the Normal style's, whatever its name.
+        let title = format!("/0 (Title) /6 << /53 {} >>", black("Dots"));
+        let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(title.as_bytes()).unwrap()];
         let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
         let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new(), 1.0);
         assert_eq!(defs.len(), 1);

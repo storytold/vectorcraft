@@ -1292,8 +1292,13 @@ impl<'a> Reader<'a> {
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
-    /// `(name) llx lly urx ury`: taken off them.
+    /// `(name) llx lly urx ury`: taken off them. Where the definition starts with a dictionary, the
+    /// operators in it (those that paint the frame of type, say) don't have the head: it waits for the
+    /// first one after.
     pub(super) fn take_head(&mut self, mut vals: Vec<V>) -> Vec<V> {
+        if self.frames.len() > 1 {
+            return vals;
+        }
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
         let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };

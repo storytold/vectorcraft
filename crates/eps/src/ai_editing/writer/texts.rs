@@ -453,11 +453,13 @@ fn story_scale(t: &TextObject) -> f64 {
 /// The space of type `t`, whose object is moved by `xf` before it is written → the space of what it
 /// is read back as. Point type comes back at the size it is drawn at, its matrix without the scale
 /// ([`story_scale`]). Area type and type on a path come back with their frame or path where it lies,
-/// and type the text document can't hold ([`holds_type`]) as its outlines there.
+/// and type the text document can't hold ([`holds_type`]) as its outlines there, as type with a
+/// gradient is in a symbol's art ([`Writer::held_texts`]).
 pub(super) fn read_space(t: &TextObject, xf: Affine) -> Affine {
     let mut placed = t.clone();
     placed.transform(xf);
-    if matches!(t.kind, TextKind::Point) && holds_type(&placed, true) { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
+    let held = matches!(t.kind, TextKind::Point) && !graded(t) && holds_type(&placed, true);
+    if held { Affine::scale(1.0 / story_scale(&placed)) } else { placed.xf }
 }
 
 /// Is a stroke that a dynamic symbol's instance gives type `t`, whose object is moved by `xf` before

@@ -3461,6 +3461,9 @@ mod tests {
         assert!(placed::full_bytes_cached(&denied, &proxy).is_none());
         file.images.insert(denied.key.clone(), proxy);
         let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(denied)));
+        // As other contents of the parent: art read from the same bytes that found its links would stand in.
+        let bytes = Arc::new(b"nested-cached-parent, changed".to_vec());
+        d.images.get_mut(&parent.key).unwrap().bytes = bytes.clone();
         placed::prime(&parent, bytes, (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
         assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
         assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());

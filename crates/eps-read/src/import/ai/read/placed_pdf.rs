@@ -137,6 +137,11 @@ impl PlacedParts {
         self.names.contains(name)
     }
 
+    /// The tile of the pattern `name`, when it is one of those kept.
+    pub(super) fn tile(&self, name: &str) -> Option<craft_geom::Rect> {
+        self.patterns.iter().find(|p| self.names.contains(name) && p.name == name).map(|p| p.tile)
+    }
+
     /// Does `link` name an ink kept?
     pub(super) fn has_link(&self, link: &str) -> bool {
         self.links.contains(link)

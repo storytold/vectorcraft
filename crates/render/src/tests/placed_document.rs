@@ -1446,9 +1446,12 @@ fn on_screen_an_effect_shows_the_saved_preview_of_a_file_that_cannot_be_read() {
     assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "the preview shows");
     settle();
     assert_eq!(placed_document::scheduled(key), 1);
-    // Another preview takes the place of the one kept, which is let go.
-    let other = ImageBlob { proxy: Some(preview([0, 255, 0, 255])), ..blob };
-    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read_saved_preview(p, &other).is_some()));
+    // A file keeps the previews read last, of at most eight images: others take the place of this one,
+    // which is let go.
+    for _ in 0..8 {
+        let other = ImageBlob { proxy: Some(preview([0, 255, 0, 255])), ..blob.clone() };
+        d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::read_saved_preview(p, &other).is_some()));
+    }
     render(&d, true);
     settle();
     assert_eq!(placed_document::scheduled(key), 2, "it is asked for again");

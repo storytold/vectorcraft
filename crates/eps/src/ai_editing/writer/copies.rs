@@ -827,7 +827,7 @@ impl Writer<'_> {
     /// The art written since `c` was taken out, and is written again another way: none of it counts as
     /// left out yet, for objects or for anchors.
     pub(super) fn forget_left_out(&mut self, c: Charges) {
-        (self.left_out, self.left_out_anchors) = (c.left_out, c.left_out_anchors);
+        (self.left_out, self.left_out_anchors, self.on_path.cut) = (c.left_out, c.left_out_anchors, c.on_path_cut);
         self.replaced_since(c);
     }
 

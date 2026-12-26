@@ -2966,7 +2966,8 @@ fn confined_svg_output_checks_the_images_of_placed_documents_brushes() {
     let away = Folder::new("svg-placed-brush-away");
     let home = Folder::new("svg-placed-brush-home");
     let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
-    let (outside, inside) = (away.file("photo.png"), home.file("photo.png"));
+    // A name of its own: a confined caller finds a file of the same name beside the placed document.
+    let (outside, inside) = (away.file("away-photo.png"), home.file("photo.png"));
     for photo in [&outside, &inside] {
         write(photo, &png(60, 30, RED));
     }
@@ -3066,14 +3067,14 @@ fn confined_editing_copies_check_the_images_of_placed_documents() {
     // The relative path kept of the last image leads to a folder its path does not name.
     let elsewhere = "../editing-copy-private/photo.png";
     let cases = [
-        ("inside", &home, None, false),
-        ("outside", &away, None, true),
-        ("colorized", &away, None, true),
-        ("relative path inside", &home, Some("photo.png"), false),
-        ("relative path outside", &home, Some(elsewhere), true),
+        ("inside", home.file("photo.png"), None, false),
+        // Names of their own: a confined caller finds a file of the same name beside the placed document.
+        ("outside", away.file("away-photo.png"), None, true),
+        ("colorized", away.file("away-photo.png"), None, true),
+        ("relative path inside", home.file("photo.png"), Some("photo.png"), false),
+        ("relative path outside", home.file("photo.png"), Some(elsewhere), true),
     ];
-    for (case, folder, relative, outside) in cases {
-        let photo = folder.file("photo.png");
+    for (case, photo, relative, outside) in cases {
         let src = home.file("src.vectorcraft");
         let mut inner = session();
         if case == "colorized" {

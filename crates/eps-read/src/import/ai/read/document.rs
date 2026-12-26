@@ -42,9 +42,16 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     }
 }
 
-/// The drawn art `art` of `envelope` with the envelope's own properties, to take its place.
+/// The drawn art `art` of `envelope` with the envelope's own properties, to take its place. Art that
+/// is one path keeps its own fills and strokes under an appearance without any, as they are left on it
+/// when the envelope takes its style.
 pub(super) fn drawn_as(envelope: &Node, art: &Node) -> Node {
-    Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() }
+    let mut drawn = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+    if matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && envelope.appearance.items.is_empty() {
+        drawn.appearance = art.appearance.clone();
+        drawn.appearance.effects = envelope.appearance.effects.clone();
+    }
+    drawn
 }
 
 /// `base`, or the first of "base 2", "base 3"… not in `taken`, as [`Document::free_swatch_name`]

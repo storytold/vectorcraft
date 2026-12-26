@@ -3278,8 +3278,16 @@ pub fn resolve(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps
 /// [`resolve`] through the color settings `d` draws with, whatever document is in front. This thread
 /// has the settings it had before once the files are read.
 pub(crate) fn resolve_in_own_colors(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
-    let own = super::colormgmt::doc_cms(d);
-    vectorcraft_color::cms::with_active(own, || resolve(d, base, update, low_res_proxy_eps))
+    vectorcraft_color::cms::with_active(own_colors(d), || resolve(d, base, update, low_res_proxy_eps))
+}
+
+/// The color settings a document read to be one of its own draws with: those of the profiles it is
+/// assigned, else the working settings in force on this thread ([`cms::working`]).
+pub(crate) fn own_colors(d: &Document) -> Arc<Cms> {
+    match super::colormgmt::doc_profiles(d) {
+        (None, None) => cms::working(),
+        _ => super::colormgmt::doc_cms(d),
+    }
 }
 
 /// [`resolve`] in the art `d` stores.

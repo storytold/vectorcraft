@@ -2179,5 +2179,6 @@ fn a_devicen_image_stays_rgb_when_its_temporary_planes_do_not_fit() {
     let (rgb_only, separated, warnings) = run(MEMORY_LIMIT - 7 * PIXELS);
     assert!(!separated);
     assert!(matches!(&warnings[..], [w] if w.contains("mix spot inks")), "{warnings:?}");
-    assert_eq!(with_plates - rgb_only, 2 * PIXELS);
+    // Only the image with plates lists the spot ink.
+    assert_eq!(with_plates - rgb_only, 2 * PIXELS + super::graphics::spot_bytes("S"));
 }

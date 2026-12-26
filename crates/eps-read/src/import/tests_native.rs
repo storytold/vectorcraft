@@ -3004,7 +3004,11 @@ fn paragraph_styles_follow_the_scale_of_a_tiles_type() {
     let texts = tile_texts(&r.document);
     assert_eq!(texts.len(), 1, "{:?}", r.warnings);
     let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-    assert_eq!((texts[0].para.left_indent, heading.attrs == texts[0].para.style_attrs()), (16.0, true));
+    // The definition holds what the style sets, the values the paragraph has.
+    let mut own = texts[0].para.style_attrs();
+    own.retain(|field, _| heading.attrs.contains_key(field));
+    assert_eq!((texts[0].para.left_indent, &heading.attrs), (16.0, &own));
+    assert!(own.contains_key("left_indent"), "{own:?}");
 }
 
 /// The palette of a file whose layers aren't read brings no pattern whose tile holds type, as only the

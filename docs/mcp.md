@@ -3825,7 +3825,9 @@ left out with a warning, and a pattern that holds it isn't kept in a file with p
 with come in as patterns named `Placed Pattern`, `Placed Pattern 2` and so on, one for each different tile however many
 placed PDFs have it, and its spot inks stay linked to spot swatches: an ink takes the spot swatch of its name when the
 color is the same, else a new one, numbered when its name is taken, and a separated image names its plate after that
-swatch. That holds for placed PDFs on layers and in symbols. When the file opens from its page art, the brushes, graphic
+swatch. That holds for placed PDFs on layers and in symbols. An instance leaves patterns where its symbol has them, so
+one that scales or turns such a pattern, or moves it by a part of its tile, comes in as a group of the symbol's art with
+the pattern moved along. When the file opens from its page art, the brushes, graphic
 styles and pattern swatches read from the editing data don't keep the patterns and spot inks of the placed PDFs in them:
 what such a pattern paints is not drawn, and the colors of the inks are not linked. At most 1,024 spot inks of placed
 PDFs are kept, and the colors of the others are not linked, with a warning. A separated image's plate for one of the others gets a

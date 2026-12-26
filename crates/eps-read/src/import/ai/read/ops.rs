@@ -1224,7 +1224,7 @@ impl<'a> Reader<'a> {
                 let brush = |name: &str| kept_brush(&self.brush_drafts, &self.brushes_kept.kept, name);
                 let sources = (&self.brush_art, &self.brushes_kept.art);
                 let layer = self.doc.alloc_id();
-                let live = drawn_with_brushes((object, look), &ap, brush, sources, layer, &mut self.brush_checks);
+                let live = drawn_with_brushes((object, look), &ap, states, brush, sources, layer, &mut self.brush_checks);
                 let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                 let mut spent = crate::import::ai::envelope::Spent::default();
                 let plain = Appearance::default();
@@ -2584,11 +2584,13 @@ fn brushes_apart(appearance: &Appearance) -> bool {
 }
 
 /// `object` as it draws with `appearance` ([`crate::import::ai::brush::as_drawn`], which takes `brush`
-/// and `sources`), to compare with `look`, its drawn look, on the layer `layer`. `None` when `left`
+/// and `sources`), to compare with `look`, its drawn look, on the layer `layer`. The objects in a
+/// hidden look are hidden with it or by states of their own (`own` and `joined`). `None` when `left`
 /// has no path or work left for it.
 fn drawn_with_brushes<'a>(
     (object, look): (&Node, &Node),
     appearance: &Appearance,
+    (own, joined): (&HashMap<NodeId, bool>, &HashSet<NodeId>),
     brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>,
     sources: (&HashMap<String, Node>, &HashMap<String, super::super::brush::BrushArt>),
     layer: NodeId,
@@ -2604,9 +2606,13 @@ fn drawn_with_brushes<'a>(
     left.work -= room - rest;
     let mut live = live?;
     if !look.visible {
-        // The hidden objects in a brush's art are shown in the look once it is, so they are in its
-        // pieces too.
-        show_members(&mut live);
+        let mut shown = look.clone();
+        show_look_members(&mut shown, own, joined);
+        // Where the look doesn't say which of its objects have a state of their own, the hidden objects in
+        // a brush's art are shown in it once it is, so they are in its pieces too.
+        if !holds_hidden(&shown) {
+            show_members(&mut live);
+        }
     }
     // The object's mask counts only where the look has one too: a look can be written without the
     // mask the object has on its `%_` lines.
@@ -3001,6 +3007,11 @@ fn hides_members(n: &Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>
 fn holds_hidden_only(n: &Node, joined: &HashSet<NodeId>) -> bool {
     let NodeKind::Group { children, .. } = &n.kind else { return false };
     !children.is_empty() && children.iter().all(|c| !c.visible || joined.contains(&c.id))
+}
+
+/// Is there a hidden object in `n`, at any depth?
+fn holds_hidden(n: &Node) -> bool {
+    n.children().into_iter().flatten().any(|c| !c.visible || holds_hidden(c))
 }
 
 /// Is there a shown group in `n`, at any depth, that holds only hidden objects? Those in `joined`
@@ -3978,9 +3989,10 @@ fn live_outlines(object: &Node, appearance: &Appearance, whole: Knockout, drawn:
         return Some((out, art));
     }
     let mut live = with_drawn(object, drawn, 0);
-    live.appearance = appearance.clone().into();
+    live.appearance = Appearance { effects: appearance.effects.clone(), ..Appearance::default() }.into();
     let mut art = vectorcraft_effects::evaluate_container(None, &live)?;
-    // The group's own fills and strokes paint each member's outline, below or above them all.
+    // The group's own fills and strokes, left out of that art, paint each member's outline, below or
+    // above them all.
     let mut own = vec![];
     if !plain.items.is_empty() {
         art.children().into_iter().flatten().for_each(|c| leaves(c, &mut own, 1));
