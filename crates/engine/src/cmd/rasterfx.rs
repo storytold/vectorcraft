@@ -966,7 +966,11 @@ pub(crate) fn split_at(n: &Node) -> usize {
         }
         // Split every row if the shadows-only pass cannot draw the lowest row's shadow.
         NodeKind::Text(_) if effects::has_type_row_raster(n) => {
-            if vectorcraft_render::casts_alone(n, over) { over } else { 0 }
+            if vectorcraft_render::casts_alone(n, over) {
+                over
+            } else {
+                0
+            }
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => over,
         // Its fills and strokes become objects among its members.

@@ -424,6 +424,43 @@ fn an_offset_path_beside_a_shadow_on_a_fill_of_type_with_an_inline_graphic_is_le
     assert_eq!(worst(&with, &without), 0);
 }
 
+/// On type that holds an inline graphic, a Transform listed after a shadow on a fill is not drawn, so
+/// the shadow keeps its length: in the picture, in the box, in the box Use Preview Bounds gives, and
+/// in the image of a Rasterize effect.
+#[test]
+fn a_transform_after_a_shadow_on_a_fill_of_type_with_an_inline_graphic_does_not_shorten_the_shadow() {
+    let _fonts = fonts_steady();
+    let made = |fill: Vec<Effect>, own: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let black = Appearance::basic(solid(0.0, 0.0, 0.0), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 6.0, 6.0)), black);
+        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
+        let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(fill)), false);
+        n.appearance.effects = own;
+        if let NodeKind::Text(t) = &mut n.kind {
+            let style = t.runs[0].style.clone();
+            t.runs.push(TextRun::inline(InlineArt::new("Dot"), style));
+        }
+        let (l, id) = (d.layers[0].id, n.id);
+        d.insert(Some(l), 0, n).unwrap();
+        d.resolve_inline_art();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let drawn = crate::fx::drawn_bounds(&d.symbol_boxes(), d.node(id).unwrap()).unwrap();
+        let bounds = [drawn, effects::preview::bounds_of(&d, &[id], true).unwrap()];
+        (Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts), bounds)
+    };
+    let small = fx("distort.transform", json!({"scaleH": 1, "scaleV": 1}));
+    let image = |background: &str| fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+    for own in [vec![], vec![image("transparent")], vec![image("white")]] {
+        let ((with, held), (without, whole)) =
+            with_fonts_unchanged(|| (made(vec![shadow(0.0, 90.0), small.clone()], own.clone()), made(vec![shadow(0.0, 90.0)], own.clone())));
+        assert!(blue(&without) > 50, "the shadow is drawn");
+        assert!(whole.iter().all(|b| b.y1 > 150.0), "the boxes hold the shadow: {whole:?}");
+        assert_eq!(held, whole);
+        assert_eq!(worst(&with, &without), 0);
+    }
+}
+
 /// The area of a compound shape takes no effect from the fills of the type in it.
 #[test]
 fn a_compound_shape_of_type_takes_no_shadow_from_the_types_own_fill() {

@@ -397,10 +397,8 @@ fn assert_pdf_blends_with_blue_frame(d: &Document, what: &str) {
     let imported = render(&vectorcraft_pdf::import(&pdf).unwrap());
     let canvas = render(d);
     // Red multiplied over the blue frame is dark in both channels. The unblended paints are bright in one.
-    let at = (20..180)
-        .flat_map(|y| (20..180).map(move |x| (y * 200 + x) * 4))
-        .min_by_key(|&at| canvas.pixels[at].max(canvas.pixels[at + 2]))
-        .unwrap();
+    let at =
+        (20..180).flat_map(|y| (20..180).map(move |x| (y * 200 + x) * 4)).min_by_key(|&at| canvas.pixels[at].max(canvas.pixels[at + 2])).unwrap();
     let expected = &canvas.pixels[at..at + 3];
     let actual = &imported.pixels[at..at + 3];
     assert!(expected[0] < 16 && expected[2] < 128, "{what}, the effect darkens the blue frame: {expected:?}");

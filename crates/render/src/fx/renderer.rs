@@ -1644,9 +1644,7 @@ impl Renderer {
                 three_d |= art.is_some();
                 art
             })
-            .or_else(|| {
-                if ink_links { effects::reshape_type_rows_for_proof(doc, a) } else { effects::reshape(Some(doc), a, symbol.as_ref()) }
-            })
+            .or_else(|| if ink_links { effects::reshape_type_rows_for_proof(doc, a) } else { effects::reshape(Some(doc), a, symbol.as_ref()) })
         {
             Some(r) => r,
             None if container => effects::evaluate_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),

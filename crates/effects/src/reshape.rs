@@ -2473,11 +2473,8 @@ fn outline_text_art<E>(
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
     let db = vectorcraft_text::FontDb::global();
-    let layout = if matches!(paint, OutlinePaint::RowRasterProof) {
-        vectorcraft_text::layout_for_proof(db, t)
-    } else {
-        vectorcraft_text::layout(db, t)
-    };
+    let layout =
+        if matches!(paint, OutlinePaint::RowRasterProof) { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
     let (runs, all) = collect_glyph_outlines(t, db, &layout, false, &reserve)?;
     let row_raster = !matches!(paint, OutlinePaint::Standard);
     let strokes = if row_raster && (n.appearance.painted_strokes().next().is_some() || t.runs.iter().any(|r| r.style.has_stroke())) {
@@ -3966,15 +3963,29 @@ fn reshape_type_rows(doc: Option<&Document>, n: &Node, outlines: Option<&Node>, 
 /// raster effects have it drawn as its outlines: geometry effects, on type that holds inline graphics
 /// ([`has_item_geometry`]), and 3D effects that built nothing.
 fn with_painted_row_effects(n: &Node) -> Cow<'_, Node> {
-    let left_out = |e: &Effect| crate::is_geometry(&e.id) || crate::is_three_d(&e.id);
-    if !n.appearance.items.iter().any(|i| i.effects().iter().any(left_out)) {
+    if !n.appearance.items.iter().any(|i| i.effects().iter().any(left_out_of_rows)) {
         return Cow::Borrowed(n);
     }
     let mut painted = n.clone();
     for item in &mut painted.appearance.items {
-        item.effects_mut().retain(|e| !left_out(e));
+        item.effects_mut().retain(|e| !left_out_of_rows(e));
     }
     Cow::Owned(painted)
+}
+
+/// Is `e`, an effect on a fill or stroke of type, of a kind that [`with_painted_row_effects`] leaves out?
+fn left_out_of_rows(e: &Effect) -> bool {
+    crate::is_geometry(&e.id) || crate::is_three_d(&e.id)
+}
+
+/// `effects`, those of a fill or stroke of type that is drawn as its outlines only for the raster
+/// effects on its fills and strokes ([`has_type_row_raster`]), without the effects it does not draw.
+/// Its raster effects do not follow a Transform effect among those.
+pub fn painted_row_effects(effects: &[Effect]) -> Cow<'_, [Effect]> {
+    if !effects.iter().any(left_out_of_rows) {
+        return Cow::Borrowed(effects);
+    }
+    Cow::Owned(effects.iter().filter(|e| !left_out_of_rows(e)).cloned().collect())
 }
 
 std::thread_local! {

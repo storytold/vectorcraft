@@ -286,9 +286,13 @@ pub(super) fn item_effects(item: &AppearanceItem) -> &[Effect] {
 }
 
 /// The raster effects of `item`, a fill or stroke of `n`, as they are drawn: each one following its
-/// own Transform effects and `n`'s ([`effects::item_effects_in`]).
+/// own Transform effects and `n`'s ([`effects::item_effects_in`]). Those of type that is outlined only
+/// for them ([`outlined_for_rows`]) do not follow the item's own Transform effects, which such type
+/// does not draw.
 pub(super) fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<effects::RasterFx> {
-    effects::raster_effects_of(&effects::item_effects_in(&n.appearance.effects, item_effects(item), n.id.0), n.id.0)
+    let own = item_effects(item);
+    let own = if effects::has_geometry(own) && outlined_for_rows(n) { effects::painted_row_effects(own) } else { own.into() };
+    effects::raster_effects_of(&effects::item_effects_in(&n.appearance.effects, &own, n.id.0), n.id.0)
 }
 
 /// Visual bounds including geometry effects, stroke outsets and shadows/glows (symbol instances
