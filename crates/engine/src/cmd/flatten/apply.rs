@@ -413,9 +413,10 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // An image that fades out past the art under it keeps its fade with Anti-alias off too.
+        // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
+        // so does the raster effect that print makes such an image of.
         let fading_options;
-        let o = if fading && !o.anti_alias {
+        let o = if !o.anti_alias && (fading || (o.ink_images && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
             fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
             &fading_options
         } else {
@@ -1286,6 +1287,16 @@ fn clip_ancestors(d: &Document, id: NodeId) -> Vec<NodeId> {
 fn fades_by_image(n: &Node) -> bool {
     let masked = || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)));
     n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
+}
+
+/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as EPS export
+/// flattens it. Print turns those effects into images first, which fade ([`fades_by_image`]).
+fn fades_by_effect(n: &Node) -> bool {
+    let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
+    n.visible
+        && (raster(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
+            || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
 }
 
 /// Whether `n` shows an image, itself or inside.
@@ -7762,6 +7773,49 @@ mod tests {
             assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
             assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
             assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
+        }
+    }
+
+    /// EPS flattens raster effects while they are live. A feathered edge fades there with Anti-alias
+    /// off too, on an object, on its fill and in a group. A hidden Feather and a color adjustment
+    /// leave the hard edges that the setting asks for, and so does flattening for other output.
+    #[test]
+    fn a_live_raster_effect_fades_without_anti_aliasing_for_eps() {
+        let (feather, adjust) = ("stylize.feather", "adjust.brightnessContrast");
+        for (at, effect, visible, ink_images, fades) in [
+            ("object", feather, true, true, true),
+            ("fill", feather, true, true, true),
+            ("group", feather, true, true, true),
+            ("object", feather, false, true, false),
+            ("object", adjust, true, true, false),
+            ("object", feather, true, false, false),
+        ] {
+            let what = format!("{effect} on {at}, visible {visible}, print {ink_images}");
+            let mut d = Document::new(60.0, 50.0);
+            let look = |color: Color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            let square = shapes::rectangle(Rect::new(10.3, 5.0, 50.3, 45.0));
+            let mut art = Node::path(d.alloc_id(), square, look(Color::BLACK));
+            let effect = Effect { id: effect.into(), params: json!({"radius": 4}), visible };
+            if at == "fill" {
+                art.appearance.items[0].effects_mut().push(effect);
+            } else {
+                art.appearance.effects.push(effect);
+            }
+            if at == "group" {
+                art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            }
+            // A mask that shows all of the art makes an image of it, with or without the effect.
+            let page = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 50.0));
+            let mask = Node::path(d.alloc_id(), page, look(Color::rgb(1.0, 1.0, 1.0)));
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { ink_images, anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+            let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
         }
     }
 }

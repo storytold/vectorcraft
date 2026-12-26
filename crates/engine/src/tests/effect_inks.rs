@@ -273,8 +273,9 @@ fn a_shadow_prints_on_the_plate_of_its_color() {
     }
 }
 
-/// Preserve Spot Colors keeps a spot fill on its own plate, and the black stroke of the same
-/// feathered object stays on the Black plate.
+/// Preserve Spot Colors keeps a spot fill on its own plate in PDF, and the black stroke of the same
+/// feathered object stays on the Black plate. PostScript flattens the page into one image, where a
+/// spot ink can print in process colors: the stroke still prints in black alone there.
 #[test]
 fn process_inks_beside_a_spot_ink_stay_on_their_plates() {
     let (mut s, id) = square("cmyk", cmyk(BLACK.0));
@@ -288,9 +289,15 @@ fn process_inks_beside_a_spot_ink_stay_on_their_plates() {
     .unwrap();
     apply(&mut s, id, "stylize.feather", &json!({"radius": 4}));
     let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"];
-    for format in ["pdf", "postscript"] {
-        assert_inks(&plates(&mut s, format, &inks), &[false, false, false, true, true], format);
-    }
+    assert_inks(&plates(&mut s, "pdf", &inks), &[false, false, false, true, true], "pdf");
+    let [cyan, magenta, yellow, black, spot] = inks.map(|ink| plate(&mut s, "postscript", &json!({}), &inks, ink));
+    let solid: Vec<usize> = (0..black.len()).filter(|&i| black[i] == 255).collect();
+    // The stroke is a 20 pt band around a 100 pt square, less the feather at its outer edge.
+    assert!(solid.len() > 3000, "the stroke is solid black: {} pixels", solid.len());
+    let beside = [&cyan, &magenta, &yellow, &spot].map(|pixels| solid.iter().map(|&i| pixels[i]).max().unwrap());
+    assert_inks(&beside, &[false; 4], "postscript: the inks where the stroke prints");
+    let fill = magenta.iter().chain(&spot).max().unwrap();
+    assert!(*fill >= 252, "postscript: the fill prints: {fill}");
 }
 
 /// The images and the opacity mask images of `n`.

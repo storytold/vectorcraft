@@ -20799,7 +20799,8 @@ the images hold the art's process ink amounts, and a spot ink in an image prints
 image within an exported page is scattered over too many separate pixels, or the image can't be made in CMYK, it is
 made in RGB, and a warning says "transparent art is too detailed for a CMYK image…". CMYK PostScript and EPS files hold
 the colors of that image converted back to CMYK. `file.print` gives the same
-warning for the images on its sheets. EPS
+warning for the images on its sheets. With `antiAlias` off, as in `high`, raster effects such as Feather and shadows
+still fade in EPS files and print jobs. EPS
 Options' Custom… button sets every `flattener` option.
 `previewFormat` adds a TIFF preview behind a binary header (`tiffColor` (default), transparent unless
 `transparentPreview: false`, or 1-bit `tiffBw`; `none` writes plain PostScript),
