@@ -125,6 +125,12 @@ impl TypeStroke {
         if !self.round_pen {
             return EVERYWHERE;
         }
+        self.reach_on_type(ink)
+    }
+
+    /// How far the stroke of type whose ink is `ink` may reach as the document draws it: with one
+    /// width in every direction, whatever the file's pen.
+    fn reach_on_type(&self, ink: Rect) -> Rect {
         // The corner of a square cap at the end of a dash is the farthest otherwise.
         let corner = if self.join == LineJoin::Miter { self.miter_limit.max(std::f64::consts::SQRT_2) } else { std::f64::consts::SQRT_2 };
         let around = self.width / 2.0 * corner;
@@ -1847,8 +1853,8 @@ impl TextLine {
     /// ([`run_inks`](Self::run_inks)), with half the width of its stroke around it, and the strokes of
     /// its glyphs where their mitered corners reach farther ([`stroke_inks`](Self::stroke_inks)). The
     /// mitered stroke of replacement text that the glyphs don't draw counts as far as it may
-    /// [reach](TypeStroke::reach) where the pen is round. One whose ink isn't known counts as clear of
-    /// the others.
+    /// [reach](TypeStroke::reach_on_type). Where a run's ink isn't known, the strokes of its glyphs count
+    /// alone, and those of replacement text the glyphs don't draw count as clear of the others.
     fn layers_that_touch(&self, layers: &StrokeLayers, inks: &[Rect]) -> Vec<bool> {
         let mut touch = vec![false; layers.opacities.len()];
         // What the strokes of each layer before this run paint.
@@ -1866,12 +1872,13 @@ impl TextLine {
                     let around = ink.inflate(stroke.width / 2.0, stroke.width / 2.0);
                     // The stroke of text the file's glyphs don't draw isn't over those glyphs, and where
                     // its corners are isn't known here.
-                    match (undrawn, stroke.round_pen && stroke.join == LineJoin::Miter) {
-                        (true, true) => stroke.reach(ink),
-                        (true, false) => around,
+                    match (undrawn, stroke.join) {
+                        (true, LineJoin::Miter) => stroke.reach_on_type(ink),
+                        (true, _) => around,
                         (false, _) => around.union(own),
                     }
                 }
+                Some(_) if ink == EVERYWHERE && !undrawn => own,
                 _ => NOWHERE,
             }
         };
@@ -3857,25 +3864,54 @@ mod tests {
 
     /// See-through strokes on replacement text that the file's glyphs don't draw touch where their
     /// mitered corners may meet: 5 points from the ink for a stroke 1 point wide at a miter limit of 10.
+    /// A pen that the file stretches one way strokes the type with one width too.
     #[test]
     fn strokes_on_undrawn_text_touch_where_their_corners_may_meet() {
         use TextContent::{Actual, Divided};
         let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
-        let (look, stroke) = filled_and_stroke();
-        let mut line = TextLine::new(at(0.0), 1.0);
-        for (x, content) in [(0.0, Actual("a")), (10.0, Divided("b")), (20.0, Divided("c"))] {
-            assert!(line.push_content(&look, at(x), 1.0, 10.0, content), "the glyph at {x}");
+        for round_pen in [true, false] {
+            let (look, stroke) = filled_and_stroke();
+            let stroke = TypeStroke { round_pen, ..stroke };
+            let mut line = TextLine::new(at(0.0), 1.0);
+            for (x, content) in [(0.0, Actual("a")), (10.0, Divided("b")), (20.0, Divided("c"))] {
+                assert!(line.push_content(&look, at(x), 1.0, 10.0, content), "the glyph at {x}");
+            }
+            for x in [0.0, 20.0] {
+                assert!(line.stroke_actual(1, at(x), 0.5, stroke.clone(), false), "the stroke at {x}");
+            }
+            line.flush_stroke();
+            assert_eq!(line.undrawn_runs(), [true; 3]);
+            let layers = StrokeLayers { opacities: vec![0.5], runs: vec![Some(0), None, Some(0)] };
+            let ink = |x: f64| Rect::new(x, 90.0, x + 8.0, 100.0);
+            for (gap, touch) in [(9.0, true), (11.0, false)] {
+                let inks = [ink(0.0), ink(8.0), ink(8.0 + gap)];
+                assert_eq!(line.layers_that_touch(&layers, &inks), [touch], "ink {gap} points apart, round pen: {round_pen}");
+            }
         }
-        for x in [0.0, 20.0] {
-            assert!(line.stroke_actual(1, at(x), 0.5, stroke.clone(), false), "the stroke at {x}");
-        }
-        line.flush_stroke();
-        assert_eq!(line.undrawn_runs(), [true; 3]);
-        let layers = StrokeLayers { opacities: vec![0.5], runs: vec![Some(0), None, Some(0)] };
-        let ink = |x: f64| Rect::new(x, 90.0, x + 8.0, 100.0);
-        for (gap, touch) in [(9.0, true), (11.0, false)] {
-            let inks = [ink(0.0), ink(8.0), ink(8.0 + gap)];
-            assert_eq!(line.layers_that_touch(&layers, &inks), [touch], "ink {gap} points apart");
+    }
+
+    /// Where the ink of runs isn't known, such as one with another kind of space than its glyph draws,
+    /// the strokes the file paints on their glyphs still tell whether two see-through strokes touch.
+    #[test]
+    fn strokes_on_runs_without_known_ink_touch_where_the_file_paints_them() {
+        use TextContent::{Actual, Divided};
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        for (reach, touch) in [(3.5, true), (2.5, false)] {
+            let (look, stroke) = filled_and_stroke();
+            let mut line = TextLine::new(at(0.0), 1.0);
+            for (x, width, content) in [(0.0, 10.0, Actual("a")), (10.0, 6.0, Divided("b")), (16.0, 10.0, Divided("c"))] {
+                assert!(line.push_content(&look, at(x), 1.0, width, content), "the glyph at {x}");
+                line.note_span_glyph(content.text(), content.text());
+            }
+            for x in [0.0, 16.0] {
+                assert!(line.stroke_actual(1, at(x), 0.5, stroke.clone(), false), "the stroke at {x}");
+                let painted = Rect::new(x - reach, 89.5, x + 10.0 + reach, 100.5);
+                line.note_stroke(0.5, || Some(GlyphInk::new(painted, None)));
+            }
+            line.flush_stroke();
+            assert_eq!(line.undrawn_runs(), [false; 3]);
+            let layers = StrokeLayers { opacities: vec![0.5], runs: vec![Some(0), None, Some(0)] };
+            assert_eq!(line.layers_that_touch(&layers, &[EVERYWHERE; 3]), [touch], "strokes {reach} points past the glyphs");
         }
     }
 
