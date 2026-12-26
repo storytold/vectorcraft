@@ -1977,6 +1977,30 @@ fn a_tile_counts_its_deepest_use_that_is_drawn() {
     assert_eq!([level(&[0, 1, 2]), level(&[2, 1, 0])], [level(&[0]); 2]);
 }
 
+/// The tiles in a symbol's art past the drawn depth do not count, unless a less deep instance draws them.
+#[test]
+fn a_tile_counts_where_a_less_deep_instance_draws_it() {
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+    let instance_of_s = |id| instance(id, "S", craft_geom::Affine::IDENTITY);
+    // A's instance is 3 deep, and A to D each hold the next 31 objects down: S's art is at the limit,
+    // 3 + 4 × 31 + 1 = MAX_DRAWN_DEPTH.
+    let deep = instance(701, "A", craft_geom::Affine::IDENTITY);
+    let used = |objects: Vec<Node>| {
+        let mut d = doc_with(Node::group(NodeId(700), objects.into_iter().map(Arc::new).collect()));
+        for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "S")].into_iter().enumerate() {
+            let base = 1000 * (i as u64 + 1);
+            add_symbol(&mut d, name, in_groups(base, 30, instance(base + 100, next, craft_geom::Affine::IDENTITY)));
+        }
+        add_symbol(&mut d, "S", patterned(800, "Tile"));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(810))]));
+        let levels = drawn_levels(&d, true);
+        (levels.get(&(false, "S")).copied(), levels.contains_key(&(true, "Tile")))
+    };
+    assert_eq!(used(vec![deep.clone()]), (Some(MAX_DRAWN_DEPTH), false));
+    assert_eq!(used(vec![instance_of_s(2001), deep.clone()]), (Some(MAX_DRAWN_DEPTH), true));
+    assert_eq!(used(vec![deep, instance_of_s(2001)]), (Some(MAX_DRAWN_DEPTH), true));
+}
+
 /// An object at 0% opacity draws nothing, so what its pattern's tiles hold is not baked. The steps of a
 /// blend can show its keys.
 #[test]

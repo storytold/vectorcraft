@@ -1297,20 +1297,21 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             Self { level: self.level + by, ..self }
         }
 
-        /// Is the art deeper than each time it was in `seen` in as few tiles or fewer? Takes it in there
-        /// then.
+        /// Is the art deeper, or less deep, than each time it was in `seen` in as few tiles or fewer?
+        /// Takes it in there then. Less deep art can draw what the depth limit leaves out of it where it
+        /// is deeper.
         fn adds_to<K: Eq + std::hash::Hash>(self, seen: &mut HashMap<K, Vec<Self>>, key: K) -> bool {
             let places = seen.entry(key).or_default();
-            if places.iter().any(|at| at.level >= self.level && at.tiles <= self.tiles) {
-                return false;
+            let before = || places.iter().filter(|at| at.tiles <= self.tiles);
+            let adds = before().all(|at| at.level < self.level) || before().all(|at| at.level > self.level);
+            if adds {
+                places.push(self);
             }
-            places.retain(|at| at.level > self.level || at.tiles < self.tiles);
-            places.push(self);
-            true
+            adds
         }
     }
-    // What is left to look at, with where it draws. Art is looked at again only when it draws deeper
-    // than before in as few tiles.
+    // What is left to look at, with where it draws. Art is looked at again only when it draws deeper or
+    // less deep than before in as few tiles.
     type Left<'a> = Vec<(&'a Node, At, Hidden)>;
     let mut arts: HashMap<(bool, &str), &[Arc<Node>]> = HashMap::new();
     for s in &d.symbols {
