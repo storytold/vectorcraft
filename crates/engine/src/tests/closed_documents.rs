@@ -249,6 +249,37 @@ fn a_document_whose_file_changed_keeps_its_content_past_the_limit() {
     assert_eq!(left, [("2.vectorcraft", false), ("1.vectorcraft", true), ("0.vectorcraft", true)]);
 }
 
+/// An image replaced since the last save is kept with the version saved, and counts beside the one that replaced it.
+/// A file that both versions hold counts once.
+#[test]
+fn a_replaced_image_that_the_saved_version_holds_counts_toward_the_limit() {
+    const SIZE: usize = 100_000;
+    let bytes = |replaces: bool| {
+        let mut s = open(&["A"]);
+        let blob = |b: u8| vectorcraft_doc::ImageBlob::new("image/png", vec![b; SIZE]);
+        s.edit("Place", |d, _| {
+            d.images.insert("old".into(), blob(1));
+            Ok(())
+        })
+        .unwrap();
+        let st = s.doc_mut().unwrap();
+        st.saved_doc = st.doc.clone();
+        if replaces {
+            s.edit("Update", |d, _| {
+                d.images.clear();
+                d.images.insert("new".into(), blob(2));
+                Ok(())
+            })
+            .unwrap();
+        }
+        close(&mut s, "A");
+        s.closed.content_bytes()
+    };
+    let (one, two) = (bytes(false), bytes(true));
+    assert!((SIZE..2 * SIZE).contains(&one), "{one}");
+    assert!((2 * SIZE..3 * SIZE).contains(&two), "{two}");
+}
+
 /// The closed document's steps go before any of the open document's.
 #[test]
 fn closed_histories_give_way_to_open_ones() {

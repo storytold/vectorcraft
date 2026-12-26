@@ -19,8 +19,8 @@
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogResult, HostedUnsavedChangesDialog, PromptChoice, StandardPrompt, UnsavedChangesDialog, dialog_id};
 use serde_json::{Value, json};
-use vectorcraft_engine::DocState;
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_engine::{ClosingAll, DocState};
 
 use crate::closed_docs::{self, By};
 use crate::{VectorcraftApp, background, export_progress, io};
@@ -76,6 +76,9 @@ pub(crate) struct Waiting {
     docs: Vec<u64>,
     /// Close All or Quit, once every file it waits for is written.
     all: Option<Then>,
+    /// The documents as they were when a person asked for the Close All or Quit in `all`, so that those of them that a
+    /// close of their own closes first are listed for reopening with the rest.
+    began: Option<ClosingAll>,
     /// Those of them that no person asked for ([`By::Other`]).
     by_others: Vec<Subject>,
     /// What the open prompt is about.
@@ -107,7 +110,13 @@ impl Waiting {
         let all_by_person = self.all.is_some() && self.by_others.iter().all(|other| other.1.is_some());
         let waiting = self.by_others.len();
         self.by_others.retain(|other| other.1 != doc);
-        if self.by_others.len() < waiting && !all_by_person { By::Other } else { By::Person(None) }
+        if all_by_person {
+            By::Person(self.began.clone())
+        } else if self.by_others.len() < waiting {
+            By::Other
+        } else {
+            By::Person(self.began.take().filter(|_| doc.is_none()))
+        }
     }
 
     /// Does the window close without asking?
@@ -277,6 +286,16 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value>
         By::Other if !covered && !waits_already => waiting.by_others.push(subject),
         By::Other => {}
     }
+    if subject.1.is_none() && !covered {
+        if waiting.all.is_none() {
+            waiting.began = None;
+        }
+        if let By::Person(all) = by
+            && waiting.began.is_none()
+        {
+            waiting.began = Some(all.clone().unwrap_or_else(|| app.session.closing_all()));
+        }
+    }
     match subject {
         _ if covered => {}
         (_, Some(uid)) if waiting.docs.contains(&uid) => {}
@@ -381,6 +400,9 @@ fn go_on(app: &mut VectorcraftApp) -> bool {
         !comparing && !writing(app, s)
     };
     let at = app.close_waits.docs.iter().position(|uid| ready(app, (Then::Close, Some(*uid))));
+    if let Some(began) = &mut app.close_waits.began {
+        app.session.closing_all_goes_on(began);
+    }
     let r = if let Some(at) = at {
         let uid = app.close_waits.docs.remove(at);
         let by = app.close_waits.take_by(Some(uid));

@@ -29,7 +29,7 @@ pub(crate) use export::{
 pub(crate) use open::open_unasked;
 pub(crate) use open::{
     EXPORT_PRESETS, being_opened, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
-    show_opened,
+    report_opened, show_opened,
 };
 pub use open::{
     MAX_RECENT_FILES, OpensAs, ask_revert, install_module, install_plugin, new_from_template, note_recent, open_bytes, open_dialog, open_document,

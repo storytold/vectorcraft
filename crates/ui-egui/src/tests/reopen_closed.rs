@@ -215,6 +215,29 @@ fn a_file_changed_since_the_close_asks_which_version_to_open() {
     assert!(!app.session.active().unwrap().is_dirty());
 }
 
+/// Open File gives the document its old place, also when the file is now one that Save can't write back to.
+#[test]
+fn a_file_another_app_replaced_opens_in_the_closed_documents_place() {
+    let folder = TempDir::new("reopen-replaced");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.ai");
+    let other = folder.join("other.pdf");
+    run(&mut app, "document.export", json!({"path": (other.to_string_lossy()), "format": "pdf", "preserveEditing": false}));
+    new_doc(&mut app, "B");
+    app.sync_views();
+    (app.views[0].zoom, app.views[0].fitted) = (3.0, true);
+    close(&mut app, 0);
+    // A .ai file that another app wrote is a PDF without the document's own data.
+    std::fs::copy(&other, &path).unwrap();
+
+    assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
+    answer_changed(&mut app, PromptChoice::Alternate);
+    let opened = app.session.active().unwrap();
+    assert_eq!((opened.path.as_deref(), opened.links_from.as_deref()), (None, Some(path.as_str())));
+    assert_eq!((app.session.active_index(), titles(&app).len(), listed(&app).len()), (Some(0), 2, 0));
+    assert_eq!(app.views[0].zoom, 3.0);
+}
+
 #[test]
 fn a_document_whose_file_is_gone_reopens_and_says_so() {
     let folder = TempDir::new("reopen-missing");
@@ -303,6 +326,26 @@ fn a_canceled_read_leaves_the_closed_version_listed() {
     });
     io::open_path(&mut app, &path).unwrap();
     assert_eq!(listed(&app), ["a.vectorcraft"]);
+}
+
+/// A document made from the file as a template while the closed one's file is read is a new one: the closed document
+/// stays on the list for the file still being read.
+#[test]
+fn a_template_made_from_the_file_being_read_is_not_the_closed_document() {
+    let folder = TempDir::new("reopen-template");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    close(&mut app, 0);
+    change_on_disk(&path);
+    crate::opening::tests::with_threads(|| {
+        run(&mut app, LAST, json!({}));
+        answer_changed(&mut app, PromptChoice::Alternate);
+        assert_eq!(app.opening.pending.len(), 1);
+        run(&mut app, "file.newFromTemplate", json!({"path": path}));
+        assert_eq!(app.session.active().unwrap().path, None);
+        assert_eq!((titles(&app).len(), listed(&app)), (1, vec!["a.vectorcraft".to_owned()]));
+        run(&mut app, "file.cancelOpen", json!({}));
+    });
 }
 
 /// Past the memory limit an unchanged document is read from its file, into its old tab and view.

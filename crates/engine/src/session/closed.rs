@@ -6,6 +6,8 @@
 //! The kept histories share [`Session::history_budget`] with the open documents' and are trimmed
 //! before them ([`Session::trim_closed`]).
 
+use std::collections::HashMap;
+
 use super::{Arc, DocState, Document, Session, cmd};
 use crate::history::{Holds, trim_together};
 
@@ -32,7 +34,7 @@ pub struct ClosedDocument {
     /// Its file as it was when it closed, when that was the version the document had.
     file: Option<FileState>,
     /// The Close All that closed it, and its place from the front in that one's order.
-    group: Option<(u64, usize)>,
+    group: Option<(u64, i64)>,
 }
 
 /// The size and modification time of a document's file.
@@ -91,7 +93,16 @@ pub struct ClosingAll {
     id: u64,
     /// The front document first, then the one in front before it, and so on.
     order: Vec<u64>,
+    /// The place of the first document of `order`, below 0 for those opened since it began.
+    first: i64,
     tabs: Vec<u64>,
+}
+
+impl ClosingAll {
+    /// The place of document `uid` from the front, past the others when it is not one of them.
+    fn place(&self, uid: u64) -> i64 {
+        self.order.iter().zip(self.first..).find(|(u, _)| **u == uid).map_or(i64::MAX, |(_, place)| place)
+    }
 }
 
 /// The list, and whether the closes running now go on it.
@@ -158,7 +169,28 @@ impl Session {
     pub fn closing_all(&mut self) -> ClosingAll {
         self.closed.groups += 1;
         let order = self.front_order().into_iter().filter_map(|i| self.docs.get(i)).map(|d| d.uid).collect();
-        ClosingAll { id: self.closed.groups, order, tabs: self.docs.iter().map(|d| d.uid).collect() }
+        ClosingAll { id: self.closed.groups, order, first: 0, tabs: self.docs.iter().map(|d| d.uid).collect() }
+    }
+
+    /// The Close All `began` waited and goes on now: the documents opened since stand in front of the ones it began with,
+    /// and the tabs are in the order they are in now. A document closed since stays after the tab it was beside.
+    pub fn closing_all_goes_on(&self, began: &mut ClosingAll) {
+        let front = self.front_order().into_iter().filter_map(|i| self.docs.get(i)).map(|d| d.uid);
+        let opened: Vec<u64> = front.filter(|uid| !began.order.contains(uid)).collect();
+        began.first = began.first.saturating_sub_unsigned(opened.len() as u64);
+        began.order.splice(0..0, opened);
+        let mut tabs: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
+        let mut at = 0;
+        for uid in &began.tabs {
+            at = match tabs.iter().position(|u| u == uid) {
+                Some(open) => open + 1,
+                None => {
+                    tabs.insert(at, *uid);
+                    at + 1
+                }
+            };
+        }
+        began.tabs = tabs;
     }
 
     /// Run `close`, whose closes a person asked for: the documents it closes go on the list of
@@ -199,8 +231,10 @@ impl Session {
         let had_fonts = st.document_fonts.take().is_some();
         st.looked_for_document_fonts = None;
         let content = st.doc.retained_bytes(&Document::new(1.0, 1.0));
-        let images =
-            st.doc.images.values().fold(0usize, |n, i| n.saturating_add(i.bytes.len()).saturating_add(i.proxy.as_ref().map_or(0, |p| p.len())));
+        // The version last saved can hold images that were replaced since.
+        let blobs = st.doc.images.values().chain(st.saved_doc.images.values());
+        let files: HashMap<_, _> = blobs.flat_map(|i| [Some(&i.bytes), i.proxy.as_ref()]).flatten().map(|f| (Arc::as_ptr(f), f.len())).collect();
+        let images = files.values().fold(0usize, |n, len| n.saturating_add(*len));
         let bytes = content.saturating_add(st.saved_doc.retained_bytes(&st.doc)).saturating_add(images);
         let all = self.closed.all.as_ref().filter(|all| all.tabs.contains(&st.uid));
         self.closed.list(ClosedDocument {
@@ -212,7 +246,7 @@ impl Session {
             bytes,
             had_fonts,
             file: st.path.as_deref().filter(|_| !self.closed.changed.contains(&st.uid)).and_then(file_state),
-            group: all.map(|all| (all.id, all.order.iter().position(|u| *u == st.uid).unwrap_or(usize::MAX))),
+            group: all.map(|all| (all.id, all.place(st.uid))),
             state: Some(Box::new(st)),
         });
     }

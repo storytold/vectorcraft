@@ -232,13 +232,18 @@ pub(crate) fn caller_notes_recent(name: &str) -> bool {
 /// before writing over it), else the first note, and keeps the notes in that order for its hover.
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
-    follow_opened(app, r);
-    let notes = open_notes(app, r);
-    crate::dialogs::missing_links::after_open(app, r, notes);
+    report_opened(app, r);
     // Last: a closed document read again moves from the tab `r` names to its old place.
     if let Some(index) = r["index"].as_u64().and_then(|i| usize::try_from(i).ok()) {
         crate::closed_docs::opened(app, index);
     }
+}
+
+/// [`opened`] without the closed documents: one made from a template's file is not the template read again.
+pub(crate) fn report_opened(app: &mut VectorcraftApp, r: &Value) {
+    follow_opened(app, r);
+    let notes = open_notes(app, r);
+    crate::dialogs::missing_links::after_open(app, r, notes);
 }
 
 /// The views follow the document just opened (`r`), and Save compares its file with the version read.
@@ -1318,7 +1323,7 @@ fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Resu
 
 fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value, String> {
     let r = fileio::open_template(&mut app.session, name, bytes, path).map_err(|e| e.to_string())?;
-    opened(app, &r);
+    report_opened(app, &r);
     Ok(r)
 }
 

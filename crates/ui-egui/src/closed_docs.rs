@@ -268,7 +268,8 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
     if app.closed_docs.reading.is_empty() {
         return;
     }
-    let Some(path) = app.session.documents().get(index).and_then(|d| d.path.clone()) else { return };
+    // A file that Save can't write back to, such as a .ai file another app wrote, is not the document's own.
+    let Some(path) = app.session.documents().get(index).and_then(|d| d.path.clone().or_else(|| d.links_from.clone())) else { return };
     let Some(i) = app.closed_docs.reading.iter().position(|r| r.path == path) else { return };
     let Reading { uid, changed, .. } = app.closed_docs.reading.remove(i);
     let index = app.session.place_reopened(uid, index);
@@ -288,7 +289,7 @@ pub(crate) fn reads_canceled(app: &mut VectorcraftApp, paths: &[&str]) {
 /// for its closed document, so opening it later leaves that one on the list.
 pub(crate) fn forget_canceled(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // A file's import options are questions of their own.
-    if app.closed_docs.reading.is_empty() || app.asking_dialog_open() || !app.ui.text_opens.is_empty() {
+    if app.closed_docs.reading.is_empty() || app.asking_dialog_open() || !app.import_opens.is_empty() {
         return;
     }
     let mut reading = std::mem::take(&mut app.closed_docs.reading);

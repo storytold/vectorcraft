@@ -1317,6 +1317,47 @@ fn a_persons_close_all_counts_beside_a_saved_steps_close() {
     }
 }
 
+/// The document in front when a person asked for Close All is listed first, also when a saved step's close of it goes on
+/// before the Close All does.
+#[test]
+fn a_close_all_that_waits_lists_the_front_document_first() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let behind = app.session.active().unwrap().uid;
+    let front = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    assert_eq!(app.replay("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+    release(&mut app, &gate);
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [front, behind]);
+}
+
+/// A document opened while a Close All waits counts as in front of the others, and each goes back to the place its tab
+/// had when they closed.
+#[test]
+fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let first = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let opened = app.session.active().unwrap().uid;
+    app.run("document.move", json!({"from": 2, "to": 0})).unwrap();
+    assert_eq!(uids(&app), [opened, first, saving]);
+    release(&mut app, &gate);
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [opened, saving, first]);
+    for _ in 0..3 {
+        app.run("file.reopenClosed", json!({})).unwrap();
+    }
+    assert_eq!(uids(&app), [opened, first, saving]);
+}
+
 /// Cancel Save drops the save that waits, too, and the document can be saved again.
 #[test]
 fn cancel_save_drops_the_queued_save() {
