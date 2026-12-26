@@ -2564,12 +2564,8 @@ fn crop_marks_on_an_unpainted_type_frame_leave_the_exported_region_as_it_is() {
         group
     };
     let (nested, plain) = (clip_group(2, text.clone()), Node::group(NodeId(2), vec![Arc::new(text)]));
-    let clips = [
-        ("moved clip group", moved(nested.clone())),
-        ("moved plain group", moved(plain.clone())),
-        ("clip group", nested),
-        ("plain group", plain),
-    ];
+    let clips =
+        [("moved clip group", moved(nested.clone())), ("moved plain group", moved(plain.clone())), ("clip group", nested), ("plain group", plain)];
     for (what, clip) in clips {
         let canvas = bounds(&clip);
         let mut doc = Document::new(200.0, 200.0);
