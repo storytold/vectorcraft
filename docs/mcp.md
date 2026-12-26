@@ -12684,7 +12684,7 @@ outlines while the open document keeps its links. The options are described in
 that they also reach a linked file without transparency is VectorCraft's own rule.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
-removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
+removed, unless that art or the path has a geometry effect that can't be applied in full (see below). A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
 it. When that layer prints, shows or is a template where the clipping layer differs, the clipping layer or a group
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
@@ -12818,6 +12818,22 @@ or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
+When a geometry effect that shows in art the command flattens can't be applied in full, for the reasons listed under
+Expand Appearance, the command fails without changes: "Flatten Transparency: a geometry effect could not be applied in
+full". This covers a live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols,
+pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. Transparent art that
+a clipping path hides entirely counts too, since the effect could have drawn it inside the path. A clipping path in that
+art does not count when it paints nothing and everything it clips is hidden, unpainted or at 0% opacity, unless a
+knockout group or page or a fill, stroke or effect of a group around it uses its shape. Art whose fills and strokes are
+all at 0% opacity counts as unpainted, unless an effect on it can paint there, as Rasterize's white background does.
+`textToOutlines` also
+fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
+for one on a path whose strokes it outlines. When such type or such a path is hidden, the command leaves it as it is:
+the type stays type and the path keeps its strokes. The same goes for one in a group at 0% opacity, unless the group
+removes the art below it in a knockout group or page, or a group or layer around it that is not at 0% opacity has a
+fill or stroke of its own.
+A hidden clipping path still counts where it clips art that shows. An object that the command leaves as it is keeps its
+effects. Exports that flatten transparency draw the art as the canvas does.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
@@ -13274,8 +13290,9 @@ in color separations with `colorizer: "backdropContent"`, or one whose repeated 
 instance that the separations recolor. It is expanded before the transparency is flattened, so it is written without the
 distortion, and `warnings` says so. Where the Repeater is drawn, a group, layer or compound shape around it with a fill
 or stroke of its own still loses its geometry and Pathfinder effects. When no warning about a Repeater covers that, the
-reply has a warning that such effects can be missing, in `warnings`, or in `warningDetails` for
-`object.flattenTransparency`. It is given once, however many groups lost their effects. An export or a print job also
+reply has a warning that such effects can be missing, in `warnings`. `object.flattenTransparency` fails instead when a
+Repeater that shows in the art it flattens does not fit. The warning is given once, however many groups lost their
+effects. An export or a print job also
 gives it for a shown group outside the pages it writes, but not for one on a layer that a print job leaves out. A native
 file or template keeps the effects, so exporting or saving one does not give this warning, also when
 the PDF copy in the file lacks them.
@@ -14012,7 +14029,8 @@ flattens with the paint of its clipping path is one object, with the `id` of the
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
-`strokesToOutlines` changes.
+`strokesToOutlines` changes. It does not fail for a geometry effect that can't be applied in full: it reports on the art
+as the canvas draws it.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}
@@ -19447,6 +19465,12 @@ without it, and their results carry the `warning` that Flatten Transparency give
 each frame of threaded text that it rasterizes out of its thread with the text it shows, as `type.createOutlines` does (see
 Threading text from the in and out ports), and the other frames keep the text they hold. `object.rasterize`
 refuses an image larger than 64 million pixels or longer than 32,768 pixels a side, and the art stays as it was.
+When a geometry effect that shows in the art can't be applied in full, for the reasons listed under Expand Appearance,
+`object.rasterize` fails without changes: "Rasterize: a geometry effect could not be applied in full". This covers a
+live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols, pattern tiles and opacity
+masks of the art. Hidden art in a group does not count, nor does art at 0% opacity, unless its shape is still used: by a
+knockout group or page, a compound shape, a group that draws with its members' shapes, a clipping path, or the clipping
+mask that `clippingMask` asks for.
 With `ids`, `object.rasterize` rasterizes those objects instead of the selection and leaves the selection as it was,
 without the objects it replaced. An object inside another listed one is left out, as it is from a selection. An id
 listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's
@@ -26215,7 +26239,14 @@ tone (the `shape` and `style` values are those of the live effect below, Euclide
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives. If the white strokes cannot be cut apart from the objects over them, the result
 includes the warning “The white strokes were halftoned with the art: they could not be cut apart from the objects over them”.
-`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings. Object › Vector Halftone's dialog
+`warning` joins the warnings with `; `, and `warningDetails` lists them as separate strings.
+Geometry effects count when they show in the art or, with `clip`, when they shape the outline. The outline takes in
+art at 0% opacity. With clipping off, that art counts only where its shape still changes what shows, as in a knockout
+group or a clipping path. If an effect
+that counts can't be applied in full for a reason listed under Expand Appearance, the command fails without changes
+with "Vector Halftone: a geometry effect could not be applied in full". With `keepOriginal`, the art keeps its effect,
+so the command makes the dots from what the canvas draws and the result includes the warning
+"the dots were made with a geometry effect that could not be applied in full". Object › Vector Halftone's dialog
 opens with the values of its last OK that applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
 included, until the app quits; Cancel and a failed OK keep the earlier values:
 

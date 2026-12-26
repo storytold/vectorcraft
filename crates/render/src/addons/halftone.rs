@@ -140,7 +140,7 @@ impl Read {
 pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale: f64, draft: bool) -> Option<Read> {
     let placed = shown_resources(doc, &nodes);
     let doc = placed.as_deref().unwrap_or(doc);
-    let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
+    let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht, true);
     let only_strokes = art.is_empty();
     let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
     let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
@@ -148,6 +148,13 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
         samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
     }
     Some(Read { samples, outline, below, above, only_strokes, uncut })
+}
+
+/// The outline that [`read`] clips the dots of `nodes` from `doc` to for the halftone `ht`. `None`
+/// when it does not clip them.
+pub fn read_outline(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> Option<(BezPath, FillRule)> {
+    let placed = shown_resources(doc, &nodes);
+    separated(placed.as_deref().unwrap_or(doc), nodes, ht, false).1
 }
 
 /// The document whose resources `nodes` are read with, when they show a placed document. Taking the
@@ -171,7 +178,7 @@ pub(crate) enum InvertedPaper {
 pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Option<InvertedPaper> {
     let nodes = vec![object];
     let placed = shown_resources(doc, &nodes);
-    let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes, ht);
+    let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes, ht, true);
     if art.is_empty() {
         return None;
     }
@@ -182,8 +189,9 @@ pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Opt
 }
 
 /// `nodes` with their white strokes apart for the halftone `ht` ([`without_white_strokes`]), and the
-/// outline Clip to Art clips the dots to. Without one, the dots are not clipped.
-fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Option<(BezPath, FillRule)>) {
+/// outline Clip to Art clips the dots to. With `retry_unclipped`, a missing outline lets the
+/// separation run again using the rules for unclipped dots.
+fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone, retry_unclipped: bool) -> (Unstroked, Option<(BezPath, FillRule)>) {
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
     let brushes = BrushLookup::default();
     let rules = Rules {
@@ -194,7 +202,7 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Opt
         whole: &|s| draws_whole(doc, &brushes, s),
         brush_reach: &brush_reach,
     };
-    let original = ht.clip.then(|| nodes.clone());
+    let original = (ht.clip && retry_unclipped).then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
     let brush_pieces = |path: &PathData, s: &StrokeLayer, left: &mut usize| {
         s.brush.as_ref()?;
@@ -294,9 +302,10 @@ pub fn art(doc: &Document, n: &Node) -> Option<Node> {
 /// draws them while a 3D and Materials panel control is dragged.
 pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
     let ht = Halftone::of(n)?;
-    // Strict evaluation must see any outline failure in the source. Its dots may omit partial
+    // Strict evaluation must see any outline failure in the source, and one that requires whole
+    // geometry effects any effect left incomplete there. The dots of the first may omit partial
     // outlines the canvas draws, so they cannot replace the shared result.
-    if vectorcraft_effects::requires_complete_outlines() {
+    if vectorcraft_effects::requires_complete_outlines() || vectorcraft_effects::requires_whole_effects() {
         return make(doc, n, &ht, draft);
     }
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));

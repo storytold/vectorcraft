@@ -189,6 +189,41 @@ pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Docum
     !a.visible || view_item || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
 }
 
+/// Whether `n` can draw or knock out art, including paint and effects on a group itself. An Image Trace
+/// object always can: its hidden source image shows in some of its views, and so can a guide, which draws in
+/// the guide color. A path whose paint is missing or all at 0% opacity ([`effects::is_clear_path`]) counts in
+/// a knockout group (`knockout`) only. Art at 0% opacity counts there unless its knockout shape follows its
+/// opacity.
+pub(crate) fn may_draw(n: &Node, knockout: bool, left_out: &impl Fn(&Node) -> bool) -> bool {
+    let paints_nothing = || !n.is_guide() && effects::is_clear_path(n);
+    let clear = n.opacity <= 0.0 && (!knockout || n.knockout_shape);
+    if !n.visible || left_out(n) || clear || (!knockout && paints_nothing()) {
+        return false;
+    }
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        || crate::fx::has_object_fx(n)
+        || effects::has_pathfinder(n)
+        || n.is_compound_shape()
+        || n.extras().shaper.is_some()
+        || n.extras().trace.is_some()
+    {
+        return true;
+    }
+    members_may_draw(n, n.knocks_out(knockout), left_out)
+}
+
+/// Whether a group or layer's members or its clipping path's paint can draw.
+pub(crate) fn members_may_draw(n: &Node, knockout: bool, left_out: &impl Fn(&Node) -> bool) -> bool {
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+        if i == 0 && n.clips() {
+            let paint = c.clip_paint();
+            [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| may_draw(part, knockout, left_out))
+        } else {
+            may_draw(c, knockout, left_out)
+        }
+    })
+}
+
 /// Symbol editing mode on screen: is `id` the instance editing was entered from, which is not drawn
 /// (with its masks and effects), since the editing layer holds a copy of its art in its place?
 fn edited_instance(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> bool {

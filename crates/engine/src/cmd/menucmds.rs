@@ -129,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rasterize…",
             ["Object"],
             None,
-            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say) or a stroke outline was too complex to trim, joined by \"; \", warningDetails?: the same warnings as separate strings}",
+            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; art with a visible geometry effect that can't be applied in full (its result is too complex, a Transform effect can't make all its copies, or its plug-in fails, is missing or is turned off, as in Safe Mode) is an error and nothing changes; a frame of threaded text that is rasterized leaves its thread with the text it shows → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say) or a stroke outline was too complex to trim, joined by \"; \", warningDetails?: the same warnings as separate strings}",
             has_selection,
             rasterize
         ),
@@ -993,6 +993,22 @@ pub(crate) fn rasterize_art(
     inks: bool,
     fine_images: bool,
 ) -> Result<Rasterized> {
+    rasterize_art_showing(doc, nodes, None, p, cmd, inks, fine_images)
+}
+
+/// [`rasterize_art`] of `nodes`, using `shown` for the pixels when given. The image still uses `nodes`
+/// for its bounds and clipping outline. With `shown`, measuring the bounds may use incomplete effects
+/// ([`vectorcraft_render::effects::measuring_effects`]). The outline and pixels are still checked in an
+/// evaluation that requires whole effects.
+fn rasterize_art_showing(
+    doc: &vectorcraft_doc::Document,
+    nodes: Vec<Node>,
+    shown: Option<Vec<Node>>,
+    p: &Value,
+    cmd: &str,
+    inks: bool,
+    fine_images: bool,
+) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
     if !(1.0..=2400.0).contains(&ppi) {
@@ -1025,15 +1041,19 @@ pub(crate) fn rasterize_art(
     }
     let raster = RasterExportOptions { ppi, background, anti_alias, ..Default::default() };
     let pad = look.add_around;
-    let nodes: Vec<Node> = nodes
-        .into_iter()
-        .map(|mut n| {
-            n.visible = true;
-            n
-        })
-        .collect();
+    let visible = |nodes: Vec<Node>| -> Vec<Node> {
+        nodes
+            .into_iter()
+            .map(|mut n| {
+                n.visible = true;
+                n
+            })
+            .collect()
+    };
+    let nodes = visible(nodes);
     // What the art draws, its geometry effects and brushes applied.
-    let (each, draws) = vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
+    let bounds = || vectorcraft_render::effects::stroke::without_lobe_fallback(|| rasterize_bounds(doc, &nodes));
+    let (each, draws) = if shown.is_some() { vectorcraft_render::effects::measuring_effects(bounds) } else { bounds() };
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
@@ -1053,6 +1073,7 @@ pub(crate) fn rasterize_art(
         let art_in = || {
             vectorcraft_render::effects::stroke::without_lobe_fallback(|| nodes.iter().any(|n| vectorcraft_render::rasterizes_in(doc, n, clip_rect)))
         };
+        let art_in = || if shown.is_some() { vectorcraft_render::effects::measuring_effects(art_in) } else { art_in() };
         if !each.iter().any(reaches) || draws && !art_in() {
             return Err(bad(cmd, "clipBounds does not overlap the art"));
         }
@@ -1086,6 +1107,7 @@ pub(crate) fn rasterize_art(
         })
         .flatten()
         .map(|(bp, rule)| (PathData::from_bezpath(&bp), rule));
+    let nodes = shown.map_or(nodes, visible);
     let mut tmp = isolated_doc(doc, nodes);
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
@@ -1099,7 +1121,15 @@ pub(crate) fn rasterize_art(
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    // Object › Rasterize drops an image that lacks an effect ([`rasterize_whole_art`]), so it is not
+    // drawn, or not encoded, once one could not be applied.
+    let whole = || {
+        let failed = inks && vectorcraft_render::effects::whole_effects_failed();
+        if failed { Err(EngineError::Other(RASTERIZE_INCOMPLETE.into())) } else { Ok(()) }
+    };
+    whole()?;
     let img = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
+    whole()?;
     let png =
         |bytes: std::result::Result<Vec<u8>, String>| bytes.map(|b| vectorcraft_doc::ImageBlob::new("image/png", b)).map_err(EngineError::Other);
     let (blob, alpha) = match look.color_model {
@@ -1199,6 +1229,27 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
     super::pathops::with_trim_param(s, p, "object.rasterize", |s| rasterize_selection(s, p))
 }
 
+/// Why Object › Rasterize leaves its objects as they are when a geometry effect in them could not be
+/// applied in full.
+const RASTERIZE_INCOMPLETE: &str = "Rasterize: a geometry effect could not be applied in full";
+
+/// The image that replaces `nodes` ([`rasterize_art`]). Returns an error if a geometry effect needed
+/// for the pixels or clipping outline could not be applied in full. When one is found, a second drawing
+/// tells whether it counts: only of the art that shows ([`super::flatten::shown_art`]), with the
+/// clipping outline of all of `nodes`. The image is always of `nodes`, as hidden art can place what
+/// shows, such as crop marks.
+fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str) -> Result<Rasterized> {
+    use vectorcraft_render::effects;
+
+    if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false)) {
+        return image;
+    }
+    let shown = super::flatten::shown_art(doc, &nodes);
+    effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, false))
+        .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
+    rasterize_art(doc, nodes, p, cmd, true, false)
+}
+
 /// Replace the source objects with their rendered image in the document.
 fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.rasterize";
@@ -1206,7 +1257,7 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
-    let mut image = rasterize_art(&st.doc, nodes, p, C, true, false)?;
+    let mut image = rasterize_whole_art(&st.doc, nodes, p, C)?;
     let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));

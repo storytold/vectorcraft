@@ -141,7 +141,7 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
 /// A group with a fill and a Transform effect loses the effect when the distorted Repeater in it does
 /// not fit in the allowance. Flattening and Print as Bitmap then draw the Repeater, so no writer
 /// finds it, and the reply still says once that the effect can be missing. A group without a fill
-/// keeps its effect.
+/// keeps its effect. Flatten Transparency would lose the distortion from the document, so it fails.
 #[test]
 fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
     use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, with_repeater_allowance};
@@ -177,13 +177,9 @@ fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
             ("Print as Bitmap", "file.print", json!({"settings": {"advanced": {"printAsBitmap": true}}})),
             ("a flattener preset in PDF", "file.print", json!({"format": "pdf", "settings": flattener})),
             ("a flattener preset in PostScript", "file.print", json!({"format": "postscript", "settings": flattener})),
-            ("Flatten Transparency", "object.flattenTransparency", json!({"ids": [group.0]})),
         ] {
             let mut warned = || {
                 let out = s.execute(command, &params).unwrap();
-                if command == "object.flattenTransparency" {
-                    s.execute("edit.undo", &json!({})).unwrap();
-                }
                 let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
                 warnings.filter(|w| *w == GROUP_EFFECTS_LEFT_OUT || (filled && *w == REPEATER_UNDISTORTED)).count()
             };
@@ -192,6 +188,19 @@ fn flattened_art_warns_of_a_group_effect_lost_around_a_distorted_repeater() {
                 wrong.push(format!("{what}, filled {filled}: {got:?}"));
             }
         }
+        // Flatten Transparency replaces the group, so it changes nothing when the Repeater does not fit.
+        let (flatten, target) = ("object.flattenTransparency", json!({"ids": [group.0]}));
+        let before = s.doc().unwrap().doc.clone();
+        let refused = with_repeater_allowance(0, || s.execute(flatten, &target)).map_err(|e| e.to_string());
+        if refused != Err("Flatten Transparency: a geometry effect could not be applied in full".to_owned()) {
+            wrong.push(format!("Flatten Transparency past the allowance, filled {filled}: {refused:?}"));
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "filled {filled}: a refused flattening changes nothing");
+        let out = s.execute(flatten, &target).unwrap();
+        if !out["warningDetails"].is_null() {
+            wrong.push(format!("Flatten Transparency, filled {filled}: {}", out["warningDetails"]));
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
     }
     // A native file keeps the group with its effect, although its PDF copy lacks it.
     let native = with_repeater_allowance(0, || s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap());

@@ -761,6 +761,18 @@ fn strokes_in_blend_steps_from_hidden_keys_are_kept() {
     assert_eq!(kept(vec![blend]), (0, 0));
 }
 
+/// Copies that the search for white strokes has no room for do not count as an effect that could not
+/// be applied. Separation returns the original object with its effect.
+#[test]
+fn copies_past_the_search_budget_are_no_incomplete_effect() {
+    let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"copies": 3, "moveH": 30})).unwrap());
+    let doc = Document::new(200.0, 100.0);
+    let out = crate::try_whole_effects(|| without_white_strokes_bounded(&doc, vec![n.clone()], &RULES, 1)).unwrap();
+    assert!(out.uncut);
+    assert_eq!(out.art, std::slice::from_ref(&n));
+}
+
 #[test]
 fn a_geometry_effect_moves_the_kept_stroke() {
     let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);

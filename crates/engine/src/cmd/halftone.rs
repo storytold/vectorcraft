@@ -8,10 +8,12 @@
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Node, TextWrap};
-use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, read, uncut_strokes};
+use vectorcraft_doc::{Document, Node, TextWrap, cancel};
+use vectorcraft_render::addons::halftone::{Read, UNCUT_STROKES_WARNING, read, read_outline, uncut_strokes};
+use vectorcraft_render::effects;
 use vectorcraft_render::effects::addons::halftone::{
     DotShape, Halftone, INKS, Ink, MAX_SEED, MIN_DOT_DEFAULT, MIN_DOT_RANGE, SPREAD_DEFAULT, SPREAD_RANGE, Screening, ScreeningSettings, dot_nodes,
     ink_keys, style, style_ids,
@@ -28,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Vector Halftone…",
         ["Object"],
         None,
-        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: each ink's screen turns from it by that ink's own angle), mode?: \"mono\"|\"cmyk\" (mono), cyanAngle?: deg clockwise from angle (−30; CMYK), magentaAngle?: deg clockwise from angle (30; CMYK), yellowAngle?: deg clockwise from angle (−45; CMYK), blackAngle?: deg clockwise from angle (0; CMYK), cyanVisible?: bool (true; CMYK: false leaves out the cyan dots), magentaVisible?: bool (true; CMYK: false leaves out the magenta dots), yellowVisible?: bool (true; CMYK: false leaves out the yellow dots), blackVisible?: bool (true; CMYK: false leaves out the black dots; CMYK screens require at least one visible ink), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline, which holds the strokes of paths without a visible fill and of straight lines; the paper around the art then does not lighten the dots on its edge), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step; an opaque solid white stroke in Normal mode is not halftoned: it stays a stroke in the group, below or above the dots as it is in the art, and art with nothing but white strokes to draw gives those strokes with 0 dots; am closes light holes smaller than 1% of a cell → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says; the white strokes were halftoned with the art because they could not be cut apart from the objects over them), warningDetails? (the same warnings as separate strings)}",
+        "{shape?: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that become diamonds with rounded corners from 39% and meet corner to corner at 50%, then light holes, diamonds with rounded corners at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too; euclidean, elliptical and merging dots of one color that share a cell side join into one outline without that side, and separate color paths stay separate), style?: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; sets shape and angle unless they are given: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°), frequency?: lines per inch 1–300 (20), angle?: deg clockwise (45; 0: level rows of dots; CMYK: each ink's screen turns from it by that ink's own angle), mode?: \"mono\"|\"cmyk\" (mono), cyanAngle?: deg clockwise from angle (−30; CMYK), magentaAngle?: deg clockwise from angle (30; CMYK), yellowAngle?: deg clockwise from angle (−45; CMYK), blackAngle?: deg clockwise from angle (0; CMYK), cyanVisible?: bool (true; CMYK: false leaves out the cyan dots), magentaVisible?: bool (true; CMYK: false leaves out the magenta dots), yellowVisible?: bool (true; CMYK: false leaves out the yellow dots), blackVisible?: bool (true; CMYK: false leaves out the black dots; CMYK screens require at least one visible ink), color?: mono dot colour (\"#000000\"; #rrggbbaa and #rgba are refused), invert?: bool (dots for light tones), clip?: true (clip the dots to the art's outline, which holds the strokes of paths without a visible fill and of straight lines; the paper around the art then does not lighten the dots on its edge), screening?: \"am\"|\"hybrid\"|\"scattered\" (am; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions), minDot?: percent of the cell 1–20 (10; the smallest dot or hole hybrid screening draws), spread?: percent 0–100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed?: whole number 0–999999 (0; picks the positions of scattered dots), keepOriginal?: false} the selection as vector halftone dots sized by its tone, a group of one path per screen (CMYK screens multiply), as one undo step; an opaque solid white stroke in Normal mode is not halftoned: it stays a stroke in the group, below or above the dots as it is in the art, and art with nothing but white strokes to draw gives those strokes with 0 dots; am closes light holes smaller than 1% of a cell; a geometry effect that shows in the art or shapes the Clip to Art outline gives an error without changes if it can't be applied in full (its result is too complex, or its plug-in fails, is missing or is turned off); with keepOriginal it gives a warning instead → {id, dots (scattered dots that have run together count as one), warning? (an image in the art couldn't be decoded, as object.rasterize says; the white strokes were halftoned with the art because they could not be cut apart from the objects over them; with keepOriginal, the dots were made with a geometry effect that could not be applied in full), warningDetails? (the same warnings as separate strings)}",
         has_selection,
         halftone
     )]
@@ -98,6 +100,67 @@ fn own_nodes(d: &mut Document, nodes: Vec<Node>) -> Vec<Arc<Node>> {
     out
 }
 
+/// Why Object › Vector Halftone leaves its objects as they are when a geometry effect in them could
+/// not be applied in full.
+const HALFTONE_INCOMPLETE: &str = "Vector Halftone: a geometry effect could not be applied in full";
+
+/// The warning for dots beside their original (Keep Original) when a geometry effect in it could not be
+/// applied in full.
+const HALFTONE_INCOMPLETE_WARNING: &str = "the dots were made with a geometry effect that could not be applied in full";
+
+/// What [`read_art`] read.
+struct ArtRead {
+    read: Option<Read>,
+    /// Whether a geometry effect that counts could not be applied in full.
+    incomplete: bool,
+    /// [`vectorcraft_render::decode_failures`] before this read.
+    failed: u64,
+    /// [`uncut_strokes`] before this read.
+    uncut_before: u64,
+}
+
+/// `nodes` read for their dots ([`read`]), with whether a geometry effect that the dots or the outline
+/// that clips them need could not be applied in full. That is an error unless the objects stay beside
+/// the dots (`keep`). When such an effect is found and some of the art does not show, a second
+/// evaluation tells whether it counts: the art that shows ([`super::flatten::shown_art`]) is read, with
+/// the outline of all of `nodes`, as Clip to Art takes in the shapes of clear art too. The dots are
+/// always made from `nodes`.
+fn read_art(doc: &Document, nodes: &[Node], ht: &Halftone, (region, scale): (Rect, f64), keep: bool) -> Result<ArtRead> {
+    let read_all = |nodes: Vec<Node>| read(doc, nodes, ht, region, scale, false);
+    let sample = |incomplete| {
+        let failed = vectorcraft_render::decode_failures();
+        let uncut_before = uncut_strokes();
+        let read = read_all(nodes.to_vec());
+        ArtRead { read, incomplete, failed, uncut_before }
+    };
+    if let Ok(whole) = effects::try_whole_effects(|| sample(false)) {
+        return Ok(whole);
+    }
+    // An evaluation that was canceled is not an effect that failed.
+    cancel::check()?;
+    let shown = super::flatten::shown_art(doc, nodes);
+    // When all of the art shows, the read above already found an effect that counts.
+    let incomplete = shown == nodes
+        || effects::noting_incomplete_effects(|| {
+            // An outline without an area counts too. The whole effect could give it an area that
+            // clips the dots.
+            if ht.clip {
+                let _ = read_outline(doc, nodes.to_vec(), ht);
+            }
+            if !effects::whole_effects_failed() {
+                let _ = read_all(shown);
+            }
+        })
+        .1;
+    cancel::check()?;
+    if incomplete && !keep {
+        return Err(EngineError::Other(HALFTONE_INCOMPLETE.into()));
+    }
+    // Whole-effect evaluation can stop at a failed effect and omit later effects on the same art.
+    // Sample again with the canvas's fallback so the dots include those later effects.
+    Ok(sample(incomplete))
+}
+
 fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.vectorHalftone";
     let styled = match p.get("style") {
@@ -152,9 +215,8 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
             n
         })
         .collect();
-    let failed = vectorcraft_render::decode_failures();
-    let uncut_before = uncut_strokes();
-    let read = read(&st.doc, nodes, &ht, region, scale, false);
+    let ArtRead { read, incomplete, failed, uncut_before } = read_art(&st.doc, &nodes, &ht, (region, scale), keep)?;
+    cancel::check()?;
     let decode_warning = super::rasterfx::undecoded_warning(failed);
     let read = read.ok_or_else(|| EngineError::Other("the art could not be sampled".into()))?;
     let stroke_warning = read.uncut.then_some(UNCUT_STROKES_WARNING).or(super::rasterfx::uncut_strokes_warning(uncut_before));
@@ -204,7 +266,8 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(gid)
     })?;
     let mut out = json!({ "id": id.0, "dots": dots });
-    let warnings: Vec<_> = [decode_warning, stroke_warning].into_iter().flatten().collect();
+    let effect_warning = incomplete.then_some(HALFTONE_INCOMPLETE_WARNING);
+    let warnings: Vec<_> = [decode_warning, stroke_warning, effect_warning].into_iter().flatten().collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);

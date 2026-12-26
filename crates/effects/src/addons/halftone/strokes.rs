@@ -599,16 +599,11 @@ impl Walk<'_> {
     }
 
     /// `n` as the art it draws, when that takes evaluating.
+    /// When there is no evaluated art, separation leaves `n` as it is and sampling checks its effects.
     fn evaluated(&mut self, n: &Node) -> Option<Node> {
-        let doc = self.doc;
-        // This reserves copies and live art before they are made, and takes the nodes from the budget.
-        let made = with_placement_work(&mut self.evaluated_left, || {
-            let art = drawn_art(doc, n);
-            let nodes = art.as_ref().map_or(0, Node::count_with_masks);
-            (art, nodes)
-        });
+        let made = drawn_art_within(self.doc, n, &mut self.evaluated_left);
         self.uncut |= made.is_none();
-        made.and_then(|(art, _)| art)
+        made.flatten()
     }
 
     /// [`Self::node`] for a group or layer [`is_plain_container`] takes.
@@ -1087,6 +1082,26 @@ pub(super) fn drawn_art(doc: &Document, n: &Node) -> Option<Node> {
         _ if is_live(n) => Some(crate::expand_live_deep(of, n)).filter(|m| !is_live(m)),
         _ => None,
     }
+}
+
+/// [`drawn_art`], with its copies and live art reserved before they are made and its nodes taken from
+/// the `left` that evaluations share. `None` means the work exceeds that budget. `Some(None)` means
+/// the evaluation produced no art, and `Some(Some(art))` returns the art it produced. An incomplete
+/// effect is reported to a whole-effect evaluation ([`crate::try_whole_effects`]) only when art is
+/// returned.
+pub(super) fn drawn_art_within(doc: &Document, n: &Node, left: &mut usize) -> Option<Option<Node>> {
+    let (made, incomplete) = crate::geometry::trial_effects(|| {
+        with_placement_work(left, || {
+            let art = drawn_art(doc, n);
+            let nodes = art.as_ref().map_or(0, Node::count_with_masks);
+            (art, nodes)
+        })
+    });
+    let (art, _) = made?;
+    if incomplete && art.is_some() {
+        crate::note_incomplete_effect();
+    }
+    Some(art)
 }
 
 /// `n`, a group [`clipped`] made, without the `count` clip groups [`Walk::keep`] put directly
