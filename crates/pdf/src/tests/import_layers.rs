@@ -1460,8 +1460,8 @@ fn a_layer_tagged_first_in_a_larger_clip_of_an_ai_file_takes_the_group_round_it(
     assert_eq!(clip_groups(layer("Shapes")), [((60.0, 100.0), 1)]);
 }
 
-/// Art outside the layers in a clip that a hidden layer is tagged in first stays visible, when the
-/// file is read with that layer off: directly in the clip, and in a larger clip inside it.
+/// Art outside the layers in a clip that a hidden layer is tagged in first stays visible: directly
+/// in the clip, and in a larger clip inside it.
 #[test]
 fn art_clipped_after_a_layer_left_off_in_an_ai_file_stays_visible() {
     let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
