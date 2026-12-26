@@ -83,7 +83,7 @@ struct Shared {
     paint: Paint,
     /// Whether it is placed relative to the unit box ([`vectorcraft_doc::SeriesPaint::fill_unit_box`]).
     unit_box: bool,
-    /// Whether rounding the marks' numbers in a file can give a circle's vector another direction.
+    /// Whether rounding the marks' numbers in a file can give a radial gradient's vector another direction.
     uncertain: bool,
 }
 
@@ -140,28 +140,11 @@ impl SeriesInks {
             if on_page || kept_on_page {
                 return on_page != kept_on_page;
             }
-            let unit_box = GraphicStyle::UNIT_BOX;
-            let resolve = |g: &GradientPaint, on| {
-                let Some(mut geom) = g.geom else { return g.resolve(on) };
-                geom.rebase(unit_box, on);
-                geom
-            };
-            // A circle's radius follows a much longer box by a part of its vector that hardly shows on these.
-            if let (GradientKind::Radial, Some(a), Some(b)) = (g.gradient.kind, &g.geom, &kept.geom)
-                && circle(a)
-                && circle(b)
-            {
-                let (u, v) = (a.end - a.start, b.end - b.start);
-                if (u.x.abs() - v.x.abs()).abs().max((u.y.abs() - v.y.abs()).abs()) > MIN_SAME_PLACE {
-                    return true;
-                }
+            if let (Some(a), Some(b)) = (&g.geom, &kept.geom) {
+                return !follow_alike(g.gradient.kind, a, b);
             }
-            let boxes = [unit_box, Rect::new(0.0, 0.0, 2.0, 1.0), Rect::new(0.0, 0.0, 1.0, 2.0)];
-            boxes.into_iter().any(|on| {
-                // Scale the unit-box rounding allowance with the test box.
-                let within = MIN_SAME_PLACE * on.width().max(on.height());
-                !near(g.gradient.kind, &resolve(g, on), &resolve(kept, on), within)
-            })
+            let resolve = |g: &GradientPaint, on| g.geom.map_or_else(|| g.resolve(on), |geom| from_unit_box(geom, on));
+            !alike_on_boxes(g.gradient.kind, |on| resolve(g, on), |on| resolve(kept, on))
         };
         changes(slot.fill.as_ref(), slot.fill_unit_box, &self.fill) || changes(slot.stroke.as_ref(), slot.stroke_unit_box, &self.stroke)
     }
@@ -267,23 +250,52 @@ fn as_read(kind: GradientKind, g: GradientGeom) -> GradientGeom {
     if kind == GradientKind::Radial && g.aspect > 1.0 { on_other_axis(g) } else { g }
 }
 
+/// Placement `geom`, kept relative to the unit box, on box `on`.
+fn from_unit_box(mut geom: GradientGeom, on: Rect) -> GradientGeom {
+    geom.rebase(GraphicStyle::UNIT_BOX, on);
+    geom
+}
+
+/// Whether two placements of a gradient of `kind`, each given for a box, are the same on the unit box and on boxes twice as
+/// wide and twice as high.
+fn alike_on_boxes(kind: GradientKind, a: impl Fn(Rect) -> GradientGeom, b: impl Fn(Rect) -> GradientGeom) -> bool {
+    [GraphicStyle::UNIT_BOX, Rect::new(0.0, 0.0, 2.0, 1.0), Rect::new(0.0, 0.0, 1.0, 2.0)].into_iter().all(|on| {
+        // Scale the unit-box rounding allowance with the test box.
+        let within = MIN_SAME_PLACE * on.width().max(on.height());
+        near(kind, &as_read(kind, a(on)), &as_read(kind, b(on)), within)
+    })
+}
+
+/// Whether placements `a` and `b` of a gradient of `kind`, both relative to the unit box, follow the boxes of marks alike.
+fn follow_alike(kind: GradientKind, a: &GradientGeom, b: &GradientGeom) -> bool {
+    // The radius follows a much longer box by a part of the vector that hardly shows on the boxes compared.
+    if kind == GradientKind::Radial {
+        let (u, v) = (a.end - a.start, b.end - b.start);
+        if (u.x.abs() - v.x.abs()).abs().max((u.y.abs() - v.y.abs()).abs()) > MIN_SAME_PLACE {
+            return false;
+        }
+    }
+    alike_on_boxes(kind, |on| from_unit_box(*a, on), |on| from_unit_box(*b, on))
+}
+
 /// How the place on one mark's box is taken to the others.
 #[derive(Clone, Copy, PartialEq)]
 enum Reuse {
     /// Fitted to each box, or in one place on the page.
     Same,
-    /// In one place relative to each box, for a circle's vector whose direction is `uncertain` ([`Shared::uncertain`]) or not.
+    /// In one place relative to each box, for a vector whose direction is `uncertain` ([`Shared::uncertain`]) or not.
     OnBoxes { uncertain: bool },
-    /// In one place relative to each box, with a circle's radii alike within this multiple of the allowance for the
-    /// rounding of a file's numbers.
-    OnBoxesExactly(f64),
+    /// In one place relative to each box, with a circle's radii alike within the allowance for the rounding of a file's
+    /// numbers.
+    OnBoxesExactly,
 }
 
 /// The placements that draw a gradient of `kind` on box `on` as `geom` ([`as_read`]) does, and that can follow the box of
 /// each mark in `drawn` differently, in the order they are tried. The radius of a radial one follows a box along its
-/// vector. The vector of an ellipse is on one of its axes. A circle's can point anywhere: it is taken to the right or
-/// down when that gives the radii of all marks exactly, else in the direction that gives the radius on another mark
-/// ([`circle_direction`]).
+/// vector. The vector of an ellipse is on one of its axes, which rounding turns the more the closer the ellipse is to a
+/// circle, so the axes are also taken in the direction that gives the radius on another mark ([`vector_direction`]). A
+/// circle's vector can point anywhere: it is taken to the right or down when that gives the radii of all marks exactly,
+/// else in the direction that gives the radius on another mark.
 fn box_placements(
     kind: GradientKind,
     geom: GradientGeom,
@@ -296,24 +308,48 @@ fn box_placements(
         return vec![(geom, on_boxes(false))];
     }
     let radius = geom.length();
+    let direction = vector_direction(radius, on, drawn, file_unit);
     // The two axes of a circle differ by the rounding of the numbers written for them.
-    if (1.0 - geom.aspect).abs() * radius > 2.0 * PRINTED_STEP * file_unit {
-        return vec![(geom, on_boxes(false)), (on_other_axis(geom), on_boxes(false))];
+    let radii_apart = (1.0 - geom.aspect).abs() * radius;
+    if radii_apart > 2.0 * PRINTED_STEP * file_unit {
+        let axes = [geom, on_other_axis(geom)];
+        // How far, in radians, rounding a matrix whose numbers are each off by half a step turns the axes.
+        let turn = PRINTED_STEP * file_unit / radii_apart;
+        let mut placements: Vec<_> = axes.into_iter().map(|g| (g, on_boxes(turn > SAME_RAMP_PLACE))).collect();
+        if let Some((d, change)) = direction {
+            let turned = turned_axes(axes, d).into_iter().map(|g| (g, on_boxes(change > SAME_RAMP_PLACE)));
+            // The more exact of the two directions is tried first.
+            let first = if change < turn { 0 } else { placements.len() };
+            placements.splice(first..first, turned);
+        }
+        return placements;
     }
     let (right, down) = ((1.0, 0.0), (0.0, 1.0));
-    let mut directions = vec![(right, Reuse::OnBoxesExactly(1.0)), (down, Reuse::OnBoxesExactly(1.0))];
-    directions.extend(circle_direction(radius, on, drawn, file_unit).map(|(d, uncertain)| (d, on_boxes(uncertain))));
+    let mut directions = vec![(right, Reuse::OnBoxesExactly), (down, Reuse::OnBoxesExactly)];
+    directions.extend(direction.map(|(d, change)| (d, on_boxes(change > SAME_RAMP_PLACE))));
     directions.extend([(right, on_boxes(true)), (down, on_boxes(true))]);
     let along = |d| GradientGeom { end: geom.start + kurbo::Vec2::from(d) * radius, aspect: 1.0, ..geom };
     directions.into_iter().map(|(d, reuse)| (along(d), reuse)).collect()
 }
 
-/// The direction of the vector of a circle of `radius` on box `on`, whose circle on each other box of `drawn` has the
-/// radius that the vector has there. It is worked out from the mark that rounded numbers give it best for: a radius
-/// `long` times as long on a box `wide` times as wide and `high` times as high gives `long² = high² + x² (wide² - high²)`
-/// for the direction (x, y). It comes with whether the rounding of a file's numbers can change it by more than
-/// [`SAME_RAMP_PLACE`] of the radius. `None` when every box has the proportions of `on`.
-fn circle_direction(radius: f64, on: Rect, drawn: &[(&GradientPaint, GradientGeom, Rect)], file_unit: f64) -> Option<((f64, f64), bool)> {
+/// The two placements of one ellipse in `axes`, whose vectors are on its longer and its shorter axis, each with its vector
+/// turned to the direction (x, y) or its mirror image, whichever is closer to it. The one that turns less comes first.
+fn turned_axes(axes: [GradientGeom; 2], (x, y): (f64, f64)) -> [GradientGeom; 2] {
+    let turned = |g: GradientGeom| {
+        let u = g.end - g.start;
+        let d = kurbo::Vec2::new(x.copysign(u.x), y.copysign(u.y));
+        (d.dot(u) / u.hypot(), GradientGeom { end: g.start + d * u.hypot(), ..g })
+    };
+    let [(on_longer, longer), (on_shorter, shorter)] = axes.map(turned);
+    if on_shorter > on_longer { [shorter, longer] } else { [longer, shorter] }
+}
+
+/// The direction (x, y), neither negative, of the vector of a radial gradient whose ellipse has the longer radius `radius`
+/// on box `on` and, on each other box of `drawn`, the one that the vector gives it there. It is worked out from the mark
+/// that rounded numbers give it best for: a radius `long` times as long on a box `wide` times as wide and `high` times as
+/// high gives `long² = high² + x² (wide² - high²)`. It comes with how far the rounding of a file's numbers can change x or
+/// y. `None` when every box has the proportions of `on`.
+fn vector_direction(radius: f64, on: Rect, drawn: &[(&GradientPaint, GradientGeom, Rect)], file_unit: f64) -> Option<((f64, f64), f64)> {
     let (exact, x2) = drawn
         .iter()
         .filter_map(|(_, own, b)| {
@@ -325,8 +361,8 @@ fn circle_direction(radius: f64, on: Rect, drawn: &[(&GradientPaint, GradientGeo
         })
         .max_by(|(a, _), (b, _)| a.total_cmp(b))?;
     let error = 2.0 * MIN_SAME_PLACE * file_unit / (radius * exact);
-    let changes = |part: f64| (part + error).sqrt() - part.sqrt() > SAME_RAMP_PLACE;
-    Some(((x2.sqrt(), (1.0 - x2).sqrt()), changes(x2) || changes(1.0 - x2)))
+    let change = |part: f64| (part + error).sqrt() - part.sqrt();
+    Some(((x2.sqrt(), (1.0 - x2).sqrt()), change(x2).max(change(1.0 - x2))))
 }
 
 /// The one gradient that the fills (`fill`) or the strokes of the paths among `marks` painted with gradients have, as the
@@ -346,13 +382,18 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
     let kind = g.gradient.kind;
     let same = |o: &GradientPaint| o.gradient == g.gradient && o.swatch == g.swatch && o.freeform == g.freeform && o.contour == g.contour;
     gradients.iter().all(|(o, _)| same(o)).then_some(())?;
-    let all_at = |place: &dyn Fn(&Rect) -> GradientGeom, reuse: Reuse| {
+    // With `rounded`, whether the marks can be at the place once their numbers are rounded. The place on another box can
+    // be the most exact one then, so two marks can differ by twice the allowance.
+    let all_at = |place: &dyn Fn(&Rect) -> GradientGeom, reuse: Reuse, rounded: bool| {
         drawn.iter().all(|(_, own, b)| {
             let placed = place(b);
             // Reusing the reference placement scales its rounding error along each side of the box with that side.
             let floor = |scale: f64| MIN_SAME_PLACE * file_unit * scale.max(1.0);
             let ramp = own.length().min(placed.length()) * SAME_RAMP_PLACE;
-            let allowance = |scale: f64| EDGE.max(long(b) * SAME_PLACE).min(ramp).max(floor(scale));
+            let allowance = |scale: f64| {
+                let within = EDGE.max(long(b) * SAME_PLACE).min(ramp).max(floor(scale));
+                if rounded { 2.0 * within + floor(scale) } else { within }
+            };
             let on_boxes = reuse != Reuse::Same;
             let (wide, high) = if on_boxes { (b.width() / on.width(), b.height() / on.height()) } else { (1.0, 1.0) };
             let point = (allowance(wide), allowance(high));
@@ -361,7 +402,11 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
             } else if circle(&placed) {
                 // A circle's radius scales it as the radius itself, however the direction of its vector was found.
                 let scale = if on_boxes { placed.length() / geom.length() } else { 1.0 };
-                let radius = if let Reuse::OnBoxesExactly(times) = reuse { floor(scale) * times } else { allowance(scale) };
+                let radius = match (reuse, rounded) {
+                    (Reuse::OnBoxesExactly, false) => floor(scale),
+                    (Reuse::OnBoxesExactly, true) => 2.0 * floor(scale),
+                    _ => allowance(scale),
+                };
                 (radius, radius)
             } else if placed.aspect > 1.0 {
                 // The longer axis is worked out from the shorter one, a quarter turn from it.
@@ -381,30 +426,51 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
     // An angle read from a file's rounded numbers is taken to a hundredth of a degree when that fits too.
     let rounded = (turned * 100.0).round() / 100.0;
     for angle in [rounded, turned] {
-        if all_at(&|b| GradientGeom::fit(kind, *b, angle), Reuse::Same) {
+        if all_at(&|b| GradientGeom::fit(kind, *b, angle), Reuse::Same, false) {
             return shared(None, angle, false, false);
         }
     }
-    // Whether a direction that doesn't fit these marks can fit them once their numbers are rounded.
-    let mut near_miss = false;
-    let unit_box = GraphicStyle::UNIT_BOX;
+    // The placements that don't fit these marks and can fit them once their numbers are rounded.
+    let mut near_misses: Vec<GradientGeom> = vec![];
     for (mut unit, reuse) in box_placements(kind, geom, on, &drawn, file_unit) {
-        unit.rebase(on, unit_box);
-        let on_box = |b: &Rect| {
-            let mut own = unit;
-            own.rebase(unit_box, *b);
-            own
-        };
-        if all_at(&on_box, reuse) {
-            return shared(Some(unit), g.angle, true, near_miss || reuse == Reuse::OnBoxes { uncertain: true });
+        unit.rebase(on, GraphicStyle::UNIT_BOX);
+        let on_box = |b: &Rect| from_unit_box(unit, *b);
+        if all_at(&on_box, reuse, false) {
+            let uncertain = reuse == Reuse::OnBoxes { uncertain: true } || near_misses.iter().any(|m| !follow_alike(kind, m, &unit));
+            return shared(Some(unit), g.angle, true, uncertain);
         }
-        near_miss |= matches!(reuse, Reuse::OnBoxesExactly(_)) && all_at(&on_box, Reuse::OnBoxesExactly(2.0));
+        if all_at(&on_box, reuse, true) {
+            near_misses.push(unit);
+        }
     }
-    if all_at(&|_| geom, Reuse::Same) { shared(Some(geom), g.angle, false, false) } else { None }
+    if all_at(&|_| geom, Reuse::Same, false) { shared(Some(geom), g.angle, false, false) } else { None }
+}
+
+/// Give the gradients on `mark`, a path of a series whose paint is `slot`, the place that the graph gives them when it
+/// draws the mark again. The marks read from a file have the file's rounded numbers, and `slot` a place worked out from
+/// them.
+pub(crate) fn place_as_kept(mark: &mut Node, slot: &SeriesPaint) {
+    let Some(bounds) = mark.geometric_bounds() else { return };
+    for item in &mut mark.appearance.items {
+        let (kept, unit_box, on) = match &*item {
+            AppearanceItem::Fill(_) => (&slot.fill, slot.fill_unit_box, bounds),
+            AppearanceItem::Stroke(s) => (&slot.stroke, slot.stroke_unit_box, s.paint_bounds(bounds)),
+        };
+        let Some(Paint::Gradient(kept)) = kept else { continue };
+        if let Paint::Gradient(g) = item.paint_mut()
+            && g.gradient == kept.gradient
+        {
+            g.clone_from(kept);
+            if unit_box {
+                g.rebase(GraphicStyle::UNIT_BOX, on);
+            }
+        }
+    }
 }
 
 /// Whether `a` and `b` place a gradient of `kind` alike, with a point tolerance of `within`. Linear ramps must point in
-/// the same direction. Radial ellipses can point either way along their axis, and circles compare by radius.
+/// the same direction. Radial ellipses can point either way along their axis, whose direction counts the less the closer
+/// they are to circles, and circles compare by radius.
 fn near(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, within: f64) -> bool {
     near_within(kind, a, b, (within, within), (within, within))
 }
@@ -419,9 +485,16 @@ fn near_within(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, point: (f
     // Two circles, or ellipses that differ from one by no more than the tolerance, are alike whatever way they point.
     let radii = [a.length(), a.length() * a.aspect, b.length(), b.length() * b.aspect];
     let (least, most) = radii.iter().fold((f64::INFINITY, 0.0_f64), |(least, most), r| (least.min(*r), most.max(*r)));
-    let circles = kind == GradientKind::Radial && most - least <= end.0.min(end.1);
+    let within = end.0.min(end.1);
+    let circles = kind == GradientKind::Radial && most - least <= within;
+    // Turning an ellipse moves its edge by no more than the turn times the difference of its radii.
+    let same_ellipse = || {
+        let [a_along, a_across, b_along, b_across] = radii;
+        let turn = (a.end - a.start).cross(b.end - b.start).abs() / (a_along * b_along);
+        (a_along - b_along).abs() <= within && (a_across - b_across).abs() <= within && turn * (b_along - b_across).abs() <= within
+    };
     let ends = circles || {
-        let same_end = at(a.end, b.end, end) || (kind == GradientKind::Radial && at(a.end, b.start - (b.end - b.start), end));
+        let same_end = at(a.end, b.end, end) || (kind == GradientKind::Radial && (at(a.end, b.start - (b.end - b.start), end) || same_ellipse()));
         same_end && (a.aspect - b.aspect).abs() <= SAME_ASPECT
     };
     at(a.start, b.start, point) && ends && at(a.focal.unwrap_or(a.start), b.focal.unwrap_or(b.start), point)
@@ -800,6 +873,101 @@ mod tests {
             let marks = [mark(1, 0.0, 10.0), mark(2, 20.0, height)];
             let slot = SeriesPaint { fill: Some(paint(unit)), fill_unit_box: true, ..SeriesPaint::default() };
             assert_eq!(SeriesInks::of(marks.iter(), 1.0).anchoring_changes(&slot), changes, "height: {height}");
+        }
+    }
+
+    /// Columns `width` wide and `heights` high, 60 apart with their lower sides at 400, each filled with the radial gradient
+    /// at `unit` relative to its box. With `read`, the boxes and ellipses are those that a file's rounded numbers give.
+    fn radial_columns(unit: GradientGeom, width: f64, heights: &[f64], read: bool) -> Vec<Node> {
+        let rounded = crate::ps::written;
+        let column = |(i, height): (usize, &f64)| {
+            let x = 60.0 * i as f64;
+            let mut on = Rect::new(x, 400.0 - height, x + width, 400.0);
+            let mut geom = from_unit_box(unit, on);
+            if read {
+                on = Rect::new(rounded(on.x0), rounded(on.y0), rounded(on.x1), rounded(on.y1));
+                // The matrix that takes the unit circle onto the ellipse, and the longer axis of what it gives.
+                let u = geom.end - geom.start;
+                let along = kurbo::Vec2::new(rounded(u.x), rounded(u.y));
+                let across = kurbo::Vec2::new(rounded(-u.y * geom.aspect), rounded(u.x * geom.aspect));
+                let (xx, yy, xy) = (along.x.powi(2) + across.x.powi(2), along.y.powi(2) + across.y.powi(2), along.x * along.y + across.x * across.y);
+                let (mean, spread) = (0.5 * (xx + yy), (0.25 * (xx - yy).powi(2) + xy * xy).sqrt());
+                let (longer, shorter) = ((mean + spread).sqrt(), (mean - spread).sqrt());
+                let start = Point::new(rounded(geom.start.x), rounded(geom.start.y));
+                let end = start + kurbo::Vec2::from_angle(0.5 * (2.0 * xy).atan2(xx - yy)) * longer;
+                geom = GradientGeom { start, end, aspect: shorter / longer, focal: None };
+            }
+            let fill = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..gradient(GradientKind::Radial) }));
+            Node::path(NodeId(i as u64 + 1), shapes::rectangle(on), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        heights.iter().enumerate().map(column).collect()
+    }
+
+    /// The radial gradient at `unit` relative to the unit box, as a series keeps it on its fills.
+    fn radial_slot(unit: GradientGeom) -> SeriesPaint {
+        let fill = Paint::Gradient(Box::new(GradientPaint { geom: Some(unit), ..gradient(GradientKind::Radial) }));
+        SeriesPaint { fill: Some(fill), fill_unit_box: true, ..SeriesPaint::default() }
+    }
+
+    /// A slanted ellipse that is nearly a circle is found from the rounded numbers of a file, which turn its axes, with the
+    /// vector it was drawn with, and without a warning.
+    #[test]
+    fn a_slanted_ellipse_nearly_a_circle_is_found_after_rounding() {
+        for aspect in [0.99, 0.998, 0.999, 0.9995, 1.0005, 1.001, 1.01] {
+            let unit = GradientGeom { aspect, ..at((0.5, 0.5), (0.8, 0.7)) };
+            for read in [false, true] {
+                let marks = radial_columns(unit, 28.35, &[141.7323, 96.3, 51.7], read);
+                let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("aspect: {aspect}, read: {read}") };
+                assert!(follow_alike(GradientKind::Radial, &unit, &kept), "aspect: {aspect}, read: {read}: {kept:?}");
+                assert!(!SeriesInks::of(marks.iter(), 1.0).anchoring_changes(&radial_slot(unit)), "aspect: {aspect}, read: {read}");
+            }
+        }
+    }
+
+    /// An ellipse that follows the heights of two columns by its shorter axis warns when the heights are so alike that the
+    /// longer axis fits the columns too once their numbers are rounded.
+    #[test]
+    fn an_ellipse_vector_that_rounding_can_turn_warns() {
+        let unit = GradientGeom { aspect: 2.644, ..at((0.5, 0.5), (0.5, 1.0549)) };
+        for (height, changes) in [(105.0717, true), (140.0, false)] {
+            let marks = radial_columns(unit, 81.563, &[105.0645, height], false);
+            let inks = SeriesInks::of(marks.iter(), 1.0);
+            assert!(inks.fill_unit_box(), "height: {height}");
+            assert_eq!(inks.anchoring_changes(&radial_slot(unit)), changes, "height: {height}");
+        }
+    }
+
+    /// A small turn of the vector of an ellipse that is nearly a circle hardly shows on the marks, but changes the radius on
+    /// a much higher one, so a series that keeps the turned vector warns.
+    #[test]
+    fn a_small_turn_of_a_nearly_circular_ellipse_warns() {
+        let across = GradientGeom { aspect: 0.998, ..at((0.5, 0.5), (0.9, 0.5)) };
+        let turned = GradientGeom { aspect: 0.998, ..at((0.5, 0.5), (0.9, 0.508)) };
+        let marks = radial_columns(across, 100.0, &[100.0, 60.0], false);
+        let inks = SeriesInks::of(marks.iter(), 1.0);
+        for (unit, changes) in [(across, false), (turned, true)] {
+            assert_eq!(inks.anchoring_changes(&radial_slot(unit)), changes, "{unit:?}");
+        }
+    }
+
+    /// The marks read from a file show exactly the gradient that the series keeps on each of their boxes, or fitted to
+    /// them.
+    #[test]
+    fn marks_take_the_gradient_their_series_keeps() {
+        let follows_height = at((0.5, 0.5), (0.5, 0.7));
+        let mut marks = radial_columns(follows_height, 30.0, &[50.0, 66.6667, 33.3333], true);
+        let Some((Some(kept), _, true)) = shared(&marks, true) else { panic!("no gradient") };
+        let slot = radial_slot(kept);
+        for mark in &mut marks {
+            place_as_kept(mark, &slot);
+            let on = mark.geometric_bounds().unwrap();
+            let Paint::Gradient(g) = mark.appearance.fill_paint() else { panic!("no gradient") };
+            assert_eq!(g.geom, Some(from_unit_box(kept, on)));
+        }
+        let fitted = SeriesPaint { fill: Some(Paint::Gradient(Box::new(gradient(GradientKind::Radial)))), ..SeriesPaint::default() };
+        for mark in &mut marks {
+            place_as_kept(mark, &fitted);
+            assert_eq!(Some(mark.appearance.fill_paint()), fitted.fill);
         }
     }
 

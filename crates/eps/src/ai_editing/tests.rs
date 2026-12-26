@@ -28148,6 +28148,7 @@ fn a_graph_keeps_a_radial_gradient_on_columns_of_different_heights() {
         ("a circle whose radius follows the height", radial((0.5, 0.7), 1.0), false),
         ("a circle whose radius follows both", radial((0.8, 0.7), 1.0), false),
         ("an ellipse whose vector is its shorter axis", radial((0.8, 0.5), 2.0), false),
+        ("a slanted ellipse nearly a circle", radial((0.8, 0.7), 0.999), false),
         ("a circle on the strokes", radial((0.8, 0.7), 1.0), true),
     ] {
         let doc = radial_columns(geom, stroke);

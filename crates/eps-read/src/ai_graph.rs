@@ -51,8 +51,8 @@ use vectorcraft_doc::{
 
 pub(crate) use self::designs::{Copies, draws_design, framed_by};
 pub use self::designs::{Designs, definition};
-pub(crate) use self::inks::SeriesInks;
 pub use self::inks::{EditingForm, series_patterns};
+pub(crate) use self::inks::{SeriesInks, place_as_kept};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
 pub(crate) use self::series::{MAX_CUSTOMIZATIONS, MAX_SWATCH_NAME, default_look, default_series_fill};
 use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};

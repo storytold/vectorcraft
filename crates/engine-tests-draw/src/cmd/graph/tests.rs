@@ -10764,6 +10764,53 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
     }
 }
 
+/// A series with a radial gradient placed relative to its marks, or fitted to them, keeps the placement when its graph is
+/// saved as `.ai` in either form and opened again and a stop of one mark's gradient then gets another color.
+#[test]
+fn a_recolored_radial_gradient_keeps_its_place_in_a_graph_opened_from_ai() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-radial");
+    for placed in [true, false] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setFill", &json!({"ids": [marks[0].0], "gradient": {"kind": "radial"}})).unwrap();
+        if placed {
+            // A circle whose radius follows the height of the mark.
+            let on = paint_box_of(s.doc().unwrap().doc.node(marks[0]).unwrap(), false);
+            let (c, down) = (on.center(), on.center().y + 0.2 * on.height());
+            s.execute("paint.setGradientGeom", &json!({"ids": [marks[0].0], "start": [c.x, c.y], "end": [c.x, down]})).unwrap();
+        }
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[3, 2], [4, 4], [2, 1]]})).unwrap();
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let what = format!("{name}, placed: {placed}");
+            let path = dir.join(format!("{placed}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            s.execute("file.saveAs", &p).unwrap();
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut graphs = vec![];
+            again.doc().unwrap().doc.walk(|n| graphs.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(graphs.len(), 1, "{what}");
+            let kept = |s: &Session| {
+                let slot = spec(s, graphs[0]).series_paints[0].clone();
+                let Some(Paint::Gradient(g)) = slot.fill else { panic!("{what}: {:?}", slot.fill) };
+                (g.geom, g.gradient.stops[0].color)
+            };
+            let (was, color) = kept(&again);
+            assert_eq!(was.is_some(), placed, "{what}");
+            let mark = series_parts(&again, graphs[0], 0)[2].id;
+            again.execute("paint.editGradient", &json!({"ids": [mark.0], "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+            let (now, recolored) = kept(&again);
+            assert_ne!(color, recolored, "{what}");
+            assert_eq!(now.is_some(), placed, "{what}");
+            if let (Some(was), Some(now)) = (was, now) {
+                assert!(was.start.distance(now.start) < 1e-9 && was.end.distance(now.end) < 1e-9, "{what}: kept at {was:?}, now at {now:?}");
+            }
+        }
+    }
+}
+
 /// The caps, joins, miter limit and dashes [`dashed_columns`] sets.
 fn dashed_look() -> SeriesStrokeStyle {
     let dash = Dash { pattern: vec![6.0, 3.0], offset: 0.0, align_corners: false };

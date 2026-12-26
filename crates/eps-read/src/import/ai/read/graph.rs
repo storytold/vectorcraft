@@ -50,7 +50,7 @@ use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Re
 use crate::ai_graph::{
     CATEGORIES, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, PerKind, SeriesInks, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke,
     band_outline, cmyk_default, columns_per_series, default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines,
-    edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
+    edges_drawn, edges_without_axis, flat, framed_by, masked, members, one_stroke, pie_layout, place_as_kept, series_overprint, square, stroke_shows,
 };
 use crate::ai_ops::in_mode;
 
@@ -951,6 +951,19 @@ fn tag_series(n: &mut Node, tags: &HashMap<NodeId, u32>, designed: &dyn Fn(usize
     }
 }
 
+/// Give the gradients on the paths of the series groups among `art`'s children that `tags` holds the place that the series
+/// keeps for them in `paints` ([`place_as_kept`]), so that a mark edited later shows the placement its series keeps.
+fn place_series_gradients(art: &mut Node, tags: &HashMap<NodeId, u32>, paints: &[SeriesPaint]) {
+    let gradient = |paint: &Option<Paint>| matches!(paint, Some(Paint::Gradient(_)));
+    for group in art.children_mut().into_iter().flatten() {
+        let slot = tags.get(&group.id).and_then(|i| usize::try_from(*i).ok()).and_then(|i| paints.get(i));
+        let Some(slot) = slot.filter(|slot| gradient(&slot.fill) || gradient(&slot.stroke)) else { continue };
+        for mark in Arc::make_mut(group).children_mut().into_iter().flatten().filter(|m| matches!(m.kind, NodeKind::Path { .. })) {
+            place_as_kept(Arc::make_mut(mark), slot);
+        }
+    }
+}
+
 /// Whether every node `tags` holds is a group among `n`'s children: the graph draws its series
 /// groups again as its own children.
 fn tags_groups(n: &Node, tags: &HashMap<NodeId, u32>) -> bool {
@@ -1301,6 +1314,7 @@ impl<'a> Reader<'a> {
                 r.paints.keep(&mut spec, self.cmyk_header, &mut inks);
                 pattern_unread = inks.pattern_unread;
             }
+            place_series_gradients(art, &tags, &spec.series_paints);
             tag_series(art, &tags, &|s| draws_design(&spec, s));
             art.extras_mut().graph = Some(Box::new(spec));
             true
