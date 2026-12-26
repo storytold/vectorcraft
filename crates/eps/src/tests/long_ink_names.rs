@@ -91,6 +91,42 @@ fn an_editable_eps_that_comes_in_as_its_page_has_a_long_named_ink_once() {
     assert_eq!(linked_fills(&read.document), [(name, 1.0)], "{:?}", read.warnings);
 }
 
+/// A spot swatch that is a tint of another one is an ink of the page too. When its name is the cut
+/// name of a long one, or is a long one itself, both inks of a page that comes in in place of its
+/// layers keep their names and stay spot inks.
+#[test]
+fn a_tint_swatch_and_a_long_named_ink_keep_their_names_and_plates() {
+    let cut = "v".repeat(127);
+    for tint in [cut.clone(), format!("{cut}B")] {
+        a_tint_swatch_and_a_long_named_ink_come_back(&tint, &format!("{cut}A"));
+    }
+}
+
+/// `tint` is the name of the spot swatch that tints another one.
+fn a_tint_swatch_and_a_long_named_ink_come_back(tint: &str, long: &str) {
+    let mut d = doc_with(|d| {
+        let mut rect = |y: f64, name: &str, color: Color| {
+            let ink = Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+            path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), ink, Paint::None, 0.0)
+        };
+        vec![rect(20.0, tint, GOLD.tinted(0.5)), rect(100.0, long, LEAF)]
+    });
+    let base = Paint::Solid { color: GOLD.tinted(0.5), swatch: Some("Gold Ink".into()), tint: 0.5 };
+    let tint_swatch = Swatch { name: tint.into(), paint: base, global: true, spot: true };
+    d.swatches.extend([spot_swatch("Gold Ink", GOLD), tint_swatch, spot_swatch(long, LEAF)]);
+    let options = opts(&d);
+    let (editing, _) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let out = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    // The first two are the page's `%%BoundingBox` and `%%HiResBoundingBox`.
+    let resized = text(&out).replacen("BoundingBox: 0 0 200 200\n", "BoundingBox: 0 0 300 250\n", 2);
+    let read = import_trusting(resized.as_bytes(), true, true).unwrap();
+    assert!(read.warnings.iter().any(|w| w.starts_with("the file's layers weren't read")), "{:?}", read.warnings);
+    assert_eq!(linked_fills(&read.document), [(tint.to_string(), 1.0), (long.to_string(), 1.0)], "{:?}", read.warnings);
+    let mut inks = ["Gold Ink", long, tint];
+    inks.sort_unstable();
+    assert_eq!(spot_inks(&read.document), inks, "{:?}", read.warnings);
+}
+
 /// The page's art that replaces an object drawn differently in the layers links to the ink the
 /// editing data has.
 #[test]

@@ -55,7 +55,7 @@ impl<'a> Colorants<'a> {
     }
 
     fn shortened(&self) -> &HashMap<&'a str, String> {
-        self.shortened.get_or_init(|| shortened_names(self.doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str())))
+        self.shortened.get_or_init(|| shortened_names(ink_names(self.doc)))
     }
 
     /// A warning for each of the spot inks `names` that is written under a shortened name, with the
@@ -78,6 +78,13 @@ impl<'a> Colorants<'a> {
         }
         warnings
     }
+}
+
+/// The names of the spot swatches of `doc` with a color, tints of other swatches included. The header
+/// of the editing data lists the same swatches in the same order, so that a reader works out the
+/// same shortened names from it.
+pub(crate) fn ink_names(doc: &Document) -> impl Iterator<Item = &str> {
+    doc.swatches_iter().filter(|s| s.spot && s.paint.color().is_some()).map(|s| s.name.as_str())
 }
 
 /// Map long spot ink names to unique PostScript names, reserving names that already fit.

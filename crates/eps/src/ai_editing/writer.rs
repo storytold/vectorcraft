@@ -3215,17 +3215,16 @@ impl<'a> Writer<'a> {
     }
 
     /// The spot color swatches, with their full colors' CMYK equivalents (as the palette writes
-    /// them), for the header.
+    /// them), for the header: those of [`crate::colorants::ink_names`], in its order. Tints of other
+    /// swatches are among them, as a PostScript page writes each as an ink of its own.
     pub(super) fn spot_swatches(&self) -> Vec<(String, [f32; 4])> {
         let intent = self.cms.settings().intent;
         self.doc
             .swatches_iter()
             .filter(|sw| sw.spot)
-            .filter_map(|sw| match sw.paint {
-                Paint::Solid { color, swatch: None, .. } => {
-                    Some((sw.name.clone(), self.cms.to_cmyk(&self.doc.linked_color(ai_ops::as_written(color), true), intent).map(unit)))
-                }
-                _ => None,
+            .filter_map(|sw| {
+                let color = ai_ops::as_written(sw.paint.color()?);
+                Some((sw.name.clone(), self.cms.to_cmyk(&self.doc.linked_color(color, true), intent).map(unit)))
             })
             .collect()
     }

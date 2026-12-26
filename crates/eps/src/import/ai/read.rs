@@ -568,6 +568,18 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap
     Some(crate::colorants::shortened_names(inks).into_iter().map(|(full, short)| (short, full.to_string())).collect())
 }
 
+/// The spot inks that the header of the editing data `data` lists, when VectorCraft wrote it: those
+/// that tint another swatch too, whose palette swatches are plain colors. Empty for another
+/// program's data.
+#[inline(never)]
+pub(crate) fn listed_inks(data: &[u8], names: NameEncoding) -> HashSet<String> {
+    let header = Reader::header_of(data, names);
+    if !header.symbols_own_size {
+        return HashSet::new();
+    }
+    header.custom_colors.into_iter().map(|n| n.name).collect()
+}
+
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't, and the version that decides whether crop areas are artboards when the editing data has

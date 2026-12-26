@@ -802,13 +802,14 @@ fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, na
 /// `doc` (a `.ai` read as its PDF part, in place of its layers) with the swatches and color groups
 /// of the palette of its editing data `data` in place of the default ones, as [`build`] gives a
 /// document read from the layers. The spot and pattern swatches of the PDF part's art that the
-/// palette doesn't have follow the palette's swatches. The patterns that the editing data defines come
-/// in for the palette's pattern swatches, with the images they show; one whose name a pattern of
-/// the PDF part already has takes a free variant of it ([`ai::palette`]). Left as
+/// palette doesn't have follow the palette's swatches, and a spot swatch that the palette has as a
+/// plain color stays a spot swatch when the header lists it ([`ai::listed_inks`]). The patterns
+/// that the editing data defines come in for the palette's pattern swatches, with the images they
+/// show; one whose name a pattern of the PDF part already has takes a free variant of it ([`ai::palette`]). Left as
 /// it is when the palette is empty. Whether the palette's swatches came in. `names` reads the
 /// palette's names and keeps the notes on those the swatches take.
 fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
-    let Some(ai::PaletteSwatches { swatches, groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
+    let Some(ai::PaletteSwatches { mut swatches, mut groups, patterns, images }) = ai::palette(data, &doc.patterns, doc.color_mode, names) else {
         return false;
     };
     for (key, blob) in images {
@@ -821,7 +822,23 @@ fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
     let named = |name: &str| swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|s| s.name == name);
     let art: Vec<_> =
         doc.swatches.iter().filter(|s| (s.spot || matches!(s.paint, vectorcraft_color::Paint::Pattern { .. })) && !named(&s.name)).cloned().collect();
-    let mut swatches = swatches;
+    // The palette has a spot swatch that tints another one as a plain color: the art's ink of its
+    // name takes its place, so that the art keeps its plate.
+    let inks: HashMap<&str, &vectorcraft_color::Swatch> = doc.swatches.iter().filter(|s| s.spot).map(|s| (s.name.as_str(), s)).collect();
+    let plain: Vec<_> = swatches
+        .iter_mut()
+        .chain(groups.iter_mut().flat_map(|g| &mut g.swatches))
+        .filter(|s| !s.spot && !s.global && matches!(s.paint, vectorcraft_color::Paint::Solid { .. }))
+        .filter_map(|s| Some((*inks.get(s.name.as_str())?, s)))
+        .collect();
+    if !plain.is_empty() {
+        let listed = ai::listed_inks(data, names.encoding);
+        for (ink, swatch) in plain {
+            if listed.contains(&ink.name) {
+                swatch.clone_from(ink);
+            }
+        }
+    }
     swatches.extend(art);
     (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     true
