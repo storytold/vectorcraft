@@ -2,7 +2,7 @@
 
 use craft_svg::tree::usvg;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -328,6 +328,7 @@ pub(crate) fn import_finding(
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
         files,
         image_keys: HashMap::new(),
+        hidden_images: BTreeMap::new(),
         non_scaling: found.non_scaling,
         non_scaling_lost: found.non_scaling_lost,
         uneven: uneven_stroke::Uneven::default(),
@@ -349,6 +350,8 @@ pub(crate) fn import_finding(
         max_nodes,
         error: None,
         nested_svg_images: 0,
+        checked: 0,
+        discovering: false,
         in_mask: false,
         wanted: wanted.clone(),
         found: HashMap::new(),
@@ -493,6 +496,7 @@ pub(crate) fn import_finding(
         }
         None
     };
+    im.check_hidden_images();
     if let Some(err) = im.error {
         return Err(err);
     }
@@ -583,6 +587,9 @@ struct Importer {
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes
     /// held so that the address isn't given to other bytes during the import.
     image_keys: HashMap<usize, (Arc<Vec<u8>>, String)>,
+    /// The raster images with `visibility="hidden"`, by image key, with their pixel sizes. They are not
+    /// imported, but their pixels are checked ([`Importer::check_hidden_images`]).
+    hidden_images: BTreeMap<String, (ImageBlob, (u32, u32))>,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     non_scaling: HashSet<String>,
     /// Ids of the shapes that ask for a non-scaling stroke and can't always keep it, with an empty
@@ -629,6 +636,11 @@ struct Importer {
     error: Option<SvgError>,
     /// How many nested SVG images were converted so far.
     nested_svg_images: usize,
+    /// The bytes the images whose pixels were read to check them take as RGBA, all together
+    /// ([`Importer::with_pixels_checked`]).
+    checked: u64,
+    /// Whether the art is only gone through to find filter clips ([`Importer::discover_filter_clips`]).
+    discovering: bool,
     /// Whether the art being converted is a mask's.
     in_mask: bool,
     /// The element ids whose objects [`import_finding`] looks for.

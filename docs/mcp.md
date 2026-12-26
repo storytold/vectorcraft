@@ -3114,6 +3114,15 @@ and reflected or repeated gradients (`spreadMethod`) import as gradients that re
 found in the SVG's folder; only files on this computer or the SVG's network share are read, and pasted SVG reads only
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
+Each reason an `<image>` is left out gives one of the `warnings`: a damaged data URL or one of a type that isn't read, a
+TIFF with more pixels than may be decoded, an SVG image that can't be read or has no size, and a file linked from an
+embedded SVG image. A TIFF, a linked image of any other type but PNG, JPEG, GIF and WebP (a BMP, say), and an image its
+orientation turns is converted, and left out when its pixels can't be read (a linked one becomes a placeholder). Any
+other raster image whose pixels can't be read is kept, with a warning, but for one with more pixels than may be
+decoded, which is kept without one and does not count toward the limit below. One
+with `visibility="hidden"` gives that warning too and is not imported. Import checks a limited amount of pixels of these
+other images, the shown ones first. Past the limit it reads only the linked images it makes a smaller preview of, and the
+others give no warning.
 A color import can't read
 (`color()`, `lab()`, `oklch()`) is passed over, as CSS does: the declaration or attribute before it applies
 (`fill:#f00;fill:color(display-p3 1 0 0)` is red), else the inherited or initial color, and then `warnings` names it.
