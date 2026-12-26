@@ -253,6 +253,7 @@ mod tests {
 
     const WRAP: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: false };
     const OTHER: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 2.0, invert: false };
+    const INVERTED: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: true };
 
     /// A new document with area type at the bottom, that type and its lines.
     fn type_page() -> (Session, u64, Vec<(f64, f64)>) {
@@ -389,14 +390,22 @@ mod tests {
         }
     }
 
-    /// The result of a Pathfinder command, an expanded compound shape and a new symbol's instance
-    /// have the text wrap options that all the objects they are made of have, also when these are the
-    /// members of one group, and none when the options differ or one object has none.
+    /// The result of a Pathfinder command, an expanded compound shape, a new symbol's instance and a
+    /// rasterized image have the text wrap options that all the objects they are made of have, also
+    /// when these are the members of one group, and none when the options differ or one object has
+    /// none.
     #[test]
     fn a_combined_object_takes_the_text_wrap_that_all_its_sources_have() {
-        let commands = ["object.pathfinder.unite", "object.pathfinder.divide", "object.compoundShape.expand", "symbol.new"];
-        for command in commands {
-            for pair in [[Some(WRAP), Some(WRAP)], [Some(WRAP), Some(OTHER)], [Some(WRAP), None], [None, None]] {
+        let commands = [
+            ("object.pathfinder.unite", json!({})),
+            ("object.pathfinder.divide", json!({})),
+            ("object.compoundShape.expand", json!({})),
+            ("symbol.new", json!({})),
+            ("object.rasterize", json!({"ppi": 72})),
+        ];
+        let pairs = [[Some(WRAP), Some(WRAP)], [Some(INVERTED), Some(INVERTED)], [Some(WRAP), Some(OTHER)], [Some(WRAP), None], [None, None]];
+        for (command, p) in commands {
+            for pair in pairs {
                 for grouped in [false, true] {
                     let name = format!("{command}, {pair:?}, grouped {grouped}");
                     let (mut s, t, plain) = type_page();
@@ -412,7 +421,7 @@ mod tests {
                     let before = (above_type(&s), lines(&s, t));
                     assert_eq!(before.1 != plain, pair[0].is_some(), "{name}: before");
 
-                    apply(&mut s, &sources, command, &json!({}));
+                    apply(&mut s, &sources, command, &p);
                     let (ids, wraps) = above_type(&s);
                     let [made] = ids[..] else { panic!("{name}: one object, got {ids:?}") };
                     let shared = pair[0].filter(|_| pair[0] == pair[1]);
@@ -423,6 +432,179 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Type wraps around the part of the art that Rasterize puts in its image: with `clipBounds` and
+    /// `clippingMask`, it runs through the place of an object outside the rectangle.
+    #[test]
+    fn a_cropped_image_in_a_clip_group_has_the_text_wrap_of_the_art_in_it() {
+        let (mut s, t, _) = type_page();
+        let outside = run(&mut s, "shape.rectangle", json!({"x": 250, "y": 110, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+        let sources = [square(&mut s), outside];
+        wrap_each(&mut s, &[(sources[0], Some(WRAP))]);
+        let first = lines(&s, t);
+        wrap_each(&mut s, &[(sources[1], Some(WRAP))]);
+        assert_ne!(lines(&s, t), first);
+
+        let p = json!({"ppi": 72, "clippingMask": true, "clipBounds": [0, 90, 150, 190]});
+        let made = apply(&mut s, &sources, "object.rasterize", &p).unwrap();
+        assert_eq!(above_type(&s), (vec![made], vec![(made, WRAP)]));
+        let after = lines(&s, t);
+        let near = |a: &(f64, f64), b: &(f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        assert!(after.len() == first.len() && after.iter().zip(&first).all(|(a, b)| near(a, b)), "{after:?} for {first:?}");
+    }
+
+    /// A square of 170 pt at (`x`, 20) with a square hole of 60 pt in its middle.
+    fn frame(s: &mut Session, x: i32) -> u64 {
+        let ids = [(x, 20, 170), (x + 55, 75, 60)].map(|(x, y, side)| {
+            let p = json!({"x": x, "y": y, "width": side, "height": side});
+            run(s, "shape.rectangle", p)["id"].as_u64().unwrap()
+        });
+        apply(s, &ids, "object.pathfinder.minusFront", &json!({})).unwrap()
+    }
+
+    /// The path that Stencil Bridges makes has the text wrap options that all the objects it is made of
+    /// have. The originals keep theirs in the hidden layer, where they move no type.
+    #[test]
+    fn a_bridged_stencil_takes_the_text_wrap_that_all_its_sources_have() {
+        for pair in [[Some(WRAP), Some(WRAP)], [Some(INVERTED), Some(INVERTED)], [Some(WRAP), Some(OTHER)], [Some(WRAP), None], [None, None]] {
+            for keep in [true, false] {
+                let name = format!("{pair:?}, keep {keep}");
+                let (mut s, t, plain) = type_page();
+                let sources = [frame(&mut s, 20), frame(&mut s, 210)];
+                wrap_each(&mut s, &[(sources[0], pair[0]), (sources[1], pair[1])]);
+                let before = (above_type(&s), lines(&s, t));
+                assert_eq!(before.1 != plain, pair[0].is_some(), "{name}: before");
+
+                let made = apply(&mut s, &sources, "addon.cutting.bridges", &json!({"width": 4, "keepOriginal": keep})).unwrap();
+                let shared = pair[0].filter(|_| pair[0] == pair[1]);
+                assert_eq!(above_type(&s), (vec![made], shared.map(|w| (made, w)).into_iter().collect::<Vec<_>>()), "{name}");
+                assert_eq!(lines(&s, t) != plain, shared.is_some(), "{name}: after");
+                if keep {
+                    assert_eq!(sources.map(|id| wrap_of(&s, id)), pair, "{name}: originals");
+                }
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!((above_type(&s), lines(&s, t)), before, "{name}: undone");
+            }
+        }
+    }
+
+    /// A member of an Intertwine group that Stencil Bridges cuts with an object outside the group takes
+    /// the group's text wrap options along: the path made has them, and so has the original it keeps.
+    #[test]
+    fn the_original_of_a_stencil_takes_the_text_wrap_of_the_group_it_leaves() {
+        let (mut s, _, _) = type_page();
+        let members = [frame(&mut s, 20), square(&mut s), ellipse(&mut s)];
+        wrap_each(&mut s, &members.map(|id| (id, Some(WRAP))));
+        let group = apply(&mut s, &members, "object.intertwine.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![group], vec![(group, WRAP)]));
+        let outside = frame(&mut s, 210);
+        wrap_each(&mut s, &[(outside, Some(WRAP))]);
+
+        let made = apply(&mut s, &[members[0], outside], "addon.cutting.bridges", &json!({"width": 4})).unwrap();
+        assert_eq!(above_type(&s), (vec![group, made], vec![(group, WRAP), (made, WRAP)]));
+        assert_eq!([members[0], outside].map(|id| wrap_of(&s, id)), [Some(WRAP); 2]);
+    }
+
+    /// Area type wraps around a masked object by the object's own options. Those of the mask do nothing
+    /// while it is the mask, and Release Opacity Mask gives them back with it.
+    #[test]
+    fn a_masked_object_keeps_its_text_wrap_and_release_gives_the_mask_its_own() {
+        for (own, mask) in [(Some(WRAP), Some(INVERTED)), (None, Some(WRAP)), (Some(INVERTED), None)] {
+            let name = format!("object {own:?}, mask {mask:?}");
+            let (mut s, t, plain) = type_page();
+            let ids = [ellipse(&mut s), square(&mut s)];
+            wrap_each(&mut s, &[(ids[0], own)]);
+            let around = lines(&s, t);
+            assert_eq!(around != plain, own.is_some(), "{name}: the object alone");
+            wrap_each(&mut s, &[(ids[1], mask)]);
+            let before = (above_type(&s), lines(&s, t));
+
+            apply(&mut s, &ids, "transparency.makeOpacityMask", &json!({}));
+            let wrapped: Vec<_> = own.map(|w| (ids[0], w)).into_iter().collect();
+            assert_eq!((above_type(&s), lines(&s, t)), ((vec![ids[0]], wrapped), around), "{name}: masked");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((above_type(&s), lines(&s, t)), before, "{name}: undone");
+
+            run(&mut s, "edit.redo", json!({}));
+            run(&mut s, "transparency.releaseOpacityMask", json!({"id": ids[0]}));
+            let (released, wraps) = above_type(&s);
+            let [object, art] = released[..] else { panic!("{name}: the object and the mask, got {released:?}") };
+            let expected: Vec<_> = [(object, own), (art, mask)].into_iter().filter_map(|(id, w)| Some((id, w?))).collect();
+            assert_eq!((object, wraps, lines(&s, t)), (ids[0], expected, before.1), "{name}: released");
+        }
+    }
+
+    /// A member of an Intertwine group that becomes an opacity mask takes the group's text wrap options
+    /// along, so Release Opacity Mask gives them back with it.
+    #[test]
+    fn a_mask_taken_out_of_a_group_has_its_text_wrap_when_it_is_released() {
+        let (mut s, _, _) = type_page();
+        let masked = ellipse(&mut s);
+        let members = [ellipse(&mut s), square(&mut s), ellipse(&mut s)];
+        wrap_each(&mut s, &members.map(|id| (id, Some(WRAP))));
+        let group = apply(&mut s, &members, "object.intertwine.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![masked, group], vec![(group, WRAP)]));
+
+        apply(&mut s, &[masked, members[1]], "transparency.makeOpacityMask", &json!({}));
+        assert_eq!(above_type(&s), (vec![masked, group], vec![(group, WRAP)]));
+        run(&mut s, "transparency.releaseOpacityMask", json!({"id": masked}));
+        let (ids, wraps) = above_type(&s);
+        let [_, art, _] = ids[..] else { panic!("the object, the mask and the group, got {ids:?}") };
+        assert_eq!((ids, wraps), (vec![masked, art, group], vec![(art, WRAP), (group, WRAP)]));
+    }
+
+    /// A group with text wrap options that has the name of the group a mask of several objects is kept
+    /// in stays one group with its options when it is released from the mask.
+    #[test]
+    fn a_mask_that_is_a_group_named_opacity_mask_keeps_its_text_wrap() {
+        let (mut s, t, _) = type_page();
+        let masked = ellipse(&mut s);
+        let members = [square(&mut s), square(&mut s)];
+        let group = apply(&mut s, &members, "object.group", &json!({})).unwrap();
+        wrap_each(&mut s, &[(group, Some(WRAP))]);
+        s.edit("Rename", |d, _| {
+            d.node_mut(NodeId(group)).unwrap().name = Some("Opacity Mask".into());
+            Ok(())
+        })
+        .unwrap();
+        let around = lines(&s, t);
+
+        apply(&mut s, &[masked, group], "transparency.makeOpacityMask", &json!({}));
+        assert_eq!(above_type(&s), (vec![masked], vec![]));
+        run(&mut s, "transparency.releaseOpacityMask", json!({"id": masked}));
+        let (ids, wraps) = above_type(&s);
+        let [_, art] = ids[..] else { panic!("the object and the group, got {ids:?}") };
+        assert_eq!((ids, wraps, lines(&s, t)), (vec![masked, art], vec![(art, WRAP)], around));
+        assert_eq!(s.doc().unwrap().doc.node(NodeId(art)).unwrap().children().map(Vec::len), Some(2));
+    }
+
+    /// Objects attached to a path keep their own text wrap options in the Objects on Path group, where
+    /// type goes on wrapping around each. A path taken out of a Live Paint group has that group's.
+    #[test]
+    fn objects_attached_to_a_path_have_their_text_wrap() {
+        let line = |s: &mut Session| run(s, "shape.line", json!({"x1": 50, "y1": 250, "x2": 350, "y2": 250}))["id"].as_u64().unwrap();
+
+        let (mut s, t, plain) = type_page();
+        let sources = [square(&mut s), ellipse(&mut s)];
+        let path = line(&mut s);
+        wrap_each(&mut s, &[(sources[0], Some(WRAP)), (sources[1], Some(OTHER))]);
+        let before = (above_type(&s), lines(&s, t));
+        let group = apply(&mut s, &sources, "object.objectsOnPath.attach", &json!({ "path": path })).unwrap();
+        assert_eq!(above_type(&s), (vec![group], vec![(sources[0], WRAP), (sources[1], OTHER)]));
+        let on_path = lines(&s, t);
+        assert!(on_path != plain && on_path != before.1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((above_type(&s), lines(&s, t)), before);
+
+        let (mut s, _, _) = type_page();
+        let sources = [ellipse(&mut s), square(&mut s)];
+        wrap_each(&mut s, &sources.map(|id| (id, Some(WRAP))));
+        let paint = apply(&mut s, &sources, "livePaint.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s), (vec![paint], vec![(paint, WRAP)]));
+        let path = line(&mut s);
+        let group = run(&mut s, "object.objectsOnPath.attach", json!({"path": path, "ids": [sources[1]]}))["id"].as_u64().unwrap();
+        assert_eq!(above_type(&s), (vec![paint, group], vec![(paint, WRAP), (sources[1], WRAP)]));
     }
 
     /// Break Link gives the objects of a symbol the text wrap options of the instance, changed or not,

@@ -903,22 +903,4 @@ mod tests {
             }
         }
     }
-
-    /// The image Rasterize makes of several objects has no text wrap: none of them is the one it
-    /// stands for.
-    #[test]
-    fn an_image_of_several_wrap_objects_has_no_text_wrap() {
-        let mut s = Session::new();
-        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
-        let t = area_type(&mut s);
-        let plain = lines(&s, t);
-        let (a, b) = (ellipse(&mut s), headline(&mut s));
-        run(&mut s, "select.set", json!({"ids": [a, b]}));
-        run(&mut s, "object.textWrap.make", json!({}));
-        assert_ne!(lines(&s, t), plain);
-        run(&mut s, "object.rasterize", json!({"ppi": 72}));
-        let (ids, wraps) = above_type(&s);
-        assert_eq!((ids.len(), wraps), (1, vec![]));
-        assert_eq!(lines(&s, t), plain);
-    }
 }
