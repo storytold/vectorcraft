@@ -707,10 +707,12 @@ fn answer(app: &mut VectorcraftApp, mut open: Open) {
 }
 
 /// The reason `ui.dialog.confirm` with `params` fails, when it would give the question an answer that opens no dialog
-/// ([`Open::answered`]): the reply would otherwise be a success with no dialog open. The question stays open.
+/// ([`Open::answered`]): the reply would otherwise be a success with no dialog open. The question stays open. Also
+/// the reason when it would confirm a 3D dialog whose effects changed ([`super::three_d::check_confirm`]).
 pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
     use craft::ui::dialog::StackDialog as _;
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    super::three_d::check_confirm(app, id)?;
     let Some(open) = app.effect_dialogs.effect.as_ref().filter(|open| open.asking && open.id == id) else { return Ok(()) };
     // The confirm's own `choice` is set on the question before OK, so it is the answer given, not the one stored.
     let choice = match params.get("choice") {
@@ -2241,5 +2243,35 @@ mod tests {
         assert_eq!(steps(&app), history);
         let held = app.dialogs().unwrap().with(|h| h.held_state(dialog));
         assert!(matches!(&held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Reopen this dialog")), "{held:?}");
+    }
+
+    /// The control port's confirm of an edit whose effect was replaced fails with the request to reopen, also after a
+    /// frame has run on the changed effects and with no field changed: the 3D dialog has refused its values by then.
+    #[test]
+    fn a_control_confirm_after_the_effect_was_replaced_replies_the_request_to_reopen() {
+        let extrude = vectorcraft_effects::EXTRUDE;
+        for (effect, was, replacement) in [
+            ("distort.roughen", json!({"size": 5}), json!({"size": 9})),
+            (extrude, json!({"rotationX": 12}), json!({"rotationX": 40, "rotationY": 30})),
+        ] {
+            for frames in [0, 1] {
+                let mut app = app();
+                let node = rect(&mut app, 10);
+                app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": was})).unwrap();
+                app.run("select.set", json!({"ids": [node]})).unwrap();
+                app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+                replace_first_effect(&mut app, node, effect, replacement.clone());
+                let (replaced, history) = (effects_of(&app, node, None), steps(&app));
+                for _ in 0..frames {
+                    effect_frame(&mut app);
+                }
+                let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+                let at = format!("{effect} after {frames} frames");
+                assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("Reopen this dialog")), "{at}: {r}");
+                assert_eq!(effects_of(&app, node, None), replaced, "{at}");
+                assert_eq!(steps(&app), history, "{at}");
+                assert!(!app.dialogs().unwrap().with(|h| h.is_empty()), "{at}: the dialog closed");
+            }
+        }
     }
 }

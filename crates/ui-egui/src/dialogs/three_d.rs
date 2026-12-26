@@ -280,6 +280,14 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::e
     Ok(Value::Null)
 }
 
+/// The reason `ui.dialog.confirm` of the dialog `id` fails, when `id` is the 3D dialog and the effects it read have
+/// changed. A frame that ran since the change has refused the dialog's values, which turns its OK off: the confirm
+/// would then fail without the reason.
+pub(crate) fn check_confirm(app: &VectorcraftApp, id: DialogId) -> Result<(), String> {
+    let Some(s) = app.three_d_dialog.as_ref().filter(|s| s.id == id) else { return Ok(()) };
+    s.check_source(app).and_then(|()| super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target))
+}
+
 /// OK: the preview becomes one undo step. A refusal keeps the dialog, and the session, open.
 fn ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
     let mut s = app.three_d_dialog.take().ok_or_else(|| "the 3D dialog is gone".to_string())?;
