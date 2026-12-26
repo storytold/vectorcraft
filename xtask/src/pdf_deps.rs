@@ -147,9 +147,11 @@ mod tests {
         m["packages"].as_array_mut().unwrap().push(older);
         assert_eq!(validate(&m), Ok(()));
 
-        // One of the crates that read drawings takes another usvg, or none, while the copy is still resolved for the other.
+        // One of the crates that read drawings takes another usvg, the copy and another, or none, while the copy is
+        // still resolved for the other crate.
+        let (copy, other) = (json!({"name":"usvg", "pkg":"patched usvg"}), json!({"name":"older", "pkg":"older usvg"}));
         for (index, reader) in SVG_READERS.iter().enumerate() {
-            for deps in [json!([{"name":"usvg", "pkg":"older usvg"}]), json!([])] {
+            for deps in [json!([other]), json!([copy, other]), json!([])] {
                 let mut m = m.clone();
                 m["resolve"]["nodes"][index]["deps"] = deps;
                 assert!(validate(&m).unwrap_err().starts_with(&format!("usvg: expected {reader} to use 0.48.1 ")));
