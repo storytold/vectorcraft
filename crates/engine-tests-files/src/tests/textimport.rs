@@ -2032,7 +2032,15 @@ fn doc_symbols_are_read_wherever_character_properties_are() {
     styles.push(Some((2, 0x0FFF, vec![], symbol())));
     // A piece's sprmCMajority, which gives bold text its paragraph's weight.
     let majority = prls(&[(0xCA47, &[3, 0x35, 0x08, 1])]);
+    let (styled, plain) = (prls(&[(0x4A30, &[10, 0])]), prls(&[(0x2A33, &[0])]));
+    let made_plain = [styled.clone(), plain.clone()].concat();
     for (case, doc) in [
+        ("a run with a character style, made plain", Word97 { chpx: vec![(0, 1, made_plain.clone())], styles: styles.clone(), ..doc() }),
+        (
+            "a run with a character style in a piece made plain",
+            Word97 { chpx: vec![(0, 1, styled)], styles: styles.clone(), prms: vec![prm1(0)], prcs: vec![plain], ..doc() },
+        ),
+        ("a piece given a character style, made plain", Word97 { styles: styles.clone(), prms: vec![prm1(0)], prcs: vec![made_plain], ..doc() }),
         ("a run", Word97 { chpx: vec![(0, 1, symbol())], ..doc() }),
         ("a run made plain", Word97 { chpx: vec![(0, 1, [symbol(), prls(&[(0x2A33, &[0])])].concat())], ..doc() }),
         ("a run given a style", Word97 { chpx: vec![(0, 1, [symbol(), prls(&[(0x4A30, &[10, 0])])].concat())], ..doc() }),

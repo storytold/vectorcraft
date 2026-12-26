@@ -435,7 +435,8 @@ struct Modifier {
     /// The character properties, when they are the same for any text.
     chars: Direct,
     /// The whole list, when what it does to text depends on the text's formatting
-    /// (`sprmCIstdPermute`, `sprmCMajority`); else empty.
+    /// (`sprmCIstdPermute`, `sprmCMajority`) or on the style sheet (a character style replaces one
+    /// listed before it); else empty.
     listed: Vec<u8>,
 }
 
@@ -443,9 +444,11 @@ impl Modifier {
     /// The properties `grpprl` lists.
     fn of(grpprl: &[u8]) -> Self {
         let mut para = vec![];
-        let mut listed = false;
+        let (mut listed, mut styled) = (false, false);
         each_prl(grpprl, |sprm, op| {
-            listed |= matches!(sprm, 0xCA31 | 0xCA47);
+            let style = matches!(sprm, 0x4A30 | 0x2A33);
+            listed |= matches!(sprm, 0xCA31 | 0xCA47) || (style && styled);
+            styled |= style;
             // sgc 1: a paragraph property.
             if (sprm >> 10) & 7 == 1 && (sprm >> 13 != 6 || sprm == 0xC601) {
                 para.extend(sprm.to_le_bytes());
@@ -459,7 +462,8 @@ impl Modifier {
         if listed {
             Self { para, chars: Direct::default(), listed: grpprl.to_vec() }
         } else {
-            Self { para, chars: Direct::of(grpprl), listed: vec![] }
+            // It replaces no style of its own, so no style is looked up.
+            Self { para, chars: Direct::of(grpprl, &Sheet::default()), listed: vec![] }
         }
     }
 
@@ -1183,18 +1187,18 @@ struct Direct {
 }
 
 impl Direct {
-    /// The direct formatting `grpprl` lists.
-    fn of(grpprl: &[u8]) -> Self {
+    /// The direct formatting `grpprl` lists, with the character styles of `sheet`.
+    fn of(grpprl: &[u8], sheet: &Sheet) -> Self {
         let mut d = Self::default();
-        each_prl(grpprl, |sprm, op| d.set(sprm, op));
+        each_prl(grpprl, |sprm, op| d.set(sprm, op, sheet));
         d
     }
 
     /// Adds the property `sprm` with operand `op`, listed after the ones this holds.
-    fn set(&mut self, sprm: u16, op: &[u8]) {
+    fn set(&mut self, sprm: u16, op: &[u8], sheet: &Sheet) {
         match sprm {
-            0x4A30 => self.restyle(u16_at(op, 0)),
-            0x2A33 => self.restyle(None),
+            0x4A30 => self.restyle(u16_at(op, 0), sheet),
+            0x2A33 => self.restyle(None, sheet),
             _ => self.change.set(sprm, op),
         }
     }
@@ -1204,18 +1208,23 @@ impl Direct {
         self.style.flatten().unwrap_or(DEFAULT_CHARACTER_STYLE)
     }
 
-    /// Takes character style `istd`, or none, dropping the formatting listed before it apart from
-    /// whether the text is deleted, inserted or a special character, and the symbol or picture it
-    /// stands for.
-    fn restyle(&mut self, istd: Option<u16>) {
-        let CharsChange { deleted, inserted, special, symbol, location, data, .. } = self.change;
+    /// Takes character style `istd`, or none, dropping the formatting listed before it and the style
+    /// this has, apart from whether they make the text deleted, inserted or a special character, and
+    /// the symbol or picture it stands for.
+    fn restyle(&mut self, istd: Option<u16>, sheet: &Sheet) {
+        let CharsChange { deleted, inserted, special, symbol, location, data, .. } = self.over_style(sheet);
         *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, symbol, location, data, ..CharsChange::default() } };
     }
 
+    /// What this does to the formatting its paragraph gives: its character style, then the rest.
+    fn over_style(&self, sheet: &Sheet) -> CharsChange {
+        self.style.flatten().map_or(self.change, |istd| sheet.character_style(istd).then(&self.change))
+    }
+
     /// This, then `later` in the same list of properties.
-    fn followed_by(mut self, later: &Direct) -> Self {
+    fn followed_by(mut self, later: &Direct, sheet: &Sheet) -> Self {
         if let Some(istd) = later.style {
-            self.restyle(istd);
+            self.restyle(istd, sheet);
         }
         self.change = self.change.followed_by(&later.change);
         self
@@ -1580,18 +1589,18 @@ impl<'a> Reader<'a> {
                     Some((last, chars)) if last == key => chars,
                     _ => {
                         let own = match key.0.and_then(|i| Some((chpx.get(i)?, directs.get_mut(i)?))) {
-                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl)),
+                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl, self.sheet)),
                             None => Direct::default(),
                         };
                         let direct = match self.modifier(key.1) {
-                            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars),
+                            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
                             Some(m) => {
                                 spend(prl_left, m.listed.len(), cmd)?;
                                 self.listed(own, &base, &m.listed)
                             }
                             None => own,
                         };
-                        base.with(&self.change(&direct))
+                        base.with(&direct.over_style(self.sheet))
                     }
                 };
                 cached = Some((key, chars));
@@ -1768,20 +1777,13 @@ impl<'a> Reader<'a> {
             0xCA47 => {
                 if direct.istd() == DEFAULT_CHARACTER_STYLE {
                     let like = Chars { font: self.sheet.font, ..Chars::default() }.with(&CharsChange::of(op));
-                    let now = base.with(&self.change(&direct));
+                    let now = base.with(&direct.over_style(self.sheet));
                     direct.change.reset(&now, &like);
                 }
             }
-            _ => direct.set(sprm, op),
+            _ => direct.set(sprm, op, self.sheet),
         });
         direct
-    }
-
-    /// What the direct formatting `direct` does to the formatting its paragraph gives: its
-    /// character style, then the rest.
-    fn change(&self, direct: &Direct) -> CharsChange {
-        let style = direct.style.flatten().map(|istd| self.sheet.character_style(istd)).unwrap_or_default();
-        style.then(&direct.change)
     }
 
     /// Character `c` of the text in formatting `chars`; `mark`: it ends its paragraph's
