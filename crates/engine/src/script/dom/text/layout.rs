@@ -361,9 +361,9 @@ fn brackets(t: &TextObject, name: &str) -> Result<Brackets, HostError> {
         s if closed && (s <= 0.0 || s >= 1.0) => 0.0,
         s => s.min(1.0),
     };
-    let shown_end = match *end {
-        // An end bracket at a closed path's start is at its end.
-        Some(e) if closed && !(e.is_finite() && e > 0.0) => 1.0,
+    // An end bracket at a closed path's start is at its end.
+    let bracket = end.map(|e| if closed && !(e.is_finite() && e > 0.0) { 1.0 } else { e });
+    let shown_end = match bracket {
         // One just after the start is a full turn, as with no bracket.
         Some(e) if closed && start > 0.0 && (e.min(1.0) - start).rem_euclid(1.0) < FULL_TURN => start,
         Some(e) if closed && start <= 0.0 && e < FULL_TURN => 1.0,

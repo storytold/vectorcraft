@@ -23,7 +23,7 @@
 //! - A new height of area type's frame along the frame's own axes turns Auto Size off, as resizing
 //!   the frame does. The height it has already leaves Auto Size on.
 //! - Opening a closed path removes an end bracket at or before the start, which leaves an open path
-//!   no room for text.
+//!   no room for text. Type that starts at the closed path's end starts at the open path's start.
 //! - `PathPoint.selected` throws an error that says it is not available yet.
 
 use std::rc::Rc;
@@ -48,7 +48,11 @@ pub const NO_TEXT_PATH: &str = "TextFrame.textPath is for area type and type on 
 /// The error of the path of type in perspective.
 pub const IN_PERSPECTIVE: &str = "The path of type in perspective is not available yet";
 
-/// The type path the run read last and the node it was measured from.
+/// The most type paths kept at a time, so a script that compares two paths point by point measures
+/// each once.
+const MAX_OUTLINES: usize = 4;
+
+/// A type path the run read and the node it was measured from.
 pub(in crate::script::dom) type Outline = (Arc<Node>, Rc<PathData>);
 
 /// The type path of the type `n` in document coordinates: `None` for point type, for type in
@@ -60,13 +64,11 @@ pub(super) fn type_outline(n: &Node) -> Option<PathData> {
     }
 }
 
-/// [`type_outline`] of the type `id`. The last one is kept while the type's node is the same one, so
-/// a loop over the points of a path measures it once.
+/// [`type_outline`] of the type `id`. The last [`MAX_OUTLINES`] are kept while the type's node is the
+/// same one, so a loop over the points of a path measures it once.
 pub(super) fn outline(h: &Host, st: &DocState, id: NodeId) -> Result<Rc<PathData>, HostError> {
     let node = node_arc(&st.doc, id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-    if let Some((kept, path)) = &*h.dom.text_outline.borrow()
-        && Arc::ptr_eq(kept, node)
-    {
+    if let Some((_, path)) = h.dom.text_outlines.borrow().iter().find(|(kept, _)| Arc::ptr_eq(kept, node)) {
         return Ok(path.clone());
     }
     let path = type_outline(node).ok_or_else(|| {
@@ -74,7 +76,11 @@ pub(super) fn outline(h: &Host, st: &DocState, id: NodeId) -> Result<Rc<PathData
         HostError::Error(why.into())
     })?;
     let path = Rc::new(path);
-    *h.dom.text_outline.borrow_mut() = Some((node.clone(), path.clone()));
+    let mut kept = h.dom.text_outlines.borrow_mut();
+    if kept.len() >= MAX_OUTLINES {
+        kept.remove(0);
+    }
+    kept.push((node.clone(), path.clone()));
     Ok(path)
 }
 

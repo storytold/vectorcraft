@@ -447,6 +447,12 @@ fn an_end_just_past_the_start_of_a_closed_path_is_a_full_turn() {
     assert_eq!(end, Some(start));
     let read = numbers(&mut s, &both);
     assert!((read[0] - 0.25).abs() < 1e-3 && read[1] == read[0], "{read:?}");
+    // From a start in the short last side, an end at the path's start is a full turn, given as 0 or 1.
+    for end in [0, 1] {
+        s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1.0 - 5e-10, "end": end})).unwrap();
+        let read = numbers(&mut s, &both);
+        assert!(read[0] > 3.0 && read[0] < 4.0 && read[1] == read[0], "{end}: {read:?}");
+    }
     // A long last side rounds more than the short first one: the start is still at the path's start.
     let id = on_path(&mut s, &json!({"anchors": [{"x": 0, "y": 0}, {"x": 0, "y": 0.001}, {"x": 400_000, "y": 0}], "closed": true}));
     s.execute("type.pathOptions", &json!({"ids": [id.0], "start": 1.0 - 1e-12, "end": null})).unwrap();

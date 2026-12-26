@@ -329,13 +329,20 @@ fn a_path_in_a_pixel_aligned_object_is_rebuilt_point_by_point() {
 }
 
 /// Text that runs across the start of a closed path keeps its start bracket when the path opens,
-/// and loses the end bracket, which would leave it no room.
+/// and loses the end bracket, which would leave it no room. Text at the closed path's end, which is
+/// its start, starts at the start of the open path.
 #[test]
 fn opening_a_path_drops_an_end_bracket_before_the_start() {
     let mut s = new_doc();
     let id = path_type(&mut s);
     run(&mut s, &format!("{PATH} p.closed = true;")).unwrap();
-    for (ends, want) in [((0.75, Some(0.25)), None), ((0.25, Some(0.25)), None), ((0.25, Some(0.75)), Some(0.75))] {
+    for (ends, want) in [
+        ((0.75, Some(0.25)), (0.75, None)),
+        ((0.25, Some(0.25)), (0.25, None)),
+        ((0.25, Some(0.75)), (0.25, Some(0.75))),
+        ((1.0, None), (0.0, None)),
+        ((1.0, Some(0.5)), (0.0, Some(0.5))),
+    ] {
         change(&mut s, id, |n| {
             if let NodeKind::Text(t) = &mut n.kind
                 && let TextKind::OnPath { start, end, .. } = &mut t.kind
@@ -345,7 +352,7 @@ fn opening_a_path_drops_an_end_bracket_before_the_start() {
         });
         run(&mut s, &format!("{PATH} p.closed = false;")).unwrap();
         let TextKind::OnPath { start, end, .. } = type_of(&s, id).kind else { panic!("not type on a path") };
-        assert_eq!((start, end), (ends.0, want));
+        assert_eq!((start, end), want, "{ends:?}");
         run(&mut s, &format!("{PATH} p.closed = true;")).unwrap();
     }
 }

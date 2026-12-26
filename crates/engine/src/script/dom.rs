@@ -263,8 +263,8 @@ pub(super) struct State {
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
-    /// The path of the type whose `TextPath` the run read last ([`paths::text_path`]).
-    text_outline: RefCell<Option<paths::text_path::Outline>>,
+    /// The paths of the type whose `TextPath`s the run read last ([`paths::text_path`]).
+    text_outlines: RefCell<Vec<paths::text_path::Outline>>,
     /// How many times the points the run read of each path went stale, by document uid and path id
     /// ([`paths`]).
     point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
