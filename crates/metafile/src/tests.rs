@@ -290,6 +290,30 @@ fn emf_clips_gradients_and_images() {
     assert_eq!((count(&k, 35), count(&k, 36)), (3, 3));
 }
 
+/// An image in an embedded RGB profile is written with the colors it shows, as a metafile has no
+/// place for the profile.
+#[test]
+fn an_image_with_a_profile_is_written_in_srgb() {
+    use vectorcraft_color::cms;
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 255];
+    let img = craft_image_codecs::Image::from_u8(4, 4, craft_image_codecs::ChannelLayout::Rgba, numbers.repeat(16)).unwrap();
+    let img = img.with_icc(Some(icc));
+    let shown: [u8; 4] = vectorcraft_doc::source_icc::shown_rgba8(&img)[..4].try_into().unwrap();
+    assert_ne!(shown, numbers);
+    let tagged = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let written = |bytes: Vec<u8>, kind: Kind| {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let n = image_node(&mut d, bytes, 4, 4, Affine::scale(10.0));
+        add(&mut d, n);
+        export(&d, d.artboards[0].rect, kind).unwrap().bytes
+    };
+    for kind in [Kind::Emf, Kind::Wmf] {
+        assert!(written(tagged.clone(), kind) == written(png(4, 4, shown), kind), "the colors shown");
+        assert!(written(tagged.clone(), kind) != written(png(4, 4, numbers), kind), "not the numbers");
+    }
+}
+
 #[test]
 fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
     let gradient = Gradient { kind: vectorcraft_color::GradientKind::Contour, ..Gradient::default() };
@@ -374,10 +398,8 @@ fn a_distorted_image_is_its_mesh_with_clips_and_its_nearest_parallelogram_withou
     assert!(placed.unwrap().as_coeffs().iter().zip(near.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "{placed:?} against {near:?}");
 }
 
-/// Each piece of a distorted image's mesh in EMF stores the pixels inside its clips, not the
-/// whole image, placed where the uncropped piece puts them.
-#[test]
-fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
+/// A 64 × 64 px image whose colors name the place of each pixel.
+fn numbered_pixels() -> Vec<u8> {
     let mut pixels = vec![];
     for y in 0..64u8 {
         for x in 0..64u8 {
@@ -386,9 +408,67 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
     }
     let img =
         craft_image_codecs::Image::from_raw(64, 64, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, pixels).unwrap();
-    let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// A hidden object at the top of a tile's art is not drawn, as on the canvas, and does not keep the
+/// tiles from being merged.
+#[test]
+fn a_hidden_object_of_a_tile_is_not_written() {
+    let mut hidden = path(shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), blue(), Paint::None, 0.0);
+    hidden.visible = false;
+    let shown = path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None, 0.0);
+    for (art, drawn) in [(vec![hidden.clone(), shown.clone()], true), (vec![shown, hidden.clone()], true), (vec![hidden], false)] {
+        let mut d = doc_with(40.0, 40.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), pattern("dots"), Paint::None, 0.0)]);
+        let mut def = PatternDef::new("dots", art.into_iter().map(Arc::new).collect());
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(def);
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let colors: Vec<[u8; 3]> = fills(&ops).into_iter().map(|(_, rgb)| rgb).collect();
+        assert_eq!(colors, if drawn { vec![[255, 0, 0]] } else { vec![] }, "one shape for the merged tiles: {warnings:?}");
+    }
+}
+
+/// A distorted image drawn upright by a turned tile, whose own art is turned the other way, stores
+/// about as many pixels as the same image outside a pattern: each piece is cropped to the box its
+/// clips have on the page.
+#[test]
+fn the_pieces_of_a_distorted_image_in_a_turned_tile_store_the_pixels_they_show() {
+    let turn = Affine::rotate_about(std::f64::consts::FRAC_PI_4, Point::new(50.0, 50.0));
+    let distorted = |d: &mut Document, placed: Affine| {
+        let mut n = image_node(d, numbered_pixels(), 64, 64, Affine::scale(1.5));
+        n.set_image_corners([(30.0, 0.0), (66.0, 0.0), (96.0, 96.0), (0.0, 96.0)].map(|(x, y)| placed * Point::new(x, y))).unwrap();
+        n
+    };
+    let stored = |d: &Document| {
+        let (ops, _) = crate::scene::Scene::new(d, d.artboards[0].rect, true).run();
+        let sizes = ops.iter().filter_map(|o| match o {
+            crate::scene::Op::Image { image, .. } => Some(u64::from(image.width) * u64::from(image.height)),
+            _ => None,
+        });
+        sizes.fold((0, 0), |(n, sum), size| (n + 1, sum + size))
+    };
+    let mut plain = doc_with(100.0, 100.0, vec![]);
+    let n = distorted(&mut plain, Affine::IDENTITY);
+    add(&mut plain, n);
+    let paint = Paint::Pattern { pattern: "turned".into(), xf: turn };
+    let mut tiled = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), paint, Paint::None, 0.0)]);
+    let n = distorted(&mut tiled, turn.inverse());
+    let mut def = PatternDef::new("turned", vec![Arc::new(n)]);
+    // An instance is placed with its tile's corner on the pattern's origin.
+    def.tile = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    tiled.patterns.push(def);
+    let ((pieces, want), (tiles_pieces, got)) = (stored(&plain), stored(&tiled));
+    assert!(pieces > 8 && tiles_pieces >= pieces / 2, "{pieces} pieces, {tiles_pieces} in the tile");
+    assert!(got * 4 < want * 5, "{got} pixels in the tile, {want} outside it");
+}
+
+/// Each piece of a distorted image's mesh in EMF stores the pixels inside its clips, not the
+/// whole image, placed where the uncropped piece puts them.
+#[test]
+fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
     let mut d = doc_with(100.0, 100.0, vec![]);
-    let n = image_node(&mut d, bytes, 64, 64, Affine::scale(1.5));
+    let n = image_node(&mut d, numbered_pixels(), 64, 64, Affine::scale(1.5));
     add(&mut d, n);
     let id = d.layers[0].children().unwrap()[0].id;
     let q = [(30.0, 0.0), (66.0, 0.0), (96.0, 96.0), (0.0, 96.0)].map(|(x, y)| Point::new(x, y));
@@ -891,7 +971,354 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
     let doc = baked.as_ref().unwrap_or(doc);
     let (ops, mut warnings) = crate::scene::Scene::new(doc, r, kind == Kind::Emf).run();
     let bytes = crate::encode::write(ops, r, kind, doc.info_title(), &mut warnings)?;
-    Ok(Output { bytes, warnings })
+    Ok(Output { bytes, warnings, ..Output::default() })
+}
+
+/// The writer tells art it draws as it looks, a pattern written as its tiles included, from art
+/// whose picture looks different.
+#[test]
+fn a_metafile_says_whether_it_changes_the_look_of_the_art() {
+    let square = |fill: Paint| path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, Paint::None, 0.0);
+    let mut faint = square(red());
+    faint.opacity = 0.5;
+    let mut blended = square(red());
+    blended.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut d = doc_with(100.0, 100.0, vec![square(pattern("dots"))]);
+    d.patterns.push(point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), red(), Paint::None, 0.0)));
+    let tiled = emf(&d);
+    assert!(!tiled.warnings.is_empty() && !tiled.changes_look, "{:?}", tiled.warnings);
+    for (what, art, changes) in [("a plain fill", square(red()), false), ("50% opacity", faint, true), ("a blending mode", blended, true)] {
+        let out = emf(&doc_with(100.0, 100.0, vec![art]));
+        assert_eq!(out.changes_look, changes, "{what}: {:?}", out.warnings);
+    }
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, b"not a png".to_vec(), 10, 10, Affine::IDENTITY);
+    add(&mut d, image);
+    let out = emf(&d);
+    assert!(out.changes_look, "an image left out: {:?}", out.warnings);
+}
+
+/// Type with an inline graphic keeps its look: the graphic is drawn with the type, and one whose
+/// symbol is missing draws nothing anywhere.
+#[test]
+fn inline_graphics_of_type_keep_its_look() {
+    for symbol in ["Dot", "Missing"] {
+        let style = CharStyle { fill: red(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 50.0), "Hi", style.clone());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), style));
+        let mut d = doc_with(100.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
+        let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let out = emf(&d);
+        assert!(!out.warnings.iter().any(|w| w.contains("inline graphics")), "{symbol}: {:?}", out.warnings);
+        assert!(!out.changes_look, "{symbol}: {:?}", out.warnings);
+    }
+}
+
+/// An image colored with a fill keeps its look, and neither the metafile nor the shapes of a CMX
+/// file, which leave images out, say anything about it.
+#[test]
+fn an_image_colored_with_a_fill_keeps_its_look() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = colored(image_node(&mut d, png(4, 4, [90, 90, 90, 255]), 4, 4, Affine::translate((20.0, 20.0))), red(), false);
+    add(&mut d, image);
+    let out = emf(&d);
+    assert!(!out.changes_look && out.warnings.is_empty(), "{:?}", out.warnings);
+    let shapes = painted_layers(&d, d.artboards[0].rect).unwrap();
+    assert!(shapes.images && shapes.warnings.is_empty(), "{:?}", shapes.warnings);
+}
+
+/// `image` colored with the fill `paint`, its white pixels paper white when `opaque`.
+fn colored(mut image: Node, paint: Paint, opaque: bool) -> Node {
+    let mut extras = image.extras_mut();
+    (extras.colorize, extras.colorize_opaque) = (Some(Box::new(paint)), opaque);
+    drop(extras);
+    image
+}
+
+/// A 4 × 1 PNG: black, mid gray, white, and black at half opacity.
+fn grays_png() -> Vec<u8> {
+    let pixels = [[0, 0, 0, 255], [127, 127, 127, 255], [255, 255, 255, 255], [0, 0, 0, 128]].concat();
+    let img = craft_image_codecs::Image::from_raw(4, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, pixels).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// The pixels of each image that a `kind` file of `d` draws, in paint order.
+fn image_pixels(d: &Document, kind: Kind) -> Vec<Vec<[u8; 4]>> {
+    let (ops, _) = scene_for(d, d.artboards[0].rect, kind).run();
+    let images = ops.iter().filter_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None });
+    images.map(|i| i.rgba.as_chunks::<4>().0.to_vec()).collect()
+}
+
+/// Every format writes an image colored with a fill in that color: each pixel as opaque as it is
+/// dark, or for an opaque one in the tint its darkness gives over paper white, with its own alpha.
+/// The same image without the fill, or with another one, keeps its own pixels.
+#[test]
+fn an_image_colored_with_a_fill_is_written_in_that_color() {
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let plain = image_node(&mut d, grays_png(), 4, 1, Affine::translate((20.0, 20.0)));
+        for n in [plain.clone(), colored(plain.clone(), red(), false), colored(plain.clone(), red(), true), colored(plain, blue(), false)] {
+            add(&mut d, n);
+        }
+        let want = [
+            vec![[0, 0, 0, 255], [127, 127, 127, 255], [255, 255, 255, 255], [0, 0, 0, 128]],
+            vec![[255, 0, 0, 255], [255, 0, 0, 128], [255, 0, 0, 0], [255, 0, 0, 128]],
+            vec![[255, 0, 0, 255], [255, 127, 127, 255], [255, 255, 255, 255], [255, 0, 0, 128]],
+            vec![[0, 0, 255, 255], [0, 0, 255, 128], [0, 0, 255, 0], [0, 0, 255, 128]],
+        ];
+        assert_eq!(image_pixels(&d, kind), want, "{kind:?}");
+    }
+}
+
+/// An opaque image in a CMYK color is tinted in its inks before they are converted: its mid gray
+/// has the color of a fill of about half of each ink.
+#[test]
+fn an_opaque_image_in_a_cmyk_color_tints_its_inks() {
+    let half = 128.0 / 255.0;
+    let tint = path(shapes::rectangle(Rect::new(50.0, 50.0, 60.0, 60.0)), Paint::solid(Color::cmyk(half, half, 0.0, 0.0)), Paint::None, 0.0);
+    let mut d = doc_with(100.0, 100.0, vec![tint]);
+    let image = image_node(&mut d, grays_png(), 4, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), true));
+    let (ops, _) = scene_for(&d, d.artboards[0].rect, Kind::Emf).run();
+    let fill = ops.iter().find_map(|o| if let crate::scene::Op::Fill { rgb, .. } = o { Some(*rgb) } else { None }).expect("the fill");
+    let pixels = image_pixels(&d, Kind::Emf);
+    assert_eq!(pixels[0][1][..3], fill);
+}
+
+/// A distorted image colored with a fill is in that color, in the pieces an EMF file holds and in
+/// the one image a WMF file does.
+#[test]
+fn a_distorted_image_colored_with_a_fill_is_written_in_that_color() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, png(4, 4, [0, 0, 0, 255]), 4, 4, Affine::scale(10.0));
+    add(&mut d, colored(image, red(), false));
+    let id = d.layers[0].children().unwrap()[0].id;
+    let corners = [(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    d.node_mut(id).unwrap().set_image_corners(corners).unwrap();
+    let (emf, wmf) = (image_pixels(&d, Kind::Emf), image_pixels(&d, Kind::Wmf));
+    assert!(emf.len() > 1 && wmf.len() == 1, "{} and {} images", emf.len(), wmf.len());
+    let other = emf.iter().chain(&wmf).flatten().find(|p| **p != [255, 0, 0, 255]);
+    assert_eq!(other, None);
+}
+
+/// A linked image that shows a full-color preview is written in the preview's colors, though it
+/// keeps a fill for its file.
+#[test]
+fn a_color_preview_of_an_image_with_a_fill_keeps_its_colors() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, png(2, 2, [10, 120, 30, 255]), 2, 2, Affine::translate((20.0, 20.0)));
+    for blob in d.images.values_mut() {
+        blob.proxy = Some(blob.bytes.clone());
+    }
+    add(&mut d, colored(image, red(), false));
+    assert_eq!(image_pixels(&d, Kind::Emf), [vec![[10, 120, 30, 255]; 4]]);
+}
+
+/// The darkness of an image that embeds an ICC profile is that of its pixels in sRGB: the mid gray
+/// of a profile with a gamma of 1.8 is lighter there than its samples say.
+#[test]
+fn an_image_with_a_profile_and_a_fill_is_as_dark_as_it_is_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap().to_vec();
+    let img = Image::from_u8(1, 1, ChannelLayout::Rgb, vec![128; 3]).unwrap().with_icc(Some(icc));
+    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, bytes, 1, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, red(), false));
+    let pixels = image_pixels(&d, Kind::Emf);
+    // 128 / 255 to the power of 1.8 is 0.289 of the light, which sRGB holds as 146: 109 from white.
+    let [r, g, b, a] = pixels[0][0];
+    assert_eq!([r, g, b], [255, 0, 0]);
+    assert!(a.abs_diff(109) <= 3, "{a}");
+}
+
+/// A gray ICC profile (version 2.1, display class, D50 white) whose tone curve is a straight line.
+fn linear_gray_profile() -> Vec<u8> {
+    let mut icc = vec![0u8; 192];
+    icc[..4].copy_from_slice(&192u32.to_be_bytes());
+    icc[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    icc[12..24].copy_from_slice(b"mntrGRAYXYZ ");
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[128..132].copy_from_slice(&2u32.to_be_bytes());
+    for (e, (sig, at, len)) in [(132, (b"kTRC", 156u32, 14u32)), (144, (b"wtpt", 172, 20))] {
+        icc[e..e + 4].copy_from_slice(sig);
+        icc[e + 4..e + 8].copy_from_slice(&at.to_be_bytes());
+        icc[e + 8..e + 12].copy_from_slice(&len.to_be_bytes());
+    }
+    icc[156..160].copy_from_slice(b"curv");
+    icc[164..168].copy_from_slice(&1u32.to_be_bytes());
+    icc[168..170].copy_from_slice(&0x0100u16.to_be_bytes());
+    icc[172..176].copy_from_slice(b"XYZ ");
+    for (i, v) in [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D].into_iter().enumerate() {
+        icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        icc[180 + i * 4..184 + i * 4].copy_from_slice(&v.to_be_bytes());
+    }
+    icc
+}
+
+/// The dark tones of a 16-bit image are converted from its profile before they become 8-bit: a
+/// linear gray too dark for the first 8-bit step is a visible step from black in sRGB.
+#[test]
+fn a_16_bit_image_with_a_profile_and_a_fill_keeps_its_dark_steps() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let img = Image::from_u16(2, 1, ChannelLayout::Gray, &[0, 126]).unwrap().with_icc(Some(linear_gray_profile()));
+    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, bytes, 2, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, red(), false));
+    let pixels = image_pixels(&d, Kind::Emf);
+    // 126 / 65,535 of the light is 6.3 / 255 in sRGB, and 0 when it is rounded to 8 bits first.
+    let [black, dark] = [pixels[0][0], pixels[0][1]];
+    assert_eq!(black, [255, 0, 0, 255]);
+    assert_eq!(dark[..3], [255, 0, 0]);
+    assert!(dark[3].abs_diff(249) <= 1, "{}", dark[3]);
+}
+
+/// An image colored with a fill that can't be decoded is left out with the warning a plain one
+/// gives.
+#[test]
+fn an_undecodable_image_with_a_fill_is_reported() {
+    let mut d = doc_with(100.0, 100.0, vec![]);
+    let image = image_node(&mut d, b"not a png".to_vec(), 10, 10, Affine::IDENTITY);
+    add(&mut d, colored(image, red(), true));
+    assert!(image_pixels(&d, Kind::Emf).is_empty());
+    let out = emf(&d);
+    assert!(out.warnings.iter().any(|w| w.contains("couldn't be decoded")), "{:?}", out.warnings);
+}
+
+/// The images of a see-through group show through one another only in the metafile, and only where
+/// they overlap. A knockout group with a see-through image differs as well.
+#[test]
+fn overlapping_images_of_a_group_drawn_as_one_picture_change_its_look() {
+    for (what, at, opacity, knockout, warning) in [
+        ("opaque", 10.0, 1.0, false, None),
+        ("see-through", 10.0, 0.5, false, Some("overlapping images")),
+        ("see-through, side by side", 40.0, 0.5, false, None),
+        ("knockout", 10.0, 1.0, true, Some("knockout")),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let below = image_node(&mut d, png(20, 20, [255, 0, 0, 255]), 20, 20, Affine::IDENTITY);
+        let mut above = image_node(&mut d, png(20, 20, [0, 0, 255, 255]), 20, 20, Affine::translate((at, 0.0)));
+        if knockout {
+            above.opacity = 0.5;
+        }
+        let mut group = Node::group(NodeId(0), vec![Arc::new(below), Arc::new(above)]);
+        group.opacity = opacity;
+        group.knockout = if knockout { vectorcraft_doc::Knockout::On } else { vectorcraft_doc::Knockout::Neutral };
+        add(&mut d, group);
+        let out = emf(&d);
+        assert_eq!(out.changes_look, warning.is_some(), "{what}: {:?}", out.warnings);
+        assert!(warning.is_none_or(|warning| out.warnings.iter().any(|w| w.contains(warning))), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// An object at 0% opacity in a knockout group is left out, but cuts a hole in the art below it
+/// that the metafile lacks, unless its opacity defines its knockout shape.
+#[test]
+fn a_clear_object_in_a_knockout_group_changes_its_look() {
+    for (knockout, shape, changes) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let square = |inset: f64| path(shapes::rectangle(Rect::new(inset, inset, 80.0 - inset, 80.0 - inset)), red(), Paint::None, 0.0);
+        let mut hole = square(20.0);
+        (hole.opacity, hole.knockout_shape) = (0.0, shape);
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square(0.0)), Arc::new(hole)]);
+        group.knockout = if knockout { vectorcraft_doc::Knockout::On } else { vectorcraft_doc::Knockout::Neutral };
+        let out = emf(&doc_with(100.0, 100.0, vec![group]));
+        assert_eq!(out.changes_look, changes, "knockout {knockout}, shape {shape}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("knockout")), changes, "knockout {knockout}, shape {shape}: {:?}", out.warnings);
+    }
+}
+
+/// The pieces of a distorted image reach over one another: they look different when the image is
+/// see-through as an object or in its pixels.
+#[test]
+fn a_distorted_see_through_image_changes_its_look() {
+    for (what, opacity, alpha, warning) in
+        [("opaque", 1.0, 255, None), ("see-through", 0.5, 255, Some("overlapping images")), ("see-through pixels", 1.0, 128, Some("knockout"))]
+    {
+        let mut d = doc_with(100.0, 100.0, vec![]);
+        let image = image_node(&mut d, png(4, 4, [10, 20, 30, alpha]), 4, 4, Affine::scale(10.0));
+        add(&mut d, image);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let image = d.node_mut(id).unwrap();
+        image.set_image_corners([(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        image.opacity = opacity;
+        let out = emf(&d);
+        assert_eq!(out.changes_look, warning.is_some(), "{what}: {:?}", out.warnings);
+        assert!(warning.is_none_or(|warning| out.warnings.iter().any(|w| w.contains(warning))), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// The overlapping gradients of one see-through fill or stroke, a pattern's or a brush's, show
+/// through one another as those of a see-through object do.
+#[test]
+fn overlapping_gradients_of_a_see_through_fill_or_stroke_change_its_look() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    // A 20 pt square every 10 pt, along the stroke and in the pattern's tiles.
+    let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), gradient, Paint::None, 0.0);
+    for (what, fill, stroke) in [("pattern", pattern("Squares"), Paint::None), ("brush", Paint::None, red())] {
+        for opacity in [1.0, 0.5] {
+            let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill.clone(), stroke.clone(), 1.0);
+            if what == "brush" {
+                let stroke = n.appearance.stroke_mut().unwrap();
+                (stroke.brush, stroke.opacity) = (Some("Squares".into()), opacity);
+            } else {
+                n.appearance.fill_mut().unwrap().opacity = opacity;
+            }
+            let mut d = doc_with(100.0, 100.0, vec![n]);
+            let mut tiles = PatternDef::new("Squares", vec![Arc::new(art.clone())]);
+            tiles.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+            d.patterns.push(tiles);
+            let brush = Scatter { art: art.clone(), spacing: (50.0, 50.0), ..Default::default() };
+            store(&mut d, &[Brush { name: "Squares".into(), kind: BrushKind::Scatter(brush) }]);
+            let out = emf(&d);
+            let see_through = opacity < 1.0;
+            let warned = out.warnings.iter().any(|w| w.contains("overlapping images or gradients"));
+            assert_eq!(warned, see_through, "{what} at {opacity}: {:?}", out.warnings);
+            assert_eq!(out.changes_look, see_through, "{what} at {opacity}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Past the number of images compared with one another, images count as overlapping.
+#[test]
+fn many_images_count_as_overlapping_without_comparing_them() {
+    use crate::scene::{MAX_COMPARED_IMAGES, Op, images_overlap};
+    let image = Arc::new(craft_metafile::write::Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
+    let apart = |n: usize| -> Vec<Op> {
+        (0..n).map(|i| Op::Image { image: image.clone(), xf: Affine::translate((2.0 * i as f64, 0.0)), opacity: 0.5 }).collect()
+    };
+    assert!(!images_overlap(&apart(MAX_COMPARED_IMAGES)));
+    assert!(images_overlap(&apart(MAX_COMPARED_IMAGES + 1)));
+}
+
+/// Art in symbols nested past the writer's limit is left out, and a brush stroke at the limit is
+/// written plain: both are reported as visible differences. One level less is written whole.
+#[test]
+fn symbols_and_brushes_nested_past_the_limit_change_the_look() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let square = || path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+    let mut brushed = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Paint::None, red(), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+    // How many symbols deep the art is, the most the writer holds first.
+    for (what, art, deepest) in [("a fill", square(), 8), ("a brush stroke", brushed, 7)] {
+        for depth in [deepest, deepest + 1] {
+            let instance = |i: usize| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY });
+            let mut d = doc_with(100.0, 100.0, vec![]);
+            let dot = path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), blue(), Paint::None, 0.0);
+            store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: dot, ..Default::default() }) }]);
+            for i in 1..=depth {
+                let art = if i == 1 { art.clone() } else { instance(i - 1) };
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+            }
+            add(&mut d, instance(depth));
+            let out = emf(&d);
+            let past = depth > deepest;
+            assert_eq!(out.warnings.iter().any(|w| w.contains("nested more than 8 deep")), past, "{what}, {depth} deep: {:?}", out.warnings);
+            assert_eq!(out.changes_look, past, "{what}, {depth} deep: {:?}", out.warnings);
+        }
+    }
 }
 
 /// A Zig Zag effect with its default settings.
@@ -1133,7 +1560,7 @@ fn patterns_inside_pattern_tiles_share_one_tile_budget() {
     d.patterns.push(point_tiles("squares", square));
     let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
     assert!(ops.len() < 300_000, "{} operations", ops.len());
-    assert!(warnings.iter().any(|w| w.contains("one colour")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("past 250,000 tiles in all")), "{warnings:?}");
     // The tiles that were written are reported too (#3850).
     assert!(warnings.iter().any(|w| w.contains("written as their tiles")), "{warnings:?}");
 
@@ -1143,6 +1570,180 @@ fn patterns_inside_pattern_tiles_share_one_tile_budget() {
     d.patterns.push(point_tiles("self", square));
     let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
     assert!(ops.len() < 300_000, "{} operations", ops.len());
+}
+
+/// The tile of "tile" spans x = 33 to 53 and its art is painted with "stripe", red from x = 0 to 4
+/// in every 10: a path, an instance of a symbol, a live Grid Repeat of that instance's one copy, and
+/// the one copy a scatter brush places on a line. The canvas draws the stripes at x = 7 to 11 and 17
+/// to 21 of each tile.
+#[test]
+fn a_pattern_in_a_tile_is_written_where_the_canvas_draws_it() {
+    use craft_geom::kurbo::Shape;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+    let striped = |x: f64| path(shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), pattern("stripe"), Paint::None, 0.0);
+    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "art".into(), xf: Affine::translate((33.0, 0.0)) });
+    let mut repeat = RepeatSpec::grid(vec![Arc::new(instance())], 0.0, 0.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 1);
+    let mut line = path(shapes::line(Point::new(33.0, 10.0), Point::new(53.0, 10.0)), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("stamp".into());
+    let arts = [("path", striped(33.0)), ("symbol", instance()), ("live", Node::new(NodeId(0), NodeKind::Repeat(repeat))), ("brush", line)];
+    for (name, art) in arts {
+        let mut d = doc_with(40.0, 20.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), pattern("tile"), Paint::None, 0.0)]);
+        d.symbols.push(Symbol { dynamic: false, name: "art".into(), art: Arc::new(striped(0.0)) });
+        let stamp = Scatter { art: striped(0.0), ..Default::default() };
+        vectorcraft_brush::store(&mut d, &[Brush { name: "stamp".into(), kind: BrushKind::Scatter(stamp) }]);
+        let mut stripe = PatternDef::new("stripe", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red(), Paint::None, 0.0))]);
+        stripe.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut tile = PatternDef::new("tile", vec![Arc::new(art)]);
+        tile.tile = Rect::new(33.0, 0.0, 53.0, 20.0);
+        d.patterns.extend([stripe, tile]);
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        // Is `p` drawn: in a fill and in the clips around it?
+        let drawn = |p: Point| {
+            let (mut clips, mut hit) = (vec![], false);
+            for op in &ops {
+                match op {
+                    crate::scene::Op::Clip { path, .. } => clips.push(path.contains(p)),
+                    crate::scene::Op::Unclip => {
+                        clips.pop();
+                    }
+                    crate::scene::Op::Fill { path, .. } => hit |= path.contains(p) && clips.iter().all(|&inside| inside),
+                    _ => {}
+                }
+            }
+            hit
+        };
+        for tile in [0.0, 20.0] {
+            let row = [2.0, 5.0, 9.0, 13.0, 15.0, 18.0].map(|x| drawn(Point::new(tile + x, 5.0)));
+            assert_eq!(row, [false, false, true, false, false, true], "{name}, the tile at x = {tile}");
+        }
+    }
+}
+
+/// The fifth pattern in the tiles of others is written in the color of its art, red from x = 0 to 4 in
+/// every 10, with the warning.
+#[test]
+fn a_pattern_nested_too_deep_is_written_as_one_color() {
+    use craft_geom::kurbo::Shape;
+    let page = || shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+    for (levels, between) in [(4, false), (5, true)] {
+        let mut d = doc_with(40.0, 40.0, vec![path(page(), pattern("1"), Paint::None, 0.0)]);
+        for level in 1..levels {
+            let mut def = PatternDef::new(&level.to_string(), vec![Arc::new(path(page(), pattern(&(level + 1).to_string()), Paint::None, 0.0))]);
+            def.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+            d.patterns.push(def);
+        }
+        let stripe = path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red(), Paint::None, 0.0);
+        let mut def = PatternDef::new(&levels.to_string(), vec![Arc::new(stripe)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(def);
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let drawn = [2.0, 7.0].map(|x| fills(&ops).iter().any(|(path, _)| path.contains(Point::new(x, 25.0))));
+        assert_eq!(drawn, [true, between], "{levels} levels");
+        let warned = warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING);
+        assert_eq!(warned, levels == 5, "{levels} levels: {warnings:?}");
+    }
+}
+
+/// A fill that needs more tiles than one fill places is written as the pattern's color, with the
+/// warning, and the pattern fill after it still gets its tiles.
+#[test]
+fn a_fill_of_too_many_tiles_is_written_as_one_color() {
+    let dense = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+    let small = Rect::new(1010.0, 0.0, 1020.0, 10.0);
+    let mut d = doc_with(
+        1100.0,
+        1100.0,
+        vec![path(dense.clone(), pattern("dots"), Paint::None, 0.0), path(shapes::rectangle(small), pattern("coarse"), Paint::None, 0.0)],
+    );
+    d.patterns.push(point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), red(), Paint::None, 0.0)));
+    d.patterns.push(PatternDef::new("coarse", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), blue(), Paint::None, 0.0))]));
+    let run = |d: &Document| crate::scene::Scene::new(d, d.artboards[0].rect, true).run();
+    let (ops, warnings) = run(&d);
+    let filled = fills(&ops);
+    let whole: Vec<_> = filled.iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).collect();
+    assert_eq!(whole.len(), 1, "the dense fill is one shape");
+    assert_eq!(kurbo::Shape::bounding_box(whole[0].0), kurbo::Shape::bounding_box(&dense.to_bezpath()));
+    assert!(filled.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the later fill is drawn");
+    // As its tiles, not as one color.
+    let warned = |text: &str| warnings.iter().any(|w| w.contains(text));
+    let got =
+        [warned("more tiles than a fill places"), warned("one shape for each part of the tile"), warned("pattern fills are written as one colour")];
+    assert_eq!(got, [true, true, false], "{warnings:?}");
+
+    // Tiles that paint nothing leave the shape blank.
+    d.patterns[0] = point_tiles("dots", path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Paint::None, Paint::None, 0.0));
+    let (ops, warnings) = run(&d);
+    let filled = fills(&ops);
+    assert!(!filled.is_empty() && filled.iter().all(|(_, rgb)| *rgb == [0, 0, 255]), "only the later fill's tiles");
+    assert!(!warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+
+    // A brushed stroke draws the brush's art, whose color isn't looked up. One whose brush the
+    // document lacks is a plain red line.
+    let dots = vectorcraft_brush::BrushKind::Scatter(Default::default());
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Dots".into(), kind: dots }]);
+    for (brush, reds) in [("Dots", 0), ("Missing", 1)] {
+        let mut line = path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Paint::None, red(), 0.1);
+        line.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+        d.patterns[0] = point_tiles("dots", line);
+        let (ops, warnings) = run(&d);
+        assert_eq!(fills(&ops).iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).count(), reds, "{brush}");
+        assert!(warnings.iter().any(|w| w.contains("as one color")), "{brush}: {warnings:?}");
+    }
+}
+
+/// Where a pattern's tiles aren't written (past the tiles of one fill, past those of the whole
+/// picture, or in a format without clipping), its fill and stroke take the color its art shows, with
+/// a warning for the opacity and blending mode of that art, and art that paints nothing leaves them
+/// blank without a warning.
+#[test]
+fn the_color_of_a_pattern_without_tiles_is_the_one_its_art_shows() {
+    use vectorcraft_doc::color::BlendMode;
+    let square = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let run = |art: Node, size: f64, stroked: bool, tiles: usize, clips: bool| {
+        let tiled = pattern("art");
+        let (fill, stroke) = if stroked { (Paint::None, tiled) } else { (tiled, Paint::None) };
+        let mut d = doc_with(size, size, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, size, size)), fill, stroke, 2.0)]);
+        d.patterns.push(point_tiles("art", art));
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).with_tiles(tiles).run();
+        let colors: Vec<[u8; 3]> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::Op::Fill { rgb, .. } => Some(*rgb),
+                crate::scene::Op::Stroke { pen, .. } => Some(pen.rgb),
+                _ => None,
+            })
+            .collect();
+        (colors, warnings)
+    };
+    let shown = || {
+        let mut hidden = path(shapes::rectangle(square), red(), Paint::None, 0.0);
+        hidden.visible = false;
+        let mut n = path(shapes::rectangle(square), blue(), Paint::None, 0.0);
+        n.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        n.opacity = 0.5;
+        Node::group(NodeId(0), vec![Arc::new(hidden), Arc::new(n)])
+    };
+    let blank = || path(shapes::rectangle(square), Paint::None, Paint::None, 0.0);
+    let cases = [
+        ("one fill's tiles", 1000.0, false, 250_000, true, "more tiles than a fill places"),
+        ("the picture's tiles", 20.0, false, 10, true, "past 250,000 tiles in all"),
+        ("a stroke past the picture's tiles", 20.0, true, 10, true, "past 250,000 tiles in all"),
+        ("no tiles left", 20.0, false, 0, true, "past 250,000 tiles in all"),
+        ("no clipping", 20.0, false, 250_000, false, "pattern fills are written as one colour"),
+        ("a stroke without clipping", 20.0, true, 250_000, false, "pattern fills are written as one colour"),
+    ];
+    for (name, size, stroked, tiles, clips, text) in cases {
+        let (colors, warnings) = run(shown(), size, stroked, tiles, clips);
+        assert_eq!(colors, [[0, 0, 255]], "{name}: {warnings:?}");
+        for want in [text, "blending modes", "transparency"] {
+            assert!(warnings.iter().any(|w| w.contains(want)), "{name}, {want}: {warnings:?}");
+        }
+        let (colors, warnings) = run(blank(), size, stroked, tiles, clips);
+        assert!(colors.is_empty() && warnings.is_empty(), "{name}: {colors:?} {warnings:?}");
+    }
 }
 
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
@@ -1207,6 +1808,28 @@ fn pattern_tiles_that_stay_apart_are_one_shape_for_each_part() {
     assert_eq!((count(&k, 62), count(&k, 33)), (2, 2), "FILLPATH and SAVEDC records");
 }
 
+/// The 9-slice guides of a symbol in a pattern's tile cut its instance at the size it has in the
+/// pattern, whatever the scale the pattern is painted at: the corner scales with the pattern.
+#[test]
+fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
+    for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
+        let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
+        // Only the first tile reaches the shape.
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]);
+        let square = |side: f64, fill| Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0));
+        let art = Node::group(NodeId(0), vec![square(100.0, blue()), square(10.0, red())]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(Default::default()));
+        let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Panel".into(), xf: Affine::scale(in_tile) });
+        let mut def = PatternDef::new("panels", vec![Arc::new(instance)]);
+        def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
+        d.patterns.push(def);
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let boxes: Vec<_> = fills(&ops).into_iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).map(|(path, _)| path.control_box()).collect();
+        assert!(boxes.len() == 1 && (boxes[0].x1 - corner).abs() < 1e-6, "{in_tile} in the tile, painted at {scale}: {boxes:?}");
+    }
+}
+
 /// Art reaching past its tile overlaps the next tile's, so the tiles keep their own shapes and
 /// clips, in paint order.
 #[test]
@@ -1219,6 +1842,135 @@ fn pattern_art_past_its_tile_keeps_each_tile_apart() {
     assert!(fills(&ops).len() > 400, "{} fills", fills(&ops).len());
     assert!(clips(&ops) > 200, "each tile's clip stays");
     assert!(warnings.iter().any(|w| w.contains("one shape each")), "{warnings:?}");
+}
+
+/// The operations of an 80 × 80 page filled with a pattern of `art` in a 10 pt tile, painted
+/// through `xf`.
+fn tiled_ops(art: Node, xf: Affine) -> Vec<crate::scene::Op> {
+    let paint = Paint::Pattern { pattern: "lines".into(), xf };
+    let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0)]);
+    let mut def = PatternDef::new("lines", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(def);
+    crate::scene::Scene::new(&d, d.artboards[0].rect, true).run().0
+}
+
+/// A line 2 pt wide down the middle of a 10 pt tile.
+fn tile_line() -> Node {
+    path(shapes::line(Point::new(5.0, 0.0), Point::new(5.0, 10.0)), Paint::None, red(), 2.0)
+}
+
+/// The canvas draws a tile's art under the pattern's placement, its strokes included: a pen in a
+/// tile drawn four times as large is four times as wide, its dashes four times as long.
+#[test]
+fn the_strokes_of_a_scaled_pattern_take_its_scale() {
+    use craft_geom::kurbo::Shape;
+    let mut line = tile_line();
+    line.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 1.0, align_corners: false });
+    let ops = tiled_ops(line, Affine::scale(4.0));
+    // Not the ones of the tiles around the page, which reach it only by their boxes.
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let strokes: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            crate::scene::Op::Stroke { path, pen } => Some((path.bounding_box(), pen)),
+            _ => None,
+        })
+        .filter(|(b, _)| page.contains(b.center()))
+        .collect();
+    assert_eq!(strokes.len(), 4);
+    for (b, pen) in &strokes {
+        assert!((pen.width - 8.0).abs() < 1e-9 && (b.height() - 40.0).abs() < 1e-9, "{b:?}, {pen:?}");
+        assert_eq!(pen.dash, Some(Dash { pattern: vec![12.0, 8.0], offset: 4.0, align_corners: false }));
+    }
+    assert!(strokes.iter().any(|(b, _)| (b.x0 - 20.0).abs() < 1e-9) && strokes.iter().any(|(b, _)| (b.x0 - 60.0).abs() < 1e-9));
+}
+
+/// A tile of 100,000,000 pt drawn at a very small scale is as large on the page as any other.
+#[test]
+fn a_pattern_at_a_very_small_scale_is_written_as_its_tiles() {
+    let line = path(shapes::line(Point::new(5e7, 0.0), Point::new(5e7, 1e8)), Paint::None, red(), 2e7);
+    let paint = Paint::Pattern { pattern: "huge".into(), xf: Affine::scale(4e-7) };
+    let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0)]);
+    let mut def = PatternDef::new("huge", vec![Arc::new(line)]);
+    def.tile = Rect::new(0.0, 0.0, 1e8, 1e8);
+    d.patterns.push(def);
+    let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+    for x in [20.0, 60.0] {
+        let drawn = |op: &crate::scene::Op| match op {
+            crate::scene::Op::Stroke { path, pen } => {
+                let b = craft_geom::kurbo::Shape::bounding_box(path);
+                (b.x0 - x).abs() < 1e-6 && b.y0.abs() < 1e-6 && (b.y1 - 40.0).abs() < 1e-6 && (pen.width - 8.0).abs() < 1e-6
+            }
+            _ => false,
+        };
+        assert!(ops.iter().any(drawn), "the line at {x}: {ops:?}");
+    }
+}
+
+/// No pen draws a stroke that is wider in one direction than in another, so one in a tile that is
+/// stretched is its outline, filled.
+#[test]
+fn the_strokes_of_a_stretched_pattern_are_its_stretched_outlines() {
+    use craft_geom::kurbo::Shape;
+    let ops = tiled_ops(tile_line(), Affine::scale_non_uniform(4.0, 1.0));
+    assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. })), "{ops:?}");
+    let drawn = |x: f64| ops.iter().any(|op| matches!(op, crate::scene::Op::Fill { path, .. } if path.contains(Point::new(x, 25.0))));
+    for x in [0.0, 40.0] {
+        assert_eq!([14.0, 17.0, 23.0, 26.0].map(|at| drawn(x + at)), [false, true, true, false], "the tile at x = {x}");
+    }
+}
+
+/// A gradient in a tile has the pixels its size on the page asks for, across and down.
+#[test]
+fn the_gradients_of_a_scaled_pattern_keep_the_resolution_of_the_page() {
+    // An 8 pt square, placed 32 × 32 pt and 32 × 2 pt large at 72 ppi.
+    for (xf, size, tiles) in [(Affine::scale(4.0), (32, 32), 4), (Affine::scale_non_uniform(4.0, 0.25), (32, 2), 64)] {
+        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let ops = tiled_ops(path(shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)), grad, Paint::None, 0.0), xf);
+        let images: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::Op::Image { image, xf, .. } => Some((image, xf)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), tiles);
+        for (image, xf) in images {
+            let placed = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)));
+            assert_eq!((image.width, image.height), size);
+            assert!((placed.width() - 32.0).abs() < 1e-9 && (placed.x0 % 40.0 - 4.0).abs() < 1e-9, "{placed:?}");
+        }
+    }
+}
+
+/// A gradient is left out for its size on the page, not for that in a tile drawn at another scale.
+#[test]
+fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    let linear = GradientPaint::new(Gradient::default());
+    let mut freeform = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Gradient::default() });
+    let points = [(0.5e-10, Color::WHITE), (3.5e-10, Color::BLACK)].map(|(x, color)| FreeformPoint::new(Point::new(x, 2e-10), color));
+    freeform.set_freeform(Freeform { points: points.to_vec(), ..Default::default() });
+    // A square of 4e-10 pt, 40 pt large on the page or as small as it is.
+    for (grad, scale, images) in [(&linear, 1e11, 1), (&linear, 1.0, 0), (&freeform, 1e11, 1), (&freeform, 1.0, 0)] {
+        let grad = Paint::Gradient(Box::new(grad.clone()));
+        let ops = tiled_ops(path(shapes::rectangle(Rect::new(0.0, 0.0, 4e-10, 4e-10)), grad, Paint::None, 0.0), Affine::scale(scale));
+        let written: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::Op::Image { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written.len(), images, "drawn {scale} times as large");
+        for image in written {
+            // Its colors run from one side of the square to the other.
+            let middle = (image.height / 2 * image.width) as usize;
+            let red = |x: usize| image.rgba[4 * (middle + x)];
+            assert!(red(0).abs_diff(red(image.width as usize - 1)) > 100, "{} to {}", red(0), red(image.width as usize - 1));
+        }
+    }
 }
 
 /// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the

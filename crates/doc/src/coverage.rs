@@ -32,6 +32,19 @@ pub fn mesh_shows_below(mesh: &GradientMesh) -> bool {
     mesh.points.iter().any(|p| p.opacity < 1.0)
 }
 
+/// Whether `p` draws a color. A gradient draws if any stop has positive opacity, or if it has no
+/// stops. For a freeform gradient with explicit points, only their opacity determines whether it draws.
+pub fn draws_color(p: &Paint) -> bool {
+    match p {
+        Paint::None => false,
+        Paint::Gradient(g) => {
+            gradient_has_positive_opacity(g)
+                || (g.gradient.stops.is_empty() && (g.gradient.kind != GradientKind::Freeform || !g.has_freeform_points()))
+        }
+        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+    }
+}
+
 /// Give every stop and point full opacity when a gradient has any visible color.
 pub fn normalize_paint(paint: &mut Paint) {
     if let Paint::Gradient(g) = paint

@@ -36,6 +36,14 @@ pub struct Interaction {
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
     pub(crate) appearance_rows_changed: bool,
+    /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
+    /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
+    /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.
+    pub(crate) resumed_rollbacks: u64,
+    /// How often previews had been taken back ([`Interaction::taken_back`]) when the interaction was kept, or
+    /// [`Interaction::NOT_KEPT`]. A file read for a layer or group that only a preview has made shares it
+    /// ([`crate::cmd::place::PlaceJob`]), to tell whether that layer or group stayed.
+    pub(crate) kept_rollbacks: Arc<std::sync::atomic::AtomicU64>,
     /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
@@ -123,6 +131,12 @@ pub struct Interaction {
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
+    /// Whether the last preview made a copy. One that failed, or that asked for a copy and changed
+    /// nothing, made none.
+    pub(crate) preview_copied: bool,
+    /// Whether this interaction has shown a copy: a preview made one, and it was the last of its batch
+    /// where [`crate::Session::pointer_samples`] fed one.
+    pub(crate) copy_shown: bool,
     /// The bounding box of `selection` in `doc`, measured once for a move drag
     /// ([`crate::Session::move_drag_box`]): each step offsets it by the drag's move.
     pub(crate) move_box: std::sync::OnceLock<Option<vectorcraft_doc::OrientedBox>>,
@@ -150,6 +164,21 @@ pub struct Interaction {
 pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
+    /// [`Interaction::kept_rollbacks`] of an interaction in progress, canceled or dropped.
+    pub(crate) const NOT_KEPT: u64 = u64::MAX;
+
+    /// Notes that the interaction, taken from its document, is not kept. A rollback can bring back one that a step it
+    /// takes back had kept.
+    pub(crate) fn note_not_kept(&self) {
+        self.kept_rollbacks.store(Self::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `rollbacks`, its document's [`crate::DocState::rollbacks`], without the advances that left this interaction's
+    /// preview on show as it was.
+    pub(crate) fn taken_back(&self, rollbacks: u64) -> u64 {
+        rollbacks.saturating_sub(self.resumed_rollbacks)
+    }
+
     /// Whether the preview on show is of character settings for new type.
     pub(crate) fn previews_new_type(&self) -> bool {
         self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
@@ -233,6 +262,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// [`crate::DocState::rollbacks`] when the command began, before the preview was set aside.
+    pub(crate) rollbacks: u64,
     /// Stamps for objects set aside with the preview, restored only with that preview.
     pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
@@ -511,6 +542,10 @@ pub struct UndoScope {
     pub(crate) new_type: NewTypeStart,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    /// [`Session::appearance_item_writes`] when the scope began, if the interaction in progress had moved that row. A
+    /// canceled joined scope keeps what the interaction changed by then, so the row goes back to where it was moved
+    /// unless one was chosen since.
+    pub(crate) preview_moved_row: Option<u64>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
     pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
     pub(crate) row_remaps: u64,
@@ -545,4 +580,19 @@ pub struct UndoScope {
     /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
     /// else none: an Undo and Redo in the scope changes it.
     pub(crate) step_selections: Vec<Arc<Selection>>,
+    /// The rest of the paint state when the scope began, which [`Session::end_undo_scope_dropping_unchanged`]
+    /// compares.
+    pub(crate) remembered_paints: RememberedPaints,
+}
+
+/// The session's paint state besides [`crate::Session::paint`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RememberedPaints {
+    pub(crate) fill_active: bool,
+    pub(crate) last_solid: vectorcraft_color::Color,
+    pub(crate) last_gradient: vectorcraft_color::GradientPaint,
+    pub(crate) recent_colors: Vec<vectorcraft_color::Color>,
+    pub(crate) pending_paint: Option<vectorcraft_color::Paint>,
+    /// The selected gradient stop, midpoint and freeform point.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
 }

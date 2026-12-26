@@ -6,10 +6,12 @@ use super::*;
 
 mod clipfx;
 mod envelopefx;
+mod envelopeimages;
 mod imageoutline;
 mod loneanchor;
 mod maskart;
 mod painted;
+mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
@@ -19,6 +21,24 @@ mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
+}
+
+/// A path with the id `id` and the effects `effects`.
+fn listed(effects: &[Effect], id: u64) -> Node {
+    let mut n = Node::path(vectorcraft_doc::NodeId(id), square(), vectorcraft_doc::Appearance::default_art());
+    n.appearance.effects = effects.to_vec();
+    n
+}
+
+/// [`crate::rasterize_stage`] of an object with the id `id` and the effects `effects`.
+fn stage_of(effects: &[Effect], id: u64) -> Option<Vec<usize>> {
+    crate::rasterize_stage(&listed(effects, id))
+}
+
+/// [`crate::stage_maps`] of an object with the id `id` and the effects `effects`, whose geometry
+/// `geometry` makes.
+fn places_of(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), id: u64) -> Option<Vec<Affine>> {
+    crate::stage_maps(&listed(effects, id), at, geometry)
 }
 
 /// Every image under `n`, in document order (its placement's x).
@@ -55,6 +75,30 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 
 fn all_finite(p: &PathData) -> bool {
     p.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.x.is_finite() && a.p.y.is_finite() && a.h_in.x.is_finite() && a.h_out.y.is_finite())
+}
+
+/// Plug-in, 3D, Pathfinder and Vector Halftone effects can draw another shape for another paint;
+/// raster effects, color adjustments, Crop Marks and the built-in geometry effects do not.
+#[test]
+fn effects_shaped_by_the_paint_they_are_given() {
+    let with = |on_fill: bool, e: Effect| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(1), square(), vectorcraft_doc::Appearance::default_art());
+        if on_fill {
+            n.appearance.items[0].effects_mut().push(e);
+        } else {
+            n.appearance.effects.push(e);
+        }
+        n
+    };
+    for on_fill in [false, true] {
+        for id in ["plugin.test.not-installed", EXTRUDE, REVOLVE, ROTATE, "pathfinder.add", addons::halftone::HALFTONE] {
+            assert!(has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, Effect { visible: false, ..fx(id, json!({})) })), "hidden {id}");
+        }
+        for id in ["stylize.dropShadow", "blur.gaussian", RASTERIZE, "stylize.roundCorners", "distort.transform", CROP_MARKS] {
+            assert!(!has_effect_shaped_by_paint(&with(on_fill, fx(id, json!({})))), "{id}, on a fill {on_fill}");
+        }
+    }
 }
 
 /// Every geometry effect with non-trivial parameters.
@@ -140,6 +184,43 @@ fn geometry_effects_are_deterministic() {
         let a = run(id, params.clone(), &sq);
         let b = run(id, params, &sq);
         assert_eq!(a, b, "{id} is not deterministic");
+    }
+}
+
+/// #14834: with Bevel joins, a live Offset Path that insets a shape with inward corners leaves what
+/// Round joins leave, plus the part between the arc at each of those corners and its flat cut.
+#[test]
+fn a_live_bevel_inset_keeps_a_shape_with_inward_corners() {
+    let corners = [
+        (0.0, 0.0),
+        (50.0, 0.0),
+        (100.0, 90.0),
+        (150.0, 0.0),
+        (200.0, 0.0),
+        (200.0, 200.0),
+        (150.0, 200.0),
+        (150.0, 130.0),
+        (100.0, 190.0),
+        (50.0, 130.0),
+        (50.0, 200.0),
+        (0.0, 200.0),
+    ]
+    .map(Point::from);
+    let letter_m = PathData::single(SubPath::polyline(&corners, true));
+    let area = |p: &PathData| craft_pathops::area(p, craft_geom::FillRule::NonZero);
+    // The angle that the outline turns by at each inward corner.
+    let turns = [2, 7, 9].map(|i| {
+        let (a, b) = ((corners[i] - corners[i - 1]).normalize(), (corners[i + 1] - corners[i]).normalize());
+        a.dot(b).acos()
+    });
+    for d in [11.0, 20.0, 23.0] {
+        let inset = |joins: &str| run("path.offsetPath", json!({"offset": -d, "joins": joins}), &letter_m);
+        let (round, bevel) = (inset("round"), inset("bevel"));
+        // The part of a circle of radius `d` between an arc of `turn` and the arc's chord.
+        let cuts: f64 = turns.iter().map(|turn| d * d / 2.0 * (turn - turn.sin())).sum();
+        let (kept, more) = (area(&round), area(&bevel) - area(&round));
+        assert!(kept > 0.0, "inset by {d}: Round joins leave the shape");
+        assert!(close(more, cuts, 0.02 * cuts), "inset by {d}: Bevel joins leave {more} more than Round joins, not {cuts}");
     }
 }
 
@@ -281,8 +362,17 @@ fn new_warps_take_the_nets_version() {
 fn transform_copies_and_move() {
     let out = run("distort.transform", json!({"moveH": 20, "copies": 3}), &square());
     assert_eq!(out.subpaths.len(), 4);
-    let b = out.bounds().unwrap();
-    assert!(close(b.x1, 160.0, 1e-9));
+    // The square, then three copies, each 20 to the right of the one before.
+    for (k, copy) in out.subpaths.iter().enumerate() {
+        let want = square().transformed(Affine::translate((20.0 * k as f64, 0.0)));
+        assert_eq!(copy.closed, want.subpaths[0].closed, "copy {k}");
+        let (got, want) = (&copy.anchors, &want.subpaths[0].anchors);
+        assert_eq!(got.len(), want.len(), "copy {k}: {got:?}");
+        for (a, b) in got.iter().zip(want) {
+            let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(got, want)| got.distance(want));
+            assert!(off.iter().all(|&d| d < 1e-9), "copy {k}: {a:?} is not {b:?}");
+        }
+    }
     let r = run("distort.transform", json!({"scaleH": 50, "scaleV": 50}), &square()).bounds().unwrap();
     assert!(close(r.width(), 50.0, 1e-9) && close(r.center().x, 50.0, 1e-9));
     let f = run("distort.transform", json!({"reflectX": true, "moveV": 5}), &square()).bounds().unwrap();
@@ -376,7 +466,8 @@ fn stacked_transform_copies_stay_within_the_image_budget() {
         crate::reshape::transform_placed_within(&mut art, m, 1000, 100);
         counts.push(count(&art));
     }
-    assert_eq!(counts, [100, 100, 100], "99 copies, then no room for a copy of them");
+    // The art's group, the group of the copies and 98 images.
+    assert_eq!(counts, [98, 98, 98], "97 copies, then no room for a copy of them");
     // Within the budget every copy is made, and the effect's own budget takes a thousand copies.
     let mut art = Node::group(id, vec![Arc::new(image())]);
     crate::reshape::transform_placed_within(&mut art, m, 24, 100);
@@ -391,6 +482,20 @@ fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     use vectorcraft_doc::{ImageObject, NodeId};
     let im = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
+}
+
+/// [`warp_test_image`] with its top right corner moved out.
+fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+    let mut image = (*warp_test_image(id)).clone();
+    let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+    image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
+    std::sync::Arc::new(image)
+}
+
+/// A square path under the image of [`warp_test_image`].
+fn warp_test_square(id: u64) -> std::sync::Arc<Node> {
+    let path = shapes::rectangle(Rect::new(0.0, 60.0, 40.0, 100.0));
+    std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(id), path, vectorcraft_doc::Appearance::default()))
 }
 
 /// How many images `art` holds, and the keys they have.
@@ -435,6 +540,48 @@ fn warped_images_stay_within_the_object_budget() {
     let max = art.count() + 2 * cost;
     assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
+    // A limit on the work takes the pieces of both before they are made, or refuses them.
+    for (room, images) in [(2 * cost - 1, 2), (2 * cost, 400)] {
+        let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
+        let warped = warp(&mut art, 1);
+        let mut left = room;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!(made, (images == 400).then_some((true, 0)), "room for {room} objects");
+        assert_eq!(warp_test_images(&art), (images, k()), "room for {room} objects");
+        assert!(images == 2 || left == 0, "{left} of {room} objects left");
+    }
+    // An image squashed to no height is not cut, so it takes no room from the image beside it:
+    // undistorted and squashed between two warps, or distorted and squashed after one.
+    for (distorted, after) in [(false, true), (true, false)] {
+        let squashed = if distorted { distorted_warp_test_image(2) } else { warp_test_image(2) };
+        let mut art = Node::group(NodeId(1), vec![squashed, warp_test_image(3)]);
+        let mut warped = warp(&mut art, 1);
+        if let Some(NodeKind::Image(im)) = art.children_mut().map(|c| &mut Arc::make_mut(&mut c[0]).kind) {
+            im.xf = Affine::scale_non_uniform(1.0, 0.0) * im.xf;
+        }
+        if after {
+            crate::reshape::mark_warped_images(&mut art, &lift, &none, false, &mut 0, &mut warped);
+        }
+        let mut left = cost;
+        let max = art.count() + cost;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, max), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!((made, left), (Some((true, 0)), 0), "distorted: {distorted}");
+        assert_eq!(warp_test_images(&art), (201, k()), "distorted: {distorted}");
+    }
+    // A distorted image that a Warp bends and a Transform then flattens is not cut. A limit without
+    // room to measure it bent still refuses the art, as the Transform is placed by those bounds.
+    let (arc, flat) = (fx("warp.arc", json!({"bend": 50})), fx("distort.transform", json!({"scaleV": 0})));
+    let run = || {
+        let mut art = Node::group(NodeId(1), vec![distorted_warp_test_image(2), warp_test_square(3)]);
+        crate::reshape::reshape_leaves_within(&mut art, &[&arc, &flat], Budget::EFFECTS, None);
+        (art.children().and_then(|c| c[1].geometric_bounds()), 0)
+    };
+    let placed = run();
+    for (mut left, room) in [(cost - 1, false), (2 * cost, true)] {
+        assert_eq!(vectorcraft_doc::live::with_inner_placement_work(&mut left, run), room.then_some(placed), "room to measure: {room}");
+    }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
     // second of them kept, with an image after them, and its image sits in a group of its own:
@@ -709,6 +856,56 @@ fn effects_after_a_warp_reshape_an_images_frame_and_not_its_pieces() {
             assert!((piece.xf * p).distance(want) < 1e-6, "{p:?}: {:?} {want:?}", piece.xf * p);
         }
     }
+}
+
+/// The pieces an image's own Warp cuts it into take the effects of the group around it after that
+/// Warp: a Warp or Transform effect moves the corners of each piece, and the other effects leave the
+/// pieces as they are and reshape the image's frame.
+#[test]
+fn a_groups_effects_move_the_pieces_of_an_image_warped_by_its_own() {
+    use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+    let doc = Document::new(200.0, 200.0);
+    let arc = fx("warp.arc", json!({"bend": 50, "version": 1}));
+    let mut image = (*warp_test_image(1)).clone();
+    image.appearance.effects = vec![arc.clone()];
+    let in_group = |e: &Effect| {
+        let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(image.clone())]);
+        g.appearance.effects = vec![e.clone()];
+        crate::evaluate_container(Some(&doc), &g).unwrap()
+    };
+    let f1 = crate::warp::warp_map(Rect::new(0.0, 0.0, 40.0, 40.0), crate::warp::WarpStyle::Arc, &merged_params("warp.arc", &arc.params));
+    let bounds = crate::reshape::reshape(None, &image, None).unwrap().geometric_bounds().unwrap();
+    let flag = fx("warp.flag", json!({"bend": 30, "version": 1}));
+    let f2 = crate::warp::warp_map(bounds, crate::warp::WarpStyle::Flag, &merged_params("warp.flag", &flag.params));
+    let moved = |p: Point| p + craft_geom::Vec2::new(100.0, 0.0);
+    let stays = |p: Point| p;
+    let cases: [(Effect, &dyn Fn(Point) -> Point); 4] = [
+        (flag, &f2),
+        (fx("distort.transform", json!({"moveH": 100})), &moved),
+        (fx("path.offsetPath", json!({"offset": -2})), &stays),
+        (fx("distort.roughen", json!({"size": 5, "detail": 10})), &stays),
+    ];
+    for (e, f) in cases {
+        let art = in_group(&e);
+        let mut pieces = vec![];
+        art.walk(&mut |c| pieces.extend(vectorcraft_doc::live::warp_piece_corners(c).zip(c.warp_piece_image().cloned())));
+        assert_eq!(pieces.len(), 200, "{}: the image is cut once", e.id);
+        // Two pieces a cell of 4 by 4 pixels, by rows: the image of each stands where the maps take the
+        // pixels at its corners, and its triangle reaches at most half a point past them.
+        for (at, (corners, piece)) in pieces.iter().enumerate() {
+            let (x, y) = (4.0 * (at / 2 % 10) as f64, 4.0 * (at / 20) as f64);
+            let pixels = if at % 2 == 0 { [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)] } else { [(0.0, 0.0), (4.0, 4.0), (0.0, 4.0)] };
+            let NodeKind::Image(piece) = &piece.kind else { panic!("{}: an image", e.id) };
+            for (corner, (dx, dy)) in corners.iter().zip(pixels) {
+                let p = Point::new(x + dx, y + dy);
+                let want = f(f1(p));
+                assert!((piece.xf * p).distance(want) < 1e-6, "{} piece {at}: {:?} {want:?}", e.id, piece.xf * p);
+                assert!(corner.distance(want) < 0.5 + 1e-6, "{} piece {at}: {corner:?} {want:?}", e.id);
+            }
+        }
+    }
+    let copied = in_group(&fx("distort.transform", json!({"moveH": 100, "copies": 2})));
+    assert_eq!(warp_test_images(&copied).0, 600, "each copy has the pieces");
 }
 
 /// A warp with no version (VectorCraft's earlier map) bends an image's pixels with that map, as it
@@ -1539,8 +1736,9 @@ fn images_and_symbol_instances_share_the_copy_budget() {
     let (mut images, mut instances) = (vec![], vec![]);
     image_xs(&art, &mut images);
     instance_xs(&art, &mut instances);
-    // The image takes the 98 copies there is room for; none is left for the instance.
-    assert_eq!((images.len(), instances.len()), (99, 1));
+    // Beside the art's group, the instance and the group of the copies, there is room for the image
+    // and 96 copies of it; none is left for the instance.
+    assert_eq!((images.len(), instances.len()), (97, 1));
 }
 
 /// As a path's do, a Transform effect's copies of an image stop before one reaches further than
@@ -1574,14 +1772,32 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 
 #[test]
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
-    let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
-    let a = bloat.subpaths[0].anchors[0].p;
-    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
-    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
-    let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
-    let a = pucker.subpaths[0].anchors[0].p;
-    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
+    // The corner (0, 0) of the square around (50, 50), whose handles lie on it.
+    let corner = |amount: f64| {
+        let out = run("distort.puckerBloat", json!({"amount": amount}), &square());
+        assert_eq!(out.subpaths[0].anchors.len(), 4, "{amount}: no anchors are added");
+        out.subpaths[0].anchors[0]
+    };
+    let near = |p: Point, x: f64, y: f64| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9;
+    // Where the anchor goes, on both axes; its handles go as far the other way.
+    for (amount, anchor) in [(50.0, 25.0), (-50.0, -25.0), (100.0, 50.0), (200.0, 100.0), (-200.0, -100.0)] {
+        let (a, handle) = (corner(amount), -anchor);
+        assert!(near(a.p, anchor, anchor), "{amount}: the anchor {a:?}");
+        assert!(near(a.h_in, handle, handle) && near(a.h_out, handle, handle), "{amount}: the handles {a:?}");
+    }
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
+}
+
+#[test]
+fn pucker_bloat_moves_a_curves_own_handles() {
+    use craft_geom::Anchor;
+    let (p, q) = (Point::new(0.0, 0.0), Point::new(100.0, 100.0));
+    let anchors = vec![Anchor::with_handles(p, p, Point::new(40.0, 0.0)), Anchor::with_handles(q, Point::new(100.0, 60.0), q)];
+    let path = PathData::single(SubPath::new(anchors, false));
+    let out = crate::distort::pucker_bloat(&path, Rect::new(0.0, 0.0, 100.0, 100.0), -50.0);
+    let [a, z] = [out.subpaths[0].anchors[0], out.subpaths[0].anchors[1]];
+    assert_eq!((a.p, a.h_out), (Point::new(-25.0, -25.0), Point::new(45.0, 25.0)));
+    assert_eq!((z.p, z.h_in), (Point::new(125.0, 125.0), Point::new(75.0, 55.0)));
 }
 
 #[test]
@@ -1728,6 +1944,30 @@ fn zigzag_ridge_count_and_amplitude() {
     assert_eq!(out.anchor_count(), 4 * 5);
     let b = out.bounds().unwrap();
     assert!(b.width() > 100.0 && b.width() <= 120.0 + 1e-6, "{b:?}");
+    // A ridge at each corner and four between, a fifth of the side apart, each 10 out and across the side from the
+    // one before. A ridge of the side points straight out, and one of a corner halfway between its two sides.
+    let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
+    let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
+    // Square to a side, to the same hand of each.
+    let normal = |side: usize| {
+        let along = (corners[(side + 1) % 4] - corners[side % 4]).normalize();
+        craft_geom::Vec2::new(-along.y, along.x)
+    };
+    for side in 0..4 {
+        let (from, to) = (corners[side], corners[(side + 1) % 4]);
+        let along = (to - from).normalize();
+        // From the ridge of the first corner to the one of the next.
+        let off: Vec<_> = (0..=5).map(|j| ridges[(side * 5 + j) % ridges.len()] - from.lerp(to, j as f64 / 5.0)).collect();
+        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {off:?}");
+        assert!(off[1..5].iter().all(|v| close(v.dot(along), 0.0, 1e-3)), "side {side}: {off:?}");
+        // As far out of the side as out of the one it meets there, or as far in. The other diagonal of the corner goes
+        // out of one side and into the other.
+        for (corner, beside) in [(off[0], side + 3), (off[5], side + 1)] {
+            let (out_of_side, out_of_beside) = (corner.dot(normal(side)), corner.dot(normal(beside)));
+            assert!(close(out_of_side.abs(), 50f64.sqrt(), 1e-3) && close(out_of_side, out_of_beside, 1e-3), "side {side}: {corner:?} in {off:?}");
+        }
+        assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {off:?}");
+    }
 }
 
 #[test]
@@ -1747,11 +1987,10 @@ fn zigzag_spaces_ridges_evenly_along_a_straight_line() {
 }
 
 /// #2343: Smooth points make a continuous wave, not a zigzag with rounded tips. Every peak and
-/// valley is a smooth point whose handles run parallel to the line, and the curve between them
-/// follows a cosine, even where the ridges are much taller than they are apart.
+/// valley is a smooth point whose handles run parallel to the line and reach halfway to the next
+/// ridge, even where the ridges are much taller than they are apart.
 #[test]
 fn zigzag_smooth_is_a_wave() {
-    use craft_geom::kurbo::ParamCurve;
     let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0)], false));
     for size in [3.0, 30.0] {
         let out = run("distort.zigZag", json!({"ridges": 9, "points": "smooth", "size": size}), &line);
@@ -1760,13 +1999,140 @@ fn zigzag_smooth_is_a_wave() {
         for a in &sp.anchors {
             assert!(close(a.h_in.y, a.p.y, 1e-9) && close(a.h_out.y, a.p.y, 1e-9), "size {size}: handles not level at {a:?}");
         }
-        for i in 0..sp.segment_count() {
-            let c = sp.segment(i);
-            for k in 0..=20 {
-                let q = c.eval(k as f64 / 20.0);
-                let want = -size * (std::f64::consts::PI * q.x / 10.0).cos();
-                assert!((q.y - want).abs() < 0.03 * size, "size {size}: {q:?} off the wave ({want})");
+        for (i, a) in sp.anchors.iter().enumerate() {
+            let (x, up) = (10.0 * i as f64, if i.is_multiple_of(2) { -size } else { size });
+            assert!(close(a.p.x, x, 1e-3) && close(a.p.y, up, 1e-9), "size {size}: ridge {i} at {:?}", a.p);
+            let before = if i == 0 { x } else { x - 5.0 };
+            let after = if i == 10 { x } else { x + 5.0 };
+            assert!(close(a.h_in.x, before, 1e-3) && close(a.h_out.x, after, 1e-3), "size {size}: handles of ridge {i}: {a:?}");
+        }
+    }
+}
+
+/// The ridge on a corner between straight sides stands square to the line between the points one step
+/// before and after it: on a 100 by 50 pt rectangle it leans toward the short side.
+#[test]
+fn zigzag_on_a_corner_stands_square_to_the_steps_beside_it() {
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0));
+    for points in ["corner", "smooth"] {
+        // With 5 points a side, the corners' ridges point outward and inward in turn.
+        let out = run("distort.zigZag", json!({"ridges": 4, "points": points, "size": 2}), &rect);
+        let sp = &out.subpaths[0];
+        assert_eq!(sp.anchors.len(), 20, "{points}");
+        let unit = 1.0 / 5f64.sqrt();
+        let mut before = 0.0;
+        for (side, corner) in rect.subpaths[0].anchors.iter().enumerate() {
+            let a = &sp.anchors[side * 5];
+            let out_x = if corner.p.x > 50.0 { 1.0 } else { -1.0 };
+            let out_y = if corner.p.y > 25.0 { 1.0 } else { -1.0 };
+            let off = a.p - corner.p;
+            // The steps are 20 pt along the long sides and 10 pt along the short ones.
+            assert!(close(off.x.abs(), 2.0 * unit, 1e-3) && close(off.y.abs(), 4.0 * unit, 1e-3), "{points}: corner {side} moved by {off:?}");
+            assert!(off.x * out_x * off.y * out_y > 0.0, "{points}: corner {side} moves straight out or in: {off:?}");
+            let outward = off.x * out_x + off.y * out_y;
+            assert!(side == 0 || outward * before < 0.0, "{points}: corner {side} moves the same way as the one before: {off:?}");
+            before = outward;
+            if points == "smooth" {
+                // Its handles run along that line, half a step long each.
+                let (h_in, h_out) = ((a.h_in - a.p).hypot(), (a.h_out - a.p).hypot());
+                let (short, long) = (h_in.min(h_out), h_in.max(h_out));
+                assert!(close(short, 5.0, 1e-3) && close(long, 10.0, 1e-3), "corner {side}: handles of {h_in} and {h_out}");
+                assert!((a.h_out - a.p).dot(off).abs() < 1e-3 && (a.h_in - a.p).dot(off).abs() < 1e-3, "corner {side}: {a:?}");
             }
+        }
+    }
+}
+
+/// The ridge on a smooth point stands square to the path, not to the line between the points beside
+/// it, where a straight side runs into a curve. A size of 0 then leaves the path as it is.
+#[test]
+fn zigzag_on_a_smooth_point_stands_square_to_the_path() {
+    use craft_geom::Anchor;
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    // 40 pt along the x axis, then a quarter of a circle of 20 pt that turns down the page.
+    let (a, joint, b) = (Point::new(0.0, 0.0), Point::new(40.0, 0.0), Point::new(60.0, 20.0));
+    let path = PathData::single(SubPath::new(
+        vec![
+            Anchor::with_handles(a, a, a),
+            Anchor::with_handles(joint, joint, Point::new(51.046, 0.0)),
+            Anchor::with_handles(b, Point::new(60.0, 8.954), b),
+        ],
+        false,
+    ));
+    for points in ["corner", "smooth"] {
+        let out = run("distort.zigZag", json!({"ridges": 4, "points": points, "size": 6}), &path);
+        assert_eq!(out.anchor_count(), 11, "{points}");
+        let off = out.subpaths[0].anchors[5].p - joint;
+        assert!(close(off.x, 0.0, 2e-3) && close(off.y.abs(), 6.0, 1e-3), "{points}: moved by {off:?}");
+    }
+    let out = run("distort.zigZag", json!({"ridges": 4, "points": "smooth", "size": 0}), &path);
+    let sp = &out.subpaths[0];
+    assert_eq!(sp.segment_count(), 10);
+    for i in 0..sp.segment_count() {
+        let (piece, whole) = (sp.segment(i), path.subpaths[0].segment(i / 5));
+        for k in 0..=10 {
+            let q = piece.eval(k as f64 / 10.0);
+            let off = whole.nearest(q, 1e-9).distance_sq.sqrt();
+            assert!(off < 2e-3, "piece {i}: {q:?} lies {off} pt off the path");
+        }
+    }
+}
+
+/// Smooth ridges of no size leave a curve as it is: their handles are those of its pieces.
+#[test]
+fn zigzag_smooth_of_no_size_keeps_a_curve() {
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    let oval = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
+    let out = run("distort.zigZag", json!({"ridges": 4, "points": "smooth", "size": 0}), &oval);
+    let sp = &out.subpaths[0];
+    assert_eq!(sp.anchors.len(), 20);
+    for i in 0..sp.segment_count() {
+        let (piece, whole) = (sp.segment(i), oval.subpaths[0].segment(i / 5));
+        for k in 0..=10 {
+            let q = piece.eval(k as f64 / 10.0);
+            let off = whole.nearest(q, 1e-9).distance_sq.sqrt();
+            assert!(off < 2e-3, "piece {i}: {q:?} lies {off} pt off the oval");
+        }
+    }
+}
+
+/// A curve that starts at a retracted or a very short handle still gets smooth ridges: the first one
+/// has a handle a sixth of the step long.
+#[test]
+fn zigzag_smooth_gives_a_retracted_end_a_handle() {
+    use craft_geom::kurbo::ParamCurveArclen;
+    let (a, b) = (Point::new(0.0, 0.0), Point::new(90.0, 30.0));
+    for start in [a, Point::new(0.0, 0.001)] {
+        let curve = PathData::single(SubPath::new(
+            vec![craft_geom::Anchor::with_handles(a, a, start), craft_geom::Anchor::with_handles(b, Point::new(60.0, 60.0), b)],
+            false,
+        ));
+        let len = curve.subpaths[0].segment(0).arclen(1e-6);
+        let out = run("distort.zigZag", json!({"ridges": 2, "points": "smooth", "size": 6}), &curve);
+        let first = &out.subpaths[0].anchors[0];
+        assert!(close((first.h_out - first.p).hypot(), len / 18.0, 1e-3), "{start:?}: {first:?}");
+    }
+}
+
+/// A line whose anchors have handles along it, rounded as a file writes them, gets the same wave as
+/// one without.
+#[test]
+fn zigzag_smooth_treats_a_line_with_handles_as_a_line() {
+    let (a, b) = (Point::new(0.0, 0.0), Point::new(100.0, 37.0));
+    let line = PathData::single(SubPath::polyline(&[a, b], false));
+    let wave = |p: &PathData| run("distort.zigZag", json!({"ridges": 9, "points": "smooth", "size": 5}), p);
+    let plain = wave(&line);
+    assert_eq!(plain.anchor_count(), 11);
+    for (out, back) in [
+        (Point::new(33.3333, 12.3333), Point::new(66.6667, 24.6667)),
+        (Point::new(33.333, 12.334), Point::new(66.667, 24.666)),
+        (Point::new(33.33, 12.34), Point::new(66.67, 24.66)),
+    ] {
+        let anchors = vec![craft_geom::Anchor::with_handles(a, a, out), craft_geom::Anchor::with_handles(b, back, b)];
+        let with_handles = wave(&PathData::single(SubPath::new(anchors, false)));
+        for (p, q) in plain.subpaths[0].anchors.iter().zip(&with_handles.subpaths[0].anchors) {
+            let off = [(p.p, q.p), (p.h_in, q.h_in), (p.h_out, q.h_out)].map(|(p, q)| (p - q).hypot());
+            assert!(off.iter().all(|d| *d < 0.02), "{out:?}: {p:?} and {q:?}");
         }
     }
 }
@@ -1806,6 +2172,106 @@ fn zigzag_spaces_ridges_by_length_on_an_uneven_curve() {
     assert_eq!(along.len(), 5);
     for (k, share) in along.iter().enumerate() {
         assert!(close(*share, k as f64 / 4.0, 1e-3), "{along:?}");
+    }
+}
+
+/// Segments as long as Free Distort can make them are divided by their length too: kurbo's search
+/// for the points never ends on them.
+#[test]
+fn zigzag_and_roughen_divide_a_far_segment_by_its_length() {
+    use craft_geom::Anchor;
+    let (a, b) = (Point::ZERO, Point::new(4e17, 0.0));
+    let uneven = vec![Anchor::with_handles(a, a, Point::new(4e16, 0.0)), Anchor::with_handles(b, Point::new(8e16, 0.0), b)];
+    // Roughen makes two pieces, as each may be 2.5e17 pt long.
+    let zig_zag = json!({"ridges": 1, "points": "corner", "size": 0});
+    let roughen = json!({"size": 0, "detail": 72.0 / 2.5e17});
+    for ends in [uneven, vec![Anchor::corner(a), Anchor::corner(b)]] {
+        let path = PathData::single(SubPath::new(ends, false));
+        for (id, params) in [("distort.zigZag", &zig_zag), ("distort.roughen", &roughen)] {
+            let out = run(id, params.clone(), &path);
+            let xs: Vec<f64> = out.subpaths[0].anchors.iter().map(|q| q.p.x / 4e17).collect();
+            assert!(matches!(xs[..], [x0, x1, x2] if x0 == 0.0 && close(x1, 0.5, 1e-9) && x2 == 1.0), "{id}: {xs:?}");
+        }
+    }
+}
+
+/// Twice the length of this segment is past the largest number, and Roughen still places its
+/// second point two thirds of the way along.
+#[test]
+fn roughen_divides_a_segment_near_the_largest_length_evenly() {
+    use craft_geom::Anchor;
+    let ends = vec![Anchor::corner(Point::new(-5e307, 0.0)), Anchor::corner(Point::new(5e307, 0.0))];
+    let path = PathData::single(SubPath::new(ends, false));
+    // Three pieces, as each may be 4e307 pt long.
+    let params = json!({"size": 0, "detail": 72.0 / 4e307});
+    let out = crate::distort::roughen(&path, Rect::new(-5e307, 0.0, 5e307, 0.0), &params, 100);
+    let xs: Vec<f64> = out.subpaths[0].anchors.iter().map(|q| q.p.x / 1e308).collect();
+    let even = matches!(xs[..], [x0, x1, x2, x3] if x0 == -0.5 && close(x1, -1.0 / 6.0, 1e-9) && close(x2, 1.0 / 6.0, 1e-9) && x3 == 0.5);
+    assert!(even, "{xs:?}");
+}
+
+/// The sums and squares of these coordinates pass the largest number, though every point, normal and
+/// handle the effects make is within it. An ordinary line in the same path keeps its ridges too.
+#[test]
+fn zigzag_and_roughen_keep_real_points_on_very_far_segments() {
+    use craft_geom::Anchor;
+    let line = |a: f64, b: f64| SubPath::new(vec![Anchor::corner(Point::new(a, 0.0)), Anchor::corner(Point::new(b, 0.0))], false);
+    let finite = |out: &PathData| out.subpaths[0].anchors.iter().all(|q| q.p.is_finite() && q.h_in.is_finite() && q.h_out.is_finite());
+    // Twice 1.5e308 pt counts as the largest number, about 1.8e308, so Roughen makes fewer pieces.
+    for (far, pieces) in [(1.5e200, 5), (1.5e308, 3)] {
+        let path = PathData::new(vec![line(-far, far), line(0.0, 100.0)]);
+        let bounds = Rect::new(-far, 0.0, far, 0.0);
+        // Both effects find a length to 1e-4 pt, which is 1e-6 of the ordinary line.
+        let at = |out: &PathData, sub: usize, size: f64, xs: &[f64]| {
+            let anchors = &out.subpaths[sub].anchors;
+            anchors.len() == xs.len() && anchors.iter().zip(xs).all(|(q, x)| close(q.p.x / size, *x, (2e-4 / size).max(1e-9)))
+        };
+        let share = |j: usize| j as f64 / pieces as f64;
+        let detail = 72.0 / (far / 1.5 * 0.7);
+        for points in ["corner", "smooth"] {
+            let out = crate::distort::zig_zag(&path, bounds, &json!({"ridges": 3, "size": 10, "points": points}), 100);
+            assert!(finite(&out) && at(&out, 0, far, &[-1.0, -0.5, 0.0, 0.5, 1.0]), "{far:e} {points}: {out:?}");
+            assert!(at(&out, 1, 100.0, &[0.0, 0.25, 0.5, 0.75, 1.0]), "{far:e} {points}: {out:?}");
+            for sub in &out.subpaths {
+                let ys: Vec<f64> = sub.anchors.iter().map(|q| q.p.y).collect();
+                assert_eq!(ys, [-10.0, 10.0, -10.0, 10.0, -10.0], "{far:e} {points}");
+                let handles = sub.anchors[1].h_out != sub.anchors[1].p;
+                assert_eq!(handles, points == "smooth", "{far:e} {points}: {sub:?}");
+            }
+
+            // Moved points sit at even parameters.
+            let params = json!({"size": 10, "relative": false, "detail": detail, "points": points});
+            let moved = crate::distort::roughen(&path, bounds, &params, 100);
+            let xs: Vec<f64> = (0..=pieces).map(share).map(|t| 2.0 * (3.0 * t * t - 2.0 * t * t * t) - 1.0).collect();
+            assert!(finite(&moved) && at(&moved, 0, far, &xs), "{far:e} {points}: {moved:?}");
+            assert!(moved.subpaths[0].anchors.iter().any(|q| q.p.y != 0.0), "{far:e} {points}: {moved:?}");
+            let relative = crate::distort::roughen(&path, bounds, &json!({"size": 1, "detail": detail, "points": points}), 100);
+            assert!(finite(&relative), "{far:e} {points}: {relative:?}");
+        }
+        let split = crate::distort::roughen(&path, bounds, &json!({"size": 0, "detail": detail}), 100);
+        let xs: Vec<f64> = (0..=pieces).map(share).map(|s| 2.0 * s - 1.0).collect();
+        assert!(finite(&split) && at(&split, 0, far, &xs), "{far:e}: {split:?}");
+    }
+}
+
+/// A short line far out has a normal and its ridges are spaced along it, so smooth ridges keep their
+/// handles.
+#[test]
+fn zigzag_keeps_the_normals_and_handles_of_a_short_line_far_out() {
+    use craft_geom::{Anchor, CubicBez, Vec2};
+    for x in [2.0f64.powi(512), 1e200, 1.5e308] {
+        let (a, b) = (Point::new(x, 0.0), Point::new(x, 100.0));
+        for t in [0.0, 0.5, 1.0] {
+            let n = crate::util::normal_at(&CubicBez::new(a, a, b, b), t);
+            assert!((n - Vec2::new(1.0, 0.0)).hypot() < 1e-12, "{x:e} at {t}: {n:?}");
+        }
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(a), Anchor::corner(b)], false));
+        let out = crate::distort::zig_zag(&path, Rect::new(x, 0.0, x, 100.0), &json!({"ridges": 1, "size": 10, "points": "smooth"}), 100);
+        let anchors = &out.subpaths[0].anchors;
+        let ys: Vec<f64> = anchors.iter().map(|q| q.p.y).collect();
+        assert!(matches!(ys[..], [y0, y1, y2] if y0 == 0.0 && close(y1, 50.0, 1e-3) && y2 == 100.0), "{x:e}: {ys:?}");
+        // Half of the 50 pt to the next ridge, as on any straight segment.
+        assert!(close(anchors[1].h_out.y - ys[1], 25.0, 1e-3), "{x:e}: {:?}", anchors[1]);
     }
 }
 
@@ -2357,6 +2823,36 @@ fn rasterize_compose_samples_the_grid_it_is_given() {
     }
 }
 
+/// A part whose columns or rows lie where an `f64` no longer tells one from the next is still read
+/// a column and a row at a time: one raster pixel over four image pixels takes their average.
+#[test]
+fn rasterize_compose_reads_a_part_far_from_the_corner() {
+    const FAR: usize = 1 << 53;
+    let r = match raster_effects(&[fx(RASTERIZE, json!({}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    let (far, long) = (FAR as f64, (FAR + 4) as f64);
+    let image = [[0; 4], [80; 4], [160; 4], [240; 4]].concat();
+    for (name, to_doc, size, at, whole) in [
+        ("columns", Affine::new([4.0, 0.0, 0.0, 1.0, far, 0.0]), (4, 1), (FAR, 0), (Rect::new(0.0, 0.0, long, 1.0), FAR + 4, 1)),
+        ("rows", Affine::new([1.0, 0.0, 0.0, 4.0, 0.0, far]), (1, 4), (0, FAR), (Rect::new(0.0, 0.0, 1.0, long), 1, FAR + 4)),
+    ] {
+        let space = PixelSpace {
+            to_doc,
+            px: 1.0,
+            center: Point::new(0.5, 0.5),
+            size: craft_geom::Vec2::new(1.0, 1.0),
+            channels: pixel::Channels::Rgb,
+            line: 1.0,
+            extent: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let mut data = vec![7; 4];
+        r.compose_part(&mut data, 1, 1, 0, &space, &image, size, at, whole);
+        assert_eq!(data, [120; 4], "{name}");
+    }
+}
+
 /// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
 /// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
 /// black that covers it.
@@ -2526,6 +3022,10 @@ fn a_repeat_of_a_symbol_whose_art_is_a_repeat_shares_the_instance_budget() {
 #[test]
 fn a_distance_parameters_range_comes_from_its_documentation() {
     assert_eq!(length_range("stylize.glowingEdges", "edgeWidth"), Some(1.0..=14.0));
+    // The width of a painted stroke is a distance too.
+    assert_eq!(length_range("artistic.coloredPencil", "pencilWidth"), Some(1.0..=24.0));
+    assert_eq!(length_range("artistic.paintDaubs", "brushSize"), Some(1.0..=50.0));
+    assert_eq!(length_range("artistic.paletteKnife", "strokeSize"), Some(1.0..=50.0));
     // A distance documented without a range, and unknown effects and parameters, have none.
     assert_eq!(length_range("path.offsetPath", "offset"), None);
     assert_eq!(length_range("stylize.glowingEdges", "edgeBrightness"), None);
@@ -2546,6 +3046,21 @@ fn a_number_parameters_range_comes_from_its_documentation() {
     assert_eq!(number_range("blur.gaussian", "radius"), None);
     assert_eq!(number_range("blur.radial", "method"), None);
     assert_eq!(number_range("no.such", "amount"), None);
+}
+
+/// Smart Blur's Threshold is documented in levels, and the effect draws one past an end as that end.
+#[test]
+fn a_level_parameters_range_comes_from_its_documentation() {
+    assert_eq!(level_range("blur.smart", "threshold"), Some(0.1..=100.0));
+    for (past, end) in [(0.0, 0.1), (250.0, 100.0)] {
+        let drawn = |threshold: f64| crate::pixel::parse("blur.smart", &json!({"threshold": threshold}));
+        assert_eq!(drawn(past), drawn(end), "{past}");
+    }
+    // Distances, plain numbers, and unknown effects and parameters have none.
+    assert_eq!(level_range("blur.smart", "radius"), None);
+    assert_eq!(level_range("blur.radial", "amount"), None);
+    assert_eq!(level_range("blur.smart", "amount"), None);
+    assert_eq!(level_range("no.such", "threshold"), None);
 }
 
 /// The effects that draw a texture surface have the range they keep its scaling and relief within.

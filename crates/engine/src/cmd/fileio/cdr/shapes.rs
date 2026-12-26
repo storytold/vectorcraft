@@ -1,7 +1,8 @@
 //! A drawing's objects as VectorCraft art: paths, live rectangles and ellipses, groups, solid
-//! fills and strokes, and the spot colors they and the text use as swatches.
+//! fills and strokes, and the spot colors they and the text use as swatches. Fills of tiles are
+//! made in [`super::tiles`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_cdr::Warning;
@@ -11,6 +12,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData};
+use vectorcraft_doc::swatches::FreeSwatchNames;
 use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeKind};
 
 /// The most nested groups mapped; the reader holds nesting well below it.
@@ -18,6 +20,18 @@ const MAX_DEPTH: usize = 256;
 /// The width, in points, of a stroke made from an outline of width 0: the width PDF import gives a
 /// line width of 0 (`crates/pdf/src/import/state.rs`).
 const HAIRLINE: f64 = 0.25;
+
+#[cfg(test)]
+thread_local! {
+    /// How many swatch names [`Builder::finish_swatches`] has read or looked up on this thread.
+    static NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one swatch name read or looked up, for the tests.
+fn count_name() {
+    #[cfg(test)]
+    NAMES.with(|n| n.set(n.get() + 1));
+}
 
 pub(super) struct Builder {
     pub(super) doc: Document,
@@ -42,15 +56,34 @@ pub(super) struct Builder {
     /// of the use it was worked out from (`None`: the file stores no color for it).
     spots: Vec<(String, Color, Option<f32>)>,
     spot_index: HashMap<String, usize>,
+    /// Paints of spot colors past [`super::MAX_SPOTS`] became process colors.
+    pub(super) spots_cut: bool,
     /// The bitmaps already stored in the document.
     pub(super) bitmaps: super::bitmaps::Stored,
+    /// The addresses of the bitmaps stored in any colors.
+    pub(super) bitmaps_seen: HashSet<usize>,
+    /// How many pixels of 1-bit bitmaps may still be stored again in other colors
+    /// ([`super::bitmaps::MAX_RECOLORED_PIXELS`] at the start).
+    pub(super) recolored_left: u64,
+    /// The pattern swatches already made for fills of tiles.
+    pub(super) patterns: super::tiles::Made,
+    /// How many rectangles the tiles of two-color pictures may still take
+    /// ([`super::tiles::MAX_ALL_CELLS`] at the start).
+    pub(super) cells_left: usize,
+    /// The CMYK or spot colors of a two-color pattern became the RGB pixels of an image.
+    pub(super) pattern_inks_lost: bool,
+    /// The names the document's swatches and the drawing's spot colors leave free.
+    pub(super) names: FreeSwatchNames,
     /// How many bitmaps were left out because they lay past the document's range or could not be
     /// stored.
     pub(super) bitmaps_left_out: usize,
     /// How many text objects were left out because their matrices placed them nowhere or past the
     /// document's range.
     pub(super) text_left_out: usize,
-    /// A container was left clipping nothing because its bitmaps or text were left out.
+    /// How many shapes were left out because they had no path or lay past the document's range, and
+    /// how many lists of objects because they were nested past [`MAX_DEPTH`].
+    shapes_left_out: usize,
+    /// A container was left clipping nothing because its shapes, bitmaps or text were left out.
     pub(super) frames_emptied: bool,
     /// Text stretched or skewed by its matrix carries an outline that keeps its width on the page,
     /// which the type's stroke only approximates.
@@ -61,8 +94,10 @@ pub(super) struct Builder {
 
 impl Builder {
     pub(super) fn new() -> Self {
+        let doc = Document::new(1.0, 1.0);
         Builder {
-            doc: Document::new(1.0, 1.0),
+            names: doc.free_swatch_names(),
+            doc,
             notes: Vec::new(),
             pages_cut: false,
             copies_left: super::MAX_MASTER_COPIES,
@@ -74,9 +109,16 @@ impl Builder {
             rgb: 0,
             spots: Vec::new(),
             spot_index: HashMap::new(),
+            spots_cut: false,
             bitmaps: HashMap::new(),
+            bitmaps_seen: HashSet::new(),
+            recolored_left: super::bitmaps::MAX_RECOLORED_PIXELS,
+            patterns: HashMap::new(),
+            cells_left: super::tiles::MAX_ALL_CELLS,
+            pattern_inks_lost: false,
             bitmaps_left_out: 0,
             text_left_out: 0,
+            shapes_left_out: 0,
             frames_emptied: false,
             text_strokes_approximated: false,
             text_repaired: false,
@@ -90,11 +132,7 @@ impl Builder {
         let mut stack: Vec<&cd::Object> = layers.flat_map(|l| &l.objects).collect();
         while let Some(o) = stack.pop() {
             match o {
-                cd::Object::Shape(s) => {
-                    for c in s.fill.iter().chain(s.outline.iter().map(|o| &o.color)) {
-                        self.learn_spot(c);
-                    }
-                }
+                cd::Object::Shape(s) => self.learn_shape_spots(s),
                 // A bitmap's colors become its pixels, so they add no swatch.
                 cd::Object::Image(_) => {}
                 cd::Object::Text(t) => {
@@ -106,12 +144,18 @@ impl Builder {
                 }
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
-                    for c in container.fill.iter().chain(container.outline.iter().map(|o| &o.color)) {
-                        self.learn_spot(c);
-                    }
+                    self.learn_shape_spots(container);
                     stack.extend(objects);
                 }
             }
+        }
+    }
+
+    /// Notes the spot colors of the fill, the outline and the two-color pattern of `s`.
+    fn learn_shape_spots(&mut self, s: &cd::Shape) {
+        let pattern = s.tiles.iter().filter_map(|t| t.mono.as_ref()).flat_map(|m| m.foreground.iter().chain(&m.background));
+        for c in s.fill.iter().chain(s.outline.iter().map(|o| &o.color)).chain(pattern) {
+            self.learn_spot(c);
         }
     }
 
@@ -147,6 +191,7 @@ impl Builder {
 
     fn objects_at(&mut self, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Vec<Arc<Node>> {
         if depth > MAX_DEPTH {
+            self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return Vec::new();
         }
@@ -171,17 +216,16 @@ impl Builder {
                     // two in a group of their own.
                     let behind = container.outline.as_ref().is_some_and(|o| o.behind_fill);
                     let (outline, clip) = if behind {
-                        let outline = self.shape(&cd::Shape { fill: None, ..(**container).clone() }, to_doc, false);
+                        let outline = self.shape(&cd::Shape { fill: None, tiles: None, ..(**container).clone() }, to_doc, false);
                         (outline, self.shape(&cd::Shape { outline: None, ..(**container).clone() }, to_doc, true))
                     } else {
                         (None, self.shape(container, to_doc, true))
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
-                    let dropped = self.bitmaps_left_out;
-                    let text_dropped = self.text_left_out;
+                    let dropped = (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out);
                     children.extend(self.objects_at(objects, to_doc, depth + 1));
-                    if children.len() == 1 && (self.bitmaps_left_out > dropped || self.text_left_out > text_dropped) {
+                    if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
                         self.frames_emptied = true;
                     }
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
@@ -225,6 +269,7 @@ impl Builder {
             }
         };
         if path.is_empty() || !in_range(&path) {
+            self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return None;
         }
@@ -236,9 +281,14 @@ impl Builder {
         if let Some(c) = &s.fill {
             items.push(AppearanceItem::Fill(FillLayer::new(self.paint(c))));
         }
-        // The reader gives a two-color pattern, a bitmap or a texture as tiles without a warning.
-        if s.tiles.is_some() {
-            self.note(Warning::UnsupportedFills);
+        // A shape filled with tiles has no uniform fill.
+        if let Some(t) = &s.tiles {
+            let paint = self.tile_fill(t, to_doc, path.control_bounds().unwrap_or_default());
+            items.extend(paint.map(|p| AppearanceItem::Fill(FillLayer::new(p))));
+        }
+        // The reader gives the arrowheads it read without a warning.
+        if s.arrowheads.start.is_some() || s.arrowheads.end.is_some() {
+            self.note(Warning::Arrowheads);
         }
         if let Some(o) = s.outline.as_ref().filter(|o| !o.behind_fill) {
             items.push(AppearanceItem::Stroke(self.stroke(o, &s.matrix)));
@@ -284,6 +334,7 @@ impl Builder {
             let pattern: Vec<f64> = o.dashes.iter().map(|d| d * width).collect();
             l.dash = Some(Dash { pattern, offset: 0.0, align_corners: false });
         }
+        l.keep_in_range();
         l
     }
 
@@ -322,14 +373,35 @@ impl Builder {
         for (s, _) in self.spots.iter_mut().zip(&clashes).filter(|(_, c)| **c) {
             s.0 = free.take(&s.0);
         }
+        self.names = free;
     }
 
     /// The spot colors the drawing used, as global spot swatches; a swatch of the same name the
-    /// document already has is kept as it is.
+    /// document already has is kept as it is. The paints of `doc` link to [`super::MAX_SPOTS`] at
+    /// most, and those no paint links to come in as far as that leaves room for them.
     pub(super) fn finish_swatches(&mut self, doc: &mut Document) {
         self.spot_index.clear();
+        // The names there are, looked up rather than searched for each spot color.
+        let mut have: HashSet<String> = doc
+            .swatches
+            .iter()
+            .map(|s| {
+                count_name();
+                s.name.clone()
+            })
+            .collect();
+        let (linked, cut) = doc.limit_linked_swatches(super::MAX_SPOTS);
+        self.spots_cut |= !cut.is_empty();
+        let mut room = super::MAX_SPOTS.saturating_sub(linked.len());
         for (name, color, _) in std::mem::take(&mut self.spots) {
-            if !doc.swatches.iter().any(|s| s.name == name) {
+            if !linked.contains(&name) {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
+            }
+            count_name();
+            if have.insert(name.clone()) {
                 doc.swatches.push(Swatch { name, paint: Paint::solid(color), global: true, spot: true });
             }
         }
@@ -561,6 +633,90 @@ mod tests {
             let swatch = doc.swatches.iter().find(|s| &s.name == name).unwrap();
             assert!(swatch.spot && swatch.global, "{name}: {swatch:?}");
         }
+    }
+
+    /// A drawing with a rectangle filled with each of `fills`, front to back.
+    fn filled(fills: impl IntoIterator<Item = cd::Color>) -> cd::Drawing {
+        let rect = |c| {
+            cd::Object::Shape(Box::new(cd::Shape::new(Geometry::Rect { w: 10.0, h: 10.0, radii: [0.0; 4] }, cd::Matrix::IDENTITY, Some(c), None)))
+        };
+        let objects = fills.into_iter().map(rect).collect();
+        let layer = cd::Layer { name: "L".into(), kind: cd::LayerKind::Drawing, flags: cd::Flags::default(), objects, guides: vec![] };
+        cd::Drawing {
+            version: 1300,
+            page_size: None,
+            pages: vec![cd::Page { size: None, layers: vec![layer] }],
+            master: vec![],
+            guides: vec![],
+            warnings: vec![],
+            left_out: Default::default(),
+        }
+    }
+
+    fn ink(i: usize, tint: f32) -> cd::Color {
+        cd::Color::Spot { name: format!("Ink {i}"), tint, look: Some([1.0, 0.0, 0.0]) }
+    }
+
+    /// Adding the spot swatches reads the name of each swatch of the document and of each spot
+    /// color once.
+    #[test]
+    fn each_swatch_name_is_read_once_to_add_the_spot_colors() {
+        const SPOTS: usize = 300;
+        let before = NAMES.with(std::cell::Cell::get);
+        let doc = Builder::new().document(&filled((0..SPOTS).map(|i| ink(i, 1.0))));
+        let read = NAMES.with(std::cell::Cell::get) - before;
+        assert_eq!(doc.swatches.iter().filter(|s| s.spot).count(), SPOTS);
+        assert_eq!(read, doc.swatches.len());
+    }
+
+    /// Past the limit on spot colors a use keeps the color it shows, with no swatch, and the
+    /// document opens with a warning; the uses of the colors kept still link to their swatches.
+    #[test]
+    fn spot_colors_past_the_limit_open_as_process_colors() {
+        let max = super::super::MAX_SPOTS;
+        let links = |spots: usize| {
+            let d = filled((0..spots).map(|i| ink(i, 0.5)));
+            let (doc, warnings, _) = super::super::build(&d, super::super::note, super::super::PAGES_CUT, super::super::BITMAPS_CUT);
+            let names: HashSet<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+            let layer = doc.layers.first().unwrap().children().unwrap();
+            let mut plain = 0;
+            for n in layer {
+                let [AppearanceItem::Fill(f)] = n.appearance.items.as_slice() else { panic!("{:?}", n.appearance.items) };
+                match &f.paint {
+                    Paint::Solid { swatch: Some(name), tint, .. } => {
+                        assert!(names.contains(name.as_str()), "{name}");
+                        assert_eq!(*tint, 0.5);
+                    }
+                    p => {
+                        assert_eq!(*p, Paint::solid(Color::rgb(1.0, 0.0, 0.0).tinted(0.5)));
+                        plain += 1;
+                    }
+                }
+            }
+            (names.len(), plain, warnings.iter().any(|w| w == super::super::SPOTS_CUT))
+        };
+        assert_eq!(links(max), (max, 0, false));
+        assert_eq!(links(max + 2), (max, 2, true));
+    }
+
+    /// Spot colors that no paint of the document links to, as those of pages left out, take no
+    /// room from the ones that art uses, and come in as far as there is room left.
+    #[test]
+    fn spot_colors_without_a_paint_leave_room_for_the_others() {
+        let max = super::super::MAX_SPOTS;
+        let last = format!("Ink {max}");
+        let mut b = Builder::new();
+        // Paints made and then left out of the document, as those of a pattern that opens as an image.
+        for i in 0..max {
+            b.paint(&ink(i, 1.0));
+        }
+        let doc = b.document(&filled([ink(max, 1.0)]));
+        let node = &doc.layers.first().unwrap().children().unwrap()[0];
+        let [AppearanceItem::Fill(f)] = node.appearance.items.as_slice() else { panic!("{:?}", node.appearance.items) };
+        assert_eq!(f.paint, Paint::Solid { color: Color::rgb(1.0, 0.0, 0.0), swatch: Some(last.clone()), tint: 1.0 });
+        assert!(!b.spots_cut);
+        let spots: Vec<&str> = doc.swatches.iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!((spots.len(), spots.last().copied()), (max, Some(last.as_str())));
     }
 
     /// Copies of master art onto the pages take from the budget by their objects, subpaths and

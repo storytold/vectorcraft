@@ -152,6 +152,12 @@ impl PointerEvent {
     pub fn json_backquote(v: &Value, default: bool) -> Result<bool, String> {
         v.get("backquote").map_or(Ok(default), |b| b.as_bool().ok_or_else(|| "`backquote` must be a boolean".to_owned()))
     }
+    /// The `x` and `y` of a JSON pointer event (control channel, MCP), in the event's own space: an
+    /// error when either is absent, null or not a number.
+    pub fn json_position(e: &Value) -> Result<Point, String> {
+        let at = |k: &str| e.get(k).and_then(Value::as_f64).ok_or_else(|| format!("pointer event needs numeric `{k}`"));
+        Ok(Point::new(at("x")?, at("y")?))
+    }
     /// Checks the optional keys of a JSON pointer event (control channel, MCP): `pressure`,
     /// `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers, and `space` must be
     /// `doc` or `screen`. A key that is absent or null keeps its default.
@@ -255,6 +261,15 @@ mod tests {
         assert_eq!(PointerEvent::json_backquote(&json!({"backquote": true}), false), Ok(true));
         for bad in [json!("true"), json!(1), json!(null)] {
             assert!(PointerEvent::json_backquote(&json!({"backquote": bad}), false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_position_needs_both_coordinates() {
+        use serde_json::json;
+        assert_eq!(PointerEvent::json_position(&json!({"x": 12, "y": -3.5})), Ok(Point::new(12.0, -3.5)));
+        for (bad, key) in [(json!({"y": 5}), "x"), (json!({"x": 5}), "y"), (json!({"x": null, "y": 5}), "x"), (json!({"x": 5, "y": "5"}), "y")] {
+            assert_eq!(PointerEvent::json_position(&bad), Err(format!("pointer event needs numeric `{key}`")), "{bad}");
         }
     }
 

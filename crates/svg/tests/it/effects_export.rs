@@ -205,6 +205,29 @@ fn geometry_effects_on_type_export_as_its_reshaped_outlines() {
     assert!(svg.contains("<filter "), "the shadow stays a filter: {svg}");
 }
 
+/// The region of an opacity mask covers the art of a brush that follows its stroke's width points.
+#[test]
+fn a_masks_region_covers_a_widened_calligraphic_stroke() {
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M60 100 L140 100").unwrap());
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = ap.stroke_mut().unwrap();
+    stroke.brush = Some("10 pt. Oval".into());
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 40.0, 40.0), (1.0, 40.0, 40.0)] }));
+    let stroke = stroke.clone();
+    let mut n = Node::path(NodeId(0), path.clone(), ap);
+    let shape =
+        Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 95.0, 200.0, 105.0)), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape, true)));
+    let doc = doc_with(n);
+    let brush = vectorcraft_brush::find(&doc, "10 pt. Oval").unwrap();
+    let drawn = vectorcraft_brush::stroke_pieces(&doc, &brush, &path.to_bezpath(), &stroke)[0].geometric_bounds().unwrap().height();
+    let svg = export(&doc, &ExportOptions::default());
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let mask = xml.descendants().find(|e| e.has_tag_name("mask")).expect("a mask");
+    let height: f64 = mask.attribute("height").unwrap().parse().unwrap();
+    assert!(height >= drawn, "the region is {height} high, the brush art {drawn}");
+}
+
 /// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a
 /// red fill and 'g' for a green stroke, each with whether a clip group clips it. Clipping paths
 /// themselves are left out.

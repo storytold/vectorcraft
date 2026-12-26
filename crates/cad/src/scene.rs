@@ -562,7 +562,7 @@ pub(crate) struct Scene<'a> {
     warnings: Vec<String>,
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    brushes: vectorcraft_brush::BrushLookup,
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
@@ -609,7 +609,7 @@ impl<'a> Scene<'a> {
             by_key: HashMap::new(),
             warnings: vec![],
             setting_notes: vec![],
-            brushes: None,
+            brushes: Default::default(),
             extents: None,
             points: 0,
             cropped: 0,
@@ -717,7 +717,7 @@ impl<'a> Scene<'a> {
                     if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
                         // Art at 0% opacity counts in the versions that write it.
                         let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
-                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
                         let draws = vectorcraft_effects::art_draws(doc, n, clear_counts, &mut left, &mut art);
                         self.look_left = left;
                         self.cropped += usize::from(draws);
@@ -897,7 +897,7 @@ impl<'a> Scene<'a> {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) {
             let (doc, mut left) = (self.doc, self.look_left);
-            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
             let draw = vectorcraft_effects::raster_effects_draw(doc, n, written || cropped, &mut left, &mut art);
             self.look_left = left;
             if draw {
@@ -930,7 +930,7 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
-                let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
+                let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
                 Some(first.map_or([128; 3], |c| rgb_of(&c)))
             }
         }
@@ -1086,7 +1086,7 @@ impl<'a> Scene<'a> {
         let rgb = match &st.paint {
             // A brush's own art draws under a gradient with only clear stops too: the line that
             // stands for the art is written.
-            Paint::Gradient(g) if self.brush(st).is_some_and(|b| b.has_art()) => Some(self.gradient_rgb(g)),
+            Paint::Gradient(g) if self.brushes.stroke(self.doc, st).is_some_and(|b| b.has_art()) => Some(self.gradient_rgb(g)),
             paint => self.paint_rgb(paint),
         };
         let Some(rgb) = rgb else { return };
@@ -1134,15 +1134,10 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
-    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
-        let (doc, name) = (self.doc, st.brush.as_deref()?);
-        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
-    }
-
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        let b = self.brushes.stroke(doc, st)?;
+        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
@@ -1631,7 +1626,8 @@ impl<'a> Scene<'a> {
         i
     }
 
-    /// Image `im` as a file in the chosen format, and its size in pixels.
+    /// Image `im` as a file in the chosen format, and its size in pixels. The file holds the colors
+    /// the image shows, in sRGB, and carries no profile.
     fn encode_image(&self, im: &ImageObject) -> Result<(DxfImage, (u32, u32)), String> {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
@@ -1642,7 +1638,7 @@ impl<'a> Scene<'a> {
         }
         let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
         let size = decoded.dimensions();
-        let mut rgba = decoded.to_rgba8();
+        let mut rgba = vectorcraft_doc::source_icc::shown_rgba8(&decoded);
         let bytes = match self.o.raster {
             RasterFormat::Png => {
                 let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgba, SampleType::U8, rgba)
@@ -1672,15 +1668,6 @@ impl<'a> Scene<'a> {
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
-}
-
-/// The first visible solid fill colour in `n` (pattern art).
-fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    let own = n.appearance.items.iter().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible => f.paint.color(),
-        _ => None,
-    });
-    own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
 #[cfg(test)]
