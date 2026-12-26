@@ -3236,12 +3236,9 @@ fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
     assert_eq!((both.0, both.1), (half, vec![plain]));
     assert!(both.2.iter().any(|w| w.contains("transparency of its own")), "{:?}", both.2);
     // Nor for a knockout shape setting of its own, also at 0%, where another blending mode alone doesn't show.
-    for (frame, state, noted) in [
-        ("0 1 0 0 1 Xy", "0 1", true),
-        ("1 0.25 0 0 1 Xy", "0 1", true),
-        ("1 0 0 0 1 Xy", "0 0", true),
-        ("1 0 0 0 0 Xy", "0 0", false),
-    ] {
+    for (frame, state, noted) in
+        [("0 1 0 0 1 Xy", "0 1", true), ("1 0.25 0 0 1 Xy", "0 1", true), ("1 0 0 0 1 Xy", "0 0", true), ("1 0 0 0 0 Xy", "0 0", false)]
+    {
         let r = read(&format!("{}{}", framed_text(0, 0.0, &format!("{frame}\n{RED}"), "f"), after(state)));
         assert_eq!(r.2.iter().any(|w| w.contains("transparency of its own")), noted, "{frame} {state}: {:?}", r.2);
     }
