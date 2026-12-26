@@ -68,7 +68,7 @@ fn objects_round_trip_through_the_json_model() {
 }
 
 /// A mirrored conic gradient handed back keeps its negative aspect (its sweep stays mirrored),
-/// kept within the same range as other aspects; a radial's is kept positive.
+/// kept within the range the commands keep every aspect to; a radial's is kept positive.
 #[test]
 fn a_mirrored_conic_keeps_its_sign_through_a_plug_in() {
     let (d, ids, _) = doc();
@@ -80,13 +80,108 @@ fn a_mirrored_conic_keeps_its_sign_through_a_plug_in() {
         p["gradient"]["kind"] = json!(kind);
         p
     };
-    for (kind, aspect, want) in [("Conic", -0.5, -0.5), ("Conic", -500.0, -100.0), ("Conic", 0.5, 0.5), ("Radial", -0.5, 0.01)] {
+    let (least, most) = vectorcraft_color::GradientGeom::ASPECT_RANGE.into_inner();
+    for (kind, aspect, want) in [
+        ("Conic", -0.5, -0.5),
+        ("Conic", -500.0, -most),
+        ("Conic", 0.5, 0.5),
+        ("Radial", -0.5, least),
+        ("Radial", 0.007, 0.007),
+        ("Radial", 250.0, 250.0),
+    ] {
         let mut d = d.clone();
         let out = decode_json(json!({"objects": [{"id": a, "fills": [fill(kind, aspect)]}]})).unwrap();
         apply_output(&mut d, &ids, out, None, &keep).unwrap();
         let Paint::Gradient(g) = d.node(ids[0]).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
         assert_eq!(g.geom.unwrap().aspect, want, "{kind} {aspect}");
     }
+}
+
+/// A contour gradient `distance` points deep.
+fn contour_paint(distance: f64) -> Paint {
+    let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    g.gradient.kind = GradientKind::Contour;
+    g.contour = Some(vectorcraft_color::ContourGradient { distance, ..Default::default() });
+    Paint::Gradient(Box::new(g))
+}
+
+/// A document can hold an aspect and a contour distance no command sets. A filter that hands them
+/// back changes neither, also when it recolors the gradient or gives it to a new object.
+#[test]
+fn gradient_settings_out_of_range_stay_as_the_input_has_them() {
+    let (mut d, ids, _) = doc();
+    let mut flat = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    flat.gradient.kind = GradientKind::Radial;
+    flat.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 0.0001, focal: None });
+    d.node_mut(ids[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(flat)));
+    d.node_mut(ids[1]).unwrap().appearance.set_stroke(contour_paint(0.0));
+    let before = d.clone();
+    let input: Value = serde_json::from_slice(&encode_input(&d, &ids)).unwrap();
+    apply_output(&mut d, &ids, decode_json(input.clone()).unwrap(), None, &keep).unwrap();
+    assert_eq!(d, before);
+
+    let mut out = input;
+    let blue = json!({"model": "rgb", "r": 0.0, "g": 0.0, "b": 1.0});
+    out["objects"][0]["fills"][0]["gradient"]["stops"][0]["color"] = blue.clone();
+    out["objects"][1]["strokes"][0]["paint"]["gradient"]["stops"][0]["color"] = blue;
+    let copy = json!({"path": square(50.0), "fills": out["objects"][0]["fills"], "strokes": out["objects"][1]["strokes"]});
+    out["objects"].as_array_mut().unwrap().push(copy);
+    let made = apply_output(&mut d, &ids, decode_json(out).unwrap(), None, &keep).unwrap();
+    for (fill, stroke) in [(made[0], made[1]), (made[3], made[3])] {
+        let Paint::Gradient(fill) = d.node(fill).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
+        let Paint::Gradient(stroke) = d.node(stroke).unwrap().appearance.stroke_paint() else { panic!("a gradient stroke") };
+        for g in [&fill, &stroke] {
+            assert_eq!(g.gradient.stops[0].color, Color::rgb(0.0, 0.0, 1.0));
+        }
+        assert_eq!((fill.geom.unwrap().aspect, stroke.contour.unwrap().distance), (0.0001, 0.0));
+    }
+}
+
+/// A contour distance that draws nothing, or is past the most a contour may have, refuses the
+/// output and is named, on an object of the input and on a new one; a distance in range is taken.
+#[test]
+fn a_contour_distance_out_of_range_refuses_the_output() {
+    let (d, ids, _) = doc();
+    let apply = |distance: f64, id: Option<u64>| {
+        let mut o = json!({"path": square(0.0), "strokes": [{"paint": contour_paint(distance)}]});
+        if let Some(id) = id {
+            o["id"] = json!(id);
+        }
+        let mut d = d.clone();
+        let out = decode_json(json!({ "objects": [o] })).unwrap();
+        let made = apply_output(&mut d, &ids, out, None, &keep)?;
+        Ok::<_, Error>(d.node(made[0]).unwrap().appearance.stroke_paint())
+    };
+    for id in [Some(ids[0].0), None] {
+        for distance in [0.0, -3.0, 2.0 * vectorcraft_color::ContourGradient::MAX_DISTANCE] {
+            let e = apply(distance, id).unwrap_err().to_string();
+            assert!(e.contains("objects[0].strokes[0].paint.contour.distance:"), "{distance}: {e}");
+        }
+        assert_eq!(apply(6.0, id).unwrap(), contour_paint(6.0));
+    }
+}
+
+/// Type whose characters have a contour distance no command sets keeps it when a filter changes
+/// their size; a distance the type does not have refuses the output.
+#[test]
+fn characters_keep_the_contour_distance_they_have() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle { fill: contour_paint(0.0), ..CharStyle::default() };
+    let t = TextObject::point(Point::new(0.0, 0.0), "Hi", style.clone());
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(d.layers[0].id), usize::MAX, node).unwrap();
+    let (bytes, read_only) = encode_input_with(&d, &[id], &[InputKind::Type], 1 << 20).unwrap();
+    let mut write = |style: CharStyle| {
+        let out = json!({"objects": [{"id": id.0, "text": {"runs": [{"text": "Hi", "style": style}]}}]});
+        write_out(&mut d, &[id], &bytes, &read_only, &[InputKind::Type], &out)?;
+        let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+        Ok::<_, Error>(t.runs[0].style.clone())
+    };
+    let big = CharStyle { size: 24.0, ..style.clone() };
+    assert_eq!(write(big.clone()).unwrap(), big);
+    let e = write(CharStyle { fill: contour_paint(-2.0), ..style }).unwrap_err().to_string();
+    assert!(e.contains("text.runs[0].style.fill.contour.distance:"), "{e}");
 }
 
 /// A focal point handed back on a conic or diamond gradient, which have none, is dropped; a

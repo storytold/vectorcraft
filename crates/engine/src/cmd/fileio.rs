@@ -117,6 +117,7 @@ pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
+pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
     Loaded, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
@@ -254,6 +255,8 @@ mod tests_brushpage;
 mod tests_cdr;
 #[cfg(test)]
 mod tests_cmx;
+#[cfg(test)]
+mod tests_drawinginks;
 #[cfg(test)]
 mod tests_freehand;
 #[cfg(test)]
