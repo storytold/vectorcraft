@@ -5411,7 +5411,8 @@ impl Lerp {
         let profiles = if copies_blend_paint(&a, &b) {
             Vec::new()
         } else {
-            fold_profiles.unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y, _| prepare_stroke_profile(x, y, closure)))
+            fold_profiles
+                .unwrap_or_else(|| prepare_appearance_profiles(&a.appearance, &b.appearance, |x, y, _| prepare_stroke_profile(x, y, closure)))
         };
         Self { a, b, closure, shape, heads_from, profiles, boxes, rings: None, stroke_edges: false }
     }
