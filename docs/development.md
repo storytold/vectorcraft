@@ -540,7 +540,7 @@ The test runner decides the stack of a test's thread, and the machine decides wh
 
 After `s.execute("object.move", …)`, `assert_same_box(box_on_plane(&s, id), drawn_box(&s, id), "moved")` reads both sides from the moved object. They also agree when the command moves nothing. The lint also fails on a hit of `unseen-move`, which reports an `object.move` or `perspective.move` with `"ids"` when it is the last command of a test and every check after it compares two reads of one object. Also compare with a value from before the command, or with the place in numbers.
 
-The rule does not report a test in which any check after the command holds a value from before it, a number, a constant, a text, a calculation or a condition that the rule cannot read, or compares the object with another one, or one part of it (`anchors(&s, id)[0]`) with another part. It does not find a move with no check after it, one with another command between it and the check, one that a helper runs, or commands that change a size or move an anchor. When a move that does nothing would be fine, write `// test-lint: allow unseen-move <reason>` above the command.
+The rule does not report a test in which any check after the command holds a value from before it, a number, a constant, a text, a calculation, a comparison (`left(&s, id) < top(&s, id)`) or a condition that the rule cannot read, or compares the object with another one, or one part of it (`anchors(&s, id)[0]`) with another part. It reads two tuples or arrays entry by entry. It does not find a move with no check after it, one with another command between it and the check, one that a helper runs, or commands that change a size or move an anchor. When a move that does nothing would be fine, write `// test-lint: allow unseen-move <reason>` above the command.
 
 ### Elements counted in SVG
 
@@ -564,7 +564,7 @@ The step follows the second parameter of the function or closure that runs a com
 
 ### Commands that do not exist
 
-`s.execute("object.setStrokeWidth", &json!({"width": 0})).ok()` does nothing, because no command has that id: the test passes without the step. With `unwrap()` it fails. The lint also fails on a hit of `unknown-command`, which reports the id. Use the id that a `cmd!(…)` in `crates/engine/src` declares (`stroke.set`). In a test of the refusal, check the error with `unwrap_err()`.
+`s.execute("object.setStrokeWidth", &json!({"width": 0})).ok()` does nothing, because no command has that id: the test passes without the step. With `unwrap()` it fails. The lint also fails on a hit of `unknown-command`, which reports the id. Use the id that a `cmd!(…)` in `crates/engine/src` declares, with the parameters that its text lists, and check the result: `s.execute("stroke.set", &json!({"weight": 0})).unwrap()`. In a test of the refusal, check the error with `unwrap_err()`.
 
 The rule reads the runs that `unlisted-param` reads, and the ones whose error the code drops: `.ok();`, `.unwrap_or_default();`, `let _ = …;`, `_ = …;` and `drop(…);`, also on a call of a function that gives the error to its caller. The id is a literal, also in a local or in an argument that a function of the file gives to `execute`. In the tests of `crates/ui-egui` the rule also reads `app.run("file.save", …)`. That id can also be a command of the app: one that `crates/mcp/src/ui_catalog.rs` lists (`cargo xtask ui-commands` writes that file), or one in `UNLISTED` of `xtask/src/test_lint/unknown_command.rs`.
 
