@@ -596,7 +596,7 @@ pub(super) fn with_band_warning_over<R>(
     }
     // Each contour gradient has a work allowance of its own, whatever the art that overlaps it.
     if drew_contours {
-        warnings.extend(contour_warnings_over(written, regions, hidden, &check));
+        warnings.extend(contour_warnings_over(written, regions, hidden, check));
     }
     (out, warnings)
 }
@@ -604,7 +604,9 @@ pub(super) fn with_band_warning_over<R>(
 /// The notes for the contour gradients that `prepare` draws into images with their first stop or at a
 /// lower resolution ([`contour_warnings`](crate::cmd::rasterfx::contour_warnings)). `prepare` gets the
 /// art of `doc` that reaches any of `regions` (all of it when there is none), with only the symbols
-/// and patterns that art uses. The warnings of the writers cover the gradients they write themselves.
+/// and patterns that art uses. A clipping group or a symbol instance that is kept whole can give the
+/// note for a part of it outside the regions. The warnings of the writers cover the gradients they
+/// write themselves.
 pub(crate) fn contour_warnings_over(
     doc: &Document,
     regions: &[craft_geom::Rect],
