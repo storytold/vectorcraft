@@ -5857,6 +5857,137 @@ fn a_placed_document_reads_linked_inks_through_the_document_it_is_placed_in() {
     }
 }
 
+/// The colors of the swatch, of the symbol's art and of the fill of the graphic style that are named Mark in
+/// the document in front.
+#[allow(clippy::unwrap_used, reason = "a test helper: a missing swatch, symbol or style fails the test")]
+fn mark_colors(s: &Session) -> [Color; 3] {
+    let d = &s.doc().unwrap().doc;
+    let filled = |a: &vectorcraft_doc::Appearance| a.fill().and_then(|f| f.paint.color());
+    let swatch = d.swatches_iter().find(|w| w.name == "Mark").and_then(|w| w.paint.color());
+    let mut art = None;
+    d.symbols.iter().find(|y| y.name == "Mark").unwrap().art.walk(&mut |n| art = art.or_else(|| filled(&n.appearance)));
+    let style = d.graphic_styles.iter().find(|g| g.name == "Mark").and_then(|g| filled(&g.appearance));
+    [swatch, art, style].map(Option::unwrap)
+}
+
+/// A new document in another color mode than its New Document profile's has the profile's colors
+/// converted through its own color settings, whatever document was in front.
+#[test]
+fn a_new_document_in_another_color_mode_converts_its_profile_through_its_own_settings() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("profile-color-mode");
+    let modes = [("cmyk", "rgb", cms::Model::Rgb, json!({"c": 10, "m": 70, "y": 60, "k": 10})), ("rgb", "cmyk", cms::Model::Cmyk, json!("#cc3319"))];
+    for (i, (own, front)) in OWN_AND_FRONT.into_iter().enumerate() {
+        for (from, to, model, color) in &modes {
+            let mut s = session();
+            s.attach_new_doc_profiles(dir.join(format!("profiles-{i}-{from}")));
+            exec(&mut s, "file.newProfiles.edit", json!({"name": "Print"}));
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+            exec(&mut s, "file.documentColorMode", json!({"mode": from}));
+            exec(&mut s, "swatch.new", json!({"name": "Mark", "color": color}));
+            let mark = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+            exec(&mut s, "paint.setFill", json!({"ids": [mark.0], "color": color}));
+            select(&mut s, &[mark]);
+            exec(&mut s, "graphicStyle.new", json!({"name": "Mark"}));
+            exec(&mut s, "symbol.new", json!({"name": "Mark"}));
+            let before = mark_colors(&s);
+            exec(&mut s, "document.save", json!({}));
+            exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
+            assert_eq!(exec(&mut s, "file.new", json!({"preset": "A4", "colorMode": to}))["profile"], "Print");
+            assert_eq!(doc_profiles(&s.doc().unwrap().doc).1.as_deref(), own);
+            let through = |cmyk: Option<&str>| {
+                let c = cms::for_document(None, cmyk);
+                before.map(|color| c.convert(&color, *model, c.settings().intent))
+            };
+            let after = mark_colors(&s);
+            assert_eq!(after, through(own), "{from} to {to}, own: {own:?}, in front: {front:?}");
+            // The settings of the document that was in front give each color other numbers.
+            for (color, other) in after.into_iter().zip(through(front)) {
+                assert_ne!(color, other, "{from} to {to}");
+            }
+        }
+    }
+}
+
+/// A profile whose Default Graphic Style is the shipped one, converted when the profile changed color
+/// mode, gives the shipped fill and stroke of the color mode asked for, whatever document is in front.
+#[test]
+fn a_profiles_converted_shipped_style_is_known_whatever_document_is_in_front() {
+    use vectorcraft_doc::{Appearance, ColorMode};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("profile-shipped-style");
+    let default_look = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE).unwrap().appearance.clone()
+    };
+    let black_inks = |cmyk: Option<&str>| {
+        let c = cms::for_document(None, cmyk);
+        c.convert(&Color::BLACK, cms::Model::Cmyk, c.settings().intent)
+    };
+    let (device, coated) = (Some(cms::DEVICE_CMYK), Some(cms::FOGRA51_CMYK));
+    let [working_black, coated_black] = [None, coated].map(black_inks);
+    assert_ne!(working_black, coated_black);
+    // The CMYK profile of the New Document profile, when it is assigned, and that of the document in front.
+    let cases = [(None, false, device), (device, false, None), (device, false, device), (coated, true, None), (coated, true, device)];
+    for (i, (own, assigned_first, front)) in cases.into_iter().enumerate() {
+        let mut s = session();
+        s.attach_new_doc_profiles(dir.join(format!("profiles-{i}")));
+        exec(&mut s, "file.newProfiles.edit", json!({"name": "Web"}));
+        if assigned_first {
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        }
+        exec(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
+        // The black stroke has the inks of the settings in use now, not black alone. A profile assigned
+        // afterward leaves them.
+        let look = default_look(&s);
+        assert_ne!(look, Appearance::default_art_for_mode(ColorMode::Cmyk));
+        let stroke = look.stroke().and_then(|l| l.paint.color());
+        assert_eq!(stroke, Some(if assigned_first { coated_black } else { working_black }));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        // The document itself knows the shipped style too: its default stroke is black alone.
+        exec(&mut s, "paint.default", json!({}));
+        assert_eq!(s.paint.stroke.color(), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), "own: {own:?}");
+        exec(&mut s, "document.save", json!({}));
+        exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
+        exec(&mut s, "file.newProfiles.applyDefaults", json!({"name": "Web"}));
+        assert_eq!(default_look(&s), Appearance::default_art_for_mode(ColorMode::Cmyk), "own: {own:?}, in front: {front:?}");
+        assert_eq!(exec(&mut s, "file.new", json!({"preset": "A4", "profile": "Web", "colorMode": "rgb"}))["profile"], "Web");
+        assert_eq!(default_look(&s), Appearance::default_art_for_mode(ColorMode::Rgb), "own: {own:?}, in front: {front:?}");
+    }
+}
+
+/// `document.open` with `linkPages` and `colorMode` converts the new document's swatches through its own
+/// color settings, whatever document is in front.
+#[test]
+fn a_document_of_linked_pages_takes_a_color_mode_through_its_own_settings() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let dir = fresh_dir("linked-pages-color-mode");
+    let path = dir.join("page.pdf");
+    std::fs::write(&path, pdf(&[PdfPage::new(100.0, 50.0, "1 0 0 rg 0 0 100 50 re f")], None)).unwrap();
+    let red = |s: &Session| s.doc().unwrap().doc.swatches_iter().find(|w| w.name == "Red").and_then(|w| w.paint.color()).unwrap();
+    let mut s = session_through(Some(cms::DEVICE_CMYK));
+    exec(&mut s, "document.open", json!({"path": path.to_str().unwrap(), "linkPages": true}));
+    let rgb = red(&s);
+    assert_eq!(rgb.model(), cms::Model::Rgb);
+    let mut s = session_through(Some(cms::DEVICE_CMYK));
+    exec(&mut s, "document.open", json!({"path": path.to_str().unwrap(), "linkPages": true, "colorMode": "cmyk"}));
+    let through = |cmyk: Option<&str>| {
+        let c = cms::for_document(None, cmyk);
+        c.convert(&rgb, cms::Model::Cmyk, c.settings().intent)
+    };
+    assert_eq!(red(&s), through(None));
+    assert_ne!(red(&s), through(Some(cms::DEVICE_CMYK)));
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.
