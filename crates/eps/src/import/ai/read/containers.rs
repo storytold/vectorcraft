@@ -395,14 +395,7 @@ impl<'a> Reader<'a> {
     /// container also clips its own group, with a warning. So does type right in the art of a symbol, a pattern or a
     /// brush, or anywhere in the kept art of legacy text.
     /// Returns true when the type moves out and the group of other objects is added with the unread kinds in `unread`.
-    fn end_wraparound(
-        &mut self,
-        kids: &mut Vec<Node>,
-        clips: &[usize],
-        unread: &mut Vec<String>,
-        gs: &GState,
-        hidden: bool,
-    ) -> Result<bool, String> {
+    fn end_wraparound(&mut self, kids: &mut Vec<Node>, clips: &[usize], unread: &mut Vec<String>, gs: &GState, hidden: bool) -> Result<bool, String> {
         let clip_indices: HashSet<usize> = clips.iter().copied().collect();
         let mut type_masks: HashSet<usize> = clips.iter().copied().filter(|&i| kids.get(i).is_some_and(holds_type)).collect();
         for (i, k) in kids.iter_mut().enumerate() {

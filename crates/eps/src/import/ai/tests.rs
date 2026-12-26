@@ -9623,11 +9623,9 @@ fn legacy_wraparound_type_used_as_a_mask_takes_the_isolated_groups_blend() {
     // The path of a compound type mask keeps its own blend until an isolated group supplies one.
     let path = format!("1 1 0 0 0 Xy\n{}f\n", rect_path(110.0, 0.0, 130.0, 20.0));
     let mask = wrapped_area("7");
-    for (rest, isolate, blend, warns) in [
-        ("", false, BlendMode::Multiply, false),
-        ("", true, BlendMode::Normal, false),
-        (object.as_str(), true, BlendMode::Multiply, true),
-    ] {
+    for (rest, isolate, blend, warns) in
+        [("", false, BlendMode::Multiply, false), ("", true, BlendMode::Normal, false), (object.as_str(), true, BlendMode::Multiply, true)]
+    {
         let r = legacy_read(&format!("q\n*w\n*u\n{mask}{path}*U\n{rest}*W\n0 1 {} 0 0 Xy\n{square}Q\n", u8::from(isolate)));
         let a = art(&r.doc);
         let (clip, clipped) = clip_and_art(&a[0]);
@@ -9680,11 +9678,7 @@ fn legacy_wraparound_type_used_as_a_mask_takes_an_active_group_mask() {
 #[test]
 fn legacy_wraparound_type_used_as_a_mask_names_the_first_linked_frame() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
-    let dict = wrap_dictionary(&[
-        "/XMLUID : (Story) ; (AI10_ArtUID) ,",
-        "(Linked mask) /String (AIArtName) ,",
-        "12.5 /Real (AI11TextWrapOffset) ,",
-    ]);
+    let dict = wrap_dictionary(&["/XMLUID : (Story) ; (AI10_ArtUID) ,", "(Linked mask) /String (AIArtName) ,", "12.5 /Real (AI11TextWrapOffset) ,"]);
     let r = legacy_read(&format!("q\n*w\n{}*W\n{dict}/Role (Heading) XT\n{square}Q\n", linked_type("7")));
     let a = art(&r.doc);
     let (clip, clipped) = clip_and_art(&a[0]);
@@ -15946,11 +15940,8 @@ fn an_envelope_s_contents_being_edited_are_not_read_as_art() {
 fn an_envelopes_hidden_group_takes_its_lifted_type_masks() {
     let square = masked(20.0);
     let path = format!("{}h W n\n", rect_path(0.0, 0.0, 40.0, 40.0));
-    let hidden = on_hidden_lines(&format!(
-        "*w\n{}{}{square}*W\n/ArtDictionary :\n1 /Int (AIDeformStyle) ,\n;\n",
-        wrapped_area("4"),
-        wrapped_area("7"),
-    ));
+    let hidden =
+        on_hidden_lines(&format!("*w\n{}{}{square}*W\n/ArtDictionary :\n1 /Int (AIDeformStyle) ,\n;\n", wrapped_area("4"), wrapped_area("7"),));
     let r = legacy_read(&format!("q\n{path}{hidden}{square}Q\n"));
     let a = art(&r.doc);
     let (clip, clipped) = clip_and_art(&a[0]);
