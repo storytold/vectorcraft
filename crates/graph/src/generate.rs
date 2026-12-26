@@ -17,9 +17,16 @@ use super::{
     shapes,
 };
 
+/// Whether every series' column design (Object › Graph › Column) of `g` can be drawn within COLUMN_BUDGET objects. Draws
+/// them in `d` to find out.
+pub fn column_designs_fit(d: &mut Document, g: &GraphSpec) -> bool {
+    let looks = column_designs(d, g);
+    generate_with(d, g, &looks).is_some()
+}
+
 /// Build the graph's children: with each series' column design (Object › Graph › Column) when the document has it,
 /// and with plain columns for all when the designs would draw more than COLUMN_BUDGET objects.
-pub(super) fn generate(d: &mut Document, g: &GraphSpec) -> Vec<Arc<Node>> {
+pub fn generate(d: &mut Document, g: &GraphSpec) -> Vec<Arc<Node>> {
     let column_looks = column_designs(d, g);
     match generate_with(d, g, &column_looks) {
         Some(out) => out,

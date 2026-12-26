@@ -1,4 +1,4 @@
-use super::{NodeId, cancel};
+use vectorcraft_doc::{NodeId, cancel};
 
 /// The text of [`EngineError::Busy`], which ends every error a frontend reports for it.
 pub const SCRIPT_BUSY: &str = "a script is running: stop it or wait for it to finish";
@@ -9,6 +9,7 @@ pub const PLUGIN_BUSY: &str = "a plug-in is running: cancel it or wait for it to
 /// Stable prefix for a save refused by the filesystem: choose another destination.
 pub const READ_ONLY_LOCATION: &str = "READ_ONLY_LOCATION";
 
+/// Why a command, or the code it runs, failed. The text is what frontends show.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("unknown command `{0}`")]
@@ -37,7 +38,7 @@ pub enum EngineError {
     #[error("{}", SCRIPT_BUSY)]
     Busy,
     /// A plug-in run that calls commands holds the documents until it ends
-    /// ([`crate::cmd::plugin::FilterRun::begin_calls`]). Nothing was changed.
+    /// (`FilterRun::begin_calls` of vectorcraft-engine). Nothing was changed.
     #[error("{}", PLUGIN_BUSY)]
     PluginBusy,
     /// A bug: the command panicked. The document was rolled back to its state before the command.
@@ -57,4 +58,5 @@ impl From<vectorcraft_doc::DocError> for EngineError {
     }
 }
 
+/// What the engine's fallible functions give.
 pub type Result<T> = std::result::Result<T, EngineError>;

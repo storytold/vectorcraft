@@ -81,6 +81,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("zip", Class::Layer(1)),
     ("font", Class::Layer(4)),
     ("ui-dialogs", Class::Layer(6)),
+    ("engine-base", Class::Layer(2)),
+    ("engine-art", Class::Layer(3)),
+    ("graph", Class::Layer(4)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
