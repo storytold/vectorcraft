@@ -495,7 +495,8 @@ fn a_gradient_between_two_inks_of_one_color_is_no_tint_of_the_first() {
     let id = square(&mut s, 20.0, 100.0, json!({"gradient": {"kind": "linear", "stops": stops}}));
     run(&mut s, "transparency.set", json!({"opacity": 50}));
     let v = run(&mut s, "object.flattenTransparency", json!({"ids": [id]}));
-    assert!(tints(&s.doc().unwrap().doc).iter().all(|(swatch, _)| swatch.is_none()), "{v}");
+    let in_spots: Vec<String> = tints(&s.doc().unwrap().doc).into_iter().filter_map(|(swatch, _)| swatch).collect();
+    assert_eq!(in_spots, Vec::<String>::new(), "{v}");
     assert!(v["warning"].to_string().contains(SPOTS_IN_PROCESS), "{v}");
 }
 

@@ -286,6 +286,7 @@ impl Raster {
             self.blob.spot_plates().into_iter().filter_map(|(key, _)| resolve(&key).map(|name| (key, name.filter(takes)))).collect();
         let Some(image) = self.blob.separated().filter(|_| !names.is_empty()) else { return Ok(()) };
         let mut kept: Vec<InkPlate> = vec![];
+        let mut places: HashMap<String, usize> = HashMap::new();
         for plate in image.spots() {
             let name = match names.iter().find(|(key, _)| *key == plate.name) {
                 Some((_, Some(name))) => name.clone(),
@@ -298,9 +299,12 @@ impl Raster {
             // Art of two placed files in one ink is drawn on one plate ([`FlattenedSpots::of`]). Other
             // plates can still take the name of one swatch. Art knocks out the ink under it on both,
             // so a pixel that both print on holds their sum.
-            match kept.iter_mut().find(|p| p.name == name) {
+            match places.get(&name).and_then(|&at| kept.get_mut(at)) {
                 Some(same) => same.data.iter_mut().zip(&plate.data).for_each(|(a, b)| *a = a.saturating_add(*b)),
-                None => kept.push(InkPlate { name, ..plate.clone() }),
+                None => {
+                    places.insert(name.clone(), kept.len());
+                    kept.push(InkPlate { name, ..plate.clone() });
+                }
             }
         }
         let own = |name: &str| !matches!(names.iter().find(|(key, _)| key == name), Some((_, None)));
