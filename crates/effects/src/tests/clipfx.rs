@@ -699,6 +699,34 @@ fn a_pathfinder_effect_does_not_charge_the_shapes_a_shaper_group_keeps() {
     }
 }
 
+/// A placed document takes part in a Pathfinder effect as its frame, so its art is not charged.
+#[test]
+fn a_pathfinder_effect_charges_a_placed_document_as_its_frame() {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/charged-as-a-frame.vectorcraft"),
+        key: "charged-as-a-frame".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let art = Node::group(NodeId(0), (1..=300).map(square).collect());
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let mut group = Node::group(NodeId(302), vec![Arc::new(Node::new(NodeId(301), NodeKind::PlacedDocument(Box::new(placed)))), square(303)]);
+    group.appearance.effects.push(fx("pathfinder.add", json!({})));
+    let charged = std::cell::Cell::new(0_usize);
+    let reserve = |nodes: usize| {
+        charged.set(charged.get() + nodes);
+        true
+    };
+    let region = crate::clip::clip_outline_reserving(&group, Some(&reserve)).expect("the frame clips").0.bounding_box();
+    assert!(near_rect(region, Rect::new(0.0, 0.0, 40.0, 20.0)), "{region:?}");
+    assert!(charged.get() < 300, "the art of the file: {}", charged.get());
+}
+
 /// The patches of a gradient mesh whose effect applies before an envelope bends it are charged too.
 #[test]
 fn a_mesh_baked_before_its_clipping_envelope_is_charged() {

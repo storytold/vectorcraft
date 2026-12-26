@@ -749,6 +749,15 @@ fn safe_mode_preflight_checks_hidden_sources_that_shape_a_live_mask() {
     assert!(holds(repeater(false, &shown, &hidden)), "the hidden boundary of a Repeater");
     assert!(!holds(repeater(false, &hidden, &shown)), "a hidden source of a Repeater");
     assert!(holds(repeater(true, &hidden, &shown)), "a hidden source of a distorted Repeater");
+
+    // The copies of a distorted Repeater take the effects that are stored with it alone.
+    for distorted in [false, true] {
+        let mut kind = repeater(true, &shown, &shown);
+        let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: source.appearance.effects.clone() }));
+        assert_eq!(holds(kind), distorted, "a stored plug-in effect of a Repeater, distorted {distorted}");
+    }
 }
 
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.

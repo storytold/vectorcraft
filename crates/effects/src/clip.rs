@@ -567,23 +567,31 @@ fn expand_level(n: &Node, region: bool, reserve: &dyn Fn(usize) -> bool) -> Opti
 /// Charge to `reserve` the art that evaluating `n` without it generates. It expands one level at a
 /// time, as a deep expansion under a reserve skips the hidden members. `false` after a refusal.
 fn charge_expansion(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
+    charge_levels(n, false, reserve)
+}
+
+/// [`charge_expansion`], in which a placed document counts as its frame with `frames`.
+fn charge_levels(n: &Node, frames: bool, reserve: &dyn Fn(usize) -> bool) -> bool {
+    if frames && matches!(n.kind, NodeKind::PlacedDocument(_)) {
+        return reserve(1);
+    }
     if !reserve(0) {
         return false;
     }
     let art = expand_level(n, false, reserve);
-    art.as_ref().unwrap_or(n).children().into_iter().flatten().all(|c| charge_expansion(c, reserve)) && reserve(0)
+    art.as_ref().unwrap_or(n).children().into_iter().flatten().all(|c| charge_levels(c, frames, reserve)) && reserve(0)
 }
 
 /// Charge to `reserve` the art that the Pathfinder operation or compound shape of `n` generates from
 /// its members ([`members_cut`]). The operation leaves out hidden ones, except those of a group with
 /// effects, fills or strokes of its own, whose bounds take them in, and the shapes that a Shaper group
-/// keeps as its first member. `false` after a refusal.
+/// keeps as its first member. A placed document takes part as its frame. `false` after a refusal.
 fn charge_operands(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
     let kept = usize::from(!n.clips() && n.extras().shaper.is_some());
     n.children().into_iter().flatten().skip(kept).filter(|c| c.visible).all(|c| {
         let container = matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         let plain = container && c.appearance.effects.is_empty() && c.appearance.items.is_empty();
-        if plain { charge_operands(c, reserve) } else { charge_expansion(c, reserve) }
+        if plain { charge_operands(c, reserve) } else { charge_levels(c, true, reserve) }
     }) && reserve(0)
 }
 

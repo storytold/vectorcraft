@@ -2710,9 +2710,17 @@ fn adds_to_region(n: &Node, i: usize, c: &Node, operand: bool) -> bool {
 
 /// Does `n` have a visible plug-in effect of its own, or with `items` one on a fill or stroke, shown
 /// or hidden, that shapes a clipping region? The fills and strokes of a path or compound path do; an
-/// operand of a Pathfinder operation passes on those of type and of a compound shape as well.
+/// operand of a Pathfinder operation passes on those of type and of a compound shape as well. The
+/// copies of a distorted Repeater also take the effects stored with it.
 fn region_takes_plugin_effect(n: &Node, items: bool, operand: bool) -> bool {
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
+    if let NodeKind::Repeat(r) = &n.kind
+        && r.distorted()
+        && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
+        && grid.boundary_distortion.iter().any(|stored| stored.effects.iter().any(plugin))
+    {
+        return true;
+    }
     let shapes = match n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
         NodeKind::Text(_) => operand,
