@@ -841,6 +841,7 @@ impl Writer<'_> {
         }
         self.warn(IMAGE_DATA);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.image_left_out = true;
         self.image_bytes_left_out = self.image_bytes_left_out.saturating_add(bytes);
         false

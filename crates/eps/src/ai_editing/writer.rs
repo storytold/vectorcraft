@@ -240,7 +240,8 @@ struct Charges {
     /// [`Writer::image_shapes`], and those in the definitions written.
     image_shapes: ImageRoom,
     kept_image_shapes: ImageRoom,
-    /// [`Writer::image_bytes_left_out`].
+    /// [`Writer::objects_left_out`] and [`Writer::image_bytes_left_out`].
+    objects_left_out: usize,
     image_bytes_left_out: usize,
     /// [`Writer::image_effects_short`] and [`Writer::image_effects_crowded`], and those of them in the
     /// definitions written.
@@ -446,6 +447,9 @@ pub(super) struct Writer<'a> {
     /// their drawn looks leave out, and how many of them are in the definitions written.
     shaped_effects_written: usize,
     definition_shaped_effects_written: usize,
+    /// The objects needed by art left out for a limit. A refusal without an object count needs at
+    /// least one. Art written again another way no longer counts ([`Self::replaced_since`]).
+    objects_left_out: usize,
     /// The image data of images left out for the limit on it. Images written again another way no
     /// longer count ([`Self::replaced_since`]).
     image_bytes_left_out: usize,
@@ -918,6 +922,7 @@ impl<'a> Writer<'a> {
             definition_image_effects_crowded: 0,
             shaped_effects_written: 0,
             definition_shaped_effects_written: 0,
+            objects_left_out: 0,
             image_bytes_left_out: 0,
             effects_left_out: 0,
             definition_effects_left_out: 0,
@@ -986,10 +991,13 @@ impl<'a> Writer<'a> {
 
     /// Whether `count` more objects may be written: the objects written so far, counted as the
     /// reader counts them ([`object_count`]; a copy of a gradient mesh counts as its patches), stay
-    /// within [`Self::max_objects`]. Past it the art is left out, with a warning.
+    /// within [`Self::max_objects`]. Past it the art is left out, with a warning, and all `count`
+    /// objects count as missing.
     fn take_objects(&mut self, count: usize) -> bool {
         if !self.has_room(count) {
-            self.leave_out(false);
+            self.warn(OBJECT_LIMIT);
+            self.left_out += 1;
+            self.objects_left_out = self.objects_left_out.saturating_add(count);
             return false;
         }
         self.objects += count;
@@ -1009,8 +1017,7 @@ impl<'a> Writer<'a> {
         }
         let paint = own_paint_objects(self.doc, n);
         if !self.has_room(paint.saturating_add(1)) {
-            self.warn(OBJECT_LIMIT);
-            self.left_out += 1;
+            self.leave_out(false);
             return None;
         }
         vectorcraft_effects::evaluate_container(Some(self.doc), n)
@@ -1068,6 +1075,7 @@ impl<'a> Writer<'a> {
             kept_drawn_warps: self.definition_drawn_warps,
             image_shapes: self.image_shapes,
             kept_image_shapes: self.definition_image_shapes,
+            objects_left_out: self.objects_left_out,
             image_bytes_left_out: self.image_bytes_left_out,
             image_effects_short: self.image_effects_short,
             kept_image_effects_short: self.definition_image_effects_short,
@@ -1147,10 +1155,9 @@ impl<'a> Writer<'a> {
         shapes != ImageRoom::default() && needed.objects <= self.max_objects && needed.bytes <= images::max_image_data()
     }
 
-    /// The room that the art left out since `c` lacks, at least: one object for each piece of art, and
-    /// the data of its images.
+    /// The room that art still missing since `c` needs: the objects it asks for and its image data.
     fn missing_since(&self, c: Charges) -> ImageRoom {
-        let objects = (self.left_out - c.left_out).saturating_sub(self.replaced - c.replaced);
+        let objects = self.objects_left_out.saturating_sub(c.objects_left_out);
         ImageRoom { objects, bytes: self.image_bytes_left_out - c.image_bytes_left_out }
     }
 

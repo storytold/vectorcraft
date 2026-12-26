@@ -2007,6 +2007,7 @@ impl Writer<'_> {
         }
         self.forget_left_out(charges);
         self.left_out += 1;
+        self.objects_left_out = self.objects_left_out.saturating_add(1);
         self.warn(super::images::IMAGE_DATA);
         self.image_left_out = true;
         Styling::NoRoom
@@ -2613,14 +2614,29 @@ mod tests {
         let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
         let start = w.charges();
         w.left_out += 1;
+        w.objects_left_out += 1;
         w.image_bytes_left_out += 5;
         let attempt = w.charges();
         w.left_out += 1;
+        w.objects_left_out += 1;
         w.image_bytes_left_out += 10;
 
         assert_eq!(w.missing_since(attempt), ImageRoom { objects: 1, bytes: 10 });
         w.replaced_since(attempt);
         assert_eq!(w.missing_since(attempt), ImageRoom::default());
         assert_eq!(w.missing_since(start), ImageRoom { objects: 1, bytes: 5 });
+    }
+
+    #[test]
+    fn refusing_three_objects_counts_all_three_as_missing() {
+        let doc = Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        w.max_objects = 2;
+        let start = w.charges();
+
+        assert!(!w.take_objects(3));
+        assert_eq!(w.missing_since(start), ImageRoom { objects: 3, bytes: 0 });
+        w.replaced_since(start);
+        assert_eq!(w.missing_since(start), ImageRoom::default());
     }
 }
