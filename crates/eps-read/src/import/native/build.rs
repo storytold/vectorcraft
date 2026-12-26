@@ -1979,10 +1979,11 @@ fn wrap_changes_lines(text: &TextObject, lost: &[LostSource<'_>], sources: &[&No
     let mut text = TextObject { wrap, ..text.clone() };
     let fonts = vectorcraft_text::FontDb::global();
     let art = vectorcraft_text::layout(fonts, &text).lines;
+    let lost_ids: std::collections::HashSet<NodeId> = lost.iter().map(|(source, _)| source.id).collect();
     text.wrap = sources
         .iter()
         .zip(text.wrap)
-        .filter(|(source, shape)| !shape.wrap.invert || !lost.iter().any(|(original, _)| original.id == source.id))
+        .filter(|(source, shape)| !shape.wrap.invert || !lost_ids.contains(&source.id))
         .map(|(_, shape)| shape)
         .collect();
     text.wrap.extend(lost.iter().map(|(_, shape)| shape.clone()));
@@ -2031,14 +2032,13 @@ type LostSource<'a> = (&'a Node, WrapShape);
 
 /// Can a lost outline reach the threaded frame without a matching outline in the page art?
 fn loses_threaded_wrap(text: &TextObject, frame: Rect, rise: f64, lost: &[LostSource<'_>], sources: &[&Node], shapes: &[WrapShape]) -> bool {
+    let art_by_id: std::collections::HashMap<NodeId, &PathData> =
+        sources.iter().zip(shapes).map(|(source, shape)| (source.id, &shape.path)).collect();
     lost.iter().any(|(source, shape)| {
         reaches_frame(shape, text, frame, rise)
-            && !sources.iter().zip(shapes).any(|(art, outline)| {
-                if art.id != source.id {
-                    return false;
-                }
+            && !art_by_id.get(&source.id).copied().is_some_and(|outline| {
                 let mut read_path = shape.path.clone();
-                let mut art_path = outline.path.clone();
+                let mut art_path = outline.clone();
                 read_path.transform(text.xf);
                 art_path.transform(text.xf);
                 keeps_outline(source, &read_path, &art_path)
