@@ -758,7 +758,8 @@ fn reopening_a_converted_file_replaced_while_its_options_were_asked_reads_it_aga
         if replaced {
             write_dated(&path, &pages, 2);
         }
-        answer_dialog(&mut app, options, &[], true);
+        // All checks Import PDF Pages as Links, an import option; without it OK gives none.
+        answer_dialog(&mut app, options, &[("linkPages", json!(false))], true);
         assert_eq!(app.session.documents().len(), 3);
         crate::io::open_file(&mut app, &path, false).unwrap();
         crate::dialogs::host::pump(&mut app, &ctx);

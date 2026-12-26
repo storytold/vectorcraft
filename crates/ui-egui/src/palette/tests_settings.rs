@@ -261,6 +261,7 @@ fn the_width_tools_setting_leads_to_the_control_bar() {
         assert!(ranked(&built, "start arrow").iter().any(|found| found == id), "listed: {listed}");
         let found = ranked(&built, "show a start arrow with the width tool");
         assert!(found.iter().any(|found| found == id), "the preference's own name finds it, listed: {listed}: {found:?}");
+        assert!(ranked(&built, "showing start arrow").iter().any(|found| found == id), "another form of its word, listed: {listed}");
         pick(&mut app, &built, id);
         assert_eq!(app.session.tool_id(), "width", "{}", app.ui.status);
         assert!(app.ui.control_bar, "listed: {listed}");

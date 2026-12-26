@@ -2283,7 +2283,10 @@ fn the_point_options_menu_shows_only_with_direct_selection() {
         bar.app().run("window.control.options", json!({"group": group, "visible": true})).unwrap();
         assert!(shows(&mut bar), "{group} is on again");
     }
-    bar.app().run("file.close", json!({"force": true})).unwrap();
+    // A saved document closes without a question.
+    bar.app().session.active_mut().unwrap().mark_saved();
+    bar.app().run("file.close", json!({})).unwrap();
+    assert!(bar.app().session.active().is_none());
     assert!(!shows(&mut bar), "no document is open");
 }
 
@@ -2294,7 +2297,7 @@ fn the_point_options_menu_leaves_a_narrow_bar_between_snapping_and_interpolate()
     let (mut bar, id) = direct_selection_bar();
     bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
     let names = ["Point Options", "Snapping", "Interpolate Control Points When Moving Anchors", "Remove Anchor Points"];
-    let seen = control_bar_widths(&mut bar, &names);
+    let seen = control_bar_widths_from(&mut bar, &names, 3000);
     assert!(seen.iter().any(|shown| shown.iter().all(|shows| *shows)), "a wide bar shows them all");
     assert!(seen.iter().any(|shown| shown[0] && !shown[1]), "some width shows the menu without Snapping");
     assert!(seen.iter().all(|shown| !shown[1] || shown[0]), "Snapping leaves before the menu");
@@ -4005,7 +4008,7 @@ fn the_artboard_tool_s_control_bar_includes_locked_and_hidden_art() {
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("selection");
     let mut bar = control_shown(app);
-    bar.room(egui::vec2(2400.0, 300.0)).settle();
+    bar.room(egui::vec2(3000.0, 300.0)).settle();
     assert!(bar.find(name).is_none(), "the Selection tool does not have it");
     bar.app().select_tool("artboard");
     bar.settle();
@@ -4050,7 +4053,7 @@ fn include_locked_and_hidden_leaves_the_control_bar_before_its_neighbors() {
     app.select_tool("artboard");
     let mut bar = control_shown(app);
     let names = ["Include Locked and Hidden", "Snapping", "Move Artwork with Artboard", "Scale Artwork with Artboard"];
-    let seen = control_bar_widths(&mut bar, &names);
+    let seen = control_bar_widths_from(&mut bar, &names, 3000);
     assert!(seen.iter().any(|s| s[0]), "a wide bar shows it");
     assert!(seen.iter().all(|s| !s[0] || (s[1] && s[2])), "it never shows without Snapping and its neighbors");
     assert!(seen.iter().any(|s| s[1] && s[2] && !s[0]), "some width shows them without it");
@@ -4059,7 +4062,12 @@ fn include_locked_and_hidden_leaves_the_control_bar_before_its_neighbors() {
 
 /// Whether the Control bar shows each of `names`, at each width from 2400 down to 150 points in 10-point steps.
 fn control_bar_widths(bar: &mut Shown, names: &[&str]) -> Vec<Vec<bool>> {
-    (15..=240)
+    control_bar_widths_from(bar, names, 2400)
+}
+
+/// [`control_bar_widths`] from `widest` points down, for a bar with more members than 2400 points hold.
+fn control_bar_widths_from(bar: &mut Shown, names: &[&str], widest: u16) -> Vec<Vec<bool>> {
+    (15..=widest / 10)
         .rev()
         .map(|w| {
             bar.room(egui::vec2(w as f32 * 10.0, 300.0)).settle();

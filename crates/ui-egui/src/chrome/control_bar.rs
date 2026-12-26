@@ -174,7 +174,7 @@ fn point_options_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     use crate::menus::point_options::{OPTIONS, states};
     let name = tl!("Point Options");
     let on = states(&app.session.prefs);
-    let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-direct");
+    let icon = crate::icons::ToolIcons::of(&app.session.prefs).of_tool("directSelection");
     let mut ran = None;
     group(ui, rank::GROUP, |ui| {
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);

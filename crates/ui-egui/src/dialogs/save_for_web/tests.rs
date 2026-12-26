@@ -740,20 +740,20 @@ fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clic
         app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
     }
     assert!(app.session.tool_busy(), "the first point waits for the second");
-    // A frame as other fonts sized it.
+    // A frame as other fonts sized it, too short for the lines. The slices cover the letters drawn, not the frame.
     let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
     if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
         && let TextKind::Area { frame } = &mut text.kind
     {
         let b = frame.bounds().unwrap();
-        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 40.0);
         *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
         text.cached_bounds = Some(sized);
     }
     doc.type_measured.set(0);
     let open = app.session.doc().unwrap().doc.clone();
     let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
-    assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
+    assert!(bottom < f64::from(laid_out.max.y) - 50.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
 
     let now = covered(&web_slices(&mut app));
     let drawn = render_for(&mut app, &natural).unwrap().1;

@@ -102,8 +102,12 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
 }
 
-/// Announces a preference change in the dialog host's viewport and advances that dialog's baseline.
+/// Announces a preference change in the dialog host's viewport and advances that dialog's baseline. A run that only
+/// measures the window announces nothing, so it leaves the change for the run that draws.
 pub fn announce_move(ctx: &egui::Context, pref: &str, dialog: &mut HostedParamDialog) {
+    if craft::ui::runtime::measure::active(ctx) {
+        return;
+    }
     let fields = dialog.fields();
     if let Some(kept) = KEPT.iter().find(|kept| kept.pref == pref)
         && let (Some(before), Some(on)) = (fields.bool(ANNOUNCED), fields.bool(SEEN))

@@ -222,7 +222,7 @@ pub fn app_step_label(lang: crate::i18n::Lang, id: &str, p: &Value) -> Option<St
 pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
     use super::slots::{RECENT_FONT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
     let in_app = match title {
-        "View" => UI_STEP_COMMANDS.contains(&id),
+        "View" => UI_STEP_COMMANDS.contains(&id) || super::smart_guides::option(id).is_some(),
         "Window" => plays_from_window_menu(id),
         _ => false,
     };

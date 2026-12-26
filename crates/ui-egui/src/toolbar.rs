@@ -1220,7 +1220,7 @@ fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Pen tool's Control bar: the Pen Options menu, a check row for each of its [`crate::menus::tool_switches`].
 fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let name = tl!("Pen Options");
-    let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-pen");
+    let icon = crate::icons::ToolIcons::of(&app.session.prefs).of_tool("pen");
     let mut ran = None;
     Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);

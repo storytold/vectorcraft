@@ -5657,7 +5657,7 @@ fn the_gradient_panel_uses_the_automatic_points_fitted_to_selected_type() {
         .run(
             "text.create",
             json!({
-                "x": 20, "y": 100, "text": "AB", "area": {"width": 240, "height": 40}
+                "x": 20, "y": 100, "text": "ABCDEFGH", "area": {"width": 240, "height": 40}
             }),
         )
         .unwrap()["id"]
@@ -5674,6 +5674,7 @@ fn the_gradient_panel_uses_the_automatic_points_fitted_to_selected_type() {
     app.select_tool("type");
     app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
     let (freeform, _) = app.session.proxy_freeform(false).unwrap();
+    // The points fit the box of the letters, which is wide enough for more than four of them.
     let last = freeform.points.len() - 1;
     assert!(last >= 4);
     app.run("paint.freeform.selectPoint", json!({"index": last})).unwrap();
