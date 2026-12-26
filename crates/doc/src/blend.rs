@@ -5867,8 +5867,11 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         (&mut o.kind, &x.kind, &y.kind)
     {
         *f = lerp_path(fx, fy, t);
-        // Shrink Text to Fit draws the type at another size in another frame.
+        // The type is laid out anew in another frame, where Shrink Text to Fit draws it at another size.
         if fx != fy {
+            o.cached_bounds = None;
+            o.cached_baselines.clear();
+            o.cached_ink = None;
             o.cached_fit = None;
         }
     }
@@ -8157,7 +8160,8 @@ mod tests {
     }
 
     /// Shrink Text to Fit draws each step's type at the size its own frame needs, so a step between
-    /// frames of two sizes does not keep the nearer key's fit. Steps between equal frames do.
+    /// frames of two sizes does not keep the nearer key's fit, nor the bounds that would keep it from
+    /// being laid out for its own. Steps between equal frames do.
     #[test]
     fn steps_of_shrunk_area_type_keep_a_fit_only_in_the_frame_it_was_measured_for() {
         let key = |id, width: f64, fit| {
@@ -8170,12 +8174,12 @@ mod tests {
             Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
         };
         let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
-        let fits = |keys: [Arc<Node>; 2]| -> Vec<f64> {
+        let kept = |keys: [Arc<Node>; 2]| -> Vec<(f64, bool)> {
             let steps = blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0));
-            steps.map(|s| if let NodeKind::Text(t) = &s.kind { t.fit_scale() } else { panic!("a type step") }).collect()
+            steps.map(|s| if let NodeKind::Text(t) = &s.kind { (t.fit_scale(), t.cached_bounds.is_some()) } else { panic!("a type step") }).collect()
         };
-        assert_eq!(fits([key(1, 60.0, 0.75), key(2, 20.0, 0.25)]), [1.0; 3]);
-        assert_eq!(fits([key(1, 60.0, 0.75), key(2, 60.0, 0.75)]), [0.75; 3]);
+        assert_eq!(kept([key(1, 60.0, 0.75), key(2, 20.0, 0.25)]), [(1.0, false); 3]);
+        assert_eq!(kept([key(1, 60.0, 0.75), key(2, 60.0, 0.75)]), [(0.75, true); 3]);
     }
 
     /// Area type picked as drawn gives the first and the last step nearer each key, however many
