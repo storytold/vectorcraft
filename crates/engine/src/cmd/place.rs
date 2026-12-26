@@ -62,7 +62,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::{Affine, Homography, Point, Rect, shapes};
+use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
@@ -578,6 +578,13 @@ fn placed_bounds(symbols: &SymbolBoxes, nodes: &[Node], svg: bool) -> Option<Rec
         let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(symbols, Arc::new(art.into_owned())));
         craft_geom::union_opt(bounds, measured)
     })
+}
+
+/// The bounds that `file.place` uses to center an imported DXF or DWG drawing.
+pub fn drawing_place_bounds(doc: &Document) -> Option<Rect> {
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
+    shown_bounds(&symbols, &art_of(layer_art(&doc.layers)))
 }
 
 /// Returns the art used to measure an SVG for placement. A clip that shows no art stays in the
@@ -1137,8 +1144,14 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
 /// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
 /// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
 /// installed fonts, which would take the carried font from them and move their text.
+///
+/// A connector among the copies is attached to the copies of its objects, and to nothing at an end
+/// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
 pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
-    let children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
+    let mut children = d.reid_connector_parts(&parts);
+    children.iter_mut().for_each(Node::keep_connector_routes);
+    let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();
     let mut frames = std::collections::HashMap::new();
     let mut in_file_fonts = std::collections::HashSet::new();
     if !threads.is_empty() {
@@ -1335,9 +1348,11 @@ pub struct PlaceJob {
     target: Option<Rect>,
     /// The destination coordinate limit when the file is read.
     limit: f64,
-    /// Color Settings' policies for the image it embeds in the document.
+    /// Color Settings' policies for the image it embeds in the document, with the document's color
+    /// settings, which inks that can't be kept become RGB in.
     policies: fileio::ImagePolicies,
-    /// The bytes of the file `path` names, read already ([`PlaceJob::with_bytes`]).
+    /// The bytes of the file `path` names, read already: those [`PlaceJob::with_bytes`] was given, or
+    /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB.
     bytes: Option<GivenBytes>,
 }
 
@@ -1353,6 +1368,9 @@ pub struct PlaceRead {
     before: Option<BeforePolicies>,
     /// How many of the first `loaded.warnings` the reader gave, before those of the policies.
     reader_warnings: usize,
+    /// The colors inks of the image, or of the layers of a PSD or PSB file, have. `None` when none became
+    /// RGB, and for other files.
+    inks: Option<fileio::InkColors>,
 }
 
 /// The images of a read file before Color Settings' policies changed them ([`PlaceRead::before`]).
@@ -1382,11 +1400,39 @@ impl PlaceJob {
     /// the renderers' image store for the first frame that draws them
     /// ([`super::links::readable_and_kept`]). An embedded image's colors follow Color Settings'
     /// policies ([`fileio::ImagePolicies`]).
-    pub fn read(self) -> Result<PlaceRead> {
+    pub fn read(mut self) -> Result<PlaceRead> {
         crate::cancel::check()?;
-        let (loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref), self.limit)?;
+        let given = self.bytes.is_some();
+        if !given {
+            self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?.map(|bytes| Arc::new(bytes) as GivenBytes);
+        }
+        let (loaded, slices, inks) = self.decode()?;
+        if !given && inks.is_none() {
+            self.bytes = None;
+        }
         let reader_warnings = loaded.warnings.len();
-        PlaceRead { job: self, loaded, slices, before: None, reader_warnings }.taken()
+        PlaceRead { job: self, loaded, slices, before: None, reader_warnings, inks }.taken()
+    }
+
+    /// The file's art and slices, with the document's color settings for the inks that become RGB, and
+    /// the colors those of an image or of a PSD or PSB file's layers have.
+    fn decode(&self) -> Result<(Loaded, Slices, Option<fileio::InkColors>)> {
+        let bytes: Option<&[u8]> = self.bytes.as_deref().map(AsRef::as_ref);
+        let read = || load_sliced(&self.params, PLACE, self.target, true, bytes, self.limit);
+        let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
+        let (loaded, slices) = read?;
+        let inks = inks.filter(|_| holds_images(&loaded));
+        Ok((loaded, slices, inks))
+    }
+}
+
+/// Whether the art of a file is its image, or the images of a PSD or PSB file's layers, which Color
+/// Settings' policies apply to.
+fn holds_images(loaded: &Loaded) -> bool {
+    match loaded.art {
+        Art::Image(..) => true,
+        Art::Vector { .. } => matches!(loaded.format.id, "psd" | "psb"),
+        _ => false,
     }
 }
 
@@ -1394,16 +1440,41 @@ impl PlaceRead {
     /// Whether the art comes into a document as `policies` take it, so that
     /// [`Self::with_policies`] has nothing to change.
     pub fn follows(&self, policies: &fileio::ImagePolicies) -> bool {
-        let images = match self.loaded.art {
-            Art::Image(..) => true,
-            Art::Vector { .. } => matches!(self.loaded.format.id, "psd" | "psb"),
-            _ => false,
-        };
-        !images || !self.job.policies.differ_from(policies)
+        self.inks.as_ref().is_none_or(|inks| inks.follows(policies.color_settings()))
+            && !(holds_images(&self.loaded) && self.job.policies.differ_from(policies))
+    }
+
+    /// Decode the file again when its inks would become other colors in the color settings of the job's
+    /// policies. When it can't be decoded again, such as for lack of memory, its art keeps the colors it
+    /// has, with a note ([`fileio::InkColors::kept`]). An error when the work is canceled.
+    fn decode_again(&mut self) -> Result<()> {
+        let Some(inks) = self.inks.clone() else { return Ok(()) };
+        let now = self.job.policies.color_settings().clone();
+        if inks.changed(&now) && !inks.follows(&now) {
+            let again = self.job.decode();
+            crate::cancel::check()?;
+            // A file whose layers can't be read this time gives its merged image, which doesn't replace
+            // them.
+            if let Ok((loaded, slices, inks)) = again
+                && std::mem::discriminant(&loaded.art) == std::mem::discriminant(&self.loaded.art)
+            {
+                // The link is the one to the file as it was when its bytes were read.
+                let link = self.loaded.link.take();
+                self.reader_warnings = loaded.warnings.len();
+                self.loaded = Loaded { link, ..loaded };
+                (self.slices, self.inks) = (slices, inks);
+                return Ok(());
+            }
+        }
+        let inks = inks.kept(&now);
+        self.loaded.warnings.extend(inks.note());
+        self.inks = Some(inks);
+        Ok(())
     }
 
     /// The art as `policies` take it into a document, made from what was read of the file, on any
-    /// thread.
+    /// thread. The file is decoded again when its inks became RGB in color settings that give them
+    /// other colors ([`Self::decode_again`]).
     pub fn with_policies(mut self, policies: fileio::ImagePolicies) -> Result<Self> {
         match (self.before.take(), &mut self.loaded.art) {
             (Some(BeforePolicies::Image(was)), Art::Image(img, _)) => *img = was,
@@ -1412,6 +1483,7 @@ impl PlaceRead {
         }
         self.loaded.warnings.truncate(self.reader_warnings);
         self.job.policies = policies;
+        self.decode_again()?;
         self.taken()
     }
 
@@ -1786,10 +1858,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, Some(r)) => fit(natural, r),
         // Its artboard's bottom-left corner on the target's.
         (None, None) if let (Some(src), Some(to)) = (loaded.board, target) => Affine::translate((to.x0 - src.x0, to.y1 - src.y1)),
-        (None, None) => {
-            let c = at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default();
-            Affine::translate(c - natural.center())
-        }
+        (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
     let mut retained = natural;
     match &loaded.art {
@@ -1915,6 +1984,18 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
 /// The artboard under `at` (its edges included, [`Document::artboard_holding`]), else the first.
 fn board_at(d: &Document, at: Option<Point>) -> Option<Rect> {
     at.and_then(|c| d.artboard_holding(c, false)).and_then(|i| d.artboards.get(i)).or(d.artboards.first()).map(|a| a.rect)
+}
+
+/// The point where the center of unanchored art goes.
+fn place_center(d: &Document, at: Option<Point>) -> Point {
+    at.or_else(|| d.artboards.first().map(|a| a.rect.center())).unwrap_or_default()
+}
+
+/// The destination artboard's size and where centered art goes relative to its top-left corner.
+pub fn target_board(d: &Document, params: &Value) -> Option<(Size, Vec2)> {
+    let at = at_param(params).ok().flatten();
+    let board = board_at(d, at)?;
+    Some((board.size(), place_center(d, at) - board.origin()))
 }
 
 /// Placed type's frame without `rect` or Replace: the artboard `board` (the one under `at`, else the

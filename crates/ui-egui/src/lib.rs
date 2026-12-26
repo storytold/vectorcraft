@@ -181,7 +181,8 @@ pub struct VectorcraftApp {
     /// The app's services as the framework reads them (language, catalogs, jobs, files), handed
     /// to every frame in [`Self::frame_input`].
     pub host: Arc<Host>,
-    pub canvas: CanvasCache,
+    /// What the canvas keeps between frames. Boxed: it is large, and this struct can lie on the stack.
+    pub canvas: Box<CanvasCache>,
     /// The main window's display profile, which the canvas is drawn through
     /// ([`display_profile`]); the desktop app reports what it reads into it.
     pub display_profile: display_profile::DisplayProfile,
@@ -290,6 +291,9 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When to scan the installed fonts again after a first scan that failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scan_retry: app::fonts::ScanRetry,
     /// The font menu whose live preview the canvas shows, while one does.
     pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).

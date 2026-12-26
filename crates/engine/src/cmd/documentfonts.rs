@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeKind, swatches::walk_with_masks};
+use vectorcraft_doc::Document;
 use vectorcraft_text::{DocumentFont, DocumentFontFile, FontDb, FontFace, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Rules, Visitor};
@@ -250,15 +250,7 @@ fn fonts_folder(beside: Option<&str>) -> Option<PathBuf> {
 /// included.
 pub(crate) fn used_fonts(d: &Document) -> BTreeSet<super::fonts::UsedFont> {
     let _composites = FontDb::global().lend_document_composite_fonts(&d.composite_fonts);
-    let mut fonts = super::fonts::used_fonts(d);
-    for design in &d.graph_designs {
-        walk_with_masks(&design.art, &mut |node| {
-            if let NodeKind::Text(text) = &node.kind {
-                fonts.extend(text.runs.iter().flat_map(super::fonts::run_fonts));
-            }
-        });
-    }
-    fonts
+    super::fonts::used_fonts(d)
 }
 
 impl Search {
@@ -484,7 +476,10 @@ pub(crate) type Loaded = (Option<Arc<DocumentFonts>>, Option<Arc<CompletedSearch
 /// thread; open documents are laid out again at the next [`Session::poll_fonts`].
 /// Returns `None` when there is no available Fonts folder to search.
 pub(crate) fn load(d: &Document, beside: Option<&str>) -> Option<Loaded> {
-    let search = Search::new(d, fonts_folder(beside)?, None);
+    let folder = fonts_folder(beside)?;
+    // A font still being looked for among the installed ones is not lacking.
+    let _wait = vectorcraft_text::FontWait::current().waiting().enter();
+    let search = Search::new(d, folder, None);
     let found = search.read();
     let (mut held, mut notes) = (None, found.notes);
     hold(&mut held, found.faces);
@@ -633,6 +628,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::NodeKind;
 
     #[test]
     fn graph_design_type_loads_and_keeps_document_fonts() {
@@ -733,10 +729,7 @@ mod tests {
 
     #[test]
     fn a_search_reports_when_it_omits_missing_families_at_the_limit() {
-        use vectorcraft_doc::{
-            NodeKind,
-            text::{CharStyle, TextRun},
-        };
+        use vectorcraft_doc::text::{CharStyle, TextRun};
 
         let dir = vectorcraft_testkit::TempDir::new("document-font-cap");
         std::fs::create_dir(dir.join("Fonts")).unwrap();

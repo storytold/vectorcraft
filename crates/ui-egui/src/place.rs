@@ -332,11 +332,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             o.entry(k).or_insert(v);
         }
     }
-    if ["at", "rect", "replace"].iter().all(|k| p.get(k).is_none())
-        && let Some(v) = app.view()
-    {
-        p["at"] = json!([v.center.x, v.center.y]);
-    }
+    default_at(app, &mut p);
     if let Some(o) = p.as_object_mut() {
         o.remove(ASKED);
         o.remove(DROPPED);
@@ -382,6 +378,25 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 r
             }
         },
+    }
+}
+
+/// The document `file.place` puts a file in with the params `p`: the one it was dropped on
+/// ([`DROPPED`]), else the active one.
+pub(crate) fn target_doc<'a>(app: &'a VectorcraftApp, p: &Value) -> Option<&'a vectorcraft_doc::Document> {
+    let st = match p.get(DROPPED) {
+        Some(target) => app.session.documents().iter().find(|st| Some(st.uid) == target.get("doc").and_then(Value::as_u64)),
+        None => app.session.active(),
+    };
+    st.map(|st| &*st.doc)
+}
+
+/// Places at the center of the view when `p` names no place of its own.
+pub(crate) fn default_at(app: &VectorcraftApp, p: &mut Value) {
+    if ["at", "rect", "replace"].iter().all(|k| p.get(k).is_none())
+        && let Some(v) = app.view()
+    {
+        p["at"] = json!([v.center.x, v.center.y]);
     }
 }
 

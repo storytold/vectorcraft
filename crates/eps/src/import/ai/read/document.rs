@@ -4,7 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, GState, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
+use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Tok, Unit, Unread, V, obj,
@@ -1295,6 +1295,29 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// VectorCraft's own entries in a group's dictionary `o`, which say what the group stands for
+    /// ([`LayerMark`]). One that isn't on a group, or that can't be read, says nothing. A group that the
+    /// file refers to, by its XML id or from an asset, isn't only a layer's art: it stays in the document
+    /// ([`Self::layer_mask`]). A group can have several dictionaries, and any of them can refer to it.
+    fn layer_mark(&mut self, o: &Obj) {
+        let referred = o.xml_uid().is_some() || self.asset_may_list(o);
+        let mark = if o.nums(crate::ai_editing::LAYER_MASK_KEY).first() == Some(&1.0) {
+            (!referred).then_some(LayerMark::Art)
+        } else {
+            o.text(crate::ai_editing::SUBLAYER_KEY).and_then(|text| serde_json::from_str(&text).ok()).map(LayerMark::Sublayer)
+        };
+        if !referred && mark.is_none() {
+            return;
+        }
+        let Some(id) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.id) else { return };
+        if referred {
+            self.referred_groups.insert(id);
+        }
+        if let Some(mark) = mark {
+            self.layer_marks.insert(id, mark);
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1354,6 +1377,7 @@ impl<'a> Reader<'a> {
             n.extras_mut().colorize_opaque = true;
             n.extras_mut().colorize_clear_on_screen = kind == 2.0;
         }
+        self.layer_mark(o);
         self.constraint_art(o);
         if let Some(turn) = o.text("BBAccumRotation")
             && let Some(id) = self.last_object().map(|n| n.id)
@@ -1656,7 +1680,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the palette, `[None]` first, in its order, and its color groups; a gradient
     /// swatch only when its gradient was read, and a pattern swatch only for a pattern in
-    /// `patterns`. `None` when the palette is empty.
+    /// `patterns`, placed as the palette has it in data VectorCraft wrote
+    /// ([`swatch_xf`](super::ops::swatch_xf)). `None` when the palette is empty.
     fn palette_swatches(&mut self, patterns: &[PatternDef]) -> Option<(Vec<Swatch>, Vec<vectorcraft_color::swatch::SwatchGroup>)> {
         if self.palette.is_empty() {
             return None;
@@ -1676,13 +1701,17 @@ impl<'a> Reader<'a> {
                     }
                     (Paint::Gradient(Box::new(gp)), false, false)
                 }
-                Cell::Pattern(p) => {
+                Cell::Pattern(p, matrix) => {
                     let pattern = self.global_names.get(Global::Pattern, &p).to_string();
-                    patterns.iter().find(|d| d.name == pattern)?;
+                    let def = patterns.iter().find(|d| d.name == pattern)?;
                     if e.name == p {
                         e.name.clone_from(&pattern);
                     }
-                    (Paint::Pattern { pattern, xf: Affine::IDENTITY }, false, false)
+                    // The matrix goes by the tile of the file's own definition: `patterns` can have
+                    // another pattern of that name before it.
+                    let tile = self.pattern_tiles.get(&p).copied().unwrap_or(def.tile);
+                    let xf = if self.symbols_own_size { super::ops::swatch_xf(matrix, tile) } else { Affine::IDENTITY };
+                    (Paint::Pattern { pattern, xf }, false, false)
                 }
             };
             Some(Swatch { name: e.name, paint, global, spot })
@@ -1701,7 +1730,7 @@ impl<'a> Reader<'a> {
     /// file names it.
     fn paints_with(&self, name: &str) -> bool {
         use crate::import::ai::palette::Cell;
-        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p) if p == name);
+        let swatch = |e: &crate::import::ai::palette::Entry| matches!(&e.cell, Cell::Pattern(p, _) if p == name);
         self.painted_patterns.contains(name)
             || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
             || self.style_patterns().any(|p| p == name)

@@ -96,6 +96,56 @@ fn groups_without_blending_inside_stay_isolated_groups() {
     assert!(t.contains("/Itrue") && t.contains("/ca0.5") && !t.contains("/SMask"), "{t}");
 }
 
+/// `d`, made by [`half_group`], with the Multiply square of its group in the art of a symbol that an
+/// instance (with Isolate Blending as `isolate` says) shows in its place. With `nested`, through an
+/// instance in a second symbol.
+fn with_an_instance(mut d: Document, isolate: bool, nested: bool) -> Document {
+    use std::sync::Arc;
+
+    let g = d.layers[0].children().unwrap()[1].id;
+    let mut art = d.node(g).unwrap().children().unwrap()[0].clone();
+    for name in ["Mark", "Holder"].into_iter().take(1 + usize::from(nested)) {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+        let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY };
+        art = Arc::new(Node::new(d.alloc_id(), kind));
+    }
+    Arc::make_mut(&mut art).isolate = isolate;
+    d.node_mut(g).unwrap().children_mut().unwrap()[0] = art;
+    d
+}
+
+/// A half-opaque group around an instance is written non-isolated when the symbol's art blends, as
+/// the group around that art is, and isolated when nothing in it blends with the art below.
+#[test]
+fn a_group_around_an_instance_is_written_as_around_the_symbols_art() {
+    for nested in [false, true] {
+        let t = text(&with_an_instance(half_group(false), false, nested));
+        assert!(!t.contains("/Itrue"), "nested {nested}: {t}");
+        assert!(t.contains("/SMask") && t.contains("/Alpha") && t.contains("/BM/Multiply"), "nested {nested}: {t}");
+        let isolated = text(&with_an_instance(half_group(true), false, nested));
+        assert!(isolated.contains("/Itrue") && !isolated.contains("/Alpha"), "isolated group, nested {nested}: {isolated}");
+        let isolated = text(&with_an_instance(half_group(false), true, nested));
+        assert!(isolated.contains("/Itrue") && !isolated.contains("/Alpha"), "isolated instance, nested {nested}: {isolated}");
+        let mut plain = with_an_instance(half_group(false), false, nested);
+        std::sync::Arc::make_mut(&mut plain.symbols[0].art).blend = BlendMode::Normal;
+        let plain = text(&plain);
+        assert!(plain.contains("/Itrue") && !plain.contains("/SMask"), "art that does not blend, nested {nested}: {plain}");
+    }
+}
+
+/// A knockout group around an instance is written non-isolated when the symbol's art blends.
+#[test]
+fn a_knockout_group_around_an_instance_is_non_isolated_when_its_art_blends() {
+    for blend in [BlendMode::Multiply, BlendMode::Normal] {
+        let mut d = with_an_instance(half_group(false), false, false);
+        std::sync::Arc::make_mut(&mut d.symbols[0].art).blend = blend;
+        let g = d.layers[0].children().unwrap()[1].id;
+        let n = d.node_mut(g).unwrap();
+        (n.opacity, n.knockout) = (0.5, vectorcraft_doc::Knockout::On);
+        assert_eq!(text(&d).contains("/Itrue"), blend == BlendMode::Normal, "{blend:?}");
+    }
+}
+
 #[test]
 fn a_knockout_group_with_blending_elements_is_non_isolated_unless_isolated() {
     for isolate in [false, true] {
@@ -850,6 +900,31 @@ fn a_step_of_a_blend_that_is_a_group_with_a_fill_of_its_own_is_painted() {
     add(&mut d, Node::new(NodeId(0), NodeKind::Blend { children: vec![window.into(), last.into()], spec: Box::new(spec) }));
     assert_drawn(&d, 5, [200, 0, 0]);
     assert_drawn(&d, 25, [0, 0, 200]);
+}
+
+/// The steps of a live blend between two paths with a Multiply fill isolate their blending as the
+/// nearer key does: the step next to the isolating key covers the art below it, and the others
+/// multiply with it, on the canvas and in the file.
+#[test]
+fn a_step_next_to_an_isolating_key_does_not_blend_with_the_art_below() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind};
+
+    let multiplied_orange = [102, 122, 51];
+    for (first, second) in [(true, false), (false, true), (false, false)] {
+        let [next_to_first, next_to_second] = [first, second].map(|isolate| if isolate { BLUE } else { multiplied_orange });
+        let mut d = Document::new(100.0, 20.0);
+        add(&mut d, rect(Rect::new(0.0, 0.0, 100.0, 20.0), (1.0, 0.6, 0.2)));
+        // Both keys are 16 wide, at x 2 and 82, so the three steps are at x 22, 42 and 62.
+        let a = multiplied(&mut d, first);
+        let mut b = multiplied(&mut d, second);
+        b.transform(craft_geom::Affine::translate((80.0, 0.0)), false);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        add(&mut d, Node::new(NodeId(0), NodeKind::Blend { children: vec![a.into(), b.into()], spec }));
+        assert_drawn(&d, 10, next_to_first);
+        assert_drawn(&d, 30, next_to_first);
+        assert_drawn(&d, 70, next_to_second);
+        assert_drawn(&d, 90, next_to_second);
+    }
 }
 
 /// A blend that is neutral to knockout knocks out inside a knockout group. The blend is one element

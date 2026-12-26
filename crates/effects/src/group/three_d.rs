@@ -75,9 +75,40 @@ thread_local! {
         })
     };
 
+    /// How many members [`draw`] made 3D art for on this thread ([`counting_three_d_members`]).
+    static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// How many members the 3D art was built for.
     #[cfg(test)]
     pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How the 3D effects of members are drawn at one moment. Two evaluations of the same members give the
+/// same shapes only when it is the same for both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MembersArt {
+    paths_only: bool,
+    /// `None` where members keep their 3D effects ([`State::kept`]).
+    drawn: Option<DrawnArt>,
+}
+
+/// What the 3D art of members is made with, and how much of its limits is taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawnArt {
+    beside: bool,
+    build: Build,
+    nodes: u64,
+    flat: u64,
+    /// Have dropped evaluations made too much for another try ([`limiting_dropped_work`])?
+    no_more_tries: bool,
+}
+
+impl MembersArt {
+    pub(super) fn now() -> Self {
+        let State { nodes, flat, kept, paths_only, beside, build, dropped, .. } = STATE.get();
+        let no_more_tries = dropped.is_some_and(|dropped| dropped.objects >= crate::SYMBOL_ART_MAX_NODES);
+        Self { paths_only, drawn: (!kept).then_some(DrawnArt { beside, build, nodes, flat, no_more_tries }) }
+    }
 }
 
 /// Run `f` with the state that `change` makes of the current one, and then put the current one back,
@@ -109,6 +140,14 @@ pub fn drawing_three_d_members<T>(draft: bool, f: impl FnOnce() -> T) -> T {
 /// [`drawing_three_d_members`] have their size and no pixels ([`crate::three_d_bounds_art_in`]).
 pub fn measuring_three_d_members<T>(f: impl FnOnce() -> T) -> T {
     with_state(|s| s.build = Build::Bounds, f)
+}
+
+/// Run `f`, which can evaluate groups or layers, and count the members whose 3D art those evaluations made,
+/// the art of dropped evaluations included.
+pub fn counting_three_d_members<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = MADE.get();
+    let out = f();
+    (out, MADE.get().wrapping_sub(before))
 }
 
 /// Run `f`, whose limits count the work ([`vectorcraft_doc::live::counts_work`]). A dropped evaluation
@@ -318,6 +357,7 @@ fn draw(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
         BUILT.set(BUILT.get() + 1);
         let build = if faces { Build::Vector } else { state.build };
         if let Some(mut art) = with_state(|s| s.beside = false, || crate::rendered::three_d_art(Some(doc), n, build)) {
+            MADE.set(MADE.get().wrapping_add(1));
             let nodes = STATE.get().nodes.saturating_add(art.count_with_masks() as u64);
             let fits = nodes <= crate::SYMBOL_ART_MAX_NODES;
             STATE.set(State { nodes: if fits { nodes } else { u64::MAX }, ..STATE.get() });

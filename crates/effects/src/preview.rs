@@ -57,7 +57,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
-use vectorcraft_doc::hit::placed_within;
+use vectorcraft_doc::hit::{drawn_document, outermost, placed_within};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendOrientation, Document, Effect, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Scaling, Selection, StrokeLayer,
     SymbolBoxes,
@@ -233,6 +233,25 @@ pub fn anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measur
     }
     let (objects, approximate) = exact_page_bounds(doc, &selection.whole(), m);
     let rect = union_opt(objects, selection.anchors_box(doc))?;
+    Some(PageBoundsReadout { rect, approximate })
+}
+
+/// [`anchor_bounds_with`] where the canvas shows the selection of `doc`
+/// ([`drawn_anchor_page_readout_with`]).
+pub fn drawn_anchor_bounds_with(selection: &Selection, doc: &Document, m: Measure) -> Option<Rect> {
+    drawn_anchor_page_readout_with(selection, doc, m).map(|readout| readout.rect)
+}
+
+/// [`anchor_page_readout_with`] where the canvas shows the selection of `doc`: a key that a blend
+/// turns or moves, and the selected anchors in it, are measured where the blend draws them, also
+/// with the blend selected.
+pub fn drawn_anchor_page_readout_with(selection: &Selection, doc: &Document, m: Measure) -> Option<PageBoundsReadout> {
+    if selection.anchors.is_empty() {
+        return None;
+    }
+    let whole = outermost(doc, &selection.whole());
+    let (objects, approximate) = exact_page_bounds(&drawn_document(doc, whole.iter().copied()), &whole, m);
+    let rect = union_opt(objects, selection.drawn_anchors_box(doc))?;
     Some(PageBoundsReadout { rect, approximate })
 }
 
@@ -2845,7 +2864,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => {
                 let needed = reshapes(n) || (has_own_paint(n) && inner(false));
                 if needed || (self.trim && (container_stroke_can_trim(n) || (has_own_paint(n) && inner(true)))) {
-                    evaluate_container(doc, n).map(|art| (art, !needed))
+                    self.container_art(n).map(|art| (art, !needed))
                 } else {
                     None
                 }
@@ -2888,6 +2907,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
             _ => None,
         }
+    }
+
+    /// Group or layer `n` evaluated ([`evaluate_container`]). Where its own geometry effects reshape
+    /// it for clicks, the raised parts of the Intertwine groups in it keep the ids of the members they
+    /// are drawn from ([`with_raised_ids`]).
+    fn container_art(&self, n: &Node) -> Option<Node> {
+        let doc = Some(self.symbols.document());
+        let raises = !self.three_d && !has_pathfinder(n) && !geometry_effects(n).is_empty();
+        let raised = raises.then(|| with_raised_ids(n, &mut { MAX_LIVE_OBJECTS })).flatten();
+        evaluate_container(doc, raised.as_ref().unwrap_or(n))
     }
 
     /// The shape of path or compound path `n` where Transform effects move the image of a fill's or
@@ -3093,16 +3122,66 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
 /// ([`vectorcraft_doc::intertwine::expand_keeping_ids`]). A Transform effect keeps the reference point
 /// that the raster effects listed before it give ([`crate::raster::pin_list`]).
 fn intertwine_group(n: &Node, children: &[Arc<Node>]) -> Node {
-    let art = vectorcraft_doc::intertwine::expand_keeping_ids(children).into_iter().map(Arc::new).collect();
-    let mut group = Node::group(n.id, art);
-    group.visible = n.visible;
-    (group.opacity, group.blend, group.isolate) = (n.opacity, n.blend, n.isolate);
-    group.extras_mut().mask = n.extras().mask.clone();
+    let mut group = raised_group(n, children);
     let mut effects = n.appearance.effects.clone();
     crate::raster::pin_list(&mut effects);
     effects.retain(|e| e.visible && crate::is_geometry(&e.id));
     group.appearance.effects = effects;
     group
+}
+
+/// Intertwine group `n` of `children` as a plain group of its art without effects of its own, every
+/// raised part under the ids of the member it is drawn from
+/// ([`vectorcraft_doc::intertwine::expand_keeping_ids`]).
+fn raised_group(n: &Node, children: &[Arc<Node>]) -> Node {
+    let art = vectorcraft_doc::intertwine::expand_keeping_ids(children).into_iter().map(Arc::new).collect();
+    let mut group = Node::group(n.id, art);
+    group.visible = n.visible;
+    (group.opacity, group.blend, group.isolate) = (n.opacity, n.blend, n.isolate);
+    group.extras_mut().mask = n.extras().mask.clone();
+    group
+}
+
+/// Group or layer `n` with each Intertwine group in it, in its groups and layers at any depth, as a
+/// plain group of its art and effects whose raised parts keep the ids of the members they are drawn
+/// from ([`raised_group`]), or `None` when it holds none. Those in a group or layer whose Pathfinder
+/// operation or own fills and strokes take shapes from its members stay as they are: an Intertwine
+/// group is no operand of an operation. Those in the clipping path of a clip group stay too: raised
+/// parts take no part in the area it clips by.
+/// `left` counts the objects the plain groups may still make: an Intertwine group that would make
+/// more stays as it is.
+fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
+    let mut raised = Vec::new();
+    for (i, c) in n.children()?.iter().enumerate().skip(usize::from(n.clips())) {
+        let art = match &c.kind {
+            NodeKind::Intertwine { children } => {
+                let made = children.iter().fold(0usize, |made, m| {
+                    let copies = if m.visible { vectorcraft_doc::intertwine::tier_areas(m).count() } else { 0 };
+                    let size = m.count_with_masks();
+                    made.saturating_add(size).saturating_add(copies.saturating_mul(size.saturating_add(2)))
+                });
+                let Some(rest) = left.checked_sub(made) else { continue };
+                *left = rest;
+                let mut group = raised_group(c, children);
+                group.appearance.effects = c.appearance.effects.iter().filter(|e| !is_pathfinder(&e.id)).cloned().collect();
+                Some(with_raised_ids(&group, left).unwrap_or(group))
+            }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !has_pathfinder(c) && !has_own_paint(c) => with_raised_ids(c, left),
+            _ => None,
+        };
+        raised.extend(art.map(|art| (i, Arc::new(art))));
+    }
+    if raised.is_empty() {
+        return None;
+    }
+    let mut out = n.clone();
+    let children = out.children_mut()?;
+    for (i, art) in raised {
+        if let Some(slot) = children.get_mut(i) {
+            *slot = art;
+        }
+    }
+    Some(out)
 }
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
@@ -3355,6 +3434,56 @@ mod tests {
         let flat = measured_solids(&shaded, &[drop_shadow(0.0, 60.0, 0.0)]);
         assert!(same_box(flat.0, Rect::new(100.0, 100.0, 370.0, 180.0)), "{flat:?}");
         assert_eq!(flat.1, 0);
+    }
+
+    /// The raised part of an Intertwine group in a group takes the id of its member. An Intertwine group
+    /// whose plain group would make more objects than are left stays as it is, and the ones after it
+    /// still get theirs.
+    #[test]
+    fn raised_parts_keep_their_members_ids_within_the_objects_left() {
+        use craft_geom::shapes;
+
+        let square = |id, raised: bool| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
+            if raised {
+                n.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0))));
+            }
+            Arc::new(n)
+        };
+        let woven = |id, members| Arc::new(Node::new(NodeId(id), NodeKind::Intertwine { children: members }));
+        let large = woven(10, (11..=40).map(|id| square(id, true)).collect());
+        let small = woven(50, vec![square(51, true), square(52, false)]);
+        let group = Node::group(NodeId(1), vec![large, small]);
+        // The Intertwine groups left in `left` objects, and how often member 51 is in the art.
+        let made = |left: usize| {
+            let art = with_raised_ids(&group, &mut { left })?;
+            let (mut kept, mut copies) = (vec![], 0);
+            art.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Intertwine { .. }) {
+                    kept.push(n.id.0);
+                }
+                copies += usize::from(n.id == NodeId(51) && matches!(n.kind, NodeKind::Path { .. }));
+            });
+            Some((kept, copies))
+        };
+        assert_eq!(made(MAX_LIVE_OBJECTS), Some((vec![], 2)), "the member and its raised part");
+        assert_eq!(made(20), Some((vec![10], 2)), "the large one makes more than 20 objects");
+        assert_eq!(made(0), None);
+        let plain = Node::group(NodeId(2), vec![square(3, true)]);
+        assert_eq!(with_raised_ids(&plain, &mut { MAX_LIVE_OBJECTS }).map(|n| n.id), None, "no Intertwine group");
+
+        // One in the clipping path of a clip group stays, and one in the art it clips does not.
+        let mask = Arc::new(Node::group(NodeId(4), vec![woven(60, vec![square(61, true), square(62, false)])]));
+        let mut clip = Node::group(NodeId(5), vec![mask, woven(70, vec![square(71, true), square(72, false)])]);
+        clip.set_clips(true);
+        let art = with_raised_ids(&clip, &mut { MAX_LIVE_OBJECTS }).unwrap();
+        let mut kept = vec![];
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Intertwine { .. }) {
+                kept.push(n.id.0);
+            }
+        });
+        assert_eq!(kept, [60], "only the clipping path's stays");
     }
 
     /// Placed images inside the places of a later one are measured in every one of those places. The
