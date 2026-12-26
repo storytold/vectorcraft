@@ -2578,9 +2578,10 @@ fn clip_group_of(d: &mut vectorcraft_doc::Document, clip: Rect, color: Option<&s
 /// it, does not cover that fill or the art in it when the art below both cannot give the flat art a
 /// place under the fill. That is the case when a clip group holds the art below, when a group with
 /// opacity does, and when the only place is above the fill. In the last case the flat art of the
-/// objects under a second filled clip group stays under the fill of that one. An isolated group
-/// gives the flat art a place under the fill and preserves the topmost art's Multiply blend with
-/// the art below.
+/// objects under a second filled clip group stays under the fill of that one. That case runs with
+/// `preserveAlpha` off only: with it on, the flat art above the first fill holds the art below that
+/// fill without the fill, and covers it. An isolated group gives the flat art a place under the fill
+/// and preserves the topmost art's Multiply blend with the art below.
 #[test]
 fn topmost_art_apart_from_a_filled_clip_does_not_cover_it() {
     let _settings = settings_lock();
