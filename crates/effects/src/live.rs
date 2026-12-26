@@ -1165,6 +1165,31 @@ mod tests {
         }
     }
 
+    /// An unlinked opacity mask in a pattern's tile bends with the tile, as a linked one does.
+    #[test]
+    fn an_envelope_bends_the_masks_of_a_pattern_with_its_tiles() {
+        let square = || {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(5), shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)), look)
+        };
+        for linked in [false, true] {
+            let mut art = square();
+            let mask = vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(square(), true) };
+            art.extras_mut().mask = Some(Box::new(mask));
+            let mut envelope = enveloped_tiles(Affine::IDENTITY);
+            let NodeKind::Envelope { kind, .. } = &mut envelope.kind else { panic!("an envelope") };
+            let EnvelopeKind::Mesh { points, .. } = &mut **kind else { panic!("a mesh") };
+            points.iter_mut().for_each(|p| p.x += 100.0);
+            let (masked, _) = painted(&expand_live_deep(Some(&tiled_doc(art)), &envelope));
+            assert!(!masked.is_empty(), "linked: {linked}");
+            for n in masked {
+                let (art, mask) = (n.geometric_bounds().unwrap(), n.extras().mask.as_ref().unwrap().art.geometric_bounds().unwrap());
+                assert!(art.x0 > 90.0, "linked: {linked}, {art:?}");
+                assert!((art.x0 - mask.x0).abs() < 0.01 && (art.y1 - mask.y1).abs() < 0.01, "linked: {linked}, {art:?} {mask:?}");
+            }
+        }
+    }
+
     /// The strokes of type that is outlines already, in the mask of the object a pattern fills, bend as
     /// the strokes of other art do: only type in the pattern keeps its strokes.
     #[test]

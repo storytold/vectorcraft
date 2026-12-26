@@ -707,7 +707,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
                 // The strokes left in the type outlines of a placed tile are type's: evaluating the
                 // tile baked the strokes of outlines that are plain art.
                 let type_outlines = w.type_outlines || tiles == Tiles::Bend;
-                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, tiles, type_outlines, ..*w })?);
+                // The masks in a tile, unlinked ones too, were placed with it and bend with it.
+                let scope = if tiles == Tiles::Bend { MaskScope::TILE } else { w.scope };
+                *c = Arc::new(map_node(c, &Warper { hidden, hooks, shown, tiles, type_outlines, scope, ..*w })?);
             }
         }
         NodeKind::Mesh(m) if in_tile.is_none() => {
@@ -2089,6 +2091,15 @@ impl RepeaterCharges {
             REPEATER_WORK.set(Some(RepeaterWork { left, ..work }));
         }
     }
+
+    /// Charge what was charged since `more` times more, for copies of the art made since. False when
+    /// that does not fit, which refuses the Repeaters in it.
+    fn repeat(self, more: usize) -> bool {
+        let (Some(before), Some(work)) = (self.0, REPEATER_WORK.get()) else { return true };
+        let left = work.left.checked_sub(before.saturating_sub(work.left).saturating_mul(more)).filter(|_| !work.refused);
+        REPEATER_WORK.set(Some(RepeaterWork { left: left.unwrap_or(work.left), refused: left.is_none(), ..work }));
+        left.is_some()
+    }
 }
 
 /// What the placement limit running here ([`with_placement_work`]) had left when this was made
@@ -2121,6 +2132,7 @@ pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
 pub(crate) struct TileWork {
     placement: usize,
     generated: Option<usize>,
+    repeaters: RepeaterCharges,
 }
 
 impl TileWork {
@@ -2130,13 +2142,14 @@ impl TileWork {
         if PlacementBudget::active() && !fits_placement_work(size().saturating_mul(copies)) {
             return None;
         }
-        Some(Self { placement: PlacementBudget::left(), generated: generation_left() })
+        Some(Self { placement: PlacementBudget::left(), generated: generation_left(), repeaters: RepeaterCharges::now() })
     }
 
     /// Reserve `copies` (at least one) of the evaluated art, `size` objects each, before cloning
-    /// them. Evaluating the art paid for the first. The live art in the others is charged as if each
-    /// were evaluated. The `objects` of each copy ([`Node::count`]) are charged with the finished
-    /// art, so they are not charged here, and there must be room for them.
+    /// them. Evaluating the art paid for the first. The live art in the others, distorted Repeaters
+    /// ([`with_distorted_repeater_work`]) included, is charged as if each were evaluated. The
+    /// `objects` of each copy ([`Node::count`]) are charged with the finished art, so they are not
+    /// charged here, and there must be room for them.
     pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, objects: impl FnOnce() -> usize, copies: usize) -> bool {
         if let (Some(before), Some(left)) = (self.generated, generation_left()) {
             let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1));
@@ -2146,6 +2159,9 @@ impl TileWork {
                 return false;
             }
             GENERATED_LEFT.set(Some(left - more));
+        }
+        if !self.repeaters.repeat(copies.saturating_sub(1)) {
+            return false;
         }
         reserve_placement_work(|| {
             let spent = self.placement.saturating_sub(PlacementBudget::left());
@@ -3012,6 +3028,16 @@ mod tests {
                 assert_eq!(cost(&|| drop(expand_live(&pair))), alone, "beside {what} in a mask, linked: {linked}");
             }
         }
+        // Each tile of a pattern that an envelope bends costs what its Repeater does, though the
+        // tile's art is evaluated once.
+        let mut pattern = crate::PatternDef::new("Tile", vec![Arc::new(repeater.clone())]);
+        pattern.tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let place = || pattern.instances_in_for_warp(Affine::IDENTITY, Rect::new(10.0, 10.0, 290.0, 90.0), true, &|art| Some(expand_deep(art, None)));
+        let tiles = place().unwrap().len();
+        assert!(tiles > 1, "{tiles} tiles");
+        assert_eq!(cost(&|| drop(place())), alone * tiles);
+        let mut left = alone * tiles - 1;
+        assert!(with_distorted_repeater_work(&mut left, |n| !n.visible, false, place).is_none(), "one object short");
     }
 
     /// The nodes to draw go where the repeated art is placed, within the limit, and only one for each repeated source.
