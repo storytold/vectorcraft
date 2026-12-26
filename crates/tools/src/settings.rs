@@ -79,6 +79,9 @@ const ROWS: &[Row] = &[
     (&["livePaintBucket"], None, &["paintFills", "paintStrokes", "cursorSwatchPreview", "highlight", "color", "width"]),
     (&["polygon"], None, &["sides"]),
     (&["star"], None, &["points"]),
+    // Arrow and Gear Tool Options (#3865).
+    (&["arrow"], None, &["shaft", "head"]),
+    (&["gear"], None, &["teeth", "depth"]),
     // The Ellipse dialog's Anchors.
     (&["ellipse"], None, &["anchors"]),
     // Circle Tool Options (`circle::CircleTool`) and the Control bar's From Center, the size typed

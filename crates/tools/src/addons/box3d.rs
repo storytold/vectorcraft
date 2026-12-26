@@ -775,8 +775,9 @@ impl CustomShape {
                     arc_mode,
                 })
             }
-            // No stored shape draws a line, and `read` places one under Live Corners itself.
-            LiveShape::Line { .. } | LiveShape::Path { .. } => None,
+            // No stored shape draws a line or a heart, arrow or gear, and `read` places one under Live Corners
+            // itself.
+            LiveShape::Line { .. } | LiveShape::Figure { .. } | LiveShape::Path { .. } => None,
         }
     }
 

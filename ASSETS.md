@@ -237,6 +237,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-arrow-fill.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Selection and Direct Selection arrows' fill, painted black or white under their outline |
 | `assets/icons/dc-arrow-left.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-arrow-right.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-arrow-shape.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-arrow-tip.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-arrow-up.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-arrowheads-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit Arrowheads (a Command Palette command), on a custom toolbar |
@@ -624,6 +625,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-fx-twist.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Distort & Transform › Twist…, on a custom toolbar |
 | `assets/icons/dc-fx-zig-zag.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Effect › Distort & Transform › Zig Zag…, on a custom toolbar |
 | `assets/icons/dc-gamut.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-gear.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-global-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Start Global Edit, on a custom toolbar |
 | `assets/icons/dc-global-rulers.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Rulers › Change to Global Rulers, on a custom toolbar |
 | `assets/icons/dc-glyphs-panel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Glyphs panel |
@@ -668,6 +670,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-group-select.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-guide-horizontal.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a ruler down the left with a line across) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-guide-vertical.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a ruler along the top with a line down) | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-heart.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-help.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a question mark in a circle) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-help-back.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Back, in Help (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-help-bar.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Help Bar, on a custom toolbar |

@@ -79,6 +79,25 @@ pub enum LiveShape {
         a: Point,
         b: Point,
     },
+    /// A heart, arrow or gear drawn with its tool or `shape.heart`, `shape.arrow` or `shape.gear`
+    /// (#3865): its figure in a `w` × `h` box with its top-left corner at the origin, mapped into
+    /// the document by `xf` as a rectangle's box is. Its numbers stay editable, and its corners are
+    /// cut as a polygon's are, in the document.
+    Figure {
+        #[serde(flatten)]
+        figure: super::Figure,
+        w: f64,
+        h: f64,
+        xf: Affine,
+        /// Corner radii in document units, by anchor of the uncut outline (none: sharp).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        radii: Vec<f64>,
+        /// Corner kinds, in the same order (none: round).
+        #[serde(default, skip_serializing_if = "all_round")]
+        kinds: Vec<CornerKind>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        radii_relative: bool,
+    },
     /// Any other path whose corners Live Corners cut (a pen path, a star saved as a path): it keeps its uncut
     /// outline so the corners stay editable. Without a cut corner it is a plain path again.
     Path {
@@ -106,6 +125,7 @@ impl LiveShape {
             LiveShape::Rectangle { radii_relative, .. }
             | LiveShape::Polygon { radii_relative, .. }
             | LiveShape::Star { radii_relative, .. }
+            | LiveShape::Figure { radii_relative, .. }
             | LiveShape::Path { radii_relative, .. } => *radii_relative,
             LiveShape::Ellipse { .. } | LiveShape::Line { .. } => false,
         }
@@ -118,6 +138,7 @@ impl LiveShape {
             LiveShape::Polygon { .. } => "Polygon",
             LiveShape::Star { .. } => "Star",
             LiveShape::Line { .. } => "Line",
+            LiveShape::Figure { figure, .. } => figure.label(),
             LiveShape::Path { .. } => "Path",
         }
     }
@@ -138,7 +159,9 @@ impl LiveShape {
             LiveShape::Ellipse { w, h, pie, xf, anchors } => {
                 ellipse_arc_with_anchors(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, EllipseMode::Slice, *anchors).transformed(*xf)
             }
-            LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. } => {
+            LiveShape::Polygon { radii, kinds, radii_relative, .. }
+            | LiveShape::Star { radii, kinds, radii_relative, .. }
+            | LiveShape::Figure { radii, kinds, radii_relative, .. } => {
                 let outline = self.polygon_outline();
                 let radii = crate::corners::resolve_stored_radii(&outline, radii, *radii_relative);
                 cut_corners(&outline, &radii, kinds).0
@@ -150,12 +173,13 @@ impl LiveShape {
             }
         }
     }
-    /// A polygon's or star's outline with its corners uncut, in the document (empty for other
-    /// shapes).
+    /// A polygon's, star's or figure's outline with its corners uncut, in the document (empty for
+    /// other shapes).
     pub fn polygon_outline(&self) -> PathData {
         match self {
             LiveShape::Polygon { radius, sides, xf, .. } => shapes::polygon(Point::ZERO, *radius, *sides, 0.0).transformed(*xf),
             LiveShape::Star { r1, r2, points, xf, .. } => shapes::star(Point::ZERO, *r1, *r2, *points, 0.0).transformed(*xf),
+            LiveShape::Figure { figure, w, h, xf, .. } => figure.outline(*w, *h).transformed(*xf),
             _ => PathData::default(),
         }
     }
@@ -242,7 +266,9 @@ impl LiveShape {
     /// paths.
     pub fn center(&self) -> Option<Point> {
         match self {
-            LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } => Some(*xf * Point::new(*w / 2.0, *h / 2.0)),
+            LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. } | LiveShape::Figure { w, h, xf, .. } => {
+                Some(*xf * Point::new(*w / 2.0, *h / 2.0))
+            }
             LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } => Some(*xf * Point::ZERO),
             LiveShape::Line { .. } | LiveShape::Path { .. } => None,
         }
@@ -356,7 +382,9 @@ impl LiveShape {
                 *xf = a * *xf;
                 false
             }
-            LiveShape::Polygon { xf, radii, radii_relative, .. } | LiveShape::Star { xf, radii, radii_relative, .. } => {
+            LiveShape::Polygon { xf, radii, radii_relative, .. }
+            | LiveShape::Star { xf, radii, radii_relative, .. }
+            | LiveShape::Figure { xf, radii, radii_relative, .. } => {
                 *xf = a * *xf;
                 scale_radii(radii, a, *radii_relative)
             }
@@ -421,7 +449,9 @@ impl LiveShape {
         let relative = self.radii_relative();
         let radii: &mut [f64] = match self {
             LiveShape::Rectangle { radii, .. } => radii,
-            LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Path { radii, .. } => radii,
+            LiveShape::Polygon { radii, .. } | LiveShape::Star { radii, .. } | LiveShape::Figure { radii, .. } | LiveShape::Path { radii, .. } => {
+                radii
+            }
             LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return false,
         };
         if relative || !radii.iter().any(|r| *r > 0.0) || k <= 1e-12 {
@@ -433,7 +463,11 @@ impl LiveShape {
     /// Rotation angle of the live shape in degrees, clockwise on the page (y points down).
     pub fn angle_deg(&self) -> f64 {
         match self {
-            LiveShape::Rectangle { xf, .. } | LiveShape::Ellipse { xf, .. } | LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. } => {
+            LiveShape::Rectangle { xf, .. }
+            | LiveShape::Ellipse { xf, .. }
+            | LiveShape::Polygon { xf, .. }
+            | LiveShape::Star { xf, .. }
+            | LiveShape::Figure { xf, .. } => {
                 let c = xf.as_coeffs();
                 c[1].atan2(c[0]).to_degrees()
             }
@@ -573,6 +607,19 @@ fn spread<T: Copy + PartialEq + Default>(v: &mut Vec<T>, old: usize, n: usize) {
         Some(_) => v.resize(n, T::default()),
         None => {}
     }
+}
+
+/// Give a corner list for a figure's `old` corners one entry for each corner `from` lists: the
+/// entry of the old corner it names, the one value all old corners shared for a corner it names
+/// none of, else the default (sharp, round). A list shorter than `old` holds the default for its
+/// missing corners, as for [`spread`]. An empty list stays empty.
+pub(super) fn remap<T: Copy + PartialEq + Default>(v: &mut Vec<T>, old: usize, from: &[Option<usize>]) {
+    if v.is_empty() {
+        return;
+    }
+    v.resize(old, T::default());
+    let shared = v.first().copied().filter(|x| v.iter().all(|y| y == x)).unwrap_or_default();
+    *v = from.iter().map(|i| i.and_then(|i| v.get(i).copied()).unwrap_or(shared)).collect();
 }
 
 /// Whether `xf` maps a rectangle's sides to perpendicular sides of nonzero length: a rotation,

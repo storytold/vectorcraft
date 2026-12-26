@@ -637,12 +637,52 @@ impl Document {
     /// pattern definition that pattern editing's Cancel puts back (opacity-mask art included), and
     /// in the brush definitions.
     pub fn live_stars_to_paths(&mut self) {
-        let is_star = |n: &Node| matches!(n.live_shape(), Some(LiveShape::Star { .. }));
+        self.live_shapes_to_paths(|l| matches!(l, LiveShape::Star { .. }), "star", |_| None);
+    }
+
+    /// Make every live heart, arrow and gear a plain path of the outline it draws, for a save that
+    /// versions before live figures read, where [`Document::live_stars_to_paths`] makes stars
+    /// plain. The path keeps the figure's frame for its connector ports, so they stay on the
+    /// outline where they were.
+    pub fn live_figures_to_paths(&mut self) {
+        let frame = |l: &LiveShape| match l {
+            LiveShape::Figure { xf, .. } if xf.is_finite() && xf.inverse().is_finite() => Some(*xf),
+            _ => None,
+        };
+        self.live_shapes_to_paths(|l| matches!(l, LiveShape::Figure { .. }), "figure", frame);
+    }
+
+    /// Whether any live heart, arrow or gear is where [`Document::live_figures_to_paths`] looks.
+    pub fn has_live_figures(&self) -> bool {
+        let mut any = false;
+        let is_figure = |n: &Node| matches!(n.live_shape(), Some(LiveShape::Figure { .. }));
+        let roots = self
+            .layers
+            .iter()
+            .chain(self.symbols.iter().map(|s| &s.art))
+            .chain(self.graph_designs.iter().map(|g| &g.art))
+            .chain(self.patterns.iter().flat_map(|p| p.art.iter()))
+            .chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()).flat_map(|p| p.art.iter()));
+        for root in roots {
+            crate::swatches::walk_with_masks(root, &mut |c| any |= is_figure(c));
+        }
+        any || self.unknown.get("brushes").is_some_and(|b| json_has_live(b, "figure"))
+    }
+
+    /// Make every path whose live shape `is` holds a plain path, as [`Document::live_stars_to_paths`]
+    /// says; `tag` is the shape's name in a file, and `frame` the port frame the path keeps.
+    fn live_shapes_to_paths(&mut self, is: impl Fn(&LiveShape) -> bool, tag: &str, frame: impl Fn(&LiveShape) -> Option<craft_geom::Affine>) {
+        let wants = |n: &Node| n.live_shape().is_some_and(&is);
         let mut plain = |n: &mut Node| {
+            let mut kept = None;
             if let NodeKind::Path { live, .. } = &mut n.kind
-                && matches!(live.as_deref(), Some(LiveShape::Star { .. }))
+                && let Some(l) = live.as_deref().filter(|l| is(l))
             {
+                kept = frame(l);
                 *live = None;
+            }
+            if kept.is_some() {
+                n.extras_mut().port_frame = kept;
             }
         };
         let roots = self
@@ -653,28 +693,41 @@ impl Document {
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
         for root in roots {
-            edit_branches_where(root, &is_star, &mut plain);
+            edit_branches_where(root, &wants, &mut plain);
         }
         if let Some(brushes) = self.unknown.get_mut("brushes") {
-            json_stars_to_paths(brushes);
+            json_live_to_paths(brushes, tag);
         }
     }
 }
 
-/// Take `live` off every serialized path object (`type: "path"`) in `v` whose live shape is a
-/// star.
-fn json_stars_to_paths(v: &mut serde_json::Value) {
+/// Whether a serialized path object (`type: "path"`) in `v` has the live shape `tag`.
+fn json_has_live(v: &serde_json::Value, tag: &str) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => {
+            (o.get("type").and_then(Value::as_str) == Some("path") && o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some(tag))
+                || o.values().any(|v| json_has_live(v, tag))
+        }
+        Value::Array(a) => a.iter().any(|v| json_has_live(v, tag)),
+        _ => false,
+    }
+}
+
+/// Take `live` off every serialized path object (`type: "path"`) in `v` whose live shape is
+/// `tag`.
+fn json_live_to_paths(v: &mut serde_json::Value, tag: &str) {
     use serde_json::Value;
     match v {
         Value::Object(o) => {
             if o.get("type").and_then(Value::as_str) == Some("path")
-                && o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star")
+                && o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some(tag)
             {
                 o.remove("live");
             }
-            o.values_mut().for_each(json_stars_to_paths);
+            o.values_mut().for_each(|v| json_live_to_paths(v, tag));
         }
-        Value::Array(a) => a.iter_mut().for_each(json_stars_to_paths),
+        Value::Array(a) => a.iter_mut().for_each(|v| json_live_to_paths(v, tag)),
         _ => {}
     }
 }

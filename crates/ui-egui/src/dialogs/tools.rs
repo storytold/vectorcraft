@@ -25,7 +25,8 @@ fn click_of(p: &Value) -> Option<Click> {
 /// A click with a shape tool opens its size dialog.
 pub fn open_tool_dialog(app: &mut VectorcraftApp, kind: &str, p: Value) {
     match kind {
-        "rectangle" | "ellipse" | "roundedRectangle" | "polygon" | "star" | "lineSegment" | "spiral" | "arc" | "rectangularGrid" | "polarGrid" => {
+        "rectangle" | "ellipse" | "roundedRectangle" | "polygon" | "star" | "heart" | "arrow" | "gear" | "lineSegment" | "spiral" | "arc"
+        | "rectangularGrid" | "polarGrid" => {
             shapes::open(app, kind, click_of(&p));
         }
         // Graph tool click: the graph's size.

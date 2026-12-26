@@ -532,7 +532,7 @@ pub(crate) type CornerPlace = (usize, u64);
 
 /// Each corner of node `n`'s Live Corners `lc` as its [`CornerPlace`], hashing each subpath once.
 fn corner_places(n: &Node, lc: &LiveCorners, corners: &BTreeSet<usize>) -> Vec<CornerPlace> {
-    if matches!(n.live_shape(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. })) {
+    if matches!(n.live_shape(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Figure { .. })) {
         let mut hasher = DefaultHasher::new();
         lc.corners.len().hash(&mut hasher);
         let shape = hasher.finish();

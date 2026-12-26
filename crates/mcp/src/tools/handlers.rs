@@ -227,8 +227,11 @@ pub(super) fn draw_shape(b: &mut dyn Backend, a: &Args) -> Result<Value, String>
         "ellipse" | "circle" => ("shape.ellipse", "Ellipse"),
         "polygon" => ("shape.polygon", "Polygon"),
         "star" => ("shape.star", "Star"),
+        "heart" => ("shape.heart", "Heart"),
+        "arrow" => ("shape.arrow", "Arrow"),
+        "gear" => ("shape.gear", "Gear"),
         "line" => ("shape.line", "Line"),
-        other => return Err(format!("unknown shape `{other}` (rectangle, ellipse, polygon, star, line)")),
+        other => return Err(format!("unknown shape `{other}` (rectangle, ellipse, polygon, star, heart, arrow, gear, line)")),
     };
     let mut p = a.clone();
     for k in ["shape", "fill", "stroke", "strokeWidth", "dash", "cap", "join", "opacity", "name", "effects"] {

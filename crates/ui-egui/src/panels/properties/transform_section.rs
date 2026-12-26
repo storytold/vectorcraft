@@ -118,7 +118,7 @@ fn more_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>),
 /// and the Corners link opens the corner settings
 /// (<https://web.archive.org/web/20200308215011/https://helpx.adobe.com/illustrator/using/reshape-with-live-corners.html>).
-/// One live rectangle or live polygon selected alone has its own kind and radius rows, which
+/// One live rectangle, polygon, heart, arrow or gear selected alone has its own kind and radius rows, which
 /// already set the selected corners: it shows the Corners link alone, also while it is selected
 /// whole.
 pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -127,7 +127,7 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let Some(st) = app.session.active() else { return };
     let own_rows = matches!(st.selection.objects[..], [id]
-        if st.doc.node(id).is_some_and(|n| matches!(n.live_shape(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. }))));
+        if st.doc.node(id).is_some_and(|n| matches!(n.live_shape(), Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Figure { .. }))));
     // A corner of a path is Direct-Selected.
     let corner_selected = st.selection.objects.iter().any(|id| {
         st.doc.node(*id).and_then(LiveCorners::of).is_some_and(|lc| st.selection.partial(*id).is_some_and(|a| !lc.corners_of(a).is_empty()))

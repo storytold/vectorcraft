@@ -262,7 +262,8 @@ pub(crate) fn shipped_slots(advanced: bool) -> Vec<(Option<&'static str>, Vec<&'
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
 /// catalog, which stays put while the user edits the toolbar. The Circle tool's group counts as
 /// coming right after the Ellipse tool, where its tools were before they had a group of their own,
-/// so that saved slots keep their tools. A slot a plug-in's tool leads has an id made from the tool's
+/// so that saved slots keep their tools, and the Heart, Arrow and Gear tools count as coming after
+/// every other tool for the same reason. A slot a plug-in's tool leads has an id made from the tool's
 /// id, past the catalog's, installed or not. `None` for an id that names no tool.
 pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
     if vectorcraft_tools::plugin_tool::plugin_id(first).is_some() {
@@ -280,6 +281,8 @@ pub(crate) fn saved_slot_id(first: &str) -> Option<SlotId> {
                 order.extend(circles.iter().map(|t| t.id));
             }
         }
+        let (later, mut order): (Vec<_>, Vec<_>) = order.into_iter().partition(|id| matches!(*id, "heart" | "arrow" | "gear"));
+        order.extend(later);
         let mut ids = std::collections::HashMap::new();
         for (i, id) in order.into_iter().enumerate() {
             ids.entry(id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));

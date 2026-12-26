@@ -1,5 +1,6 @@
 use craft_geom::PathData;
-use vectorcraft_doc::{AnchorRef, Selection};
+use craft_pathops::addons::pathtools::shapes::{MAX_COUNT, MIN_COUNT};
+use vectorcraft_doc::{AnchorRef, Figure, Selection};
 
 use super::spans::Span;
 use super::transform::{scaling_options, transform_patterns};
@@ -108,7 +109,65 @@ fn corners_param(p: &Value) -> Result<Option<BTreeSet<usize>>> {
 /// Whether `relativeRadii` applies to a path with live shape `live`: a live rectangle, a live
 /// polygon or a path with Live Corners. A plain path, an ellipse and a line stay as they are.
 fn takes_rounding(live: Option<&LiveShape>) -> bool {
-    matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Path { .. }))
+    matches!(
+        live,
+        Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Figure { .. } | LiveShape::Path { .. })
+    )
+}
+
+/// The numbers `object.setLiveShape` gives a heart, arrow or gear (#3865), each None when not
+/// given: an arrow's shaft and head and a gear's tooth depth as fractions, a gear's teeth.
+#[derive(Clone, Copy, Default)]
+pub(in crate::cmd) struct FigureValues {
+    shaft: Option<f64>,
+    head: Option<f64>,
+    teeth: Option<u32>,
+    depth: Option<f64>,
+}
+
+impl FigureValues {
+    /// The values `p` gives in percent (the range the outline takes, [`Figure::ranges`]) and the
+    /// teeth (a whole number from 3 to 1000).
+    pub(in crate::cmd) fn read(p: &Value, cmd: &str) -> Result<Self> {
+        let percent = |k: &str, of: Figure| -> Result<Option<f64>> {
+            let Some(v) = p.get(k).filter(|v| !v.is_null()) else { return Ok(None) };
+            let Some((_, r)) = of.ranges().into_iter().find(|(key, _)| *key == k) else { return Ok(None) };
+            let (lo, hi) = (r.min * 100.0, r.max * 100.0);
+            v.as_f64()
+                .filter(|x| (lo..=hi).contains(x))
+                .map(|x| Some(x / 100.0))
+                .ok_or_else(|| bad(cmd, format!("`{k}` must be a percentage from {lo} to {hi}, not {v}")))
+        };
+        let teeth = match p.get("teeth").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .filter(|n| n.fract() == 0.0 && (f64::from(MIN_COUNT)..=f64::from(MAX_COUNT)).contains(n))
+                    .map(|n| n as u32)
+                    .ok_or_else(|| bad(cmd, format!("`teeth` must be a whole number from {MIN_COUNT} to {MAX_COUNT}, not {v}")))?,
+            ),
+        };
+        Ok(Self {
+            shaft: percent("shaft", Figure::arrow())?,
+            head: percent("head", Figure::arrow())?,
+            teeth,
+            depth: percent("depth", Figure::gear())?,
+        })
+    }
+
+    fn any(&self) -> bool {
+        self.shaft.is_some() || self.head.is_some() || self.teeth.is_some() || self.depth.is_some()
+    }
+
+    /// `f` with the values given: an arrow takes the shaft and head, a gear the teeth and depth.
+    pub(in crate::cmd) fn on(&self, f: Figure) -> Figure {
+        match f {
+            Figure::Heart => f,
+            Figure::Arrow { shaft, head } => Figure::Arrow { shaft: self.shaft.unwrap_or(shaft), head: self.head.unwrap_or(head) },
+            Figure::Gear { teeth, depth } => Figure::Gear { teeth: self.teeth.unwrap_or(teeth), depth: self.depth.unwrap_or(depth) },
+        }
+        .clamped()
+    }
 }
 
 /// Live line `l` with Line Length `len` (its first end stays) and then Line Angle `angle` (about
@@ -195,6 +254,9 @@ fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
     };
     match (old, new) {
         (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now || corner_layout(old) != corner_layout(new),
+        (LiveShape::Figure { .. }, LiveShape::Figure { .. }) => {
+            old.polygon_outline().anchor_count() != new.polygon_outline().anchor_count() || corner_layout(old) != corner_layout(new)
+        }
         (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => {
             !same_pie_angles(pie(*was), pie(*now))
                 || old.to_path().subpaths.iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>()
@@ -259,7 +321,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         ],
         "object.setLiveShape",
     )?;
-    check_numbers(p, &["radius", "sides", "points", "ratio"], "object.setLiveShape")?;
+    check_numbers(p, &["radius", "sides", "points", "ratio", "shaft", "head", "teeth", "depth"], "object.setLiveShape")?;
     // `items`: objects each with its own `corners`; else `ids` (or the selection) sharing them.
     let items = match p.get("items").filter(|v| !v.is_null()) {
         None => None,
@@ -336,6 +398,12 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     // can't be told from the anchors selected before it.
     if points.is_some() && (radius.is_some() || kind.is_some()) {
         return Err(bad("object.setLiveShape", "`points` can't be set with `radius` or `kind`: set the corners in a call of their own"));
+    }
+    // A heart's, arrow's or gear's own numbers. New teeth lay a gear's corners out again, as a new
+    // point count does a star's.
+    let figure = FigureValues::read(p, "object.setLiveShape")?;
+    if figure.teeth.is_some() && (radius.is_some() || kind.is_some()) {
+        return Err(bad("object.setLiveShape", "`teeth` can't be set with `radius` or `kind`: set the corners in a call of their own"));
     }
     // An ellipse's pie (Ellipse Properties: Pie Start and End Angle, degrees; Invert Pie swaps them).
     let (pie_start, pie_end) = (angle("pieStart")?, angle("pieEnd")?);
@@ -447,6 +515,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 return false;
             }
             Some(l @ LiveShape::Rectangle { .. }) if rectangle_angle.is_some_and(|a| !at_angle(l.shape_angle(), a)) => return false,
+            Some(LiveShape::Figure { figure: f, .. }) if figure.on(*f) != *f => return false,
             _ => {}
         }
         if relative_radii.is_some_and(|on| takes_rounding(live) && live.is_some_and(LiveShape::radii_relative) != on) {
@@ -533,6 +602,11 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 *pie = pie_of(*pie);
             }
             edited = true;
+        }
+        if figure.any()
+            && let Some(f) = new.figure()
+        {
+            edited |= new.set_figure(figure.on(f));
         }
         if let Some(line) = lines.get(id) {
             new = line.clone();

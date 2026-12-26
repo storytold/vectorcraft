@@ -1499,6 +1499,9 @@ fn a_basic_shape_shows_its_properties_in_place_of_lock() {
         (id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Ellipse Properties:"),
         (id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap()), "Polygon Properties:"),
         (id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40})).unwrap()), "Star Properties:"),
+        (id(app.run("shape.heart", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Heart Properties:"),
+        (id(app.run("shape.arrow", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Arrow Properties:"),
+        (id(app.run("shape.gear", json!({"x": 40, "y": 40, "width": 80, "height": 80})).unwrap()), "Gear Properties:"),
     ];
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     for (shape, heading) in shapes {

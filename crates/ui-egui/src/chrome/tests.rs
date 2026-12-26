@@ -2117,6 +2117,34 @@ fn the_circle_tool_s_control_bar_has_round_sizes_and_the_size_from_a_center() {
     assert!(bar.shows("Size:"));
 }
 
+/// #3865: with the Arrow tool the Control bar shows Shaft and Head, with the Gear tool Teeth and Depth. Teeth typed
+/// there set the tool's option and give the selected gear that many teeth, in one undo step.
+#[test]
+fn the_gear_tool_s_control_bar_sets_the_teeth_of_the_tool_and_the_selected_gear() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let gear = app.run("shape.gear", json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [gear] })).unwrap();
+    app.select_tool("arrow");
+    let mut bar = control_shown(app);
+    assert!(bar.settle().find("Shaft").is_some() && bar.find("Head").is_some(), "{:?}", bar.names());
+    bar.app().select_tool("gear");
+    assert!(bar.settle().find("Teeth").is_some() && bar.find("Depth").is_some(), "{:?}", bar.names());
+    let teeth = |bar: &Shown| {
+        let app = bar.app();
+        let st = app.session.active().unwrap();
+        st.doc.node(vectorcraft_doc::NodeId(gear.as_u64().unwrap())).and_then(|n| n.live_shape()?.figure())
+    };
+    let steps = bar.app().session.active().unwrap().history.undo.len();
+    bar.click("Teeth");
+    let select_all = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    bar.frame(vec![select_all]).frame(vec![egui::Event::Text("20".into())]).key(egui::Key::Enter).settle();
+    assert_eq!(bar.app().session.tool_options()["teeth"], json!(20));
+    assert!(matches!(teeth(&bar), Some(vectorcraft_doc::Figure::Gear { teeth: 20, .. })), "{:?}", teeth(&bar));
+    assert_eq!(bar.app().session.active().unwrap().history.undo.len(), steps + 1, "one undo step");
+}
+
 /// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
 /// unchecks it, and a second click turns it on again.
 #[test]
@@ -3355,7 +3383,7 @@ fn full_screen_modes_fill_the_screen_and_normal_mode_restores_the_window() {
     // PLAN: hub-w1 passes `allow_reveal` inline in `ui_frame` (its decision 41), so this table cannot assert that only Presentation Mode (3) turns the reveal off; that needs one reader of the rule, `UiState::allow_reveal(&self) -> bool` (hub-w1).
 }
 
-/// The Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools show Hide Shape Widgets in the
+/// The Rectangle, Rounded Rectangle, Ellipse, Polygon, Star, Heart, Arrow and Gear tools show Hide Shape Widgets in the
 /// Control bar, with a selection and without one; a click hides the widgets and the button then reads
 /// Show Shape Widgets, and a second click shows them again. The Selection, Spiral and Line Segment
 /// tools show no such button.
@@ -3376,7 +3404,7 @@ fn the_shape_tools_control_bar_hides_and_shows_the_shape_widgets() {
     let shows = |bar: &mut Shown, name: &str| bar.settle().find(name).is_some();
     for ids in [json!([id]), json!([])] {
         bar.app().run("select.set", json!({ "ids": ids })).unwrap();
-        for tool in ["rectangle", "roundedRectangle", "ellipse", "polygon", "star"] {
+        for tool in ["rectangle", "roundedRectangle", "ellipse", "polygon", "star", "heart", "arrow", "gear"] {
             bar.app().select_tool(tool);
             assert!(shows(&mut bar, "Hide Shape Widgets"), "{tool} {ids}");
             bar.click("Hide Shape Widgets");

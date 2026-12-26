@@ -53,7 +53,7 @@ pub(crate) use pixelgrid::{
     snap_symbol_art, snaps_after_edit,
 };
 pub(crate) use props::check_props;
-pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
+pub(super) use shape::{FigureValues, needs_recut, recut, same_corner_anchor, same_pie_angles};
 pub(crate) use transform::{
     ExtentUse, RepeaterExtentCheck, apply_move, can_resize_repeater_extent, nudge_step, preview_copies, repeater_extent, repeater_extent_option,
     scaling, transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,

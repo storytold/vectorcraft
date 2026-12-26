@@ -1,5 +1,6 @@
 //! Shape size dialogs (a click with a shape tool): Rectangle, Rounded Rectangle, Ellipse, Polygon,
-//! Star, Line Segment, Arc and Spiral tool options, and the two grids (size, divider counts and skews, switches).
+//! Star, Heart, Arrow, Gear, Line Segment, Arc and Spiral tool options, and the two grids (size,
+//! divider counts and skews, switches).
 //! The Line Segment, Arc and grid dialogs are also their tools' Tool Options (a double-click on the
 //! tool, [`open_options`]): OK then sets the options the tool's next drag and click use, and draws
 //! nothing. Arc Segment Tool Options also shows a picture of the arc its fields describe.
@@ -13,13 +14,15 @@ use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
-use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::style::DataColor;
 use craft::ui::text::{LinkMode, LinkedFields, LinkedLayout};
 use craft::ui::value_drag::SliderScale;
 use craft_geom::{Point, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::Figure;
+use vectorcraft_tools::addons::parametric_shape::{MAX_COUNT, MIN_COUNT, ShapeKind};
 
 use super::form;
 use super::host::open_held;
@@ -34,7 +37,7 @@ pub(crate) const OPTION_TOOLS: [&str; 4] = ["rectangularGrid", "polarGrid", "arc
 /// (<https://krankykids.com/cheatsheets/illustrator_cs6/shape_tool_rectangle.html>,
 /// <https://www.krankykids.com/cheatsheets/illustrator_cs6/shape_tool_ellipse.html>): the same
 /// link as the Transform panel's, and the next of these dialogs opens with it as this one left it.
-const SIZE_KINDS: [&str; 3] = ["rectangle", "roundedRectangle", "ellipse"];
+const SIZE_KINDS: [&str; 6] = ["rectangle", "roundedRectangle", "ellipse", "heart", "arrow", "gear"];
 
 const CLICK_DOCUMENT: &str = "__clickDocument";
 /// The clicked document's revert count: File > Revert keeps its uid and replaces the content clicked on.
@@ -59,6 +62,9 @@ fn title(kind: &str, tool_options: bool) -> &'static str {
         "ellipse" => tl!("Ellipse"),
         "polygon" => tl!("Polygon"),
         "star" => tl!("Star"),
+        "heart" => tl!("Heart"),
+        "arrow" => tl!("Arrow"),
+        "gear" => tl!("Gear"),
         "spiral" => tl!("Spiral"),
         "rectangularGrid" if tool_options => tl!("Rectangular Grid Tool Options"),
         "rectangularGrid" => tl!("Rectangular Grid"),
@@ -137,6 +143,9 @@ fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
         "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session.prefs.corner_radius}),
         "polygon" => json!({"radius": 50.0, "sides": kept("sides", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "star" => json!({"radius1": 50.0, "radius2": 25.0, "points": kept("points", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
+        "heart" => json!({"width": 100.0, "height": 100.0}),
+        "arrow" => json!({"width": 100.0, "height": 100.0, "shaft": kept("shaft", Value::Null), "head": kept("head", Value::Null)}),
+        "gear" => json!({"width": 100.0, "height": 100.0, "teeth": kept("teeth", Value::Null), "depth": kept("depth", Value::Null)}),
         "lineSegment" => json!({"length": size("length", 100.0), "angle": size("angle", 0.0), "fillLine": flag("fillLine", false)}),
         "spiral" => json!({
             "radius": 50.0,
@@ -171,11 +180,20 @@ fn start_values(app: &VectorcraftApp, kind: &str) -> Map<String, Value> {
 /// The rows of the `kind` dialog over its start `values`. Arc Tool Options show a preview.
 fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, preview: bool) -> Vec<Param> {
     match kind {
-        "rectangle" | "roundedRectangle" | "ellipse" => {
+        "rectangle" | "roundedRectangle" | "ellipse" | "heart" | "arrow" | "gear" => {
             let mut params = vec![size_param(lengths, kind == "ellipse")];
             match kind {
                 "roundedRectangle" => params.push(Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths)),
                 "ellipse" => params.push(Param::new("anchors", tl!("Anchors:"), ParamKind::int(None, None, 4))),
+                "arrow" => {
+                    params.push(percent_param(Figure::arrow(), "shaft", tl!("Shaft:")));
+                    params.push(percent_param(Figure::arrow(), "head", tl!("Head:")));
+                }
+                "gear" => {
+                    let (lo, hi) = (i64::from(MIN_COUNT), i64::from(MAX_COUNT));
+                    params.push(Param::new("teeth", tl!("Teeth:"), ParamKind::int(Some(lo), Some(hi), i64::from(ShapeKind::Gear.default_count()))));
+                    params.push(percent_param(Figure::gear(), "depth", tl!("Depth:")));
+                }
                 _ => {}
             }
             params
@@ -207,6 +225,14 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, p
             params
         }
     }
+}
+
+/// The row of `figure`'s value `key` (an arrow's shaft or head, a gear's depth) in percent, in the
+/// range the shape commands take.
+fn percent_param(figure: Figure, key: &'static str, label: &'static str) -> Param {
+    let range = figure.ranges().into_iter().find(|(k, _)| *k == key).map(|(_, r)| r);
+    let (lo, hi, default) = range.map_or((0.0, 100.0, 0.0), |r| (r.min * 100.0, r.max * 100.0, r.default * 100.0));
+    Param::number(key, label, default, 1.0, 1).bounds(Some(lo), Some(hi)).unit(UnitKind::Percent)
 }
 
 /// The Arc's rows. In Tool Options the arc picture comes last.
@@ -551,6 +577,20 @@ fn ellipse_anchors(fields: &DialogFields) -> u64 {
     if n.is_finite() { n.round().clamp(2.0, 1000.0) as u64 } else { 4 }
 }
 
+/// The value `key` of `figure` the dialog's field gives, in percent: its default when left empty.
+/// A value out of range stays as typed, so the tool's check refuses it with the dialog open.
+fn figure_value(fields: &DialogFields, figure: Figure, key: &str) -> f64 {
+    let default = figure.ranges().into_iter().find(|(k, _)| *k == key).map_or(0.0, |(_, r)| r.default * 100.0);
+    fields.number(key).unwrap_or(default)
+}
+
+/// The Gear dialog's Teeth: a whole number, its default when left empty. A count out of range
+/// stays as typed, so the tool's check refuses it.
+fn gear_teeth(fields: &DialogFields) -> Value {
+    let n = fields.number("teeth").unwrap_or(f64::from(ShapeKind::Gear.default_count()));
+    if n.fract() == 0.0 && n >= 0.0 { json!(n as u64) } else { json!(n) }
+}
+
 /// The top-left corner of a rectangle or ellipse of `width` × `height`: the click itself, or with Alt held (draw
 /// from centre) the click minus half the size.
 fn box_origin(click: Click, width: f64, height: f64) -> (f64, f64) {
@@ -578,6 +618,8 @@ fn option_values(kind: &str, fields: &DialogFields) -> Option<Map<String, Value>
         "polygon" => json!({"sides": count("sides", 6.0, 3.0)}),
         "star" => json!({"points": count("points", 5.0, 3.0)}),
         "ellipse" => json!({"anchors": ellipse_anchors(fields)}),
+        "arrow" => json!({"shaft": figure_value(fields, Figure::arrow(), "shaft"), "head": figure_value(fields, Figure::arrow(), "head")}),
+        "gear" => json!({"teeth": gear_teeth(fields), "depth": figure_value(fields, Figure::gear(), "depth")}),
         "lineSegment" => {
             let (length, angle) = line_length_angle(fields);
             json!({"length": length, "angle": angle, "fillLine": fields.bool("fillLine").unwrap_or(false)})
@@ -676,6 +718,14 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
                 "fillArc": fields.bool("fillArc").unwrap_or(false),
             }),
         ),
+        "heart" => ("shape.heart", json!({"x": bx, "y": by, "width": width, "height": height})),
+        "arrow" | "gear" => {
+            let mut p = json!({"x": bx, "y": by, "width": width, "height": height});
+            for (k, v) in options.iter().flatten() {
+                p[k.as_str()] = v.clone();
+            }
+            (if kind == "arrow" { "shape.arrow" } else { "shape.gear" }, p)
+        }
         "rectangle" | "roundedRectangle" => (
             "shape.rectangle",
             json!({
