@@ -1354,7 +1354,7 @@ fn beside_client() -> (Harness, String) {
 
 /// The character styles of library `id`.
 fn styles_in(panel: &Harness, id: &str) -> Vec<String> {
-    panel.app().session.libraries.get(id).unwrap().char_styles.iter().map(|t| t.name.clone()).collect()
+    panel.app().session.libraries.get(id).unwrap().char_styles.iter().map(|t| t.def.name.clone()).collect()
 }
 
 /// `row` of the submenu `head` of `item`'s context menu picked.

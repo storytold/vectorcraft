@@ -2366,7 +2366,7 @@ fn items_and_groups_are_reordered() {
 }
 
 /// Every kind of item a library holds.
-const LISTS: [(&str, &str); 8] = [
+const LISTS: &[(&str, &str)] = &[
     ("colors", "color"),
     ("colorThemes", "colorTheme"),
     ("gradients", "gradient"),
