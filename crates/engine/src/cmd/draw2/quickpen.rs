@@ -221,9 +221,11 @@ pub(super) fn quick_pen_length(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "id": id.0, "kind": kind, "length": piece.length }));
     }
     let top = compound_or_self(d, id);
+    let fit = s.swatch_fit(id);
     s.edit("Quick Pen", |d, sel| {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
+        fit.refit(d);
         sel.set([top]);
         Ok(())
     })?;

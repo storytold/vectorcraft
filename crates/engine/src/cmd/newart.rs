@@ -330,7 +330,9 @@ pub(super) fn lies_as(paint: &Paint, placed: &Paint) -> bool {
     let there = match (a.geom, b.geom) {
         (None, None) => true,
         (Some(a), Some(b)) => {
-            let near = 1e-6 * (1.0 + b.start.to_vec2().hypot() + b.length());
+            // The fixed part covers rounding at the edge of an infinite canvas, which art moved back
+            // from there keeps.
+            let near = 1e-6 * (1.0 + b.length());
             a.start.distance(b.start) <= near && a.end.distance(b.end) <= near
         }
         _ => false,
@@ -572,6 +574,10 @@ impl Session {
         let mut fit = SwatchFit { id, fill: None, stroke: None };
         let Some(st) = self.active() else { return fit };
         fit.id = super::path::compound_or_self(&st.doc, id);
+        // The matching objects of a Global Edit keep their own paints.
+        if super::globaledit::shares_paints(st, fit.id, true) {
+            return fit;
+        }
         let Some(n) = st.doc.node(fit.id) else { return fit };
         let shown = |fill: bool| {
             let gradient = matches!(self.paint.swatch_place(fill), Some(SwatchPlace::Gradient { .. }));
@@ -599,6 +605,14 @@ impl Session {
             Some(SwatchPlace::Gradient { .. }) => {
                 let swatch = self.paint.shown(from);
                 let fits = |bounds| lies_as(&paint, &new_art_paint_on(&swatch, bounds));
+                if matches!(n.kind, NodeKind::Text(_))
+                    && n.appearance.item_of_kind(item, fill).is_none()
+                    && (!fill || n.extras().colorize.is_none())
+                {
+                    // The characters' paints lie in text space.
+                    let fits_box = |stroke: bool, item| n.proxy_paint(stroke, item).is_some_and(|(_, _, bounds)| fits(Some(bounds)));
+                    return fits_box(!fill, item) || (allow_other_bounds && fits_box(fill, None));
+                }
                 fits(item_paint_bounds(n, item, fill)) || (allow_other_bounds && item_paint_bounds(n, None, !fill).is_some_and(|b| fits(Some(b))))
             }
         }

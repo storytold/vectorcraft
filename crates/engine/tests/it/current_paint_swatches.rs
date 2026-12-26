@@ -82,6 +82,46 @@ fn new_art_takes_the_aspect_of_the_current_fill_and_stroke_swatches() {
 }
 
 #[test]
+fn selected_text_keeps_its_fill_and_stroke_swatches_for_new_art() {
+    let mut s = glow();
+    let text = made(&run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Glow", "size": 24})));
+    run(&mut s, "paint.setFill", json!({"id": text.0, "swatch": "Glow"}));
+    run(&mut s, "paint.setStroke", json!({"id": text.0, "swatch": "Glow"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+    assert!(s.paint.swatch_place(true).is_some());
+    assert!(s.paint.swatch_place(false).is_some());
+}
+
+#[test]
+fn selected_text_keeps_a_fill_swatch_that_a_swap_made_its_stroke() {
+    let mut s = glow();
+    let text = made(&run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Glow", "size": 24})));
+    run(&mut s, "paint.setFill", json!({"id": text.0, "swatch": "Glow"}));
+    run(&mut s, "paint.swap", json!({}));
+    assert!(s.paint.swatch_place(false).is_some(), "after the swap");
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+    assert!(s.paint.swatch_place(false).is_some(), "after selecting the text again");
+}
+
+/// Rounding far from the origin does not end the match of a small object's gradient.
+#[test]
+fn a_small_object_moved_back_from_far_away_keeps_its_fill_swatch() {
+    for (canvas, far, size) in [("standard", 2_000_000.0, 0.0001), ("infinite", 800_000_000.0, 0.1)] {
+        let mut s = glow();
+        run(&mut s, "document.setup", json!({"canvas": canvas}));
+        run(&mut s, "paint.setFill", json!({"swatch": "Glow"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let id = rect(&mut s, far + 0.1, 0.0, size);
+        run(&mut s, "object.move", json!({"ids": [id.0], "dx": -far, "dy": 0}));
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        assert!(s.paint.swatch_place(true).is_some(), "{canvas}");
+    }
+}
+
+#[test]
 fn undo_and_redo_keep_each_current_paints_swatch_place() {
     let mut s = glow();
     run(&mut s, "pattern.new", json!({"name": "Dots"}));
@@ -386,6 +426,34 @@ fn a_path_keeps_the_current_gradient_fitted_while_it_is_drawn() {
 
     run(&mut s, "path.setHandle", json!({"id": id.0, "anchor": 0, "which": "out", "x": 100, "y": 0, "independent": true}));
     assert_eq!(paint_of(&s, id, true), drawn, "a handle moved later");
+}
+
+#[test]
+fn quick_pen_refits_the_current_swatch_when_a_segment_changes_length() {
+    let mut s = glow();
+    run(&mut s, "paint.setFill", json!({"swatch": "Glow"}));
+    let id = made(&run(&mut s, "path.quickPen", json!({"start": [100, 100], "pieces": [[200, 100]]})));
+    assert_glows(&paint_of(&s, id, true), Point::new(150.0, 100.0), 50.0, "the original segment");
+    run(&mut s, "path.quickPenLength", json!({"id": id.0, "length": 200}));
+    assert_glows(&paint_of(&s, id, true), Point::new(200.0, 100.0), 100.0, "the longer segment");
+}
+
+#[test]
+fn a_length_change_during_global_edit_leaves_the_paint_of_each_matching_path() {
+    let mut s = glow();
+    let color = json!({"color": "#336699"});
+    run(&mut s, "paint.setFill", color);
+    let other = made(&run(&mut s, "path.quickPen", json!({"start": [100, 300], "pieces": [[200, 300], [200, 350]]})));
+    let solid = paint_of(&s, other, true);
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Glow"}));
+    let id = made(&run(&mut s, "path.quickPen", json!({"start": [100, 100], "pieces": [[200, 100], [200, 150]]})));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let drawn = paint_of(&s, id, true);
+    assert_eq!(run(&mut s, "select.globalEdit", json!({"appearance": false}))["count"], json!(2));
+    run(&mut s, "path.quickPenLength", json!({"id": id.0, "length": 80}));
+    assert_eq!(paint_of(&s, other, true), solid);
+    assert_eq!(paint_of(&s, id, true), drawn);
 }
 
 /// The Pen, the Smart Pen and the Quick Pen lay the gradient on the whole path as well when they

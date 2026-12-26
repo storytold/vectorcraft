@@ -1101,9 +1101,11 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         return insert_look(s, "Blob Brush", path_kind(region), look, None, keep_selected);
     };
     let others: Vec<NodeId> = merge_ids.iter().map(|m| m.0).filter(|id| *id != keep).collect();
+    // The matching objects of a Global Edit keep their own paints.
+    let refit = !crate::cmd::globaledit::shares_paints(st, keep, keep_selected);
     let grow = |d: &mut Document, sel: &mut Selection| {
         *path_mut(d, keep)? = merged;
-        if let Some(n) = d.node_mut(keep) {
+        if refit && let Some(n) = d.node_mut(keep) {
             look.fit_fill(n);
         }
         remove_each(d, &others)?;
