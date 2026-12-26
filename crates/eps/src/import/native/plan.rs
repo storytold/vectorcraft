@@ -3072,6 +3072,7 @@ fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize, 
                 shown.runs.clone_from(&slice.runs);
                 shown.set_paragraph_styles(slice.paras.clone());
                 shown.first_para_continues = slice.continues;
+                shown.polytonic_ends = slice.polytonic_ends;
                 shown.list_count = slice.list_count;
                 shown.list_level_counts.clone_from(&slice.list_level_counts);
                 shares.frames.insert(frames[k].1, shown);
@@ -3127,6 +3128,7 @@ fn measure_thread_with(
             shown.runs = slice.runs;
             shown.set_paragraph_styles(slice.paras);
             shown.first_para_continues = slice.continues;
+            shown.polytonic_ends = slice.polytonic_ends;
             shown.list_count = slice.list_count;
             shown.list_level_counts = slice.list_level_counts;
             let layout = path.map(|_| vectorcraft_text::layout(db, &shown));

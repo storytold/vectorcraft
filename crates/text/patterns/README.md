@@ -33,12 +33,14 @@ language does not use stays whole. In
 Dutch there is no break before a letter with a diaeresis, because Dutch spelling
 drops the diaeresis there (`coördinatie`, `co-ordinatie`) and a break only adds
 a hyphen. The Finnish patterns divide syllables as schools teach them and do not
-know where the parts of a compound word meet. A Greek word with a breathing, a
-grave, a circumflex or an iota subscript, composed or written with combining
-marks in any order, uses the polytonic patterns, and any other Greek word the monotonic ones.
-In polytonic text a word whose only mark is an acute (`πάντων`) also uses the
-monotonic ones, and the two files divide some consonants differently
-(`παν-τὸς`, `πά-ντων`). In a word that uses the polytonic patterns there is no
+know where the parts of a compound word meet. When the Greek text of a paragraph
+has a letter with a breathing, a grave, a circumflex, an iota subscript, a breve or
+a macron, composed or written with combining marks in any order, every Greek word of
+the paragraph uses the polytonic patterns, one with only an acute included. In any
+other paragraph Greek words use the monotonic ones. The two files divide some
+consonants differently: `πάντων` breaks as `πάν-των` in the first kind of paragraph
+and as `πά-ντων` in the second. VectorCraft sets this rule; the files do not say
+which text each is for. In a word that uses the polytonic patterns there is no
 break between an iota and the `η`, the `ω` or the `α` with a circumflex or a
 breathing that it is written beside (`ἀρετῆι-σι`, `Ἅι-δης`). The polytonic file
 has more characters than craft-proof's reader holds, so the matcher described

@@ -758,9 +758,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             paras: vectorcraft_text::thread::story_paras(&source, &[]),
             ruby: vectorcraft_text::thread::story_ruby(&source),
         };
-        for ((id, frame), (part, lead)) in
-            ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
-        {
+        for ((id, frame), (part, lead)) in ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, &source)) {
             if let Some(next) = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical) {
                 updates.insert(*id, next);
             }

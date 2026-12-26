@@ -2516,6 +2516,119 @@ fn a_continued_frame_carries_the_character_a_repeat_mark_stands_for() {
     assert_eq!(tb.first_para_lead, vectorcraft_text::repeat_base(&ta.plain_text()));
 }
 
+/// Two threaded frames of hyphenated Greek that hold `texts`, each as wide as `λέγον-` and two lines
+/// high.
+fn greek_thread(texts: [&str; 2]) -> (Session, [u64; 2]) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let style = vectorcraft_doc::CharStyle { language: Some("el".into()), ..Default::default() };
+    let line = vectorcraft_text::layout(
+        vectorcraft_text::FontDb::global(),
+        &TextObject::point(craft_geom::Point::ZERO, "λέγον-", vectorcraft_doc::CharStyle::default()),
+    );
+    let width = line.lines[0].x1 - line.lines[0].x0 + 1.0;
+    let area = json!({"width": width, "height": 34});
+    let ids = [10, 200].map(|x| new_id(s.execute("text.create", &json!({"x": x, "y": 10, "text": "x", "area": area})).unwrap()));
+    s.edit("Fill", |d, _| {
+        for (id, text) in ids.iter().zip(texts) {
+            if let Some(NodeKind::Text(t)) = d.node_mut(NodeId(*id)).map(|n| &mut n.kind) {
+                t.runs = vec![TextRun::new(text, style.clone())];
+                t.set_all_paras(ParaStyle { hyphenate: true, justify: vectorcraft_doc::Justify::JustifyLeft, ..Default::default() });
+            }
+        }
+        d.text_threads = vec![ids.map(NodeId).to_vec()];
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!([text(&s, ids[0]), text(&s, ids[1])], texts, "each frame keeps its words");
+    (s, ids)
+}
+
+/// Whether the first and the last paragraph of a frame are marked as polytonic Greek, and how
+/// many characters it sets before its first hyphen.
+fn greek_frame_breaks(t: &TextObject) -> ((bool, bool), Option<usize>) {
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let at = laid.glyphs.iter().find(|g| g.len == 0).map(|g| t.plain_text()[..g.byte].chars().count());
+    ((t.polytonic_ends.first, t.polytonic_ends.last), at)
+}
+
+fn greek_breaks(d: &Document, id: u64) -> ((bool, bool), Option<usize>) {
+    greek_frame_breaks(text_of(d, NodeId(id)).unwrap())
+}
+
+/// A word breaks by the spelling of its whole paragraph when the polytonic letter is in another
+/// frame of the thread: an edit there, its undo and a break of the thread lay the word out again.
+#[test]
+fn a_greek_word_follows_the_spelling_of_its_paragraph_in_another_frame() {
+    let (mut s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let breaks = |s: &Session, id: u64| greek_breaks(&s.doc().unwrap().doc, id);
+    assert_eq!(breaks(&s, a), ((true, true), Some(5)));
+    s.execute("text.editRange", &json!({"id": b, "start": 0, "end": "ἔ".len(), "insert": "έ"})).unwrap();
+    assert_eq!([text(&s, a), text(&s, b)], ["λέγοντες ", "έχοντες"]);
+    assert_eq!(breaks(&s, a), ((false, false), Some(4)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(breaks(&s, a), ((true, true), Some(5)));
+    s.execute("text.thread.setNeighbor", &json!({"id": a, "side": "next", "neighbor": null})).unwrap();
+    assert_eq!([text(&s, a), text(&s, b)], ["λέγοντες ", "ἔχοντες"]);
+    assert_eq!(breaks(&s, a), ((false, false), Some(4)), "a story of its own");
+    assert_eq!(breaks(&s, b).0, (false, false), "its own text says what it is in");
+}
+
+/// Opening a file marks threaded frames by the text they hold. Copying a frame with a fresh ID
+/// preserves its marks, and restarting frames outside a thread clears them.
+#[test]
+fn polytonic_marks_are_set_on_open_and_dropped_out_of_a_thread() {
+    let (s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    for id in [a, b] {
+        if let Some(NodeKind::Text(t)) = d.node_mut(NodeId(id)).map(|n| &mut n.kind) {
+            t.polytonic_ends = PolytonicEnds::default();
+        }
+    }
+    assert_eq!(greek_breaks(&d, a).1, Some(4));
+    mark_continued(&mut d);
+    assert_eq!(greek_breaks(&d, a), ((true, true), Some(5)));
+    assert_eq!(greek_breaks(&d, b).0, (true, true));
+    let first = d.node(NodeId(a)).unwrap().clone();
+    let copy = d.reid(&first);
+    assert!(matches!(&copy.kind, NodeKind::Text(t) if t.polytonic_ends.first && t.polytonic_ends.last));
+    d.text_threads.clear();
+    restart_all_unthreaded_counts(&mut d);
+    assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
+}
+
+/// A symbol made of a thread keeps the line breaks of its frames, and a duplicate of one frame is a
+/// story of its own.
+#[test]
+fn symbol_art_keeps_polytonic_marks_and_an_unthreaded_duplicate_drops_them() {
+    let (mut s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    s.execute("symbol.new", &json!({"name": "Greek", "ids": [a, b], "keepArt": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    let duplicate = s.execute("edit.duplicate", &json!({"dx": 10})).unwrap()["ids"][0].as_u64().unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let symbol = d.symbols.iter().find(|symbol| symbol.name == "Greek").unwrap();
+    let [first, second] = symbol.art.children().unwrap().as_slice() else { panic!("expected two frames in the symbol") };
+    let (NodeKind::Text(first), NodeKind::Text(second)) = (&first.kind, &second.kind) else { panic!("expected text frames") };
+    assert_eq!([first.plain_text(), second.plain_text()], ["λέγοντες ", "ἔχοντες"]);
+    assert_eq!(greek_frame_breaks(first), ((true, true), Some(5)));
+    assert_eq!(second.polytonic_ends, PolytonicEnds { first: true, last: true });
+    assert_eq!(greek_breaks(d, duplicate), ((false, false), Some(4)));
+}
+
+/// A frame whose type becomes outlines takes its polytonic letter out of the thread, and the frames
+/// that stay break their words by the text they hold.
+#[test]
+fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
+    let (s, [a, b]) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let was = frames(&d);
+    d.node_mut(NodeId(b)).unwrap().kind = Node::group(NodeId(b), vec![]).kind;
+    leave_threads(&mut d, &was);
+    assert!(d.text_threads.is_empty());
+    assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
+}
+
 /// Kurikaeshi Moji Shori: the leads of a thread whose frames hold only repeat marks come from one
 /// pass over the frames, each frame's text gone through once, not once for every frame after it.
 #[test]

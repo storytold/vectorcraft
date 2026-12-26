@@ -51,7 +51,7 @@ fn a_changed_object_does_not_find_the_layout() {
     fn frame(w: f64) -> TextKind {
         TextKind::Area { frame: PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, w, 50.0), 0.1)) }
     }
-    let changes: [fn(&mut TextObject); 11] = [
+    let changes: [fn(&mut TextObject); 12] = [
         |t| t.runs[0].text = "Typo".into(),
         |t| t.runs[0].style.size += 1.0,
         |t| t.runs[0].style.font_family = "Inter".into(),
@@ -61,6 +61,7 @@ fn a_changed_object_does_not_find_the_layout() {
         |t| t.vertical = true,
         |t| t.para.first_line_indent = 3.0,
         |t| t.first_para_continues = true,
+        |t| t.polytonic_ends.last = true,
         |t| t.area.columns = 2,
         |t| t.kind = frame(100.0),
     ];

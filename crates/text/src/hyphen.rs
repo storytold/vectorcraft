@@ -36,6 +36,8 @@ pub(crate) enum Language {
     Indic(u8),
     /// One of [`bundled::TAGS`].
     Bundled(u8),
+    /// Greek in a paragraph in polytonic spelling ([`has_polytonic_letter`]). No tag selects it.
+    PolytonicGreek,
     /// Any other language ([`proof`]).
     Proof(ProofLang),
 }
@@ -64,6 +66,18 @@ impl Language {
             lang => Self::Proof(proof::regional(lang, tag)),
         }
     }
+
+    /// Whether this is Greek as its tag selects it.
+    pub(crate) fn is_greek(self) -> bool {
+        matches!(self, Self::Bundled(index) if bundled::TAGS.get(usize::from(index)) == Some(&"el"))
+    }
+}
+
+/// Whether `text`, a paragraph's Greek or a stretch of it, holds a letter that only polytonic
+/// spelling has. The paragraph is then in polytonic spelling, and all its Greek words break at the
+/// polytonic patterns ([`Language::PolytonicGreek`]), one with only an acute or no mark included.
+pub(crate) fn has_polytonic_letter(text: &str) -> bool {
+    bundled::has_polytonic_letter(text)
 }
 
 /// Keep combining marks and joiners in the same hyphenation word as their letters.
@@ -258,14 +272,14 @@ pub fn language_has_patterns(language: Option<&str>) -> bool {
     match Language::from_tag(language) {
         Language::None => false,
         Language::Proof(lang) => proof::available(lang),
-        Language::English | Language::Indic(_) | Language::Bundled(_) => true,
+        Language::English | Language::Indic(_) | Language::Bundled(_) | Language::PolytonicGreek => true,
     }
 }
 
 /// Language-specific break points as character indices. In every language but English, points and
 /// exceptions are filtered to whole graphemes. The paragraph's length options count a letter and the
 /// combining marks that compose with it as one letter, and every Unicode character in English and
-/// the Indian languages.
+/// the Indian languages. `word` is read by itself: a Greek word breaks as in a paragraph of its own.
 pub fn hyphen_points_for_language(word: &str, opts: &HyphenationOptions, language: Option<&str>) -> Vec<usize> {
     points_for(word, opts, Language::from_tag(language))
 }
@@ -296,7 +310,7 @@ pub fn hyphen_points_in(word: &str, opts: &HyphenationOptions, patterns: bool) -
 /// Apply exceptions first, then language rules and paragraph limits, protecting the clusters of
 /// every language but English.
 pub(crate) fn points_for(word: &str, opts: &HyphenationOptions, language: Language) -> Vec<usize> {
-    let whole_graphemes = matches!(language, Language::Indic(_) | Language::Bundled(_) | Language::Proof(_));
+    let whole_graphemes = !matches!(language, Language::None | Language::English);
     if let Some(ex) = exception_for(word) {
         let mut points = ex.points_in(word);
         if whole_graphemes {
@@ -389,7 +403,7 @@ fn language_points(word: &str, opts: &HyphenationOptions, language: Language) ->
         return vec![];
     }
     let (letters, starts) = match language {
-        Language::Bundled(_) => {
+        Language::Bundled(_) | Language::PolytonicGreek => {
             let (letters, starts) = bundled::letters(&c);
             (letters, Some(starts))
         }
@@ -406,6 +420,7 @@ fn language_points(word: &str, opts: &HyphenationOptions, language: Language) ->
     let own = match language {
         Language::Indic(index) => Some(indic::points(word, usize::from(index))),
         Language::Bundled(index) => Some(bundled::points(&letters, starts.unwrap_or_default(), usize::from(index))),
+        Language::PolytonicGreek => Some(bundled::polytonic_greek_points(&letters, starts.unwrap_or_default())),
         Language::Proof(lang) => Some(proof::points(word, lang)),
         Language::None | Language::English => None,
     };
@@ -725,6 +740,38 @@ mod tests {
             assert!(hyphen_points_for_language(word, &open(), Some("el")).is_empty(), "{word}");
         }
         assert!(hyphen_points_for_language(&"ὁδός".repeat(2000), &open(), Some("el")).is_empty());
+    }
+
+    /// In a paragraph in polytonic spelling a word with only an acute, or with no mark, breaks at the
+    /// polytonic patterns, composed or not, within the paragraph's limits. By itself it breaks at the
+    /// monotonic ones.
+    #[test]
+    fn a_greek_word_breaks_by_the_spelling_of_its_paragraph() {
+        for (word, alone, in_polytonic) in [
+            ("λέγοντες", vec![2, 4], vec![2, 5]),
+            ("λε\u{301}γοντες", vec![3, 5], vec![3, 6]),
+            ("πάντων", vec![2], vec![3]),
+            ("οντότητα", vec![1, 4, 6], vec![2, 4, 6]),
+            ("άνθρωπος", vec![2, 5], vec![2, 5]),
+        ] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some("el")), alone, "{word} alone");
+            assert_eq!(points_for(word, &open(), Language::PolytonicGreek), in_polytonic, "{word} in polytonic text");
+        }
+        assert_eq!(points_for("λέγοντες", &HyphenationOptions::default(), Language::PolytonicGreek), vec![5]);
+        assert!(points_for("ΛΕΓΟΝΤΕΣ", &open(), Language::PolytonicGreek).is_empty(), "capitals");
+    }
+
+    /// Text is in polytonic spelling by one letter that only that spelling has, composed or with its
+    /// marks in any order. An acute, a diaeresis, another script and a sign that stands by itself do
+    /// not make it so.
+    #[test]
+    fn one_letter_puts_greek_text_in_polytonic_spelling() {
+        for text in ["λέγοντες ἔχοντες", "καλὸς", "λόγῳ", "ε\u{313}\u{301}χω", "ε\u{301}\u{313}χω", "και τοῦ", "ά\u{304}", "\u{1fbc}"] {
+            assert!(has_polytonic_letter(text), "{text}");
+        }
+        for text in ["", "λέγοντες έχοντες", "λ\u{1f73}γοντες", "λε\u{301}γοντες", "προΐσταμαι", "père", "αλλ\u{1fbd} εγώ", "α \u{300}"] {
+            assert!(!has_polytonic_letter(text), "{text}");
+        }
     }
 
     /// `ᾍ`, one character in titlecase, is a capital as its decomposed spelling is: a word in capitals

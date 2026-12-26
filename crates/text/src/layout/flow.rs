@@ -335,6 +335,10 @@ fn prepare_paragraph<'a, 'text>(
     let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(&pr));
     let rtl = is_rtl(bidi.as_ref(), para.direction);
     let mut sg = cx.shape_para(pr.clone(), bidi.as_ref(), para);
+    if para.hyphenate {
+        let ends = t.polytonic_ends;
+        cx.mark_polytonic(&pr, (pi == 0 && ends.first) || (pr.end == text.len() && ends.last), &mut sg);
+    }
     // Thai, Lao, Khmer and Myanmar break lines between words, not at spaces.
     mark_word_ends(text.get(pr.clone()).unwrap_or_default(), pr.start, &mut sg);
     // Korean breaks between words, unless Korean Line Break Anywhere lets it break between syllables.

@@ -119,6 +119,7 @@ fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
 fn stored_text(doc: &Document, mut t: TextObject, name: String, cmd: &str) -> Result<LibraryText> {
     t.first_para_continues = false;
     t.first_para_lead = None;
+    t.polytonic_ends = Default::default();
     t.list_count = 0;
     t.list_level_counts.clear();
     t.wrap.clear();

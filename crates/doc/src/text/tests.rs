@@ -786,6 +786,20 @@ fn list_levels_count_their_own_numbers_and_save_only_past_the_first() {
     assert_eq!(opened.list_level_counts, (1..=8).collect::<Vec<u32>>(), "a file keeps only the counts of levels 2 to 9");
 }
 
+/// A frame saves which of its end paragraphs are in polytonic Greek only when one of them is, so the
+/// frames of a symbol's art, which are in no thread, keep their line breaks when a file opens.
+#[test]
+fn a_frame_saves_its_polytonic_ends_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "λέγοντες", CharStyle::default());
+    assert!(serde_json::to_value(&t).unwrap().get("polytonicEnds").is_none());
+    for (first, last, saved_as) in [(true, false, r#"{"first":true}"#), (false, true, r#"{"last":true}"#)] {
+        t.polytonic_ends = PolytonicEnds { first, last };
+        let saved = serde_json::to_value(&t).unwrap();
+        assert_eq!(saved["polytonicEnds"].to_string(), saved_as);
+        assert_eq!(serde_json::from_value::<TextObject>(saved).unwrap().polytonic_ends, t.polytonic_ends);
+    }
+}
+
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
 /// count on from it; deeper levels still count from 1 after it, a bulleted or empty paragraph does
 /// not use the number, and a paragraph in no list still starts the count again. The file saves the
