@@ -174,7 +174,11 @@ impl Shelf {
         }
         if self.opened.as_ref().is_none_or(|before| before.id != opened.id || before.session != opened.session) {
             if self.of.as_ref() == Some(&opened.id) {
-                self.clear_lists()
+                let shown = std::mem::take(&mut self.view.shown);
+                let folders = std::mem::take(&mut self.view.folders);
+                let folder_keys = std::mem::take(&mut self.folder_keys);
+                self.clear_lists();
+                (self.view.shown, self.view.folders, self.folder_keys) = (shown, folders, folder_keys);
             } else {
                 self.clear()
             }
@@ -190,16 +194,22 @@ impl Shelf {
         self.next = None;
         self.list = None;
         self.folders = None;
-        if self.view.folders == LibraryFolders::Failed {
-            self.view.folders = LibraryFolders::Loading;
-        }
+        self.retry_folder_names();
         self.awaits_reading = true;
     }
 
-    /// [`Self::clear`] for another session of the same account: the picture that is being placed goes on.
+    fn retry_folder_names(&mut self) {
+        if self.view.folders == LibraryFolders::Failed {
+            self.view.folders = LibraryFolders::Loading;
+        }
+    }
+
+    /// Clears the lists while a sign-in reading or a picture being placed goes on.
     fn clear_lists(&mut self) {
+        let awaits_reading = self.awaits_reading;
         let (placing, shown) = (self.placing.take(), std::mem::take(&mut self.view.placing));
         self.clear();
+        self.awaits_reading = awaits_reading;
         (self.placing, self.view.placing) = (placing, shown);
     }
 
@@ -338,9 +348,7 @@ impl Runtime {
         if self.library.folders.is_some() {
             return;
         }
-        if self.library.view.folders == LibraryFolders::Failed {
-            self.library.view.folders = LibraryFolders::Loading;
-        }
+        self.library.retry_folder_names();
         self.library.folders = Some(self.library_task(ctx, move |cancel| Answer::Folders(library.folders(cancel))));
     }
 
@@ -724,11 +732,17 @@ pub(super) fn forget_closed(app: &mut VectorcraftApp) {
         return;
     }
     let shelf = &mut app.artcraft_account.library;
-    let listed = shelf.list.is_some() || shelf.folders.is_some() || shelf.awaits_reading || shelf.view.stage != LibraryStage::Loading;
+    let listed = shelf.list.is_some()
+        || shelf.folders.is_some()
+        || shelf.view.stage != LibraryStage::Loading
+        || !shelf.view.pictures.is_empty()
+        || shelf.view.unreadable != 0
+        || matches!(shelf.view.folders, LibraryFolders::Ready(_));
     let told = shelf.placing.is_none() && shelf.view.placing != LibraryPlacing::No;
     if told {
-        shelf.clear();
-    } else if listed {
+        shelf.view.placing = LibraryPlacing::No;
+    }
+    if listed || told {
         shelf.clear_lists();
     }
 }

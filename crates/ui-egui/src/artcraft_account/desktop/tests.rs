@@ -78,6 +78,7 @@ struct Service {
     next: Mutex<VecDeque<(&'static str, Reply)>>,
     /// The next request for this path waits for its answer here.
     held: Mutex<Option<(&'static str, Receiver<Reply>)>>,
+    arrives: Condvar,
     /// What it answers for other paths, every time.
     also: Mutex<HashMap<&'static str, Reply>>,
     /// Requests for the paths that start with this wait until it is open again.
@@ -114,6 +115,13 @@ impl Service {
         send
     }
 
+    /// Waits for the request held by [`Self::hold_at`].
+    #[track_caller]
+    fn wait_for_held(&self) {
+        let wait = self.arrives.wait_timeout_while(self.held.lock().unwrap(), GIVE_UP, |held| held.is_some()).unwrap().1;
+        assert!(!wait.timed_out(), "the held request never arrived");
+    }
+
     fn count(&self, path: &str) -> usize {
         self.asked.lock().unwrap().iter().filter(|(asked, _)| asked == path).count()
     }
@@ -131,6 +139,7 @@ impl Service {
         drop(self.opens.wait_while(self.shut.lock().unwrap(), |shut| shut.is_some_and(|paths| path.starts_with(paths))).unwrap());
         let held = self.held.lock().unwrap().take_if(|(at, _)| *at == path);
         if let Some((_, held)) = held {
+            self.arrives.notify_all();
             return held.recv().unwrap_or(None);
         }
         let mut next = self.next.lock().unwrap();

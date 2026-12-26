@@ -572,6 +572,23 @@ fn a_sign_in_that_another_app_renewed_is_used_after_the_old_session_ended() {
 }
 
 #[test]
+fn refresh_keeps_the_folder_shown_when_the_same_account_renews_its_session() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named() && rig.app.artcraft_account.read.is_none());
+    rig.service.always(FOXES, marked(&[entry(&rig.service, "Red Tail")]));
+    rig.list("Foxes");
+    rig.see("Red Tail");
+    *rig.kept.saved.lock().unwrap() = Some(saved("user_1", "mira", "renewed"));
+    rig.service.always(CREDITS, ok(json!({"success": true, "free_credits": 0, "monthly_credits": 7, "banked_credits": 0, "sum_total_credits": 7})));
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_1", "username": "mira"}})));
+    rig.service.always(FOXES, marked(&[entry(&rig.service, "Vixen")]));
+    rig.click("Refresh");
+    rig.see("Vixen");
+    assert_eq!(rig.asked_with(FOXES).last().unwrap(), "renewed");
+    assert_eq!(rig.service.count(ALL), 1);
+}
+
+#[test]
 fn refresh_shows_the_account_that_another_app_just_signed_in() {
     let mut rig = Rig::library(1);
     rig.jobs_end();
@@ -614,10 +631,7 @@ fn refresh_reads_the_folders_anew_while_their_first_reading_runs() {
     let first = rig.service.hold_at(FOLDERS);
     rig.open_library();
     rig.see("Lake 1");
-    // The service has the first request.
-    while rig.service.held.lock().unwrap().is_some() {
-        rig.settle();
-    }
+    rig.service.wait_for_held();
     rig.service.always(FOLDERS, folders(&["Wolves"]));
     rig.click("Refresh");
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
@@ -637,6 +651,7 @@ fn failed_folders_are_not_tried_again_while_refresh_reads_the_sign_in() {
     rig.click("Refresh");
     rig.open_show_menu();
     assert!(!rig.says("Folders could not be loaded."));
+    assert_eq!(rig.service.count(FOLDERS), 1);
     rig.service.always(FOLDERS, folders(&["Foxes"]));
     drop(sign_in);
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
@@ -703,10 +718,10 @@ fn a_panel_that_closes_while_refresh_reads_the_sign_in_forgets_its_pictures() {
     rig.click("Refresh");
     rig.app.run("window.panel.close", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
     rig.settle();
-    let list = rig.service.hold_at(ALL);
+    rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 2")], 0, 1));
     rig.open_library();
     assert!(!rig.says("Lake 1"));
-    list.send(numbered(&[entry(&rig.service, "Lake 2")], 0, 1)).unwrap();
+    assert_eq!(rig.service.count(ALL), 1);
     drop(sign_in);
     rig.see("Lake 2");
 }
