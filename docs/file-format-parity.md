@@ -338,7 +338,7 @@ private editing data. VectorCraft:
   gutters and first baseline, threaded frames included) and type on a path are written as text: a text object for
   each, naming its story in the text document, with the characters, fonts, sizes, leading, tracking, baseline shift, character rotation,
   kerning, language, scales, solid and pattern fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
-  options, tab stops and direction, and
+  options, tab stops, direction and built-in Mojikumi set, and
   type on a path with its effect, Align to Path and spacing (as a whole number, so it may move by up to a quarter of a
   point; only in horizontal Rainbow type spaced above 0 at Baseline or below 0 at Ascender alignment, where its path
   bends one way and the number is at most 1000, and on a large canvas, where one of the number is ten points, only
@@ -346,11 +346,11 @@ private editing data. VectorCraft:
   and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period, Single Word Justification,
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
   written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
-  language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the warning, and the stories before it lose
-  theirs too when it still doesn't fit. Type written with an art style doesn't lose them: when there is no room for them in its
-  story, or stories before it have lost theirs, it is written as its outlines. A pattern fill or stroke of type is written as black in the
-  text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
-  reader above reads; in a symbol's definition, the place is about the symbol's own axes, as those of the definition's
+  language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the
+  warning, and the stories before it lose theirs too when it still doesn't fit. Type written with an art style doesn't
+  lose them: when there is no room for them in its story, or stories before it have lost theirs, it is
+  written as its outlines. A pattern fill or stroke of type is written as black in the text document and names an art
+  style of one paint, which holds the pattern and its place on the page, in the form the reader above reads; in a symbol's definition, the place is about the symbol's own axes, as those of the definition's
   gradients and instances are. The document's named character and paragraph
   styles are written as the text document's style sheets after `[Normal Character Style]` and
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph

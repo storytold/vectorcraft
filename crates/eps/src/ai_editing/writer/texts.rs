@@ -1058,7 +1058,7 @@ fn held_para(p: &ParaStyle, hangul: bool, style_name: Option<String>, scale: f64
         // The Mojikumi set new type gets (Line-end Punctuation Half Width) isn't reported, though it
         // reads back as None: it changes no other script's lines. A custom set isn't held: its
         // paragraphs have the set it is based on.
-        mojikumi: if p.mojikumi == Mojikumi::LineEndHalf || mojikumi_index(p.mojikumi).is_some() { p.mojikumi } else { Mojikumi::None },
+        mojikumi: p.mojikumi,
         kinsoku: p.kinsoku,
         kinsoku_type: p.kinsoku_type,
         burasagari: p.burasagari,
