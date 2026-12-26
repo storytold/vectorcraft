@@ -257,6 +257,25 @@ impl Ocgs {
         }
     }
 
+    /// Returns the IDs added from `start` onward in list order.
+    pub(crate) fn added_ids(&self, start: usize) -> Vec<ObjectIdentifier> {
+        if start >= self.list.len() {
+            return Vec::new();
+        }
+        let mut added: Vec<_> = self.index.iter().filter_map(|(&id, &index)| (index >= start).then_some((index, id))).collect();
+        added.sort_unstable_by_key(|&(index, _)| index);
+        added.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Notes groups from `pdf` in the given order.
+    pub(crate) fn note_ids(&mut self, pdf: &Pdf, ids: &[ObjectIdentifier]) {
+        let xref = pdf.xref();
+        for &id in ids {
+            let dict = xref.get::<Dict<'_>>(id).unwrap_or_default();
+            self.note(id, &dict);
+        }
+    }
+
     fn layer_visible(&self, mut group: Option<usize>) -> bool {
         for _ in 0..=MAX_NESTING {
             let Some(layer) = group.and_then(|index| self.list.get(index)) else { return true };
@@ -454,6 +473,7 @@ struct Type3ImageFont<'p> {
 /// One page as the interpreter walks it.
 #[derive(Default)]
 pub(crate) struct Scan<'p> {
+    pub form_content: usize,
     /// Each marked-content sequence: its tag ([`tag_key`]) and the group (index into
     /// [`Ocgs::list`]) it marks.
     pub tags: Vec<(u64, Option<usize>)>,
@@ -2876,7 +2896,7 @@ impl<'p> Walker<'_, 'p> {
             return;
         };
         self.form_content = self.form_content.saturating_add(data.len());
-        if self.form_content > MAX_FORM_CONTENT {
+        if self.form_content > form_content_limit() {
             self.out.cut = true;
             return;
         }
@@ -3399,7 +3419,8 @@ pub(crate) fn scan_page<'p>(
     let walked = walk_page(page, ocgs, all_on, None, fonts, max_form_bytes);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
-    let scan = walked.out;
+    let mut scan = walked.out;
+    scan.form_content = walked.form_content;
     if scan.cut { Err(incomplete_content()) } else { Ok(scan) }
 }
 
@@ -3409,9 +3430,12 @@ thread_local! {
     pub(crate) static FORM_CONTENT_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The bytes of form content a page's scan walks before it refuses the page (tests).
-#[cfg(any(test, feature = "read-count"))]
+/// The bytes of form content a page's scan walks before it refuses the page.
 pub fn form_content_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_FORM_CONTENT_LIMIT.get() {
+        return limit;
+    }
     MAX_FORM_CONTENT
 }
 
@@ -3629,4 +3653,9 @@ mod tests {
         scan.match_see_through_text(None);
         assert_eq!(scan.see_through_text(0).knockout, TextKnockout::Mixed, "not counted");
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FORM_CONTENT_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }

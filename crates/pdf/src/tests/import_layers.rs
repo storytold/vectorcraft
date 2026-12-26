@@ -6,6 +6,8 @@ use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
 
+use super::reshaped_file_fonts::pages_with_catalog;
+use crate::tests::actual_text::stream as font_pdf_stream;
 use crate::tests_import_fidelity::stream;
 use crate::*;
 
@@ -63,6 +65,33 @@ fn optional_content_groups_become_layers_and_off_art_a_hidden_layer() {
     assert!(!hidden.visible && !printable(&hidden));
     assert_eq!(colors(&hidden), [Color::rgb(0.0, 0.0, 1.0)]);
     assert_eq!(colors(&rest), [Color::rgb(0.0, 1.0, 0.0)]);
+}
+
+#[test]
+fn the_second_reading_keeps_the_visibility_walks_group_names() {
+    let catalog = "/OCProperties << /OCGs [10 0 R] /D << /OFF [10 0 R] >> >>";
+    // The missing group takes the first generated name.
+    let resources = "/Properties << /Hidden 10 0 R /Missing 14 0 R /Red 12 0 R /Blue 11 0 R >> /XObject << /Form 13 0 R >>";
+    // The empty blue tag in the hidden form registers only when the form draws.
+    let form =
+        font_pdf_stream("/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /Properties << /Blue 11 0 R >> >>", b"/OC /Blue BDC EMC");
+    let art = "\
+        /OC /Hidden BDC /Form Do 0 1 0 rg 10 10 20 20 re f EMC
+        /OC /Missing BDC EMC
+        /OC /Red BDC 1 0 0 rg 40 10 20 20 re f EMC
+        /OC /Blue BDC 0 0 1 rg 70 10 20 20 re f EMC";
+    let unnamed = b"<< /Type /OCG >>".to_vec();
+    let objects = vec![b"<< /Type /OCG /Name (Hidden) >>".to_vec(), unnamed.clone(), unnamed, form];
+    let bytes = pages_with_catalog(&["aa"], art, resources, objects, 1, catalog);
+    let before = imports_of(&bytes);
+    let report = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(imports_of(&bytes) - before, 2);
+    let layer = |name| report.document.layers.iter().find(|layer| layer.name.as_deref() == Some(name)).unwrap();
+    let hidden = layer("Hidden");
+    assert!(!hidden.visible);
+    assert_eq!(colors(hidden), [Color::rgb(0.0, 1.0, 0.0)]);
+    assert_eq!(colors(layer("Layer 3")), [Color::rgb(1.0, 0.0, 0.0)]);
+    assert_eq!(colors(layer("Layer 4")), [Color::rgb(0.0, 0.0, 1.0)]);
 }
 
 /// A stroke in one group along the fill of another goes to its own layer, also in a pattern, whose cell is

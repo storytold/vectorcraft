@@ -48,12 +48,12 @@ pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
 pub use entry::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
-    PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
-    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_AGAIN_STEP, PAGE_EDGE_TOLERANCE,
+    PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import,
+    import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step, pages_read_again,
 };
 #[cfg(test)]
-pub(crate) use entry::{TEST_MAX_OBJECTS, import_with_reader_options, read};
+pub(crate) use entry::{TEST_MAX_OBJECTS, VISIBILITY_READS, import_with_reader_options, read};
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};

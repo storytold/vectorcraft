@@ -422,8 +422,17 @@ fn actual_text_survives_reader_windows() {
 /// A 600 × 800 pt page that shows `content` in font dictionary `font` (object 3) at 20 pt, with
 /// `resources` beside the font and the objects `extra` from object 6 on.
 pub(super) fn custom_pdf(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    custom_pdf_pages(content, font, resources, extra, 1)
+}
+
+pub(super) fn custom_pdf_pages(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>], pages: usize) -> Vec<u8> {
+    custom_pdf_catalog(content, font, resources, extra, pages, "")
+}
+
+/// [`custom_pdf_pages`] with `catalog` among the entries of its catalog.
+pub(super) fn custom_pdf_catalog(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>], pages: usize, catalog: &str) -> Vec<u8> {
     let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
         b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
         font.to_vec(),
         format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F 3 0 R >> {resources} >> /Contents 5 0 R >>")
@@ -431,6 +440,12 @@ pub(super) fn custom_pdf(content: &str, font: &[u8], resources: &str, extra: &[V
         stream("", format!("BT /F 20 Tf 1 0 0 1 20 700 Tm {content} ET").as_bytes()),
     ];
     objects.extend_from_slice(extra);
+    let mut kids = vec!["4 0 R".to_string()];
+    for _ in 1..pages {
+        kids.push(format!("{} 0 R", objects.len() + 1));
+        objects.push(objects[3].clone());
+    }
+    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")).into_bytes();
     document(&objects)
 }
 

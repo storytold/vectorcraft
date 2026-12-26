@@ -1779,7 +1779,7 @@ struct Shaped {
 /// another value, and each of `base` that `own` leaves out, back at the value the shaper has
 /// without it (on for the default features, off for the rest).
 fn ranged_features(base: &[Feature], own: &[Feature], range: Range<usize>, out: &mut Vec<Feature>) {
-    const ON_BY_DEFAULT: [&[u8; 4]; 7] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk"];
+    const ON_BY_DEFAULT: [&[u8; 4]; 9] = [b"kern", b"liga", b"clig", b"calt", b"apkn", b"vkrn", b"vapk", b"ccmp", b"locl"];
     for f in own.iter().filter(|f| !base.iter().any(|b| b.tag == f.tag && b.value == f.value)) {
         out.push(feature_over(f.tag, f.value, &range));
     }

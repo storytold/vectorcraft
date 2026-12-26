@@ -852,6 +852,11 @@ struct StrokeLayers {
 }
 
 impl LineStrokes {
+    /// Whether there are no separate stroke lines.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
     /// The strokes, finished ([`TextLine::finish`]), over the line that came in as `t` and told
     /// `facts`. Those over some of its characters alone are set where it draws them
     /// ([`DrawnLine::place`]). Where one of them can't be, those of its layer are one object with
@@ -2465,7 +2470,7 @@ impl TextLine {
             size: self.at.size,
             length: path_length.unwrap_or(length),
             gaps,
-            syllables: false,
+            syllables: None,
             back: Affine::IDENTITY,
         };
         space_line(&mut t, &s);
@@ -2496,14 +2501,54 @@ fn place_paints(t: &mut TextObject) {
 /// characters of each syllable in reading order ([`import_syllables::reading_order`]) and each
 /// syllable where the file put it. `None` when there is no certain other order, or when a syllable
 /// to reorder is drawn in more than one look.
-pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObject> {
+pub(crate) fn in_reading_order(t: &TextObject, s: Spacing) -> Option<TextObject> {
+    let s = reordered(s)?;
+    let mut t = t.clone();
+    space_line(&mut t, &s);
+    Some(t)
+}
+
+/// Type `t`, spaced from `s` with its characters in the order the file draws them, as it is once the
+/// fonts the file carries are kept with the document as `kept`, whose blobs are among `images`
+/// ([`keep_file_fonts`]), with the characters of each syllable in reading order. `None` when no kept
+/// font is for it or its fonts are not all bound, or when a sign has to move and its place is not
+/// certain, its syllable is drawn in more than one look, or the line's placement doesn't support it.
+/// The caller compares the glyphs with the ones the file drew.
+pub(crate) fn in_kept_fonts(
+    t: &TextObject,
+    s: &Spacing,
+    kept: &HashMap<(String, String), String>,
+    images: &HashMap<String, vectorcraft_doc::ImageBlob>,
+) -> Option<TextObject> {
+    let fonts = kept_fonts(s, kept);
+    if fonts.is_empty() {
+        return None;
+    }
+    let read = if !import_syllables::may_move(&t.plain_text()) || s.in_reading_order() {
+        None
+    } else if !t.vertical && matches!(t.kind, TextKind::Point) && s.along.is_some() {
+        Some(reordered(s.clone())?)
+    } else {
+        return None;
+    };
+    let mut t = t.clone();
+    set_in_file_fonts(&mut t, read.as_ref().unwrap_or(s), fonts, images).then_some(t)
+}
+
+/// `s` with the characters of each syllable in reading order, for [`in_reading_order`].
+fn reordered(mut s: Spacing) -> Option<Spacing> {
     let (chars, runs): (Vec<char>, Vec<usize>) =
         s.runs.iter().enumerate().flat_map(|(run, r)| r.text.chars().map(move |c| (c, run)).collect::<Vec<_>>()).unzip();
     if chars.len() != s.slots.len() {
         return None;
     }
-    let glyphs: Vec<usize> = s.slots.iter().map(|slot| slot.map_or(0, |slot| slot.characters)).collect();
+    let glyphs = s.glyph_characters();
     let read = import_syllables::reading_order(&chars, &glyphs)?;
+    // The first character of the glyph that draws each character.
+    let mut drawn_in = vec![None; chars.len()];
+    for (first, &n) in glyphs.iter().enumerate() {
+        drawn_in.iter_mut().skip(first).take(n).for_each(|of| *of = Some(first));
+    }
     for moved in read.moved {
         if !runs.get(moved.clone())?.windows(2).all(|w| w[0] == w[1]) {
             return None;
@@ -2520,6 +2565,7 @@ pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObj
         run.text.clear();
     }
     let mut slots = Vec::with_capacity(s.slots.len());
+    let mut read_in = Vec::with_capacity(s.slots.len());
     // The bytes read so far, and how many fewer the text takes than it did as drawn.
     let (mut bytes, mut fewer) = (0, 0);
     let mut gaps = s.gaps.iter_mut().map(|(at, _)| at).peekable();
@@ -2542,15 +2588,19 @@ pub(crate) fn in_reading_order(t: &TextObject, mut s: Spacing) -> Option<TextObj
         }
         text.push(c);
         slots.push(*slot);
+        read_in.push(*drawn_in.get(i)?);
     }
     for at in gaps {
         *at = at.saturating_sub(fewer);
     }
     s.slots = slots;
-    s.syllables = true;
-    let mut t = t.clone();
-    space_line(&mut t, &s);
-    Some(t)
+    s.syllables = Some(
+        read_in
+            .chunk_by(|a, b| a.is_some() && a == b)
+            .flat_map(|glyph| (0..glyph.len()).map(|i| if i == 0 && glyph[0].is_some() { glyph.len() } else { 0 }))
+            .collect(),
+    );
+    Some(s)
 }
 
 /// What a line's spacing is measured from: where the file put its glyphs. Kept with a line set in
@@ -2562,7 +2612,7 @@ pub(crate) struct Spacing {
     /// leaves out: no glyph drew them, as a part of an ActualText may hold, or it ends before them.
     undrawn: usize,
     /// The line's runs, unspaced.
-    runs: Vec<TextRun>,
+    pub(crate) runs: Vec<TextRun>,
     /// Where the file put each character ([`TextLine::slots`]).
     slots: Vec<Option<Slot>>,
     /// How far along the line, column, or path the file put each glyph. Reordered text has no
@@ -2577,11 +2627,25 @@ pub(crate) struct Spacing {
     /// The spaces read from gaps or drawn between glyphs: byte offset, width (points).
     gaps: Vec<(usize, f64)>,
     /// The characters of some syllables are not in the order the file draws them, and each of those
-    /// syllables has one slot, at its first character ([`in_reading_order`]).
-    syllables: bool,
+    /// syllables has one slot, at its first character ([`in_reading_order`]): how many characters the
+    /// glyph that starts at each character shows, as [`glyph_characters`](Self::glyph_characters).
+    syllables: Option<Vec<usize>>,
     /// From where the file set the type to where it was set over a stand-in for its font
     /// ([`DrawnLine::place`]).
     back: Affine,
+}
+
+impl Spacing {
+    /// How many characters the glyph that starts at each character shows, 0 where no glyph starts.
+    fn glyph_characters(&self) -> Vec<usize> {
+        self.syllables.clone().unwrap_or_else(|| self.slots.iter().map(|slot| slot.map_or(0, |slot| slot.characters)).collect())
+    }
+
+    /// Whether the characters are certain to be in reading order in the order the file draws them.
+    fn in_reading_order(&self) -> bool {
+        let chars: Vec<char> = self.runs.iter().flat_map(|r| r.text.chars()).collect();
+        chars.len() == self.slots.len() && import_syllables::drawn_in_reading_order(&chars, &self.glyph_characters())
+    }
 }
 
 /// How much of the whitespace `t` ends with its length leaves out ([`Spacing::undrawn`]), when its
@@ -2606,14 +2670,14 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     let on_path = !matches!(t.kind, TextKind::Point);
     // Measured as point type: type on a path stops at the path's end, which tracking moves.
     let point = |t: &TextObject| TextObject { kind: TextKind::Point, ..t.clone() };
-    // The slots also follow reordered text, even when its spacing is measured for the whole line.
+    // The glyphs also follow reordered text, even when its spacing is measured for the whole line.
     if t.file_fonts.is_some()
-        && let Some(runs) = drawn_ligatures(&point(t), &s.slots)
+        && let Some(runs) = drawn_ligatures(&point(t), &s.glyph_characters())
     {
         t.runs = runs;
     }
     let place = |along: &Vec<f64>| {
-        if s.syllables { place_syllables(&point(t), s, along) } else { place_each(&point(t), &s.slots, along, s.slant, s.size) }
+        if s.syllables.is_some() { place_syllables(&point(t), s, along) } else { place_each(&point(t), &s.slots, along, s.slant, s.size) }
     };
     if !t.vertical
         && let Some((runs, laid)) = s.along.as_ref().and_then(place)
@@ -2757,25 +2821,12 @@ pub(crate) fn keep_file_fonts(
             keep_file_fonts(children, lines, kept, images);
         }
         let Some(s) = lines.get(&n.id).and_then(|f| f.respace.as_deref()) else { continue };
-        let mut fonts: Vec<FileFont> = vec![];
-        for r in &s.runs {
-            let (family, style) = (&r.style.font_family, &r.style.font_style);
-            if let Some(key) = kept.get(&(family.clone(), style.clone()))
-                && !fonts.iter().any(|f| f.family == *family && f.style == *style)
-            {
-                fonts.push(FileFont { family: family.clone(), style: style.clone(), key: key.clone() });
-            }
-        }
+        let fonts = kept_fonts(s, kept);
         if fonts.is_empty() {
             continue;
         }
         if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
-            let text: String = s.runs.iter().map(|r| r.text.as_str()).collect();
-            t.file_fonts = Some(Box::new(FileFonts::new(fonts, &text)));
-            // A blob reference is not ownership until its actual document resource is bound.
-            vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key));
-            t.xf *= s.back;
-            space_line(t, s);
+            set_in_file_fonts(t, s, fonts, images);
         }
     }
     set_strokes_on_lines(nodes, lines);
@@ -2834,6 +2885,35 @@ fn set_strokes_on_lines(nodes: &mut [Arc<Node>], lines: &HashMap<NodeId, LineFac
             }
         }
     }
+}
+
+/// The fonts of `kept` that the type spaced from `s` is set in, each once.
+fn kept_fonts(s: &Spacing, kept: &HashMap<(String, String), String>) -> Vec<FileFont> {
+    let mut fonts: Vec<FileFont> = vec![];
+    let mut listed = HashSet::new();
+    for r in &s.runs {
+        let (family, style) = (&r.style.font_family, &r.style.font_style);
+        if listed.insert((family, style))
+            && let Some(key) = kept.get(&(family.clone(), style.clone()))
+        {
+            fonts.push(FileFont { family: family.clone(), style: style.clone(), key: key.clone() });
+        }
+    }
+    fonts
+}
+
+/// Set `t` in `fonts`, whose blobs are among `images`, while its text is the file's, and space it as
+/// the file did ([`space_line`]). Returns whether binding was complete.
+fn set_in_file_fonts(t: &mut TextObject, s: &Spacing, fonts: Vec<FileFont>, images: &HashMap<String, vectorcraft_doc::ImageBlob>) -> bool {
+    let text: String = s.runs.iter().map(|r| r.text.as_str()).collect();
+    t.file_fonts = Some(Box::new(FileFonts::new(fonts, &text)));
+    // The spacing's runs may read in another order than those `t` was made with.
+    t.runs.clone_from(&s.runs);
+    // A blob reference is not ownership until its actual document resource is bound.
+    let complete = vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key));
+    t.xf *= s.back;
+    space_line(t, s);
+    complete
 }
 
 /// Where along the line (points) layout `laid` puts each character at a byte offset of `chars`
@@ -3052,13 +3132,13 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
     ok.then_some((probe.runs, check))
 }
 
-/// The runs of `t` (characters in the file's order, one of `slots` each) with the ligatures set as
-/// the file drew them. The characters of each glyph the file drew for several characters list
-/// standard ligatures (`liga`), so letterspacing does not turn them off. Standalone glyphs and
-/// inserted spaces turn ligatures off. Adjacent file ligatures alternate between standard and discretionary
-/// ligatures. Each lookup can match only the characters of its own file glyph.
+/// The runs of `t` with the ligatures set as the file drew them, where the glyph that starts at each
+/// character shows `glyphs` characters ([`Spacing::glyph_characters`]). The characters of each glyph
+/// the file drew for several characters list standard ligatures (`liga`), so letterspacing does not
+/// turn them off. Standalone glyphs and inserted spaces turn ligatures off. Adjacent file ligatures
+/// alternate between standard and discretionary ligatures. Each lookup can match only the characters of its own file glyph.
 /// `None` when nothing changes, or `t` has inline graphics.
-fn drawn_ligatures(t: &TextObject, slots: &[Option<Slot>]) -> Option<Vec<TextRun>> {
+fn drawn_ligatures(t: &TextObject, glyphs: &[usize]) -> Option<Vec<TextRun>> {
     if t.runs.iter().any(|r| r.inline.is_some()) {
         return None;
     }
@@ -3079,23 +3159,23 @@ fn drawn_ligatures(t: &TextObject, slots: &[Option<Slot>]) -> Option<Vec<TextRun
         r.text.chars().map(move |_| file_font)
     });
     let characters: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
-    if characters != slots.len() {
+    if characters != glyphs.len() {
         return None;
     }
     use vectorcraft_text::{FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE};
     let mut features = vec![None; characters];
     let mut ligature_end = 0;
     let mut discretionary = false;
-    for (i, (slot, file_font)) in slots.iter().zip(file_chars).enumerate() {
+    for (i, (&shown, file_font)) in glyphs.iter().zip(file_chars).enumerate() {
         if !file_font {
             ligature_end = 0;
             discretionary = false;
             continue;
         }
-        if let Some(slot) = slot {
-            let ligature = slot.characters > 1;
+        if shown > 0 {
+            let ligature = shown > 1;
             discretionary = ligature && ligature_end != 0 && i == ligature_end && !discretionary;
-            ligature_end = if ligature { i + slot.characters } else { 0 };
+            ligature_end = if ligature { i + shown } else { 0 };
         }
         let feature = if i >= ligature_end {
             FILE_NO_LIGATURE
@@ -3609,9 +3689,29 @@ mod tests {
             size: 12.0,
             length: f64::NAN,
             gaps: vec![],
-            syllables: false,
+            syllables: None,
             back: Affine::IDENTITY,
         }
+    }
+
+    #[test]
+    fn spacing_in_a_file_font_restores_the_files_stroke_origin() {
+        use vectorcraft_doc::{FILE_FONT_MIME, ImageBlob};
+        use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+        let family = "PDF Stroke Origin Test".to_string();
+        let style = "Regular".to_string();
+        let info = FileFontInfo { family: family.clone(), style: style.clone(), ..Default::default() };
+        let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 500.0, 600.0).to_path(0.1), advance: 600.0 };
+        let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap());
+        let fonts = vec![FileFont { family: family.clone(), style: style.clone(), key: "stroke-font".into() }];
+        let mut stroke = TextObject::point(Point::new(20.0, 100.0), "x", CharStyle { font_family: family, font_style: style, ..Default::default() });
+        let original = stroke.xf;
+        let spacing = Spacing { back: Affine::translate((45.0, 12.0)), ..drawn(&stroke) };
+        stroke.xf *= spacing.back.inverse();
+
+        assert!(set_in_file_fonts(&mut stroke, &spacing, fonts, &HashMap::from([("stroke-font".into(), blob)])));
+        assert_eq!(stroke.xf * Point::ORIGIN, original * Point::ORIGIN);
     }
 
     /// Strokes over some characters of a line go where the line draws those once one of the two is in
@@ -3841,8 +3941,10 @@ mod tests {
             }
         }
         assert!(line.stroke_actual(1, at(20.0), 0.5, stroke, false));
-        let strokes = line.split_strokes().lines;
-        let [(_, over)] = strokes.as_slice() else { panic!("{} lines of strokes", strokes.len()) };
+        let strokes = line.split_strokes();
+        assert!(LineStrokes::default().is_empty());
+        assert!(!strokes.is_empty(), "the line has a separate stroke");
+        let [(_, over)] = strokes.lines.as_slice() else { panic!("{} lines of strokes", strokes.lines.len()) };
         let text = |line: &TextLine| line.runs.iter().map(|(.., text)| text.as_str()).collect::<String>();
         assert_eq!((text(&line), text(over)), ("xabcy".to_string(), "abc".to_string()));
         assert_eq!(over.opacity, 0.5);

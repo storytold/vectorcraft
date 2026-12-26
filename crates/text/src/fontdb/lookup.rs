@@ -993,6 +993,12 @@ impl FontDb {
         self.keep_file_font_up_to(blob, super::MAX_FILE_FACES)
     }
 
+    /// Whether `n` more file font faces fit under the live-face cap at the time of the check.
+    pub fn has_room_for_file_fonts(&self, n: usize) -> bool {
+        let live = self.read_file_faces().by_id.values().filter(|face| face.strong_count() != 0).count();
+        n <= super::MAX_FILE_FACES.saturating_sub(live)
+    }
+
     fn keep_file_font_up_to(&self, blob: &vectorcraft_doc::ImageBlob, limit: usize) -> Option<Arc<FontFace>> {
         // Drop this short-lived resource lock before touching registry locks.
         let cached = {
