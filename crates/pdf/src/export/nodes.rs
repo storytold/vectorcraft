@@ -1259,8 +1259,10 @@ impl Exporter<'_> {
         if self.overprint && self.overprints(overprints, paint) {
             self.overprinted = true;
             let outer = std::mem::replace(&mut self.tiles_overprint, true);
+            let outer_cover = std::mem::replace(&mut self.gradients_cover, false);
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
             self.tiles_overprint = outer;
+            self.gradients_cover = outer_cover;
         } else {
             draw(self, s);
         }
@@ -1430,7 +1432,11 @@ impl Exporter<'_> {
         let pushes = self.clip_area(s, clip, (opacity, mode), page);
         self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
+        let (outer_group, outer_cover) = (self.gradients_in_group, self.gradients_cover);
+        self.gradients_in_group |= opacity < 1.0;
+        self.gradients_cover |= self.keeps_inks_below() && self.gradient_covers_tiles(def);
         self.tile_instances(s, def, at, area);
+        (self.gradients_in_group, self.gradients_cover) = (outer_group, outer_cover);
         self.tagging = tagging;
         self.tagging.spell_out();
         for _ in 0..pushes {
@@ -1911,10 +1917,12 @@ impl Exporter<'_> {
             for (shape, slice) in &ws.slices {
                 let b = shape.bounding_box();
                 let outer_overprint = self.tiles_overprint;
-                if fallback && Self::slice_is_transparent(slice) {
+                let process = fallback && !self.slice_prints_spot(slice);
+                let every_ink = process && !translucent && self.keeps_inks_below() && self.slice_prints_every_process_ink(slice);
+                if every_ink || (fallback && Self::slice_is_transparent(slice)) {
                     self.tiles_overprint = false;
                 }
-                let process_knocks_out = !translucent && fallback && !self.slice_prints_spot(slice);
+                let process_knocks_out = !translucent && process;
                 self.gradient_overprint(translucent, process_knocks_out);
                 if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
                     let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
@@ -1935,6 +1943,14 @@ impl Exporter<'_> {
     /// has the mixed color of its ends, which is not linked to their swatches.
     fn slice_prints_spot(&self, slice: &Paint) -> bool {
         matches!(slice, Paint::Gradient(g) if self.prints_spot(&g.gradient))
+    }
+
+    /// Whether the stops of `slice` put down all four process inks between them, which leaves no process
+    /// ink below it to keep.
+    fn slice_prints_every_process_ink(&mut self, slice: &Paint) -> bool {
+        let Paint::Gradient(g) = slice else { return false };
+        let colors = g.gradient.stops.iter().zip(g.gradient.drawn_stops()).filter_map(|(s, draws)| draws.then_some(s.color));
+        self.process_inks(colors) == Some([true; 4])
     }
 
     /// Returns whether every stop in the slice is fully transparent.
@@ -1989,7 +2005,8 @@ impl Exporter<'_> {
                 s.push_blend_mode(blend(blend_mode));
                 pushes += 1;
             }
-            let outer_knockout = ex.brush_gradient_knockout;
+            let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover);
+            ex.gradients_cover |= ex.keeps_inks_below() && ex.gradient_covers_pieces(&art);
             if st.opacity < 1.0 {
                 if ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal {
                     // The individual brush paints blend against the plate below the stroke.
@@ -1997,7 +2014,7 @@ impl Exporter<'_> {
                     s.push_mask(alpha);
                 } else {
                     s.push_opacity(norm(st.opacity));
-                    ex.brush_gradient_knockout = true;
+                    ex.gradients_in_group = true;
                 }
                 pushes += 1;
             }
@@ -2005,7 +2022,7 @@ impl Exporter<'_> {
             for piece in &art {
                 ex.node(s, piece, page, false);
             }
-            ex.brush_gradient_knockout = outer_knockout;
+            (ex.gradients_in_group, ex.gradients_cover) = (outer_group, outer_cover);
             ex.tagging = tagging;
             ex.tagging.spell_out();
             for _ in 0..pushes {

@@ -718,6 +718,106 @@ fn translucent_brush_art_knocks_out_process_gradients_and_meshes() {
     }
 }
 
+/// The pieces of a brush stroke, and tiles written one by one, are drawn in one overprinting form. A
+/// gradient there that covers other art sets every process plate, so that art does not show through.
+#[test]
+fn gradients_over_other_brush_art_or_inline_tiles_knock_out() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let mesh = || {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        Node::new(NodeId(0), NodeKind::Mesh(GradientMesh::for_path(&square, 1, 1, MAGENTA, MeshAppearance::Flat, 0.0).unwrap()))
+    };
+    let gradient = |from, to| square(0.0, 5.0, paint(ramp(from, to)));
+    for (case, top, at, overprint, covers) in [
+        ("a gradient on top", gradient(MAGENTA, NONE), 0.0, false, true),
+        ("a gradient without ink on top", gradient(NONE, NONE), 0.0, false, true),
+        ("a mesh on top", mesh(), 0.0, false, true),
+        ("a gradient beside the other art", gradient(MAGENTA, NONE), 5.0, false, false),
+        ("a gradient that overprints on its own", gradient(MAGENTA, NONE), 0.0, true, false),
+    ] {
+        let mut top = top;
+        top.transform(craft_geom::Affine::translate((at, at)), false);
+        if let Some(fill) = top.appearance.fill_mut() {
+            fill.overprint = overprint;
+        }
+        let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(CYAN))), Arc::new(top)];
+
+        let mut brushed = magenta(ColorMode::Cmyk);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: art.clone(), clip: false });
+        store(&mut brushed, &[Brush { name: "Art".into(), kind: BrushKind::Scatter(Scatter { art: group, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Art".into()), true);
+        add(&mut brushed, Node::path(NodeId(0), shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0)), look));
+
+        // A placement past the PDF number limits, a whole number of tiles away, writes the tiles one by one.
+        let mut tiled = magenta(ColorMode::Cmyk);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        tiled.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", art) });
+        add_overprinting(&mut tiled, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
+
+        for (place, d) in [("brush", brushed), ("tiles", tiled)] {
+            let r = export_with_report(&d, &options()).unwrap();
+            let pdf = text(&r);
+            assert!(pdf.contains("/OP true/op true/OPM 1"), "{case}, {place}: {pdf}");
+            assert!(pdf.contains("/ShadingType"), "{case}, {place}: {pdf}");
+            assert_eq!(pdf.contains("/ColorSpace/DeviceCMYK"), covers, "{case}, {place}: {pdf}");
+            assert_eq!(pdf.contains("[/DeviceN[/Magenta]/DeviceCMYK"), !covers, "{case}, {place}: {pdf}");
+            assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), usize::from(covers), "{case}, {place}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// Where one gradient covers other art, another that overprints on its own still leaves the inks below it.
+#[test]
+fn a_gradient_that_overprints_on_its_own_beside_a_covering_one_keeps_the_inks_below() {
+    let mut own = square(5.0, 5.0, paint(ramp(YELLOW, NONE)));
+    own.appearance.fill_mut().unwrap().overprint = true;
+    let covering = square(0.0, 4.0, paint(ramp(MAGENTA, NONE)));
+    let art = vec![Arc::new(square(0.0, 4.0, Paint::solid(CYAN))), Arc::new(covering), Arc::new(own)];
+    let mut d = magenta(ColorMode::Cmyk);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", art) });
+    add_overprinting(&mut d, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/ColorSpace/DeviceCMYK") && pdf.contains("[/DeviceN[/Yellow]/DeviceCMYK"), "{pdf}");
+    assert!(!pdf.contains("/DeviceN[/Magenta]"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+}
+
+#[test]
+fn a_gradient_in_the_inline_tiles_of_a_translucent_fill_knocks_out() {
+    let mut d = magenta(ColorMode::Cmyk);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(square(0.0, 5.0, paint(ramp(CYAN, TINT))))]) });
+    let mut n = square(20.0, 60.0, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
+    let fill = n.appearance.fill_mut().unwrap();
+    (fill.overprint, fill.opacity) = (true, 0.5);
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/ShadingType 2") && !pdf.contains("/DeviceN"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+}
+
+/// A slice in all four process inks has none below it to keep.
+#[test]
+fn slices_of_every_process_ink_do_not_warn_in_pdf_a() {
+    let dark = Color::cmyk(0.9, 0.9, 0.9, 0.9);
+    for (from, to, warnings) in [(dark, dark, 0), (CYAN, TINT, 1)] {
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(ramp(from, to)), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+        let mut d = magenta(ColorMode::Cmyk);
+        add(&mut d, n);
+        let r = export_with_report(&d, &pdf_a()).unwrap();
+        assert!(text(&r).contains("/ShadingType"));
+        assert_eq!(count(&r, PDFA_KNOCKS_OUT), warnings, "{:?}", r.warnings);
+    }
+}
+
 /// Two gradients that can't be written in the inks they put down warn once between them.
 #[test]
 fn overprinting_gradients_that_knock_out_warn_once() {

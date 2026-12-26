@@ -17,7 +17,8 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
     "some overprinting gradients knock out the process inks below them: ones with colors that are written in RGB or Lab, ",
     "ones in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
     "ones in a fill or stroke below 100% opacity that are drawn as images or slices ",
-    "or in a clipped area, ones in the art of a brush stroke below 100% opacity, ",
+    "or in a clipped area, ones in the art of a brush stroke or in pattern tiles too large for PDF, where the stroke or fill is ",
+    "below 100% opacity or a gradient in it covers other art of it, ",
     "ones with spot colors that are exported as images or without the spot inks, ",
     "and ones with spot colors along a stroke, in the parts that are written without the spot ink"
 );
@@ -399,6 +400,12 @@ impl Exporter<'_> {
         self.overprint && self.tiles_overprint && !self.overprint_blends && !self.plain_rgb
     }
 
+    /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
+    /// art is in the group of an opacity, or one of its gradients covers earlier art.
+    fn art_knocks_out(&self) -> bool {
+        self.gradients_in_group || self.gradients_cover
+    }
+
     /// Whether `colors`, as the page writes them ([`Self::page_color`]), put nothing down in one of
     /// the process inks or more; `None` when one of them is written in RGB or Lab.
     fn leaves_an_ink_out(&mut self, colors: impl IntoIterator<Item = Color>) -> Option<bool> {
@@ -410,7 +417,7 @@ impl Exporter<'_> {
         &mut self,
         g: &'g vectorcraft_color::GradientPaint,
     ) -> Option<([bool; 4], Cow<'g, vectorcraft_color::GradientPaint>)> {
-        if !self.keeps_inks_below() || self.out.standard == Standard::PdfA2b || self.brush_gradient_knockout || !g.gradient.method.is_classic() {
+        if !self.keeps_inks_below() || self.out.standard == Standard::PdfA2b || self.art_knocks_out() || !g.gradient.method.is_classic() {
             return None;
         }
         let ramp = g.gradient.unrolled();
@@ -449,12 +456,12 @@ impl Exporter<'_> {
     }
 
     /// Whether an image drawn now leaves the inks below it where it puts none down
-    /// ([`process_image`]): not in PDF/A, in the art of a translucent brush stroke, or when CMYK
-    /// images are converted to RGB.
+    /// ([`process_image`]): not in PDF/A, in art that covers other art or is in the group of an
+    /// opacity ([`Self::art_knocks_out`]), or when CMYK images are converted to RGB.
     fn image_keeps_inks_below(&self) -> bool {
         self.keeps_inks_below()
             && self.out.standard != Standard::PdfA2b
-            && !self.brush_gradient_knockout
+            && !self.art_knocks_out()
             && !(self.convert && self.out.cmyk_pixels().is_some_and(|pixels| !pixels.keeps_inks()))
     }
 
@@ -550,9 +557,9 @@ impl Exporter<'_> {
     /// nothing. `None` for a gradient that knocks out, and, with a warning, for one that can't be
     /// written so: one with colors that are written in RGB or Lab, one in grays alone in an RGB
     /// document, where black ink would show lighter than the grays, one whose colors between two
-    /// stops are not mixes of their inks, one drawn as one color, one in the art of a translucent
-    /// brush stroke, and any in PDF/A, where the PDF writer refuses the calculator function every
-    /// DeviceN space has.
+    /// stops are not mixes of their inks, one drawn as one color, one in art that covers other art or
+    /// is in the group of an opacity ([`Self::art_knocks_out`]), and any in PDF/A, where the PDF writer
+    /// refuses the calculator function every DeviceN space has.
     fn overprinting_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
         if !self.keeps_inks_below() || g.stops.is_empty() || self.prints_spot(g) {
             return None;
@@ -572,7 +579,7 @@ impl Exporter<'_> {
             self.warn_gradient_knocks_out();
             return None;
         }
-        if self.out.standard == Standard::PdfA2b || self.brush_gradient_knockout {
+        if self.out.standard == Standard::PdfA2b || self.art_knocks_out() {
             let colors = g.stops.iter().zip(g.drawn_stops()).filter_map(|(s, draws)| draws.then_some(s.color));
             if self.leaves_an_ink_out(colors) != Some(false) {
                 self.warn_gradient_knocks_out();

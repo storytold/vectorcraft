@@ -189,10 +189,13 @@ pub(crate) struct Exporter<'a> {
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
     /// draws its objects in a knockout group, or in an isolated transparency group.
     inkless_covers: bool,
-    /// Whether what is drawn is the art of a brush stroke in the group of the stroke's opacity: the
-    /// group knocks out what is below it, so gradients and meshes there warn and are not written in
-    /// their inks alone.
-    brush_gradient_knockout: bool,
+    /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
+    /// what is below it, so gradients and meshes there warn and are not written in their inks alone.
+    gradients_in_group: bool,
+    /// Whether a gradient or mesh of the brush art or pattern tiles being drawn covers earlier art of
+    /// them ([`Self::gradient_covers_pieces`], [`Self::gradient_covers_tiles`]): those that do not
+    /// overprint on their own warn and are not written in their inks alone.
+    gradients_cover: bool,
     /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices uses: a slice
     /// that lacks one of them knocks it out, as the gradient does where the ink is 0%.
     slice_inks: [bool; 4],
