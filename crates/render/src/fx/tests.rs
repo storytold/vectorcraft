@@ -2882,6 +2882,7 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
         ("nested hidden", false, 1.0, false, Knockout::Off, false),
         ("nested transparent", true, 0.0, false, Knockout::Off, false),
         ("nested knockout", true, 0.0, false, Knockout::Off, true),
+        ("nested knockout by opacity", true, 0.0, false, Knockout::Off, false),
         ("nested group paint", true, 0.0, false, Knockout::Off, true),
         ("unpainted", true, 1.0, false, Knockout::Off, false),
         ("nested unpainted", true, 1.0, false, Knockout::Off, false),
@@ -2899,9 +2900,10 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
         if case.contains("unpainted") {
             art.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
         }
+        art.knockout_shape = case.ends_with("knockout by opacity");
         if case.starts_with("nested") {
             art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
-            if case == "nested knockout" {
+            if case.starts_with("nested knockout") {
                 art.knockout = Knockout::On;
             } else if case == "nested group paint" {
                 art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
