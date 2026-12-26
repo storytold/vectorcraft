@@ -23,6 +23,7 @@ use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, REVOLVE, ROTATION_PRESETS};
+use vectorcraft_three_d::DEFAULT_LIGHT;
 
 use super::form::json_of;
 use super::three_d::Data;
@@ -898,6 +899,30 @@ fn editor_light(fields: &DialogFields) -> DialogFields {
     selected
 }
 
+/// The default Rotation as the Rotation row holds it: the row rounds to a tenth of a degree, and the default has more digits.
+fn default_rotation_in_row() -> f64 {
+    super::revolve_lights::round(DEFAULT_LIGHT.0)
+}
+
+/// Gives the Rotation row of `selected` the default Rotation in the row's own tenths, so its reset mark is clear.
+/// Returns the Rotation from before, for [`rotation_from_row`]; none while it is mixed.
+fn rotation_to_row(selected: &mut DialogFields) -> Option<f64> {
+    let stored = selected.number("lightRotation");
+    if stored == Some(DEFAULT_LIGHT.0) {
+        selected.set("lightRotation", default_rotation_in_row());
+    }
+    stored
+}
+
+/// Stores the exact default Rotation when the row shows it: after a reset, and when the row left the default as it was.
+/// `stored` is what [`rotation_to_row`] returned; the row's rounded default stored in a file stays until an edit.
+fn rotation_from_row(selected: &mut DialogFields, stored: Option<f64>) {
+    let shown = Some(default_rotation_in_row());
+    if stored != shown && selected.number("lightRotation") == shown {
+        selected.set("lightRotation", DEFAULT_LIGHT.0);
+    }
+}
+
 /// The rows of one light's settings. The classic effects' lights have no color.
 fn light_rows(classic: bool) -> Vec<Param> {
     let settings = [
@@ -910,11 +935,11 @@ fn light_rows(classic: bool) -> Vec<Param> {
         .decimals(1)
         .unit(UnitKind::Percent)
         .resettable(),
-        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, 0.0, SliderScale::Linear))
+        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, default_rotation_in_row(), SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
-        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, 90.0, SliderScale::Linear))
+        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, DEFAULT_LIGHT.1, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
@@ -943,6 +968,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 Stack::new().show(ui, |ui, _| light_list(ui, fields, cx, place, classic));
                 let mut selected = editor_light(fields);
                 let before = light_record(&selected);
+                let rotation = rotation_to_row(&mut selected);
                 let pick = LIGHT_PICKS.get(light_index(fields, explicit_lights(fields).map_or(1, |list| list.len())));
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
@@ -968,6 +994,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 if let (Some(request), Some(key)) = (out.pick_color, pick) {
                     cx.pick_color(key, request.color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)));
                 }
+                rotation_from_row(&mut selected, rotation);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);
                 }

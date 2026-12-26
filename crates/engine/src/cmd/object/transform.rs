@@ -29,51 +29,63 @@ pub(crate) fn check_origin(p: &Value, cmd: &str) -> Result<()> {
 /// The point a transform of `ids` acts about: the `origin` param, else the center of the direct-selected
 /// anchors that transform alone, else the center of the bounding box.
 fn origin_of(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Point> {
-    pivot_origin(s, p, ids, false)
+    pivot_origin(s, p, ids, Pivot::Unnamed)
 }
 
-/// Whether `object.scale` and `object.reflect` act by default about the center of the objects' box
-/// square to the page and not of the turned bounding box, from their `pivot`: `"page"` or `"box"`,
-/// and without it the one their `basis` names (`page`). With no `origin` the journal notes
-/// `pivot: "page"`. A saved step without `pivot` (recorded before it) acts about the center of the
-/// bounding box, as it did when it was recorded.
-fn page_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<bool> {
+/// The center a transform without `origin` acts about ([`pivot_origin`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pivot {
+    /// The center of the objects' box square to the page, which their X, Y, W and H measure. A flip
+    /// along the page's horizontal or vertical axis leaves that box where it is, unless ruler guides
+    /// selected with the objects count toward the center ([`objects_center`]).
+    Page,
+    /// The center of the bounding box, turned with rotated objects.
+    Box,
+    /// The center of the bounding box for Rotate, Shear and a saved step that has no `pivot`. Unlike
+    /// [`Pivot::Box`], it is that of the direct-selected anchors also with Transform Objects off.
+    Unnamed,
+}
+
+/// The [`Pivot`] of `object.scale` and `object.reflect`, from their `pivot`: `"page"` or `"box"`, and
+/// without it the one their `basis` names (`page`). With no `origin` the journal notes it. A saved
+/// step without `pivot` (recorded before it) acts about the center it did when it was recorded.
+fn named_pivot(s: &mut Session, p: &Value, cmd: &str, page: bool) -> Result<Pivot> {
     let page = match choice(p, cmd, "pivot", &["page", "box"])? {
         Some(pivot) => pivot == "page",
-        None => page && !s.replaying(),
+        None if s.replaying() => return Ok(Pivot::Unnamed),
+        None => page,
     };
-    if page && point_param(p, "origin").is_none() {
-        s.note_journal("pivot", json!("page"));
+    if point_param(p, "origin").is_none() {
+        s.note_journal("pivot", json!(if page { "page" } else { "box" }));
     }
-    Ok(page)
+    Ok(if page { Pivot::Page } else { Pivot::Box })
 }
 
-/// [`origin_of`] for a command with a [`page_pivot`]: with `page`, the center of the objects' box
-/// square to the page, which their X, Y, W and H measure. A flip along the page's horizontal or
-/// vertical axis leaves that box where it is.
-fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], page: bool) -> Result<Point> {
+/// [`origin_of`] with the center that `pivot` names.
+fn pivot_origin(s: &Session, p: &Value, ids: &[NodeId], pivot: Pivot) -> Result<Point> {
     if let Some(o) = point_param(p, "origin") {
         return Ok(o);
     }
-    // Direct-selected anchors transform alone (see [`apply_transform`]), about their own centre.
+    // Direct-selected anchors transform alone (see [`apply_transform`]), about their own centre. With
+    // a copy or with Transform Objects off, the whole objects or their pattern tiles transform.
     let st = s.doc()?;
-    let copy = bool_or(p, "copy", false);
+    let alone = !bool_or(p, "copy", false) && (transforms_objects(p) || pivot == Pivot::Unnamed);
     let drawn_anchors = is_drawn(p) && !st.selection.anchors.is_empty() && p.get("ids").is_none_or(Value::is_null);
-    if !copy
+    if alone
         && drawn_anchors
         && let Some(bounds) = s.selection_page_bounds()
     {
         return Ok(bounds.center());
     }
     let shown = measured_doc(st, p, ids);
-    if !copy
+    if alone
         && !drawn_anchors
         && !st.selection.anchors.is_empty()
         && let Some(b) = effects::preview::anchor_bounds_with(&st.selection, &shown, s.bounds_measure())
     {
         return Ok(b.center());
     }
-    objects_center(s, st, p, ids, &shown, page)
+    objects_center(s, st, p, ids, &shown, pivot == Pivot::Page)
 }
 
 /// [`origin_of`] for a command that transforms the objects `ids` whole, whatever anchors are
@@ -1150,7 +1162,7 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.scale")?;
     check_origin(p, "object.scale")?;
     let page = page_basis(p, "object.scale")?;
-    let pivot = page_pivot(s, p, "object.scale", page)?;
+    let pivot = named_pivot(s, p, "object.scale", page)?;
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
     let sx = f64_req(p, "sx", "object.scale")?;
@@ -1194,7 +1206,7 @@ pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.reflect")?;
     check_origin(p, "object.reflect")?;
     let page = page_basis(p, "object.reflect")?;
-    let pivot = page_pivot(s, p, "object.reflect", page)?;
+    let pivot = named_pivot(s, p, "object.reflect", page)?;
     let ids = selected_roots_to_transform(s)?;
     let o = pivot_origin(s, p, &ids, pivot)?;
     // A named axis is one of the `basis` frame's (see [`basis_frame`]); an angle is a line on the page.

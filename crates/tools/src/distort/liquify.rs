@@ -337,6 +337,7 @@ impl Dabber {
             return;
         }
         let mut s = self.spacing - self.carry;
+        #[allow(clippy::while_float, reason = "each pass adds a dab, up to `MAX_DABS` of them")]
         while s <= len {
             if self.dabs.len() >= MAX_DABS {
                 return;

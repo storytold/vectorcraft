@@ -2474,9 +2474,36 @@ fn a_saved_scale_or_flip_without_a_pivot_replays_about_the_center_of_the_box() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     sel(&mut s, &[a]);
-    for (id, p) in [("object.scale", json!({"sx": 50, "pivot": "middle"})), ("object.reflect", json!({"axis": 90, "pivot": 1}))] {
+    for (id, p) in [
+        ("object.scale", json!({"sx": 50, "pivot": "middle"})),
+        ("object.reflect", json!({"axis": 90, "pivot": 1})),
+        ("object.scale", json!({"sx": 50, "origin": [0, 0], "pivot": "middle"})),
+    ] {
         assert!(s.execute(id, &p).is_err(), "{id} {p}");
     }
+    // An origin takes the place of either center, and the journal adds no pivot to a step with one.
+    s.execute("object.scale", &json!({"sx": 200, "origin": [0, 0], "pivot": "box"})).unwrap();
+    assert!(near_rect(s.doc().unwrap().doc.bounds_of(&[a], false).unwrap(), Rect::new(0.0, 0.0, 20.0, 20.0)));
+    s.execute("object.scale", &json!({"sx": 50, "origin": [0, 0]})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{:?}", s.journal.last());
+}
+
+/// A ruler guide selected with a turned object counts toward the center of a flip, together with the
+/// object's bounds square to the page: about it, the object ends where the guide was.
+#[test]
+fn a_page_flip_with_a_guide_selected_acts_about_the_center_of_both() {
+    let mut s = session();
+    let a = id_of(&s.execute("path.create", &json!({"d": "M200 200 L300 200 L200 250 Z"})).unwrap());
+    sel(&mut s, &[a]);
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    let page = |s: &Session| s.doc().unwrap().doc.bounds_of(&[a], false).unwrap();
+    let before = page(&s);
+    s.execute("object.reflect", &json!({"axis": "vertical"})).unwrap();
+    let want = Rect::new(100.0, before.y0, 100.0 + before.width(), before.y1);
+    assert!(near_rect(page(&s), want), "{before:?} became {:?}, not {want:?}", page(&s));
 }
 
 /// Once Reset Bounding Box squares the box, and for objects standing at different angles, Scale with
@@ -2542,6 +2569,65 @@ fn pattern_only_transforms_of_selected_anchors_follow_the_turned_box() {
                 assert!(same_matrix(tiles(&s), want * was), "{cmd}: the tiles {:?}", tiles(&s));
             }
         }
+    }
+}
+
+/// With an anchor selected and Transform Objects off, Scale and Reflect move the whole object's pattern
+/// tiles about the center that `pivot` names, or `basis` without it, and the journal entry names that
+/// center. A saved step without `pivot` replays about the selected anchor, as it did when it was recorded.
+#[test]
+fn pattern_only_transforms_of_selected_anchors_act_about_the_named_center() {
+    // A turned triangle, whose page bounds and turned box have different centers, with one of its
+    // anchors selected; the two centers and the anchor.
+    let turned = || {
+        let mut s = session();
+        let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Tile", "edit": false})).unwrap();
+        let a = id_of(&s.execute("path.create", &json!({"d": "M0 0 L100 0 L0 50 Z"})).unwrap());
+        sel(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Tile"})).unwrap();
+        let page = s.doc().unwrap().doc.bounds_of(&[a], false).unwrap().center();
+        let boxed = selection_box(&s).center();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+        let anchor = anchors(&s, a)[0];
+        (s, a, page, boxed, anchor)
+    };
+    // How far the last transform moves `q`: 0 for the center it acts about.
+    let moves = |s: &Session, q: Point| match s.doc().unwrap().last_transform.clone() {
+        Some(LastTransform::Matrix(m, _)) => (m * q).distance(q),
+        other => panic!("no matrix to repeat: {other:?}"),
+    };
+    for (cmd, p) in [
+        ("object.scale", json!({"sx": 200, "sy": 50, "objects": false, "patterns": true})),
+        ("object.reflect", json!({"axis": "vertical", "objects": false, "patterns": true})),
+    ] {
+        for (named, want) in [
+            (json!({"pivot": "page"}), "page"),
+            (json!({"pivot": "box"}), "box"),
+            (json!({}), "page"),
+            (json!({"basis": "box"}), "box"),
+            (json!({"pivot": "page", "drawn": true}), "page"),
+        ] {
+            let mut p = p.clone();
+            p.as_object_mut().unwrap().extend(named.as_object().unwrap().clone());
+            let (mut s, a, page, boxed, anchor) = turned();
+            let before = anchors(&s, a);
+            s.execute(cmd, &p).unwrap();
+            assert_eq!(anchors(&s, a), before, "{cmd} {named}: the art stays");
+            let (center, other) = if want == "page" { (page, boxed) } else { (boxed, page) };
+            assert!(moves(&s, center) < 1e-6, "{cmd} {named}: the {want} center moves by {}", moves(&s, center));
+            assert!(moves(&s, other) > 1.0 && moves(&s, anchor) > 1.0, "{cmd} {named}: about another center");
+            let noted = s.journal.last().unwrap().1.clone();
+            assert_eq!(noted["pivot"], want, "{cmd} {named}");
+            let (mut s, ..) = turned();
+            s.replay(cmd, &noted).unwrap();
+            assert!(moves(&s, center) < 1e-6, "{cmd} {named}: replayed about another center");
+        }
+        let (mut s, _, page, _, anchor) = turned();
+        s.replay(cmd, &p).unwrap();
+        assert!(moves(&s, anchor) < 1e-6 && moves(&s, page) > 1.0, "{cmd}: a saved step acts about the anchor");
+        assert!(s.journal.last().unwrap().1.get("pivot").is_none(), "{cmd}: {:?}", s.journal.last());
     }
 }
 
