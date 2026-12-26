@@ -348,6 +348,36 @@ fn a_reused_banded_raster_charges_its_repeated_bands_again() {
     assert!(warm.pixels == cold.pixels);
 }
 
+/// A shadow with Darkness draws an image of its own of the Rasterize image before it. The bands of both
+/// images count toward the frame's extra symbol allowance, and the symbols in them are charged once.
+#[test]
+fn the_bands_of_a_darkened_image_of_a_symbol_instance_are_counted() {
+    use crate::fx::raster::RASTERIZE_BUDGET;
+
+    let darkened = ("stylize.dropShadow", json!({"shade": "darkness", "darkness": 25, "x": 2, "y": 2, "blur": 2, "opacity": 75}));
+    // The image of about 40 by 40 pixels takes several bands.
+    let budget = RASTERIZE_BUDGET.replace(800.0);
+    let opts = RenderOptions { rasterize_bands: true, ..plain() };
+    let work = [shadow(), darkened].map(|last| {
+        let mut d = doc();
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(inner)]));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art });
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::translate((10.0, 10.0)) });
+        n.appearance.effects = [rasterize(), last].into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        let layer = Some(d.layers[0].id);
+        d.insert(layer, 0, n).unwrap();
+        let mut r = Renderer::new();
+        draw(&mut r, &d, 1_000, &opts);
+        (r.symbol_nodes - (MAX_SYMBOL_NODES - 1_000), r.band_extra_symbol_nodes)
+    });
+    RASTERIZE_BUDGET.set(budget);
+    let [(one_charge, one_image), (two_charge, two_images)] = work;
+    assert_eq!((one_charge, two_charge), (3, 3), "a group, the instance in it and the square it shows");
+    assert!(one_image > 0, "the image draws its nested instance in several bands");
+    assert!(two_images > one_image, "the darkened image counts its bands too: {two_images} after {one_image}");
+}
+
 /// A frame that moves a kept raster with its object charges its symbols once: the drawing that
 /// compares the content with the kept one leaves the allowance as it was.
 #[test]

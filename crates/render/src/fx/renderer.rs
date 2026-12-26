@@ -51,6 +51,17 @@ struct GroupImages {
     group: bool,
 }
 
+/// The draws of a symbol instance and of the shadows and glows around it, which charge the symbols
+/// nested in it to the frame once ([`Renderer::draw_symbol_repeat`]).
+struct SymbolRepeats {
+    /// [`Renderer::symbol_nodes`] before the first of them.
+    start: u64,
+    /// The most that one of them charged.
+    most: u64,
+    /// Whether all of them are in one band of a Rasterize image.
+    in_band: bool,
+}
+
 /// What [`Renderer::draw_fx_group`] draws.
 #[derive(Clone, Copy)]
 enum FxDraw {
@@ -1326,17 +1337,18 @@ impl Renderer {
                     kept: image.as_deref().filter(|_| rasterizes),
                     split: None,
                 };
-                let once = shows_symbol && self.charges_repeats_once(&rfx);
-                let mut start = None;
+                let mut repeats = shows_symbol.then(|| self.symbol_repeats(&rfx)).flatten();
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
-                    if once {
-                        r.charge_symbols_once(&mut start, |r| r.draw_fx_art(c, fr, a, art));
-                    } else {
-                        r.draw_fx_art(c, fr, a, art);
+                    match &mut repeats {
+                        Some(repeats) => r.draw_symbol_repeat(repeats, |r| r.draw_fx_art(c, fr, a, art)),
+                        None => r.draw_fx_art(c, fr, a, art),
                     }
                     r.fx_placed = None;
                 });
+                if let Some(repeats) = repeats {
+                    self.symbol_nodes = self.symbol_nodes.min(repeats.start.saturating_add(repeats.most));
+                }
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_fx_art(ctx, f, a, art),
@@ -1364,26 +1376,31 @@ impl Renderer {
         room
     }
 
-    /// Whether the draws of a symbol instance that the shadows and glows in `rfx` add charge the
-    /// symbols nested in it once ([`Self::charge_symbols_once`]). Not for an instance in the art of
-    /// another one that does: each level of nested symbols would double the draws that are not charged.
-    fn charges_repeats_once(&self, rfx: &[RasterFx]) -> bool {
+    /// The draws of a symbol instance that the shadows and glows in `rfx` repeat, when the symbols
+    /// nested in it are charged once for all of them ([`Self::draw_symbol_repeat`]). `None` when they
+    /// repeat none, and for an instance in the art of another one that charges its repeats once: each
+    /// level of nested symbols would double the draws that are not charged.
+    fn symbol_repeats(&self, rfx: &[RasterFx]) -> Option<SymbolRepeats> {
         // The art of an instance whose image is placed can be drawn in stages, all in the same symbols.
         let outermost = self.symbols_once.is_none_or(|open| open == self.open_symbols.len());
-        outermost && rfx.iter().any(|fx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. }))
+        let repeats = outermost && rfx.iter().any(|fx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. }));
+        repeats.then(|| SymbolRepeats { start: self.symbol_nodes, most: 0, in_band: self.rasterize_band.is_some() })
     }
 
-    /// Run `draw`, one of several draws of the same art, from the symbol total that the first of them
-    /// started from, kept in `start`: they find the same room, and the frame is charged for the draw
-    /// that takes the most. Each draw is within the limit by itself. Draws culled to different areas,
-    /// as the one an offset shadow is cast by, can each hold a nested symbol that the others leave out.
-    fn charge_symbols_once(&mut self, start: &mut Option<u64>, draw: impl FnOnce(&mut Self)) {
-        let now = self.symbol_nodes;
-        self.symbol_nodes = *start.get_or_insert(now);
+    /// Run `draw`, one of `repeats`, from the symbol total before the first of them: they all find the
+    /// same room, and the frame is charged for the one that takes the most. Each draw is within the
+    /// limit by itself. Draws culled to different areas, as the one an offset shadow is cast by, can
+    /// each hold a nested symbol that the others leave out.
+    fn draw_symbol_repeat(&mut self, repeats: &mut SymbolRepeats, draw: impl FnOnce(&mut Self)) {
+        let now = std::mem::replace(&mut self.symbol_nodes, repeats.start);
         let outer = self.symbols_once.replace(self.open_symbols.len());
         draw(self);
         self.symbols_once = outer;
-        self.symbol_nodes = self.symbol_nodes.max(now);
+        let drawn = self.symbol_nodes.saturating_sub(repeats.start);
+        repeats.most = repeats.most.max(drawn);
+        // The bands of an image are limited by what each of them draws ([`Self::rasterize_bands`]).
+        let bands = self.rasterize_band.is_some() && !repeats.in_band;
+        self.symbol_nodes = if bands { now.saturating_add(drawn) } else { now.max(self.symbol_nodes) };
     }
 
     /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
