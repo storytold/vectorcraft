@@ -392,6 +392,7 @@ pub fn is_geometry(id: &str) -> bool {
         && !is_pathfinder(id)
         && !is_adjustment(id)
         && id != CROP_MARKS
+        && id != crate::VECTOR_BEVEL
         && id != crate::addons::halftone::HALFTONE
         && !is_three_d(id)
         && (catalog_index().contains_key(id)

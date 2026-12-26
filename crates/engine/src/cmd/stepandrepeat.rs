@@ -252,6 +252,7 @@ fn check_bridge_parent(parent: &Node) -> Result<()> {
 fn reshapes_cut_members(node: &Node) -> bool {
     effects::has_pathfinder(node)
         || effects::addons::halftone::has_halftone(node)
+        || effects::has_vector_bevel(node)
         || node.appearance.effects.iter().any(|effect| effect.visible && (effects::is_geometry(&effect.id) || effects::is_three_d(&effect.id)))
         || node.appearance.items.iter().any(|item| item.opacity() > 0.0 && effects::paints(item) && effects::has_geometry(item.effects()))
 }

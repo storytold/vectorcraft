@@ -2582,7 +2582,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         #[cfg(test)]
         STAGES_MADE.set(STAGES_MADE.get() + 1);
         let stage = staged(n, &at);
-        if self.projects(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
+        if self.projects(&stage) || has_crop_marks(&stage) || crate::has_vector_bevel(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
             return None;
         }
         let stage = Arc::new(stage);
