@@ -18072,7 +18072,8 @@ fn a_blend_in_a_symbol_at_its_own_size_stays_live_on_a_larger_page() {
 
 /// Drawn steps with a pattern, which a symbol's art can't have, aren't kept for a blend in a symbol
 /// (here it is in the first step's opacity mask): the symbol isn't kept where the blend becomes them at
-/// the scale the file declares, and at a scale it doesn't declare the blend is the steps it makes itself.
+/// the scale the file declares, before the symbol or after it, and at a scale it doesn't declare the blend is
+/// the steps it makes itself.
 #[test]
 fn the_steps_a_blend_in_a_symbol_becomes_hold_no_pattern() {
     let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
@@ -18080,13 +18081,19 @@ fn the_steps_a_blend_in_a_symbol_becomes_hold_no_pattern() {
     let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
     assert_eq!(near.matches(&red).count(), 1, "the first step");
     let dotted = format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(-2.0, -2.0, 2.0, 2.0));
-    for (what, shown, declared, kept, drawn) in
-        [("a pattern", &dotted, 10, 0, false), ("a pattern", &dotted, 1, 1, false), ("a color", &dot(), 10, 1, true), ("a color", &dot(), 1, 1, true)]
-    {
+    for (what, shown, declared, late, kept, drawn) in [
+        ("a pattern", &dotted, 10, false, 0, false),
+        ("a pattern, then the scale", &dotted, 10, true, 0, false),
+        ("a pattern", &dotted, 1, false, 1, false),
+        ("a color", &dot(), 10, false, 1, true),
+        ("a color, then the scale", &dot(), 10, true, 1, true),
+        ("a color", &dot(), 1, false, 1, true),
+    ] {
         let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", commented(shown));
         let defs = symbols(&symbol("Blend", &near.replacen(&red, &format!("{red}{mask}"), 1), 5));
-        let header = format!("%AI24_LargeCanvasScale: {declared}\n%%EndComments");
-        let data = stream(&format!("{DOTS}{defs}{}", layer(&dot()))).replacen("%%EndComments", &header, 1);
+        let scale = format!("%AI24_LargeCanvasScale: {declared}\n");
+        let (first, then) = if late { ("", scale.as_str()) } else { (scale.as_str(), "") };
+        let data = stream(&format!("{DOTS}{defs}{then}{}", layer(&dot()))).replacen("%%EndComments", &format!("{first}%%EndComments"), 1);
         let mut s = super::read(data.as_bytes(), false).unwrap_or_else(|e| panic!("{what}, {declared}: {e}"));
         assert_eq!(s.doc.symbols.len(), kept, "{what}, {declared}: {:?}", s.warnings);
         if kept == 0 {

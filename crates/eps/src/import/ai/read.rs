@@ -1000,6 +1000,9 @@ struct Reader<'a> {
     typed_blends: Vec<super::blend::TypedBlend>,
     /// [`Structure::drawn_steps`].
     drawn_steps: super::blend::DrawnSteps,
+    /// Those of the blends in symbols that a symbol's art can't have ([`Reader::define_symbol`]), until the
+    /// symbols are checked: the scale the file declares may still come.
+    barred_steps: super::blend::DrawnSteps,
     /// The objects copied for the steps the blends of the symbols make themselves
     /// ([`super::blend::StepRoom::copies`]).
     step_copies: Vec<(NodeId, NodeId)>,
@@ -1503,6 +1506,7 @@ impl<'a> Reader<'a> {
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
+            barred_steps: Default::default(),
             step_copies: vec![],
             symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
