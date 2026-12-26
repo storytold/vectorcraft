@@ -961,11 +961,12 @@ fn surface_meshes(
     let (paint, opacity, blend) = paint_of(item);
     let meshes = surface_meshes_of(path, shape.rule, b, fx, options, (&paint, opacity, member), art)?;
     let shown = surface.is_none() && !bare;
+    let traced = if shown { crate::MeshPaint::outline_art(item, shape) } else { None };
     Ok(meshes
         .into_iter()
         .map(|m| {
             let art = || vectorcraft_three_d::revolve_mesh_art(&m.mesh, b, options);
-            let paint = if shown { crate::MeshPaint::of(item, path.bounds(), shape.in_one_color(), opacity * member, art) } else { None };
+            let paint = if shown { crate::MeshPaint::of(item, shape, traced.as_ref(), opacity * member, art) } else { None };
             let averaged = shown && paint.is_none() && crate::solids::is_picture(item.paint());
             crate::SolidMesh { paint, averaged, material, surface: surface.clone(), projection, blend, ..m }
         })
