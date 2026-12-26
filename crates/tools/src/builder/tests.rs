@@ -1537,6 +1537,56 @@ fn shape_builder_refusal_goes_with_what_the_pointer_is_over() {
     assert!(matches!(acts.last(), Some(Action::Exec(id, _)) if id == "shapeBuilder.merge"), "{acts:?}");
 }
 
+/// Under a pointer that does not move, the refusal, the region's highlight and the stroke's go when
+/// a command changes the selection or the document, and the next move hovers what is there. A held
+/// press keeps its refusal over an edit that leaves the selected paths as they were, as its release
+/// is refused then too.
+#[test]
+fn shape_builder_hover_goes_when_the_selection_or_the_document_changes() {
+    let (d, a, b) = two_rects();
+    let (mut s, none) = (Selection::default(), Selection::default());
+    s.set([a, b]);
+    let mut one = Selection::default();
+    one.set([a]);
+    let p = paint();
+    let shown = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let later = [
+        ("nothing selected", ToolContext { revision: (1, 1), ..cx(&d, &none, &p) }),
+        ("one path selected", ToolContext { revision: (1, 1), ..cx(&d, &one, &p) }),
+        ("an edit", ToolContext { revision: (1, 2), ..cx(&d, &s, &p) }),
+    ];
+    let (region, stroke) = (Point::new(75.0, 50.0), Point::new(-1.0, 50.0));
+    for limited in [false, true] {
+        for (at, over) in [(region, Cursor::ShapeBuilder), (stroke, Cursor::Scissors)] {
+            for (what, now) in &later {
+                let case = format!("{what}, pointer at {at:?}, limited: {limited}");
+                let mut t = ShapeBuilderTool::default();
+                t.set_option("clickStrokeSplitsPath", &json!(true));
+                t.pointer(&shown, &ev(PointerKind::Move, at.x, at.y));
+                if limited {
+                    limit_gaps(&mut t);
+                }
+                assert!(!t.overlays(&shown).is_empty(), "{case}");
+                assert_eq!(t.cursor(&shown, at, Mods::default()), if limited { Cursor::NotAllowed } else { over }, "{case}");
+                assert_eq!(t.overlays(now), vec![], "{case}");
+                assert_eq!(t.cursor(now, at, Mods::default()), Cursor::ShapeBuilder, "{case}");
+                t.pointer(now, &ev(PointerKind::Move, at.x, at.y));
+                assert_eq!(t.overlays(now).is_empty(), now.selection.is_empty(), "{case}, after a move");
+            }
+        }
+    }
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&shown, &ev(PointerKind::Move, region.x, region.y));
+    limit_gaps(&mut t);
+    let copy = d.clone();
+    let saved = ToolContext { revision: (1, 1), ..cx(&copy, &s, &p) };
+    assert_eq!(t.cursor(&saved, region, Mods::default()), Cursor::NotAllowed, "a copy at the same revision, as a save makes");
+    t.pointer(&shown, &ev(PointerKind::Down, region.x, region.y));
+    let (_, edited) = &later[2];
+    assert_eq!(t.cursor(edited, region, Mods::default()), Cursor::NotAllowed, "a press held over an edit");
+    assert_eq!(t.pointer(edited, &ev(PointerKind::Up, region.x, region.y)), status(GAPS_LIMITED));
+}
+
 /// A gesture made while the map was being built, over one whose gap search passes its work limit,
 /// gives the reason once the map is there; the tooltip is for where the pointer has moved since, or
 /// for where the gesture was released.

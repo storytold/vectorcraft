@@ -26524,6 +26524,8 @@ the pointer shows scissors within 4 screen pixels of a stroke, `highlightStroke`
 `highlightColor`, and a click splits that run off its path: the run goes from the anchor or crossing point before the
 pointer to the one after it, the path keeps the rest of it, and a copy of the path with the run, in the path's
 direction, goes directly above it. Both keep the path's gradients where they were on it.
+When a command changes the document or the selection under a still pointer, the scissors and the tool's highlights go
+until the pointer moves.
 A lone rectangle's side is such a run. A lone line is a run that is all of its path, and a run that would leave 0.05 pt
 or less of its path (a ten-thousandth of the larger side of a path over 500 pt) counts as all of it, so the pointer
 shows no scissors over it and a click on it does not split it. A release up to 3 screen pixels from the press is a

@@ -402,14 +402,23 @@ impl ShapeBuilderTool {
         }
     }
 
+    /// Is the map, and with it what the pointer is over, still for the document and the selection of
+    /// `cx`? Not after a command changed one of them, or an option put the map away, until the
+    /// pointer moves.
+    fn map_current(&self, cx: &ToolContext) -> bool {
+        self.cache.is_current(cx, self.opts.open_filled_as_closed)
+    }
+
     /// Would the command refuse what the pointer is over, or what the drag has touched (or, still a
-    /// click, the stroke it would split), because the map's gap search passed its work limit? Not
-    /// over a map that an option change put away.
-    fn refused(&self) -> bool {
+    /// click, the stroke it would split), because the map's gap search passed its work limit? The
+    /// hover only counts over a map that is current ([`Self::map_current`]); a drag keeps the map it
+    /// started on, unless an option put it away.
+    fn refused(&self, cx: &ToolContext) -> bool {
         let dragged = self.dragging && (self.far || self.marquee.is_some_and(|(a, b)| a != b));
         let split = self.stroke.is_some() && !dragged;
         let over = split || if self.dragging { !self.touched.is_empty() } else { self.hover.is_some() };
-        over && self.cache.key.is_some() && self.cache.map.gaps_limited()
+        let kept = if self.dragging { self.cache.key.is_some() } else { self.map_current(cx) };
+        over && kept && self.cache.map.gaps_limited()
     }
 
     fn line_tol(cx: &ToolContext, alt: bool) -> Option<f64> {
@@ -791,7 +800,7 @@ impl Tool for ShapeBuilderTool {
             let regions = t.regions.iter().map(|&i| Hit::Region(i));
             regions.chain(t.lines.iter().map(|&i| Hit::Line(i))).chain(map.erased_edges(t).into_iter().map(Hit::Edge)).collect()
         } else {
-            self.hover.into_iter().collect()
+            self.hover.into_iter().filter(|_| self.map_current(cx)).collect()
         };
         for hit in show {
             match hit {
@@ -828,28 +837,28 @@ impl Tool for ShapeBuilderTool {
             out.extend(self.swatch_chips(cx));
         }
         // Highlight Stroke When Editable draws the stroke a click would split.
-        if let Some(run) = self.stroke.as_ref().filter(|_| self.opts.highlight_stroke && !self.dragging && !limited) {
+        if let Some(run) = self.stroke.as_ref().filter(|_| self.opts.highlight_stroke && !self.dragging && !limited && self.map_current(cx)) {
             let mut path = BezPath::new();
             run.to_bezpath_into(&mut path);
             out.push(Overlay::Path { path, color: self.opts.stroke_color, width: 3.0, dashed: false });
         }
-        if !self.dragging && !self.editing() && self.refused() {
+        if !self.dragging && !self.editing() && self.refused(cx) {
             out.extend(self.at.map(|at| gaps_limited_tip(cx, at)));
         }
         out
     }
 
-    fn cursor(&self, _cx: &ToolContext, _p: Point, m: Mods) -> Cursor {
+    fn cursor(&self, cx: &ToolContext, _p: Point, m: Mods) -> Cursor {
         // A drag keeps the mode it started in; hovering follows the key.
         let erase = if self.dragging { self.alt } else { m.alt };
         if self.editing() {
             // The merge of the last gesture, or the map it waits for, is being computed.
             Cursor::Busy
-        } else if self.refused() {
+        } else if self.refused(cx) {
             Cursor::NotAllowed
         } else if erase {
             Cursor::ShapeBuilderErase
-        } else if self.stroke.is_some() && !self.dragging {
+        } else if self.stroke.is_some() && !self.dragging && self.map_current(cx) {
             // Over a stroke a click splits.
             Cursor::Scissors
         } else {
