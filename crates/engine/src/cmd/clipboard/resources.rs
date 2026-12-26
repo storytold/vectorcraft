@@ -1641,7 +1641,8 @@ pub(crate) struct Imported {
     /// Swatch conflicts resolved by merging.
     pub merged: usize,
     /// `{kind, from, to}` for every resource the pasted objects now know under another name: added
-    /// renamed, or a copy added renamed by an earlier paste.
+    /// renamed, or a copy added renamed by an earlier paste. Swatches that repeat the name of an
+    /// earlier one are listed too; the other resources that do are in [`Self::repeated`].
     pub renamed: Vec<Value>,
     /// The names in the document of the definitions that repeat the name of an earlier one, by that
     /// name, in their order.
@@ -2963,8 +2964,9 @@ impl SwatchIndex {
         }
     }
 
-    /// Drop swatch `name` when no color group holds it → its place among the ungrouped swatches. The
-    /// places of the others stay as they are.
+    /// Drop swatch `name` when it is an ungrouped one → its place among those. The places of the others
+    /// stay as they are. Another swatch of that name, which no swatch an import adds has, is not found
+    /// after it.
     pub(in crate::cmd) fn forget_ungrouped(&mut self, name: &str) -> Option<usize> {
         let place = self.at.get(name).copied().filter(|(group, _)| *group == 0)?;
         self.at.remove(name);
@@ -3406,10 +3408,12 @@ mod tests {
         d.swatches = (0..N).map(|i| gray(&format!("Ink{i}"), 0.1)).collect::<Vec<_>>().into();
         // Half merge with the document's, half come in.
         let pasted: Vec<Swatch> = (0..N).map(|i| gray(&format!("Ink{}", i + N / 2), 0.9)).collect();
+        // Those in color groups included.
+        let held = d.swatches_iter().count();
         let before = vectorcraft_doc::swatches::swatch_scans();
         paste_swatches(&mut d, pasted, &SwatchChoices::default(), false);
         // One pass finds the conflicts.
-        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, N);
+        assert_eq!(vectorcraft_doc::swatches::swatch_scans() - before, held);
         assert_eq!(d.swatches.len(), N + N / 2);
     }
 
@@ -3486,8 +3490,8 @@ mod tests {
         assert_eq!(conflicts(vec![process, gray("Ink3", 0.9)]), (vec!["Ink3".to_string()], 4));
         // The same color is no conflict.
         assert_eq!(conflicts(vec![gray("Ink5", 0.9), gray("Ink3", 0.1)]), (vec!["Ink5".to_string()], 6));
-        // The document has no such swatch.
-        assert_eq!(conflicts(vec![gray("Sky", 0.9)]), (vec![], 100));
+        // The document has no such swatch, in its color groups either.
+        assert_eq!(conflicts(vec![gray("Sky", 0.9)]), (vec![], d.swatches_iter().count()));
     }
 
     /// Every numbered name a raster plate's swatch can get is found near it, shortened ones included.
