@@ -7146,7 +7146,7 @@ VectorCraft sets these limits itself:
 | Included and evaluated files | 64 in all, 16 levels deep, 1,024 paths looked up |
 | Heap | 256 MiB (128 MiB on the web) |
 | Host calls | 2,000,000 |
-| `maxFuel`, instructions in all, plus one for each UTF-16 code unit of source that `eval`, `Function` or an evaluated file compiles during the run | 1 to 100,000,000,000; 1,000,000,000 by default |
+| `maxFuel`, instructions in all, plus one for each UTF-16 code unit of source that `eval`, `Function` or an evaluated file compiles during the run, and 128 for each time `Date` or `XMPDateTime` asks for the offset of local time | 1 to 100,000,000,000; 1,000,000,000 by default |
 | Instructions without a pause | 200,000,000 |
 | Nesting depth | 64 levels |
 | A value crossing to or from a command | 16 MiB and 1,048,576 entries |
@@ -8081,7 +8081,7 @@ read before startup scripts begin, including when a startup script removes the i
 Included files are read again when the chosen run starts, so edits to them during startup affect that run.
 A failed chosen-script compilation clears the previous script report. In the app, each queue pump processes at
 most one startup entry and keeps later entries in order, including after a startup entry fails.
-`maxFuel` limits each startup script's instructions
+`maxFuel` limits each startup script's instructions, counted as in `script.run`
 (from 1 to 100,000,000,000, default 1,000,000,000). It returns `{reason, skipped: true, why}` with `why` set to `off`,
 `safeMode` or `noFolder` when nothing runs, and otherwise `{reason, skipped: false, ran, failed: [{name, error}],
 disabled, truncated, unreadable}`, with `then` holding `script.run`'s reply. In the app the runs are queued and the

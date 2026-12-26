@@ -35,7 +35,7 @@ impl Default for DateHost {
 
 /// The fuel one question for the host's offset takes. The host may ask the system for each, which
 /// takes the time of many instructions.
-const OFFSET_FUEL: u64 = 128;
+pub(crate) const OFFSET_FUEL: u64 = 128;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn system_clock() -> f64 {
@@ -179,8 +179,8 @@ fn time_clip(t: f64) -> f64 {
 
 impl Interp {
     /// Returns the host's offset of local time from UTC at `utc`. A nonfinite offset or one
-    /// with a magnitude of at least a day counts as 0. The next [`Self::use_fuel`] call takes
-    /// [`OFFSET_FUEL`] for each host query.
+    /// with a magnitude of at least a day counts as 0. The next [`Self::use_fuel`] call, or the end
+    /// of the run, takes [`OFFSET_FUEL`] for each host query.
     pub(crate) fn local_offset(&self, utc: f64) -> f64 {
         let Some(offset) = &self.date_host.offset else { return 0.0 };
         self.flattened_fuel.set(self.flattened_fuel.get().saturating_add(OFFSET_FUEL));

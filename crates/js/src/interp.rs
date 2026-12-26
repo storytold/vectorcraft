@@ -990,6 +990,13 @@ impl Interp {
         if self.interrupt.load(Ordering::Relaxed) {
             return Err(Abrupt::Limit(LimitKind::Interrupted));
         }
+        self.pay_owed_fuel()
+    }
+
+    /// Charges the fuel owed in [`Self::flattened_fuel`]. A run calls this before it reports
+    /// success, because the last promise job can be a built-in with no [`Self::use_fuel`] call
+    /// after it.
+    pub(crate) fn pay_owed_fuel(&mut self) -> JsResult<()> {
         let owed = self.flattened_fuel.replace(0);
         if self.fuel < owed {
             self.fuel = 0;

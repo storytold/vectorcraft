@@ -2,8 +2,9 @@
 
 use proptest::prelude::*;
 
+use crate::date_builtins::OFFSET_FUEL;
 use crate::regexp_vm::{INST_BYTES, ITEM_BYTES};
-use crate::{JsValue, LimitKind, Limits, Options, Realm, RunError, RunErrorKind};
+use crate::{JsValue, LimitKind, Limits, Options, Progress, Realm, RunError, RunErrorKind};
 
 fn run_in(realm: &mut Realm, src: &str) -> JsValue {
     match realm.run(src) {
@@ -813,7 +814,7 @@ fn asking_the_host_for_an_offset_takes_fuel() {
 #[test]
 fn a_native_loop_pays_for_host_offsets_as_it_runs() {
     let limits = Limits { fuel: 100_000, ..Limits::default() };
-    let max_calls = limits.fuel / 128 + 4;
+    let max_calls = limits.fuel / OFFSET_FUEL + 4;
     let mut realm = Realm::with_options(Options { es2015: true, ..Options::default() }, limits);
     let calls = std::rc::Rc::new(std::cell::Cell::new(0_u64));
     let count = calls.clone();
@@ -828,6 +829,48 @@ fn a_native_loop_pays_for_host_offsets_as_it_runs() {
     assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Fuel), "{e:?}");
     let calls = calls.get();
     assert!(calls > 0 && calls <= max_calls, "Host offset calls: {calls}");
+}
+
+/// The last promise job of each run is `Date.parse` itself, so no code runs after its questions
+/// for the offset.
+#[test]
+fn a_run_that_ends_in_a_native_promise_job_pays_for_its_host_offsets() {
+    let src = "Promise.resolve('2026-07-15T12:00:00').then(Date.parse); 7";
+    // Gives the run's result, the fuel it took and how often it asked for the offset.
+    let run = |fuel: u64, zone: bool, sliced: bool| {
+        let mut realm = Realm::with_options(Options { es2015: true, ..Options::default() }, Limits { fuel, ..Limits::default() });
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+        let count = calls.clone();
+        if zone {
+            realm.set_time_zone(move |_| {
+                count.set(count.get() + 1);
+                3_600_000.0
+            });
+        }
+        let result = if sliced {
+            realm.start(src).and_then(|()| {
+                loop {
+                    if let Progress::Done(v) = realm.advance(1)? {
+                        return Ok(v);
+                    }
+                }
+            })
+        } else {
+            realm.run(src)
+        };
+        (result, fuel - realm.fuel_left(), calls.get())
+    };
+    for sliced in [false, true] {
+        let (utc, utc_fuel, _) = run(1_000_000, false, sliced);
+        let (zoned, zoned_fuel, calls) = run(1_000_000, true, sliced);
+        assert_eq!((utc, zoned), (Ok(JsValue::Number(7.0)), Ok(JsValue::Number(7.0))), "sliced: {sliced}");
+        assert!(calls > 0, "sliced: {sliced}");
+        assert_eq!(zoned_fuel - utc_fuel, calls * OFFSET_FUEL, "sliced: {sliced}");
+
+        assert_eq!(run(zoned_fuel, true, sliced).0, Ok(JsValue::Number(7.0)), "sliced: {sliced}");
+        let e = run(zoned_fuel - 1, true, sliced).0.expect_err("one unit too little for the last offsets");
+        assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Fuel), "sliced: {sliced}");
+    }
 }
 
 #[test]
