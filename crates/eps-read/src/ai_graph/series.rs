@@ -54,7 +54,9 @@ pub(super) fn looks(g: &GraphSpec, children: &[Arc<Node>], series: usize, doc: &
     let mut left_out = false;
     let mut looks = vec![];
     for s in 0..series {
-        if draws_design(g, s) && let Some(slot) = g.series_paints.get(s) {
+        if draws_design(g, s)
+            && let Some(slot) = g.series_paints.get(s)
+        {
             left_out |= [slot.fill_opacity, slot.stroke_opacity, slot.opacity, slot.group_opacity].into_iter().flatten().any(|o| o != 1.0)
                 || [slot.fill_blend, slot.stroke_blend, slot.blend, slot.group_blend].into_iter().flatten().any(|b| b != BlendMode::Normal)
                 || slot.group_isolate
