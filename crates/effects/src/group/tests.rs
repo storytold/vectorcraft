@@ -24,6 +24,20 @@ fn group_with(effect: &str) -> Node {
     g
 }
 
+/// Clicks count the effects that replace a group's members by the document crate's list, which holds
+/// every effect that does so here.
+#[test]
+fn the_listed_pathfinder_operations_are_those_that_replace_members() {
+    use vectorcraft_doc::open_fills::PATHFINDER_OPERATIONS;
+    for (id, ..) in PATHFINDER_EFFECTS {
+        assert!(PATHFINDER_OPERATIONS.contains(&id), "{id} is not listed");
+    }
+    for id in PATHFINDER_OPERATIONS {
+        assert!(cuts_members(&group_with(id)), "{id} replaces no members");
+    }
+    assert!(!cuts_members(&group_with(crate::TRAP)) && !PATHFINDER_OPERATIONS.contains(&crate::TRAP), "Trap keeps the members");
+}
+
 fn area(n: &Node) -> f64 {
     po::area(n.path_data().unwrap(), FillRule::NonZero).abs()
 }

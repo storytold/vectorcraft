@@ -4,6 +4,44 @@ use vectorcraft_doc::{Document, NodeKind, Selection};
 
 mod turned;
 
+/// A press of the Selection tool on empty canvas starts no selection of the clipping path of a layer
+/// whose Exclude and Transform effects draw the art elsewhere, also where the clipping path is
+/// stored. A press on the drawn result selects the object it is drawn from. A selected object is not
+/// held by the part of it that the clipping path would hide without the effects.
+#[test]
+fn a_press_on_empty_canvas_leaves_the_clipping_path_of_a_moved_layer_alone() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let (mask, art) = (d.alloc_id(), d.alloc_id());
+    let square = |x0: f64, x1: f64| craft_geom::shapes::rectangle(Rect::new(x0, 100.0, x1, 200.0));
+    d.insert(Some(layer), 0, Node::path(mask, square(100.0, 160.0), Appearance::default())).unwrap();
+    d.insert(Some(layer), 1, Node::path(art, square(100.0, 200.0), Appearance::default_art())).unwrap();
+    let n = d.node_mut(layer).unwrap();
+    n.set_clips(true);
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    n.appearance.effects.extend([effect("pathfinder.exclude", json!({})), effect("distort.transform", json!({"moveH": 200}))]);
+    let (mut s, p) = (Selection::default(), paint());
+    // The ids of the `select.set` that a press at `x` runs.
+    let pressed = |d: &Document, s: &Selection, x: f64| {
+        let actions = SelectionTool::default().pointer(&cx(d, s, &p), &ev(PointerKind::Down, x, 150.0));
+        actions.iter().find_map(|a| match a {
+            Action::Exec(c, v) if c == "select.set" => Some(v["ids"].clone()),
+            _ => None,
+        })
+    };
+    // Exclude leaves the art from 160 to 200, which the Transform effect draws from 360 to 400.
+    let ids = |id: NodeId| Some(json!([id.0]));
+    assert_eq!([100.0, 160.0].map(|x| pressed(&d, &s, x)), [None, None], "the stored outline");
+    assert_eq!(pressed(&d, &s, 380.0), ids(art), "the drawn result");
+    s.set([art]);
+    assert_eq!(selected_hidden_at(&d, Point::new(180.0, 150.0), cx(&d, &s, &p).selection_hit_options(), &s.objects), None);
+    s.clear();
+    d.node_mut(layer).unwrap().appearance.effects.iter_mut().for_each(|e| e.visible = false);
+    assert_eq!(pressed(&d, &s, 160.0), ids(mask), "the plain clipping layer");
+}
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.
