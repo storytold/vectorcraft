@@ -879,12 +879,12 @@ fn language_command_sets_the_preference() {
     }
 }
 
-/// Every `tl!("…")` and `tl_later!("…")` literal in this crate's sources, each file read up to its
-/// first inline test module.
+/// Every `tl!("…")` and `tl_later!("…")` literal in the sources of this crate and of the dialogs' crate, each file
+/// read up to its first inline test module.
 pub fn tl_literals() -> std::collections::BTreeSet<String> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut literals = std::collections::BTreeSet::new();
-    let mut stack = vec![dir];
+    let mut stack = vec![dir.join("src"), dir.join("../ui-dialogs/src")];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -917,8 +917,9 @@ pub fn tl_literals() -> std::collections::BTreeSet<String> {
     literals
 }
 
-/// Crates whose undo steps the History panel lists.
-const UNDO_CRATES: &[&str] = &["engine", "tools", "ui-egui"];
+/// Crates whose undo steps the History panel lists. Crates grouped together call one another's functions, so they are
+/// read as one.
+const UNDO_CRATES: &[&[&str]] = &[&["engine"], &["tools"], &["ui-egui", "ui-dialogs"]];
 
 /// Calls whose first argument names an undo step.
 const UNDO_MARKERS: &[&str] = &[".edit(", "begin_interaction(", "Action::Begin(", "begin_named_undo_group(Some("];
@@ -978,8 +979,8 @@ fn undo_scan() -> UndoScan {
     let mut out = std::collections::BTreeSet::new();
     let mut templates = std::collections::BTreeSet::new();
     let mut formatted = std::collections::BTreeSet::new();
-    for krate in UNDO_CRATES {
-        let files = undo_sources(&crates.join(krate).join("src"));
+    for group in UNDO_CRATES {
+        let files: Vec<String> = group.iter().flat_map(|krate| undo_sources(&crates.join(krate).join("src"))).collect();
         let fns: Vec<SourceFn> = files.iter().enumerate().flat_map(|(i, t)| source_fns(i, t)).collect();
         // Functions whose `label` parameter reaches a marker, directly or through one another.
         let mut forwards = vec![false; fns.len()];
@@ -2749,8 +2750,25 @@ const COMPLETE_MESSAGES: &[&str] = &[
 /// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
-    "ui-egui", "engine", "doc", "format", "svg", "pdf", "eps", "text", "plugins", "metafile", "cad", "trace", "js", "effects", "color", "render",
-    "three-d", "freehand",
+    "ui-egui",
+    "engine",
+    "doc",
+    "format",
+    "svg",
+    "pdf",
+    "eps",
+    "text",
+    "plugins",
+    "metafile",
+    "cad",
+    "trace",
+    "js",
+    "effects",
+    "color",
+    "render",
+    "three-d",
+    "freehand",
+    "ui-dialogs",
 ];
 
 /// Where a message literal starts: a status, an error value, a `thiserror` message.

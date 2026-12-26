@@ -26,9 +26,11 @@ material-archives = []
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
