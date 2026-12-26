@@ -363,7 +363,7 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
-    /// Control bar → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Control bar with the Width tool → Start Arrow (off by default): on, the
     /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
     /// width profile, which drags where the profile starts.
     pub width_start_arrow: bool,

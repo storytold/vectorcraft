@@ -1080,8 +1080,8 @@ pub fn has_options_dialog(tool: &str) -> bool {
 /// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join, and
 /// Select by Path's Ignore Fill Areas (set through `tool.setOption`), and the preferences of the Width tool (Start
 /// Arrow), the Pen (the Pen Options menu), the Curvature tool and the Scissors. The Artboard tool's options
-/// are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that
-/// do not fit.
+/// are drawn by [`crate::panels::artboards::control_bar`]. A bar too narrow for its
+/// controls leaves the rows with a `crate::chrome::rank` out.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
     if crate::addons::shapes::control_bar(app, ui) {
@@ -1153,10 +1153,11 @@ pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The Width tool's Control bar: Start Arrow, the `widthToolStartArrow` preference.
+/// The Width tool's Control bar: Start Arrow, the `widthToolStartArrow` preference. The switch has no other place, so
+/// its row has no rank: it stays when the bar is narrow, and the ranked groups leave.
 fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.prefs.width_tool_start_arrow;
-    Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
+    Row::new().show(ui, |ui, _| {
         Divider::vertical().show(ui);
         let switch = ToggleButton::new(tl!("Start Arrow"), Bind::given(on))
             .icon(IconId::new("dc-width-start-arrow"))
