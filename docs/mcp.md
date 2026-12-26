@@ -19952,7 +19952,13 @@ one area. When the art of such places is too complex to resolve, or winds more t
 its subpaths is followed on its own with its holes filled in, or as its box, and Expand Appearance leaves the object
 as it is. Where the places of an image would need more than 2,000,000 anchors, a later Transform effect takes its
 reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
-when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a
+when any other raster effect follows. They also keep the placed images of the objects in a blend, a repeat or an
+Intertwine group, and write it as a group of the objects it draws. One export makes at most 4,004 such images with
+4,004 places and 64,000,000 pixels in all. A blend, repeat or Intertwine group past those limits is not written this
+way, and neither is one that draws more than 8,009 objects or has a clipping path with raster effects: the Transform
+effects move the art of its members, and only its own raster effects make an image. A color adjustment on a group,
+layer, symbol instance, blend, repeat or Intertwine group recolors the art before these images are made, so the white
+background of Rasterize stays white. Expand Appearance and `object.rasterize` make one image of the object. When a
 geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art. With
 a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before

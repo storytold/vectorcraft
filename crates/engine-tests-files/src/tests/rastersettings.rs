@@ -794,7 +794,7 @@ fn turned_letter() -> Document {
 
 /// PDF and SVG export show the images of the type in a blend or a repeat turned by the Transform effect
 /// after Rasterize, as the canvas does: without an effect on the blend or repeat, and with a Drop
-/// Shadow, a blur or a Rasterize effect. The blend or repeat keeps its link.
+/// Shadow, a blur, a Rasterize effect or a color adjustment. The blend or repeat keeps its link.
 #[test]
 fn a_blend_or_repeat_exports_the_turned_images_of_its_type() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Node, RepeatSpec};
@@ -812,6 +812,7 @@ fn a_blend_or_repeat_exports_the_turned_images_of_its_type() {
         ("a shadow", vec![effect("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 4, "y": 4, "blur": 0}))]),
         ("a blur", vec![effect("blur.gaussian", json!({"radius": 1}))]),
         ("Rasterize", vec![effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent"}))]),
+        ("a color adjustment", vec![effect("adjust.brightnessContrast", json!({"brightness": 50}))]),
     ];
     for what in ["a blend", "a repeat"] {
         for (own, effects) in &cases {
@@ -858,24 +859,111 @@ fn a_blend_or_repeat_exports_the_turned_images_of_its_type() {
     }
 }
 
-/// A repeat whose staged images exceed the image count limit stays live in PDF export.
+/// Invert Colors on a group, a blend, a repeat or a symbol instance turns the letters in it white and leaves
+/// the white that their Rasterize effects put behind them, on the canvas and in PDF and SVG export.
 #[test]
-fn a_repeat_past_the_staged_image_limit_stays_live_in_pdf() {
+fn a_color_adjustment_leaves_the_white_behind_the_turned_images_in_exports() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Node, RepeatSpec, Symbol};
+
+    // The opaque pixels, and the dark ones of them.
+    let counts = |d: &Document| -> [usize; 2] {
+        let area = craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0);
+        let drawn = vectorcraft_render::Renderer::new().render_region(d, area, 1.0, false);
+        let opaque: Vec<u8> = drawn.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).map(|p| p[0]).collect();
+        [opaque.len(), opaque.iter().filter(|r| **r < 128).count()]
+    };
+    let typed = turned_letter();
+    assert!(counts(&typed)[1] > 0, "the letter is black without the adjustment");
+    let layer = typed.layers[0].id;
+    for what in ["a group", "a blend", "a repeat", "an instance"] {
+        let mut d = typed.clone();
+        let letter = d.children_mut(Some(layer)).unwrap().remove(0);
+        let kind = match what {
+            "a group" => NodeKind::Group { children: vec![letter], clip: false },
+            "a blend" => {
+                let mut other = d.reid(&letter);
+                other.transform(craft_geom::Affine::translate((160.0, 0.0)), false);
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                NodeKind::Blend { children: vec![letter, Arc::new(other)], spec }
+            }
+            "a repeat" => NodeKind::Repeat(RepeatSpec::grid(vec![letter], 40.0, 40.0)),
+            _ => {
+                d.symbols.push(Symbol { dynamic: false, name: "Letter".into(), art: letter });
+                NodeKind::SymbolInstance { symbol: "Letter".into(), xf: craft_geom::Affine::IDENTITY }
+            }
+        };
+        let mut n = Node::new(d.alloc_id(), kind);
+        n.appearance.effects = vec![Effect { id: "addon.color.invert".into(), params: json!({}), visible: true }];
+        d.insert(Some(layer), 0, n).unwrap();
+
+        let pdf = crate::flatten_raster_effects(&d).unwrap();
+        let svg = crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap();
+        for (output, shown) in [("the canvas", &d), ("PDF", &pdf), ("SVG", &svg)] {
+            let [opaque, dark] = counts(shown);
+            assert!(opaque > 300, "{what}, {output}: {opaque} opaque pixels");
+            assert_eq!(dark, 0, "{what}, {output}: the letter and the white behind it are white");
+        }
+    }
+}
+
+/// A grid repeat of `source` with `rows` rows and `cols` columns, all copies in one place, in PDF export:
+/// whether it stays a repeat.
+fn stays_a_repeat_in_pdf(mut d: Document, source: std::sync::Arc<vectorcraft_doc::Node>, (rows, cols): (u32, u32)) -> bool {
     use vectorcraft_doc::{Node, RepeatKind, RepeatSpec};
 
-    let mut d = turned_letter();
-    let layer = d.layers[0].id;
-    let letter = d.children_mut(Some(layer)).unwrap().remove(0);
-    let mut repeat = RepeatSpec::grid(vec![letter], 0.0, 0.0);
-    let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid repeat") };
-    (*rows, *cols) = (45, 89);
-    assert_eq!(repeat.instances(Some(&d)), 4005);
+    let mut repeat = RepeatSpec::grid(vec![source], 0.0, 0.0);
+    let RepeatKind::Grid { rows: r, cols: c, .. } = &mut repeat.kind else { panic!("a grid repeat") };
+    (*r, *c) = (rows, cols);
+    let copies = usize::try_from(rows * cols).unwrap();
+    assert_eq!(repeat.instances(Some(&d)), copies);
     let live = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
-    d.insert(Some(layer), 0, live).unwrap();
+    d.insert(Some(d.layers[0].id), 0, live).unwrap();
 
     let flat = crate::flatten_raster_effects(&d).unwrap();
-    assert!(flat.images.is_empty());
-    assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_)));
+    let stays = matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_));
+    assert_eq!(flat.images.is_empty(), stays, "images are made only for a repeat that becomes a group");
+    stays
+}
+
+/// A repeat whose images would pass the image count limit stays live in PDF export: 1,400 places of a
+/// square in one spot ink, which count three images each. Without Preserve Spot Colors each place has one
+/// image, and the images are made.
+#[test]
+fn a_repeat_past_the_staged_image_limit_stays_live_in_pdf() {
+    let (mut s, square) = inked("rgb", 100);
+    let raster = json!({"useDocumentResolution": false, "resolution": 72});
+    for (effect, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 1}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [square.0]})).unwrap();
+    }
+    for preserve in [true, false] {
+        s.execute(C, &json!({"preserveSpotColors": preserve})).unwrap();
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let layer = d.layers[0].id;
+        let mut source = d.children_mut(Some(layer)).unwrap().remove(0);
+        std::sync::Arc::make_mut(&mut source).transform(craft_geom::Affine::scale(0.1), false);
+        assert_eq!(stays_a_repeat_in_pdf(d, source, (35, 40)), preserve, "Preserve Spot Colors: {preserve}");
+    }
+}
+
+/// A repeat that would expand to more than 8,009 objects stays live in PDF export, although it makes only
+/// 200 images: 200 copies of a letter with 43 squares. Without the squares the images are made.
+#[test]
+fn a_repeat_past_the_staged_object_limit_stays_live_in_pdf() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node};
+
+    for squares in [43, 0] {
+        let mut d = turned_letter();
+        let layer = d.layers[0].id;
+        let mut members = vec![d.children_mut(Some(layer)).unwrap().remove(0)];
+        for _ in 0..squares {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 30.0, 30.0));
+            members.push(Arc::new(Node::path(d.alloc_id(), path, Appearance::default_art())));
+        }
+        let source = Arc::new(Node::group(d.alloc_id(), members));
+        assert_eq!(stays_a_repeat_in_pdf(d, source, (10, 20)), squares > 0, "{squares} squares");
+    }
 }
 
 /// Build a blend from the document's turned letter and an offset copy, with translucent steps that overlap.

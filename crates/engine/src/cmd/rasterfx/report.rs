@@ -32,6 +32,9 @@ pub(super) struct FlattenReport {
     pub live_left: usize,
     /// The raster work left for staging members of live objects in this export.
     pub live_raster: LiveRasterBudget,
+    /// The symbols whose art takes the place of a recolored instance around the object that is staged now,
+    /// outermost first ([`super::recolored_instance`]).
+    pub recolored_symbols: Vec<String>,
     /// Whether the enclosing group's children knock each other out during staging.
     pub staged_knockout: bool,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
@@ -130,6 +133,7 @@ impl FlattenReport {
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
             },
+            recolored_symbols: vec![],
             staged_knockout: false,
             first_new_id: doc.peek_next_id(),
             svg_previews: None,

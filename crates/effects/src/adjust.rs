@@ -10,12 +10,13 @@
 //! [`crate::bake_document`] writes it for export, recoloured images as new embedded images.
 //! Pattern tiles, and the shadows and glows of raster effects, keep their colours.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
 use crate::merged_params;
@@ -418,12 +419,26 @@ fn map_paint(p: &mut Paint, map: &ColorMap, swatches: &SwatchKinds) -> bool {
     map_links(p, &|c, link, tint| map.apply_link(c, link, tint, swatches))
 }
 
+/// The fills and strokes with their own color adjustments applied and removed.
+fn adjusted_items<'a>(appearance: &'a Appearance, swatches: &'a SwatchKinds<'_>) -> impl Iterator<Item = (usize, AppearanceItem)> + 'a {
+    appearance.items.iter().enumerate().filter_map(move |(i, item)| {
+        let map = color_map(item.effects())?;
+        let mut item = item.clone();
+        map_paint(item.paint_mut(), &map, swatches);
+        item.effects_mut().retain(|e| !is_adjustment(&e.id));
+        Some((i, item))
+    })
+}
+
 impl ColorVisitor for Live<'_, '_> {
     fn paint(&mut self, p: &mut Paint) -> bool {
         map_paint(p, self.map, self.swatches)
     }
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
+    }
+    fn type_paths(&self) -> bool {
+        true
     }
     // No mask is left on the images it recolors: `show_color_masks` made the masked pixels their own.
     fn image(&mut self, key: &str, _embedded_profile: bool, _masked: bool) -> Option<String> {
@@ -455,13 +470,28 @@ pub fn adjust(
             }
         }
     }
-    for (i, item) in n.appearance.items.iter().enumerate() {
-        if let Some(map) = color_map(item.effects())
-            && let Some(it) = m.get_or_insert_with(|| n.clone()).appearance.items.get_mut(i)
+    if let NodeKind::Text(text) = &n.kind
+        && let Some(frame) = text.type_path_paint.as_deref()
+    {
+        let mut items = adjusted_items(frame, swatches).peekable();
+        let map = color_map(&frame.effects);
+        if (items.peek().is_some() || map.is_some())
+            && let NodeKind::Text(text) = &mut m.get_or_insert_with(|| n.clone()).kind
+            && let Some(frame) = text.type_path_paint.as_deref_mut()
         {
-            map_paint(it.paint_mut(), &map, swatches);
-            it.effects_mut().retain(|e| !is_adjustment(&e.id));
+            for (i, item) in items {
+                frame.items[i] = item;
+            }
+            if let Some(map) = map {
+                frame.effects.retain(|e| !is_adjustment(&e.id));
+                for item in &mut frame.items {
+                    map_paint(item.paint_mut(), &map, swatches);
+                }
+            }
         }
+    }
+    for (i, item) in adjusted_items(&n.appearance, swatches) {
+        m.get_or_insert_with(|| n.clone()).appearance.items[i] = item;
     }
     let map = match (color_map(&n.appearance.effects), outer) {
         (Some(own), Some(outer)) => Some(own.then(outer)),
@@ -548,23 +578,30 @@ pub(crate) fn adjust_noting_images(d: &mut Document, n: &Node, symbol_art: Optio
     color_mask_keys(src, &mut masked);
     masked.retain(|k| d.images.contains_key(*k));
     let recolored = RECOLORED.get();
+    // The copies of an image in the art are recolored once for each adjustment.
+    let mut copies: HashMap<String, Vec<(ColorMap, Option<String>)>> = HashMap::new();
     let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
-        let source = d.images.get(key)?;
-        let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb))?;
-        let from = source.bytes.clone();
-        let k = blob.content_key();
-        let to = &d
-            .images
-            .entry(k.clone())
-            .or_insert_with(|| {
-                added(&k);
-                blob
-            })
-            .bytes;
-        if let Some(each) = recolored {
-            each(&from, to);
+        if let Some((_, copy)) = copies.get(key).and_then(|made| made.iter().find(|(by, _)| by == map)) {
+            return copy.clone();
         }
-        Some(k)
+        let made = d.images.get(key).and_then(|source| Some((source.bytes.clone(), source.map_rgb(|rgb| map.apply_rgb8(rgb))?)));
+        let copy = made.map(|(from, blob)| {
+            let k = blob.content_key();
+            let to = &d
+                .images
+                .entry(k.clone())
+                .or_insert_with(|| {
+                    added(&k);
+                    blob
+                })
+                .bytes;
+            if let Some(each) = recolored {
+                each(&from, to);
+            }
+            k
+        });
+        copies.entry(key.to_owned()).or_default().push((map.clone(), copy.clone()));
+        copy
     };
     adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
 }
@@ -578,7 +615,8 @@ thread_local! {
 }
 
 /// Runs `f` while [`adjust_in_document`] calls `each` on this thread with the encoded bytes of
-/// every embedded image it recolors and those of the recolored copy it puts in the document.
+/// every embedded image it recolors and those of the recolored copy it puts in the document, once in each
+/// call for an image and an adjustment.
 pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<RecoloredImage>);
     impl Drop for Restore {
@@ -593,9 +631,9 @@ pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_geom::{Rect, shapes};
+    use craft_geom::{Point, Rect, shapes};
     use serde_json::json;
-    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_doc::{CharStyle, NodeId, TextKind, TextObject};
 
     fn map(id: &str, params: Value) -> ColorMap {
         color_map(&[Effect { id: id.into(), params, visible: true }]).unwrap()
@@ -680,6 +718,77 @@ mod tests {
         assert_eq!(out.appearance.items[1].paint().color().unwrap().to_hex(), "#ffffff");
         assert_eq!(out.appearance.items[0].paint(), p.appearance.items[0].paint());
         assert!(out.appearance.items[1].effects().is_empty());
+    }
+
+    #[test]
+    fn a_group_adjustment_recolors_a_live_type_frame() {
+        let mut text = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut frame = Appearance::basic(red.clone(), red, 2.0);
+        let invert = Effect { id: "addon.color.invert".into(), params: json!({}), visible: true };
+        frame.items[1].effects_mut().push(invert.clone());
+        frame.effects.push(invert);
+        text.type_path_paint = Some(Box::new(frame));
+        let mut group = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))]);
+        let levels = json!({"outputWhite": 128});
+        group.appearance.effects.push(Effect { id: "adjust.levels".into(), params: levels.clone(), visible: true });
+
+        let out = adjust(&group, None, &|_| None, &mut |_, _| None, &|_| true).unwrap();
+        let frame = out.children().unwrap()[0].type_path_shape().unwrap();
+        let invert = map("addon.color.invert", json!({}));
+        let levels = map("adjust.levels", levels);
+        let fill = invert.apply(Color::rgb(1.0, 0.0, 0.0));
+        let stroke = invert.apply(fill);
+        assert_eq!(frame.appearance.fill_paint().color(), Some(levels.apply(fill)));
+        assert_eq!(frame.appearance.stroke_paint().color(), Some(levels.apply(stroke)));
+        assert!(frame.appearance.effects.is_empty());
+        assert!(frame.appearance.items[1].effects().is_empty());
+    }
+
+    thread_local! {
+        static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The places of one embedded image in a recolored group share one recolored copy, which is made once.
+    #[test]
+    fn an_image_in_several_places_is_recolored_once() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+        use vectorcraft_doc::{ImageBlob, ImageObject};
+
+        let pixels = Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, vec![255, 0, 0, 255]).unwrap();
+        let png = craft_image_codecs::encode(&pixels, Format::Png, &EncodeOptions::default()).unwrap();
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+        let place = |id| {
+            let image = ImageObject {
+                key: "pic".into(),
+                width: 1,
+                height: 1,
+                xf: kurbo::Affine::translate((id as f64, 0.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(image))))
+        };
+        let mut g = Node::group(NodeId(1), vec![place(2), place(3), place(4)]);
+        g.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+
+        COPIES_MADE.set(0);
+        let out = with_recolored_images(|_, _| COPIES_MADE.set(COPIES_MADE.get() + 1), || adjust_in_document(&mut d, &g, None)).unwrap();
+        assert_eq!(COPIES_MADE.get(), 1);
+        assert_eq!(d.images.len(), 2, "the image and its recolored copy");
+        let mut keys = vec![];
+        out.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+        assert_eq!(keys.len(), 3);
+        for key in &keys {
+            assert!(key != "pic" && d.images.contains_key(key), "{key}");
+        }
     }
 
     #[test]

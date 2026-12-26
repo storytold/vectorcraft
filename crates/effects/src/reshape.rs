@@ -2526,10 +2526,11 @@ pub fn outline_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) 
 }
 
 /// [`outline_art`] for the canvas, which draws the art's members with their own effects. In the art of a
-/// symbol instance, blend, repeat or Intertwine group that neither reshapes nor recolors it, type whose
-/// own effects place an image of it ([`places_own_image`]) stays live when its painted fills and strokes
-/// have no visible geometry or raster effects. Its Transform effects then move that image, as in a group.
-/// Clipping paths are outlined, and so is the type that an envelope bends or a Repeater's boundary distorts.
+/// symbol instance, blend, repeat or Intertwine group that does not reshape it, type whose own effects
+/// place an image of it ([`places_own_image`]) stays live when its painted fills and strokes have no
+/// visible geometry or raster effects. Its Transform effects then move that image, as in a group, and
+/// color adjustments around it recolor the type. Clipping paths are outlined, and so is the type that an
+/// envelope bends or a Repeater's boundary distorts.
 pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     let to = if keeps_canvas_type(n) { ArtUse::Canvas } else { ArtUse::Plain };
     outline_art_with(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), to)
@@ -2547,7 +2548,7 @@ pub fn keeps_canvas_type(n: &Node) -> bool {
         NodeKind::Repeat(r) => !r.distorted(),
         _ => false,
     };
-    keeps && geometry_effects(n).is_empty() && !crate::has_adjustment(n) && n.projection().is_none()
+    keeps && geometry_effects(n).is_empty() && n.projection().is_none()
 }
 
 /// What the art that [`outline_art_with`] makes is for.
@@ -3733,8 +3734,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 }
 
 /// [`outline_nested_text`]. With `keep_images`, type whose own effects place an image of it
-/// ([`places_own_image`]) stays live outside clipping paths and groups with color adjustments, provided
-/// its painted fills and strokes have no visible geometry or raster effects.
+/// ([`places_own_image`]) stays live outside clipping paths, provided its painted fills and strokes have
+/// no visible geometry or raster effects.
 fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_images: bool) {
     if !clipping {
         paint_type_clip(doc, n);
@@ -3760,7 +3761,6 @@ fn outline_type_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_im
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
-            let keep_images = keep_images && !crate::has_adjustment(c);
             outline_type_in(doc, Arc::make_mut(c), clipping, keep_images);
         }
         // The art of an object in an Intertwine group is raised where the object is.

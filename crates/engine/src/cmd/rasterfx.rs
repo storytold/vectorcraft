@@ -24,6 +24,7 @@ use craft_geom::{Affine, FillRule, PathData, Rect};
 use craft_image_codecs::PngCompression;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::depth::MAX_DEPTH;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
@@ -1293,14 +1294,22 @@ fn walk_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenReport)
 /// ([`effects::placed_image_group`]), and with other raster effects there, one image. A blend, repeat or
 /// Intertwine group that holds such objects is the group of the objects it draws
 /// ([`live_images_group`]). Inside groups, layers and opacity masks, the members are looked at the same
-/// way. `None` when nothing in `n` changes; hidden objects and template layers stay as they are.
+/// way. The color adjustments of a group, layer or symbol instance recolor what is in it before the images
+/// are made ([`recolored_instance`] for an instance), so that the white behind an image stays white, as on the
+/// canvas. `None` when nothing in `n` changes; hidden objects and template layers stay as they are.
 fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<Node> {
+    staged_with_own_effects(out, n, report, in_definition, true)
+}
+
+/// When `stage_own` is false, stage the contents of recolored art without revisiting its own image
+/// placement. The remaining effects still count for knockout and geometry baking.
+fn staged_with_own_effects(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool, stage_own: bool) -> Option<Node> {
     // A canceled export leaves the rest of the document as it is: the caller drops the result.
     if vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
     let checkpoint = report.checkpoint();
-    let mut result = staged_inner(out, n, report, in_definition);
+    let mut result = staged_inner(out, n, report, in_definition, stage_own);
     // Keep the replacement as one element when the enclosing group knocks out its members.
     if report.staged_knockout
         && !n.passes_knockout_through()
@@ -1312,9 +1321,13 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definitio
     result
 }
 
-fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<Node> {
+fn has_own_adjustment(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && effects::is_adjustment(&e.id))
+}
+
+fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool, stage_own: bool) -> Option<Node> {
     if let Some(group) = separate_raster_type_clip(n, report.which) {
-        let mut prepared = staged(out, &group, report, in_definition).unwrap_or(group);
+        let mut prepared = staged_with_own_effects(out, &group, report, in_definition, stage_own).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
             effects::fresh_ids(out, &mut prepared, &mut Default::default());
@@ -1325,7 +1338,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_def
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
         && let Some(group) = effects::separate_type_path(out, n)
     {
-        let mut prepared = staged(out, &group, report, in_definition).unwrap_or(group);
+        let mut prepared = staged_with_own_effects(out, &group, report, in_definition, stage_own).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
             effects::fresh_ids(out, &mut prepared, &mut Default::default());
@@ -1335,7 +1348,18 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_def
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return None;
     }
-    if let Some(group) = effects::placed_image_group(n) {
+    if is_container(n)
+        && effects::has_adjustment(n)
+        && holds_stage(n)
+        && let Some(recolored) = effects::adjust_in_document(out, n, None)
+    {
+        let stage_own = stage_own && !has_own_adjustment(n);
+        return Some(staged_with_own_effects(out, &recolored, report, in_definition, stage_own).unwrap_or(recolored));
+    }
+    if let Some(recolored) = recolored_instance(out, n, report, in_definition) {
+        return Some(recolored);
+    }
+    if stage_own && let Some(group) = effects::placed_image_group(n) {
         // Shadows and outer glows stay effects of the group, around the images in it.
         if below_only(&group) {
             let mut images = staged(out, &group, report, in_definition)?;
@@ -1350,7 +1374,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_def
         }
         return staged_image(out, n, v, report, in_definition);
     }
-    if let Some((_, maps)) = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, n)) {
+    if stage_own && let Some((_, maps)) = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, n)) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         if !maps.iter().any(|m| places(*m)) {
@@ -1358,8 +1382,8 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_def
         }
         return staged_image(out, n, v, report, in_definition);
     }
-    if let Some(group) = live_images_group(out, n, report, in_definition) {
-        return Some(staged(out, &group, report, in_definition).unwrap_or(group));
+    if let Some((group, stage_group_own)) = live_images_group(out, n, report, in_definition) {
+        return Some(staged_with_own_effects(out, &group, report, in_definition, stage_own && stage_group_own).unwrap_or(group));
     }
     let mut m = n.clone();
     let mut changed = staged_mask(out, &mut m, report, in_definition);
@@ -1373,6 +1397,62 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, in_def
     changed.then_some(m)
 }
 
+/// Symbol instance `n` with a color adjustment as the group of the art that the canvas draws for it,
+/// recolored when that art holds an image that moves ([`holds_stage`]). When the staging budget has room,
+/// [`staged`] makes the images. Otherwise, the bake makes them from the moved, recolored art. `None` for
+/// any other object, for an instance whose placement exceeds the remaining work, for one with raster
+/// effects on a clipping path in it, and inside the art of its own symbol or of [`MAX_DEPTH`] recolored instances.
+fn recolored_instance(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    if !can_recolor_instance(n) {
+        return None;
+    }
+    if report.recolored_symbols.len() >= MAX_DEPTH || report.recolored_symbols.contains(symbol) {
+        return None;
+    }
+    let source = out.symbols.iter().find(|s| s.name == *symbol)?.art.clone();
+    if !holds_stage(&source) || holds_raster_clip(&source) {
+        return None;
+    }
+    let limit = report.live_left.min(2 * effects::MAX_IMAGE_DRAWS + 1);
+    let mut left = limit;
+    let placed = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        // The placement hook reserves only the growth from slicing the source.
+        if !vectorcraft_doc::live::reserve_placement_work(|| source.count_with_masks() + 1) {
+            return (None, 0);
+        }
+        let art = effects::instance_as_drawn(Some(out), n, Some(&vectorcraft_render::instance_art(&source, n)));
+        let used = art.as_ref().map_or(0, Node::count_with_masks);
+        (art, used)
+    });
+    report.live_left -= limit - left;
+    let (art, _) = placed?;
+    let art = art?;
+    let mut budget = report.live_raster;
+    let reserved = reserve_stage_images(out, &art, 1, Some(&report.spot_plates), &mut budget).is_some();
+    let recolored = effects::adjust_in_document(out, &art, None)?;
+    if !reserved {
+        return Some(recolored);
+    }
+    report.live_raster = budget;
+
+    report.recolored_symbols.push(symbol.clone());
+    let made = staged_with_own_effects(out, &recolored, report, in_definition, !has_own_adjustment(n));
+    report.recolored_symbols.pop();
+    Some(made.unwrap_or(recolored))
+}
+
+fn can_recolor_instance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && effects::has_adjustment(n) && effects::keeps_canvas_type(n)
+}
+
+/// Does a clipping path contain an instance that staging can replace with art?
+fn holds_recolorable_instance(n: &Node) -> bool {
+    can_recolor_instance(n)
+        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_recolorable_instance(c)))
+        || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_recolorable_instance(&m.art))
+}
+
 /// Does live object `n` draw its members' own images, as a group does ([`effects::keeps_canvas_type`]),
 /// and hold one that the Transform effects after a Rasterize effect move ([`holds_stage`])? Not when a
 /// clipping path in it has raster effects ([`holds_raster_clip`]).
@@ -1383,26 +1463,31 @@ fn moves_live_images(n: &Node) -> bool {
         && !holds_raster_clip(n)
 }
 
-/// Does `n` or anything inside it clip by art with raster effects? Such art clips by its outline in a
-/// live object, and its image would clip by a box.
+/// Does `n` or anything inside it clip by art with raster effects or hold a recolorable instance in
+/// its clipping path? Images in the clipping path contribute their boxes instead of the live outlines.
 fn holds_raster_clip(n: &Node) -> bool {
     fn has_raster(n: &Node) -> bool {
         !raster_fx(n).is_empty() || holds_stage(n) || n.children().is_some_and(|ch| ch.iter().any(|c| has_raster(c)))
     }
     let Some(ch) = n.children() else { return false };
-    (n.clips() && ch.first().is_some_and(|clip| has_raster(clip))) || ch.iter().any(|c| holds_raster_clip(c))
+    (n.clips() && ch.first().is_some_and(|clip| has_raster(clip) || holds_recolorable_instance(clip)))
+        || ch.iter().any(|c| holds_raster_clip(c))
 }
 
 /// The group of the objects that `n` draws, with the effects and attributes of `n`, for a live object
 /// whose members' images move ([`moves_live_images`]): each of those objects then gets its image as one in
-/// a group does. A repeat or an Intertwine group stays one element of a knockout group around it. `None`
-/// for any other object, and when expansion or the members' images exceed the export's remaining work.
-fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<Node> {
+/// a group does. The color adjustments of `n` recolor the objects in the group. A repeat or an Intertwine
+/// group stays one element of a knockout group around it. `None` for any other object, and when expansion
+/// or the members' images exceed the export's remaining work. The flag tells the caller whether
+/// to stage the group's own effects.
+fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<(Node, bool)> {
     if !moves_live_images(n) || report.live_raster.images == 0 || report.live_raster.pixels == 0 {
         return None;
     }
-    // A translated grid uses the same image sizes in each cell. Check one cell before making copies.
+    // A translated grid uses the same image sizes in each cell. Check one cell before making copies, unless
+    // the images are made of recolored art, which can have other spot inks.
     if let NodeKind::Repeat(r) = &n.kind
+        && !effects::has_adjustment(n)
         && matches!(&r.kind, vectorcraft_doc::RepeatKind::Grid { flip_rows: false, flip_cols: false, .. })
     {
         let copies = r.instances(Some(out));
@@ -1417,17 +1502,26 @@ fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport, i
     let expanded = effects::expanded_live_group_charged(Some(out), n, &mut left);
     report.live_left -= limit - left;
     let (mut group, _) = expanded?;
+    group.take_effects_as_group(n);
     let mut budget = report.live_raster;
     reserve_stage_images(out, &group, 1, Some(&report.spot_plates), &mut budget)?;
     report.live_raster = budget;
+    let stage_own = if effects::has_adjustment(&group)
+        && let Some(recolored) = effects::adjust_in_document(out, &group, None)
+    {
+        let stage_own = !has_own_adjustment(&group);
+        group = recolored;
+        stage_own
+    } else {
+        true
+    };
 
-    group.take_effects_as_group(n);
     if n.extras().attrs.is_some() {
         group.extras_mut().attrs = n.extras().attrs.clone();
     }
     if !matches!(n.kind, NodeKind::Blend { .. }) {
         group.knockout = Knockout::Off;
-        return Some(group);
+        return Some((group, stage_own));
     }
     let steps_knock_out = n.knockout.resolve(report.staged_knockout) && vectorcraft_doc::blend::knockout_shows(&group);
     // A definition with no enclosing knockout keeps the setting for its instances to resolve.
@@ -1444,7 +1538,7 @@ fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport, i
         children.push(Arc::new(steps));
         group.knockout = Knockout::Off;
     }
-    Some(group)
+    Some((group, stage_own))
 }
 
 /// Estimate the images that staging makes in this subtree. Nested live objects reserve their own work.
@@ -1459,17 +1553,26 @@ fn reserve_stage_images(
         return Some(());
     }
     vectorcraft_doc::cancel::check().ok()?;
+    // Recoloring can add spot plates to the images that staging makes.
+    let recolored = if is_container(n) && effects::has_adjustment(n) && holds_stage(n) {
+        let swatches = |name: &str| effects::addons::duotone::swatch_kind(out, name);
+        effects::adjust(n, None, &swatches, &mut |_, _| None, &|key| out.images.contains_key(key))
+    } else {
+        None
+    };
+    let stage_own = recolored.is_none() || !has_own_adjustment(n);
+    let n = recolored.as_ref().unwrap_or(n);
     if let Some(frame) = n.type_path_shape() {
         reserve_stage_images(out, &frame, copies, spot_plates, budget)?;
     }
     if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
         reserve_stage_images(out, &mask.art, copies, None, budget)?;
     }
-    let placed = effects::placed_image_group(n);
+    let placed = stage_own.then(|| effects::placed_image_group(n)).flatten();
     if let Some(group) = placed.as_ref().filter(|g| below_only(g)) {
         return reserve_stage_members(out, group, copies, spot_plates, budget);
     }
-    if placed.is_some() || effects::rasterize_stage(n).is_some() {
+    if placed.is_some() || (stage_own && effects::rasterize_stage(n).is_some()) {
         // Each painted stage makes at least one placement and one image.
         if copies > budget.images.min(budget.placements) {
             return None;
@@ -1492,7 +1595,9 @@ fn reserve_stage_members(
     spot_plates: Option<&BTreeSet<String>>,
     budget: &mut LiveRasterBudget,
 ) -> Option<()> {
-    n.children()?.iter().try_for_each(|child| reserve_stage_images(out, child, copies, spot_plates, budget))
+    let members = n.children()?;
+    let first = usize::from(skips_clip_staging(n, members));
+    members[first..].iter().try_for_each(|child| reserve_stage_images(out, child, copies, spot_plates, budget))
 }
 
 /// The image count, pixels per image including earlier stages, and exported placements.
@@ -1536,18 +1641,22 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
     pixels.saturating_add(nested_stage_pixels(out, &source, left - 1))
 }
 
-/// The members of group or layer `n` with [`staged`] applied, `None` when none changes. A clipping path
-/// that holds a live object whose members' images move stays as it is: the outlines in it clip, and
-/// images would clip by their boxes.
-fn staged_members(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<Vec<Arc<Node>>> {
+/// A clipping path keeps its live outlines and its symbol instances. Images contribute their boxes
+/// to the clipping region, while symbol instances contribute nothing.
+fn skips_clip_staging(n: &Node, members: &[Arc<Node>]) -> bool {
     fn holds_live_images(n: &Node) -> bool {
         moves_live_images(n) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_live_images(c)))
     }
+    n.clips() && members.first().is_some_and(|clip| holds_live_images(clip) || holds_recolorable_instance(clip))
+}
+
+/// The members of group or layer `n` with [`staged`] applied, `None` when none changes.
+fn staged_members(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<Vec<Arc<Node>>> {
     let members = n.children()?;
     let enclosing = report.staged_knockout;
     report.staged_knockout = n.knocks_out(enclosing);
     let staged = match members.split_first() {
-        Some((clip, clipped)) if n.clips() && holds_live_images(clip) => staged_all(out, clipped, report, in_definition).map(|mut all| {
+        Some((clip, clipped)) if skips_clip_staging(n, members) => staged_all(out, clipped, report, in_definition).map(|mut all| {
             all.insert(0, clip.clone());
             all
         }),
@@ -1653,13 +1762,13 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         changed = true;
     }
     report.staged_knockout = false;
+    // The symbols take their staged art after all of them and the patterns are staged, because an instance
+    // with a color adjustment in one of those is made of the art its symbol has in `doc`.
+    let mut symbols = vec![];
     for i in 0..out.symbols.len() {
         let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
-        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| staged(&mut out, &a, report, true)))
-            && let Some(s) = out.symbols.get_mut(i)
-        {
-            s.art = Arc::new(art);
-            changed = true;
+        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| staged(&mut out, &a, report, true))) {
+            symbols.push((i, art));
         }
     }
     for i in 0..out.patterns.len() {
@@ -1668,6 +1777,12 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
             && let Some(p) = out.patterns.get_mut(i)
         {
             p.art = art;
+            changed = true;
+        }
+    }
+    for (i, art) in symbols {
+        if let Some(s) = out.symbols.get_mut(i) {
+            s.art = Arc::new(art);
             changed = true;
         }
     }
@@ -2044,6 +2159,136 @@ mod tests {
             let pdf = super::export_pdf(&doc, &Default::default()).unwrap();
             assert_type_clip_art(&doc, &vectorcraft_pdf::import(&pdf).unwrap());
         }
+    }
+
+    #[test]
+    fn a_group_adjustment_keeps_its_own_rasterize_and_transform_for_the_bake() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+        use vectorcraft_render::effects;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let stage = vec![
+            Effect { id: "rasterize".into(), params: json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true },
+        ];
+        let mut member = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        member.appearance.effects = stage.clone();
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
+        group.appearance.effects = stage;
+        group.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
+        assert!(effects::rasterize_stage(&group).is_none());
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let mut budget = report.live_raster;
+        budget.images = 1;
+        super::reserve_stage_images(&doc, &group, 1, None, &mut budget).unwrap();
+        assert_eq!(budget.images, 0);
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let out = super::staged_document(&doc, &mut report).unwrap();
+        let group = &out.layers[0].children().unwrap()[0];
+        assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["rasterize", "distort.transform"]);
+        assert!(matches!(group.children().unwrap()[0].kind, NodeKind::Image(_)));
+    }
+
+    #[test]
+    fn a_recolored_instance_nested_in_a_clipping_path_stays_an_instance() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let mut art = Node::path(doc.alloc_id(), square.clone(), Appearance::default_art());
+        art.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true },
+        ];
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
+        let inner = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+        let clip = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        let clipped = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true });
+        assert!(super::holds_raster_clip(&group));
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let out = super::staged_document(&doc, &mut report).unwrap();
+        let group = &out.layers[0].children().unwrap()[0];
+        let clip = &group.children().unwrap()[0];
+        let inner = &clip.children().unwrap()[0];
+        assert!(matches!(inner.children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    }
+
+    /// A symbol whose opacity mask shows a recolored instance of the symbol itself, and whose only image
+    /// that moves is hidden, is staged once: the instance in the mask stays an instance.
+    #[test]
+    fn a_recolored_instance_in_its_symbols_own_mask_ends_staging() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, OpacityMask, Symbol};
+
+        let mut d = Document::new(100.0, 100.0);
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut instance = || {
+            let kind = NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut n = Node::new(d.alloc_id(), kind);
+            n.appearance.effects = vec![effect("addon.color.invert", json!({}))];
+            n
+        };
+        let (shown, masking) = (instance(), instance());
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let mut hidden = Node::path(d.alloc_id(), square, Appearance::default_art());
+        hidden.appearance.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"rotate": 45}))];
+        hidden.visible = false;
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(hidden)]);
+        assert!(super::holds_stage(&art));
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(masking, true)));
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        d.insert(Some(d.layers[0].id), 0, shown).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        let out = super::staged_document(&d, &mut report).unwrap();
+        let object = &out.layers[0].children().unwrap()[0];
+        assert!(matches!(object.kind, NodeKind::Group { .. }), "the art takes the place of the instance");
+        let mut masks = vec![];
+        object.walk(&mut |n| {
+            if let Some(mask) = &n.extras().mask {
+                masks.push(matches!(mask.art.kind, NodeKind::SymbolInstance { .. }));
+            }
+        });
+        assert_eq!(masks, [true]);
+        assert!(report.recolored_symbols.is_empty());
+    }
+
+    /// Past the export's image limit, a recolored instance is the group of its recolored art, whose
+    /// Rasterize and Transform effects are left for the bake.
+    #[test]
+    fn a_recolored_instance_stays_placed_when_the_staging_image_budget_is_empty() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol};
+        use vectorcraft_render::effects;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let mut member = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        member.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true },
+        ];
+        assert!(effects::rasterize_stage(&member).is_some());
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(member) });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.live_raster.images = 0;
+        let group = super::staged(&mut doc, &instance, &mut report, false).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        assert!(!effects::has_adjustment(&group));
+        let member = &group.children().unwrap()[0];
+        assert_eq!(member.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["rasterize", "distort.transform"]);
     }
 
     /// The groups that stand in for a symbol instance while its raster effects become images and

@@ -1606,9 +1606,9 @@ fn images_of_a_type_frame_share_the_outer_image_limit() {
 }
 
 /// The canvas keeps type whose own effects place an image of it as type in the art of an instance with a
-/// raster effect. It outlines the type when the instance reshapes or recolors the art, or passes an effect
-/// on to it, when a group in the art recolors it, when the type has a visible effect on a fill or
-/// stroke that paints, and when the type is a clipping path.
+/// raster effect or a color adjustment, also in a group with one. It outlines the type when the instance
+/// reshapes the art or passes an effect on to it, when the type has a visible effect on a fill or stroke
+/// that paints, and when the type is a clipping path.
 #[test]
 fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     if !fonts() {
@@ -1634,8 +1634,8 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
         ("a shadow around a clip group", shaded(), &clipped, 1),
         ("a shadow around type without an image", shaded(), &plain, 0),
         ("a shadow on the type's own fill", shaded(), &fill_shadow, 0),
-        ("a shadow around a recolored group", shaded(), &recolored, 0),
-        ("a color adjustment", around(vec![recolor()]), &art, 0),
+        ("a shadow around a recolored group", shaded(), &recolored, 1),
+        ("a color adjustment", around(vec![recolor()]), &art, 1),
         ("a Transform effect", around(vec![transform(json!({"rotate": 30}))]), &art, 0),
         ("an effect of the fill", with_row(shaded(), false, vec![shadow(1.0, 1.0, 0.0)]), &art, 0),
     ];
@@ -1646,11 +1646,13 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_an_instances_art() {
     }
 }
 
-/// The canvas keeps type whose own effects place an image of it as type in the art of a blend, a repeat or
-/// an Intertwine group with a raster effect. It outlines the type when the object recolors the art, when a
-/// Repeater's boundary distorts it and when an envelope bends it, and it outlines type without such an image.
+/// The canvas keeps type whose own effects place an image of it as type in the art of a blend with Knockout
+/// Group off, a repeat or an Intertwine group with a raster effect or a color adjustment. It outlines the
+/// type when a Repeater's boundary distorts it and when an envelope bends it, and it outlines type without
+/// such an image.
 #[test]
 fn the_canvas_keeps_type_with_an_image_of_its_own_in_the_art_of_live_objects() {
+    use vectorcraft_doc::Knockout;
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
     use vectorcraft_doc::repeater::BoundaryDistortion;
 
@@ -1668,6 +1670,8 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_the_art_of_live_objects() {
     let around = |kind: NodeKind, effects: Vec<Effect>| {
         let mut n = Node::new(NodeId(1), kind);
         n.appearance.effects = effects;
+        // The canvas draws a blend that knocks out from its steps, not from this art.
+        n.knockout = Knockout::Off;
         n
     };
     let blend = |effects: fn() -> Vec<Effect>| NodeKind::Blend {
@@ -1688,13 +1692,17 @@ fn the_canvas_keeps_type_with_an_image_of_its_own_in_the_art_of_live_objects() {
         fidelity: 50.0,
         editing: false,
     };
-    let recolor = fx("adjust.brightnessContrast", json!({"brightness": 50}));
+    let recolored = |kind: NodeKind| around(kind, vec![fx("adjust.brightnessContrast", json!({"brightness": 50}))]);
+    let repeat = || NodeKind::Repeat(RepeatSpec::grid(vec![lettered(2, turned())], 20.0, 20.0));
+    let intertwine = || NodeKind::Intertwine { children: vec![lettered(2, turned()), lettered(3, turned())] };
     let cases = [
         ("a blend", shaded(blend(turned)), true),
-        ("a repeat", shaded(NodeKind::Repeat(RepeatSpec::grid(vec![lettered(2, turned())], 20.0, 20.0))), true),
-        ("an Intertwine group", shaded(NodeKind::Intertwine { children: vec![lettered(2, turned()), lettered(3, turned())] }), true),
+        ("a repeat", shaded(repeat()), true),
+        ("an Intertwine group", shaded(intertwine()), true),
+        ("a recolored blend", recolored(blend(turned)), true),
+        ("a recolored repeat", recolored(repeat()), true),
+        ("a recolored Intertwine group", recolored(intertwine()), true),
         ("a blend of type without an image", shaded(blend(Vec::new)), false),
-        ("a recolored blend", around(blend(turned), vec![recolor]), false),
         ("a distorted Repeater", shaded(NodeKind::Repeat(repeater)), false),
         ("an envelope", shaded(envelope), false),
     ];
