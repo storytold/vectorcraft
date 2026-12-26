@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
@@ -736,16 +737,22 @@ fn run_bounds_seen() {
 fn run_bounds_seen() {}
 
 /// Whether `n` paints something in a blend mode other than Normal over the art below it, its
-/// shadows and outer glows included.
+/// shadows and outer glows included. Guides and groups or layers that contain only guides paint
+/// nothing on their own. A stroke without width counts if it has a visible effect or gains width in
+/// the steps to the next or previous key of a blend. Blend steps can use the blend modes of hidden
+/// keys and guide paths.
 fn reads_backdrop(n: &Node) -> bool {
+    if !n.visible || n.is_guide() {
+        return false;
+    }
     let blends = |fx: &[Effect]| effects::raster_effects(fx).iter().any(|fx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal));
     // The pieces of a compound path don't paint.
-    let members = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })).into_iter().flatten();
-    n.visible
-        && (n.blend != BlendMode::Normal
-            || blends(&n.appearance.effects)
-            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
-            || (!n.isolate && (n.blends_through_with(&mut |_| false) || members.into_iter().any(|c| reads_backdrop(c)))))
+    let walks_members = n.children().is_some() && !matches!(n.kind, NodeKind::Compound { .. });
+    let blends_here = n.blend != BlendMode::Normal
+        || blends(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && blends(i.effects()))
+        || (!n.isolate && !walks_members && without_empty_strokes(n).blends_through_with(&mut |_| false));
+    (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, reads_backdrop))
 }
 
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
@@ -3185,12 +3192,7 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
         BrushKind::Bristle(_) => true,
         BrushKind::Scatter(_) | BrushKind::Art(_) | BrushKind::Pattern(_) => brush.art().into_iter().any(|art| {
             let mut named = false;
-            art.walk(&mut |n| {
-                named |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-                    || stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
-                    || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-                    || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
-            });
+            art.walk(&mut |n| named |= draws_other_art(n));
             // The canvas draws the art of a brush even when its root is hidden.
             let shown = Node { visible: true, ..art.clone() };
             named || o.shows_transparency(doc, &shown) || o.draws_see_through_image(&shown)
@@ -3588,7 +3590,8 @@ fn flatten_expanded_with(
     let mut d = doc.clone();
     let changed = normalize_layer_transparency(&mut d, o);
     let mut roots = vec![];
-    for l in d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
+    // The art of a layer at 0% opacity does not draw, so it covers nothing.
+    for l in d.layers.iter().filter(|l| l.visible && l.opacity > 0.0 && !matches!(l.kind, NodeKind::Layer { template: true, .. })) {
         let children = l.children().map_or(&[][..], Vec::as_slice);
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
@@ -3600,11 +3603,9 @@ fn flatten_expanded_with(
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
-        if changed {
-            if o.no_transparency.is_some() {
-                for l in &mut d.layers {
-                    sanitize_container_transparency(Arc::make_mut(l));
-                }
+        if changed && o.no_transparency.is_some() {
+            for l in &mut d.layers {
+                sanitize_container_transparency(Arc::make_mut(l));
             }
             return Ok(Some(d));
         }
@@ -3627,10 +3628,173 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
-        changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes);
+        if o.no_transparency.is_none() {
+            // A layer at 0% opacity stays as it is, fills and clipping paint too: its art is not flattened.
+            if l.opacity <= 0.0 {
+                continue;
+            }
+            // Knockout Group that does not change the art of the layer is turned off: art that is
+            // flattened over a knockout group is drawn without the art of that group.
+            if l.knockout == Knockout::On && !setting_changes_art(l) {
+                Arc::make_mut(l).knockout = Knockout::Off;
+            }
+        }
+        changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes, true);
     }
     d.layers = layers;
     changed
+}
+
+/// Whether the look of layer `n` moves into a group that is flattened as one object. In a file
+/// without transparency ([`FlattenOptions::no_transparency`]) it does for any look that isn't the
+/// default. Otherwise it does for a layer at the top of the document (`top`) that draws and shows
+/// transparency of its own, has effects, or whose Isolate Blending or Knockout Group can change
+/// how its art looks ([`setting_changes_art`]): the objects flattened are those directly in such
+/// layers, so a sublayer is flattened with its own look already.
+fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
+    if o.no_transparency.is_some() {
+        return !n.has_default_transparency() || n.shows_own_transparency();
+    }
+    let draws = n.visible && n.opacity > 0.0 && !n.is_template();
+    top && draws && (n.shows_own_transparency() || setting_changes_art(n))
+}
+
+/// Whether Isolate Blending or Knockout Group of layer `n` can change how its art looks: something in
+/// the layer blends with the art below, or shows transparency. Art kept elsewhere
+/// ([`draws_other_art`]) can do so unseen. The see-through pixels of an image show the objects below
+/// it in a knockout group too, so an image alone does not count, but a piece of a warped image removes
+/// what is below all of its outline ([`Node::knockout_outline`]). Guides, and groups and layers that
+/// hold only guides, do not count, but the keys of a blend do when they are hidden or guides: its
+/// steps draw with their opacity and blend modes. Strokes without width count if they have a
+/// visible effect or gain width in the steps to the next or previous key of a blend.
+fn setting_changes_art(n: &Node) -> bool {
+    let members = || n.children().into_iter().flatten();
+    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, &|m| counts(m) && holds_visible_objects(m)));
+    (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(&draws_other_art)))
+        || (n.knockout == Knockout::On
+            && holds(&|m| without_empty_strokes(m).shows_own_transparency() || m.knockout_outline().is_some() || draws_other_art(m)))
+}
+
+/// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
+/// skips hidden objects and guides except where a blend uses them in its steps.
+fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool {
+    n.visible && !n.is_guide() && (counts(n) || (!matches!(n.kind, NodeKind::Compound { .. }) && any_drawn_member(n, |c| any_shown(c, counts))))
+}
+
+/// Checks whether `counts` holds for a member, using step visibility and possible stroke widths for blend keys.
+/// The steps run between adjacent keys only.
+fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool) -> bool {
+    let Some(members) = n.children() else { return false };
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return members.iter().any(|member| counts(member));
+    }
+    members.iter().enumerate().any(|(i, key)| {
+        let next_to = [i.checked_sub(1), i.checked_add(1)].into_iter().flatten().filter_map(|k| members.get(k)).map(Arc::as_ref);
+        match blend_key_as_drawn(key, &next_to.collect::<Vec<&Node>>()) {
+            Some(step_key) => counts(&step_key),
+            None => counts(key),
+        }
+    })
+}
+
+/// What the steps blend a key with: the objects whose fills and strokes pair with the key's own, and,
+/// by address, those that each member of the key pairs with.
+#[derive(Default)]
+struct StepPairs<'n> {
+    own: Vec<&'n Node>,
+    members: HashMap<*const Node, Vec<&'n Node>>,
+}
+
+impl<'n> StepPairs<'n> {
+    fn of(key: &'n Node, others: &[&'n Node]) -> Self {
+        let mut found = Self::default();
+        for &other in others {
+            found.add(key, other);
+        }
+        found
+    }
+
+    fn add(&mut self, key: &'n Node, other: &'n Node) {
+        let is_group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
+        let pairs = vectorcraft_doc::blend::member_pairs_of(key, other);
+        match pairs {
+            // A path stands in for a group of one: its strokes blend with those of the group's members.
+            Some(pairs) if !is_group(key) => {
+                for with in pairs.into_iter().filter_map(|(_, with)| with) {
+                    self.add(key, with);
+                }
+            }
+            Some(pairs) => {
+                for (member, with) in pairs.into_iter().filter_map(|(member, with)| member.zip(with)) {
+                    self.members.entry(std::ptr::from_ref(member)).or_default().push(with);
+                }
+                // The strokes of a group have none to blend with in a path that stands in for one.
+                if is_group(other) {
+                    self.own.push(other);
+                }
+            }
+            None => self.own.push(other),
+        }
+    }
+}
+
+/// Copies a key and its group members as needed to show hidden objects, guides, and strokes that gain
+/// width in the steps to `others`, the objects that the steps blend the key with.
+fn blend_key_as_drawn(key: &Node, others: &[&Node]) -> Option<Node> {
+    let pairs = StepPairs::of(key, others);
+    let mut copy = (!key.visible || matches!(key.kind, NodeKind::Path { guide: true, .. })).then(|| key.clone());
+    if let Some(copy) = &mut copy {
+        copy.visible = true;
+        if let NodeKind::Path { guide, .. } = &mut copy.kind {
+            *guide = false;
+        }
+    }
+    let empty = |s: &vectorcraft_doc::StrokeLayer| s.width <= 0.0 && s.visible && !s.paint.is_none();
+    if key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if empty(s))) {
+        for row in pairs.own.iter().flat_map(|other| vectorcraft_doc::blend::rows_taking_width(&key.appearance, &other.appearance)) {
+            if key.appearance.stroke_at(Some(row)).is_some_and(empty)
+                && let Some(s) = copy.get_or_insert_with(|| key.clone()).appearance.stroke_at_mut(Some(row))
+            {
+                s.width = 1.0;
+            }
+        }
+    }
+    if let NodeKind::Group { children, .. } = &key.kind {
+        for (index, child) in children.iter().enumerate() {
+            let with = pairs.members.get(&Arc::as_ptr(child)).map_or(&[][..], Vec::as_slice);
+            if let Some(step_child) = blend_key_as_drawn(child, with)
+                && let NodeKind::Group { children, .. } = &mut copy.get_or_insert_with(|| key.clone()).kind
+            {
+                children[index] = Arc::new(step_child);
+            }
+        }
+    }
+    copy
+}
+
+/// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
+/// placed file, a brush or a pattern. The fills and strokes of characters and of the frame or path
+/// of type count. Hidden fills and strokes, and strokes without a width, do not.
+fn draws_other_art(n: &Node) -> bool {
+    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+        || stored_items(n).filter(|i| effects::paints(i)).any(|i| pattern(i.paint()) || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+            r.inline.is_some() || pattern(&r.style.fill) || (r.style.stroke_width > 0.0 && pattern(&r.style.stroke))
+        }))
+        || n.extras().colorize.as_deref().is_some_and(pattern)
+}
+
+/// Whether `n` is a visible object or holds one: an empty layer or group and a guide draw nothing.
+/// Compound paths, blends, envelopes and repeats draw art made from the objects in them, which can
+/// show when those are hidden or guides.
+fn holds_visible_objects(n: &Node) -> bool {
+    fn has_object(n: &Node) -> bool {
+        n.children().is_none_or(|members| members.iter().any(|c| has_object(c)))
+    }
+
+    let makes_art = |m: &Node| !matches!(m.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Intertwine { .. });
+    any_shown(n, &|m| makes_art(m) && has_object(m))
 }
 
 pub(super) fn clear_transparency(n: &mut Node) {
@@ -3672,6 +3836,31 @@ fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes
     })
 }
 
+/// Borrows `n` or copies it without nonpositive-width strokes that have no visible effect.
+/// The filter includes the type path appearance and leaves child nodes alone.
+fn without_empty_strokes(n: &Node) -> Cow<'_, Node> {
+    let draws = |i: &AppearanceItem| effects::draws_effects(n, i) && i.effects().iter().any(|e| e.visible);
+    let empty = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) && !draws(i);
+    if !stored_items(n).any(empty) {
+        return Cow::Borrowed(n);
+    }
+    let remove = |a: &mut Appearance| {
+        for i in (0..a.items.len()).rev() {
+            if empty(&a.items[i]) {
+                a.remove_item(i);
+            }
+        }
+    };
+    let mut copy = n.clone();
+    remove(&mut copy.appearance);
+    if let NodeKind::Text(t) = &mut copy.kind
+        && let Some(a) = t.type_path_paint.as_deref_mut()
+    {
+        remove(a);
+    }
+    Cow::Owned(copy)
+}
+
 /// Remove the strokes of `n` and of the art in it that have no width and no effects. They paint
 /// nothing, but their opacity counts as transparency.
 fn remove_empty_strokes(n: &mut Node) {
@@ -3699,10 +3888,13 @@ fn baked_art_shows_transparency(d: &Document, n: &Node, o: &FlattenOptions) -> b
 /// by one with the same look: objects that they paint over each other are in one set, each set in
 /// paint order. A see-through object then flattens only its own set. All of `art` in one set when
 /// `n` clips or has transparency or effects, paints more than flat colors, or holds a visible object
-/// whose reach is not known.
-fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Node>>> {
+/// whose reach is not known. Isolated blending and a knockout group act where members overlap, so
+/// they allow several sets, but not in a file without transparency
+/// ([`FlattenOptions::no_transparency`]).
+fn painted_apart(d: &Document, n: &Node, o: &FlattenOptions, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Node>>> {
     let flat = |i: &AppearanceItem| !effects::paints(i) || matches!(i.paint(), Paint::Solid { .. });
-    if art.len() < 2 || n.clips() || !n.has_default_transparency() || n.shows_own_transparency() || !n.appearance.items.iter().all(flat) {
+    let whole = n.shows_own_transparency() || (o.no_transparency.is_some() && !n.has_default_transparency());
+    if art.len() < 2 || n.clips() || whole || !n.appearance.items.iter().all(flat) {
         return vec![art];
     }
     let symbols = d.symbol_boxes();
@@ -3711,7 +3903,7 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
         let mut painted = Node::group(n.id, vec![c.clone()]);
         painted.appearance = n.appearance.clone();
         let b = vectorcraft_render::painted_bounds_with(&symbols, &painted).filter(finite).map(|b| b.inflate(1.0, 1.0));
-        if b.is_none() && c.visible && !c.is_guide() {
+        if b.is_none() && holds_visible_objects(c) {
             return vec![art];
         }
         boxes.push(b);
@@ -3721,7 +3913,9 @@ fn painted_apart(d: &Document, n: &Node, art: Vec<Arc<Node>>) -> Vec<Vec<Arc<Nod
     sets.iter().map(|set| set.iter().map(|&i| art[i].clone()).collect()).collect()
 }
 
-fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
+/// [`normalize_layer_transparency`] of `n` and the layers in it; `top`: `n` is a layer at the top of
+/// the document.
+fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup, top: bool) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
     let clips = n.clips();
@@ -3729,7 +3923,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if c.is_layer() {
-                changed |= normalize_node_transparency(d, Arc::make_mut(c), o, brushes);
+                changed |= normalize_node_transparency(d, Arc::make_mut(c), o, brushes, false);
             }
         }
     }
@@ -3740,7 +3934,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
         && n.visible
         && !n.is_template()
         && n.children().and_then(|children| children.first()).is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
-    let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
+    let has_transparency = flattens_own_look(n, o, top);
 
     // So do the fills and strokes of a layer: art that only they paint can lie under a see-through
     // object of the layer or of one above it, and flat regions hold only what is flattened.
@@ -3760,7 +3954,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
             n.set_clips(false);
             changed |= has_transparency;
         } else {
-            let sets = painted_apart(d, n, art);
+            let sets = painted_apart(d, n, o, art);
             let mask = n.extras_mut().mask.take();
             // A random effect takes its seed from the id of what it is on. Art with effects is one set.
             let seeded = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded);
@@ -4677,6 +4871,223 @@ mod tests {
             let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
             let brush = Brush { name: "Outer".into(), kind };
             assert_eq!(can_paint_see_through(&d, &FlattenOptions::default(), &brush), brushed, "brushed {brushed}, on the frame {on_frame}");
+        }
+    }
+
+    /// Isolate Blending and Knockout Group of a layer count when an object in it draws art kept
+    /// elsewhere, which can be see-through or blend. An opaque object and an image do not count. A
+    /// piece of a warped image counts for Knockout Group. Blend steps can draw hidden keys, guides,
+    /// and strokes that gain width. Hidden fills and strokes, empty strokes without visible
+    /// effects, and the stored appearance of compound path members do not count.
+    #[test]
+    fn a_layers_settings_count_with_art_from_a_symbol_pattern_or_brush() {
+        let pattern = || Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        let square = |look| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        let text = |change: &dyn Fn(&mut vectorcraft_doc::TextObject)| {
+            let mut t = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "H", Default::default());
+            change(&mut t);
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let mut brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        brushed.stroke_mut().unwrap().brush = Some("Dots".into());
+        let image =
+            ImageObject { key: "photo".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        let clip = square(Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut piece = Node::group(NodeId(4), vec![Arc::new(clip), Arc::new(image.clone())]);
+        piece.set_clips(true);
+        piece.extras_mut().warp_piece = true;
+        let mut hidden_fill = Appearance::basic(pattern(), Paint::None, 0.0);
+        hidden_fill.fill_mut().unwrap().visible = false;
+        let mut hidden_brush = brushed.clone();
+        hidden_brush.stroke_mut().unwrap().visible = false;
+        let blending = |guide_path: bool| {
+            let mut n = square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.blend = BlendMode::Multiply;
+            let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+            *guide = guide_path;
+            n
+        };
+        let mut guides = Node::group(NodeId(5), vec![Arc::new(blending(true))]);
+        guides.blend = BlendMode::Multiply;
+        let mut compound = Node::new(NodeId(6), NodeKind::Compound { children: vec![Arc::new(blending(true))], rule: FillRule::NonZero });
+        compound.blend = BlendMode::Multiply;
+        let mut empty_compound = Node::new(NodeId(7), NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
+        empty_compound.blend = BlendMode::Multiply;
+        // A blend shows its steps between hidden keys too.
+        let mut key = blending(false);
+        key.visible = false;
+        let steps = NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key)], spec: Default::default() };
+        let mut hidden_keys = Node::new(NodeId(8), steps);
+        let normal_with_hidden_keys = hidden_keys.clone();
+        hidden_keys.blend = BlendMode::Multiply;
+        let empty_group = Arc::new(Node::group(NodeId(9), vec![]));
+        let mut empty_blend = Node::new(NodeId(10), NodeKind::Blend { children: vec![empty_group], spec: Default::default() });
+        empty_blend.blend = BlendMode::Multiply;
+        let guide_keys = NodeKind::Blend { children: vec![Arc::new(blending(true)), Arc::new(blending(true))], spec: Default::default() };
+        let normal_with_guide_keys = Node::new(NodeId(11), guide_keys);
+        let stroke = |width| Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+        let multiply = |width| {
+            let mut look = stroke(width);
+            look.stroke_mut().unwrap().blend = BlendMode::Multiply;
+            look
+        };
+        let mut faint = stroke(0.0);
+        faint.stroke_mut().unwrap().opacity = 0.5;
+        let mut with_effect = multiply(0.0);
+        with_effect.stroke_mut().unwrap().effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+        let mut thin_brush = brushed.clone();
+        thin_brush.stroke_mut().unwrap().width = 0.0;
+        let blend = |left, right| {
+            let children = vec![Arc::new(left), Arc::new(right)];
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let three_keys = |looks: [Appearance; 3]| {
+            let children = looks.map(|look| Arc::new(square(look))).to_vec();
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let two_members = |a, b| Node::group(NodeId(13), vec![Arc::new(square(a)), Arc::new(square(b))]);
+        let mut unpainted = stroke(1.0);
+        unpainted.stroke_mut().unwrap().paint = Paint::None;
+        let mut thin_pattern = stroke(0.0);
+        thin_pattern.stroke_mut().unwrap().paint = pattern();
+        // The first of three steps still has the pattern.
+        let pattern_steps = |other: Appearance| {
+            let mut n = blend(square(thin_pattern.clone()), square(other));
+            if let NodeKind::Blend { spec, .. } = &mut n.kind {
+                spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
+            }
+            n
+        };
+        // One more fill, without paint, so that the rows of the keys do not match.
+        let another_fill = |mut look: Appearance| {
+            look.items.insert(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
+            look
+        };
+        // The row of the wide stroke is not that of the Multiply stroke.
+        let two_strokes = |lower: Appearance, upper: Appearance| {
+            let mut look = lower;
+            look.items.extend(upper.items.iter().filter(|i| !i.is_fill()).cloned());
+            look
+        };
+        let group_key = |look| Node::group(NodeId(13), vec![Arc::new(square(look))]);
+        let compound_path = |member| Node::new(NodeId(14), NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero });
+        let mut faint_member = square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        faint_member.opacity = 0.5;
+        let mut patterned_compound = compound_path(square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        patterned_compound.appearance.set_fill(pattern());
+        // Whether Isolate Blending and Knockout Group count.
+        let cases = [
+            ("a plain square", square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)), (false, false)),
+            ("plain type", text(&|_| ()), (false, false)),
+            ("an image", image, (false, false)),
+            ("a piece of a warped image", piece, (false, true)),
+            ("a symbol", Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }), (true, true)),
+            ("a pattern", square(Appearance::basic(pattern(), Paint::None, 0.0)), (true, true)),
+            ("a brush", square(brushed.clone()), (true, true)),
+            ("a hidden pattern", square(hidden_fill), (false, false)),
+            ("a hidden brush", square(hidden_brush.clone()), (false, false)),
+            ("a hidden brush on a type path", text(&|t| t.type_path_paint = Some(Box::new(hidden_brush.clone()))), (false, false)),
+            ("a blending square", blending(false), (true, true)),
+            ("a blending guide", blending(true), (false, false)),
+            ("a blending group of guides", guides, (false, false)),
+            ("a blending compound path of guides", compound, (true, true)),
+            ("a blending compound path without pieces", empty_compound, (false, false)),
+            ("a blending blend with hidden keys", hidden_keys, (true, true)),
+            ("a blending blend containing an empty group", empty_blend, (false, false)),
+            ("a Normal blend with hidden Multiply keys", normal_with_hidden_keys, (true, true)),
+            ("a Normal blend with Multiply guide keys", normal_with_guide_keys, (true, true)),
+            ("a brush on a type path", text(&|t| t.type_path_paint = Some(Box::new(brushed.clone()))), (true, true)),
+            ("characters with a pattern", text(&|t| t.runs[0].style.fill = pattern()), (true, true)),
+            ("an inline graphic", text(&|t| t.runs[0].inline = Some(vectorcraft_doc::InlineArt::new("Dot"))), (true, true)),
+            ("a zero-width Multiply stroke", square(multiply(0.0)), (false, false)),
+            ("a zero-width stroke at half opacity", square(faint), (false, false)),
+            ("a Multiply stroke with width", square(multiply(1.0)), (true, true)),
+            (
+                "a zero-width Multiply stroke on a type path",
+                text(&|t| {
+                    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 24.0)) };
+                    t.type_path_paint = Some(Box::new(multiply(0.0)));
+                }),
+                (false, false),
+            ),
+            (
+                "a Multiply stroke with width on a type path",
+                text(&|t| {
+                    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 24.0)) };
+                    t.type_path_paint = Some(Box::new(multiply(1.0)));
+                }),
+                (true, true),
+            ),
+            ("a zero-width Multiply stroke with a visible effect", square(with_effect), (true, true)),
+            ("a blend with two zero-width Multiply strokes", blend(square(multiply(0.0)), square(multiply(0.0))), (false, false)),
+            ("a blend with two zero-width brush strokes", blend(square(thin_brush.clone()), square(thin_brush.clone())), (false, false)),
+            ("a blend with a zero-width Multiply stroke on a key", blend(square(multiply(0.0)), square(stroke(1.0))), (true, true)),
+            ("a blend with a zero-width brush stroke on a key", blend(square(thin_brush.clone()), square(stroke(1.0))), (true, true)),
+            ("a blend with a zero-width brush stroke in a group key", blend(group_key(thin_brush.clone()), group_key(stroke(1.0))), (true, true)),
+            (
+                "a wide stroke two keys from a zero-width Multiply stroke",
+                three_keys([multiply(0.0), Appearance::default(), stroke(10.0)]),
+                (false, false),
+            ),
+            (
+                "a wide stroke in the key after a zero-width Multiply stroke",
+                three_keys([multiply(0.0), stroke(10.0), Appearance::default()]),
+                (true, true),
+            ),
+            (
+                "a wide stroke in the key before a zero-width Multiply stroke",
+                three_keys([Appearance::default(), stroke(10.0), multiply(0.0)]),
+                (true, true),
+            ),
+            (
+                "a wide stroke in another row than a zero-width Multiply stroke",
+                blend(square(two_strokes(multiply(0.0), stroke(0.0))), square(two_strokes(stroke(0.0), stroke(10.0)))),
+                (false, false),
+            ),
+            (
+                "a wide stroke without paint beside a zero-width Multiply stroke",
+                blend(square(multiply(0.0)), square(unpainted.clone())),
+                (false, false),
+            ),
+            ("a wide stroke without paint beside a zero-width pattern stroke", pattern_steps(unpainted.clone()), (true, true)),
+            (
+                "a wide stroke without paint beside a zero-width pattern stroke, in rows that differ",
+                pattern_steps(another_fill(unpainted)),
+                (false, false),
+            ),
+            (
+                "a wide stroke with paint beside a zero-width pattern stroke, in rows that differ",
+                pattern_steps(another_fill(stroke(1.0))),
+                (true, true),
+            ),
+            (
+                "a wide stroke in another member than a zero-width brush stroke",
+                blend(two_members(thin_brush.clone(), stroke(0.0)), two_members(stroke(0.0), stroke(10.0))),
+                (false, false),
+            ),
+            (
+                "a zero-width brush stroke on a path that blends with a group with a wide stroke",
+                blend(square(thin_brush), group_key(stroke(10.0))),
+                (true, true),
+            ),
+            ("a compound path with a patterned member", compound_path(square(Appearance::basic(pattern(), Paint::None, 0.0))), (false, false)),
+            ("a compound path with a member at half opacity", compound_path(faint_member), (false, false)),
+            ("a compound path with its own pattern", patterned_compound, (true, true)),
+        ];
+        for (what, art, (isolated, knocked_out)) in cases {
+            // Art in a group counts too.
+            let group = Node::group(NodeId(2), vec![Arc::new(art)]);
+            let mut layer = Node::layer(NodeId(3), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(group));
+            assert!(!setting_changes_art(&layer), "{what} in a layer without settings");
+            layer.isolate = true;
+            assert_eq!(setting_changes_art(&layer), isolated, "{what} in a layer with Isolate Blending");
+            (layer.isolate, layer.knockout) = (false, Knockout::On);
+            assert_eq!(setting_changes_art(&layer), knocked_out, "{what} in a layer with Knockout Group");
+            layer.isolate = true;
+            Arc::make_mut(&mut layer.children_mut().unwrap()[0]).visible = false;
+            assert!(!setting_changes_art(&layer), "{what} in a hidden group");
         }
     }
 
