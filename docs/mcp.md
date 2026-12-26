@@ -16687,9 +16687,13 @@ effects on paths, compound paths and symbol instances. The Pathfinder effect of 
 layer, is measured without the layer's template sublayers, as an export draws it. An object counts for every artboard
 its bounds overlap, also when it reaches past the artboard's edge. A group counts whole, and so does a clipping layer
 without a Pathfinder effect. Each piece that a layer's Pathfinder effect makes counts on its own. When the layer also
-has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it, and
-the layer counts whole when it has Crop Marks, Radial Blur, an SVG filter or Rasterize on white without Create
-Clipping Mask. A clipping layer with a Pathfinder effect also counts whole with any other Rasterize or pixel filter. An
+has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
+Feather, and Rasterize with Create Clipping Mask, cut the effects listed before them to the outline of each piece; the
+effects listed after them can reach past it. The gap between two pieces, or between a piece and its shadow, has no art,
+but where the effects give a piece more than 16 separate boxes, or a layer has very many, neighboring boxes count as one
+with the gap between them. The layer counts whole when it has Crop Marks, Radial Blur, an SVG filter with a filter to
+draw, or Rasterize on white without Create Clipping Mask. When a Transform effect after one of these copies the art, each
+copy counts whole on its own, and a gap between copies has no art. A clipping layer with a Pathfinder effect also counts whole with any other Rasterize or pixel filter. An
 artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.
