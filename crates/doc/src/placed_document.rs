@@ -3824,10 +3824,13 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whether the file at a path may be read.
+    type ReadPolicy = fn(&str) -> bool;
+
     thread_local! {
         static TEST_READ_ALLOWED: Cell<bool> = const { Cell::new(true) };
         static TEST_READ_PATHS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
-        static TEST_READ_POLICY: Cell<Option<fn(&str) -> bool>> = const { Cell::new(None) };
+        static TEST_READ_POLICY: Cell<Option<ReadPolicy>> = const { Cell::new(None) };
     }
 
     fn test_read_check(path: &str) -> bool {

@@ -393,7 +393,7 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
         let sources = [0, 1, 2, 2].map(|i| cms::with_active(all[i].clone(), || watch_inks(place)));
         for ((_, noted), i) in sources.iter().zip([0, 1, 2, 2]) {
             let changed = noted.as_ref().map(|noted| all.each_ref().map(|now| noted.changed(now)));
-            assert_eq!(changed, inks.then(|| [i != 0, i != 1, i != 2]), "inks {inks}: placed in settings {i}");
+            assert_eq!(changed, inks.then_some([i != 0, i != 1, i != 2]), "inks {inks}: placed in settings {i}");
         }
         let [first, second, third, again] = sources.map(|(source, _)| source);
         assert_eq!(first.blob.proxy != second.blob.proxy, inks, "the preview shows the inks of its settings");
@@ -418,7 +418,7 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
         assert_eq!(Arc::ptr_eq(&shown[0].0, &shown[1].0), !inks, "inks {inks}: art of its own for other colors");
         for (i, (_, noted)) in shown.iter().enumerate() {
             let changed = noted.as_ref().map(|noted| all.each_ref().map(|now| noted.changed(now)));
-            assert_eq!(changed, inks.then(|| [i % 3 != 0, i % 3 != 1, i % 3 != 2]), "inks {inks}: shown in settings {}", i % 3);
+            assert_eq!(changed, inks.then_some([i % 3 != 0, i % 3 != 1, i % 3 != 2]), "inks {inks}: shown in settings {}", i % 3);
         }
         let other = cms::for_document(None, Some(cms::FOGRA52_CMYK));
         let [new, kept] = [show(&other), show(&other)];
