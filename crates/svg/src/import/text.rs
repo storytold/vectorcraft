@@ -33,7 +33,7 @@
 use craft_svg::tree::usvg;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
@@ -47,8 +47,11 @@ use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, css_style_name, spacing_scale};
 
+pub(super) use copies::needs_inline_styles;
+
 use super::css::{Styles, XNode};
-use super::{DEFAULT_FONT_SIZE, PT_PER_IN, href, vector_effect};
+use super::foreign_object::usvg_reads;
+use super::{DEFAULT_FONT_SIZE, PT_PER_IN, budget, circles, depth, href, vector_effect};
 use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -468,6 +471,8 @@ pub(super) struct TextSlots {
     inner: HashMap<String, Affine>,
     /// The glyph outlines of each text laid out so far, in text space, by index.
     outlines: RefCell<HashMap<usize, Rc<BezPath>>>,
+    /// Were elements that hold a text copied for the `<use>` elements that show them?
+    has_copies: bool,
 }
 
 impl TextSlots {
@@ -524,6 +529,36 @@ pub(super) fn prepare<'s>(
     dpi: f64,
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
+    let mut found = vec![];
+    let mut made = replaced(svg, xml, original_xml, dpi, true, &mut found);
+    // The copies can take an SVG past the limits on what usvg makes of it: it opens without them.
+    if made.1.has_copies && !is_within_limits(&made.0) {
+        found = vec![copies::LIMIT.to_string()];
+        made = replaced(svg, xml, original_xml, dpi, false, &mut found);
+    }
+    warnings.append(&mut found);
+    made
+}
+
+/// Is what usvg would make of `svg` within the limits the import refuses an SVG past?
+fn is_within_limits(svg: &str) -> bool {
+    let Ok(xml) = super::parse(svg) else { return false };
+    let Ok(spent) = budget::check(&xml, budget::Cost::limits(), usize::MAX) else { return false };
+    let Some(reuse) = circles::measure(&xml) else { return false };
+    let spent = spent.add(reuse.cost(spent.elements, circles::Usage::ONCE));
+    spent.conversions_within(vectorcraft_render::installed_memory()).is_ok() && depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_some()
+}
+
+/// [`prepare`], with copies of the elements that hold a text for the `<use>` elements that show them
+/// only when `copying`.
+fn replaced<'s>(
+    svg: &'s str,
+    xml: &roxmltree::Document,
+    original_xml: Option<&roxmltree::Document>,
+    dpi: f64,
+    copying: bool,
+    warnings: &mut Vec<String>,
+) -> (Cow<'s, str>, TextSlots) {
     let mut prefix = String::from("vectorcraft-text-");
     while xml.descendants().any(|n| n.attribute("id").is_some_and(|id| id.starts_with(&prefix))) {
         prefix.insert(0, '_');
@@ -534,12 +569,6 @@ pub(super) fn prepare<'s>(
     // The replacements, in source order: each element's range and what takes its place.
     let mut edits: Vec<(Range<usize>, String)> = vec![];
     let mut copied = 0;
-    let is_text = |n: &XNode| {
-        n.is_element()
-            && matches!(n.tag_name().name(), "text" | "flowRoot")
-            && n.tag_name().namespace() == Some(SVG_NS)
-            && !n.ancestors().any(|a| a.has_tag_name("style"))
-    };
     // The slot of each text, by element, for the `<use>` elements below.
     let mut slot_of = HashMap::new();
     let mut inst = Instances::default();
@@ -577,6 +606,10 @@ pub(super) fn prepare<'s>(
         copied = r.end;
         edits.push((r, out));
         slot_of.insert(t.id(), index);
+        // Where a `<use>` passes on the same as is passed on here, this slot serves.
+        if let Some(around) = style_t.parent_element() {
+            inst.memo.insert((index, cx.environment(around)), None);
+        }
         slots.texts.push(text);
         inst.paints.push(paints);
     }
@@ -584,10 +617,46 @@ pub(super) fn prepare<'s>(
         return (Cow::Borrowed(svg), slots);
     }
     clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-    text_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-    edits.sort_by_key(|(r, _)| r.start);
-    let mut out = String::with_capacity(svg.len());
-    let mut copied = 0;
+    copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+    quote_for_entities(svg, &mut edits);
+    (Cow::Owned(edited(svg, 0..svg.len(), edits)), slots)
+}
+
+/// Write the attributes that `edits` puts in the value of an entity in the quotes that don't end it: a `"`
+/// would end one in double quotes. Their values hold no quote ([`xml_escape`]).
+fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
+    let values = depth::in_double_quotes(svg);
+    if values.is_empty() {
+        return;
+    }
+    for (r, text) in edits {
+        let value = values.get(values.partition_point(|value| value.end <= r.start));
+        if value.is_some_and(|value| holds(value, r)) {
+            *text = text.replace('"', "'");
+        }
+    }
+}
+
+/// Does `outer` hold all of `inner`?
+fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// Is `n` a text the import reads: a `<text>` or `<flowRoot>` outside style sheets?
+fn is_text(n: &XNode) -> bool {
+    n.is_element()
+        && matches!(n.tag_name().name(), "text" | "flowRoot")
+        && n.tag_name().namespace() == Some(SVG_NS)
+        && !n.ancestors().any(|a| a.has_tag_name("style"))
+}
+
+/// The part `within` of `svg` with `edits` made: what takes the place of each range, an empty range
+/// inserting. One that starts inside another is left out.
+fn edited(svg: &str, within: Range<usize>, mut edits: Vec<(Range<usize>, String)>) -> String {
+    // What is inserted where another edit starts goes before it.
+    edits.sort_by_key(|(r, _)| (r.start, r.end));
+    let mut out = String::with_capacity(within.len());
+    let mut copied = within.start;
     for (r, s) in edits {
         if r.start < copied {
             continue;
@@ -596,8 +665,8 @@ pub(super) fn prepare<'s>(
         out.push_str(&s);
         copied = r.end;
     }
-    out.push_str(svg.get(copied..).unwrap_or(""));
-    (Cow::Owned(out), slots)
+    out.push_str(svg.get(copied..within.end).unwrap_or(""));
+    out
 }
 
 /// Is `n` a child of a `<clipPath>`?
@@ -615,6 +684,17 @@ fn qualifier<'s>(svg: &'s str, n: XNode) -> Option<&'s str> {
         .and_then(|s| s.strip_prefix('<'))
         .map(|s| s.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or(""))?;
     qname.strip_suffix(n.tag_name().name()).filter(|q| q.is_empty() || q.ends_with(':'))
+}
+
+/// The declaration that what takes the place of element `n`, written with namespace prefix `q`, needs
+/// on its outermost elements: empty where the elements around `n` bind the prefix, as only `n` itself
+/// may.
+fn binding(q: &str, n: XNode) -> String {
+    let prefix = q.strip_suffix(':');
+    if n.parent_element().is_some_and(|p| p.lookup_namespace_uri(prefix) == Some(SVG_NS)) {
+        return String::new();
+    }
+    format!(" xmlns{}=\"{SVG_NS}\"", prefix.map_or_else(String::new, |p| format!(":{p}")))
 }
 
 /// Replace each `<use>` in a clip path that shows a text by the clip placeholder of that text,
@@ -642,8 +722,9 @@ fn clip_uses(
         let Some(t) = ids.get(id) else { continue };
         let Some(&shared) = slot_of.get(&t.id()) else { continue };
         let Some(q) = qualifier(svg, u) else { continue };
-        // An undisplayed `<use>` adds nothing to the clip (usvg leaves it out as it is).
-        if cx.css.own(style_u, "display").is_some_and(|d| d.trim() == "none") {
+        // An undisplayed `<use>`, and one whose conditions or whose text's don't hold, add nothing to the
+        // clip (usvg leaves them out as they are).
+        if cx.css.own(style_u, "display").is_some_and(|d| d.trim() == "none") || !usvg_reads(u) || !usvg_reads(*t) {
             continue;
         }
         let style_t = style_ids.get(id).copied().filter(|s| s.tag_name() == t.tag_name());
@@ -664,7 +745,7 @@ fn clip_uses(
         let mut out = String::new();
         match (style_t.and_then(clipped), clipped(style_u)) {
             (Some(text_clip), Some(use_clip)) => {
-                let both = both_clips(&mut out, q, &id, &text_clip, &use_clip, parse_transform(Some(&text_xf)), marker);
+                let both = both_clips(&mut out, q, u, &id, [&text_clip, &use_clip], parse_transform(Some(&text_xf)), marker);
                 let props = match (both, props.split_once(';')) {
                     (Some(both), Some((_, rest))) => format!("clip-path:url(#{both});{rest}"),
                     _ => props,
@@ -686,73 +767,46 @@ fn clip_uses(
     }
 }
 
-/// Replace each `<use>` outside clip paths that shows a text it passes other properties on to by a
-/// group holding that text's placeholder as the `<use>` shows it ([`use_slot`]). Every other
-/// `<use>` of a text shows the text's own placeholder.
-#[allow(clippy::too_many_arguments)]
-fn text_uses(
-    svg: &str,
-    xml: &roxmltree::Document,
-    style_xml: &roxmltree::Document,
-    cx: &Ctx,
-    slot_of: &HashMap<roxmltree::NodeId, usize>,
-    slots: &mut TextSlots,
-    inst: &mut Instances,
-    edits: &mut Vec<(Range<usize>, String)>,
-    warnings: &mut Vec<String>,
-) {
-    let is_use = |n: &XNode| {
-        n.is_element()
-            && n.tag_name().name() == "use"
-            && n.tag_name().namespace() == Some(SVG_NS)
-            && !n.ancestors().any(|a| a.is_element() && a.tag_name().name() == "clipPath")
-    };
-    if !xml.descendants().any(|n| is_use(&n)) {
-        return;
-    }
-    let (ids, style_ids) = (first_ids(xml), first_ids(style_xml));
-    for (u, style_u) in xml.descendants().filter(is_use).zip(style_xml.descendants().filter(is_use)) {
-        let Some(id) = href(u).and_then(|h| h.strip_prefix('#')) else { continue };
-        let Some(t) = ids.get(id) else { continue };
-        let Some(&shared) = slot_of.get(&t.id()) else { continue };
-        let Some(style_t) = style_ids.get(id).copied().filter(|s| s.tag_name() == t.tag_name()) else { continue };
-        let Some(q) = qualifier(svg, u) else { continue };
-        let i = use_slot(cx, style_xml, slots, inst, shared, style_t, style_u, warnings);
-        let (Some(text), Some(paints)) = (slots.texts.get(i), inst.paints.get(i)) else { continue };
-        if i == shared {
-            continue;
-        }
-        let mut out = String::new();
-        use_group(&mut out, q, cx, u, style_u);
-        placeholder(&mut out, q, &cx.css, *t, style_t, &slots.prefix, i, text.marker, paints, false);
-        let _ = write!(out, "</{q}g>");
-        edits.push((u.range(), out));
-    }
-}
-
-/// A text's slot, the parent of a `<use>` showing it and the properties that `<use>` sets itself.
-type UseKey = (usize, Option<roxmltree::NodeId>, Vec<(String, String)>);
-
-/// The slots made for texts as `<use>` elements show them ([`use_slot`]).
+/// The slots made for texts as `<use>` elements show them ([`instance_slot`]).
 #[derive(Default)]
 struct Instances {
     /// The `url(#…)` paints of each slot, by index.
     paints: Vec<Vec<String>>,
-    /// The slot made for each [`UseKey`]; `None` where the text's own slot serves.
-    memo: HashMap<UseKey, Option<usize>>,
+    /// The slot made for each text's slot and what the text inherits ([`Ctx::environment`]);
+    /// `None` where the text's own slot serves.
+    memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
     /// [`MAX_INSTANCE_WORK`].
     work: usize,
 }
 
-/// The most nodes, text bytes and elements of the paths `<textPath>`s follow that [`use_slot`]
-/// builds texts from, all `<use>` elements together (the file is untrusted). Past it, a `<use>`
-/// shows its text with the text's own properties.
+/// The most [`Instances::work`] done for the texts of all `<use>` elements together (the file is
+/// untrusted). Past it, a `<use>` shows its text with the text's own properties.
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
-/// The slot of text `style_t` (slot `shared`) as `<use>` `style_u` shows it. The text inherits
-/// from the `<use>` there ([`Ctx::instance`]): when that changes it, it gets a new slot; otherwise
-/// the result is `shared`. `<use>` elements with one parent that set the same properties share one.
+impl Instances {
+    /// Whether `work` more fits in [`MAX_INSTANCE_WORK`]. Once some doesn't, nothing more does, and
+    /// `warnings` says what that leaves out.
+    fn takes(&mut self, work: usize, warnings: &mut Vec<String>) -> bool {
+        let total = self.work.saturating_add(work);
+        if self.work < MAX_INSTANCE_WORK && total <= MAX_INSTANCE_WORK {
+            self.work = total;
+            return true;
+        }
+        self.work = MAX_INSTANCE_WORK;
+        let w = format!(
+            "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
+            MAX_INSTANCE_WORK >> 10
+        );
+        if !warnings.contains(&w) {
+            warnings.push(w);
+        }
+        false
+    }
+}
+
+/// The slot of text `style_t` (slot `shared`) as `<use>` `style_u` shows it, the `<use>` in the
+/// styles `cx`. The text inherits from the `<use>` there ([`Ctx::instance`]).
 #[allow(clippy::too_many_arguments)]
 fn use_slot(
     cx: &Ctx,
@@ -765,19 +819,26 @@ fn use_slot(
     warnings: &mut Vec<String>,
 ) -> usize {
     // A `<use>` inside the text it shows would make the text inherit from itself.
-    if style_u.ancestors().any(|a| a == style_t) {
+    if cx.lineage(style_u).any(|a| a == style_t) {
         return shared;
     }
-    let placing = |name: &str| matches!(name, "id" | "x" | "y" | "width" | "height" | "href" | "transform" | "style");
-    let mut own: Vec<(String, String)> = style_u
-        .attributes()
-        .filter(|a| a.namespace().is_none() && !placing(a.name()))
-        .map(|a| (a.name().to_string(), a.value().to_string()))
-        .collect();
-    own.extend(cx.css.declared(style_u).iter().filter(|(k, _)| k.as_str() != "transform").map(|(k, v)| (format!("style {k}"), v.clone())));
-    own.extend(style_u.attribute((roxmltree::NS_XML_URI, "lang")).map(|l| ("xml:lang".to_string(), l.to_string())));
-    own.sort();
-    let key = (shared, style_u.parent_element().map(|p| p.id()), own);
+    instance_slot(&cx.instance(style_t, style_u), style_xml, slots, inst, shared, style_t, warnings)
+}
+
+/// The slot of text `style_t` (slot `shared`) in the styles `shown` of what a `<use>` shows. When
+/// what it inherits there changes it, it gets a new slot; otherwise the result is `shared`. Copies
+/// of the text that inherit the same share one.
+fn instance_slot(
+    shown: &Ctx,
+    style_xml: &roxmltree::Document,
+    slots: &mut TextSlots,
+    inst: &mut Instances,
+    shared: usize,
+    style_t: XNode,
+    warnings: &mut Vec<String>,
+) -> usize {
+    let Some(around) = shown.parent(style_t) else { return shared };
+    let key = (shared, shown.environment(around));
     if let Some(slot) = inst.memo.get(&key) {
         return slot.unwrap_or(shared);
     }
@@ -786,24 +847,14 @@ fn use_slot(
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t
             .descendants()
-            .map(|n| if n.is_text() { n.text().map_or(0, str::len) } else { cx.path_elements(n).saturating_add(1) })
+            .map(|n| if n.is_text() { n.text().map_or(0, str::len) } else { shown.path_elements(n).saturating_add(1) })
             .fold(0, usize::saturating_add)
     } else {
-        0
+        1
     };
-    inst.work = inst.work.saturating_add(work);
-    if work == 0 || inst.work > MAX_INSTANCE_WORK {
-        inst.work = MAX_INSTANCE_WORK;
-        let w = format!(
-            "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
-            MAX_INSTANCE_WORK >> 10
-        );
-        if !warnings.contains(&w) {
-            warnings.push(w);
-        }
+    if !inst.takes(work, warnings) {
         return shared;
     }
-    let shown = cx.instance(style_t, style_u);
     let mut found = vec![];
     let built = if style_t.tag_name().name() == "flowRoot" {
         shown.build_flow(style_t, &label, &mut found)
@@ -840,14 +891,23 @@ fn use_placement(cx: &Ctx, u: XNode, style_u: XNode) -> String {
     format!("{} translate({x} {y})", own_transform(&cx.css, style_u))
 }
 
-/// Write the start tag of the group that takes `<use>` `u`'s place: its attributes in no namespace
+/// The attributes of `n` usvg reads, the first of each name ([`budget::value`]).
+fn svg_attributes<'a, 'i>(n: XNode<'a, 'i>) -> impl Iterator<Item = roxmltree::Attribute<'a, 'i>> {
+    let mut names = HashSet::new();
+    n.attributes().filter(move |a| budget::reads_namespace(a.namespace()) && names.insert(a.name()))
+}
+
+/// Write the start tag of the group that takes `<use>` `u`'s place: its attributes ([`svg_attributes`])
 /// other than its link, place and size, and as its `style` the properties rules and its `style` set
 /// on it (from `style_u`), then its placement ([`use_placement`]) and its non-inherited properties
-/// and `visibility`, so no rule that matches the group changes it.
-fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode) {
-    let _ = write!(out, "<{q}g");
-    let placing = |name: &str| matches!(name, "style" | "href" | "x" | "y" | "width" | "height" | "transform");
-    for a in u.attributes().filter(|a| a.namespace().is_none() && !placing(a.name())) {
+/// and `visibility`, so no rule that matches the group changes it. The group's id is `id`.
+fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode, id: Option<&str>) {
+    let _ = write!(out, "<{q}g{}", binding(q, u));
+    if let Some(id) = id {
+        let _ = write!(out, " id=\"{}\"", xml_escape(id));
+    }
+    let placing = |name: &str| matches!(name, "id" | "style" | "href" | "x" | "y" | "width" | "height" | "transform");
+    for a in svg_attributes(u).filter(|a| !placing(a.name())) {
         let _ = write!(out, " {}=\"{}\"", a.name(), xml_escape(a.value()));
     }
     let declared = cx.css.declared(style_u);
@@ -855,26 +915,21 @@ fn use_group(out: &mut String, q: &str, cx: &Ctx, u: XNode, style_u: XNode) {
     props.sort();
     let mut style: String = props.into_iter().map(|(k, v)| format!("{k}:{v};")).collect();
     let _ = write!(style, "transform:{};", use_placement(cx, u, style_u));
-    for (p, initial) in [
-        ("opacity", "1"),
-        ("clip-path", "none"),
-        ("mask", "none"),
-        ("filter", "none"),
-        ("mix-blend-mode", "normal"),
-        ("isolation", "auto"),
-        ("display", "inline"),
-    ] {
+    for (p, initial) in
+        [("opacity", "1"), ("clip-path", "none"), ("mask", "none"), ("filter", "none"), ("mix-blend-mode", "normal"), ("isolation", "auto")]
+    {
         let _ = write!(style, "{p}:{};", cx.css.own(style_u, p).as_deref().unwrap_or(initial));
     }
-    let _ = write!(style, "visibility:{}", cx.css.prop(style_u, "visibility").as_deref().unwrap_or("visible"));
+    let _ = write!(style, "display:{};", cx.css.display_in_usvg(style_u));
+    let _ = write!(style, "visibility:{}", cx.prop(style_u, "visibility").as_deref().unwrap_or("visible"));
     let _ = write!(out, " style=\"{}\">", xml_escape(&style));
 }
 
-/// Write a copy of `<use>` `u` in a `<defs>`: its attributes in no namespace, its link as `href`,
+/// Write a copy of `<use>` `u` in a `<defs>`: its attributes ([`svg_attributes`]), its link as `href`,
 /// and the properties set on it by rules and its `style` (from `style_u`) as its `style`.
 fn use_copy(out: &mut String, q: &str, css: &Styles, u: XNode, style_u: XNode) {
-    let _ = write!(out, "<{q}defs><{q}use");
-    for a in u.attributes().filter(|a| a.namespace().is_none() && !matches!(a.name(), "style" | "href")) {
+    let _ = write!(out, "<{q}defs{}><{q}use", binding(q, u));
+    for a in svg_attributes(u).filter(|a| !matches!(a.name(), "style" | "href")) {
         let _ = write!(out, " {}=\"{}\"", a.name(), xml_escape(a.value()));
     }
     if let Some(h) = href(u) {
@@ -922,17 +977,22 @@ fn clip_props(css: &Styles, t: Option<XNode>, u: Option<XNode>) -> String {
     style
 }
 
+/// Write the conditions of element `n` that usvg reads ([`budget::value`]) as attributes.
+fn conditions(out: &mut String, n: XNode) {
+    for a in ["systemLanguage", "requiredFeatures", "requiredExtensions"] {
+        if let Some(v) = budget::value(n, a) {
+            let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
+        }
+    }
+}
+
 /// Write the placeholder of a text in a clip path: a path over the text's bounds `b` with id `id`,
 /// transform `transform`, properties `props` ([`clip_props`]) and the conditions of element `n`.
 /// usvg drops a group in a clip path and paints clip path content black whatever its fill, so the
 /// placeholder is a path, and the importer finds it by its id ([`TextSlots::find`]).
 fn clip_placeholder(out: &mut String, q: &str, id: &str, transform: &str, props: &str, n: XNode, b: Rect) {
-    let _ = write!(out, "<{q}path id=\"{}\"", xml_escape(id));
-    for a in ["systemLanguage", "requiredFeatures", "requiredExtensions"] {
-        if let Some(v) = n.attribute(a) {
-            let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
-        }
-    }
+    let _ = write!(out, "<{q}path{} id=\"{}\"", binding(q, n), xml_escape(id));
+    conditions(out, n);
     // In `style`, so no rule that matches the path moves it.
     let transform = if transform.trim().is_empty() { IDENTITY } else { transform };
     let _ = write!(out, " style=\"transform:{};{}display:inline\"", xml_escape(transform), xml_escape(props));
@@ -940,12 +1000,12 @@ fn clip_placeholder(out: &mut String, q: &str, id: &str, transform: &str, props:
 }
 
 /// Write, in a `<defs>` (which a clip path leaves out), a clip path for the placeholder `id` of a
-/// text with bounds `b` and transform `text_xf` shown by a `<use>`, when both have a clip path:
+/// text with bounds `b` and transform `text_xf` shown by `<use>` `u`, when both have a clip path:
 /// it clips by the text's clip path `text_clip` in the text's user space and by the `<use>`'s
 /// `use_clip` in the `<use>`'s, each on a rectangle over the text's bounds there, so a clip path in
 /// bounding box units measures the text. Its id, or `None` when `text_xf` can't be inverted (the
 /// text then draws nothing).
-fn both_clips(out: &mut String, q: &str, id: &str, text_clip: &str, use_clip: &str, text_xf: Affine, b: Rect) -> Option<String> {
+fn both_clips(out: &mut String, q: &str, u: XNode, id: &str, [text_clip, use_clip]: [&str; 2], text_xf: Affine, b: Rect) -> Option<String> {
     let det = text_xf.determinant();
     if !det.is_finite() || det == 0.0 {
         return None;
@@ -967,7 +1027,8 @@ fn both_clips(out: &mut String, q: &str, id: &str, text_clip: &str, use_clip: &s
     };
     // The `<use>`'s clip path, moved back by the inverse of the text's transform from the
     // placeholder's user space to the `<use>`'s.
-    let _ = write!(out, "<{q}defs><{q}clipPath id=\"{}\" style=\"transform:matrix({a} {b2} {c} {d} {e} {f})\">", xml_escape(&id_u));
+    let _ = write!(out, "<{q}defs{}>", binding(q, u));
+    let _ = write!(out, "<{q}clipPath id=\"{}\" style=\"transform:matrix({a} {b2} {c} {d} {e} {f})\">", xml_escape(&id_u));
     rect(out, use_clip, ub);
     let _ = write!(out, "</{q}clipPath><{q}clipPath id=\"{}\" style=\"clip-path:url(#{})\">", xml_escape(&id_t), xml_escape(&id_u));
     rect(out, text_clip, b);
@@ -990,12 +1051,11 @@ fn placeholder(
     paints: &[String],
     with_id: bool,
 ) {
-    let _ = write!(out, "<{q}g");
-    for a in ["id", "systemLanguage", "requiredFeatures", "requiredExtensions"].into_iter().skip(usize::from(!with_id)) {
-        if let Some(v) = t.attribute(a) {
-            let _ = write!(out, " {a}=\"{}\"", xml_escape(v));
-        }
+    let _ = write!(out, "<{q}g{}", binding(q, t));
+    if let Some(id) = t.attribute("id").filter(|_| with_id) {
+        let _ = write!(out, " id=\"{}\"", xml_escape(id));
     }
+    conditions(out, t);
     // The text's own non-inherited properties, overriding any rule that matches the `<g>`. The
     // transform too: a `transform` declaration in a rule or `style` beats the attribute.
     let transform = own_transform(css, style_t);
@@ -1018,6 +1078,14 @@ fn placeholder(
     let _ = write!(out, "</{q}g>");
 }
 
+/// [`Ctx::is_inline_child`], in the styles `css` of the document of `c`.
+fn is_inline(css: &Styles, c: XNode) -> bool {
+    c.is_element()
+        && c.tag_name().namespace() == Some(SVG_NS)
+        && matches!(c.tag_name().name(), "tspan" | "textPath" | "a")
+        && css.own(c, "display").as_deref() != Some("none")
+}
+
 /// Computed text properties of the document's elements.
 struct Ctx {
     css: Rc<Styles>,
@@ -1025,10 +1093,15 @@ struct Ctx {
     dpi: f64,
     /// Viewport size in user units (the base of `x`/`y` percentages).
     viewport: (f64, f64),
-    /// For the styles of one `<use>` instance: the element the `<use>` shows and the `<use>`. The
-    /// shown element inherits from the `<use>` rather than from its parent (SVG 2 §5.6,
+    /// For the styles of one `<use>` instance: the element the `<use>` shows and the `<use>`, and
+    /// the same for each `<use>` whose copy holds that one. The shown element inherits from the
+    /// `<use>` rather than from its parent (SVG 2 §5.6,
     /// https://www.w3.org/TR/SVG2/struct.html#UseElement).
-    host: Option<(roxmltree::NodeId, roxmltree::NodeId)>,
+    hosts: Vec<(roxmltree::NodeId, roxmltree::NodeId)>,
+    /// What each element read so far passes on ([`Self::environment`]).
+    environments: RefCell<HashMap<roxmltree::NodeId, usize>>,
+    /// The numbers of [`Self::environment`]. The styles of a `<use>` instance share them.
+    numbers: Rc<RefCell<Numbers>>,
     sizes: RefCell<HashMap<roxmltree::NodeId, f64>>,
     weights: RefCell<HashMap<roxmltree::NodeId, u16>>,
     elems: RefCell<HashMap<roxmltree::NodeId, Rc<ElemStyle>>>,
@@ -1050,6 +1123,60 @@ struct Ctx {
     /// The family and style of the face each name asked for so far is one of
     /// ([`Self::named_face`]). The styles of a `<use>` instance share it.
     named_faces: Rc<RefCell<NamedFaces>>,
+}
+
+/// The numbers [`Ctx::environment`] gives.
+#[derive(Default)]
+struct Numbers {
+    /// The number of what each element read so far sets itself; `None` where it sets nothing.
+    own: HashMap<roxmltree::NodeId, Option<usize>>,
+    sets: HashMap<Vec<(String, String)>, usize>,
+    /// The number of each environment, by that of the element around and what the element sets.
+    environments: HashMap<(Option<usize>, Option<usize>), usize>,
+}
+
+impl Numbers {
+    /// The number for element `n` in an element with the number `around`: the same when `n` sets
+    /// nothing.
+    fn of(&mut self, around: Option<usize>, n: XNode, css: &Styles) -> usize {
+        let own = match self.own.get(&n.id()) {
+            Some(own) => *own,
+            None => {
+                let set = passed_on(n, css);
+                let next = self.sets.len();
+                let own = if set.is_empty() { None } else { Some(*self.sets.entry(set).or_insert(next)) };
+                self.own.insert(n.id(), own);
+                own
+            }
+        };
+        if let (Some(around), None) = (around, own) {
+            return around;
+        }
+        let next = self.environments.len();
+        *self.environments.entry((around, own)).or_insert(next)
+    }
+}
+
+/// The attributes and properties element `n` sets, sorted, without those known to change nothing in
+/// a text that inherits from it.
+fn passed_on(n: XNode, css: &Styles) -> Vec<(String, String)> {
+    let stays = |name: &str| {
+        matches!(name, "id" | "class" | "style" | "x" | "y" | "width" | "height" | "href" | "viewBox" | "transform")
+            || matches!(name, "opacity" | "clip-path" | "mask" | "filter" | "mix-blend-mode" | "isolation" | "display")
+            || (name.starts_with("data-") && name != FACE)
+    };
+    // Each value a text reads: [`budget::value`] takes the first of a name, and these two have their own rules.
+    let mut own: Vec<(String, String)> = own_language(n).map(|v| ("lang".to_string(), v.to_string())).into_iter().collect();
+    own.extend(n.attribute((roxmltree::NS_XML_URI, "space")).map(|v| ("space".to_string(), v.to_string())));
+    let mut names = HashSet::from(["lang", "space"]);
+    for a in n.attributes().filter(|a| budget::reads_namespace(a.namespace()) && !stays(a.name())) {
+        if names.insert(a.name()) {
+            own.push((a.name().to_string(), a.value().to_string()));
+        }
+    }
+    own.extend(css.declared(n).iter().filter(|(k, _)| !stays(k)).map(|(k, v)| (format!("style {k}"), v.clone())));
+    own.sort();
+    own
 }
 
 /// Font names with the weight, slant and Variable Font settings asked of each, their values as bits,
@@ -1087,7 +1214,9 @@ impl Ctx {
             css: Rc::new(Styles::new(xml)),
             dpi,
             viewport: (100.0, 100.0),
-            host: None,
+            hosts: vec![],
+            environments: RefCell::default(),
+            numbers: Rc::default(),
             sizes: RefCell::default(),
             weights: RefCell::default(),
             elems: RefCell::default(),
@@ -1106,13 +1235,17 @@ impl Ctx {
         cx
     }
 
-    /// The styles of element `shown` as `<use>` `u` shows it.
+    /// The styles of element `shown` as `<use>` `u`, itself in these styles, shows it.
     fn instance(&self, shown: XNode, u: XNode) -> Self {
+        let mut hosts = self.hosts.clone();
+        hosts.push((shown.id(), u.id()));
         Self {
             css: self.css.clone(),
             dpi: self.dpi,
             viewport: self.viewport,
-            host: Some((shown.id(), u.id())),
+            hosts,
+            environments: RefCell::default(),
+            numbers: self.numbers.clone(),
             sizes: RefCell::default(),
             weights: RefCell::default(),
             elems: RefCell::default(),
@@ -1139,10 +1272,22 @@ impl Ctx {
 
     /// The element `n` inherits from: its parent, or the `<use>` for the element it shows.
     fn parent<'a, 'i>(&self, n: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-        match self.host {
-            Some((shown, u)) if n.id() == shown => n.document().get_node(u),
-            _ => n.parent_element(),
+        match self.hosts.iter().find(|(shown, _)| *shown == n.id()) {
+            Some(&(_, u)) => n.document().get_node(u),
+            None => n.parent_element(),
         }
+    }
+
+    /// A number for what element `n` passes on to what is in it, or to what it shows if it is a
+    /// `<use>`: elements with the same number give a text the same styles.
+    fn environment(&self, n: XNode) -> usize {
+        if let Some(e) = self.environments.borrow().get(&n.id()) {
+            return *e;
+        }
+        let around = self.parent(n).map(|p| self.environment(p));
+        let e = self.numbers.borrow_mut().of(around, n, &self.css);
+        self.environments.borrow_mut().insert(n.id(), e);
+        e
     }
 
     /// Element `n` and the elements it inherits from, nearest first.
@@ -1257,7 +1402,7 @@ impl Ctx {
         // The element that gives the list is the one whose attribute says what it names.
         let listed = self.lineage(n).find_map(|a| {
             let families = css.own(a, "font-family").filter(|v| v != "inherit")?;
-            let face = a.attribute(FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
+            let face = budget::value(a, FACE).and_then(exported_face).filter(|f| f.weight == weight && f.italic == italic);
             Some((families, face))
         });
         if let Some((family, style)) = listed.and_then(|(families, face)| listed_family(&families, face)) {
@@ -1371,11 +1516,7 @@ impl Ctx {
     /// the alphabetic baseline on the `<text>` and around it, and the parent's inside it.
     fn baseline(&self, n: XNode) -> Option<[f64; 3]> {
         // An attribute in another application's namespace (`x:dominant-baseline`) is none of these.
-        let attribute = |a: XNode, name: &str| a.attributes().find(|t| t.name() == name && t.namespace().is_none()).map(|t| t.value().to_string());
-        let own = |a: XNode, name: &str| {
-            let value = self.css.declared(a).get(name).cloned().or_else(|| attribute(a, name));
-            value.map(|v| v.trim().to_ascii_lowercase())
-        };
+        let own = |a: XNode, name: &str| self.css.own(a, name).map(|v| v.trim().to_ascii_lowercase());
         let aligned = self.lineage(n).map(|a| own(a, "alignment-baseline")).find(|v| v.as_deref() != Some("inherit")).flatten();
         let aligned = match aligned.as_deref() {
             // SVG 1.1's names for the edges of the line box.
@@ -1497,10 +1638,7 @@ impl Ctx {
     /// Whether child `c` of a `<text>` content element holds characters of the text: a shown
     /// `<tspan>`, `<textPath>` or `<a>`.
     fn is_inline_child(&self, c: XNode) -> bool {
-        c.is_element()
-            && c.tag_name().namespace() == Some(SVG_NS)
-            && matches!(c.tag_name().name(), "tspan" | "textPath" | "a")
-            && self.css.own(c, "display").as_deref() != Some("none")
+        is_inline(&self.css, c)
     }
 
     /// Characters of `el` and its `<tspan>`, `<textPath>` and `<a>` children, with white space
@@ -1799,7 +1937,7 @@ impl Ctx {
 
     /// Read one `<text>`: the pending text and its `url(#…)` paints.
     fn build(&self, xml: &roxmltree::Document, t: XNode, label: &str, warnings: &mut Vec<String>) -> Option<(PendingText, Vec<String>)> {
-        let preserve = t.ancestors().filter(|a| a.is_element()).find_map(|a| a.attribute((roxmltree::NS_XML_URI, "space"))) == Some("preserve");
+        let preserve = self.lineage(t).find_map(|a| a.attribute((roxmltree::NS_XML_URI, "space"))) == Some("preserve");
         let mut cs = Chars { chars: vec![], spans: vec![], path: None };
         self.collect(t, preserve, &mut cs);
         if !preserve {
@@ -2844,5 +2982,6 @@ fn assemble(cells: &[Cell], breaks: &[Break]) -> (Runs, Vec<usize>) {
     (out, bytes)
 }
 
+mod copies;
 #[cfg(test)]
 mod tests;

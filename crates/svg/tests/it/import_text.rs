@@ -222,6 +222,484 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
     assert_eq!(s.fill, Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255)));
 }
 
+fn red() -> Paint {
+    Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0))
+}
+
+/// A text in what a `<use>` shows inherits through it from the `<use>` too, each `<use>` its own.
+#[test]
+fn a_use_passes_its_properties_on_to_the_texts_in_what_it_shows() {
+    let inner = r#"<g id="inner"><text y="50">HI</text></g>"#;
+    for shown in [
+        r#"<g id="shown"><text y="50">HI</text></g>"#.to_string(),
+        r#"<g id="shown"><g><text y="50">HI</text></g></g>"#.to_string(),
+        format!(r##"{inner}<use id="shown" href="#inner"/>"##),
+        r##"<text id="t" y="50">HI</text><g id="shown"><use xlink:href="#t"/></g>"##.to_string(),
+        format!(r##"{inner}<g id="shown"><use href="#inner"/></g>"##),
+    ] {
+        let d = open(&format!(
+            r##"<defs font-size="30">{shown}</defs><use href="#shown" font-size="100" fill="red" font-weight="bold"/>
+            <g style="font-size:20px"><use xlink:href="#shown" y="100"/></g><use href="#shown" y="200"/>"##
+        ));
+        let t = texts(&d);
+        assert_eq!(t.len(), 3, "{shown}: {t:?}");
+        let s: Vec<CharStyle> = t.iter().map(|t| t.first_style()).collect();
+        for (i, size) in [100.0, 20.0, 12.0].into_iter().enumerate() {
+            assert!(close(s[i].size, size, 1e-9), "{shown}: {} for {size}", s[i].size);
+            let at = Point::new(0.0, 50.0 + 100.0 * i as f64);
+            assert!(t[i].xf.translation().to_point().distance(at) < 1e-9, "{shown}: {:?}", t[i].xf);
+        }
+        assert_eq!((&s[0].fill, s[0].font_style.as_str()), (&red(), "Bold"), "{shown}");
+        assert_eq!(s[1].fill, Paint::solid(vectorcraft_color::Color::BLACK), "{shown}");
+        assert_ne!(s[1].font_style, "Bold", "{shown}");
+    }
+}
+
+/// What a container sets itself wins over the `<use>`, and what it doesn't set is inherited.
+#[test]
+fn a_container_shown_by_a_use_keeps_what_it_sets() {
+    let d = open(r##"<defs><g id="g" font-size="30"><text y="50">HI</text></g></defs><use href="#g" font-size="100" fill="red"/>"##);
+    let s = only_text(&d).first_style();
+    assert!(close(s.size, 30.0, 1e-9), "{}", s.size);
+    assert_eq!(s.fill, red());
+}
+
+/// A container drawn where it stands keeps the properties it inherits there.
+#[test]
+fn a_drawn_container_and_a_use_of_it_each_inherit_where_they_stand() {
+    let d = open(r##"<g font-size="20"><g id="g"><text y="50">HI</text></g></g><use href="#g" y="100" fill="red"/>"##);
+    let s: Vec<CharStyle> = texts(&d).iter().map(|t| t.first_style()).collect();
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert!(close(s[0].size, 20.0, 1e-9) && close(s[1].size, 12.0, 1e-9), "{s:?}");
+    assert_eq!((&s[0].fill, &s[1].fill), (&Paint::solid(vectorcraft_color::Color::BLACK), &red()));
+}
+
+/// The text of a symbol inherits from the `<use>` that makes the symbol, and a `<use>` that passes
+/// other properties on shows its own.
+#[test]
+fn uses_of_a_symbol_pass_their_properties_on_to_its_text() {
+    let d = open(
+        r##"<symbol id="s"><text x="20" y="150">HI</text></symbol><use href="#s" font-size="40" fill="red"/>
+        <use href="#s" font-size="20"/>"##,
+    );
+    assert_eq!(d.symbols.len(), 1);
+    fn text_in(n: &Node) -> Option<&TextObject> {
+        match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => n.children()?.iter().find_map(|c| text_in(c)),
+        }
+    }
+    let made = text_in(&d.symbols[0].art).unwrap();
+    assert!(close(made.first_style().size, 40.0, 1e-9), "{made:?}");
+    assert_eq!(made.first_style().fill, red());
+    let t = texts(&d);
+    let last = t.last().unwrap().first_style();
+    assert!(close(last.size, 20.0, 1e-9), "{last:?}");
+    assert_eq!(last.fill, Paint::solid(vectorcraft_color::Color::BLACK));
+}
+
+/// The fills of the paths of `d`, in paint order.
+fn path_fills(d: &Document) -> Vec<Paint> {
+    art(d).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| n.appearance.fill_paint()).collect()
+}
+
+/// The art beside a text in what a `<use>` shows keeps the style that rules give it there, however
+/// they select it.
+#[test]
+fn art_beside_a_text_in_a_use_keeps_the_style_of_its_rules() {
+    let blue = Paint::solid(vectorcraft_color::Color::rgb8(0, 0, 255));
+    let nested = r#"style="background:linear-gradient(rgb(0,0,0),red)""#;
+    for (rules, before, style, fill) in [
+        ("#g > rect{fill:#f00}", "", "", red()),
+        ("#r{fill:#f00}", "", "", red()),
+        ("#r{fill:#f00}", "", r#"style="""#, red()),
+        ("#r{fill:#f00}", "", nested, red()),
+        ("#g rect:first-child{fill:#f00}", "", "", red()),
+        ("path + g{fill:#f00}", "<path/>", "", red()),
+        ("rect{fill:#f00!important} #r{fill:#0f0}", "", "", red()),
+        ("g:first-child{fill:#f00}", "", "", red()),
+        ("g:first-child{fill:#f00}", "<path/>", "", blue),
+    ] {
+        let d = open(&format!(
+            r##"<style>{rules}</style><defs>{before}<g id="g"><rect id="r" {style} width="9" height="9"/><text y="50">HI</text></g></defs>
+            <use href="#g" font-size="40" fill="#00f"/>"##
+        ));
+        assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{rules}");
+        assert_eq!(path_fills(&d), [fill], "{rules} {before} {style}");
+    }
+}
+
+/// Rules that name what stands around a container style it in a `<use>` as where it stands.
+#[test]
+fn rules_match_what_a_use_shows_where_it_stands() {
+    let shown = r#"<g id="g"><rect width="9" height="9"/><text y="50">HI</text></g>"#;
+    let d = open(&format!(r##"<style>rect{{fill:#f00}} defs rect{{fill:none}}</style>{shown}<use href="#g" y="100" font-size="40"/>"##));
+    assert_eq!(path_fills(&d), [red(), red()]);
+    let d = open(&format!(
+        r##"<style>.art rect{{fill:#f00}}</style><defs><switch class="art">{shown}</switch></defs><use href="#g" font-size="40" fill="#00f"/>"##
+    ));
+    assert_eq!(path_fills(&d), [red()]);
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9));
+}
+
+/// A file opens where an entity repeats elements that rules match, and where the container shown
+/// uses namespaces that elements around or in it declare.
+#[test]
+fn containers_with_entities_and_namespaces_open() {
+    let d = import(
+        r##"<!DOCTYPE svg [<!ENTITY r "<rect width='9' height='9'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <style>rect{fill:#f00}</style><defs><g id="g"><text y="50">HI</text>&r;&r;</g></defs><use href="#g"/></svg>"##,
+    )
+    .unwrap();
+    assert_eq!(path_fills(&d), [red(), red()]);
+    assert_eq!(only_text(&d).plain_text(), "HI");
+    // A `<use>` an entity repeats passes on the same in each place, as it did.
+    let d = import(
+        r##"<!DOCTYPE svg [<!ENTITY u "<use href='#g'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <defs><g id="g"><text y="50">HI</text></g></defs><g>&u;</g><g fill="#f00">&u;</g></svg>"##,
+    )
+    .unwrap();
+    assert_eq!(texts(&d)[0].first_style().fill, Paint::solid(vectorcraft_color::Color::BLACK));
+    let d = open(
+        r##"<defs><switch xmlns:o="urn:other"><g id="g"><p:note xmlns:p="urn:p"/><text y="50">HI</text><rect o:note="x" width="9" height="9"/></g></switch></defs>
+        <use href="#g" font-size="40"/>"##,
+    );
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9));
+    assert_eq!(path_fills(&d).len(), 1);
+}
+
+/// `xml:space` passes from a `<use>` to a text as the other properties do.
+#[test]
+fn a_use_passes_its_white_space_on_to_the_text() {
+    let d = open(
+        r##"<defs><text id="t" y="50">a  b</text><g id="g"><text y="90">a  b</text></g></defs><use href="#t"/>
+        <use href="#t" xml:space="preserve"/><use href="#g" xml:space="preserve"/>"##,
+    );
+    let t: Vec<String> = texts(&d).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(t, ["a b", "a  b", "a  b"]);
+}
+
+/// A `<use>` in the container it shows is left out, and the container opens as it stands.
+#[test]
+fn a_use_inside_the_container_it_shows_opens() {
+    let d = open(r##"<g><g id="g" font-size="20"><text y="50">HI</text><use href="#g" fill="red"/></g></g>"##);
+    let s = only_text(&d).first_style();
+    assert!(close(s.size, 20.0, 1e-9), "{}", s.size);
+    assert_eq!(s.fill, Paint::solid(vectorcraft_color::Color::BLACK));
+    // So is one of a container around the one shown.
+    let d = open(r##"<defs><g id="a"><g id="b"><text y="50">HI</text><use href="#a"/></g></g></defs><use href="#b" fill="red"/>"##);
+    assert_eq!(only_text(&d).first_style().fill, red());
+}
+
+/// A container past the limit on what is copied for `<use>` elements shows its text as it stands,
+/// and the `<use>` elements after it still pass their properties on.
+#[test]
+fn a_use_of_a_container_past_the_limit_leaves_the_others_theirs() {
+    let long = "x".repeat(1 << 20);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g id="big"><!--{long}--><text y="50">HI</text></g><g id="g"><text y="50">HI</text></g><text id="t" y="50">HI</text></defs>
+        <use href="#big" font-size="30"/><use href="#g" font-size="40"/><use href="#t" font-size="50"/>"##
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 3, "{sizes:?}");
+    assert!(sizes.iter().zip([12.0, 40.0, 50.0]).all(|(&size, given)| close(size, given, 1e-9)), "{sizes:?}");
+    assert_eq!(w.iter().filter(|w| w.contains("groups with text shown through <use> elements")).count(), 1, "{w:?}");
+    // One whose text stays as it is needs no copy, and one that nothing shows doesn't count first.
+    let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
+    let unseen = r##"<use href="#a" font-size="30"/>"##;
+    // In an unused symbol, an element the import doesn't read, a switch that shows its first child, and a
+    // group for another language.
+    for unseen in [
+        format!("<symbol>{unseen}</symbol>"),
+        format!("<unknown>{unseen}</unknown>"),
+        format!("<switch><g/>{unseen}</switch>"),
+        format!(r#"<g systemLanguage="de">{unseen}</g>"#),
+    ] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{}{}</defs>{unseen}<use href="#a"/><use href="#b" font-size="40"/>"##,
+            group("a"),
+            group("b")
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 2, "{unseen} {sizes:?}");
+        assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{unseen} {sizes:?} {w:?}");
+    }
+    // Nor does one that doesn't show in a group that is copied: in a switch after its first child, in a
+    // shape, and in a group for another language or that isn't displayed.
+    for hidden in [
+        format!("<switch><g/>{unseen}</switch>"),
+        format!(r#"<path d="M0 0H9V9Z">{unseen}</path>"#),
+        format!(r#"<g systemLanguage="de">{unseen}</g>"#),
+        format!(r#"<g display="none">{unseen}</g>"#),
+        format!(r#"<style>.n{{display:none}}</style><g class="n">{unseen}</g>"#),
+    ] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{}{}<g id="h"><text y="50">HI</text>{hidden}</g></defs><use href="#h" font-size="20"/><use href="#b" font-size="40"/>"##,
+            group("a"),
+            group("b")
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 2, "{hidden} {sizes:?}");
+        assert!(close(sizes[0], 20.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{hidden} {sizes:?} {w:?}");
+    }
+}
+
+/// A condition such as `systemLanguage` in a namespace of its own is none: the element shows, and its
+/// text takes the properties of the `<use>` that shows it.
+#[test]
+fn conditions_in_another_namespace_hide_nothing() {
+    let conditions = r#"xmlns:m="urn:m" m:systemLanguage="de" m:requiredFeatures="none" m:requiredExtensions="none""#;
+    for body in [
+        r##"<text GIVEN y="50">HI</text>"##,
+        r##"<clipPath id="c"><text GIVEN y="50">HI</text></clipPath><rect width="99" height="99" clip-path="url(#c)"/>"##,
+        r##"<defs><g id="g"><text y="50">HI</text></g></defs><switch><use GIVEN href="#g" fill="red"/><g/></switch>"##,
+        r##"<defs><g id="g"><switch><text GIVEN y="50">HI</text><g/></switch></g></defs><use href="#g" fill="red"/>"##,
+    ] {
+        let plain = open(&body.replace("GIVEN ", ""));
+        assert!(!texts(&plain).is_empty(), "{body}");
+        // The texts alone: the object of a `<use>` keeps the attributes of other namespaces.
+        assert_eq!(texts(&open(&body.replace("GIVEN", conditions))), texts(&plain), "{body}");
+    }
+}
+
+/// A container that can't be copied takes nothing from the limit on what is copied.
+#[test]
+fn a_container_that_is_not_copied_leaves_the_limit_to_the_others() {
+    let group = |id: &str| format!(r##"<g id="{id}"><!--{}--><text y="50">HI</text></g>"##, "x".repeat(600 << 10));
+    // The elements around the first give a prefix of the root another meaning.
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g xmlns:xlink="urn:other">{}</g>{}</defs><use href="#a" font-size="30"/><use href="#b" font-size="40"/>"##,
+        group("a"),
+        group("b")
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    // Nor does what a `<use>` in it shows.
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs>{}{}<g xmlns:xlink="urn:other"><g id="h"><use href="#a"/></g></g></defs>
+        <use href="#h" font-size="30"/><use href="#b" font-size="40"/>"##,
+        group("a"),
+        group("b")
+    )))
+    .unwrap();
+    let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(close(sizes[0], 12.0, 1e-9) && close(sizes[1], 40.0, 1e-9), "{sizes:?} {w:?}");
+    // Nor is it read again for each `<use>`: 1,100 elements 1,000 times over are past what is read.
+    let unread = "<o/>".repeat(1100);
+    let uses: String = (0..1000).map(|i| format!(r##"<use href="#a" font-size="{}"/>"##, 50 + i)).collect();
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<defs><g xmlns:xlink="urn:other"><g id="a"><text y="50">HI</text>{unread}</g></g><g id="b"><text y="50">HI</text></g></defs>
+        {uses}<use href="#b" font-size="40"/>"##
+    )))
+    .unwrap();
+    let last = texts(&d).last().unwrap().first_style().size;
+    assert!(close(last, 40.0, 1e-9), "{last} {w:?}");
+    assert!(!w.iter().any(|w| w.contains("groups with text shown through <use> elements")), "{w:?}");
+}
+
+/// A text or a `<use>` of one that declares its own namespace prefix opens as one without a prefix.
+#[test]
+fn texts_and_uses_that_declare_their_prefix_open_as_the_others() {
+    let text = r#"<text id="t" y="50">HI</text>"#;
+    for body in [
+        // In a copy, where the text it links to stands for the `<use>`.
+        format!(r##"<defs>{text}<g id="g"><S:use NS href="#t"/></g></defs><use href="#g" fill="red"/>"##),
+        format!(r##"<defs>{text}</defs><S:use NS href="#t" fill="red"/>"##),
+        r##"<S:text NS y="50" fill="red">HI</S:text>"##.to_string(),
+        r##"<clipPath id="c"><S:text NS id="t" y="50">HI</S:text></clipPath><rect width="99" height="99" clip-path="url(#c)"/><use href="#t"/>"##
+            .to_string(),
+        format!(
+            r##"<defs>{}</defs><clipPath id="d"><rect width="40" height="90"/></clipPath>
+            <clipPath id="c"><S:use NS id="u" href="#t" clip-path="url(#d)"/></clipPath><rect width="99" height="99" clip-path="url(#c)"/><use href="#u"/>"##,
+            text.replace("<text", r##"<text clip-path="url(#d)""##)
+        ),
+    ] {
+        let plain = import_with_report(&svg(&body.replace("S:", "").replace("NS ", ""))).unwrap();
+        let prefixed = body.replace("S:", "s:").replace("NS ", r#"xmlns:s="http://www.w3.org/2000/svg" "#);
+        assert_eq!(import_with_report(&svg(&prefixed)).unwrap(), plain, "{body}");
+        assert!(!texts(&plain.0).is_empty(), "{body}");
+    }
+    let d =
+        open(&format!(r##"<defs>{text}<g id="g"><s:use xmlns:s="http://www.w3.org/2000/svg" href="#t"/></g></defs><use href="#g" fill="red"/>"##));
+    assert_eq!(only_text(&d).first_style().fill, red());
+}
+
+/// Style sheets with too many rules to write in the elements stay, and the text in a group a
+/// `<use>` shows then keeps its own properties, with a warning.
+#[test]
+fn a_use_of_a_container_under_too_many_rules_opens_with_a_warning() {
+    let rules: String = (0..1001).map(|i| format!(".c{i}{{fill:#f00}}")).collect();
+    let rects = r#"<rect width="9" height="9"/>"#.repeat(1000);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>{rules}</style>{rects}<defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 12.0, 1e-9));
+    assert_eq!(w.iter().filter(|w| w.contains("style sheets could not be written")).count(), 1, "{w:?}");
+    // simplecss keeps the function as one value. The parts counter sees a comment in the
+    // function and counts every semicolon from there on: 3,999,999 parts before inlining.
+    // Inlining adds the fill declaration and a final semicolon, for 4,000,001 parts.
+    let parts = ";".repeat(3_999_998);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>rect{{fill:#f00}}</style><rect style="x:f(/*{parts}*/)" width="9" height="9"/>
+        <defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 12.0, 1e-9));
+    assert_eq!(path_fills(&d), [red()]);
+    assert_eq!(w.iter().filter(|w| w.contains("style sheets could not be written")).count(), 1, "{w:?}");
+}
+
+/// A long declaration on artwork outside the copied group fits within the parts limit.
+#[test]
+fn a_long_style_value_allows_style_sheets_to_be_written() {
+    let family = "x".repeat(4_000_001);
+    let (d, w) = import_with_report(&svg(&format!(
+        r##"<style>rect{{fill:#f00}}</style><rect style="font-family:{family}" width="9" height="9"/>
+        <defs><g id="g"><text y="50">HI</text></g></defs><use href="#g" font-size="40"/>"##
+    )))
+    .unwrap();
+    assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{w:?}");
+    assert!(!w.iter().any(|w| w.contains("style sheets could not be written")), "{w:?}");
+}
+
+/// A `<use>` of a group past the limit on what is copied leaves the work on texts to the others, and one
+/// of a group that is copied leaves it to those that link to a text.
+#[test]
+fn uses_of_groups_leave_the_work_on_texts_to_the_others() {
+    // As above, the text on this path in more than eleven sizes is past the limit on that work.
+    let path = format!(r#"<path id="p" d="M0 0{}"/>"#, "h1".repeat(90_000));
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#long" font-size="{}"/>"##, i * 10)).collect();
+    let long = "x".repeat(1 << 20);
+    for (comment, last, over) in [(long.as_str(), "g", false), ("", "t", true)] {
+        let (d, w) = import_with_report(&svg(&format!(
+            r##"<defs>{path}<g id="long"><!--{comment}--><text><textPath href="#p">HI</textPath></text></g>
+            <text id="t" y="50">HI</text><g id="g"><text y="50">HI</text></g></defs>{uses}<use href="#{last}" font-size="45"/>"##
+        )))
+        .unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), 14, "{last} {sizes:?}");
+        assert!(close(sizes[13], 45.0, 1e-9), "{last} {sizes:?} {w:?}");
+        assert!(close(sizes[0], if over { 10.0 } else { 12.0 }, 1e-9), "{last} {sizes:?}");
+        assert_eq!(w.iter().any(|w| w.contains("KiB of text and text paths shown through <use> elements")), over, "{last} {w:?}");
+        assert_eq!(w.iter().any(|w| w.contains("groups with text shown through <use> elements")), !over, "{last} {w:?}");
+    }
+    // Nor do groups that an entity holds part of take any of it.
+    let groups: String = (1..=13).map(|i| format!(r##"<g id="e{i}"><text><textPath href="#p">HI</textPath></text>&e;</g>"##)).collect();
+    let uses: String = (1..=13).map(|i| format!(r##"<use href="#e{i}" font-size="{}"/>"##, i * 10)).collect();
+    let (d, w) = import_with_report(&format!(
+        "<!DOCTYPE svg [<!ENTITY e \"<rect width='9' height='9'/>\">]>{}",
+        svg(&format!(r##"<defs>{path}{groups}<g id="g"><text y="50">HI</text></g></defs>{uses}<use href="#g" font-size="45"/>"##))
+    ))
+    .unwrap();
+    let last = texts(&d).last().unwrap().first_style().size;
+    assert!(close(last, 45.0, 1e-9), "{last} {w:?}");
+}
+
+/// What a group draws beside its text stays in the copy that shows the text in other properties, also
+/// where white space in its `display` keeps it from being `none`, or its `style` gives it two.
+#[test]
+fn a_copied_group_keeps_its_other_art() {
+    let twice = "display:inline!important;display:none!important";
+    for display in [r#"display=" none ""#.to_string(), format!(r#"style="{twice}""#)] {
+        let art = |size: &str| {
+            open(&format!(
+                r##"<defs><g id="g"><text y="50">HI</text><rect {display} width="9" height="9" fill="#f00"/></g></defs><use href="#g" {size}/>"##
+            ))
+        };
+        let (plain, copied) = (art(""), art(r#"font-size="40""#));
+        assert_eq!(path_fills(&plain), [red()], "{display}");
+        assert_eq!(path_fills(&copied), [red()], "{display}");
+        assert!(close(only_text(&copied).first_style().size, 40.0, 1e-9), "{display}");
+    }
+    // A `<use>` in such a group shows too, also where a rule gives the first of the two.
+    for (sheet, style) in [("", twice), (".a{display:inline!important}", "display:none!important")] {
+        let shown = format!(r#"class="a" style="{style}""#);
+        // On the group, and on the `<use>` itself.
+        for (group, used) in [(shown.as_str(), ""), ("", shown.as_str())] {
+            let d = open(&format!(
+                r##"<style>{sheet}</style><defs><text id="t" y="50">HI</text><g id="g"><g {group}><use href="#t" font-size="40" {used}/></g></g></defs>
+                <use href="#g"/>"##
+            ));
+            assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{sheet} {group} {used}");
+        }
+    }
+}
+
+/// A name in capitals in a `style` is no `display` to usvg, so it doesn't show a `<use>` the next one hides.
+#[test]
+fn a_display_in_capitals_shows_no_use() {
+    let d = open(
+        r##"<defs><text id="t" y="50">HI</text><g id="g"><use href="#t" font-size="40" style="DISPLAY:inline!important;display:none!important"/></g></defs>
+        <use href="#g"/>"##,
+    );
+    assert_eq!(texts(&d).len(), 0);
+}
+
+/// A text or a `<use>` of one in the value of an entity opens, whichever quotes the value stands in.
+#[test]
+fn texts_in_entities_open_whatever_the_quotes() {
+    let text = r#"<defs><text id="t" y="50">HI</text></defs>"#;
+    for (held, defs) in [("<text y='50' font-size='40'>HI</text>", ""), ("<use href='#t' font-size='40'/>", text)] {
+        for value in [format!("\"{held}\""), format!("'{}'", held.replace('\'', "\""))] {
+            let d = import(&format!("<!DOCTYPE svg [<!ENTITY e {value}>]>{}", svg(&format!("{defs}<g>&e;</g>")))).unwrap();
+            assert_eq!(only_text(&d).plain_text(), "HI", "{value}");
+            assert!(close(only_text(&d).first_style().size, 40.0, 1e-9), "{value}");
+        }
+    }
+}
+
+/// A property an attribute in the SVG namespace sets passes on as one without a namespace does, the first
+/// of a name counting, and one in another namespace sets none.
+#[test]
+fn properties_with_a_namespace_prefix_pass_on_to_the_texts() {
+    let text = r#"<text id="t" y="50">HI</text>"#;
+    let s = r#"xmlns:s="http://www.w3.org/2000/svg""#;
+    for (body, given) in [
+        (format!(r##"<g {s} s:font-size="40">{text}</g><use href="#t"/>"##), vec![40.0, 12.0]),
+        (format!(r##"<defs>{text}</defs><g {s} s:font-size="40"><use href="#t"/></g><use href="#t"/>"##), vec![40.0, 12.0]),
+        (
+            format!(r##"<defs><g {s} s:font-size="40" font-size="20">{text}</g></defs><g {s} font-size="20" s:font-size="40"><use href="#t"/></g>"##),
+            vec![20.0],
+        ),
+        (format!(r##"<g xmlns:o="urn:o" o:font-size="40">{text}</g>"##), vec![12.0]),
+    ] {
+        let sizes: Vec<f64> = texts(&open(&body)).iter().map(|t| t.first_style().size).collect();
+        assert_eq!(sizes.len(), given.len(), "{body} {sizes:?}");
+        assert!(sizes.iter().zip(given).all(|(&size, given)| close(size, given, 1e-9)), "{body} {sizes:?}");
+    }
+}
+
+/// Where a group can't be copied for the namespaces around it or for an entity, and its text would take
+/// something from the `<use>`, the import says so once.
+#[test]
+fn uses_of_groups_that_can_not_be_copied_open_with_a_warning() {
+    let warned = |doctype: &str, body: &str, warning: &str, size: f64| {
+        let (d, w) = import_with_report(&format!("{doctype}{}", svg(body))).unwrap();
+        let sizes: Vec<f64> = texts(&d).iter().map(|t| t.first_style().size).collect();
+        assert!(sizes.len() == 2 && sizes.iter().all(|&s| close(s, size, 1e-9)), "{body} {sizes:?}");
+        w.iter().filter(|w| w.contains(warning)).count()
+    };
+    let uses = r##"<use href="#g" font-size="30"/><use href="#g" y="90" font-size="40"/>"##;
+    let rebound = |text: &str| format!(r##"<defs><g xmlns:xlink="urn:other"><g id="g"><text y="50" {text}>HI</text></g></g></defs>{uses}"##);
+    assert_eq!(warned("", &rebound(""), "namespace prefix", 12.0), 1);
+    assert_eq!(warned("", &rebound(r#"font-size="9""#), "namespace prefix", 9.0), 0, "the text takes nothing from the <use>");
+
+    let entity = |text: &str| format!("<!DOCTYPE svg [<!ENTITY e \"{text}\">]>");
+    let part = r##"<defs><g id="g"><text y="50">HI</text>&e;</g></defs>"##;
+    assert_eq!(warned(&entity("<rect width='9' height='9'/>"), &format!("{part}{uses}"), "XML entity", 12.0), 1);
+    let whole = r##"<defs><g id="g">&e;</g></defs>"##;
+    assert_eq!(warned(&entity("<text y='50'>HI</text>"), &format!("{whole}{uses}"), "XML entity", 12.0), 1);
+    let shown = r##"<defs><g id="g"><text y="50">HI</text></g></defs>&e;&e;"##;
+    assert_eq!(warned(&entity("<use href='#g' font-size='30'/>"), shown, "XML entity", 12.0), 1);
+}
+
 /// The language of the run that holds `part`.
 fn language_of<'a>(t: &'a TextObject, part: &str) -> Option<&'a str> {
     let run = t.runs.iter().find(|r| r.text.contains(part)).unwrap_or_else(|| panic!("no run holds {part}: {:?}", t.runs));

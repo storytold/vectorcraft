@@ -69,6 +69,128 @@ fn uses_of_a_text_on_a_path_read_the_path_once() {
     assert_eq!((texts, reads), (51, 1));
 }
 
+/// No text is built for a `<use>` that shows none, as its conditions or those of the text don't hold.
+#[test]
+fn a_use_of_a_text_that_does_not_show_builds_no_text() {
+    for (text, used, texts) in [("en", "en", 2), ("de", "en", 1), ("en", "de", 1)] {
+        let text = format!(r#"<defs><text id="t" systemLanguage="{text}">a</text></defs>"#);
+        let shows = format!(r##"<use href="#t" font-size="30" systemLanguage="{used}"/>"##);
+        for body in [format!("{text}{shows}"), format!(r#"{text}<clipPath id="c">{shows}</clipPath>"#)] {
+            assert_eq!(prepared(&body).0, texts, "{body}");
+        }
+    }
+}
+
+/// The copies of groups with a text, with the namespaces they declare, stay within their limit, and an
+/// SVG they would take past the limits on what usvg makes of it is written without them.
+#[test]
+fn copies_of_groups_with_text_stay_within_the_limits() {
+    let written = |body: &str| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mut warnings = vec![];
+        let (src, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+        (src.len() - svg.len(), slots.has_copies, warnings.iter().any(|w| w == copies::LIMIT))
+    };
+    let uses: String = (101..=140).map(|i| format!(r##"<use href="#g" font-size="{i}"/>"##)).collect();
+    let uri = "u".repeat(100_000);
+    let (added, copied, limited) = written(&format!(r##"<g xmlns:a="{uri}"><defs><g id="g"><text y="9">x</text></g></defs></g>{uses}"##));
+    assert!(added < 2 * (1 << 20) && copied && limited, "{added} {copied} {limited}");
+
+    // An icon of 401 elements, 1,000 times in a group shown once: some 800,000 elements, and 400,000 more in a copy.
+    let icon = format!(r#"<g id="i">{}</g>"#, "<path/>".repeat(400));
+    let icons = r##"<use href="#i"/>"##.repeat(1000);
+    let (_, copied, limited) = written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g></defs><use href="#g" font-size="20"/>"##));
+    assert_eq!((copied, limited), (false, true));
+    // A `<use>` that nothing shows asks for no such copy, so the group that is shown keeps its own.
+    let unused = r##"<symbol><use href="#g" font-size="30"/></symbol><g id="h"><text y="9">x</text></g>"##;
+    let (_, copied, limited) =
+        written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g>{unused}</defs><use href="#h" font-size="40"/>"##));
+    assert_eq!((copied, limited), (true, false));
+}
+
+/// A `<use>` in a definition passes its properties on when something shown refers to the definition,
+/// however it does.
+#[test]
+fn uses_in_definitions_that_show_pass_their_properties_on() {
+    let copies = |body: &str| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><defs><g id="g"><text y="9">x</text></g></defs>{body}</svg>"##
+        );
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        prepare(&svg, &xml, None, 96.0, &mut vec![]).1.has_copies
+    };
+    let shows = r##"<use href="#g" font-size="30"/>"##;
+    let mask = format!(r#"<mask id="m">{shows}</mask>"#);
+    let region = r#"<flowRegion><rect width="90" height="90"/></flowRegion>"#;
+    for body in [
+        format!(r##"<symbol id="s">{shows}</symbol><use href="#s"/>"##),
+        format!(r##"<symbol id="s">{shows}</symbol><symbol id="r"><use href="#s"/></symbol><use href="#r"/>"##),
+        format!(r##"{mask}<path mask="url(#m)"/>"##),
+        format!(r##"{mask}<path style="mask:url( ' #m ' )"/>"##),
+        format!(r##"{mask}<path style="fill:url(#n;mask:url(#m)"/>"##),
+        format!(r##"{mask}<path style="/* was url(#n o */ mask:url(#m)"/>"##),
+        format!(r##"<filter id="m"><feImage href="#s"/></filter><symbol><g id="s">{shows}</g></symbol><path filter="url (#m)"/>"##),
+        // A link other than that of a `<use>` finds the last element with the id, also by its `xml:id`.
+        format!(r##"<mask id="m"/>{mask}<path mask="url(#m)"/>"##),
+        format!(r##"<mask xml:id="m">{shows}</mask><path mask="url(#m)"/>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><pattern id="q" href="#p"/><path fill="none" stroke="url(#q) red"/>"##),
+        // A name that what is shown inherits from around it.
+        format!(r##"<pattern id="p">{shows}</pattern><defs fill="url(#p)"><mask id="m"><path/></mask></defs><path mask="url(#m)"/>"##),
+        // The paint of a span, and of a text usvg doesn't read.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan fill="url(#p)">b</tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowPara fill="url(#p)">b</flowPara></flowRoot>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowDiv fill="url(#p)"><flowPara>b</flowPara></flowDiv></flowRoot>"##),
+        // The first child of a switch whose conditions hold, also after a flowed text that is left out.
+        format!(r#"<switch><g systemLanguage="de"/><o/>{shows}<g/></switch>"#),
+        format!("<switch><flowRoot><flowPara>b</flowPara></flowRoot>{shows}</switch>"),
+        // An attribute in another namespace is no condition.
+        r##"<switch xmlns:m="urn:m"><use m:systemLanguage="de" href="#g" font-size="30"/><g/></switch>"##.to_string(),
+        format!(r#"<g systemLanguage="de,en-US">{shows}</g>"#),
+        // usvg looks at neither the conditions nor the `display` of a definition.
+        format!(r##"<symbol id="s" systemLanguage="de" display="none">{shows}</symbol><use href="#s"/>"##),
+        format!(r##"<mask id="m" systemLanguage="de" display="none">{shows}</mask><path mask="url(#m)"/>"##),
+        // Of two important values usvg takes the first.
+        format!(r#"<g style="display:inline!important;display:none!important">{shows}</g>"#),
+    ] {
+        assert!(copies(&body), "{body}");
+    }
+    for body in [
+        format!(r#"<symbol id="s">{shows}</symbol>"#),
+        format!(r##"<symbol id="s">{shows}</symbol><symbol><use href="#s"/></symbol>"##),
+        mask.clone(),
+        format!(r##"{mask}<defs><path mask="url(#m)"/></defs>"##),
+        // In an element usvg doesn't read, also when a `<use>` links to it, and in one that shows nothing it holds.
+        format!("<o><g>{shows}</g></o>"),
+        format!(r#"<g xmlns:o="urn:o"><o:g>{shows}</o:g></g>"#),
+        format!(r##"<o id="o">{shows}</o><use href="#o"/>"##),
+        format!(r##"{mask}<o><path mask="url(#m)"/></o>"##),
+        format!("<path>{shows}</path>"),
+        format!("<text>a{shows}</text>"),
+        format!("<use>{shows}</use>"),
+        // The paint of what is in a text and is no span of it, or no first paragraph.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<o fill="url(#p)">b</o></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan>b<path fill="url(#p)"/></tspan></text>"##),
+        // The paint of a span that isn't displayed: what it holds isn't either, whatever its own `display` is.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan display="none" fill="url(#p)"/></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan style="display:none" fill="url(#p)"><a display="inline">b</a></tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan display="none"><tspan fill="url(#p)">b</tspan></tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<o fill="url(#p)"/><flowPara>b</flowPara></flowRoot>"##),
+        format!("<switch><g/>{shows}</switch>"),
+        format!("<switch><flowRoot>{region}<flowPara>b</flowPara></flowRoot>{shows}</switch>"),
+        // In an element whose conditions don't hold or that isn't displayed.
+        format!(r#"<g systemLanguage="de">{shows}</g>"#),
+        format!(r#"<g requiredExtensions="urn:o"><g>{shows}</g></g>"#),
+        format!(r#"<g style="display:none">{shows}</g>"#),
+        format!(r#"<g style="display:none!important;display:inline!important">{shows}</g>"#),
+        format!(r##"<defs><g id="s" display="none">{shows}</g></defs><use href="#s"/>"##),
+        format!(r#"<switch><g display="none">{shows}</g><g/></switch>"#),
+        r##"<use href="#g" font-size="30" systemLanguage="de"/>"##.to_string(),
+    ] {
+        assert!(!copies(&body), "{body}");
+    }
+}
+
 /// The languages of the runs [`prepare`] builds from `body`, text by text, and how many language
 /// tags it read.
 fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {
