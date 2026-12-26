@@ -86,11 +86,12 @@ pub(super) fn split_decls(s: &str) -> Vec<&str> {
 }
 
 /// The properties [`font_longhands`] gives.
-const FONT: [&str; 9] = [
+const FONT: [&str; 10] = [
     "font-style",
     "font-variant",
     "font-weight",
     "font-stretch",
+    "font-kerning",
     "font-size",
     "font-family",
     "font-feature-settings",
@@ -129,7 +130,7 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
             _ if !initial => "inherit".to_string(),
             "font-family" => "inherit".to_string(),
             "font-size" => initial_font_size(),
-            "font-optical-sizing" => "auto".to_string(),
+            "font-kerning" | "font-optical-sizing" => "auto".to_string(),
             _ => "normal".to_string(),
         };
         return FONT.map(|k| (k, value(k))).to_vec();
