@@ -14562,7 +14562,8 @@ ruby character, underline or strikethrough, and for a fill of the type object it
 `stroke` and `fill` count the type object's own strokes and pattern fills as well as its characters' (its own
 only when the type has an outline, which type of only spaces does not); `appearance` whether the selection has appearance attributes Expand Appearance expands first,
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
-holds symbol instances that `object` expands or a group whose own fills and strokes `object` turns into paths, whether
+holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
+a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
 only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
