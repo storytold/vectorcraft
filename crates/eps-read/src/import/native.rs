@@ -51,7 +51,6 @@ mod symbol_type;
 
 #[cfg(test)]
 pub(super) use build::placed_documents;
-pub(crate) use build::scale_symbols;
 #[cfg(test)]
 use build::{Frame, MADE, prune_unseen};
 pub use build::{MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};

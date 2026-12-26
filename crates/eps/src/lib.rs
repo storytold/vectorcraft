@@ -22,8 +22,9 @@
 //! is [`native`]'s job; other files are run through a small PostScript interpreter, or come in as
 //! their TIFF preview. The reader is `vectorcraft-eps-read`, whose functions this crate exports again,
 //! with the modules both halves use: `ps` (numbers, strings, paths and data encodings), `tiff` (the
-//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers) and `ai_graph`
-//! (the records of a live graph those two write around its group).
+//! TIFF preview), `ai_ops` (the path and line style operators of both `.ai` writers), `ai_graph`
+//! (the records of a live graph those two write around its group) and `gradient_key` (the key those
+//! two find gradient definitions by).
 //!
 //! - `scene`: the document walk that writes the page.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
@@ -31,12 +32,10 @@
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
-//! - `gradient_key`: the key those two find gradient definitions by.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
-mod gradient_key;
 mod legacy_ai;
 mod ppd;
 mod print;
@@ -46,7 +45,7 @@ mod scene;
 mod import {
     pub(crate) use vectorcraft_eps_read::import::*;
 }
-use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, latin, ps, symbol_guides, tiff};
+use vectorcraft_eps_read::{BEGIN_DATA, END_DATA, NATIVE, THUMBNAIL, ai_graph, ai_ops, dos_eps, gradient_key, latin, ps, symbol_guides, tiff};
 
 pub use ai_editing::{
     AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,

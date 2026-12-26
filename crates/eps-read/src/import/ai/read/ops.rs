@@ -3072,14 +3072,7 @@ pub fn read_parsed_style(parsed: &ParsedStyle, own_gradients: &[&Paint]) -> Opti
             s.brush = Some(brush);
         }
     }
-    Some(StyleRead {
-        appearance,
-        simple: st.simple,
-        stacked: st.stacked,
-        image_shape: st.image_shape,
-        pathfinder: st.pathfinder,
-        transparency: st.transparency,
-    })
+    Some(StyleRead { appearance, simple: st.simple, stacked: st.stacked, image_shape: st.image_shape, pathfinder: st.pathfinder })
 }
 
 /// The appearance and transparency of the graphic style the reader makes of listed art style

@@ -1631,7 +1631,7 @@ impl Writer<'_> {
         let (charges, body, state, gs) = (self.charges(), self.body.len(), self.state, self.gs);
         let (bound, assets) = (self.bound.len(), self.asset_order.len());
         let (texts, typed) = (self.texts.written(), self.typed_definitions);
-        if self.styled_object(&pieces(n), applied, name, None, copies_left) == Styling::Written {
+        if self.styled_object(&pieces(n), applied, name, None, copies_left, None) == Styling::Written {
             return true;
         }
         let lines = self.body.split_off(body);

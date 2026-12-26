@@ -4679,7 +4679,7 @@ mod candidate_tests {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape(doc.alloc_id()), true)));
             let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Wide", look(width)));
-            scale_read_document(&mut doc, 10.0, true, false);
+            scale_read_document(&mut doc, 10.0, true, false, &mut vec![]);
             let n = doc.node(id).unwrap();
             let mask = &n.extras().mask.as_ref().unwrap().art.appearance;
             let style = &doc.graphic_style("Wide").unwrap().appearance;

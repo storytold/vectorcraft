@@ -200,14 +200,14 @@ const MAX_CACHED_MIXED_INK_STOPS: usize = 65_536;
 /// Gradients converted by [`without_mixed_inks`], cached by their key ([`gradient_key`])
 /// and the document whose swatches their stops name.
 #[derive(Default)]
-pub(crate) struct MixedInkRamps {
+pub struct MixedInkRamps {
     ramps: HashMap<(u64, *const Document), Vec<MixedInkRamp>>,
     stop_count: usize,
 }
 
 impl MixedInkRamps {
     /// [`without_mixed_inks`] of `g`, with no more stops than the `.ai` reader reads.
-    pub(crate) fn get(&mut self, doc: &Document, g: &Gradient) -> Option<(Gradient, bool)> {
+    pub fn get(&mut self, doc: &Document, g: &Gradient) -> Option<(Gradient, bool)> {
         if !g.stops.iter().any(|s| mixes_inks(doc, s)) {
             return None;
         }
@@ -235,7 +235,7 @@ impl MixedInkRamps {
 /// the canvas shows between the two ([`shown_gradient`]) become stops of their own if every added
 /// stop fits within `most`. Otherwise, none are added, the original midpoints are kept, and the
 /// flag is true. The other stops keep their links. `None` when `g` has no stop that mixes inks.
-pub(crate) fn without_mixed_inks(doc: &Document, g: &Gradient, most: usize) -> Option<(Gradient, bool)> {
+pub fn without_mixed_inks(doc: &Document, g: &Gradient, most: usize) -> Option<(Gradient, bool)> {
     if !g.stops.iter().any(|s| mixes_inks(doc, s)) {
         return None;
     }

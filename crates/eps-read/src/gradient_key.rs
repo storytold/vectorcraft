@@ -1,7 +1,6 @@
-//! A key of a gradient for the gradient definitions the legacy `.ai` writer
-//! ([`crate::legacy_ai`]) and the editing data writer ([`crate::ai_editing`]) look up: the writers
-//! keep each definition's place under its gradient's key and compare only the gradients that
-//! share it.
+//! A key of a gradient for the gradient definitions the legacy `.ai` writer and the editing data
+//! writer (`legacy_ai` and `ai_editing` of `vectorcraft-eps`) look up: the writers keep
+//! each definition's place under its gradient's key and compare only the gradients that share it.
 
 use std::hash::{Hash, Hasher};
 
@@ -9,7 +8,7 @@ use vectorcraft_color::{Color, Gradient};
 
 /// A key of `g`: the same gradients have the same key (each number by its bits, with -0 as 0);
 /// different gradients may share one.
-pub(crate) fn gradient_key(g: &Gradient) -> u64 {
+pub fn gradient_key(g: &Gradient) -> u64 {
     let bits = |x: f32| if x == 0.0 { 0 } else { x.to_bits() };
     let mut h = std::hash::DefaultHasher::new();
     std::mem::discriminant(&g.kind).hash(&mut h);

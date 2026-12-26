@@ -2351,7 +2351,7 @@ fn keeps_order(laid: &[Drawn], order: &[usize], pairs: &Cell<usize>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::MeshPoint;
+    use vectorcraft_doc::{Effect, MeshPoint};
 
     use super::*;
 

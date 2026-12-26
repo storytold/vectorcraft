@@ -16,6 +16,7 @@
 //! - [`ai_ops`]: the path and line style operators the two `.ai` writers write.
 //! - [`ai_graph`]: the records of a live graph those two write around its group, and what the reader
 //!   checks a graph's art against.
+//! - [`gradient_key`]: the key those two find gradient definitions by.
 //! - [`ai_editing`] and [`legacy_ai`]: the names and marks by which the reader knows the writers' data.
 //! - [`symbol_guides`]: symbols' 9-slice guides as `.ai` files hold them.
 #![doc(test(attr(deny(unsafe_code))))]
@@ -24,6 +25,7 @@ pub mod ai_editing;
 pub mod ai_graph;
 pub mod ai_ops;
 pub mod dcs;
+pub mod gradient_key;
 pub mod import;
 pub mod latin;
 pub mod legacy_ai;
