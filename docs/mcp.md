@@ -4074,7 +4074,13 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   again when the working CMYK space or the black point compensation those inks went through changed, or
   opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
   bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
-  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. The policies also apply
+  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. It does not
+  cover a CMYK image with transparency in an SVG or Word file (one that the SVG file links to included), or one that a
+  placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
+  links to go through that document's own settings also when `file.recovery.restore` opens it, or when it is the New
+  Document profile `file.new` starts with, whatever document is in front. The inks of a file that a placed document
+  links to, or that the defaults `file.newProfiles.applyDefaults` takes use, go through the settings of the document
+  that takes them in. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -17041,7 +17047,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Pen with Alt. A handle shorter than that leaves its anchor to be picked when pressed nearer the anchor.
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
-  inside the area elsewhere hits nothing.
+  inside the area elsewhere hits nothing. A gradient mesh that its own effects draw elsewhere is hit on its outline
+  there, and not on the edges between its colored pieces.
 - `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
   default): when on, a selection tool click or double-click hits a blend or an envelope only where its art paints, so one
   in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
@@ -22970,9 +22977,10 @@ For other unusually complex groups, the layout can leave less room for text to s
 
 The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
-outlines. The outermost object made has the options once. The art of a symbol
-instance that has wrap objects with different options inside it, or one beside objects without any, but no text wrap
-itself, keeps those in place of the instance's options. When the art itself has a text wrap in the symbol, Break Link to
+outlines. The outermost object made has the options once. When the art of a symbol instance has no text wrap itself but
+holds wrap objects, these keep their options and the instance's are dropped. When every shown object in that art
+has the same options, Break Link to Symbol and Expand replace them with the instance's instead, if the instance has some and the objects are not too large for them (see below). Hidden objects
+do not count for this, and keep their own. When the art itself has a text wrap in the symbol, Break Link to
 Symbol and Expand replace it with the instance's, and wrap objects inside the art keep their own. When Expand Appearance
 turns an instance into the art of its symbol, art that has a text wrap, or wrap objects inside it, keeps those and the
 instance's options are dropped. Art without any gets the instance's options. When a raster effect other than a drop
@@ -23002,14 +23010,15 @@ to the members in the same way.
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
 leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
-Link to Symbol gives objects of the art that share options the instance's, and leaves them theirs when the instance has
-none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
+Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs
+when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
 does not count, so the result can have the options of the clipped objects when the clipping path has none or different
-ones, and Break Link to Symbol leaves the clipping path its own. Make Compound Path looks in such groups too, and counts
+ones, and Break Link to Symbol and Expand leave the clipping path its own. Make Compound Path looks in such groups too, and counts
 the clipping path like the other paths.
 
 The image that Rasterize makes of several objects or of a group, and the path that Stencil Bridges makes, have options by
-the same rule as a Pathfinder result. The originals that Stencil Bridges can keep in a hidden layer have their options
+the same rule as a Pathfinder result. With `clippingMask`, the clip group that Rasterize returns as `id` has them, and
+the image in it (`imageId`) has none. The originals that Stencil Bridges can keep in a hidden layer have their options
 there. The objects in an Objects on Path group keep theirs. An opacity mask leaves the options of the masked object as
 they are; those of the mask's art do nothing while it is the mask, and Release Opacity Mask gives them back with it.
 
@@ -23019,10 +23028,10 @@ Make Compound Path drops those of a group when the paths in the group are over t
 Release counts the outlines of all the shown objects it gives back together: when they are over the limit and larger
 than that of the object it releases, none of them gets its options, however small each one is. A Pathfinder result,
 expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it
-is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol when their
+is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol and Expand when their
 outlines together are over the limit and larger than the instance's. An object that leaves a live object counts by
-its own outline, and the pieces of a path copied out of one count by theirs together. A path that leaves a compound path
-always has its options. These rules are VectorCraft's own.
+its own outline, and the pieces of a path copied out of one count by theirs together. A whole path that leaves a compound
+path always has its options. These rules are VectorCraft's own.
 
 An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
 type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has
@@ -27524,7 +27533,9 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 `object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
 edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
-adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
+adds a row and a column where it clicks inside. When a geometry effect of its own, such as Transform, draws an envelope
+or a gradient mesh away from its mesh, a Mesh tool click on the drawn art off the mesh selects the object (Shift adds it to
+the selection), and once it is selected the tool adds lines where the mesh shows. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
 point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh
