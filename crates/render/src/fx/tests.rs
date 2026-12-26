@@ -2886,6 +2886,12 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
         ("nested group paint", true, 0.0, false, Knockout::Off, true),
         ("unpainted", true, 1.0, false, Knockout::Off, false),
         ("nested unpainted", true, 1.0, false, Knockout::Off, false),
+        ("clear fill", true, 1.0, false, Knockout::Off, false),
+        ("nested clear fill", true, 1.0, false, Knockout::Off, false),
+        ("blurred clear fill", true, 1.0, false, Knockout::Off, false),
+        ("blurred path with a clear fill", true, 1.0, false, Knockout::Off, false),
+        ("clear fill on white", true, 1.0, false, Knockout::Off, true),
+        ("knockout of a clear fill", true, 1.0, false, Knockout::On, true),
         ("unpainted in a painted clip", true, 1.0, true, Knockout::Off, true),
         ("painted clip", false, 1.0, true, Knockout::Off, true),
         ("hidden painted clip", false, 1.0, true, Knockout::Off, false),
@@ -2899,6 +2905,19 @@ fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() 
         (art.visible, art.opacity) = (visible, opacity);
         if case.contains("unpainted") {
             art.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        }
+        if case.contains("clear fill") {
+            let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true };
+            if case.starts_with("blurred path") {
+                art.appearance.effects.push(blur.clone());
+            }
+            let fill = art.appearance.fill_mut().unwrap();
+            fill.opacity = 0.0;
+            if case == "blurred clear fill" {
+                fill.effects.push(blur);
+            } else if case.ends_with("on white") {
+                fill.effects.push(Effect { id: crate::effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true });
+            }
         }
         art.knockout_shape = case.ends_with("knockout by opacity");
         if case.starts_with("nested") {
