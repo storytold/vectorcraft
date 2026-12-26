@@ -5,7 +5,7 @@ use vectorcraft_color::cms::{Cms, CmykLut, IccProfile, Intent, Model, lab};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ImageBlob, ImageObject, WidthProfile, source_icc};
 
-use super::trace_enlarge::{ENLARGE_FAILED, EnlargeOutcome, TraceEnlarger, trace_enlarged};
+use super::trace_enlarge::{EnlargeOutcome, TraceEnlarger, trace_enlarged};
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
     Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
@@ -1623,13 +1623,14 @@ fn trace_image(
         return Err(EngineError::Cancelled);
     }
     let enlarged = match params.enlarge {
-        Some(true) => Some(trace_enlarged(&raster, &params, enlarger, MAX_TRACE_ANCHORS, steps)?),
+        Some(true) => {
+            let source = (inputs.image.width, inputs.image.height);
+            Some(trace_enlarged(&raster, source, &params, enlarger, MAX_TRACE_ANCHORS, steps)?)
+        }
         _ => None,
     };
     let enlarge = enlarged.as_ref().map(|e| e.outcome);
-    if enlarged.as_ref().is_some_and(|e| e.warn) {
-        warnings.push(ENLARGE_FAILED.into());
-    }
+    warnings.extend(enlarged.as_ref().and_then(|e| e.warning).map(String::from));
     let (size, params, res) = match enlarged.and_then(|e| e.trace) {
         Some((size, scaled, res)) => (size, std::borrow::Cow::Owned(scaled), res),
         None => {
@@ -1866,6 +1867,11 @@ impl TraceRun {
     /// The size in pixels of the image it traces.
     pub fn image_size(&self) -> (u32, u32) {
         (self.prepared.inputs.image.width, self.prepared.inputs.image.height)
+    }
+
+    /// The settings it traces with, complete: the preset's, with those in the params over them.
+    pub fn settings(&self) -> &Value {
+        &self.prepared.params_json
     }
 
     /// Whether AI Enlarge is on in its settings, the preset's included.

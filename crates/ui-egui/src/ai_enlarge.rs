@@ -47,15 +47,15 @@ pub enum EnlargeError {
     Failed,
 }
 
-/// Whether somebody is signed in to ArtCraft, as far as the window knows. On the web nobody ever is.
+/// Whether somebody is signed in to ArtCraft. On the web nobody ever is.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Default)]
 pub(crate) enum Access {
     #[default]
     SignedOut,
-    SignedIn,
-    /// Not read yet. The question looks at the shared list of accounts, which asks the person for nothing.
-    Unread(Arc<dyn Fn() -> bool + Send + Sync>),
+    /// Asked for each picture, since another Craft app can sign in or out at any time. The question looks at the shared
+    /// list of accounts, which asks the person for nothing.
+    Ask(Arc<dyn Fn() -> bool + Send + Sync>),
 }
 
 /// The picture enlarged last, and what it became.
@@ -77,8 +77,7 @@ impl Shared {
         let access = self.access.lock().unwrap_or_else(PoisonError::into_inner).clone();
         match access {
             Access::SignedOut => false,
-            Access::SignedIn => true,
-            Access::Unread(ask) => ask(),
+            Access::Ask(ask) => ask(),
         }
     }
 
@@ -201,7 +200,8 @@ pub(crate) fn for_trace(app: &VectorcraftApp, person: bool) -> Option<(ForTrace,
     Some((ForTrace { enlarger, shared, person, progress: Arc::clone(&progress) }, progress))
 }
 
-/// Once a frame: takes who is signed in, and gives the engine the model for the traces that commands make.
+/// Once a frame, before scripts and control requests run: takes who is signed in, and gives the engine the model for the
+/// traces that commands make.
 pub(crate) fn tick(app: &mut VectorcraftApp) {
     let offered = offered(app);
     // A trace that waits or runs asks this too, also after ArtCraft was turned off.

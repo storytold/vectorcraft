@@ -494,13 +494,22 @@ pub(crate) fn in_use(app: &VectorcraftApp) -> bool {
     app.services.artcraft.is_some() && app.ui.artcraft.on
 }
 
-/// Who is signed in, as far as the window knows. An account whose password storage is locked counts as signed out.
+/// Who is signed in when it is asked: as the account was read, until the shared list has another one, or none. An account
+/// that was not read yet is as the list has it, and one whose password storage is locked counts as signed out. A list
+/// that can't be read changes nothing.
 pub(crate) fn access(app: &VectorcraftApp) -> Access {
-    match (&app.artcraft_account.account, host(app)) {
-        (Some(Account::SignedIn(_)), Some(_)) => Access::SignedIn,
-        (None, Some(host)) => Access::Unread(Arc::new(move || matches!(host.store.listed(), Ok(Some(_))))),
-        _ => Access::SignedOut,
-    }
+    let Some(host) = host(app) else { return Access::SignedOut };
+    let runtime = &app.artcraft_account;
+    let read = match &runtime.account {
+        Some(Account::Locked(_)) => return Access::SignedOut,
+        account => account.as_ref().map(|account| matches!(account, Account::SignedIn(_))),
+    };
+    let listed_id = runtime.listed_id.clone();
+    Access::Ask(Arc::new(move || match (host.store.listed(), read) {
+        (Err(_), read) => read.unwrap_or(false),
+        (Ok(listed), Some(signed_in)) if listed.as_ref().map(|(id, _)| id) == listed_id.as_ref() => signed_in,
+        (Ok(listed), _) => listed.is_some(),
+    }))
 }
 
 /// Whether nobody is signed in, for a part of the window that shows it. Before the page has read the account, the
@@ -978,12 +987,14 @@ fn take(app: &mut VectorcraftApp, mut nested: Option<&mut DialogHost>, ctx: &Con
         }
         News::SignedOut => {
             remember(app, String::new());
+            // The list can still have an account whose session is gone. It is not a new sign-in.
+            let left = host(app).and_then(|host| host.store.listed().ok().flatten());
             let runtime = &mut app.artcraft_account;
             runtime.read = None;
             runtime.failures = 0;
             runtime.last = None;
             runtime.from_other_app = None;
-            runtime.listed_id = None;
+            runtime.listed_id = left.map(|(id, _)| id);
             runtime.account = Some(Account::SignedOut(SignedOut::ByChoice));
             match sign_out_dialog(app, nested, job) {
                 Some(dialog) => dialog.finish(),

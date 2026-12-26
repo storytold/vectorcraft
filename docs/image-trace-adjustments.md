@@ -235,10 +235,11 @@ does not turn the preset into Custom, and existing traces stay as they are.
 
 In the params of `imageTrace.make` or `imageTrace.makeAndExpand`, `"enlarge": true` asks for it. Left
 out, it is off, unless the saved preset that the command names has it on; `"enlarge": false` turns that off.
-The reply's `enlarge` says what came of it: `used`, `tooLarge`, `photo`, `signedOut`, `refused` or `failed`. A
-command never downloads the model's file and can't sign anyone in; without either, the picture is
-traced at its own size. Like every command, it answers when the trace is done, and enlarging adds up to several
-seconds for a 512 × 512 picture. The web app has no AI Enlarge.
+The reply's `enlarge` says what came of it: `used`, `tooLarge`, `photo`, `signedOut`, `refused` or `failed`. With
+`refused` and `failed`, the reply's `warnings` say it too, except that after a download that failed or was canceled,
+later traces do not repeat it. A command never downloads the model's file and can't sign anyone in; without either,
+the picture is traced at its own size. Like every command, it answers when the trace is done, and enlarging adds up
+to several seconds for a 512 × 512 picture. The web app has no AI Enlarge.
 
 **Tracing in the background.** On the desktop a trace runs on a thread of its own, so the window
 keeps answering while a photo or a large image is traced (#3098). Make, Make and Expand, the task

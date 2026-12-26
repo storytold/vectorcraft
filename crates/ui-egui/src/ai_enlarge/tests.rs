@@ -168,6 +168,19 @@ fn an_account_that_was_not_read_yet_counts_as_the_shared_list_has_it() {
     }
 }
 
+/// A script that waits for the window's first frame has AI Enlarge in that frame.
+#[test]
+fn a_script_in_the_first_frame_enlarges_the_picture() {
+    let (mut app, stand, _news) = app(true, Does::Enlarges);
+    app.session.trace_enlarger = None;
+    app.session.script_frames = true;
+    let source = "vc.run('imageTrace.make', {preset: 'Default', params: {enlarge: true}})";
+    app.run("script.run", json!({"source": source, "name": "t.js"})).unwrap();
+    app.tick(&egui::Context::default());
+    assert!(!app.session.script_running(), "one frame runs it");
+    assert_eq!((stored(&app)["info"]["enlarge"].as_str(), stand.asked().len()), (Some("used"), 1));
+}
+
 #[test]
 fn cancel_during_the_download_traces_the_small_picture_until_the_person_tries_again() {
     let (mut app, stand, news) = app(true, Does::Downloads);

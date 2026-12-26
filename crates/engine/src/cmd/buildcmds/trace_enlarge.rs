@@ -70,18 +70,21 @@ pub fn trace_not_enlarged(params: &serde_json::Value, size: (u32, u32)) -> Optio
 /// The warning of a trace whose image could not be enlarged.
 pub const ENLARGE_FAILED: &str = "The picture could not be enlarged, so it was traced at its own size.";
 
+/// The warning of a trace whose enlarged image could not be traced ([`EnlargeOutcome::Refused`]).
+pub const ENLARGE_REFUSED: &str = "These settings can't trace the enlarged picture, so it was traced at its own size.";
+
 /// What [`trace_enlarged`] did.
 pub(super) struct Enlarged {
     pub outcome: EnlargeOutcome,
-    /// Whether to warn of it: it failed with this trace, not before it.
-    pub warn: bool,
+    /// The trace's warning of it. A failure before this trace has none.
+    pub warning: Option<&'static str>,
     /// The enlarged image's size, the settings it was traced with and its trace.
     pub trace: Option<((u32, u32), tr::TraceParams, tr::TraceResult)>,
 }
 
 impl Enlarged {
     fn not(outcome: EnlargeOutcome) -> Self {
-        Self { outcome, warn: false, trace: None }
+        Self { outcome, warning: None, trace: None }
     }
 }
 
@@ -93,24 +96,26 @@ fn times_larger(small: (u32, u32), large: (u32, u32)) -> Option<u32> {
     (whole && times > 1).then_some(times)
 }
 
-/// Enlarge `image` with `enlarger` and trace it with `params`, scaled to match. Only a cancel is an
-/// error: when the image is not enlarged, or the enlarged one cannot be traced, the caller traces it
-/// as it is.
+/// Enlarge `image` with `enlarger` and trace it with `params`, scaled to match. `source` is the size of
+/// the picture in the document, which `image` can be a smaller preview of; one too large is not
+/// enlarged, whatever the preview's size. Only a cancel is an error: when the image is not enlarged, or
+/// the enlarged one cannot be traced, the caller traces it as it is.
 pub(super) fn trace_enlarged(
     image: &tr::Raster,
+    source: (u32, u32),
     params: &tr::TraceParams,
     enlarger: Option<&dyn TraceEnlarger>,
     max_anchors: usize,
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<Enlarged> {
     let size = (image.width, image.height);
-    match params.not_enlarged(size) {
+    match params.not_enlarged((size.0.max(source.0), size.1.max(source.1))) {
         Some(tr::NotEnlarged::TooLarge) => return Ok(Enlarged::not(EnlargeOutcome::TooLarge)),
         Some(tr::NotEnlarged::Photo) => return Ok(Enlarged::not(EnlargeOutcome::Photo)),
         None => {}
     }
     let Some(enlarger) = enlarger else { return Ok(Enlarged::not(EnlargeOutcome::SignedOut)) };
-    let failed = Enlarged { outcome: EnlargeOutcome::Failed, warn: true, trace: None };
+    let failed = Enlarged { outcome: EnlargeOutcome::Failed, warning: Some(ENLARGE_FAILED), trace: None };
     let large = match enlarger.enlarge(image, &|| steps(0, 0)) {
         Ok(large) => large,
         Err(EnlargeFault::Cancelled) => return Err(EngineError::Cancelled),
@@ -125,10 +130,10 @@ pub(super) fn trace_enlarged(
         // (The size Flat Logo works at says nothing about the picture the person traced.)
         Ok(res) => {
             let trace = Some((large_size, scaled, tr::TraceResult { worked_at: None, ..res }));
-            Ok(Enlarged { outcome: EnlargeOutcome::Used, warn: false, trace })
+            Ok(Enlarged { outcome: EnlargeOutcome::Used, warning: None, trace })
         }
         Err(tr::TraceError::Cancelled) => Err(EngineError::Cancelled),
-        Err(_) => Ok(Enlarged::not(EnlargeOutcome::Refused)),
+        Err(_) => Ok(Enlarged { outcome: EnlargeOutcome::Refused, warning: Some(ENLARGE_REFUSED), trace: None }),
     }
 }
 

@@ -781,6 +781,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
+        crate::ai_enlarge::tick(self);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -894,7 +895,6 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
         crate::artcraft_account::tick(self, ctx);
-        crate::ai_enlarge::tick(self);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));

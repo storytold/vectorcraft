@@ -77,6 +77,42 @@ fn a_sign_in_or_out_in_another_app_counts_once_the_person_is_back() {
     }
 }
 
+/// The next picture takes a sign-in or a sign-out in another app at once: a script can trace while the window does not
+/// have the focus.
+#[test]
+fn a_sign_in_or_out_in_another_app_counts_for_the_next_picture() {
+    for signed_in in [true, false] {
+        let (mut app, _) = app(20, !signed_in, Does::Enlarges);
+        stand_in::elsewhere(&mut app, signed_in);
+        ai_enlarge::tick(&mut app);
+        let made = app.run("imageTrace.make", json!({"preset": "Default", "params": {"enlarge": true}})).unwrap();
+        assert_eq!(made["enlarge"], if signed_in { "used" } else { "signedOut" });
+    }
+}
+
+/// The box changed while a picture is traced with a saved preset keeps the settings that the trace started with, though
+/// the preset was changed or deleted since.
+#[test]
+fn the_box_keeps_the_settings_of_a_running_trace() {
+    for delete in [false, true] {
+        let (mut app, _) = app(20, true, Does::Takes);
+        app.trace_runs.off_the_ui_thread = true;
+        app.run("imageTrace.presets.save", json!({"name": "Mine", "preset": "Default", "params": {"threshold": 90}})).unwrap();
+        crate::trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Mine"}), false).unwrap();
+        if delete {
+            app.run("imageTrace.presets.delete", json!({"name": "Mine"})).unwrap();
+        } else {
+            app.run("imageTrace.presets.save", json!({"name": "Mine", "params": {"threshold": 200}})).unwrap();
+        }
+        set(&mut app, false);
+        assert!(crate::trace_runs::wait_until_done(&mut app, GIVE_UP), "the traces end");
+        crate::trace_runs::poll(&mut app);
+        let trace = crate::panels::first_selected(&app).unwrap().extras().trace.as_deref().cloned().unwrap_or_default();
+        assert_eq!((&trace["params"]["threshold"], &trace["params"]["enlarge"]), (&json!(90), &json!(false)), "deleted: {delete}");
+        assert_eq!(trace["preset"], "Custom");
+    }
+}
+
 #[test]
 fn the_line_says_why_a_picture_is_not_enlarged() {
     assert_eq!(line(512, true, "Default"), Line::About);

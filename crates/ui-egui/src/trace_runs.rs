@@ -52,7 +52,7 @@ pub struct Running {
     enlarging: Option<Arc<ai_enlarge::Progress>>,
     /// The Image Trace panel started it, and takes its result ([`crate::panels::image_trace::traced`]).
     from_panel: bool,
-    /// The command a person traces with and its params, for [`set_enlarge`].
+    /// The command a person traces with and its params, with every setting it traces with, for [`set_enlarge`].
     asked: Option<(String, Value)>,
     /// AI Enlarge is on in its settings.
     enlarge: bool,
@@ -126,6 +126,11 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         r.superseded = true;
     }
     let enlarge = run.enlarge_on();
+    let asked = person.then(|| {
+        let mut p = run.params().clone();
+        p["params"] = run.settings().clone();
+        (command.to_string(), p)
+    });
     let (tx, done) = channel();
     let token = CancelToken::new();
     let stop = token.clone();
@@ -150,7 +155,6 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
         })
         .map_err(|e| e.to_string())?;
     let started = crate::export_progress::now(app);
-    let asked = person.then(|| (command.to_string(), p));
     app.trace_runs.running.push(Running {
         started,
         doc,
@@ -186,11 +190,16 @@ pub(crate) fn asked_enlarge(app: &VectorcraftApp, doc: u64, target: NodeId) -> O
 }
 
 /// The person set AI Enlarge to `on` while the object `target` of the document `doc` is traced for them: the trace
-/// starts again with it, with the rest of its params as they were.
+/// starts again with it, with the rest of its settings as they were, also when their preset was changed since.
 pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on: bool) {
     let Some(running) = latest(app, doc, target).filter(|r| r.enlarge != on) else { return };
     let (from_panel, Some((command, mut p))) = (running.from_panel, running.asked.clone()) else { return };
     p["params"]["enlarge"] = json!(on);
+    // A preset that was deleted since: the settings are complete, so they are traced over Default.
+    let presets = crate::panels::image_trace::presets(app);
+    if p["preset"].as_str().is_some_and(|name| crate::panels::image_trace::find_preset(&presets.presets, name).is_none()) {
+        p["preset"] = json!("Default");
+    }
     if let Err(e) = start(app, &command, p, from_panel) {
         app.status(e);
     }

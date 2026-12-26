@@ -150,7 +150,7 @@ fn a_picture_that_is_not_enlarged_is_traced_at_its_own_size() {
         // An answer that is not the picture larger is not traced.
         (Some(Stand::new(Answer::Larger(1))), json!({}), "failed", json!([ENLARGE_FAILED]), 1),
         (Some(Stand::new(Answer::Larger(4))), json!({"palette": "fullTone"}), "photo", json!([]), 0),
-        (Some(Stand::new(Answer::Ramp)), json!({"mode": "logo"}), "refused", json!([]), 1),
+        (Some(Stand::new(Answer::Ramp)), json!({"mode": "logo"}), "refused", json!([ENLARGE_REFUSED]), 1),
     ];
     for (stand, more, outcome, warnings, asked) in cases {
         let (mut s, _) = session(64, 32);
@@ -171,6 +171,24 @@ fn a_larger_picture_is_not_enlarged() {
     s.trace_enlarger = Some(stand.clone());
     let made = s.execute("imageTrace.make", &params(&json!({}))).unwrap();
     assert_eq!((made["enlarge"].as_str(), stand.asked()), (Some("tooLarge"), 0));
+}
+
+/// Neither is one that is traced from a smaller preview, as a missing linked picture is: its own size counts, with an
+/// enlarger and without.
+#[test]
+fn a_larger_picture_with_a_small_preview_is_not_enlarged() {
+    for stand in [None, Some(Stand::new(Answer::Larger(4)))] {
+        let (mut s, id) = session(64, 32);
+        s.edit("preview", |d, _| {
+            let NodeKind::Image(image) = &mut d.node_mut(id).unwrap().kind else { panic!("a picture") };
+            (image.width, image.height) = (tr::ENLARGE_MAX_SIDE * 2, tr::ENLARGE_MAX_SIDE);
+            Ok(())
+        })
+        .unwrap();
+        s.trace_enlarger = stand.clone().map(|e| e as Arc<dyn TraceEnlarger>);
+        let made = s.execute("imageTrace.make", &params(&json!({}))).unwrap();
+        assert_eq!((made["enlarge"].as_str(), stand.map_or(0, |e| e.asked())), (Some("tooLarge"), 0));
+    }
 }
 
 /// Settings that say nothing about AI Enlarge, or turn it off, leave the picture as it is, and the reply says nothing of it.

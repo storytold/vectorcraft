@@ -15,7 +15,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::style::TypeRole;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::{ENLARGE_FAILED, ENLARGE_MAX_SIDE, EnlargeOutcome, NotEnlarged, trace_not_enlarged};
+use vectorcraft_engine::cmd::{ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeOutcome, NotEnlarged, trace_not_enlarged};
 
 use super::{Target, presets, same_settings, target};
 use crate::VectorcraftApp;
@@ -59,7 +59,7 @@ impl Line {
                 &[("n", &ENLARGE_MAX_SIDE.to_string())],
             ),
             Line::Photo => tl!("These settings trace photos, which AI Enlarge leaves at their own size.").into(),
-            Line::Refused => tl!("These settings can't trace the enlarged picture, so it was traced at its own size.").into(),
+            Line::Refused => crate::i18n::msg(ENLARGE_REFUSED),
             Line::WasSignedOut => tl!("Traced without AI Enlarge, since nobody was signed in.").into(),
             Line::Failed => crate::i18n::msg(ENLARGE_FAILED),
             Line::NoModel => tl!("AI Enlarge was not downloaded, so pictures are traced at their own size.").into(),

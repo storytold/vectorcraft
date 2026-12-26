@@ -1161,7 +1161,9 @@ pub use buildcmds::{TRACE_PRESET_EXTS, TRACE_PRESET_FORMAT, TRACE_PRESET_MAX_BYT
 pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
 /// AI Enlarge in Image Trace: what the app enlarges a small image with, and what came of it.
-pub use buildcmds::{ENLARGE_FAILED, ENLARGE_MAX_SIDE, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged};
+pub use buildcmds::{
+    ENLARGE_FAILED, ENLARGE_MAX_SIDE, ENLARGE_REFUSED, EnlargeFault, EnlargeOutcome, NotEnlarged, TraceEnlarger, TraceImage, trace_not_enlarged,
+};
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
