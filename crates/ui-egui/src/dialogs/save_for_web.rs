@@ -209,10 +209,11 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         table: serde_json::to_value(&s.color_table).unwrap_or_default(),
         ..WebExport::default()
     };
-    let (name, artboards, slices) = {
+    let (name, artboards) = {
         let st = app.session.active().ok_or("no document")?;
-        (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), web_slices(&st.doc))
+        (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     };
+    let slices = web_slices(app);
     // The dialog sizes the output against the image at 100%.
     let natural = WebSettings { width: None, height: None, percent: None, ..s.clone() };
     let (size, original) = match render_for(app, &natural) {
@@ -252,9 +253,14 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// The slices of `doc` as Save cuts them ([`vectorcraft_render::encode::output_slice_layout`]).
-fn web_slices(doc: &Document) -> Vec<WebSlice> {
-    vectorcraft_render::encode::output_slice_layout(doc)
+/// The active document's slices as Save cuts them ([`vectorcraft_render::encode::output_slice_layout`]).
+/// Like the image, they are those of the document laid out in the fonts now
+/// ([`vectorcraft_engine::Session::with_layout_now`]).
+fn web_slices(app: &mut VectorcraftApp) -> Vec<WebSlice> {
+    let areas = app
+        .session
+        .with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::output_slice_layout(&st.doc)).unwrap_or_default());
+    areas
         .iter()
         .map(|a| {
             let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
@@ -395,12 +401,12 @@ fn temp_folder() -> Result<String, String> {
     preview_folders::temp_folder_under(preview_folders::ROOT)
 }
 
-/// What the rendering for `s` depends on: the active document, its revision, `look` and the settings
-/// that change the image's pixels.
+/// What the rendering for `s` depends on: the active document, its revision, `look`, the settings that
+/// change the image's pixels and the fonts now, while the document can't be laid out in them.
 fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{look:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}",
+        "{}:{}:{look:?}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -410,7 +416,8 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<Strin
         s.clip_to_artboard,
         s.artboard,
         s.include_artboard_fill,
-        (!s.clip_to_artboard).then_some(s.slices)
+        (!s.clip_to_artboard).then_some(s.slices),
+        app.session.fonts_not_laid_out_in()
     ))
 }
 
@@ -420,14 +427,15 @@ pub(super) fn optimized_result<'a>(optimized: &'a Option<Value>, art: &str) -> O
     optimized.as_ref().filter(|r| r["art"] == json!(art))
 }
 
-/// The active document, its revision, selected objects, slices and [`Look`] for an Optimize to File
-/// Size result. The selection decides the slices Save writes with `slices: selected` and the slice
-/// Current Slice measures, and a selection made on the canvas or with the Slice Selection tool
-/// leaves the revision as it is.
+/// The active document, its revision, selected objects, slices, [`Look`] and the fonts now, while it
+/// can't be laid out in them, for an Optimize to File Size result. The selection decides the slices
+/// Save writes with `slices: selected` and the slice Current Slice measures, and a selection made on
+/// the canvas or with the Slice Selection tool leaves the revision as it is.
 pub(super) fn art_key(app: &VectorcraftApp) -> String {
-    app.session
-        .active()
-        .map_or_else(String::new, |st| format!("{}:{}:{:?}:{:?}:{:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices))
+    let fonts = app.session.fonts_not_laid_out_in();
+    app.session.active().map_or_else(String::new, |st| {
+        format!("{}:{}:{:?}:{:?}:{:?}:{fonts:?}", st.uid, st.revision, Look::of(app), st.selection.objects, st.selection.slices)
+    })
 }
 
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
@@ -436,8 +444,10 @@ fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<
     let look = Look::of(app);
     let key = render_key(app, s, look).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
-        let st = app.session.active().ok_or("no document")?;
-        let render = with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black));
+        let render = app.session.with_layout_now(|session| {
+            let st = session.active().ok_or("no document")?;
+            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black))
+        });
         app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
     }

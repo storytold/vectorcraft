@@ -169,17 +169,20 @@ fn heading(label: &str) -> String {
 
 /// The rows of raster format `id`'s options: resolution, the size it gives, background,
 /// anti-aliasing and the format's own. `screens` (Export for Screens' Format Settings) leaves out
-/// what its rows choose (JPEG quality) and what writes other files (image maps). `size` is the
-/// region's size in points, when one region is exported.
+/// what its rows choose (the resolution with the size it gives, and JPEG quality) and what writes
+/// other files (image maps). `size` is the region's size in points, when one region is exported.
 pub(crate) fn raster_params(id: &str, screens: bool, size: Option<[f64; 2]>) -> Vec<Param> {
     raster_rows(id, screens, size, &DialogFields::new())
 }
 
 /// [`raster_params`] for a dialog whose rows depend on its values (BMP's palette rows).
 pub(super) fn raster_rows(id: &str, screens: bool, size: Option<[f64; 2]>, fields: &DialogFields) -> Vec<Param> {
-    let mut rows = vec![resolution_row()];
-    if let Some([w, h]) = size {
-        rows.push(size_row(w, h));
+    let mut rows = vec![];
+    if !screens {
+        rows.push(resolution_row());
+        if let Some([w, h]) = size {
+            rows.push(size_row(w, h));
+        }
     }
     // JPEG has no transparency, nor have some TIFF, BMP and Targa options: their list starts at
     // White, which is what transparent becomes.

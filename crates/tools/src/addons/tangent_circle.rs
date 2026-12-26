@@ -1510,6 +1510,7 @@ mod tests {
         let l = pick_at(&cx, Point::new(300.0, 350.0), cx.pick_tol()).map(|p| p.id.0);
         let anchors: Vec<(u64, u64, u64, Point)> = steps[..2].iter().map(|(_, p)| inserted(&cx, p)).collect();
         let want = [(1, Point::new(300.0, 310.0)), (0, Point::new(290.0, 300.0))];
+        // test-lint: allow all-unguarded anchors holds the 2 anchors of the first 2 steps
         assert!(anchors.iter().zip(want).all(|(a, (seg, at))| Some(a.0) == l && a.1 == 0 && a.2 == seg && a.3.distance(at) < 1e-6), "{anchors:?}");
         assert_eq!((steps[2].0.as_str(), steps[3].0.as_str()), ("select.set", CIRCLE));
         // A circle touching both lines at their right ends: no anchor is added on top of an anchor,

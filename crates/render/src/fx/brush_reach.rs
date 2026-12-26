@@ -1,20 +1,22 @@
 //! Bounds of the brush art that brushed strokes draw, for the exports whose page or crop is the size
-//! of their art. [`super::effect_cull_bounds`] measures a brushed stroke by the plain stroke's width.
+//! of their art and for Rasterize. [`super::effect_cull_bounds`] measures a brushed stroke by the
+//! plain stroke's width.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{BezPath, union_opt};
+use craft_geom::{BezPath, FillRule, PathData, union_opt};
+use vectorcraft_brush::{ArtScale, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
-    apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, ran, rasterize_stage, spread,
-    staged_reach, with_own_raster_reach, with_raster_reach,
+    apply, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran, rasterize_stage,
+    spread, staged_reach, stages_art, with_own_raster_reach, with_raster_reach,
 };
-use super::predicates::has_object_fx;
+use super::predicates::{has_fx, has_object_fx, keeps_undrawn};
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
 
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
@@ -24,15 +26,42 @@ const PLACEMENTS: usize = 4096;
 
 /// The bounds of the brush art that the painted brushed strokes of `n` and of the objects in it draw,
 /// with the raster effects on that art. The art is made along the path the stroke draws, after its
-/// geometry effects. Hidden and fully transparent objects, guides and template layers draw none,
-/// and a clip group or clipping layer only its clipping path's. Inline graphics are measured by
+/// geometry effects. Hidden and fully transparent objects, guides and template layers draw none, but
+/// for the template layers that the effects of a group or layer read ([`keeps_undrawn`]). A clip
+/// group or clipping layer draws only its clipping path's. Inline graphics are measured by
 /// their placed symbol art. Blends, envelopes and repeats are measured by their evaluated art,
 /// with cull bounds grown by the brush reach of the source members and of a blend's steps as a
 /// fallback when evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    measured(symbols, |m| m.object(n))
+}
+
+/// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
+/// effects around its whole art ([`effects::outer_effects`]).
+pub(super) fn brush_art_bounds_before_raster(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let at = n.appearance.effects.len() - effects::outer_effects(n).len();
+    let mut bare = n.clone();
+    bare.visible = true;
+    let outer = bare.appearance.effects.split_off(at);
+    bare.appearance.effects.extend(outer.into_iter().filter(|e| !effects::is_raster(&e.id)));
+    brush_art_bounds(symbols, &bare)
+}
+
+/// The bounds of the brush art that the painted brushed strokes of path or compound path `n` draw
+/// along it, after its geometry effects and each stroke's own, without raster effects.
+pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let path = effected_path(symbols.document(), n, &node_bezpath(n)?);
+    let mut bare = n.clone();
+    bare.appearance.effects.clear();
+    bare.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    measured(symbols, |m| m.strokes(n, &bare, &path))
+}
+
+/// What `f` measures with a new [`Measure`] of the document of `symbols`.
+fn measured<'d>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> Option<Rect>) -> Option<Rect> {
     let left = Cell::new(PLACEMENTS);
-    Measure {
+    f(&Measure {
         symbols,
         brushes: Default::default(),
         left: &left,
@@ -43,12 +72,13 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
         nested_blends: Cell::new(PLACEMENTS),
         symbol_brushes: Default::default(),
         file_brushes: &RefCell::new(HashMap::new()),
-    }
-    .object(n)
+    })
 }
 
 struct SymbolBrushBounds {
     inline_depth: u32,
+    /// Whether the template layers in the art count ([`reads_templates`]).
+    templates: bool,
     changes: Vec<SymbolOverride>,
     plate_strokes: Option<Box<[Option<Paint>]>>,
     bounds: Option<Rect>,
@@ -96,6 +126,12 @@ impl Measure<'_, '_> {
         if !self.may_draw_brush(n) {
             return None;
         }
+        // The effects of `n` read the art of the template layers in it, which counts as other art does.
+        if reads_templates(n) && holds_shown_template(n) {
+            let mut shown = n.clone();
+            show_templates(&mut shown);
+            return self.object(&shown);
+        }
         if let Some(art) = effects::crop_marks_art(n) {
             return self.object(&art);
         }
@@ -105,7 +141,7 @@ impl Measure<'_, '_> {
         }
         if effects::has_revolve(n) || effects::has_solid(n) {
             // This measures the art of the 3D effect, the brush art of its strokes included.
-            return effect_cull_bounds(self.symbols, n);
+            return painted_reach(self.symbols, n);
         }
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
             if self.take_placement() {
@@ -171,6 +207,16 @@ impl Measure<'_, '_> {
             // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
             let b = art.children().into_iter().flatten().fold(None, |acc, c| union_opt(acc, self.pieces(c)));
             return b.map(|b| with_raster_reach(self.symbols, n, b));
+        }
+        // Raster effects after the Transform effects that place a Rasterize image reach past what is
+        // placed.
+        if let Some(group) = effects::placed_image_group(n) {
+            return self.art(&group);
+        }
+        if stages_art(n)
+            && let Some((stage, maps)) = rasterize_stage(doc, n)
+        {
+            return staged_reach(&maps, self.object(&stage)?);
         }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })
@@ -275,7 +321,12 @@ impl Measure<'_, '_> {
                 Arc::make_mut(&mut art).visible = true;
                 Some(art)
             } else {
-                effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n))).map(Arc::new)
+                effects::instance_as_art(Some(doc), n, Some(&dynamic_art(source, n))).map(|mut art| {
+                    if reads_templates(n) {
+                        show_templates(&mut art);
+                    }
+                    Arc::new(art)
+                })
             }
         })??;
         if inline.is_some() { self.object(&art) } else { self.art(&art) }
@@ -289,8 +340,10 @@ impl Measure<'_, '_> {
         let extras = n.extras();
         let changes = &extras.symbol_overrides;
         let plate_strokes = &extras.plate_override_strokes;
+        let templates = reads_templates(n);
         let matches = |entry: &SymbolBrushBounds| {
             entry.inline_depth == self.inline_depth.get()
+                && entry.templates == templates
                 && entry.plate_strokes == *plate_strokes
                 && if plate_strokes.is_some() {
                     entry.changes == *changes
@@ -308,6 +361,7 @@ impl Measure<'_, '_> {
                 let index = entries.len();
                 entries.push(SymbolBrushBounds {
                     inline_depth: self.inline_depth.get(),
+                    templates,
                     changes: changes.clone(),
                     plate_strokes: plate_strokes.clone(),
                     bounds: None,
@@ -319,6 +373,9 @@ impl Measure<'_, '_> {
             instance.extras_mut().art_stroke_scale = None;
             let mut art = dynamic_art(source, &instance);
             art.visible = true;
+            if templates {
+                show_templates(&mut art);
+            }
             let previous = self.reach.replace(0.0);
             // The entry also counts for instances outside a blend's steps.
             let in_step = self.in_step.replace(false);
@@ -360,9 +417,61 @@ impl Measure<'_, '_> {
         if placed.is_none() && reach <= 0.0 {
             return None;
         }
-        let reach = reach * n.art_stroke_scale().max(scale);
+        let reach = reach * n.art_stroke_scale().max(scale) * self.effect_scale(n);
         self.reach.set(self.reach.get().max(reach));
         union_opt(crate::brush_fx::cull_bounds(self.symbols, n).map(|b| b.inflate(reach, reach)), placed)
+    }
+
+    /// How many times farther the Transform effects of `n`, and those a symbol instance's top stroke
+    /// gives the strokes in its art, can make its brush art reach.
+    fn effect_scale(&self, n: &Node) -> f64 {
+        let passes = |s: &&vectorcraft_doc::StrokeLayer| s.visible && s.opacity > 0.0 && matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let row = n.appearance.stroke().filter(passes).map_or(&[][..], |s| &s.effects);
+        let (own, row) = (effects::transform_growth(&n.appearance.effects, Some(n.id.0)), effects::transform_growth(row, None));
+        let (strokes, paths) = (own.strokes * row.strokes, own.paths * row.paths);
+        // Without larger paths, no art needs more room than its strokes do.
+        let grown = if paths > 1.0 { self.art_growth(n, strokes, paths) } else { strokes };
+        let turned = if own.turned || row.turned { std::f64::consts::SQRT_2 } else { 1.0 };
+        (grown * turned).max(1.0)
+    }
+
+    /// How many times wider the brush art in `n` gets, and in the symbols it shows, when its strokes
+    /// get `strokes` times wider and its paths `paths` times longer. Placed files and raster effects
+    /// scale as the paths do, and an art brush with Scale Proportionately widens with its path too.
+    fn art_growth(&self, n: &Node, strokes: f64, paths: f64) -> f64 {
+        let doc = self.symbols.document();
+        let (mut whole, mut proportional) = (false, false);
+        let mut seen = HashSet::new();
+        let mut names = vec![];
+        let mut look = |art: &Node, names: &mut Vec<String>| {
+            art.walk(&mut |c| {
+                whole = whole || matches!(c.kind, NodeKind::PlacedDocument(_)) || effects::has_raster_effects(c);
+                proportional = proportional
+                    || c.appearance.items.iter().any(|item| {
+                        let AppearanceItem::Stroke(s) = item else { return false };
+                        let brush = self.brushes.stroke(doc, s);
+                        brush.is_some_and(|b| matches!(&b.kind, BrushKind::Art(a) if a.scale == ArtScale::Proportional))
+                    });
+                match &c.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+                    NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.clone())),
+                    _ => {}
+                }
+            });
+        };
+        look(n, &mut names);
+        while let Some(name) = names.pop() {
+            if let Some(symbol) = self.symbols.symbol(&name)
+                && seen.insert(name)
+            {
+                look(&symbol.art, &mut names);
+            }
+        }
+        match (whole, proportional) {
+            (_, true) => strokes.max(1.0) * paths,
+            (true, false) => strokes.max(paths),
+            (false, false) => strokes,
+        }
     }
 
     /// The brush art of `art`, the evaluated form of a live object, an object with effects or a symbol instance.
@@ -411,24 +520,13 @@ impl Measure<'_, '_> {
             }
             let Some(brush) = self.brushes.stroke(doc, stroke) else { return acc };
             let along = apply(item_effects(item), path, &ctx.item(item));
-            let art = vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke).iter().fold(None, |acc, piece| union_opt(acc, self.piece(piece)));
+            let art = pieces_bounds(self.symbols, &vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke));
             let Some(art) = art else { return acc };
             let (b, frame) = (spread(self.symbols, &item_raster(ran, drawn), art), along.bounding_box());
             let reach = (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
             self.reach.set(self.reach.get().max(reach));
             union_opt(acc, Some(b))
         })
-    }
-
-    /// The bounds of `piece` of a stroke's brush art, without the unpainted objects in it such as a
-    /// tile's frame. A piece draws whatever its own visibility.
-    fn piece(&self, piece: &Node) -> Option<Rect> {
-        if !crate::bounds::result_piece_paints(piece) {
-            return None;
-        }
-        let mut art = crate::bounds::painted_result_art(self.symbols.document(), piece);
-        art.visible = true;
-        effect_cull_bounds(self.symbols, &art)
     }
 
     /// Can `n` or an object in it draw brush art, as far as its strokes, its plug-in effects and the
@@ -461,6 +559,161 @@ impl Measure<'_, '_> {
         let left = self.left.get();
         self.left.set(left.saturating_sub(1));
         left > 0
+    }
+}
+
+/// The bounds of `pieces`, a stroke's brush art, without the unpainted objects in them such as a
+/// tile's frame. A piece draws whatever its own visibility.
+pub(crate) fn pieces_bounds<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P]) -> Option<Rect> {
+    painted_pieces(symbols, pieces).fold(None, |acc, art| union_opt(acc, effect_cull_bounds(symbols, &art)))
+}
+
+/// The area that `pieces`, a stroke's brush art, paint, as one clean path to fill non-zero, and
+/// whether the art can leave parts of that area clear. The fills and strokes of paths give their own
+/// shapes, strokes without their dashes when `solid_dashes` draws them so. Images give their frames
+/// and clip groups their clipping paths, which their art may not fill. Other art, such as type,
+/// symbol instances and art with effects or an opacity mask, gives its whole box. Pieces whose
+/// paths and shapes reach [`OUTLINE_ANCHORS`] anchors, and an area that is empty or cannot be united,
+/// give `bounds`, those of the pieces ([`pieces_bounds`]).
+pub(crate) fn pieces_outline<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P], bounds: Rect, solid_dashes: bool) -> (BezPath, bool) {
+    let mut painted = PaintedShapes { symbols, solid_dashes, shapes: vec![], left: OUTLINE_ANCHORS, loose: false };
+    for art in painted_pieces(symbols, pieces) {
+        if !painted.object(&art) {
+            break;
+        }
+    }
+    let shapes: Vec<_> = painted.shapes.iter().map(|(path, rule)| (path, *rule)).collect();
+    let area = if painted.left > 0 { craft_pathops::try_unite_all(&shapes).ok() } else { None };
+    match area.filter(|area| !area.is_empty()) {
+        Some(area) => (area.to_bezpath(), painted.loose),
+        None => (bounds.to_path(0.1), true),
+    }
+}
+
+/// [`pieces_outline`] unites pieces with fewer anchors than this. Each path counts once, and the shape
+/// of each of its fills and strokes counts too, so a path with one fill counts twice.
+const OUTLINE_ANCHORS: usize = 1 << 14;
+
+/// The painted art of each of `pieces` that paints, visible whatever its own visibility.
+fn painted_pieces<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P]) -> impl Iterator<Item = Node> {
+    pieces.iter().map(<P as std::borrow::Borrow<Node>>::borrow).filter(|p| crate::bounds::result_piece_paints(p)).map(|piece| {
+        let mut art = crate::bounds::painted_result_art(symbols.document(), piece);
+        art.visible = true;
+        art
+    })
+}
+
+/// The shapes that brush art covers ([`pieces_outline`]).
+struct PaintedShapes<'a, 'd> {
+    symbols: &'a SymbolBoxes<'d>,
+    solid_dashes: bool,
+    shapes: Vec<(PathData, FillRule)>,
+    /// How many more anchors the shapes may have.
+    left: usize,
+    /// Whether a shape can reach past the art it stands for.
+    loose: bool,
+}
+
+impl PaintedShapes<'_, '_> {
+    /// Add the shapes of painted art `n`; false once they have too many anchors.
+    fn object(&mut self, n: &Node) -> bool {
+        // Effects and an opacity mask change the shape, as does an appearance on anything but a path.
+        let plain = n.extras().mask.is_none()
+            && !n.appearance.effects.iter().any(|e| e.visible)
+            && !has_fx(n)
+            && !has_object_fx(n)
+            && !effects::has_pathfinder(n);
+        let painted: Vec<_> = n.appearance.items.iter().filter(|i| paints(i) && i.opacity() > 0.0).collect();
+        match &n.kind {
+            NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } if plain => {
+                let path = PathData::from_bezpath(&node_bezpath(n).unwrap_or_default());
+                // Outlining a stroke takes as long as its path has anchors.
+                if !self.take(&path) {
+                    return false;
+                }
+                let areas: Option<Vec<_>> = painted.iter().map(|item| self.area(&path, *rule, item)).collect();
+                if let Some(areas) = areas {
+                    return areas.into_iter().all(|(area, rule)| self.add(area, rule));
+                }
+            }
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } if plain && painted.is_empty() => {
+                // The first member of a Shaper group is its source art, which is not drawn.
+                let drawn = children.iter().skip(usize::from(n.extras().shaper.is_some()));
+                return drawn.filter(|c| c.visible && c.opacity > 0.0 && !c.is_guide() && !c.is_template()).all(|c| self.object(c));
+            }
+            NodeKind::Group { children, clip: true } if plain && children.first().is_none_or(|c| clips_alone(c)) => return self.clip_region(n),
+            NodeKind::Image(_) if plain && painted.is_empty() => return self.clip_region(n),
+            _ => {}
+        }
+        self.loose = true;
+        effect_cull_bounds(self.symbols, n).is_none_or(|b| self.add(craft_geom::shapes::rectangle(b), FillRule::NonZero))
+    }
+
+    /// The area that `item` of a path without effects paints along `path`; `None` when it is not
+    /// known.
+    fn area(&self, path: &PathData, rule: FillRule, item: &AppearanceItem) -> Option<(PathData, FillRule)> {
+        // An outward contour gradient paints past the path.
+        if item.paint().contour_outset() > 0.0 {
+            return None;
+        }
+        match item {
+            AppearanceItem::Fill(_) => Some((path.clone(), rule)),
+            AppearanceItem::Stroke(s) if s.brush.is_some() => None,
+            AppearanceItem::Stroke(s) => {
+                let solid = (self.solid_dashes && s.dash.is_some()).then(|| vectorcraft_doc::StrokeLayer { dash: None, ..s.clone() });
+                let area = effects::stroke::try_outline_region(path, rule, solid.as_ref().unwrap_or(s)).ok()?;
+                Some((area, FillRule::EvenOdd))
+            }
+        }
+    }
+
+    /// Add the region that image or clip group `n` is drawn in.
+    fn clip_region(&mut self, n: &Node) -> bool {
+        self.loose = true;
+        effects::clip_outline(n).is_none_or(|(path, rule)| self.add(PathData::from_bezpath(&path), rule))
+    }
+
+    fn add(&mut self, shape: PathData, rule: FillRule) -> bool {
+        let fits = self.take(&shape);
+        self.shapes.push((shape, rule));
+        fits
+    }
+
+    /// Count the anchors of `path`; false when there are too many.
+    fn take(&mut self, path: &PathData) -> bool {
+        self.left = self.left.saturating_sub(path.subpaths.iter().map(|s| s.anchors.len()).sum());
+        self.left > 0
+    }
+}
+
+/// Whether clipping path `c` paints nothing outside the region it clips to: strokes and the frame
+/// of type are not clipped.
+fn clips_alone(c: &Node) -> bool {
+    let paint = c.clip_paint();
+    paint.stroke.is_none() && paint.background.is_none()
+}
+
+/// Do the effects of `n` read the art of the template layers in it, or in its symbol's art?
+fn reads_templates(n: &Node) -> bool {
+    has_object_fx(n) && keeps_undrawn(n)
+}
+
+/// Does `n` hold a visible template layer?
+fn holds_shown_template(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= c.visible && c.is_template());
+    holds
+}
+
+/// Make the template layers in `n` ordinary layers.
+fn show_templates(n: &mut Node) {
+    if let NodeKind::Layer { template, .. } = &mut n.kind {
+        *template = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if holds_shown_template(c) {
+            show_templates(Arc::make_mut(c));
+        }
     }
 }
 
@@ -497,6 +750,90 @@ mod tests {
         let mut t = TextObject::point(Point::new(20.0, 50.0), "A", style.clone());
         t.runs.push(TextRun::inline(InlineArt::new("Nib"), style));
         (file, Node::new(NodeId(2), NodeKind::Text(Box::new(t))))
+    }
+
+    fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
+        vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+    }
+
+    /// The brush art under a group's Drop Shadow is measured without the shadow's reach, and in a
+    /// hidden group as in a shown one.
+    #[test]
+    fn brush_art_before_raster_leaves_out_the_objects_own_effects_and_visibility() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let mut group = Node::group(NodeId(3), vec![doc.symbols[0].art.clone()]);
+        let plain = brush_art_bounds(&symbols, &group).unwrap();
+        group.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 0, "y": 0, "blur": 20})));
+        assert_ne!(brush_art_bounds(&symbols, &group), Some(plain), "the shadow reaches past the brush art");
+        for visible in [true, false] {
+            group.visible = visible;
+            assert_eq!(brush_art_bounds_before_raster(&symbols, &group), Some(plain), "visible: {visible}");
+        }
+    }
+
+    /// The outline of brush art covers overlapping shapes once, whichever way they run, strokes by
+    /// their width and a symbol instance by its box. It leaves out unpainted and hidden objects, and
+    /// stops at the clipping path of a clip group.
+    #[test]
+    fn the_outline_of_brush_art_covers_what_it_paints() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0));
+        let black = || Paint::solid(Color::BLACK);
+        let filled = |path| Arc::new(Node::path(NodeId(9), path, Appearance::basic(black(), Paint::None, 0.0)));
+        // Mirrored, the second square runs the other way.
+        let back = square(-30.0, 10.0).transformed(Affine::scale_non_uniform(-1.0, 1.0));
+        let frame = Node::path(NodeId(9), square(-200.0, 0.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut hidden = (*filled(square(-100.0, 0.0))).clone();
+        hidden.visible = false;
+        let line = Node::path(NodeId(9), shapes::line(Point::new(50.0, 0.0), Point::new(50.0, 40.0)), Appearance::basic(Paint::None, black(), 10.0));
+        let clip = Node::new(NodeId(9), NodeKind::Group { children: vec![filled(square(100.0, 0.0)), filled(square(110.0, 0.0))], clip: true });
+        let nib = Node::new(NodeId(9), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::translate((300.0, 0.0)) });
+        let overlap = Node::group(NodeId(9), vec![filled(square(0.0, 0.0)), filled(back), Arc::new(frame), Arc::new(hidden)]);
+        let pieces = [overlap, line, clip, nib];
+        let bounds = pieces_bounds(&symbols, &pieces).unwrap();
+        let (outline, loose) = pieces_outline(&symbols, &pieces, bounds, false);
+        assert!(loose, "the instance's box");
+        assert!(!pieces_outline(&symbols, &pieces[..2], bounds, false).1, "paths give their own shapes");
+        let inside = |x: f64, y: f64| outline.winding(Point::new(x, y));
+        for (what, x, y) in [
+            ("the first square", 5.0, 5.0),
+            ("where the squares overlap", 15.0, 15.0),
+            ("the second square", 25.0, 25.0),
+            ("within the line's width", 46.0, 20.0),
+            ("the clipping path", 105.0, 10.0),
+            ("the instance", 350.0, 50.0),
+        ] {
+            assert_eq!(inside(x, y).abs(), 1, "{what}");
+        }
+        for (what, x, y) in [
+            ("past the line's width", 57.0, 20.0),
+            ("the clipped art past the clipping path", 125.0, 10.0),
+            ("the unpainted frame", -190.0, 10.0),
+            ("the hidden square", -90.0, 10.0),
+            ("between the squares and the line", 35.0, 5.0),
+        ] {
+            assert_eq!(inside(x, y), 0, "{what}");
+        }
+    }
+
+    /// Rasterize's 72 pt pixels at 1 ppi start at the top left corner of a 3D object with a brushed
+    /// stroke, so its image reaches no further left or up than the object.
+    #[test]
+    fn a_coarse_image_of_brushed_3d_art_starts_at_its_corner() {
+        let (doc, _) = inline_nib_file();
+        let symbols = doc.symbol_boxes();
+        let mut solid = (*doc.symbols[0].art).clone();
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(effect("threeD.extrude", serde_json::json!({"depth": 20.0, "position": "isometricTop"})));
+        solid.appearance.items.insert(0, AppearanceItem::Fill(fill));
+        solid.kind = Node::path(NodeId(1), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Default::default()).kind;
+        let plain = brush_art_bounds(&symbols, &solid).unwrap();
+        solid.appearance.effects.push(effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 1})));
+        let image = brush_art_bounds(&symbols, &solid).unwrap();
+        assert!((image.x0 - plain.x0).abs() < 1e-6 && (image.y0 - plain.y0).abs() < 1e-6, "{image:?} of {plain:?}");
+        assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
     }
 
     /// Past the placement budget, a placed file's cached measurement counts for one inline nesting

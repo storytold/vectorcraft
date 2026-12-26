@@ -195,6 +195,7 @@ fn backgrounds_are_opaque_or_transparent() {
     assert_eq!(transparent.get_pixel(0, 0)[3], 0);
     for (bg, want) in [([255, 255, 255], [255, 255, 255, 255]), ([0, 0, 0], [0, 0, 0, 255]), ([30, 120, 200], [30, 120, 200, 255])] {
         let img = export(&d, RasterFormat::Png, &RasterExportOptions { background: Some(bg), ..Default::default() });
+        assert_eq!(img.pixels().len(), 40 * 30);
         assert!(img.pixels().all(|p| p[3] == 255), "no alpha below 255 on {bg:?}");
         assert_eq!(img.get_pixel(0, 0).0, want);
     }
@@ -263,6 +264,40 @@ fn webp_embeds_the_srgb_profile_unless_told_not_to() {
         let off = RasterExportOptions { webp_embed_icc: false, ..o };
         let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &off).unwrap();
         assert!(!webp_chunks(&file).contains(b"ICCP"), "lossless {lossless}");
+    }
+}
+
+/// JPEG, TIFF and WebP exports store the XMP packet in every color model and coding, the ones drawn
+/// as ink amounts included, and a WebP flags it in its `VP8X` header. Without one they hold none.
+#[test]
+fn raster_exports_store_the_xmp_packet() {
+    let d = circle_doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    let cmyk = RasterExportOptions {
+        jpeg: jpeg::JpegOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        tiff: tiff::TiffOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        ..Default::default()
+    };
+    let rgb = RasterExportOptions::default();
+    let bare = RasterExportOptions { webp_embed_icc: false, ..Default::default() };
+    let lossy = RasterExportOptions { webp_lossless: false, ..Default::default() };
+    for (format, o) in [
+        (RasterFormat::Jpeg, &rgb),
+        (RasterFormat::Jpeg, &cmyk),
+        (RasterFormat::Tiff, &rgb),
+        (RasterFormat::Tiff, &cmyk),
+        (RasterFormat::WebP, &rgb),
+        (RasterFormat::WebP, &bare),
+        (RasterFormat::WebP, &lossy),
+    ] {
+        for xmp in [None, Some(packet.to_string())] {
+            let o = RasterExportOptions { xmp: xmp.clone(), ..o.clone() };
+            let file = Renderer::new().export_region(&d, d.artboards[0].rect, format, &o).unwrap();
+            assert_eq!(craft_image_codecs::decode(&file).unwrap().meta.xmp, xmp, "{format:?}");
+            if format == RasterFormat::WebP && xmp.is_some() {
+                assert_ne!(webp_chunk(&file, b"VP8X")[0] & 0x04, 0, "the VP8X XMP flag");
+            }
+        }
     }
 }
 
@@ -362,6 +397,7 @@ fn translucent_edges_over_opaque_art_stay_opaque() {
     }
     // The inside is half white over black.
     let img = export(&only_over, RasterFormat::Png, &RasterExportOptions { background: Some([0, 0, 0]), ..Default::default() });
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(img.get_pixel(50, 50).0[..3].iter().all(|c| (127..=128).contains(c)), "{:?}", img.get_pixel(50, 50));
 }
 
@@ -421,6 +457,7 @@ fn anti_alias_none_is_the_same_on_every_thread_count() {
     };
     let (st, mt) = (render(0), render(3));
     for img in [&st, &mt] {
+        assert_eq!(img.to_straight().as_chunks::<4>().0.len(), 80 * 80);
         assert!(img.to_straight().as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255), "hard edges");
     }
     let worst = st.pixels.iter().zip(&mt.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
@@ -487,12 +524,15 @@ fn art_bounds_take_in_the_effects_of_groups_type_and_images() {
     let cut_off: Vec<_> = [("group", group), ("type", text), ("image", image)]
         .into_iter()
         .filter_map(|(what, mut n)| {
-            let mut d = d.clone();
-            let plain = n.visual_bounds().unwrap();
+            let bounds = |n: Node| {
+                let mut d = d.clone();
+                let l = d.layers[0].id;
+                d.insert(Some(l), 0, n).unwrap();
+                art_bounds(&d).unwrap()
+            };
+            let plain = bounds(n.clone());
             n.appearance.effects.push(shadow_right());
-            let l = d.layers[0].id;
-            d.insert(Some(l), 0, n).unwrap();
-            let b = art_bounds(&d).unwrap();
+            let b = bounds(n);
             (b.x0 > plain.x0 || b.x1 < plain.x1 + 8.0).then(|| format!("{what}: {b:?}, the shadow 8 pt right of {plain:?}"))
         })
         .collect();
@@ -624,6 +664,45 @@ fn output_bounds_hold_brush_art() {
         let stroke = art_bounds(&d).unwrap();
         // The brush art starts at `x` and ends at `x + 20`.
         assert!(stroke.x0 > x + 4.0 && stroke.x1 < x + 16.0, "{what}: the stroke without its brush art, {stroke:?}");
+    }
+}
+
+/// The bounds Rasterize makes its image over hold the brush art along the path a Transform effect
+/// of the object or of its stroke makes, and leave out where the path was before the effect.
+#[test]
+fn rasterize_bounds_hold_brush_art_only_where_an_effect_moves_it() {
+    let params = serde_json::json!({"moveH": 30});
+    let moves = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    for (what, on_stroke) in [("the object's effect", false), ("the stroke's effect", true)] {
+        let mut d = nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let effects = if on_stroke { &mut line.appearance.stroke_mut().unwrap().effects } else { &mut line.appearance.effects };
+        effects.push(moves.clone());
+        for (measure, b) in [("drawn", crate::drawn_bounds(&d, &line)), ("with brush art", crate::drawn_bounds_with_brush_art(&d, &line))] {
+            let b = b.unwrap();
+            let off = [b.x0 - 70.0, b.y0 - 30.0, b.x1 - 90.0, b.y1 - 70.0];
+            assert!(off.iter().fold(0.0, |a: f64, o| a.max(o.abs())) < 0.5, "{what}, {measure}: {b:?}");
+        }
+    }
+}
+
+/// The bounds with brush art of a filled open path leave out the shadow of its fill while Don't Fill
+/// Open Paths is on, and hold it while it is off. A shadow takes as much room on every side as on its
+/// farthest.
+#[test]
+fn bounds_with_brush_art_leave_out_the_fill_an_open_path_does_not_draw() {
+    // The fill has the line's box, (50, 40) to (50, 60), and the nib reaches 10 pt past the line.
+    for (on, expected) in [(false, Rect::new(-50.0, -60.0, 150.0, 160.0)), (true, Rect::new(40.0, 30.0, 60.0, 70.0))] {
+        let mut d = nib_doc();
+        d.setup.dont_fill_open_paths = on;
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let fill = line.appearance.fill_mut().unwrap();
+        fill.paint = Paint::solid(Color::BLACK);
+        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+        fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let b = crate::drawn_bounds_with_brush_art(&d, &line).unwrap();
+        let off = [b.x0 - expected.x0, b.y0 - expected.y0, b.x1 - expected.x1, b.y1 - expected.y1];
+        assert!(off.iter().all(|o| o.abs() < 0.5), "setting on: {on}, {b:?} instead of {expected:?}");
     }
 }
 
@@ -783,6 +862,130 @@ fn output_bounds_hold_brush_art_after_the_placement_budget() {
     let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
     let b = output_bounds(&holding(d, repeat)).unwrap();
     assert!(b.x0 <= 0.5, "the repeat's brush art after the placement budget: {b:?}");
+}
+
+/// The bounds of `n` with a Transform effect of `params` in `d` ([`wide_nib_doc`]): measured by itself,
+/// and past the first 4,096 placements, which instances of the symbol Nib take. With `on_stroke` the
+/// effect is on a stroke of `n`.
+fn transformed_bounds(mut d: Document, mut n: Node, params: serde_json::Value, on_stroke: bool) -> (Rect, Rect) {
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    if on_stroke {
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        n.appearance.stroke_mut().unwrap().effects.push(effect);
+    } else {
+        n.appearance.effects.push(effect);
+    }
+    let alone = output_bounds(&holding(d.clone(), n.clone())).unwrap();
+    let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
+    let plain = Arc::new(plain);
+    let mut children = vec![plain; 4096];
+    children.push(Arc::new(n));
+    let group = Node::group(d.alloc_id(), children);
+    (alone, output_bounds(&holding(d, group)).unwrap())
+}
+
+/// [`wide_nib_doc`] with its line as the symbol Nib, and an instance of it.
+fn nib_instance() -> (Document, Node) {
+    let mut d = wide_nib_doc();
+    let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
+    (d, n)
+}
+
+/// Past the first 4,096 placements, a symbol instance and a repeat whose Transform effect scales their
+/// strokes, once or in copies or on the instance's stroke, have the room their brush art takes when it
+/// is measured by itself.
+#[test]
+fn output_bounds_hold_the_brush_art_a_transform_effect_scales_after_the_placement_budget() {
+    let scaled = serde_json::json!({"scaleH": 500, "scaleV": 500, "strokes": true});
+    let copied = serde_json::json!({"scaleH": 300, "scaleV": 300, "strokes": true, "copies": 2});
+    for (what, params) in [("an instance", &scaled), ("copies", &copied), ("a repeat", &scaled), ("a stroke of an instance", &scaled)] {
+        let (mut d, mut n) = nib_instance();
+        if what == "a repeat" {
+            let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+            n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 100.0, 100.0)));
+        }
+        let (alone, b) = transformed_bounds(d, n, params.clone(), what == "a stroke of an instance");
+        // The nib's 50 pt reach grows 5 times, or 9 times in the second copy.
+        assert!(alone.width() >= 490.0, "{what} by itself: {alone:?}");
+        let held = b.x0 <= alone.x0 + 0.5 && b.y0 <= alone.y0 + 0.5 && b.x1 >= alone.x1 - 0.5 && b.y1 >= alone.y1 - 0.5;
+        assert!(held, "{what}: {b:?} leaves out part of {alone:?}");
+    }
+}
+
+/// Past the first 4,096 placements, a symbol instance whose Transform effect keeps the stroke weights
+/// has room for an art brush with Scale Proportionately, which widens as its path gets longer.
+#[test]
+fn output_bounds_hold_a_proportional_art_brush_a_transform_effect_widens_after_the_placement_budget() {
+    let (mut d, n) = nib_instance();
+    let (black, clear) = (Paint::solid(Color::BLACK), Paint::None);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -50.0, 10.0, 50.0)), Appearance::basic(black, clear, 0.0));
+    let art = vectorcraft_brush::ArtBrush { art: square, scale: vectorcraft_brush::ArtScale::Proportional, ..Default::default() };
+    let mut lib = vectorcraft_brush::library(&d);
+    lib.push(vectorcraft_brush::Brush { name: "Grows".into(), kind: vectorcraft_brush::BrushKind::Art(art) });
+    vectorcraft_brush::store(&mut d, &lib);
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().brush = Some("Grows".into());
+    let (alone, b) = transformed_bounds(d, n, serde_json::json!({"scaleH": 500, "scaleV": 500}), false);
+    // The art is 200 pt wide on the 20 pt line, and 1,000 pt wide on the 100 pt line the effect draws.
+    assert!(alone.width() >= 990.0, "by itself: {alone:?}");
+    assert!(b.x0 <= alone.x0 + 0.5 && b.x1 >= alone.x1 - 0.5, "{b:?} leaves out part of {alone:?}");
+}
+
+/// Past the first 4,096 placements, a Transform effect that leaves the strokes of a symbol instance at
+/// their weight adds little room: one without Scale Strokes & Effects, and one whose copies stretch as
+/// much as they shrink.
+#[test]
+fn a_transform_effect_that_keeps_the_strokes_adds_little_room_after_the_placement_budget() {
+    let stretched = serde_json::json!({"scaleH": 200, "scaleV": 50, "strokes": true, "copies": 10});
+    for (what, params) in [("strokes kept", serde_json::json!({"scaleH": 500, "scaleV": 500})), ("stretched copies", stretched)] {
+        let (d, n) = nib_instance();
+        let (alone, b) = transformed_bounds(d, n, params, false);
+        let extra = b.height() - alone.height();
+        // Five times the nib's 50 pt reach would add 400 pt.
+        assert!(extra <= 380.0, "{what}: {b:?} is {extra} pt taller than {alone:?}");
+    }
+}
+
+/// The brush art in a template sublayer counts for a file that writes template layers when an effect of
+/// the layer around it, or of an instance of a symbol with that layer, reads the sublayer, and not when
+/// the layer has no effect or only a shadow. A file without template layers leaves it out.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_template_sublayer_an_effect_reads() {
+    let transform = Some("distort.transform");
+    for (look, reads, placed) in [(None, false, false), (Some("stylize.dropShadow"), false, false), (transform, true, false), (transform, true, true)]
+    {
+        let mut d = nib_doc();
+        let square = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 45.0, 110.0, 55.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.push(Arc::new(line));
+        }
+        let mut d = holding(holding(d, square), notes);
+        if let Some(id) = look {
+            let mut dressed = d.layers[0].id;
+            if placed {
+                let art = std::mem::replace(&mut d.layers[0], Arc::new(Node::layer(dressed, "Art", vectorcraft_doc::LayerColor::Preset(0))));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+                let kind = NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY };
+                let instance = Node::new(d.alloc_id(), kind);
+                dressed = instance.id;
+                d = holding(d, instance);
+            }
+            let params = serde_json::json!({"moveV": 200});
+            d.node_mut(dressed).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        }
+        let held = output_bounds_as_held(&d).unwrap();
+        // The nib paints from x 40, and a shadow of the square starts past x 60.
+        assert_eq!(held.x0 < 41.0, reads, "{look:?}, placed: {placed}: {held:?}");
+        assert!(output_bounds(&d).unwrap().x0 > 60.0, "{look:?}, placed: {placed}: a file without template layers");
+    }
 }
 
 /// Past the first 4,096 placements, a blend between two hidden keys counts the brush art of the

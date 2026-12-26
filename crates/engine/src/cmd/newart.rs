@@ -714,6 +714,14 @@ pub(crate) fn default_black(mode: ColorMode) -> Color {
     }
 }
 
+/// The shipped white for this color mode: no ink in a print document.
+pub(crate) fn default_white(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Rgb => Color::WHITE,
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
 /// `d`'s Default Graphic Style when its fills, strokes, effects or transparency differ from the
 /// shipped style's (white fill, 1 pt black stroke), the shipped colors converted to `d`'s color mode
 /// as a New Document profile's are.

@@ -15,6 +15,7 @@ use crate::DocState;
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::encode::{page_uses_paths, with_single_artboard};
+use super::export_names::{check_encoded_reply, check_reply};
 use super::{
     ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
@@ -71,6 +72,9 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
+    if f.raster {
+        check_encoded_reply(&enc)?;
+    }
     let files = enc.named(doc, &default_name(doc, f.extensions[0]));
     let (main, linked) = files.split_at(enc.files.len());
     // Text formats come back as text; an SVG in UTF-16 or ISO 8859-1 also as its bytes.
@@ -122,6 +126,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         // Every file this writes, resolved before any is written.
         let files = enc.named(doc, path);
         super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
+    }
+    if path.is_none() && f.raster {
+        check_encoded_reply(&enc)?;
     }
     let lossy = lossy.as_ref().map(|source| (source, "document.export"));
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
@@ -814,7 +821,7 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let ids = artwork_of(st);
     let doc = &st.doc;
     let (mut d, bounds) = if page_uses_paths(format) {
-        crop_by(doc, &ids, vectorcraft_render::effect_bounds).map(|b| (with_single_artboard(alone(doc, &ids), b, "Selection"), b))
+        crop_by(doc, &ids, vectorcraft_render::export_bounds).map(|b| (with_single_artboard(alone(doc, &ids), b, "Selection"), b))
     } else {
         isolated(doc, &ids, "Selection")
     }
@@ -847,25 +854,66 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
 /// measures for what it draws for them, their effects and brush art included
-/// ([`vectorcraft_render::output_bounds`]; symbol instances are measured by their art), with what
-/// the layers and groups that hold them apply (a clipping group or layer is measured by its clip)
-/// and without the template sublayers in them ([`Document::without_template_sublayers`]), `None`
-/// when they have none. A placed file counts as far as it is read: [`OutputCrops`] reads it first.
+/// ([`vectorcraft_render::output_bounds`]; symbol instances are measured by their art, and type by its
+/// letters and their strokes), with what the layers and groups that hold them apply (a clipping group
+/// or layer is measured by its clip) and without the template sublayers in them
+/// ([`Document::without_template_sublayers`]), `None` when they have none. Objects that are only blank
+/// type have the crop of their layout boxes. An instance of a symbol whose only art is in template
+/// layers has none in any format: like an object on a template layer ([`selected_artwork`]), it is a
+/// guide, also for a legacy version 7 `.ai` file. A clipping path in `ids` has the box of the region it
+/// clips to. A placed file counts as far as it is read: [`OutputCrops`] reads it first.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     crop_by(doc, ids, vectorcraft_render::output_bounds)
 }
 
-/// [`export_crop`] according to `measure`. A template layer that holds one of `ids` shows it, so the
-/// crop empties template sublayers once the objects are in their layers. An instance whose art an
-/// appearance reads is measured by the copy of its symbol that the file draws
-/// ([`Document::with_read_symbols_apart`]).
+/// [`export_crop`] according to `measure`, or by layout boxes when `measure` finds nothing, as for
+/// blank type. A template layer that holds one of `ids` shows it, so the crop empties template
+/// sublayers once the objects are in their layers. An instance whose art an appearance reads is
+/// measured by the copy of its symbol that the file draws ([`Document::with_read_symbols_apart`]). The
+/// file holds only the objects [`alone`], so the objects that are left out decide nothing about the
+/// symbols that the exported ones show.
 fn crop_by(doc: &Document, ids: &[NodeId], measure: impl Fn(&SymbolBoxes, &Node) -> Option<craft_geom::Rect>) -> Option<craft_geom::Rect> {
-    let apart = doc.with_read_symbols_apart();
-    let mut drawn = enclosed(&apart, &ids.iter().copied().collect(), true);
+    let keep: HashSet<NodeId> = ids.iter().copied().collect();
+    let alone = alone(doc, ids);
+    let apart = alone.with_read_symbols_apart();
+    let mut drawn = apart.layers.clone();
     Document::empty_template_sublayers(&mut drawn);
+    let held = drawn.clone();
+    apart.without_template_layers().empty_artless_objects(&mut drawn);
+    for (l, held) in drawn.iter_mut().zip(&held) {
+        restore_picked_clips(l, held, &keep);
+    }
     let filtered = apart.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
-    drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b))
+    let bounds = drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b));
+    let layout = || drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    bounds.or_else(layout)
+}
+
+/// Puts back into `n`, which is `held` with its artless objects emptied, the clipping groups and layers
+/// whose clipping path, or an object in it, is in `keep`: a clipping path picked itself is measured by
+/// the region it clips to, also when nothing in that region is exported with it.
+fn restore_picked_clips(n: &mut Arc<Node>, held: &Arc<Node>, keep: &HashSet<NodeId>) {
+    if Arc::ptr_eq(n, held) {
+        return;
+    }
+    let count = |n: &Node| n.children().map_or(0, Vec::len);
+    if count(n) == count(held) {
+        let children = Arc::make_mut(n).children_mut().into_iter().flatten();
+        for (c, held) in children.zip(held.children().into_iter().flatten()) {
+            restore_picked_clips(c, held, keep);
+        }
+        return;
+    }
+    let mut picked = false;
+    held.walk(&mut |h| {
+        if let Some(clip) = h.children().filter(|_| h.clips()).and_then(|c| c.first()) {
+            clip.walk(&mut |c| picked |= keep.contains(&c.id));
+        }
+    });
+    if picked {
+        n.clone_from(held);
+    }
 }
 
 /// `doc` with only objects `ids`, each in the layers and groups that hold it ([`enclosed`], made
@@ -922,7 +970,8 @@ impl<'a> ObjectCrops<'a> {
         }
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
-        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)?;
+        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)
+            .or_else(|| vectorcraft_render::effect_bounds(&self.symbols.unmeasured(), &part))?;
         let plain = if art { vectorcraft_render::effect_bounds_without_brush_art(&self.symbols, &part) } else { None };
         Some((crop, plain.unwrap_or(crop)))
     }
@@ -1103,6 +1152,9 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
         if !warnings.contains(&note) {
             warnings.push(note);
         }
+    }
+    if path.is_none() && f.raster {
+        check_reply(bytes.len() as u64, 0)?;
     }
     write_or_return(path, &bytes, json!({ "format": f.id, "warnings": warnings, "bounds": [bounds.x0, bounds.y0, bounds.width(), bounds.height()] }))
 }

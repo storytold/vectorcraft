@@ -4,7 +4,8 @@
 //! read leaves the information dictionary's values.
 //!
 //! File › File Info's metadata templates are XMP packets of the same properties: [`metadata_template`]
-//! writes one and [`read_template`] reads one back.
+//! writes one and [`read_template`] reads one back. JPEG, TIFF, WebP and PSD exports store the same
+//! packet.
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{DateTime, Dict, Stream};
@@ -77,6 +78,20 @@ pub(crate) fn file_info_in(pdf: &Pdf) -> FileInfo {
     f.created = f.created.or_else(|| info.creation_date.and_then(pdf_date));
     f.modified = f.modified.or_else(|| info.modification_date.and_then(pdf_date));
     f
+}
+
+/// The names of this app in the Producer of the PDF files it wrote: its present one and its first one.
+const PRODUCERS: [&str; 2] = [crate::APP, "DrawCraft"];
+
+/// Whether this app wrote `pdf`: the information dictionary names it as the Producer or, in a file
+/// that gives none there (PDF 2.0), the XMP packet does.
+pub(crate) fn written_here(pdf: &Pdf) -> bool {
+    match &pdf.metadata().producer {
+        Some(name) => PRODUCERS.contains(&text_string(name).as_str()),
+        None => {
+            packet(pdf).as_deref().and_then(xml_text).is_some_and(|t| PRODUCERS.iter().any(|name| t.contains(&format!(">{name}</pdf:Producer>"))))
+        }
+    }
 }
 
 /// The catalog's metadata stream, decoded; `None` past [`MAX_XMP`] bytes.

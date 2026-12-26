@@ -17,6 +17,7 @@ its current location. Opening the controls does not add a document undo step.
 | Noise | 1–100 px | Suppresses small connected regions; higher values remove more small details. |
 | Method | Abutting / Overlapping | Chooses shared boundaries or stacked overlapping paths. |
 | Create | Fills / Strokes | Creates filled areas, stroked lines, or both. |
+| Variable Width (with Strokes) | Off / On | Gives each line one width, or the widths it has along its length. |
 | Ignore Color | Color picker | Leaves out the selected color (white by default). |
 
 The built-in presets other than Auto Color and Flat Logo all use Paths 50, and so do their enhanced
@@ -82,6 +83,14 @@ does not recolor the trace. Colors from other swatch libraries are also unlinked
 joined through pixels above, below or to either side, and traces the areas of it that other colors
 enclose: black line work inside a panel stays when the black around the panel is left out. Flat Logo
 leaves out every white area whatever `ignoreBackground` is.
+
+**Variable Width.** Create › Strokes gives each line one width, the middle one of the widths measured
+along it. Variable Width (`"variableWidth": true` beside `"strokes": true`), an option of
+VectorCraft's own that is off by default, gives a line that swells or tapers a stroke with a width
+profile, which the Width tool edits. The width has to change along the line by at least 15% of its
+widest point, and by at least half a pixel, or 1.25 pixels where the image has no anti-aliasing;
+other lines keep one width. Where lines meet and one of them varies, each part between ends and junctions
+is a path of its own, because a path has one width profile.
 
 **Document Library** traces with the library's colors as they are. Each pixel takes the library
 color nearest to it in lightness and hue, with a difference in hue or chroma counted three times
