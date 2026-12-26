@@ -226,6 +226,98 @@ fn pict_frames_survive_freehand_signatures_in_application_data_or_frame_coordina
     }
 }
 
+/// A 3 by 2 pixel PNG at `path`: red in the top-left corner, white elsewhere.
+fn write_picture(path: &std::path::Path) {
+    let mut pixels = image::RgbImage::from_pixel(3, 2, image::Rgb([255; 3]));
+    pixels.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+    pixels.save_with_format(path, image::ImageFormat::Png).unwrap();
+}
+
+/// Writes a drawing to `file` that shows one picture twice, linked to `name` in a folder of another
+/// computer → its path.
+fn write_linked(file: std::path::PathBuf, name: &str) -> String {
+    let path = format!(r"C:\art\{name}");
+    std::fs::write(&file, vectorcraft_freehand::synth::linked_image(name, path.as_bytes(), 9)).unwrap();
+    file.to_string_lossy().into_owned()
+}
+
+fn linked_images(s: &Session) -> Vec<vectorcraft_doc::ImageObject> {
+    let mut found = vec![];
+    s.doc().unwrap().doc.visit_images(|_, image| found.push(image.clone()));
+    found
+}
+
+/// Both pictures are turned a quarter to the left, so their top edges run up the page.
+fn assert_in_place(images: &[vectorcraft_doc::ImageObject]) {
+    let [first, second] = images else { panic!("{} images", images.len()) };
+    for (image, x) in [(first, 50.0), (second, 110.0)] {
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        for (pixel, page) in [((0.0, 0.0), (x, 170.0)), ((w, 0.0), (x, 130.0)), ((0.0, h), (x + 30.0, 170.0))] {
+            let at = image.xf * kurbo::Point::from(pixel);
+            assert!((at - kurbo::Point::from(page)).hypot() < 1e-3, "{pixel:?} at {at:?}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_picture_opens_from_the_file_beside_the_drawing() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-linked");
+    write_picture(&dir.join("logo.png"));
+    let drawing = write_linked(dir.join("mark.fh9"), "logo.png");
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": drawing})).unwrap();
+    assert_eq!((&r["missingLinks"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
+    let images = linked_images(&s);
+    assert_in_place(&images);
+    assert!(images.iter().all(|image| (image.width, image.height) == (3, 2) && image.link.as_ref().unwrap().name() == "logo.png"));
+    assert_eq!(images[0].key, images[1].key, "both show one stored picture");
+    let blob = s.doc().unwrap().doc.image_blob(&images[0]).unwrap();
+    let pixels = image::load_from_memory(&blob.bytes).unwrap().into_rgba8();
+    assert_eq!((pixels.get_pixel(0, 0).0, pixels.get_pixel(0, 1).0), ([255, 0, 0, 255], [255; 4]));
+}
+
+#[test]
+fn a_missing_linked_picture_is_named_and_keeps_its_place_when_it_is_relinked() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-missing");
+    let drawing = write_linked(dir.join("mark.fh9"), "logo.png");
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": drawing})).unwrap();
+    let missing = r["missingLinks"].as_array().unwrap();
+    assert_eq!(missing.iter().map(|row| row["name"].as_str()).collect::<Vec<_>>(), [Some("logo.png")], "{r}");
+    let ids = missing[0]["ids"].clone();
+    assert_eq!(ids.as_array().unwrap().len(), 2, "{r}");
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+    assert!(matches!(warnings[..], [w] if w.contains("'logo.png' wasn't found")), "{warnings:?}");
+    assert_in_place(&linked_images(&s));
+
+    let other = dir.join("other.png");
+    write_picture(&other);
+    s.execute("links.relink", &json!({"ids": ids, "path": other.to_string_lossy()})).unwrap();
+    let images = linked_images(&s);
+    assert!(images.iter().all(|image| (image.width, image.height) == (3, 2)));
+    assert_in_place(&images);
+}
+
+/// A link that is only a file name, or a path of another system, would otherwise be looked for in the
+/// folder of the document the drawing is placed into.
+#[test]
+fn a_placed_drawing_keeps_its_missing_picture_linked_to_its_own_folder() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-place");
+    let drawing = dir.join("mark.fh9");
+    // The last one is a place of its own on Windows.
+    let stored: &[&[u8]] = &[b"", b"Disk:art:logo.png", br"C:\art\logo.png"];
+    for path in &stored[..if cfg!(windows) { 2 } else { 3 }] {
+        std::fs::write(&drawing, vectorcraft_freehand::synth::linked_image("logo.png", path, 9)).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let r = s.execute("file.place", &json!({"path": drawing.to_string_lossy()})).unwrap();
+        let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("'logo.png' wasn't found"));
+        assert!(warned, "{r}");
+        let paths: Vec<_> = linked_images(&s).into_iter().map(|image| std::path::PathBuf::from(image.link.unwrap().path)).collect();
+        assert_eq!(paths, [dir.join("logo.png"), dir.join("logo.png")]);
+    }
+}
+
 #[test]
 fn freehand_data_does_not_select_the_positional_pict_reader() {
     for version in [vec![0x11, 0x01], vec![0, 0x11, 2, 0xff, 0x0c, 0]] {

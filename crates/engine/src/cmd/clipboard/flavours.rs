@@ -1185,7 +1185,13 @@ fn read_freehand(bytes: &[u8]) -> Result<ArtRead> {
     if !vectorcraft_freehand::is_freehand(bytes) {
         return Err(bad(IMPORT_FREEHAND, "the data isn't a FreeHand drawing"));
     }
-    read_picture(IMPORT_FREEHAND, "Clipboard.fh11", bytes)
+    let fonts = super::super::fonts::generation();
+    let mut loaded = load_picture(IMPORT_FREEHAND, "Clipboard.fh11", bytes)?;
+    // The clipboard has no folder to look for the files of linked images in.
+    let mut linked = std::collections::BTreeSet::new();
+    loaded.doc.visit_images(|_, image| linked.extend(image.link.as_ref().map(|link| link.name().to_string())));
+    loaded.warnings.extend(linked.iter().map(|name| format!("linked image '{name}' shows a placeholder until it is relinked in the Links panel")));
+    art_of(IMPORT_FREEHAND, loaded, fonts)
 }
 
 fn import_emf(s: &mut Session, p: &Value) -> Result<Value> {

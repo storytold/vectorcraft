@@ -271,11 +271,23 @@ pub const MISSING_SIDE: u32 = 64;
 /// in the data): a light tile, crossed out, [`MISSING_SIDE`] pixels a side, as a PNG. `None` when
 /// it can't be encoded.
 pub fn missing_placeholder() -> Option<Vec<u8>> {
+    crossed_out([236, 236, 236, 255], 1)
+}
+
+/// [`missing_placeholder`] with thinner lines and no tile, for a drawing whose own art under the
+/// linked image shows until its file is found.
+pub fn see_through_placeholder() -> Option<Vec<u8>> {
+    crossed_out([0; 4], 0)
+}
+
+/// A square of the color `tile`, [`MISSING_SIDE`] pixels a side, with a frame and a cross whose
+/// lines reach `spread` pixels to both sides of the diagonals, as a PNG.
+fn crossed_out(tile: [u8; 4], spread: u32) -> Option<Vec<u8>> {
     let last = MISSING_SIDE - 1;
     let img = image::RgbaImage::from_fn(MISSING_SIDE, MISSING_SIDE, |x, y| {
         let edge = x == 0 || y == 0 || x == last || y == last;
-        let cross = x.abs_diff(y) <= 1 || (x + y).abs_diff(last) <= 1;
-        image::Rgba(if edge || cross { [200, 60, 60, 255] } else { [236, 236, 236, 255] })
+        let cross = x.abs_diff(y) <= spread || (x + y).abs_diff(last) <= spread;
+        image::Rgba(if edge || cross { [200, 60, 60, 255] } else { tile })
     });
     let mut png = Vec::new();
     img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
@@ -663,6 +675,15 @@ mod tests {
     fn the_placeholder_is_a_png() {
         let png = missing_placeholder().unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().width(), MISSING_SIDE);
+    }
+
+    #[test]
+    fn the_see_through_placeholder_paints_its_lines_only() {
+        let img = image::load_from_memory(&see_through_placeholder().unwrap()).unwrap().into_rgba8();
+        assert_eq!(img.dimensions(), (MISSING_SIDE, MISSING_SIDE));
+        let alpha = |x, y| img.get_pixel(x, y)[3];
+        assert_eq!([alpha(0, 20), alpha(20, 20), alpha(43, 20)], [255; 3], "the frame and both diagonals");
+        assert_eq!([alpha(32, 10), alpha(10, 32), alpha(22, 20)], [0; 3], "beside the lines");
     }
 
     #[test]

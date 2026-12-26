@@ -528,7 +528,7 @@ fn load_into(
         let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
         vectorcraft_doc::cancel::check()?;
         l.clear_resolved_link_warnings();
-        if matches!(format.id, "dxf" | "dwg") {
+        if matches!(format.id, "dxf" | "dwg" | "freehand") {
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
         }

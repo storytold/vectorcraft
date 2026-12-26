@@ -880,6 +880,13 @@ proptest! {
         let bytes = vectorcraft_freehand::synth::placed_image(&file, version);
         prop_assert_eq!(freehand_artboards("FreeHand placed file", &bytes)?, Some(1));
     }
+
+    // Whatever name and path a linked file has, the drawing around it opens.
+    #[test]
+    fn freehand_linked_files_render_and_export(name in any::<String>(), path in prop::collection::vec(any::<u8>(), 0..64), version in 8u8..=11) {
+        let bytes = vectorcraft_freehand::synth::linked_image(&name, &path, version);
+        prop_assert_eq!(freehand_artboards("FreeHand linked file", &bytes)?, Some(1));
+    }
 }
 
 /// Run the same import, render and export checks for every input. Damaged files

@@ -897,16 +897,33 @@ pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
 
 /// [`placed_image`], with the Transparent setting of the picture on or off.
 pub fn placed_image_with(file: &[u8], version: u8, transparent: bool) -> Vec<u8> {
-    let version = version.clamp(8, 11);
-    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
-    records.push(("MName".into(), mname("pages")));
-    records.push(("MName".into(), mname("Ink")));
+    let mut records = image_names();
     let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
     let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
     pieces.reverse();
     let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
+    image_page(records, [data, 0], version, transparent)
+}
+
+/// The page of [`placed_image`] with the image linked to a file outside the drawing. Its record holds
+/// the file name `name` and the bytes of its full path, `path`.
+pub fn linked_image(name: &str, path: &[u8], version: u8) -> Vec<u8> {
+    let mut records = image_names();
+    let name = push(&mut records, "UString", ustring(name));
+    let link = push(&mut records, "FileDescriptor", file_descriptor(name, path));
+    image_page(records, [0, link], version, false)
+}
+
+fn image_names() -> Vec<(String, Vec<u8>)> {
+    vec![("MName".into(), mname("pages")), ("MName".into(), mname("Ink"))]
+}
+
+/// The rest of the drawing of [`placed_image`], after the `records` of the image's file. `file` is the
+/// list of its pieces and the record that names it, one of them 0.
+fn image_page(mut records: Vec<(String, Vec<u8>)>, file: [u32; 2], version: u8, transparent: bool) -> Vec<u8> {
+    let version = version.clamp(8, 11);
     let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
-    let image = push(&mut records, "ImageImport", image_import(data, turn, [10.0, 20.0, 40.0, 30.0], version, transparent));
+    let image = push(&mut records, "ImageImport", image_import(file, turn, [10.0, 20.0, 40.0, 30.0], version, transparent));
     let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
     let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
     let again = push(&mut records, "MList", list(&[image]));
@@ -999,7 +1016,32 @@ fn matrix_at([a, b, x, c, d, y]: [f64; 6], version: u8) -> Vec<u8> {
     w.0
 }
 
-fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8, transparent: bool) -> Vec<u8> {
+fn ustring(text: &str) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let size = units.len().div_ceil(2).max(1);
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(size).unwrap_or(0));
+    w.u16(u16::try_from(units.len()).unwrap_or(0));
+    for unit in units {
+        w.u16(unit);
+    }
+    w.0.resize((size + 1) * 4, 0);
+    w.0
+}
+
+fn file_descriptor(name: u32, path: &[u8]) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.id(name);
+    w.id(0);
+    w.zeros(5);
+    let bytes = [b"Windows\0".as_slice(), path, b"\0\x5A\x5A"].concat();
+    w.u16(u16::try_from(bytes.len()).unwrap_or(0));
+    w.0.extend(bytes);
+    w.0
+}
+
+/// `file` is the list of the pieces of the image file and the record of the file it links to.
+fn image_import(file: [u32; 2], xform: u32, b: [f64; 4], version: u8, transparent: bool) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(0);
     w.id(0);
@@ -1007,8 +1049,9 @@ fn image_import(data: u32, xform: u32, b: [f64; 4], version: u8, transparent: bo
     if version > 8 {
         w.id(0);
     }
-    w.id(data);
-    w.id(0);
+    for id in file {
+        w.id(id);
+    }
     w.id(xform);
     for v in b {
         w.fixed(v);
@@ -1210,6 +1253,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("compound-children.fh".into(), compound_children(32, 4)),
         ("text-on-path.fh".into(), text_on_path("Curved", 9)),
         ("placed-image.fh".into(), placed_image(b"any image file", 9)),
+        ("linked-image.fh".into(), linked_image("logo.tif", b"C:\\art\\logo.tif", 9)),
         ("near-ids.fh".into(), far_ids(0, 10)),
         ("far-ids.fh".into(), far_ids(65_300, 9)),
         ("blend-of-groups.fh".into(), blend_of_groups(9)),

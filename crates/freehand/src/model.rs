@@ -103,8 +103,28 @@ pub struct Text {
     pub path: Option<Subpath>,
 }
 
-/// A placed image whose file is stored in the drawing. The picture fills the parallelogram that
-/// starts at `origin`, its top-left corner, and has the sides `right` and `down`, in y-down points.
+/// The file of a placed image.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageFile {
+    /// The bytes of the file as it was placed, in its own format. This crate does not decode them.
+    /// Every instance of one stored file shares them.
+    Stored(Arc<Vec<u8>>),
+    /// The drawing only names the file.
+    Linked(LinkedFile),
+}
+
+/// A file outside the drawing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedFile {
+    /// The file name alone, with no folder.
+    pub name: String,
+    /// The full path the file had on the computer the drawing was saved on. It ends in `name`, whose
+    /// letters can differ in case. `None` when the drawing stores none that can be read.
+    pub path: Option<String>,
+}
+
+/// A placed image. The picture fills the parallelogram that starts at `origin`, its top-left
+/// corner, and has the sides `right` and `down`, in y-down points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
     pub origin: [f64; 2],
@@ -115,16 +135,14 @@ pub struct Image {
     pub color: Option<Rgba>,
     /// Whether the white of a black-and-white or gray picture is see-through. Otherwise it is solid.
     pub transparent: bool,
-    /// The image file as it was placed, in its own format. This crate does not decode it. Every
-    /// instance of one stored file shares the same bytes.
-    pub file: Arc<Vec<u8>>,
+    pub file: ImageFile,
 }
 
 /// One object on a layer, back to front within its parent.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Group(Vec<Item>),
-    /// `clip` cuts `children`. Its own fill is what the shape shows when no child can be drawn.
+    /// The clip's own fill is drawn under the children and its own stroke over them.
     ClipGroup {
         clip: Path,
         children: Vec<Item>,
@@ -248,6 +266,9 @@ struct Builder<'a> {
     images: HashMap<u32, Result<Arc<Vec<u8>>, &'static str>>,
     /// The joined image files, by size.
     files: HashMap<usize, Vec<Arc<Vec<u8>>>>,
+    /// The name and the stored path of linked image files by the id of their record, `None` for one
+    /// without a file name.
+    links: HashMap<u32, Option<(&'a str, Option<&'a str>)>>,
     stack: Vec<u32>,
     mask_only: bool,
     /// Top left of the first page, where text that has lost its path is placed.
@@ -293,6 +314,7 @@ impl<'a> Builder<'a> {
             arrows: HashMap::new(),
             images: HashMap::new(),
             files: HashMap::new(),
+            links: HashMap::new(),
             stack: Vec::new(),
             mask_only: false,
             corner: [0.0, 0.0],
@@ -595,7 +617,11 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A mask with nothing inside is a plain path or compound path.
     fn clip(&mut self, mut kids: Vec<Item>) -> Vec<Item> {
+        if matches!(kids.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
+            return kids;
+        }
         if !matches!(kids.first(), Some(Item::Path(_) | Item::Compound(_))) {
             return vec![Item::Group(kids)];
         }
@@ -723,12 +749,15 @@ impl<'a> Builder<'a> {
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
 
-    /// A non-zero `contents` id is artwork used as the fill. The shape clips that art. A stroke
-    /// on the shape is drawn on top, because the clip path itself is not painted. Art that does
-    /// not resolve keeps the shape and a warning.
+    /// A non-zero `contents` id is artwork pasted inside the shape. The shape clips that art and
+    /// keeps its own fill under it. A stroke on the shape becomes a path of its own over the art.
+    /// Art that does not resolve, or is inside a mask, is left out with a warning.
     fn with_content(&mut self, path: Path, compound: bool, content: u32, matrix: Matrix) -> Result<Item, Error> {
         let plain = |path: Path| if compound { Item::Compound(path) } else { Item::Path(path) };
         if self.mask_only || content == 0 {
+            if content != 0 {
+                self.note("content fills were left unfilled");
+            }
             return Ok(plain(path));
         }
         let art = self.one(content, matrix)?;
@@ -774,7 +803,8 @@ impl<'a> Builder<'a> {
             self.note("placed images without a size were left out");
             return Ok(None);
         }
-        let file = match self.image_file(image.data) {
+        let file = if image.data == 0 { self.linked_file(image.link) } else { self.image_file(image.data).map(ImageFile::Stored) };
+        let file = match file {
             Ok(file) => file,
             Err(why) => {
                 self.note(why);
@@ -787,6 +817,28 @@ impl<'a> Builder<'a> {
             _ => None,
         };
         Ok(Some(Item::Image(Image { origin, right, down, color, transparent: image.transparent, file })))
+    }
+
+    /// The file outside the drawing that record `id` names. Its name and path are spent from the text
+    /// budget before they are copied, for each image that shows it.
+    fn linked_file(&mut self, id: u32) -> Result<ImageFile, &'static str> {
+        let raw = self.raw;
+        let found = *self.links.entry(id).or_insert_with(|| {
+            let Some(Rec::LinkedFile { name, path }) = raw.get(id) else { return None };
+            let Some(Rec::Str(name)) = raw.get(*name) else { return None };
+            // Only the file name is taken, so that it cannot lead out of a folder it is looked for in.
+            let name = file_name(name);
+            if name.is_empty() || name == "." || name == ".." || name.chars().any(char::is_control) {
+                return None;
+            }
+            let path = path.as_deref().filter(|path| file_name(path).eq_ignore_ascii_case(name));
+            Some((name, path))
+        });
+        let (name, path) = found.ok_or("placed images that name no file were left out")?;
+        if !self.spend_text(name.len().saturating_add(path.map_or(0, str::len))) {
+            return Err("placed images past the safety limit were left out");
+        }
+        Ok(ImageFile::Linked(LinkedFile { name: name.to_string(), path: path.map(str::to_string) }))
     }
 
     /// The image file `list` holds, joined from its pieces once however often it is drawn.
@@ -802,7 +854,7 @@ impl<'a> Builder<'a> {
     fn join_pieces(&mut self, list: u32) -> Result<Arc<Vec<u8>>, &'static str> {
         let raw = self.raw;
         let Some(Rec::DataList(ids)) = raw.get(list) else {
-            return Err("placed images whose file is not stored in the drawing were left out");
+            return Err("placed images with missing data were left out");
         };
         let pieces: Option<Vec<&[u8]>> = ids
             .iter()
@@ -1820,18 +1872,38 @@ fn poly_line(pts: &[[f64; 2]], closed: bool) -> Subpath {
     Subpath { start, cubics, closed: closed && pts.len() >= 2 }
 }
 
-/// Whether `items` hold anything but groups, painted or not.
+/// The file name in `path`, where classic Mac OS separates folders with colons.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\', ':']).next().unwrap_or(path)
+}
+
+/// Whether `items` contain a nongroup item or a visible clipping mask.
 fn has_art(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
-        Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_art(kids),
+        Item::Group(kids) => has_art(kids),
+        Item::ClipGroup { clip, children } => shows(clip) || has_art(children),
         _ => true,
     })
 }
 
+/// Whether `path` has an outline and paint to draw it with. A clear color and a stroke without a
+/// width draw nothing.
+fn shows(path: &Path) -> bool {
+    let filled = match &path.fill {
+        Fill::None => false,
+        Fill::Solid(color) => color.a > 0.0,
+        Fill::Linear { .. } | Fill::Radial { .. } => true,
+    };
+    let stroked = path.stroke.as_ref().is_some_and(|stroke| stroke.width > 0.0 && stroke.color.a > 0.0);
+    path.subpaths.iter().any(|subpath| !subpath.cubics.is_empty()) && (filled || stroked)
+}
+
 fn has_drawable(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
-        Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
+        Item::Group(kids) => has_drawable(kids),
+        Item::ClipGroup { clip, children } => shows(clip) || has_drawable(children),
         Item::Blend { ends, .. } => has_drawable(&ends[..]),
+        // Blend steps can draw even when the ends do not.
         Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty() && (!matches!(path.fill, Fill::None) || path.stroke.is_some()),
         Item::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
         Item::Image(_) => true,
@@ -2009,9 +2081,11 @@ mod tests {
             let node = |a| crate::records::Node3 { a, cin: a, cout: a };
             Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
         };
+        let mut names = vec!["".into(); 15];
+        names[14] = "MName".into();
         let file = RawFile {
             version: 9,
-            names: vec![],
+            names,
             block_id: 0,
             props_id: 0,
             fallback: None,
@@ -2031,6 +2105,25 @@ mod tests {
                 Rec::Blend { lists: [10, 4, 3], steps: None },
                 Rec::Blend { lists: [11, 3, 3], steps: None },
                 Rec::Blend { lists: [10, 0, 0], steps: None },
+                Rec::Str("fill".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(15, 17)] },
+                Rec::Fill(FillRec::Solid(18)),
+                Rec::Color(ColorRec::Rgb(0., 0., 0.)),
+                Rec::Shape(ShapeRec::Rect { style: 16, xform: 0, b: [0., 0., 10., 10.], rx: 0., ry: 0. }),
+                Rec::List { ids: vec![19] },
+                Rec::Group { style: 0, elements: 20, xform: 0, clip: true },
+                Rec::List { ids: vec![21, 2] },
+                Rec::Blend { lists: [22, 3, 4], steps: Some(5) },
+                Rec::List { ids: vec![8] },
+                Rec::Group { style: 0, elements: 24, xform: 0, clip: true },
+                Rec::List { ids: vec![25, 2] },
+                Rec::Blend { lists: [26, 3, 4], steps: Some(5) },
+                Rec::List { ids: vec![2, 21] },
+                Rec::Group { style: 0, elements: 28, xform: 0, clip: false },
+                Rec::List { ids: vec![2, 25] },
+                Rec::Group { style: 0, elements: 30, xform: 0, clip: false },
+                Rec::List { ids: vec![29, 31] },
+                Rec::Blend { lists: [32, 0, 0], steps: Some(5) },
             ],
         };
         // With no paths to stand in for it, the empty group stays.
@@ -2048,6 +2141,30 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "record {blend}");
         }
+
+        let mut builder = Builder::new(&file, &Limits::default());
+        let painted = builder.one(21, IDENTITY).expect("painted mask");
+        let [Item::Path(mask)] = painted.as_slice() else { panic!("{painted:?}") };
+        assert_eq!(mask.fill, Fill::Solid(rgba(0., 0., 0., 1.)));
+        let items = builder.one(23, IDENTITY).expect("blend");
+        let [Item::Blend { ends, steps: 5 }] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(std::slice::from_ref(&ends[0]), painted.as_slice());
+        let last = builder.one(2, IDENTITY).expect("last path");
+        assert_eq!(std::slice::from_ref(&ends[1]), last.as_slice());
+
+        let unpainted = builder.one(25, IDENTITY).expect("unpainted mask");
+        assert!(matches!(unpainted.as_slice(), [Item::Path(mask)] if mask.fill == Fill::None && mask.stroke.is_none()));
+        let items = builder.one(27, IDENTITY).expect("blend");
+        let [Item::Blend { ends, steps: 5 }] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(std::slice::from_ref(&ends[0]), unpainted.as_slice());
+        assert_eq!(std::slice::from_ref(&ends[1]), last.as_slice());
+
+        let items = builder.one(33, IDENTITY).expect("blend of groups with empty masks");
+        let [Item::Blend { ends, steps: 5 }] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(
+            ends.as_ref(),
+            &[Item::Group([last.as_slice(), painted.as_slice()].concat()), Item::Group([last.as_slice(), unpainted.as_slice()].concat())]
+        );
     }
 
     /// A blend of two paths (record 11), one between two paths and one path (12), one of three
@@ -2151,8 +2268,16 @@ mod tests {
             let empty = Subpath { start: [0.0; 2], cubics: vec![], closed: false };
             Item::Compound(Path { subpaths: vec![empty; n], even_odd: false, fill: Fill::None, stroke: None })
         };
-        let image =
-            || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, transparent: false, file: Arc::default() });
+        let image = || {
+            Item::Image(Image {
+                origin: [0.0; 2],
+                right: [1.0, 0.0],
+                down: [0.0, 1.0],
+                color: None,
+                transparent: false,
+                file: ImageFile::Stored(Arc::default()),
+            })
+        };
         let clipped_by = |clip: Item| match clip {
             Item::Compound(clip) => Item::ClipGroup { clip, children: vec![path()] },
             other => other,
@@ -2245,8 +2370,8 @@ mod tests {
         let art = Item::Path(mask.clone());
         let group = builder.clip(vec![Item::Compound(mask.clone()), art.clone()]);
         assert!(matches!(group.as_slice(), [Item::ClipGroup { clip, children }] if clip == &mask && children == &[art]));
-        let empty = builder.clip(vec![Item::Path(mask)]);
-        assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
+        let empty = builder.clip(vec![Item::Path(mask.clone())]);
+        assert_eq!(empty, vec![Item::Path(mask)]);
     }
     #[test]
     fn style_keys_follow_referenced_names_even_when_text_matches() {
@@ -2487,13 +2612,44 @@ mod tests {
         let mut builder = Builder::new(&file, &Limits::default());
         let ordinary = builder.one(4, IDENTITY).unwrap();
         assert!(matches!(ordinary.as_slice(), [Item::ClipGroup { .. }]));
+        assert!(builder.notes.is_empty());
         let clipped = builder.clip_source(9, IDENTITY).unwrap();
+        assert!(builder.notes.contains_key("content fills were left unfilled"), "the art in the contents of the mask itself");
         assert!(matches!(clipped.as_slice(), [Item::ClipGroup { children, .. }] if children.len() == 1));
         let missing = builder.clip_source(10, IDENTITY).unwrap();
         assert!(matches!(missing.as_slice(), [Item::Group(children)] if matches!(children.as_slice(), [Item::Path(_)])));
         assert!(builder.notes.contains_key("a clipping mask could not be imported"));
-        let empty = builder.clip_source(11, IDENTITY).unwrap();
-        assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
+        let painted = builder.clip_source(11, IDENTITY).unwrap();
+        assert!(matches!(painted.as_slice(), [Item::Path(path)] if path.fill == Fill::Solid(rgba(0., 0., 0., 1.))));
+    }
+
+    #[test]
+    fn a_painted_shape_around_nothing_is_drawable() {
+        let black = |a| Rgba { r: 0., g: 0., b: 0., a };
+        let line = |width, a| Some(Stroke { color: black(a), width, dash: vec![], start_arrow: None, end_arrow: None });
+        for (fill, stroke, drawable) in [
+            (Fill::None, None, false),
+            (Fill::Solid(black(1.)), None, true),
+            (Fill::Solid(black(0.)), None, false),
+            (Fill::None, line(1., 1.), true),
+            (Fill::None, line(0., 1.), false),
+            (Fill::None, line(1., 0.), false),
+        ] {
+            let clip = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke };
+            let items = [Item::Group(vec![Item::ClipGroup { clip, children: vec![] }])];
+            assert_eq!(has_drawable(&items), drawable, "{items:?}");
+            assert_eq!(has_art(&items), drawable, "{items:?}");
+        }
+
+        let clip = Path {
+            subpaths: vec![Subpath { start: [0., 0.], cubics: vec![], closed: false }],
+            even_odd: false,
+            fill: Fill::Solid(black(1.)),
+            stroke: None,
+        };
+        let items = [Item::ClipGroup { clip, children: vec![] }];
+        assert!(!has_drawable(&items));
+        assert!(!has_art(&items));
     }
 
     #[test]
@@ -2543,8 +2699,8 @@ mod tests {
         let file = image_pieces();
         let b = [0., 0., 20., 10.];
         for (data, b, matrix, note) in [
-            (0, b, IDENTITY, "placed images whose file is not stored in the drawing were left out"),
-            (1, b, IDENTITY, "placed images whose file is not stored in the drawing were left out"),
+            (0, b, IDENTITY, "placed images that name no file were left out"),
+            (1, b, IDENTITY, "placed images with missing data were left out"),
             (5, b, IDENTITY, "placed images with missing data were left out"),
             (6, b, IDENTITY, "placed images with missing data were left out"),
             (3, [0., 0., 0., 10.], IDENTITY, "placed images without a size were left out"),
@@ -2553,7 +2709,7 @@ mod tests {
             (3, b, [f64::MAX, 0., 0., 0., f64::MAX, 0.], "placed images without a size were left out"),
         ] {
             let mut builder = Builder::new(&file, &Limits::default());
-            assert_eq!(builder.image_item(ImageRec { style: 0, data, xform: 0, b, transparent: false }, matrix).unwrap(), None, "{note}");
+            assert_eq!(builder.image_item(ImageRec { style: 0, data, link: 0, xform: 0, b, transparent: false }, matrix).unwrap(), None, "{note}");
             assert_eq!(builder.notes.keys().collect::<Vec<_>>(), [note], "list {data}, {b:?}, {matrix:?}");
         }
     }
@@ -2562,15 +2718,27 @@ mod tests {
     fn joined_image_files_stop_at_the_budget_and_repeats_are_free() {
         let file = image_pieces();
         let mut builder = Builder::new(&file, &Limits { max_decompressed: 10, ..Limits::default() });
-        let image = |data| ImageRec { style: 0, data, xform: 0, b: [0., 0., 20., 10.], transparent: false };
+        let image = |data| ImageRec { style: 0, data, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false };
         for _ in 0..3 {
             let Some(Item::Image(joined)) = builder.image_item(image(3), IDENTITY).unwrap() else { panic!("the image fits") };
-            assert_eq!(*joined.file, [1, 2, 3, 4, 5, 6]);
+            assert_eq!(joined.file, ImageFile::Stored(Arc::new(vec![1, 2, 3, 4, 5, 6])));
         }
         assert_eq!(builder.image_budget, 4);
         assert_eq!(builder.image_item(image(4), IDENTITY).unwrap(), None);
         assert!(builder.notes.contains_key("placed images past the safety limit were left out"));
         assert_eq!(builder.image_budget, 4);
+    }
+
+    #[test]
+    fn each_linked_image_spends_its_name_and_path() {
+        let mut file = image_pieces();
+        file.recs.extend([Rec::Str("logo.tif".into()), Rec::LinkedFile { name: 7, path: Some("/art/logo.tif".into()) }]);
+        // The name and the path take 21 bytes together.
+        let mut builder = Builder::new(&file, &Limits { max_decompressed: 43, ..Limits::default() });
+        let image = ImageRec { style: 0, data: 0, link: 8, xform: 0, b: [0., 0., 20., 10.], transparent: false };
+        let drawn = [(); 3].map(|()| builder.image_item(image, IDENTITY).unwrap().is_some());
+        assert_eq!(drawn, [true, true, false]);
+        assert_eq!(builder.notes.keys().collect::<Vec<_>>(), ["placed images past the safety limit were left out"]);
     }
 
     #[test]
@@ -2639,7 +2807,7 @@ mod tests {
     #[test]
     fn a_shape_can_be_filled_with_a_placed_image() {
         let mut file = image_pieces();
-        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, xform: 0, b: [0., 0., 20., 10.], transparent: false }));
+        file.recs.push(Rec::Image(ImageRec { style: 0, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false }));
         let mut builder = Builder::new(&file, &Limits::default());
         let fill = Fill::Solid(rgba(1., 0., 0., 1.));
         let path = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke: None };
@@ -2662,7 +2830,7 @@ mod tests {
         file.names.push("MName".into());
         let mut builder = Builder::new(&file, &Limits::default());
         for (style, color) in [(10, Some(rgba(1., 0., 0., 1.))), (0, None)] {
-            let image = ImageRec { style, data: 3, xform: 0, b: [0., 0., 20., 10.], transparent: false };
+            let image = ImageRec { style, data: 3, link: 0, xform: 0, b: [0., 0., 20., 10.], transparent: false };
             let Some(Item::Image(image)) = builder.image_item(image, IDENTITY).unwrap() else { panic!("an image") };
             assert_eq!(image.color, color);
         }
