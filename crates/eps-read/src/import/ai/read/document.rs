@@ -1012,6 +1012,29 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
 }
 
+/// The names that colors took because a swatch has theirs ([`Reader::file_swatches`]).
+struct NewNames {
+    /// The new name of each.
+    renamed: HashMap<String, String>,
+    /// The process colors that keep a name whose spot ink took a new one.
+    process: HashMap<String, vectorcraft_color::Color>,
+}
+
+impl NewNames {
+    /// The name that a link to `name` takes, of an object in `color` at `tint` of the swatch, if it changes.
+    fn of(&self, name: &str, color: &vectorcraft_color::Color, tint: f32) -> Option<&String> {
+        // Every color is alike at no tint.
+        let keeps = tint > 0.0 && self.process.get(name).is_some_and(|process| process.tinted(tint) == *color);
+        self.renamed.get(name).filter(|_| !keeps)
+    }
+}
+
+/// Does type color `n` define the swatch of a name that mesh corners have too (`mesh_names`,
+/// [`Reader::mesh_names`])? A process color leaves a spot ink's swatch to the mesh.
+fn before_mesh(mesh_names: &HashMap<&str, bool>, n: &super::Named) -> bool {
+    mesh_names.get(n.name.as_str()).is_some_and(|spot| n.spot || !spot)
+}
+
 impl Reader<'_> {
     /// The swatch colors of the styles that are one paint, which the text document's characters name
     /// for their fills and strokes, in the order of the styles' names.
@@ -1028,11 +1051,17 @@ impl Reader<'_> {
         styles.into_iter().flat_map(|(_, style)| &style.named)
     }
 
-    /// The named inks defined by the file whose names the kept artwork links to.
+    /// The named inks defined by the file whose names the kept artwork links to, the first definition of
+    /// each name in the order of [`Self::file_swatches`].
     fn referenced_file_swatches(&self, mut linked: std::collections::HashSet<String>) -> Vec<Swatch> {
+        let mesh_names = self.mesh_names();
+        let type_colors = self.type_colors();
+        let of_type = type_colors.iter().filter_map(|(_, (_, named))| named.as_ref());
         let colors = self
             .spots
             .iter()
+            .chain(of_type.filter(|n| before_mesh(&mesh_names, n)))
+            .chain(&self.mesh_spots)
             .chain(&self.stop_spots)
             .map(|n| (n, n.spot))
             .chain(self.custom_colors.iter().map(|n| (n, true)))
@@ -1747,18 +1776,21 @@ impl<'a> Reader<'a> {
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
-    /// each color that took a numbered one.
+    /// each color that took a numbered one, with a warning if a mesh spot ink still clashes with a
+    /// local process swatch.
     ///
-    /// The colour operators' definitions come first: a gradient, defined before the art, names a
-    /// global process colour as a stop and would otherwise make it an ink (#1771). The header's
-    /// custom colors follow, then definitions found only in styles. The first definition makes its swatch and takes the place
-    /// of a default swatch of that name when the file has no palette of its own (`own_palette`; a
-    /// reserved name in brackets, such as `[None]`, keeps its swatch). Then each pattern gets a
-    /// swatch. A color whose name a gradient or pattern swatch of the palette has, and a pattern
-    /// whose name another swatch has, take the first free "Name 2", "Name 3"…
+    /// Color operators and image inks come first, followed by mesh corner colors, gradient stop
+    /// colors, type colors, header custom colors, and style colors. A type color of a name that a
+    /// mesh corner has too comes before both the mesh's and a gradient stop's, except a process color
+    /// of the name of a mesh's spot ink ([`before_mesh`]). The first definition
+    /// makes its swatch and replaces a default of that name when the file has no palette of its own (`own_palette`). A reserved name in
+    /// brackets, such as `[None]`, keeps its swatch. Then each pattern gets a swatch. A color whose
+    /// name a gradient or pattern swatch of the palette has, a mesh spot ink whose name a local
+    /// process swatch has, and a pattern whose name another swatch has, take the first free
+    /// "Name 2", "Name 3"…
     /// ([`Document::free_swatch_name`]) once the other colors and the patterns have their swatches;
     /// a pattern a swatch already paints with gets no other.
-    fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named]) -> HashMap<String, String> {
+    fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named]) -> (NewNames, Option<String>) {
         let mut defined = std::collections::HashSet::new();
         let mut clashes = vec![];
         // The swatch names there are, looked up rather than scanned for each name a file defines
@@ -1768,9 +1800,21 @@ impl<'a> Reader<'a> {
         // The names a swatch of another kind than a gradient or pattern has.
         let mut solid: std::collections::HashSet<String> =
             doc.swatches_iter().filter(|s| !matches!(s.paint, Paint::Gradient(_) | Paint::Pattern { .. })).map(|s| s.name.clone()).collect();
+        let mesh_names = self.mesh_names();
+        let local_clashes: std::collections::HashSet<String> = doc
+            .swatches_iter()
+            .filter(|s| own_palette && !s.global && !s.spot && matches!(s.paint, Paint::Solid { .. }))
+            .filter(|s| mesh_names.get(s.name.as_str()) == Some(&true))
+            .map(|s| s.name.clone())
+            .collect();
+        // The names of `local_clashes` whose spot ink takes a numbered name, with the ink's color, and the
+        // process colors of those names.
+        let (mut inks_apart, mut process) = (HashMap::new(), HashMap::new());
         let colors = self
             .spots
             .iter()
+            .chain(type_colors.iter().filter(|n| before_mesh(&mesh_names, n)))
+            .chain(&self.mesh_spots)
             .chain(&self.stop_spots)
             .chain(type_colors)
             .map(|n| (n, n.spot))
@@ -1783,7 +1827,15 @@ impl<'a> Reader<'a> {
             if have.insert(n.name.clone()) {
                 solid.insert(n.name.clone());
                 doc.swatches.push(swatch);
-            } else if first && !reserved {
+            } else if !reserved && local_clashes.contains(&n.name) {
+                // A process color of the name keeps it, and may come before the ink.
+                if !spot {
+                    process.entry(n.name.clone()).or_insert(n.color);
+                } else if let std::collections::hash_map::Entry::Vacant(ink) = inks_apart.entry(n.name.clone()) {
+                    ink.insert(n.color);
+                    clashes.push(swatch);
+                }
+            } else if !reserved && first {
                 if !own_palette && let Some(default) = doc.swatch_mut(&n.name) {
                     *default = swatch;
                     solid.insert(n.name.clone());
@@ -1830,7 +1882,22 @@ impl<'a> Reader<'a> {
             let name = free_swatch_name(&mut taken, &mut next, &pattern);
             doc.swatches.push(Swatch { paint: Paint::Pattern { pattern, xf: Affine::IDENTITY }, name, global: false, spot: false });
         }
-        renamed
+        let warning = local_clashes
+            .iter()
+            .any(|name| !renamed.contains_key(name))
+            .then(|| "some gradient meshes lose their spot inks because local process swatches have the same names".to_string());
+        // A process color like the ink can't be told from it.
+        process.retain(|name, color| inks_apart.get(name) != Some(color));
+        (NewNames { renamed, process }, warning)
+    }
+
+    /// The names that mesh corners are linked to, each with whether it is a spot ink of one.
+    fn mesh_names(&self) -> HashMap<&str, bool> {
+        let mut names = HashMap::new();
+        for n in &self.mesh_spots {
+            *names.entry(n.name.as_str()).or_insert(false) |= n.spot;
+        }
+        names
     }
 
     /// The brushes read ([`brush::finish_brushes`]) and the notes for those that weren't and for the
@@ -1862,17 +1929,16 @@ impl<'a> Reader<'a> {
     }
 
     /// Count the colors of the brush art that the brushes `lib` use after the colors read so far,
-    /// in the order the art was read: its spot colors make swatches, and its colors count toward
+    /// in the order the art was read: its named colors make swatches, and its colors count toward
     /// the color mode. Art that no brush of `lib` uses brings none of its colors. The art brings
-    /// at most [`brush::MAX_BRUSH_ART_COLORS`] different color names in all, each name's color
-    /// operators before its gradient stops, as [`Self::file_swatches`] takes them; its colors past
-    /// them still count toward the color mode.
+    /// at most [`brush::MAX_BRUSH_ART_COLORS`] different color names in all, in the same order of
+    /// precedence as [`Self::file_swatches`]. Colors past the limit still count toward the color mode.
     fn count_brush_art_colors(&mut self, lib: &[vectorcraft_brush::Brush]) {
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         let mut names: Vec<(NodeId, String)> = self.brush_art.iter().filter(|(_, a)| used.contains(&a.id)).map(|(n, a)| (a.id, n.clone())).collect();
         names.sort();
-        // The names brought so far: every section's color operators', then every section's stops'.
         let mut brought = std::collections::HashSet::new();
+        let mut meshes = vec![];
         let mut stops = vec![];
         for (_, name) in names {
             let Some(colors) = self.brush_art_colors.remove(&name) else { continue };
@@ -1883,17 +1949,20 @@ impl<'a> Reader<'a> {
                 brought.insert(n.name.clone());
                 self.spots.push(n);
             }
+            meshes.push(colors.mesh_spots);
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
             self.rgb_colors += colors.rgb;
             self.mixed_inks |= colors.mixed_inks;
         }
-        for n in stops.into_iter().flatten() {
-            if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
-                continue;
+        for (colors, swatches) in [(meshes, &mut self.mesh_spots), (stops, &mut self.stop_spots)] {
+            for n in colors.into_iter().flatten() {
+                if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
+                    continue;
+                }
+                brought.insert(n.name.clone());
+                swatches.push(n);
             }
-            brought.insert(n.name.clone());
-            self.stop_spots.push(n);
         }
     }
 
@@ -2173,20 +2242,21 @@ impl<'a> Reader<'a> {
         };
         let type_colors = self.type_colors();
         let type_named: Vec<super::Named> = type_colors.iter().filter_map(|(_, (_, named))| named.clone()).collect();
-        let renamed = self.file_swatches(&mut doc, own_palette, &type_named);
+        let (new_names, swatch_warning) = self.file_swatches(&mut doc, own_palette, &type_named);
         let type_colors: Vec<(String, Paint)> = type_colors
             .into_iter()
             .map(|(style, (paint, _))| {
                 let mut paint = paint.clone();
                 // A color that took a free name is linked by that name.
-                if let Paint::Solid { swatch: Some(link), .. } = &mut paint
-                    && let Some(new) = renamed.get(link.as_str())
+                if let Paint::Solid { color, swatch: Some(link), tint } = &mut paint
+                    && let Some(new) = new_names.of(link, color, *tint)
                 {
                     link.clone_from(new);
                 }
                 (style.clone(), paint)
             })
             .collect();
+        self.warnings.extend(swatch_warning);
         if let Some(author) = self.author.take() {
             doc.metadata.author = author;
         }
@@ -2231,9 +2301,9 @@ impl<'a> Reader<'a> {
             self.warnings.push(STYLES_UNREAD.to_string());
         }
         // The colors linked to a color that took a free name follow it.
-        if !renamed.is_empty() {
-            let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| {
-                let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
+        if !new_names.renamed.is_empty() {
+            let mut follow = |color: &mut vectorcraft_color::Color, link: &mut Option<String>, tint: &mut f32| {
+                let Some(new) = link.as_ref().and_then(|l| new_names.of(l, color, *tint)) else { return false };
                 *link = Some(new.clone());
                 true
             };

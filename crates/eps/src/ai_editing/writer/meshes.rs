@@ -4,10 +4,12 @@
 //! `/Mesh X!`, then on `%_` lines `value /key X#` entries: `2 /Version` (corners with an opacity; in
 //! version 14 data `1 /Version`, corners without one), `/Cartesian /Type`, `[rows cols] /Size`,
 //! `/Data` (the patches follow), and for each patch, row by row, its place `[row col] /P`, the color
-//! space (`/DeviceGray`, `/DeviceRGB` or `/DeviceCMYK`) with `/CS` where it changes, its four
-//! corners with `/N` and `/E`; then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in
-//! art space (in a symbol's art, in the canvas's space turned y up about art space's origin there,
-//! as an image's matrix in it is): its color (gray as lightness), its opacity, the point, the handle
+//! space (`/DeviceGray`, `/DeviceRGB`, `/DeviceCMYK` or a named color) with `/CS` where it changes,
+//! its four corners with `/N` and `/E`; then `/End X!`. A named color is `[c m y k /DeviceCMYK (name)
+//! /Spot]` or `[r g b /DeviceRGB (name) /Spot]` for a spot swatch, `/Process` for a global process one.
+//! A corner is `[color… opacity x y nx ny 1 px py 1]` in art space (in a symbol's art, in the canvas's
+//! space turned y up about art space's origin there, as an image's matrix in it is): its color (gray
+//! as lightness; in a named color, its tint, 1 for the full color), its opacity, the point, the handle
 //! towards the next corner and the handle towards the one before it, each with a weight of 1.
 //! The corners go from the patch's top left mesh point to the one below it, then to the right, then
 //! up: the first index of `/P` runs along the first edge. The mesh's transparency is set before it
@@ -19,10 +21,12 @@
 //! would read otherwise is written as its drawn look, as are meshes in a pattern's tiles. A mesh in
 //! art cut to a clipping object is written whole, in a clipping group of the region it is cut to, as
 //! an image there is. On a large canvas a mesh is written at the canvas's scale, as paths are. A
-//! point in a Lab color is written in RGB, as a Lab fill is (in a CMYK document a point in an RGB or
-//! Lab color is written in CMYK), and points are written without their swatches; a mesh whose
-//! colors then mix to clearly other ones ([`same_between`]), or with a point in a Lab spot color or
-//! in a Lab swatch's color that the written color can't show, is written as its drawn look. A reflected mesh, whose
+//! point linked to a spot or global process swatch is written in the swatch's named color at its tint
+//! ([`MeshInk`]). The reader reads no Lab colors in a mesh: a point in a Lab color, also one linked
+//! to a Lab global swatch, is written in RGB, as a Lab fill is (in a CMYK document a point in an RGB
+//! or Lab color is written in CMYK). A mesh whose colors then mix to clearly other ones or that mixes
+//! two spot colors ([`same_between`]), or with a point in a Lab spot color or in a Lab swatch's color
+//! that the written color can't show, is written as its drawn look. A reflected mesh, whose
 //! patches all turn the negative way, is written with its columns in reverse order: it draws the
 //! same patches, and reads back with each row's points in reverse order. A folded mesh, whose
 //! corners turn different ways, is written as it is: where it covers itself, the patches and the
@@ -35,21 +39,28 @@ use std::fmt::Write;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops::BoolOp;
-use vectorcraft_color::Color;
 use vectorcraft_color::cms::delta_e76;
+use vectorcraft_color::swatch::{REGISTRATION, Swatch};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
+use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{ColorMode, Document, NodeId, NodeKind};
 
 use super::copies::anchor_count;
 use super::{Writer, Xy};
 use crate::ai_ops::{self, unit};
-use crate::import::{MAX_MESH_SIDE, mesh_reads};
+use crate::import::{MAX_MESH_LINK_BYTES, MAX_MESH_SIDE, mesh_links_swatch, mesh_reads, short_swatch_name};
 use crate::ps;
 
-pub(in crate::ai_editing) const MESHES: &str = "gradient meshes with a point in a Lab spot color or in a Lab swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over, meshes that would not open as they are drawn, and meshes in pattern tiles are written as their drawn look in the editing data for other apps";
+pub(in crate::ai_editing) const MESHES: &str = "gradient meshes with a point in Registration, in a Lab spot color or in a Lab swatch's color that RGB can't show, that mix two spot colors, with more than 256 rows or columns, folded meshes that are mostly turned over, meshes that would not open as they are drawn, and meshes in pattern tiles are written as their drawn look in the editing data for other apps";
+pub(in crate::ai_editing) const MESH_LINKS: &str = "some gradient mesh points are written without their global swatch links in the editing data for other apps: the points keep their colors, and editing the swatch there does not change them";
 
 const MESH_OPACITY_14: &str = "gradient meshes with a see-through point are written as their drawn look in the editing data for other apps: version 14 files hold no opacity for the points of a mesh";
+
+/// The most bytes of named color spaces ([`MeshInk::space`]) written in the record of one mesh, which
+/// writes one again at each change of color space.
+const MAX_SPACE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most anchors a region that clips a mesh holds before it is cut to where the mesh can paint
 /// ([`region_over`]): many meshes in one clipping group each write their region.
@@ -83,22 +94,41 @@ const CLOSE_CORNERS: f32 = 4.0 * SETTLE_SHOWN;
 /// How far (a CIE76 difference) a Lab swatch's color may move when it is written in RGB.
 const SETTLE_LAB: f32 = 2.0;
 
-/// The color space a corner's color is written in.
-#[derive(Clone, Copy, PartialEq)]
-enum Space {
-    Gray,
-    Rgb,
-    Cmyk,
+/// A spot or global process swatch as the corners linked to it are written: in its named color at
+/// their tints.
+struct MeshInk {
+    /// The color space: `[c m y k /DeviceCMYK (name) /Spot]`, or `[r g b /DeviceRGB …`, `/Process`
+    /// for a global process color.
+    space: String,
+    /// The swatch's name as the reader reads it.
+    name: String,
+    /// The swatch's color.
+    own: Color,
+    /// The color as the reader reads it from `space`.
+    full: Color,
+    spot: bool,
 }
 
-impl Space {
-    fn name(self) -> &'static str {
-        match self {
-            Space::Gray => "/DeviceGray",
-            Space::Rgb => "/DeviceRGB",
-            Space::Cmyk => "/DeviceCMYK",
-        }
+impl MeshInk {
+    /// Whether `p`, linked to this swatch, shows its color at its tint.
+    fn shows(&self, p: &MeshPoint) -> bool {
+        let own = self.own.tinted(unit(p.tint));
+        p.color == own || (p.color.model() == own.model() && shows_alike(p.color, own))
     }
+}
+
+/// Whether `a` and `b` show within [`SETTLE_SHOWN`] of each other in each channel.
+fn shows_alike(a: Color, b: Color) -> bool {
+    a.to_rgb().iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() <= SETTLE_SHOWN)
+}
+
+/// A swatch that points of a mesh are linked to, as [`Writer::mesh_swatch`] has it.
+struct MeshSwatch {
+    /// `None` when a point in it is written without its swatch.
+    ink: Option<MeshInk>,
+    /// It is an ink that a plain color loses: a spot color, or Registration.
+    keep: bool,
+    global: bool,
 }
 
 impl Writer<'_> {
@@ -141,10 +171,10 @@ impl Writer<'_> {
         {
             return None;
         }
-        // A point is written without its swatch. The drawn look keeps the ink of a Lab spot color, and
-        // the Lab values of a Lab swatch that RGB (CMYK in a CMYK document) can't show.
+        // A point in a Lab color is written without its swatch. The drawn look keeps the ink of a Lab
+        // spot color, and the Lab values of a Lab swatch that RGB (CMYK in a CMYK document) can't show.
         let lost = |p: &MeshPoint| {
-            p.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|sw| {
+            p.swatch.as_deref().and_then(|name| self.mesh_palette_swatch(name)).is_some_and(|sw| {
                 let written = match ai_ops::in_mode(p.color, self.doc.color_mode) {
                     c @ Color::Cmyk { .. } => c,
                     c => {
@@ -191,9 +221,68 @@ impl Writer<'_> {
         2 * usize::from(self.in_symbol) + usize::from(self.in_look)
     }
 
-    /// The record of mesh `m`, whose patches turn the positive way (`positive`) or the other way
-    /// where `to_art` takes them, or `None` when the reader would read it otherwise.
-    fn mesh_record(&self, m: &GradientMesh, positive: bool, to_art: Affine) -> Option<String> {
+    /// The first swatch named `name` in the active document, or the built-in Registration swatch.
+    fn mesh_palette_swatch(&self, name: &str) -> Option<&Swatch> {
+        let doc = self.doc;
+        let mut palettes = self.mesh_palettes.borrow_mut();
+        let palette = palettes.entry(std::ptr::from_ref(doc)).or_insert_with(|| {
+            let mut swatches = HashMap::new();
+            for swatch in doc.swatches_iter() {
+                swatches.entry(swatch.name.as_str()).or_insert(swatch);
+            }
+            swatches
+        });
+        palette.get(name).copied().or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
+    }
+
+    /// How points linked to the swatch `name` are written. The reader links a corner to a spot or
+    /// global process swatch of a CMYK or RGB color by its name ([`mesh_links_swatch`]). In a CMYK
+    /// document an RGB swatch is written by its CMYK equivalent, as the reader reads its swatch there. A
+    /// gray one is written as black ink, where the CMYK profile shows its tints as it does. The color
+    /// space holds the name as the reader shortens it ([`short_swatch_name`]), which it reads as it is.
+    fn mesh_swatch(&self, name: &str) -> MeshSwatch {
+        if name == REGISTRATION {
+            return MeshSwatch { ink: None, keep: true, global: false };
+        }
+        let swatch = self.mesh_palette_swatch(name);
+        let global = swatch.is_some_and(|s| s.global);
+        let Some((own, spot)) = swatch.and_then(ai_ops::swatch_full_color) else { return MeshSwatch { ink: None, keep: false, global } };
+        let read_name = short_swatch_name(name).unwrap_or_else(|| name.to_string());
+        let written = |v: f32| ps::written(f64::from(unit(v))) as f32;
+        let full = match own {
+            Color::Lab { .. } => None,
+            Color::Gray { k } => {
+                let black = Color::cmyk(0.0, 0.0, 0.0, written(k));
+                (1..=8u8).map(|i| f32::from(i) / 8.0).all(|t| shows_alike(black.tinted(t), own.tinted(t))).then_some(black)
+            }
+            Color::Cmyk { c, m, y, k } => Some(Color::cmyk(written(c), written(m), written(y), written(k))),
+            Color::Rgb { .. } => Some(ai_ops::in_mode(ai_ops::as_written(own), self.doc.color_mode)),
+        };
+        let ink = full.filter(|_| mesh_links_swatch(&read_name, spot)).map(|full| {
+            let mut space = String::from("[");
+            let model = match full {
+                Color::Rgb { r, g, b } => {
+                    ps::push_nums(&mut space, &[r, g, b].map(f64::from));
+                    "/DeviceRGB"
+                }
+                _ => {
+                    ps::push_nums(&mut space, &full.to_cmyk().map(f64::from));
+                    "/DeviceCMYK"
+                }
+            };
+            let kind = if spot { "/Spot" } else { "/Process" };
+            let _ = write!(space, "{model} {} {kind}]", ps::bytes(read_name.as_bytes()));
+            MeshInk { space, name: read_name, own, full, spot }
+        });
+        MeshSwatch { ink, keep: spot, global }
+    }
+
+    /// The record of mesh `m`, whose patches turn the positive way (`positive`) or the other way where
+    /// `to_art` takes them. Its points are written without swatches if keeping their links could exceed
+    /// the reader's swatch name budget in some reading order, or if its named color spaces take more
+    /// than [`MAX_SPACE_BYTES`]. Returns `None` if the reader would read the mesh differently or if a
+    /// point's ink can't be written, including a spot ink past those limits.
+    fn mesh_record(&self, m: &GradientMesh, positive: bool, to_art: Affine) -> Option<MeshRecord> {
         #[cfg(test)]
         MESH_RECORDS.with(|c| c.set(c.get() + 1));
         let reversed;
@@ -204,19 +293,53 @@ impl Writer<'_> {
                 &reversed
             }
         };
-        // The points in the document's color model ([`ai_ops::in_mode`]).
+        // Each swatch the points are linked to, looked up once.
+        let mut swatches: HashMap<&str, MeshSwatch> = HashMap::new();
+        for name in m.points.iter().filter_map(|p| p.swatch.as_deref()) {
+            swatches.entry(name).or_insert_with(|| self.mesh_swatch(name));
+        }
+        let swatch_of = |p: &MeshPoint| p.swatch.as_deref().and_then(|name| swatches.get(name));
+        let mut inks: Vec<Option<&MeshInk>> = m.points.iter().map(|p| swatch_of(p).and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p))).collect();
+        let (need, mut link_bytes, space_bytes) = ink_bytes(m, &inks);
+        let mut link_spare = need.saturating_sub(link_bytes);
+        // Any mesh can be read last, so reserve the largest excess over the kept bytes.
+        let total = self.mesh_link_bytes.saturating_add(link_bytes).saturating_add(self.mesh_link_spare.max(link_spare));
+        if total > MAX_MESH_LINK_BYTES || space_bytes > MAX_SPACE_BYTES {
+            inks.fill(None);
+            link_bytes = 0;
+            link_spare = 0;
+        }
+        // The points as the reader reads them: in the color of the swatch at the tint, or in the
+        // document's color model ([`ai_ops::in_mode`]).
         let mut held = m.clone();
-        for p in &mut held.points {
-            p.color = ai_ops::in_mode(p.color, self.doc.color_mode);
+        let mut lost_links = false;
+        for ((p, held), &ink) in m.points.iter().zip(&mut held.points).zip(&inks) {
+            let swatch = swatch_of(p);
+            if ink.is_none() && swatch.is_some_and(|s| s.keep) {
+                return None;
+            }
+            match ink {
+                Some(ink) => {
+                    let tint = unit(p.tint);
+                    (held.color, held.swatch, held.tint) = (ink.full.tinted(tint), Some(ink.name.clone()), tint);
+                }
+                None => {
+                    lost_links |= swatch.is_some_and(|s| s.global);
+                    (held.color, held.swatch, held.tint) = (ai_ops::in_mode(p.color, self.doc.color_mode), None, 1.0);
+                }
+            }
         }
         let (rows, cols) = (m.rows as usize, m.cols as usize);
-        let at = |r: usize, c: usize| held.points.get(r * (cols + 1) + c);
+        let at = |r: usize, c: usize| {
+            let i = r * (cols + 1) + c;
+            Some((held.points.get(i)?, inks.get(i).copied().flatten()))
+        };
         // Version 2: each corner has an opacity. Version 14 data has version 1, without them.
         let opacities = self.version.holds(15);
         let version = if opacities { 2 } else { 1 };
         let mut s = String::from("/Mesh X!\n");
         let _ = writeln!(s, "%_{version} /Version X#\n%_/Cartesian /Type X#\n%_[{rows} {cols}] /Size X#\n%_/Data X#");
-        let mut space = None;
+        let mut space = "";
         for r in 0..rows {
             for c in 0..cols {
                 let _ = writeln!(s, "%_[{r} {c}] /P X#");
@@ -233,7 +356,12 @@ impl Writer<'_> {
         s.push_str("/End X!\n");
         let read = mesh_reads(s.as_bytes(), to_art.inverse())?;
         let tol = SETTLE_POINT * to_art.inverse().determinant().abs().sqrt().max(1.0);
-        (same_mesh(&read, &held, tol) && same_between(&read, m, self.doc.color_mode)).then_some(s)
+        (same_mesh(&read, &held, tol) && same_between(&read, m, &inks, self.doc.color_mode)).then_some(MeshRecord {
+            text: s,
+            lost_links,
+            link_bytes,
+            link_spare,
+        })
     }
 
     /// Mesh `id` written as `art` ([`Self::mesh_art`]): its transparency before it (`xy`), its
@@ -248,6 +376,7 @@ impl Writer<'_> {
     /// Transform effect makes) counts as its patches, so the data of the copies stays bounded. So
     /// does a mesh that stands for a gradient along or across a stroke in distorted art. Nothing is
     /// written when there is no room, or when the mesh reaches none of the region, which hides it.
+    /// Writing a mesh charges its kept swatch name bytes and raises the spare for its temporary need.
     pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
         let MeshArt { region, objects, anchors, first, record } = art?;
         if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_art(objects, anchors) {
@@ -255,6 +384,11 @@ impl Writer<'_> {
         }
         // Built whenever there is room ([`Self::mesh_art`]).
         let record = record?;
+        self.mesh_link_bytes = self.mesh_link_bytes.saturating_add(record.link_bytes);
+        self.mesh_link_spare = self.mesh_link_spare.max(record.link_spare);
+        if record.lost_links {
+            self.warn(MESH_LINKS);
+        }
         let place = self.mesh_place();
         if first && let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
             *left = left.saturating_sub(1);
@@ -269,7 +403,7 @@ impl Writer<'_> {
             MeshCut { region, clip: self.clip.take(), at_q }
         });
         self.set_object_xy(xy.object());
-        self.body.push_str(&record);
+        self.body.push_str(&record.text);
         self.block_start = self.body.len();
         self.line("0 0 Xd\n6 () XW");
         self.block_end = self.body.len();
@@ -319,8 +453,45 @@ pub(super) struct MeshArt {
     anchors: usize,
     /// The document's own mesh, written for the first time.
     first: bool,
-    /// Its record: `None` when there is no room for it, or when it reaches none of its region.
-    record: Option<String>,
+    /// `None` when there is no room for it, or when it reaches none of its region.
+    record: Option<MeshRecord>,
+}
+
+/// A mesh as its lines ([`Writer::mesh_record`]).
+struct MeshRecord {
+    text: String,
+    /// A point loses its link to a global swatch.
+    lost_links: bool,
+    /// The bytes of swatch names the reader keeps after stitching the mesh.
+    link_bytes: usize,
+    /// The excess of the per-patch swatch name bound over the kept bytes.
+    link_spare: usize,
+}
+
+/// The swatch name bound while reading the patches of `m`, the name bytes kept at the stitched
+/// points, and the named color space bytes written. The reader counts the longest name of a patch's
+/// corners at each of its four points, then keeps one name per linked point in the stitched mesh.
+/// The record writes a color space where it changes from one corner to the next.
+fn ink_bytes(m: &GradientMesh, inks: &[Option<&MeshInk>]) -> (usize, usize, usize) {
+    let (rows, cols) = (m.rows as usize, m.cols as usize);
+    let kept = inks.iter().flatten().map(|ink| ink.name.len()).fold(0usize, usize::saturating_add);
+    let (mut need, mut spaces) = (0usize, 0usize);
+    let mut space = None;
+    for r in 0..rows {
+        for c in 0..cols {
+            let corners = [(r, c), (r + 1, c), (r + 1, c + 1), (r, c + 1)].map(|(r, c)| inks.get(r * (cols + 1) + c).copied().flatten());
+            let longest = corners.iter().flatten().map(|ink| ink.name.len()).max().unwrap_or_default();
+            need = need.saturating_add(longest.saturating_mul(4));
+            for ink in corners {
+                let written = ink.map(|ink| ink.space.as_str());
+                if written != space {
+                    spaces = spaces.saturating_add(written.map_or(0, str::len));
+                    space = written;
+                }
+            }
+        }
+    }
+    (need, kept, spaces)
 }
 
 /// The clipping group a mesh is written in: the region that clips it, the region the art around it
@@ -420,21 +591,30 @@ fn columns_reversed(m: &GradientMesh) -> GradientMesh {
     GradientMesh { rows: m.rows, cols: m.cols, points }
 }
 
-/// A corner `p` of a patch: its color space when it changes (in `space`), then `[color… opacity x y
-/// nx ny 1 px py 1] /N X#` (the opacity only `with_opacity`) with its handles `next` and `prev`,
-/// `to_art` taking the document to the space the corners are written in.
-fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoint, (next, prev): (usize, usize), with_opacity: bool) -> Option<()> {
-    let (sp, values): (Space, Vec<f32>) = match p.color {
+/// A corner of a patch, the point `p` in the ink `ink` or in its own color: its color space when it
+/// changes (in `space`), then `[color… opacity x y nx ny 1 px py 1] /N X#` (the opacity only
+/// `with_opacity`) with its handles `next` and `prev`, `to_art` taking the document to the space the
+/// corners are written in.
+fn corner<'a>(
+    s: &mut String,
+    space: &mut &'a str,
+    to_art: Affine,
+    (p, ink): (&MeshPoint, Option<&'a MeshInk>),
+    (next, prev): (usize, usize),
+    with_opacity: bool,
+) -> Option<()> {
+    let (sp, values): (&'a str, Vec<f32>) = match (ink, p.color) {
+        (Some(ink), _) => (ink.space.as_str(), vec![unit(p.tint)]),
         // The format's gray is lightness.
-        Color::Gray { k } => (Space::Gray, vec![1.0 - unit(k)]),
+        (None, Color::Gray { k }) => ("/DeviceGray", vec![1.0 - unit(k)]),
         // The reader reads no Lab mesh colors: a Lab color is written in the working RGB space, as a
         // Lab fill is.
-        color @ (Color::Rgb { .. } | Color::Lab { .. }) => (Space::Rgb, ai_ops::rgb_values(color).to_vec()),
-        Color::Cmyk { c, m, y, k } => (Space::Cmyk, vec![unit(c), unit(m), unit(y), unit(k)]),
+        (None, color @ (Color::Rgb { .. } | Color::Lab { .. })) => ("/DeviceRGB", ai_ops::rgb_values(color).to_vec()),
+        (None, Color::Cmyk { c, m, y, k }) => ("/DeviceCMYK", vec![unit(c), unit(m), unit(y), unit(k)]),
     };
-    if *space != Some(sp) {
-        let _ = writeln!(s, "%_{} /CS X#", sp.name());
-        *space = Some(sp);
+    if *space != sp {
+        let _ = writeln!(s, "%_{sp} /CS X#");
+        *space = sp;
     }
     let art = |q: Point| to_art * q;
     let (at, n, b) = (art(p.p), art(p.p + *p.handles.get(next)?), art(p.p + *p.handles.get(prev)?));
@@ -462,7 +642,8 @@ fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoi
 
 /// Whether `read` is `m` as written: the same grid, each point within `tol` of its place, each
 /// handle that points into the grid within `tol` (the reader gives the others none, and they draw
-/// nothing), each color as written ([`same_color`]), and each opacity within [`SETTLE_COLOR`].
+/// nothing), each color as written ([`same_color`]), the same swatch, and each tint and opacity
+/// within [`SETTLE_COLOR`].
 fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
     if (read.rows, read.cols) != (m.rows, m.cols) || read.points.len() != m.points.len() {
         return false;
@@ -475,35 +656,61 @@ fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
         let handles = [H_RIGHT, H_LEFT, H_DOWN, H_UP].iter().zip(inside).all(|(&h, inside)| {
             !inside || near(a.p + a.handles.get(h).copied().unwrap_or(Vec2::ZERO), b.p + b.handles.get(h).copied().unwrap_or(Vec2::ZERO))
         });
-        near(a.p, b.p) && handles && same_color(&a.color, &b.color) && (a.opacity - unit(b.opacity)).abs() <= SETTLE_COLOR
+        let linked = a.swatch == b.swatch && (a.tint - b.tint).abs() <= SETTLE_COLOR;
+        near(a.p, b.p) && handles && linked && same_color(&a.color, &b.color) && (a.opacity - unit(b.opacity)).abs() <= SETTLE_COLOR
     })
 }
 
-/// Whether `read`, whose points are `m`'s as written in color mode `mode` ([`same_mesh`]), shows the
-/// colors of `m`'s patches between their points, as `mode` has them ([`ai_ops::in_mode`]), within
-/// [`SETTLE_SHOWN`] a channel at every eighth of the way along and across each patch. Two kinds of
-/// patches can mix otherwise. In one with both a swatch-linked point and a Lab point, points linked
-/// to one swatch, and white ones beside them, mix in the swatch's color model, and as written they
-/// mix in RGB: a dark, saturated Lab swatch beside a light tint of it mixes to other colors there.
-/// In a CMYK document, one with an RGB or Lab point mixes in RGB, and as written in CMYK; where its
-/// corners show colors within [`CLOSE_CORNERS`] a channel, the two mixes show nearly the same, and it isn't
-/// looked at, as each color in between takes a separation of its own. One that also has a CMYK point
-/// is always looked at: black in C, M and Y shows as black ink does, and halfway they mix to a gray.
-fn same_between(read: &GradientMesh, m: &GradientMesh, mode: ColorMode) -> bool {
+/// Whether `read`, whose points are `m`'s as written in color mode `mode` ([`same_mesh`]), those
+/// with an ink in `inks` in it, shows the colors of `m`'s patches between their points, as `mode` has
+/// them ([`ai_ops::in_mode`]), within [`SETTLE_SHOWN`] a channel at every eighth of the way along and
+/// across each patch. No patch mixes two spot inks: its points take one ink each, and the colors
+/// between them would be process colors. A point at a tint of 0 paints no ink, so one spot ink beside
+/// another at 0 counts as one ink: the canvas shows process colors between them, and the mesh as
+/// written shows the same. One whose points are all in one ink, or white, mixes its
+/// tints as written. Of the others, three kinds can mix otherwise. In one with a linked point that is
+/// written without its swatch, points linked to one swatch, and white ones beside them, mix in the
+/// swatch's color model, and as written they mix in their own: a dark, saturated Lab swatch beside a
+/// light tint of it mixes to other colors in RGB. In one with an ink written in another color model
+/// than its swatch's, the ink's tints mix in that model with the other colors. In a CMYK document,
+/// one with an RGB or Lab point mixes in RGB, and as written in CMYK; where its corners have no
+/// swatches and show colors within [`CLOSE_CORNERS`] a channel, the two mixes show nearly the same,
+/// and it isn't looked at, as each color in between takes a separation of its own. One that also has
+/// a CMYK point is always looked at: black in C, M and Y shows as black ink does, and halfway they mix
+/// to a gray.
+fn same_between(read: &GradientMesh, m: &GradientMesh, inks: &[Option<&MeshInk>], mode: ColorMode) -> bool {
     let (rows, cols) = (m.rows as usize, m.cols as usize);
-    let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
     (0..rows).all(|r| {
         (0..cols).all(|c| {
-            let corners = [at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1)];
+            let at = [(r, c), (r, c + 1), (r + 1, c), (r + 1, c + 1)].map(|(r, c)| r * (cols + 1) + c);
+            let corners = at.map(|i| m.points.get(i));
+            let inks = at.map(|i| inks.get(i).copied().flatten());
             let any = |is: fn(&MeshPoint) -> bool| corners.iter().any(|p| p.is_some_and(is));
+            if let Some(ink) = inks.iter().flatten().next() {
+                let white = |i: usize| m.points.get(i).zip(read.points.get(i)).is_some_and(|(p, q)| paper(p) && paper(q));
+                if at.iter().zip(&inks).all(|(i, k)| k.map_or_else(|| white(*i), |k| k.name == ink.name)) {
+                    return true;
+                }
+            }
+            let mut spots = corners.iter().zip(&inks).filter_map(|(p, k)| k.filter(|k| k.spot && p.is_some_and(|p| unit(p.tint) > 0.0)));
+            if let Some(first) = spots.next()
+                && spots.any(|k| k.name != first.name)
+            {
+                return false;
+            }
             let one_color = corners.windows(2).all(|w| w[0].map(|p| p.color) == w[1].map(|p| p.color));
+            let read_one_color = || {
+                let first = read.points.get(at[0]);
+                at[1..].iter().all(|&i| first.zip(read.points.get(i)).is_some_and(|(a, b)| same_color(&a.color, &b.color)))
+            };
+            let unlinked = corners.iter().zip(&inks).any(|(p, k)| k.is_none() && p.is_some_and(|p| p.swatch.is_some()));
+            let linked = unlinked || inks.iter().flatten().any(|k| k.full.model() != k.own.model());
             let lab = any(|p| matches!(p.color, Color::Lab { .. }));
-            let linked_lab = lab && any(|p| p.swatch.is_some());
             let converted = mode == ColorMode::Cmyk && (lab || any(|p| matches!(p.color, Color::Rgb { .. })));
-            if one_color || !(converted || linked_lab) {
+            if !(converted || linked) || (one_color && read_one_color()) {
                 return true;
             }
-            if !linked_lab && !any(|p| matches!(p.color, Color::Cmyk { .. })) {
+            if !linked && !any(|p| matches!(p.color, Color::Cmyk { .. })) {
                 let shown = corners.map(|p| p.map_or([0.0; 3], |p| p.color.to_rgb()));
                 let spread = |i: usize| shown.iter().map(|c| c[i]).fold(0.0, f32::max) - shown.iter().map(|c| c[i]).fold(1.0, f32::min);
                 if (0..3).all(|i| spread(i) <= CLOSE_CORNERS) {
@@ -512,12 +719,24 @@ fn same_between(read: &GradientMesh, m: &GradientMesh, mode: ColorMode) -> bool 
             }
             (0..81u8).all(|i| {
                 let (u, v) = (f64::from(i % 9) / 8.0, f64::from(i / 9) / 8.0);
-                let want = ai_ops::in_mode(m.color_at(r, c, u, v).0, mode).to_rgb();
-                let shown = read.color_at(r, c, u, v).0.to_rgb();
-                shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= SETTLE_SHOWN)
+                // A color linked to a swatch is a tint of the ink as written.
+                let want = match m.paint_at(r, c, u, v).0 {
+                    Paint::Solid { color, swatch, tint } => {
+                        let of = |p: &Option<&MeshPoint>| p.is_some_and(|p| swatch.is_some() && p.swatch == swatch);
+                        let ink = corners.iter().zip(inks).find_map(|(p, ink)| ink.filter(|_| of(p)));
+                        ink.map_or_else(|| ai_ops::in_mode(color, mode), |ink| ink.full.tinted(tint))
+                    }
+                    _ => return false,
+                };
+                shows_alike(read.color_at(r, c, u, v).0, want)
             })
         })
     })
+}
+
+/// Whether `p` has no swatch and is white, as paper is: beside points of one swatch it is a tint of 0.
+fn paper(p: &MeshPoint) -> bool {
+    p.swatch.is_none() && is_white(&Paint::solid(p.color))
 }
 
 /// Whether `a` is `color` as written: the same model (RGB for a Lab color), each channel within

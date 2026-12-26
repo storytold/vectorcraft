@@ -12,12 +12,18 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
     Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
+use crate::import::ai::mesh::name_bytes;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
+
+/// Warning when the swatch name limit or conflicting swatch links leave mesh points unlinked.
+pub(super) const MESH_LINKS_LIMIT: &str = "some gradient meshes keep the colors of their points, but not their links to swatches, and the colors between them can change: \
+     the swatch names of a file's meshes are read up to 16 MiB, and a large mesh whose patches name different swatches at one point is read \
+     without them";
 
 /// The most objects that the placed PDFs in symbols make in one read of the editing data: fewer than
 /// the PDF importer reads of one PDF, so that a PDF whose art it cuts short isn't kept. An import can
@@ -629,7 +635,7 @@ impl<'a> Reader<'a> {
         let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
-                Some(to_doc) => m.entry_in(vals, to_doc, &self.names),
+                Some(to_doc) => m.entry_in(vals, to_doc, &mut self.names),
                 None => m.unread = true,
             }
         }
@@ -649,7 +655,18 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
-        self.mixed_inks |= m.mixes_inks();
+        let names = match &one {
+            Ok(mesh) => name_bytes(mesh),
+            Err(_) => m.patches.iter().map(name_bytes).sum(),
+        };
+        self.mesh_link_bytes = self.mesh_link_bytes.saturating_add(names);
+        let stitched_without_links = !m.named.is_empty() && one.is_ok() && names == 0;
+        self.mixed_inks |= m.mixes_inks() || (stitched_without_links && m.named.iter().any(|n| n.spot));
+        if m.links_dropped || stitched_without_links {
+            self.warn(MESH_LINKS_LIMIT);
+        }
+        // The mesh's color spaces define whether its named swatches are spot or global process.
+        self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();
         match one {
             Ok(one) => {

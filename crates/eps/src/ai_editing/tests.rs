@@ -30410,6 +30410,8 @@ fn a_mesh_of_a_lab_swatch_is_kept_when_it_shows_the_same_colors() {
         p.color = Color::rgb(r, g, b);
     }
     assert_mesh_kept(&soft, &want, "soft swatch");
+    let out = export_ai_editing(&soft, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::MESH_LINKS), "{:?}", out.warnings);
     let beside_white = mesh_document(|doc| {
         let ink = Color::cmyk(1.0, 0.8, 0.0, 0.2);
         let mut m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 120.0), 1, 1, |_, c| if c == 0 { ink } else { Color::lab(100.0, 0.0, 0.0) });
@@ -30428,6 +30430,365 @@ fn a_mesh_of_a_lab_swatch_is_kept_when_it_shows_the_same_colors() {
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{what}: {:?}", out.warnings);
         assert!(!holds_a_mesh(&read_back(&doc)), "{what}");
+    }
+}
+
+/// `m` with the swatches `(name, color, spot)`, all global, on a 400 × 400 page.
+fn mesh_with_swatches(m: &GradientMesh, swatches: &[(&str, Color, bool)]) -> Document {
+    let mut doc = mesh_document(|doc| mesh_node(doc, m.clone()));
+    for (name, color, spot) in swatches {
+        doc.swatches.push(Swatch { name: (*name).into(), paint: solid(*color), global: true, spot: *spot });
+    }
+    doc
+}
+
+/// A mesh of one patch from (20, 20) to (120, 120) whose points, row by row, have the paints `paints`.
+fn painted_patch(paints: [Paint; 4]) -> GradientMesh {
+    let mut m = grid_mesh(Rect::new(20.0, 20.0, 120.0, 120.0), 1, 1, |_, _| Color::WHITE);
+    for (p, paint) in m.points.iter_mut().zip(&paints) {
+        p.set_paint(paint);
+    }
+    m
+}
+
+/// `read` is `want` ([`assert_mesh_exact`]), each point linked to the same swatch at the same tint, and
+/// the first patch of `read` shows `want`'s colors between its points, linked as they are.
+fn assert_mesh_links(read: &GradientMesh, want: &GradientMesh, what: &str) {
+    assert_mesh_exact(read, want, what);
+    for (i, (a, b)) in read.points.iter().zip(&want.points).enumerate() {
+        assert_eq!(a.swatch, b.swatch, "{what}: point {i}'s swatch");
+        assert!((a.tint - b.tint).abs() < 1e-4, "{what}: point {i}'s tint {}, want {}", a.tint, b.tint);
+    }
+    for i in 1..16 {
+        let (u, v) = (f64::from(i % 4) / 4.0, f64::from(i / 4) / 4.0);
+        let ((a, _), (b, _)) = (read.paint_at(0, 0, u, v), want.paint_at(0, 0, u, v));
+        let (Paint::Solid { color, swatch, tint }, Paint::Solid { color: color_b, swatch: swatch_b, tint: tint_b }) = (&a, &b) else {
+            panic!("{what}: {a:?}, want {b:?}")
+        };
+        assert_eq!(swatch, swatch_b, "{what}: the swatch at {u}, {v}");
+        assert!((tint - tint_b).abs() < 1e-3, "{what}: the tint {tint} at {u}, {v}, want {tint_b}");
+        let (shown, shown_b) = (color.to_rgb(), color_b.to_rgb());
+        for (x, y) in shown.iter().zip(shown_b) {
+            assert!((x - y).abs() < 2e-3, "{what}: {shown:?} at {u}, {v}, want {shown_b:?}");
+        }
+    }
+}
+
+/// The color spaces the meshes of `doc` are written in, in order.
+fn mesh_spaces(doc: &Document) -> Vec<String> {
+    program(doc).lines().filter_map(|l| Some(l.strip_prefix("%_")?.strip_suffix(" /CS X#")?.to_string())).collect()
+}
+
+/// A mesh on one spot swatch keeps its ink: each point is written as a tint of the ink, and comes back
+/// linked to the swatch at it, in a CMYK and an RGB ink, on a layer and in a symbol's art.
+#[test]
+fn a_mesh_on_one_spot_swatch_keeps_its_ink_and_tints() {
+    for (name, full, space) in [
+        ("Gold", Color::cmyk(0.0, 0.25, 0.75, 0.125), "[0 0.25 0.75 0.125 /DeviceCMYK (Gold) /Spot]"),
+        ("Sky", Color::rgb(0.25, 0.5, 1.0), "[0.25 0.5 1 /DeviceRGB (Sky) /Spot]"),
+    ] {
+        let m = painted_patch([1.0, 0.5, 0.25, 0.0].map(|t| linked(name, full, t)));
+        let mut doc = mesh_with_swatches(&m, &[(name, full, true)]);
+        assert_eq!(mesh_spaces(&doc), [space], "one color space for the mesh");
+        assert_mesh_kept(&doc, &m, name);
+        let art = mesh_node(&mut doc, m.clone());
+        doc.symbols.push(Symbol { dynamic: false, name: "Patch".into(), art: Arc::new(art) });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::MESH_LINKS), "{name}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_mesh_links(mesh_of(&meshes_in(&back)[0]), &m, name);
+        let symbol = back.symbols.iter().find(|s| s.name == "Patch").unwrap();
+        assert_mesh_links(mesh_of(&symbol.art), &m, "the symbol's mesh");
+        let swatch = back.swatch(name).unwrap();
+        assert!(swatch.spot, "{swatch:?}");
+    }
+}
+
+/// A mesh from a global process swatch to paper white keeps the swatch: it comes back linked to it, and
+/// the colors between the points are its tints, also where the white is another color model's.
+#[test]
+fn a_mesh_from_a_process_swatch_to_white_keeps_the_colors_between_its_points() {
+    let ink = Color::cmyk(1.0, 0.75, 0.0, 0.25);
+    for white in [Color::rgb(1.0, 1.0, 1.0), Color::gray(0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0)] {
+        let m = painted_patch([linked("Harbor", ink, 1.0), solid(white), linked("Harbor", ink, 0.5), solid(white)]);
+        let doc = mesh_with_swatches(&m, &[("Harbor", ink, false)]);
+        let what = format!("beside {white:?}");
+        assert_mesh_kept(&doc, &m, &what);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::MESH_LINKS), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_mesh_links(mesh_of(&meshes_in(&back)[0]), &m, &what);
+        let swatch = back.swatch("Harbor").unwrap();
+        assert!(swatch.global && !swatch.spot, "{swatch:?}");
+    }
+}
+
+/// A mesh that mixes two spot colors, and one with a point in Registration, are written as their drawn
+/// look with the warning. Two spot colors with white between them don't mix, and nor does one with a
+/// process color: those meshes stay meshes, with their inks.
+#[test]
+fn a_mesh_that_mixes_two_spot_colors_is_written_as_drawn() {
+    use vectorcraft_color::swatch::REGISTRATION;
+
+    let (gold, moss) = (Color::cmyk(0.0, 0.25, 0.75, 0.125), Color::cmyk(0.5, 0.0, 0.75, 0.25));
+    let swatches = [("Gold", gold, true), ("Moss", moss, true)];
+    let registration = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(REGISTRATION.into()), tint: 1.0 };
+    let (a, b) = (linked("Gold", gold, 1.0), linked("Moss", moss, 1.0));
+    for (what, m) in [
+        ("two spot colors", painted_patch([a.clone(), b.clone(), a.clone(), b.clone()])),
+        ("Registration", painted_patch([registration, a.clone(), a.clone(), a.clone()])),
+    ] {
+        let doc = mesh_with_swatches(&m, &swatches);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{what}: {:?}", out.warnings);
+        assert!(!holds_a_mesh(&read_back(&doc)), "{what}");
+    }
+    let mut apart = grid_mesh(Rect::new(20.0, 20.0, 220.0, 120.0), 1, 2, |_, _| Color::WHITE);
+    for row in apart.points.chunks_mut(3) {
+        row[0].set_paint(&a);
+        row[2].set_paint(&b);
+    }
+    let process = solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for (what, m) in [("white between them", apart), ("a process color", painted_patch([a.clone(), process.clone(), a, process]))] {
+        let doc = mesh_with_swatches(&m, &swatches);
+        assert_mesh_kept(&doc, &m, what);
+        assert_mesh_links(mesh_of(&meshes_in(&read_back(&doc))[0]), &m, what);
+    }
+}
+
+/// In a CMYK document, a mesh on an RGB swatch is written in the swatch's CMYK equivalent, which its
+/// swatch has there: the points come back linked to it, each showing its color at the point's tint.
+#[test]
+fn a_cmyk_documents_mesh_on_an_rgb_swatch_is_linked_to_its_cmyk_equivalent() {
+    use vectorcraft_doc::ColorMode;
+
+    let sky = Color::rgb(0.25, 0.5, 1.0);
+    let tints = [1.0, 0.5, 0.25, 0.75];
+    let mut doc = mesh_with_swatches(&painted_patch(tints.map(|t| linked("Sky", sky, t))), &[("Sky", sky, true)]);
+    doc.color_mode = ColorMode::Cmyk;
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::MESHES || w == writer::MESH_LINKS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let full = back.swatch("Sky").unwrap().paint.color().unwrap();
+    assert!(matches!(full, Color::Cmyk { .. }), "{full:?}");
+    let want = painted_patch(tints.map(|t| linked("Sky", full, t)));
+    assert_mesh_links(mesh_of(&meshes_in(&back)[0]), &want, "the CMYK equivalent");
+}
+
+/// Export to CMYK preserves the mesh's flat color when it keeps the mesh and reports when it leaves the mesh out.
+#[test]
+fn a_flat_mesh_with_linked_and_plain_rgb_points_stays_flat_when_kept_in_cmyk() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    use vectorcraft_doc::ColorMode;
+
+    // A tint of the converted swatch can differ from the same tint converted as a plain color.
+    let red = Color::rgb(0.5, 0.0, 0.0);
+    let (named, plain) = (linked("Brick", red, 0.5), solid(red.tinted(0.5)));
+    let m = painted_patch([named.clone(), plain.clone(), named, plain]);
+    let mut doc = mesh_with_swatches(&m, &[("Brick", red, false)]);
+    doc.color_mode = ColorMode::Cmyk;
+
+    let device = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    for (on_device, settings) in [(true, device), (false, ColorSettings::default())] {
+        with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+            let plain = crate::ai_ops::in_mode(red.tinted(0.5), doc.color_mode).to_rgb();
+            let meshes = meshes_in(&read_back(&doc));
+            // The device formulas show the tint of the swatch's ink apart from the plain color's.
+            assert!(!on_device || meshes.is_empty(), "written as its drawn look");
+            if meshes.is_empty() {
+                let out = export_ai_editing(&doc, &opts()).unwrap();
+                assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{:?}", out.warnings);
+                return;
+            }
+            assert_eq!(meshes.len(), 1);
+            let mesh = mesh_of(&meshes[0]);
+            for i in 1..8 {
+                let shown = mesh.color_at(0, 0, f64::from(i) / 8.0, 0.5).0.to_rgb();
+                assert!(shown.iter().zip(plain).all(|(a, b)| (a - b).abs() <= 3.0 / 255.0), "{shown:?}, {plain:?}");
+            }
+        });
+    }
+}
+
+/// A mesh in one color of `rows` × `cols` patches, its points linked to the swatches `names` by turns.
+fn mesh_by_turns(rows: u32, cols: u32, color: Color, names: [&str; 2]) -> GradientMesh {
+    let mut m = grid_mesh(Rect::new(20.0, 20.0, 380.0, 380.0), rows, cols, |_, _| color);
+    let width = cols as usize + 1;
+    for (i, p) in m.points.iter_mut().enumerate() {
+        p.set_paint(&linked(names[(i / width + i % width) % 2], color, 1.0));
+    }
+    m
+}
+
+/// Does the export of `doc` say that points of its meshes are written without their swatches?
+fn says_mesh_links_are_lost(doc: &Document) -> bool {
+    export_ai_editing(doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::MESH_LINKS)
+}
+
+/// A mesh's color spaces hold a long swatch name as the reader shortens it, at each change from one
+/// swatch to another, and its points come back linked to the shortened name.
+#[test]
+fn a_mesh_alternating_between_long_named_swatches_holds_their_shortened_names() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let names = ["Harbor ", "Meadow "].map(|start| format!("{start}{}", "x".repeat(100_000)));
+    let short = names.each_ref().map(|name| crate::import::short_swatch_name(name).unwrap());
+    // Two spot inks don't mix in a patch, so a spot mesh takes one of them.
+    for (spot, second, changes) in [(false, 1, 14), (true, 0, 1)] {
+        let m = mesh_by_turns(2, 2, color, [&names[0], &names[second]]);
+        let doc = mesh_with_swatches(&m, &[(&names[0], color, spot), (&names[1], color, spot)]);
+        let spaces = mesh_spaces(&doc);
+        assert_eq!(spaces.len(), changes, "spot {spot}");
+        for space in spaces {
+            assert!(space.len() < 1200, "spot {spot}: {} bytes", space.len());
+        }
+        let want = mesh_by_turns(2, 2, color, [&short[0], &short[second]]);
+        assert_mesh_links(mesh_of(&meshes_in(&read_back(&doc))[0]), &want, "long names");
+        assert!(!says_mesh_links_are_lost(&doc));
+    }
+}
+
+/// A mesh whose swatch names are more than the reader keeps is written in plain colors, or as its
+/// drawn look where a swatch is a spot color.
+#[test]
+fn a_mesh_with_more_swatch_names_than_are_read_is_written_without_them() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let names = ["a", "b"].map(|start| format!("{start}{}", "x".repeat(2000)));
+    let (rows, cols) = (64, 65);
+    // As the reader counts them: a shortened name at each corner of each patch.
+    assert!(rows as usize * cols as usize * 4 * 1024 > crate::import::MAX_MESH_LINK_BYTES);
+    let m = mesh_by_turns(rows, cols, color, [&names[0], &names[1]]);
+    let doc = mesh_with_swatches(&m, &[(&names[0], color, false), (&names[1], color, false)]);
+    assert_mesh_kept(&doc, &m, "process swatches");
+    assert!(!program(&doc).contains(" /Process] /CS X#"), "no named color");
+    assert!(says_mesh_links_are_lost(&doc));
+
+    let m = mesh_by_turns(rows, cols, color, [&names[0], &names[0]]);
+    let doc = mesh_with_swatches(&m, &[(&names[0], color, true)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{:?}", out.warnings);
+    assert!(!holds_a_mesh(&read_back(&doc)), "a spot swatch");
+}
+
+/// The color spaces a mesh's record writes at each change of swatch are limited too: names within
+/// what the reader keeps take more bytes as they are written, two for each `(`.
+#[test]
+fn a_mesh_with_too_many_bytes_of_color_spaces_is_written_without_its_swatches() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let names = ["a", "b"].map(|start| format!("{start}{}", "(".repeat(1023)));
+    let (rows, cols) = (50, 56);
+    let patches = rows as usize * cols as usize;
+    assert!(patches * 4 * 1024 < crate::import::MAX_MESH_LINK_BYTES, "the names alone are kept");
+    // Three changes of swatch in each patch.
+    assert!(patches * 3 * 2047 > 16 * 1024 * 1024);
+    let m = mesh_by_turns(rows, cols, color, [&names[0], &names[1]]);
+    let doc = mesh_with_swatches(&m, &[(&names[0], color, false), (&names[1], color, false)]);
+    assert!(says_mesh_links_are_lost(&doc));
+    assert_mesh_kept(&doc, &m, "in plain colors");
+}
+
+/// Three meshes, including one in a symbol, share the reader's swatch name budget and come back
+/// linked. With four meshes, one exceeds that budget and comes back in plain colors.
+#[test]
+fn meshes_share_what_the_reader_keeps_of_swatch_names() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let name = "x".repeat(1024);
+    let m = mesh_by_turns(50, 50, color, [&name, &name]);
+    let kept = 51 * 51 * name.len();
+    let need = 50 * 50 * 4 * name.len();
+    let limit = crate::import::MAX_MESH_LINK_BYTES;
+    assert!(2 * kept + need <= limit, "room for three linked meshes");
+    assert!(3 * kept + need > limit, "no room for four linked meshes");
+    let mut doc = mesh_document(|doc| {
+        let art = mesh_node(doc, m.clone());
+        doc.symbols.push(Symbol { dynamic: false, name: "Patch".into(), art: Arc::new(art) });
+        instance(doc, "Patch", Affine::IDENTITY)
+    });
+    doc.swatches.push(Swatch { name: name.clone(), paint: solid(color), global: true, spot: false });
+    let layer = doc.layers[0].id;
+    let page = mesh_node(&mut doc, m.clone());
+    doc.insert(Some(layer), usize::MAX, page).unwrap();
+    for (page_count, loses_links) in [(2, false), (3, true)] {
+        let page = mesh_node(&mut doc, m.clone());
+        doc.insert(Some(layer), usize::MAX, page).unwrap();
+        let (data, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::MESH_LINKS), loses_links, "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::MESHES), "{warnings:?}");
+
+        let (back, _) = crate::ai_alone(&data.data).unwrap();
+        let symbol = back.symbols.iter().find(|s| s.name == "Patch").unwrap();
+        let page = meshes_in(&back);
+        assert_eq!(page.len(), page_count);
+        let mut linked: Vec<_> =
+            std::iter::once(&symbol.art).chain(&page).map(|n| mesh_of(n).points.iter().filter(|p| p.swatch.is_some()).count()).collect();
+        linked.sort_unstable();
+        let mut expected = vec![m.points.len(); 3];
+        if loses_links {
+            expected.insert(0, 0);
+        }
+        assert_eq!(linked, expected);
+    }
+}
+
+/// A mesh on a gray swatch is written in black ink, linked to the swatch, where the CMYK profile shows
+/// black ink as the gray. Where it shows it lighter, as a press profile does, a global process swatch's
+/// mesh keeps its grays without the link, and a spot swatch's is written as its drawn look.
+#[test]
+fn a_mesh_on_a_gray_swatch_is_linked_where_black_ink_shows_the_gray() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let gray = Color::gray(1.0);
+    let tints = [1.0, 0.5, 0.25, 0.0];
+    let m = painted_patch(tints.map(|t| linked("Slate", gray, t)));
+    let device = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    with_active(Arc::new(Cms::new(&device).unwrap()), || {
+        let want = painted_patch(tints.map(|t| linked("Slate", Color::cmyk(0.0, 0.0, 0.0, 1.0), t)));
+        let doc = mesh_with_swatches(&m, &[("Slate", gray, true)]);
+        assert_mesh_kept(&doc, &want, "device black");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::MESH_LINKS), "device black: {:?}", out.warnings);
+        assert_mesh_links(mesh_of(&meshes_in(&read_back(&doc))[0]), &want, "device black");
+    });
+    with_active(Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+        let shown = Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgb();
+        assert!(shown[0] > 0.02, "the default profile's black ink is lighter than black: {shown:?}");
+        let plain = painted_patch(tints.map(|t| solid(gray.tinted(t))));
+        let doc = mesh_with_swatches(&m, &[("Slate", gray, false)]);
+        assert_mesh_kept(&doc, &plain, "a global process gray");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::MESH_LINKS), "a global process gray: {:?}", out.warnings);
+        assert_mesh_links(mesh_of(&meshes_in(&read_back(&doc))[0]), &plain, "a global process gray");
+        let doc = mesh_with_swatches(&m, &[("Slate", gray, true)]);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::MESHES), "a spot gray: {:?}", out.warnings);
+        assert!(!holds_a_mesh(&read_back(&doc)), "a spot gray");
+    });
+}
+
+/// A point whose swatch doesn't exist, or isn't global, and one of a Lab global swatch are written in
+/// their own colors without it, as points without a swatch are.
+#[test]
+fn mesh_points_without_a_swatch_to_link_to_are_written_in_their_colors() {
+    let ink = Color::cmyk(0.0, 0.5, 0.5, 0.0);
+    let plain = painted_patch([1.0, 0.5, 0.25, 0.0].map(|t| solid(ink.tinted(t))));
+    let named = painted_patch([1.0, 0.5, 0.25, 0.0].map(|t| linked("Blush", ink, t)));
+    let mut local = mesh_with_swatches(&named, &[("Blush", ink, false)]);
+    for s in local.swatches.iter_mut().filter(|s| s.name == "Blush") {
+        s.global = false;
+    }
+    let (none, missing) = (mesh_with_swatches(&plain, &[]), mesh_with_swatches(&named, &[]));
+    for (what, doc) in [("no swatch", none), ("a missing swatch", missing), ("a local swatch", local)] {
+        assert_eq!(mesh_spaces(&doc), ["/DeviceCMYK"], "{what}");
+        assert_mesh_kept(&doc, &plain, what);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::MESH_LINKS), "{what}: {:?}", out.warnings);
+        assert_mesh_links(mesh_of(&meshes_in(&read_back(&doc))[0]), &plain, what);
+    }
+    let lab = lab_swatch_mesh(Color::lab(60.0, 20.0, -30.0), 0.2, false);
+    assert_eq!(mesh_spaces(&lab), ["/DeviceRGB"], "a Lab swatch");
+    let back = meshes_in(&read_back(&lab));
+    assert_eq!(back.len(), 1);
+    for p in &mesh_of(&back[0]).points {
+        assert_eq!((p.swatch.as_deref(), p.tint), (None, 1.0), "{p:?}");
     }
 }
 

@@ -328,7 +328,7 @@ impl<'a> Reader<'a> {
             match (w, name) {
                 ("X!", Some("Mesh")) => {
                     self.end_path_quietly();
-                    self.mesh = Some((crate::import::ai::mesh::MeshReader::default(), hidden));
+                    self.mesh = Some((crate::import::ai::mesh::MeshReader::after(self.mesh_link_bytes), hidden));
                     return Ok(());
                 }
                 ("X!", Some("End")) if self.mesh.is_some() => return self.end_mesh(),

@@ -112,7 +112,7 @@ pub(super) fn separation_ink(vals: &[V], names: &mut Names) -> Option<(Paint, Op
     Some((paint, Some(Named { name, color, tint: 1.0, spot: true })))
 }
 
-fn is_registration(name: &str) -> bool {
+pub(super) fn is_registration(name: &str) -> bool {
     matches!(name, vectorcraft_color::swatch::REGISTRATION | "Registration" | "/All" | "All" | "/[Registration]")
 }
 
