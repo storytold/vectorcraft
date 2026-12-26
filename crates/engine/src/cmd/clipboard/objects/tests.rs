@@ -7,7 +7,7 @@ use craft_objects::model::{
 };
 use craft_objects::{Decoded, Limits, Payload, Report, bundle, fixtures};
 use serde_json::json;
-use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{Arrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::text::{AreaOptions, FirstBaseline, Justify, VerticalAlign};
 use vectorcraft_doc::{
@@ -1531,19 +1531,24 @@ fn an_instance_with_a_transform_is_written_with_the_image_of_a_rendered_member()
     }
 }
 
-/// A group with a fill of its own that holds a 10 pt square and an image, 32 pixels a side without
-/// see-through ones, for each of `boxes`, whose corners it is distorted to: its lower corners stand in
-/// from the box by a tenth of the width.
-fn group_with_distorted_images(boxes: &[Rect]) -> Clipboard {
+/// A PNG of noise, `side` pixels a side without see-through ones.
+fn noise_png(side: u32) -> Vec<u8> {
     let mut noise = 1_u32;
-    let pixels = image::RgbaImage::from_fn(32, 32, |_, _| {
+    let pixels = image::RgbaImage::from_fn(side, side, |_, _| {
         noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let [r, g, b, _] = noise.to_be_bytes();
         image::Rgba([r, g, b, 255])
     });
     let mut png = Vec::new();
     pixels.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).unwrap();
-    let blob = ImageBlob::png(png);
+    png
+}
+
+/// A group with a fill of its own that holds a 10 pt square and an image, 32 pixels a side without
+/// see-through ones, for each of `boxes`, whose corners it is distorted to: its lower corners stand in
+/// from the box by a tenth of the width.
+fn group_with_distorted_images(boxes: &[Rect]) -> Clipboard {
+    let blob = ImageBlob::png(noise_png(32));
     let key = blob.content_key();
     let mut members = vec![Arc::new(path(1, shapes::rectangle(Rect::new(40.0, 0.0, 50.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]))];
     for (id, b) in (2..).zip(boxes) {
@@ -2722,17 +2727,190 @@ fn measuring_the_images_of_an_object_adds_nothing_to_the_payload() {
 
     for _ in 0..2 {
         assert_eq!(w.core_image_bytes(&art), Some(fixtures::PNG_2X2.len()));
-        assert_eq!((w.payload.assets.len(), w.payload.swatches.len()), (0, 0));
+        assert_eq!((w.images.len(), w.payload.swatches.len()), (0, 0));
     }
 
     let mut lost = vec![];
     let nodes: Vec<CoNode> = art.iter().filter_map(|n| w.node(n, false, super::write::Mode::Core, &mut lost)).collect();
     assert_eq!((nodes.len(), lost.len()), (3, 0));
-    assert_eq!((w.payload.assets.len(), w.payload.swatches.len()), (1, 1));
+    assert_eq!((w.images.len(), w.payload.swatches.len()), (1, 1));
     assert_eq!(w.core_image_bytes(&art), Some(0));
-    assert_eq!((w.payload.assets.len(), w.payload.swatches.len()), (1, 1));
+    assert_eq!((w.images.len(), w.payload.swatches.len()), (1, 1));
 
     let mut faded = art[0].clone();
     faded.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
     assert_eq!(w.core_image_bytes(&[faded]), None, "the core has no effects");
+}
+
+/// A 10 pt square at `x` painted with the global swatch "Brand", and one beside it that is black, or
+/// with `lost` has a fill with a blending mode of its own, which the core cannot carry.
+fn brand_and_black(id: u64, x: f64, lost: bool) -> [Node; 2] {
+    let square = |id: u64, x: f64, item: AppearanceItem| path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), vec![item]);
+    let brand = Paint::Solid { color: Color::rgb(0.9, 0.2, 0.1), swatch: Some("Brand".into()), tint: 1.0 };
+    let mut black = FillLayer::new(Paint::solid(Color::BLACK));
+    if lost {
+        black.blend = BlendMode::Multiply;
+    }
+    [square(id, x, fill(brand)), square(id + 1, x + 15.0, AppearanceItem::Fill(black))]
+}
+
+fn brand_swatch() -> Swatch {
+    Swatch { name: "Brand".into(), paint: Paint::solid(Color::rgb(0.9, 0.2, 0.1)), global: true, spot: false }
+}
+
+fn swatch_names(payload: &Payload) -> Vec<&str> {
+    payload.swatches.iter().map(|s| s.name.as_str()).collect()
+}
+
+/// A Repeat of an image 10 pt wide and [`brand_and_black`], with the image and the square with the
+/// swatch as objects of their own, the resources of them all, and the bytes of the image's file. The
+/// format has no Repeats, so its members are in its fallback only.
+fn repeat_of_image_and_squares(lost: bool) -> (Node, [Node; 2], Clipboard, Vec<u8>) {
+    let source = noise_png(128);
+    let blob = ImageBlob::png(source.clone());
+    let key = blob.content_key();
+    let image = |id: u64| {
+        let xf = Affine::scale(10.0 / 128.0);
+        let image = ImageObject { key: key.clone(), width: 128, height: 128, xf, link: None, placement: Default::default(), pixels: None };
+        Node::new(NodeId(id), NodeKind::Image(Box::new(image)))
+    };
+    let [brand, black] = brand_and_black(2, 15.0, lost);
+    let members = vec![Arc::new(image(1)), Arc::new(brand), Arc::new(black)];
+    let repeat = Node::new(NodeId(4), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(members, 3, Some(40.0))));
+    let [brand, _] = brand_and_black(11, 15.0, lost);
+    let own = [image(10), brand];
+    let clip = Clipboard { images: [(key, blob)].into(), swatches: vec![brand_swatch()], ..Clipboard::default() };
+    (repeat, own, clip, source)
+}
+
+/// The image and the swatch in the objects that Object › Expand makes of a Repeat are in the copy
+/// while those objects are its fallback. When a PNG of the Repeat takes their place, only the PNG is.
+#[test]
+fn a_dropped_fallback_leaves_no_image_or_swatch_in_the_copy() {
+    for lost in [false, true] {
+        let (repeat, _, resources, source) = repeat_of_image_and_squares(lost);
+        let payload = to_objects(&Clipboard { nodes: vec![repeat], ..resources });
+
+        let [node] = &payload.nodes[..] else { panic!("one object: {:?}", payload.nodes) };
+        assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), lost, "lost {lost}");
+        assert_eq!(payload.assets.len(), 1, "lost {lost}");
+        assert_eq!(payload.assets.iter().filter(|(_, file)| file.bytes == source).count(), usize::from(!lost), "lost {lost}");
+        assert_eq!(swatch_names(&payload), if lost { vec![] } else { vec!["Brand"] }, "lost {lost}");
+    }
+}
+
+/// An image and a swatch that other objects use are in the copy once, and those objects refer to them,
+/// whether they come before or after an object whose dropped fallback used the same ones. The files of
+/// the color profiles come before those of the images.
+#[test]
+fn a_dropped_fallback_keeps_the_images_and_swatches_of_other_objects() {
+    use vectorcraft_color::cms;
+
+    for repeat_first in [false, true] {
+        let (repeat, [image, brand], resources, source) = repeat_of_image_and_squares(true);
+        let nodes = if repeat_first { vec![repeat, image, brand] } else { vec![image, brand, repeat] };
+        let source_profiles = Some([cms::DISPLAY_P3.into(), cms::working_settings().cmyk]);
+        let payload = to_objects(&Clipboard { nodes, source_profiles, ..resources });
+
+        let profiles = payload.assets.iter().filter(|(_, file)| file.mime == "application/vnd.iccprofile").count();
+        assert!(profiles > 0, "Repeat first: {repeat_first}");
+        assert_eq!((payload.assets.len() - profiles, swatch_names(&payload)), (2, vec!["Brand"]), "Repeat first: {repeat_first}");
+        let from_source = |asset| payload.assets.get(asset).unwrap().bytes == source;
+        let mut seen = [0; 3];
+        for node in &payload.nodes {
+            match &node.kind {
+                CoKind::Image(image) => {
+                    seen[0] += 1;
+                    assert!(from_source(image.asset), "Repeat first: {repeat_first}");
+                }
+                CoKind::Path(path) => {
+                    seen[1] += 1;
+                    let [CoPaint::Solid(solid)] = &path.fills[..] else { panic!("one color: {:?}", path.fills) };
+                    let swatch = solid.swatch.map(|id| payload.swatches[id.0 as usize].name.as_str());
+                    assert_eq!(swatch, Some("Brand"), "Repeat first: {repeat_first}");
+                }
+                _ => {
+                    seen[2] += 1;
+                    let Some(Fallback::Image { asset, .. }) = node.fallback else { panic!("a PNG: {:?}", node.fallback) };
+                    assert!(!from_source(asset), "Repeat first: {repeat_first}");
+                }
+            }
+        }
+        assert_eq!(seen, [1, 1, 1], "Repeat first: {repeat_first}");
+    }
+}
+
+/// The files of a dropped fallback do not count toward the size a copy can have, also when they are
+/// larger than that on their own: the copy only needs room for the PNG that takes their place.
+#[test]
+fn a_dropped_fallback_takes_no_room_in_the_copy() {
+    let (repeat, _, resources, source) = repeat_of_image_and_squares(true);
+    let clip = Clipboard { nodes: vec![repeat], ..resources };
+    let payload = to_objects(&clip);
+    let Some(Fallback::Image { asset, .. }) = payload.nodes[0].fallback else { panic!("a PNG: {:?}", payload.nodes[0].fallback) };
+    let png = payload.assets.get(asset).unwrap().bytes.len();
+    assert!(source.len() > png, "the image has {} bytes and the PNG {png}", source.len());
+
+    for (limit, fits) in [(source.len() + png - 1, true), (png, true), (png - 1, false)] {
+        assert_eq!(super::to_objects_with_limit(&clip, limit).is_some(), fits, "{limit} bytes, with a PNG of {png}");
+    }
+}
+
+/// A Repeat too large for a PNG copies as its members while their image fits. When it does not, the copy
+/// goes without this format, so the members are never missing from what it holds.
+#[test]
+fn a_dropped_fallback_that_no_image_replaces_leaves_the_format_out() {
+    let (mut repeat, _, resources, source) = repeat_of_image_and_squares(false);
+    let NodeKind::Repeat(spec) = &mut repeat.kind else { panic!("a Repeat") };
+    *spec = vectorcraft_doc::RepeatSpec::radial(spec.source.clone(), 3, Some(500_000.0));
+    let clip = Clipboard { nodes: vec![repeat], ..resources };
+
+    let payload = super::to_objects_with_limit(&clip, source.len()).expect("the image fits");
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    assert!(super::to_objects_with_limit(&clip, source.len() - 1).is_none());
+}
+
+/// A path too large for a PNG, whose brush places an image along it, copies with the image while its file
+/// fits. When it does not, the copy goes without this format, so the path never pastes without its
+/// brush art.
+#[test]
+fn brush_images_that_do_not_fit_and_no_image_replaces_leave_the_format_out() {
+    let (_, [mut image, _], resources, source) = repeat_of_image_and_squares(false);
+    // 1000 pt wide, with 100,000 pt from one copy to the next.
+    image.transform(Affine::scale(100.0), true);
+    let scatter = vectorcraft_brush::Scatter { art: image, spacing: (10_000.0, 10_000.0), ..Default::default() };
+    let brush = vectorcraft_brush::Brush { name: "Photos".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+    let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+    doc.images = resources.images;
+    vectorcraft_brush::append(&mut doc, &[brush]);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some("Photos".into());
+    let brushed = path(1, line((0.0, 0.0), (500_000.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let clip = Clipboard::gather(&doc, vec![brushed]);
+
+    let payload = super::to_objects_with_limit(&clip, source.len()).expect("the image fits");
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Nodes(_))), "{:?}", payload.nodes[0].fallback);
+    assert_eq!(payload.assets.len(), 1);
+    assert!(super::to_objects_with_limit(&clip, source.len() - 1).is_none());
+}
+
+/// The swatch in an inline graphic of type on a perspective plane is in the copy while the type's
+/// fallback holds the graphic's paths, and not when it is a PNG.
+#[test]
+fn a_dropped_fallback_on_a_perspective_plane_leaves_no_swatch_in_the_copy() {
+    for lost in [false, true] {
+        let (mut s, _, text) = in_perspective();
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let squares = brand_and_black(9000, 0.0, lost).map(Arc::new);
+        d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap().art = Arc::new(Node::group(NodeId(9002), squares.into()));
+        d.resolve_inline_art();
+        let clip = Clipboard { swatches: vec![brand_swatch()], ..Clipboard::copy(s.doc().unwrap(), &[text], false) };
+
+        let payload = to_objects(&clip);
+
+        let [node] = &payload.nodes[..] else { panic!("one object: {:?}", payload.nodes) };
+        assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), lost, "lost {lost}");
+        assert_eq!(swatch_names(&payload), if lost { vec![] } else { vec!["Brand"] }, "lost {lost}");
+    }
 }
