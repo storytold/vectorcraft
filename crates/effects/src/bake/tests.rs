@@ -1704,6 +1704,15 @@ fn exports_bake_the_masks_and_tiles_of_the_hidden_members_of_a_blend() {
         d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
         assert_eq!(bake_document_placing_symbols(&d, true, ALL).is_some_and(|d| tile_moved(&d, "Tile")), used);
     }
+    // A blend with one key has no steps, so its hidden key does not show.
+    for (visible, used) in [(true, true), (false, false)] {
+        let key = Node { visible, ..patterned(700, "Tile") };
+        let lone = NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() };
+        let mut d = doc_with(Node::new(NodeId(710), lone));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
+        let out = bake_document_placing_symbols(&d, true, ALL);
+        assert_eq!(out.is_some_and(|d| tile_moved(&d, "Tile")), used, "a lone key, shown: {visible}");
+    }
 }
 
 /// Pieces of art baked one after another within one allowance share it: with room for one Repeater,
@@ -1867,6 +1876,9 @@ fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
     let mut brushed = tiled(patterned(700, "None"));
     brushed.unknown.insert("brushes".into(), json!([{"art": {"fill": {"pattern": "Tile"}}}]));
     assert!(bake_document_placing_symbols(&brushed, true, ALL).is_some_and(|d| tile_moved(&d, "Tile")), "a brush");
+    let mut noted = tiled(patterned(700, "None"));
+    noted.unknown.insert("notes".into(), json!(["Tile"]));
+    assert!(bake_document_placing_symbols(&noted, true, ALL).is_none(), "the name in other data");
 }
 
 /// Writers draw tiles nested four deep and paint the ones inside as one color, so the art of a fifth

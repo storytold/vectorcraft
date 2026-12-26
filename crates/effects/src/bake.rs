@@ -344,9 +344,10 @@ fn with_blend<T>(inside: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// `f` run for the members of `n`: inside a blend when `n` is one or is in one.
+/// `f` run for the members of `n`: inside a blend when `n` is one with steps, which can show hidden
+/// members, or is in one.
 fn for_members<T>(n: &Node, f: impl FnOnce() -> T) -> T {
-    with_blend(IN_BLEND.with(std::cell::Cell::get) || matches!(n.kind, NodeKind::Blend { .. }), f)
+    with_blend(IN_BLEND.with(std::cell::Cell::get) || shows_hidden_members(n, false), f)
 }
 
 /// Sets [`IN_REPEATER`] until it is dropped. The mask art kept for the Repeater before it is
@@ -962,6 +963,9 @@ struct BakedMask {
     level: usize,
     /// The objects placed for the symbol instances in it ([`PLACED_NODES`]).
     placed: u64,
+    /// The objects of the symbol art baked for the instances inside other instances' art
+    /// ([`NESTED_NODES`]).
+    nested: u64,
     /// What its distorted Repeaters generated ([`REPEATER_LEFT`]).
     generated: usize,
     /// The groups in it that lost their effects ([`group_effects_left_out`]).
@@ -1187,7 +1191,12 @@ impl Placing {
         if m.placed > 0 && (m.level < LEVEL.with(|c| c.get()) || placed.saturating_add(DROPPED_NODES.with(|c| c.get())) > self.most_nodes) {
             return None;
         }
+        let nested = NESTED_NODES.get().saturating_add(m.nested);
+        if m.nested > 0 && !nested_has_room(nested) {
+            return None;
+        }
         let left = REPEATER_LEFT.with(|c| c.get()).unwrap_or_default().checked_sub(m.generated)?;
+        NESTED_NODES.set(nested);
         GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + m.effects_lost));
         PLACED_NODES.with(|c| c.set(placed));
         REPEATER_LEFT.with(|c| c.set(c.get().map(|_| left)));
@@ -1209,7 +1218,8 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
         return baked;
     }
     let left = || REPEATER_LEFT.get().unwrap_or_default();
-    let (placed, left_out, generating, lost) = (PLACED_NODES.get(), LEFT_OUT.get(), left(), GROUP_EFFECTS_LOST.get());
+    let (placed, nested, left_out) = (PLACED_NODES.get(), NESTED_NODES.get(), LEFT_OUT.get());
+    let (generating, lost) = (left(), GROUP_EFFECTS_LOST.get());
     let baked = with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art))).map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
     if !alone && LEFT_OUT.get() == left_out {
         let kept = BakedMask {
@@ -1217,6 +1227,7 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
             art: baked.clone(),
             level: LEVEL.get(),
             placed: PLACED_NODES.get().saturating_sub(placed),
+            nested: NESTED_NODES.get().saturating_sub(nested),
             generated: generating.saturating_sub(left()),
             effects_lost: GROUP_EFFECTS_LOST.get().saturating_sub(lost),
         };
@@ -1227,7 +1238,8 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
 
 /// The patterns of `d` whose tiles [`bake_document_placing_symbols`] bakes, each by its place in the
 /// document with how deep its tiles draw: those that the written art uses and whose art needs it,
-/// when the export writes tiles.
+/// when the export writes tiles. The one to bake first is the last: the one whose tiles draw the
+/// least deep.
 fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
     let Some(layers) = PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers)).filter(|l| l.tiles) else { return vec![] };
     let mut seen = HashSet::new();
@@ -1239,15 +1251,17 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
         return vec![];
     }
     let levels = drawn_levels(d, layers.masks);
-    live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect()
+    let mut tiles: Vec<(usize, usize)> = live.into_iter().filter_map(|(i, name)| Some((i, *levels.get(&(true, name))?))).collect();
+    tiles.sort_by_key(|&(i, level)| std::cmp::Reverse((level, i)));
+    tiles
 }
 
 /// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
 /// draws, at the deepest use of each, up to [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`]. Tiles nested
 /// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. `masks`:
 /// whether the art of enabled opacity masks is written. The art of brushes is stored outside the
-/// document's trees, where any text can be such a name: those count as used
-/// [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
+/// document's trees, as `brushes` in [`Document::unknown`], where any text can be such a name:
+/// those count as used [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
 fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
     use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
@@ -1308,7 +1322,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         }
     };
     let brush = At { level: MAX_DEPTH, tiles: 0 };
-    let mut values: Vec<&serde_json::Value> = d.unknown.values().collect();
+    let mut values: Vec<&serde_json::Value> = d.unknown.get("brushes").into_iter().collect();
     while let Some(v) = values.pop() {
         match v {
             serde_json::Value::String(name) => [false, true].into_iter().for_each(|pattern| drawn(&mut stack, pattern, name.as_str(), brush)),
@@ -1328,7 +1342,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         if let NodeKind::Text(t) = &n.kind {
             t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| drawn(&mut stack, false, i.symbol.as_str(), at.deeper(1)));
         }
-        let members = if hidden == Hidden::InBlend || matches!(n.kind, NodeKind::Blend { .. }) { Hidden::InBlend } else { Hidden::LeftOut };
+        let members = if hidden == Hidden::InBlend || shows_hidden_members(n, false) { Hidden::InBlend } else { Hidden::LeftOut };
         // Hidden fills and strokes and strokes without a width are not written, except that the steps
         // of a blend can show them. The object's own fills and strokes come first in `node_paints`.
         let items = &n.appearance.items;
@@ -3195,8 +3209,10 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
     let places = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty()));
     let mut tiles = tiles_to_bake(&d);
     let mut done = HashSet::new();
-    while let Some((i, level)) = tiles.iter().copied().filter(|(i, _)| !done.contains(i)).min_by_key(|(_, level)| *level) {
-        done.insert(i);
+    while let Some((i, level)) = tiles.pop() {
+        if !done.insert(i) {
+            continue;
+        }
         let Some(art) = d.patterns.get(i).map(|p| p.art.clone()) else { continue };
         LEVEL.with(|c| c.set(level));
         let mut bake_tile = |n: &Arc<Node>| bake_node(&mut d, n).map(Arc::new).unwrap_or_else(|| n.clone());
