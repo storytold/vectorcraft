@@ -184,6 +184,7 @@ fn render(
     }
 
     let mut layer = Node::layer(NodeId(u64::MAX), "raster", vectorcraft_doc::LayerColor::Preset(0));
+    let root = nodes.first().filter(|n| effects::render_allowance::is_active() && !raster_fx(n).is_empty()).map(|n| n.id);
     if let Some(ch) = layer.children_mut() {
         *ch = nodes.into_iter().map(Arc::new).collect();
     }
@@ -193,6 +194,10 @@ fn render(
     let scoped = RestoreLayers { doc, original };
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
+    if let Some(root) = root {
+        let (w, h) = vectorcraft_render::region_pixels(region, scale);
+        r.prepay_effect_image(root, u64::from(w) * u64::from(h));
+    }
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
     let opts =
         RenderOptions { skip_templates: true, anti_alias, supersample: true, fine_images, shadows_only, rasterize_bands: true, ..Default::default() };
@@ -379,13 +384,22 @@ fn effect_image_with_cache(
     {
         return Some(images);
     }
+    if effects::render_allowance::refused() {
+        return None;
+    }
     #[cfg(test)]
     if matches!(holds, Holds::Shadows) {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
     let mut img = render(out, vec![whole.clone()], region, scale, anti_alias, matches!(holds, Holds::Shadows), false);
+    if effects::render_allowance::refused() {
+        return None;
+    }
     if let Holds::Around(bare) = holds {
         let obj = render(out, vec![bare.clone()], region, scale, anti_alias, false, false);
+        if effects::render_allowance::refused() {
+            return None;
+        }
         for (px, o) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(obj.pixels.as_chunks::<4>().0) {
             let keep = 1.0 - o[3] as f32 / 255.0;
             for c in px.iter_mut() {
@@ -413,14 +427,17 @@ fn effect_images_in_spots(out: &mut Document, whole: &Node, region: Rect, scale:
     // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
     // colors are, so each plate and the process image sample the same art.
     let fine = out.color_mode == ColorMode::Cmyk;
-    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, anti_alias, false, fine);
+    let raster = |(mut doc, art): (Document, Node)| {
+        let img = render(&mut doc, vec![art], region, scale, anti_alias, false, fine);
+        (!effects::render_allowance::refused()).then_some(img)
+    };
     let mut plates = vec![];
     for ink in found.inks() {
         // A cancelled export drops the result.
         vectorcraft_doc::cancel::check().ok()?;
-        plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink)).pixels)));
+        plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink))?.pixels)));
     }
-    let mut process = raster(found.process(out, whole));
+    let mut process = raster(found.process(out, whole))?;
     out.raster_effects.finish_pixels(&mut process.pixels);
     let size = (process.width, process.height);
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);

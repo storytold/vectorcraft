@@ -464,6 +464,9 @@ impl Renderer {
             });
             Some(BrushArea { bounds, outline })
         });
+        if vectorcraft_effects::render_allowance::refused() {
+            return area;
+        }
         let outline = area.as_ref().and_then(|a| a.outline.as_ref()).map_or(0, |(g, _)| lru::path_bytes(g));
         let bytes = size_of::<(BrushKey, ArtBounds)>() + lru::path_bytes(bp) + outline;
         let entry = ArtBounds { path: bp.clone(), stroke: st.clone(), inputs, at, area: area.clone() };

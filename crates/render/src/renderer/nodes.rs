@@ -310,7 +310,7 @@ impl Renderer {
                 {
                     self.keep_wide_layer_boxes(a, boxes, from, raster_ppi);
                 }
-                if collect_flat {
+                if collect_flat && !effects::render_allowance::refused() {
                     self.flat_layer_bounds =
                         Some(FlatLayerBounds { layer: Arc::downgrade(a), children: boxes.filter(|b| b.len() == children.len()).map(Arc::from) });
                 }
@@ -377,7 +377,10 @@ impl Renderer {
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.note_brush_library(symbols);
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp });
+        if !effects::render_allowance::refused() {
+            self.geom
+                .insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp });
+        }
         b
     }
 
@@ -679,6 +682,9 @@ impl Renderer {
             None => Arc::new(a.stroke_path()?),
         };
         let bounds = self.bounds_of(symbols, a);
+        if effects::render_allowance::refused() {
+            return Some(p);
+        }
         let (path, raster_ppi) = (Some(p.clone()), raster_ppi_bits(symbols));
         // The reaches measured with the bounds stay with them.
         let (hairlines, widened) = self
@@ -814,6 +820,9 @@ impl Renderer {
     /// as luminance ([`mask_value`]).
     pub(crate) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
         if f.reject_patch() {
+            return None;
+        }
+        if !effects::render_allowance::take_image(u64::from(w) * u64::from(h)) {
             return None;
         }
         self.masks_drawn += 1;
@@ -1381,6 +1390,9 @@ impl Renderer {
     /// `from`'s before others used as long ago. Boxes used in this frame stay; when `boxes` do not
     /// fit beside them, `boxes` are not kept.
     fn keep_wide_layer_boxes(&mut self, layer: &Arc<Node>, boxes: MemberBoxes, from: Option<usize>, raster_ppi: u64) {
+        if effects::render_allowance::refused() {
+            return;
+        }
         let kept = (layer.id, mode_bits());
         let stamp = self.stamp;
         // Boxes are measured from others at the same resolution only ([`Self::wide_layer_boxes`]).

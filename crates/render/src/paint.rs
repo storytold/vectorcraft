@@ -910,6 +910,28 @@ impl DecodeMark {
     }
 }
 
+/// What drawing has counted on this thread for the warnings of an export ([`decode_failures`],
+/// [`rasterize_band_fallbacks`](crate::rasterize_band_fallbacks) and
+/// [`uncut_strokes`](crate::addons::halftone::uncut_strokes)) when art that may be discarded is started.
+pub struct DrawMark {
+    decoded: DecodeMark,
+    bands: u64,
+    strokes: u64,
+}
+
+impl DrawMark {
+    pub fn now() -> Self {
+        Self { decoded: DecodeMark::now(), bands: crate::rasterize_band_fallbacks(), strokes: crate::addons::halftone::uncut_strokes() }
+    }
+
+    /// Take back what was counted since, for art that is discarded.
+    pub fn restore(self) {
+        self.decoded.restore();
+        crate::fx::restore_rasterize_band_fallbacks(self.bands);
+        crate::addons::halftone::restore_uncut_strokes(self.strokes);
+    }
+}
+
 /// An RGBA image as a premultiplied pixmap.
 fn pixmap_of(img: image::RgbaImage) -> Option<vello_cpu::Pixmap> {
     #[cfg(test)]

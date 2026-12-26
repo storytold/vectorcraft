@@ -257,7 +257,7 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
     }
     let (art, solids) = crate::effects::counting_three_d_members(|| painted_result_arc(doc, n));
     r.stats.three_d_built += solids;
-    if !Arc::ptr_eq(n, &art) {
+    if !Arc::ptr_eq(n, &art) && !crate::effects::render_allowance::refused() {
         r.pass_result_art.insert(key, (n.clone(), art.clone()));
     }
     art

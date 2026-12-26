@@ -32,7 +32,7 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use paint::with_decode_room;
-pub use paint::{DecodeFailures, decode_failures, image_decodes, reduced_size};
+pub use paint::{DecodeFailures, DrawMark, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -342,6 +342,11 @@ pub struct Renderer {
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,
+    /// The object whose next effect image its export has charged, and the pixels charged for it
+    /// ([`Self::prepay_effect_image`]).
+    prepaid_effect: Option<(NodeId, u64)>,
+    /// The object whose shadow or glow is drawn with a filter.
+    filter_effect_owner: Option<NodeId>,
     /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
     /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
     /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and

@@ -141,9 +141,21 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
     let placed = shown_resources(doc, &nodes);
     let doc = placed.as_deref().unwrap_or(doc);
     let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
+    if vectorcraft_effects::render_allowance::is_active() {
+        let (width, height) = region_pixels(region, scale);
+        let display_passes = 1 + u64::from(Renderer::blends_in_cmyk(doc, &RenderOptions::default()));
+        let passes = if ht.mono { display_passes } else { 2 } + u64::from(outline.is_some()) * display_passes;
+        let pixels = (u64::from(width) * u64::from(height)).saturating_mul(passes);
+        if !vectorcraft_effects::render_allowance::take_image(pixels) {
+            return None;
+        }
+    }
     let only_strokes = art.is_empty();
     let paints = if outline.is_some() { paint_bounds(doc, &art) } else { vec![] };
     let mut samples = sample_drafted(doc, art, region, scale, ht.mono, ht.invert, draft)?;
+    if vectorcraft_effects::render_allowance::refused() {
+        return None;
+    }
     if let Some(outline) = &outline {
         samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
     }
@@ -296,7 +308,8 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let ht = Halftone::of(n)?;
     // Strict evaluation must see any outline failure in the source. Its dots may omit partial
     // outlines the canvas draws, so they cannot replace the shared result.
-    if vectorcraft_effects::requires_complete_outlines() {
+    // Limited sampling must also count nested work without sharing incomplete dots.
+    if vectorcraft_effects::requires_complete_outlines() || vectorcraft_effects::render_allowance::is_active() {
         return make(doc, n, &ht, draft);
     }
     let found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
@@ -362,6 +375,9 @@ pub(crate) fn source_bounds(doc: &Document, object: &Node) -> Option<Rect> {
     let _export = crate::placed_document::LayerMode::EXPORT.enter();
     let _all = crate::view_items::ViewItems::measure_all();
     let b = crate::brush_fx::with_brush_art(|| crate::drawn_bounds(doc, object));
+    if vectorcraft_effects::render_allowance::refused() {
+        return b;
+    }
     SOURCES.with_borrow_mut(|s| {
         if s.kept.len() == MOST_SOURCES {
             s.kept.pop_front();

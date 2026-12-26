@@ -10,7 +10,8 @@ use super::{
     TYPE_ATTRIBUTES, TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
-    CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED, TYPE_STROKES,
+    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, OMITTED_SYMBOL, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD,
+    SPREAD_CAPPED, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::scene::{PATTERN_TILES, colorized_coverage};
@@ -37,6 +38,11 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     #[cfg(test)]
     GRADIENT_COMPARISONS.with(|c| c.set(c.get() + 1));
     a == b
+}
+
+/// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
+fn has_transparency(n: &Node) -> bool {
+    n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
 }
 
 /// The type path's own fill and stroke ([`TextObject::type_path_appearance`]) as a text object's
@@ -317,7 +323,9 @@ impl<'a> Writer<'a> {
             true => children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect(),
             false => vec![],
         };
+        let start = self.body.len();
         self.contents(&art, *clip, false);
+        self.warn_layer_transparency(n, start);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
         true
@@ -346,14 +354,23 @@ impl<'a> Writer<'a> {
         self.line("0 A");
         self.in_hidden = true;
         let to_art = self.to_art;
+        let start = self.body.len();
         for (node, locked, placed) in &art {
             self.to_art = *placed;
             self.node(node, *locked);
         }
+        self.warn_layer_transparency(n, start);
         self.to_art = to_art;
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
         true
+    }
+
+    /// Warn when a transparent layer writes art beyond lock state changes.
+    fn warn_layer_transparency(&mut self, n: &Node, start: usize) {
+        if has_transparency(n) && self.body[start..].lines().any(|line| !matches!(line, "0 A" | "1 A")) {
+            self.warn(TRANSPARENCY);
+        }
     }
 
     /// A container's members, the first clipping the others when `clip`; `locked`: the container is.
@@ -403,7 +420,7 @@ impl<'a> Writer<'a> {
                 HiddenObjects::Visible => self.note_setting(HIDDEN_SHOWN),
             }
         }
-        if n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+        if has_transparency(n) {
             self.warn(TRANSPARENCY);
         }
         if n.name.as_deref().is_some_and(|s| !s.is_empty()) && !n.is_layer() {
@@ -470,14 +487,16 @@ impl<'a> Writer<'a> {
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 self.warn(LIVE);
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                    && let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
-                {
+                let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return };
+                if self.nest >= MAX_NEST {
+                    self.warn(DEEP_ART);
+                } else if let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf) {
                     art.visible = true;
                     self.nest += 1;
                     self.node(&art, locked);
                     self.nest -= 1;
+                } else {
+                    self.warn(OMITTED_SYMBOL);
                 }
             }
             NodeKind::Blend { .. }
@@ -500,6 +519,8 @@ impl<'a> Writer<'a> {
                         self.group(children, false, locked);
                     }
                     self.nest -= 1;
+                } else {
+                    self.warn(DEEP_ART);
                 }
             }
             // Ruler guides are kept in the document's native copy only.
