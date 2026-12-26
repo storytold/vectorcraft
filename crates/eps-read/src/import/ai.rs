@@ -42,8 +42,8 @@ pub use blend::blend_lays_turned;
 pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, TypedBlends};
 pub use blend::{
-    MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_type, texts_in,
-    type_as_read, wrapped_around,
+    MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, holds_type,
+    laid_cost, nested_cost, texts_in, type_as_read, wrapped_around,
 };
 pub(crate) use brush::art_weight;
 pub use brush::{

@@ -472,7 +472,7 @@ impl Writer<'_> {
     }
 
     /// How many more anchors of copies may be made, whether or not they are written ([`MADE_LIMITS`]).
-    fn made_room(&self) -> usize {
+    pub(super) fn made_room(&self) -> usize {
         self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.made_anchors)
     }
 
