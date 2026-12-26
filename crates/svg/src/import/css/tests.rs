@@ -301,6 +301,29 @@ fn the_font_shorthand_sets_its_longhands() {
     assert!(get("font").is_empty(), "the shorthand itself is not kept");
 }
 
+/// A keyword that every property takes sets each longhand of `font`; one inside another value doesn't.
+#[test]
+fn a_keyword_for_the_font_shorthand_sets_its_longhands() {
+    for keyword in ["inherit", "unset", "revert", " Inherit "] {
+        let set = font_longhands(keyword);
+        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT, "{keyword}");
+        assert!(set.iter().all(|(_, v)| v == "inherit"), "{keyword}: {set:?}");
+    }
+    let set = font_longhands("INITIAL");
+    assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    for (k, v) in &set {
+        let value = match *k {
+            "font-size" => "12px",
+            "font-family" => "inherit",
+            "font-optical-sizing" => "auto",
+            _ => "normal",
+        };
+        assert_eq!(v, value, "{k}");
+    }
+    assert_eq!(font_longhands("12px Inter").iter().map(|(k, _)| *k).collect::<Vec<_>>(), FONT);
+    assert!(font_longhands("inherit 12px").is_empty() && font_longhands("revert-layer").is_empty());
+}
+
 #[test]
 fn unsupported_selectors_are_dropped() {
     for s in ["a + b", "a ~ b", "a:hover", "svg|text", "> a", "a >", "", "a:not(b c)", "a:not(.x", "a:not(b > c)", "a:not(:hover)"] {
@@ -365,6 +388,21 @@ fn not_rules_test_only_the_indexed_candidates() {
         // Testing every `:not()` rule against every element would test N × N selectors.
         let tests = selector_tests() - before;
         assert!(tests <= 3 * N as u64, "finding the :not() rules of {N} elements tested {tests} selectors");
+    });
+}
+
+/// The rules picked that match an element are found while the tests stay in the limit.
+#[test]
+fn matching_rules_are_found_within_a_limit() {
+    let sheet = "#a{x:1}rect{x:2}.b{x:3}rect,.none{x:4}*{x:5}";
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style><rect id="a" class="b"/></svg>"#);
+    with_doc(&svg, |doc, st| {
+        let rect = by_id(doc, "a");
+        let mut steps = 0;
+        // The selectors are numbered 0 to 5, and 4 is `.none`.
+        assert_eq!(st.matching(rect, |_| true, &mut steps, u64::MAX), Some(vec![0, 1, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |i| i != 1, &mut 0, steps), Some(vec![0, 2, 3, 5]));
+        assert_eq!(st.matching(rect, |_| true, &mut 0, steps - 1), None);
     });
 }
 

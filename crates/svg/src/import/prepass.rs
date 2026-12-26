@@ -522,7 +522,11 @@ fn has_css_transform(markers: &str) -> bool {
 fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, room: &mut usize) -> Option<()> {
     for n in xml.descendants().filter(XNode::is_element) {
         for (name, value) in css.set_by_not_rules(n) {
-            let value = if name == "transform" { css_transform::to_svg(&value).unwrap_or(value) } else { value };
+            let value = match name.as_str() {
+                "transform" => css_transform::to_svg(&value).unwrap_or(value),
+                "font-size" if value.eq_ignore_ascii_case("inherit") => css::INHERITED_FONT_SIZE.into(),
+                _ => value,
+            };
             let decl = crate::xml_escape(&format!("{name}:{value}"));
             let left = room.checked_sub(decl.len());
             *room = left.unwrap_or_default();
