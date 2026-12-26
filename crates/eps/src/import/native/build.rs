@@ -16,6 +16,7 @@ use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
+use vectorcraft_doc::live::BlendSpacing;
 use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol};
 
 /// Which box of the editing copy is the page.
@@ -128,7 +129,7 @@ pub(super) fn build(
 /// large as its declared large canvas scale when it has the page's size at that scale. `names`: the
 /// encoding of names that aren't UTF-8.
 pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai::NameEncoding) -> Result<(Document, Vec<String>), String> {
-    let structure = ai::read_in(data, false, names)?;
+    let mut structure = ai::read_in(data, false, names)?;
     let board = structure.artboard.map(|a| structure.to_doc.transform_rect_bbox(a));
     let art = structure.bbox.map(|[a, b, c, d]| structure.to_doc.transform_rect_bbox(Rect::new(a, b, c, d)));
     let (w, h) = page;
@@ -138,7 +139,12 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) = build_weighing(
+    if let Some(k) = scale {
+        let s = &mut *structure;
+        let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+        ready_blends(&mut s.doc, &mut s.typed_blends, waiting, &s.drawn_steps, k, own_size, &mut s.warnings);
+    }
+    let (mut doc, mut notes) = build_weighing(
         structure,
         data,
         None,
@@ -154,7 +160,7 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     )?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
-        scale_read_document(&mut doc, k, styles, own_size);
+        scale_read_document(&mut doc, k, styles, own_size, &mut notes);
     }
     clear_compact_masks(&mut doc);
     Ok((doc, notes))
@@ -173,7 +179,7 @@ pub(super) type Built = Result<(Document, Vec<String>), String>;
 /// [`build_from`] with the page. `text` keeps what was read of the text of `data` for the check and
 /// the build, and for any later build of `data`.
 pub(super) fn build_without_page(
-    structure: Box<Structure>,
+    mut structure: Box<Structure>,
     data: &[u8],
     pages: &[(f64, f64)],
     unit: f64,
@@ -184,11 +190,14 @@ pub(super) fn build_without_page(
         return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
+    let s = &mut *structure;
+    let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+    ready_blends(&mut s.doc, &mut s.typed_blends, waiting, &s.drawn_steps, scale, own_size, &mut s.warnings);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, scale, &mut None, text, &mut false, &mut false).map(
-        |(mut doc, notes)| {
+        |(mut doc, mut notes)| {
             if scale != 1.0 {
                 // The graphic styles read from the file are drawn in its units too.
-                scale_read_document(&mut doc, scale, styles, own_size);
+                scale_read_document(&mut doc, scale, styles, own_size, &mut notes);
             }
             clear_compact_masks(&mut doc);
             (doc, notes)
@@ -552,8 +561,9 @@ pub(super) fn build_weighing(
         type_left_plain,
         bindings,
         bindings_skipped,
-        warped_type,
+        mut warped_type,
         mut typed_blends,
+        drawn_steps,
         frames_of_left_keys,
         mixed_inks,
         graph_labels,
@@ -577,6 +587,8 @@ pub(super) fn build_weighing(
         scale_document(&mut v, 1.0 / unit, false);
         v
     });
+    let waiting = waiting_art(&mut warped_type, &mut envelopes_drawn);
+    ready_blends(&mut doc, &mut typed_blends, waiting, &drawn_steps, small.as_ref().map_or(1.0, |_| unit), symbols_own_size, &mut warnings);
     let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The outlines of lines in the page's text objects, which hold their strokes until the objects
@@ -957,7 +969,7 @@ pub(super) fn build_weighing(
     }
     notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
     if small.is_some() {
-        scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
+        scale_read_document(&mut doc, unit, styles_read, symbols_own_size, &mut notes);
     }
     if let Some(texts) = texts {
         // The text objects made from the text document that the document still holds, with the
@@ -994,6 +1006,57 @@ pub(super) fn build_weighing(
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
     Ok((doc, notes))
+}
+
+/// Ready the blends of `doc`'s layers, which are to be drawn `k` times as large once they are built
+/// ([`scale_read_document`]): the live ones that would then make another number of steps are their
+/// drawn steps `drawn` again, with a note, and those that wait for their type are held to the same.
+/// So are the live ones of the art `waiting` ([`waiting_art`]), which goes into the layers later and is
+/// drawn as large with them; the note is given whether or not it does, as the reader gives it for the
+/// blends of such art. That art is held to the depth caps with the layers, once it is in them.
+/// The reader brings a document with symbols within the depth caps before it is compared with the
+/// page, and steps that come back can nest deeper than the key objects they replace and hold
+/// instances those don't, so such a document is brought within them again
+/// ([`Document::limit_depth_noting`]). `own_size` is as in [`scale_read_document`].
+pub(crate) fn ready_blends<'a>(
+    doc: &mut Document,
+    typed: &mut ai::TypedBlends,
+    waiting: impl Iterator<Item = &'a mut Node>,
+    drawn: &ai::DrawnSteps,
+    k: f64,
+    own_size: bool,
+    notes: &mut Vec<String>,
+) {
+    if k == 1.0 {
+        return;
+    }
+    typed.drawn_at(k);
+    let mut back = drawn.put_back(&mut doc.layers, k, own_size);
+    for n in waiting {
+        let mut art = Arc::new(std::mem::replace(n, Node::group(n.id, vec![])));
+        back |= drawn.put_back([&mut art], k, own_size);
+        *n = Arc::unwrap_or_clone(art);
+    }
+    if !back {
+        return;
+    }
+    doc.drop_lookup_cache();
+    if !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+        notes.push(ai::BLEND_DRAWN.to_string());
+    }
+    if !doc.symbols.is_empty() {
+        let mut limited = vec![];
+        doc.limit_depth_noting(&mut limited);
+        limited.retain(|n| !notes.contains(n));
+        notes.append(&mut limited);
+    }
+}
+
+/// The art read with the layers that is outside them until it is known which of two takes its place
+/// there: that of `warped` ([`ai::WarpedType::waiting_art`]), and the drawn art of the live envelopes
+/// ([`ai::Structure::envelopes_drawn`]).
+pub(crate) fn waiting_art<'a>(warped: &'a mut ai::WarpedType, envelopes_drawn: &'a mut [(NodeId, Node)]) -> impl Iterator<Item = &'a mut Node> {
+    warped.waiting_art().chain(envelopes_drawn.iter_mut().map(|(_, art)| art))
 }
 
 /// Make the blends of type of `doc` live where they come out as their drawn steps
@@ -3164,16 +3227,13 @@ fn drop_guides_off_boards(doc: &mut Document) {
     doc.retain_guides(&mut vectorcraft_doc::Selection::default(), |g| g.artboard.is_none_or(|id| kept.contains(&id)));
 }
 
-/// Draw `doc`'s layers, artboards, guides and perspective grid `k` times as large, from the origin,
-/// with their strokes, effects and pattern tiles, and with `styles` the strokes and effects of its graphic
-/// styles.
+/// Draw `doc`'s layers ([`scale_art`]), artboards, guides and perspective grid `k` times as large,
+/// from the origin, and with `styles` the strokes and effects of its graphic styles.
 pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
     let a = Affine::scale(k);
-    let scaling = document_scaling();
     for layer in &mut doc.layers {
         let layer = Arc::make_mut(layer);
-        layer.transform(a, scaling);
-        scale_wrap_offsets(layer, k);
+        scale_art(layer, k);
         // A transform leaves ruler guides where they are: their positions scale here.
         layer.map_ruler_guide_positions(&mut |_, pos| *pos *= k);
     }
@@ -3186,6 +3246,15 @@ pub(crate) fn scale_document(doc: &mut Document, k: f64, styles: bool) {
             scale_style(g, k);
         }
     }
+}
+
+/// Draw `n` `k` times as large, from the origin, with its strokes, effects, pattern tiles, text wrap
+/// offsets and the distances its blends are spaced by. The art of an opacity mask that doesn't move
+/// with its object stays as it is.
+pub(crate) fn scale_art(n: &mut Node, k: f64) {
+    n.transform(Affine::scale(k), document_scaling());
+    scale_wrap_offsets(n, k);
+    scale_blend_distances(n, k);
 }
 
 pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64) {
@@ -3211,9 +3280,10 @@ fn document_scaling() -> Scaling {
 /// A document read in units of `1/k` points drawn at its size: [`scale_document`], and its wrapped
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
-/// layers and its symbols ([`scale_symbols`]). The scaled strokes are kept within the ranges a
-/// document takes ([`Node::keep_strokes_in_range`]).
-fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
+/// layers and its symbols ([`scale_read_symbols`]), with a note in `notes` when a blend of theirs is
+/// its steps from then on. The scaled strokes are kept within the ranges a document takes
+/// ([`Node::keep_strokes_in_range`]).
+fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool, notes: &mut Vec<String>) {
     scale_document(doc, k, styles);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
@@ -3228,17 +3298,32 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool)
     for layer in &mut doc.layers {
         Arc::make_mut(layer).keep_strokes_in_range();
     }
-    if !own_size {
-        scale_symbols(doc, k);
+    if !own_size && scale_read_symbols(doc, k) && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+        notes.push(ai::BLEND_DRAWN.to_string());
     }
     relayout_wrapped(doc);
+}
+
+/// [`scale_symbols`] of a document read from a file: a live blend in a symbol that would then make
+/// another number of steps is its steps as they are ([`ai::keep_rescaled_steps`]). Whether one is.
+/// The reader compares a blend's steps at the scale the file declared before the symbol, which isn't
+/// always the one its art is drawn at.
+pub(crate) fn scale_read_symbols(doc: &mut Document, k: f64) -> bool {
+    let mut symbols = std::mem::take(&mut doc.symbols);
+    let (mut drawn, mut left) = (false, ai::MAX_RESCALED_OBJECTS);
+    for symbol in &mut symbols {
+        drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut left, &mut |n| reid_page_art(doc, n));
+    }
+    doc.symbols = symbols;
+    scale_symbols(doc, k);
+    drawn
 }
 
 /// Draw the art of `doc`'s symbols `k` times as large ([`scale_symbol_art`]), with every instance
 /// on the layers and in a pattern's tile (opacity masks included) placed by its transform times
 /// `1/k`, so it draws where and as large as before, with the symbol's strokes and effects `k`
 /// times as wide.
-pub(crate) fn scale_symbols(doc: &mut Document, k: f64) {
+fn scale_symbols(doc: &mut Document, k: f64) {
     if !(k.is_finite() && k > 0.0) || k == 1.0 || doc.symbols.is_empty() {
         return;
     }
@@ -3260,10 +3345,9 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     let (a, back) = (Affine::scale(k), Affine::scale(1.0 / k));
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
-        art.transform(a, document_scaling());
+        scale_art(art, k);
         transform_unlinked_masks(art, a, document_scaling(), false);
         art.keep_strokes_in_range();
-        scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
 }
@@ -3277,6 +3361,7 @@ fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_o
         let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
         if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
+            scale_blend_distances(art, a.determinant().abs().sqrt());
         }
         transform_unlinked_masks(art, a, scaling, compact_only);
     }
@@ -3305,7 +3390,7 @@ pub(super) fn clear_compact_masks(doc: &mut Document) {
 
 /// Every symbol instance in `n` (opacity masks included) placed by its transform times `m`. Only
 /// the objects on the way to an instance are copied.
-fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
+pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
     let mut holds = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
     if !holds {
@@ -3338,6 +3423,34 @@ fn scale_wrap_offsets(n: &mut Node, k: f64) {
         for c in children {
             scale_wrap_offsets(Arc::make_mut(c), k);
         }
+    }
+}
+
+/// The Specified Distances of the blends in `n` and what it holds, the opacity masks that move with
+/// their objects included, times `k` ([`ai::scaled_distance`]). A [`Node::transform`] leaves them as
+/// they are, so a blend it scales makes more or fewer steps without this. Nothing is copied where
+/// there is no such blend.
+pub(crate) fn scale_blend_distances(n: &mut Node, k: f64) {
+    fn spaced(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Blend { spec, .. } if matches!(spec.spacing, BlendSpacing::Distance(_)))
+            || n.children().into_iter().flatten().any(|c| spaced(c))
+            || n.extras().mask.as_ref().is_some_and(|m| m.linked && spaced(&m.art))
+    }
+    fn scale(n: &mut Node, k: f64) {
+        if let NodeKind::Blend { spec, .. } = &mut n.kind
+            && let BlendSpacing::Distance(d) = &mut spec.spacing
+        {
+            *d = ai::scaled_distance(*d, k);
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+            scale(Arc::make_mut(&mut mask.art), k);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scale(Arc::make_mut(c), k);
+        }
+    }
+    if spaced(n) {
+        scale(n, k);
     }
 }
 
@@ -4300,6 +4413,44 @@ mod candidate_tests {
         assert_eq!(offsets, [wrap(60.0), wrap(1000.0), wrap(-1000.0)]);
     }
 
+    /// Art drawn at another scale takes the Specified Distance of its blends with it, in groups and
+    /// the opacity masks that move with their objects, so each makes as many steps; a mask that stays
+    /// where it is keeps its blend's, and the scale back gives every distance back.
+    #[test]
+    fn scaling_art_scales_the_distances_of_its_blends() {
+        use vectorcraft_doc::OpacityMask;
+        use vectorcraft_doc::live::BlendSpec;
+        let blend = |id: u64| {
+            let key = |id: u64, x: f64| {
+                let square = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+                Arc::new(Node::path(NodeId(id), square, Default::default()))
+            };
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(3.0), ..BlendSpec::default() });
+            Node::new(NodeId(id), NodeKind::Blend { children: vec![key(id + 1, 0.0), key(id + 2, 30.0)], spec })
+        };
+        let masked = |id: u64, linked: bool| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(blend(id + 1), true) }));
+            Arc::new(n)
+        };
+        let mut art = Node::group(NodeId(1), vec![Arc::new(blend(10)), masked(20, true), masked(30, false)]);
+        let read = |art: &Node| {
+            let mut out = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                if let NodeKind::Blend { children, spec } = &n.kind {
+                    out.push((spec.spacing, vectorcraft_doc::blend::blend_steps(children, spec)));
+                }
+            });
+            out
+        };
+        let at = |d: f64| (BlendSpacing::Distance(d), vec![9]);
+        assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
+        scale_art(&mut art, 0.1);
+        assert_eq!(read(&art), [at(0.3), at(0.3), at(3.0)]);
+        scale_art(&mut art, 10.0);
+        assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
+    }
+
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
     /// in an opacity mask's art, linked or not, and in a pattern's tile), and an instance in a
     /// symbol's art keeps its own scale and turn, moved with the art.
@@ -4370,7 +4521,9 @@ mod candidate_tests {
                 n.extras_mut().mask = Some(Box::new(mask));
                 boxes.push((linked, doc.insert(Some(doc.layers[0].id), 0, n).unwrap()));
             }
-            scale_read_document(&mut doc, 10.0, false, own_size);
+            let mut notes = vec![];
+            scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
+            assert!(notes.is_empty(), "{notes:?}");
             for (linked, id) in boxes {
                 let mask = doc.node(id).and_then(|n| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
                 let want = if linked || !own_size { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
@@ -4401,7 +4554,7 @@ mod candidate_tests {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape(doc.alloc_id()), true)));
             let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Wide", look(width)));
-            scale_read_document(&mut doc, 10.0, true, false);
+            scale_read_document(&mut doc, 10.0, true, false, &mut vec![]);
             let n = doc.node(id).unwrap();
             let mask = &n.extras().mask.as_ref().unwrap().art.appearance;
             let style = &doc.graphic_style("Wide").unwrap().appearance;

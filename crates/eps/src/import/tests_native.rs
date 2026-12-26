@@ -39,7 +39,7 @@ fn native(layers: &str) -> String {
 /// The editing copy of a Large Canvas file (#2031): art and boxes written at 1/`scale`, declared
 /// with `%AI24_LargeCanvasScale` as Illustrator writes it. The file's page is `size × scale`
 /// points.
-fn native_large_canvas(size: f64, scale: f64, layers: &str) -> String {
+pub(super) fn native_large_canvas(size: f64, scale: f64, layers: &str) -> String {
     format!(
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 {size} {size}\n%%HiResBoundingBox: 0 0 {size} {size}\n%AI3_Cropmarks: 0 0 {size} {size}\n%AI24_LargeCanvasScale: {scale}\n%AI5_NumLayers: 1\n{layers}%%Trailer\n"
     )
@@ -12135,7 +12135,7 @@ fn a_symbol_with_a_groups_look_of_type_is_kept_only_when_the_contents_take_its_p
 
 /// Where [`warped_style`] puts its Warp.
 #[derive(Clone, Copy)]
-enum WarpOn {
+pub(super) enum WarpOn {
     Object,
     Fill,
     Stroke,
@@ -12143,7 +12143,7 @@ enum WarpOn {
 
 /// An art style section with style `Warped`: a red fill with Effect › Warp › Arc at `bend` percent on
 /// `on`.
-fn warped_style(bend: f64, on: WarpOn) -> String {
+pub(super) fn warped_style(bend: f64, on: WarpOn) -> String {
     let basic = |name: &str, body: &str| {
         format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
     };
