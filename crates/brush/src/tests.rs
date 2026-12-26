@@ -4147,6 +4147,61 @@ fn a_strokes_own_options_change_its_art_and_leave_the_brush() {
     assert!(near(doubled, plain * 2.0, 1e-6), "{plain} → {doubled}");
 }
 
+/// A stroke's own scale draws in place of its Art brush's: its guides keep the art's ends at their
+/// size, Scale Proportionately sizes the art across by the path's length, and Stretch leaves out the
+/// brush's guides.
+#[test]
+fn a_strokes_own_art_scale_draws_in_place_of_the_brushs() {
+    let doc = Document::new(1.0, 1.0);
+    // 100 long with a head 20 long and 8 high at its end, on a path of 300.
+    let head =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(80.0, -4.0, 100.0, 4.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let art = Node::group(NodeId(0), vec![Arc::new(rect_art(80.0, 2.0)), Arc::new(head)]);
+    let guides = ArtScale::BetweenGuides { start: 0.0, end: 0.8 };
+    let own = |scale: serde_json::Value| json!({ "art_scale": scale });
+    let cases = [
+        ("the brush's stretch", ArtScale::Stretch, json!({}), (240.0, 8.0)),
+        ("own guides", ArtScale::Stretch, own(json!({"mode": "betweenGuides", "start": 0.0, "end": 0.8})), (280.0, 8.0)),
+        ("own proportions", ArtScale::Stretch, own(json!({"mode": "proportional"})), (240.0, 24.0)),
+        ("the brush's guides", guides, json!({}), (280.0, 8.0)),
+        ("own stretch", guides, own(json!({"mode": "stretch"})), (240.0, 8.0)),
+    ];
+    for (what, scale, options, (from, height)) in cases {
+        let brush = art_brush(art.clone(), scale);
+        let out = stroke_pieces(&doc, &brush, &line(0.0, 0.0, 300.0, 0.0), &with_options(options));
+        let [piece] = out.as_slice() else { panic!("{what}: {out:?}") };
+        let h = piece.children().unwrap()[1].geometric_bounds().unwrap();
+        assert!(near(h.x0, from, 1e-6) && near(h.x1, 300.0, 1e-6) && near(h.height(), height, 1e-6), "{what}: {h:?}");
+        let BrushKind::Art(a) = &brush.kind else { panic!("art brush") };
+        assert_eq!(a.scale, scale, "{what}: the brush keeps its scale");
+    }
+}
+
+/// A stroke's own scale is kept within its range and left out where it is the brush's, and one that
+/// doesn't read is an error and draws the brush. Options of Selected Object doesn't set it.
+#[test]
+fn a_strokes_own_art_scale_is_checked() {
+    let map = |v: serde_json::Value| v.as_object().cloned().unwrap_or_default();
+    let brush = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    let past = map(json!({"art_scale": {"mode": "betweenGuides", "start": -1.0, "end": 2.0}}));
+    let got = brush.stroke_options_that_differ(&past).unwrap();
+    assert_eq!(serde_json::Value::Object(got), json!({"art_scale": {"mode": "betweenGuides", "start": 0.0, "end": 1.0}}));
+    let same = brush.stroke_options_that_differ(&map(json!({"art_scale": {"mode": "stretch"}}))).unwrap();
+    assert!(same.is_empty(), "{same:?}");
+    let (doc, path) = (Document::new(1.0, 1.0), line(0.0, 0.0, 100.0, 0.0));
+    for wrong in [json!("proportional"), json!({"mode": "wide"}), json!({"mode": "betweenGuides", "start": 0.2}), json!(null)] {
+        let options = json!({"art_scale": wrong, "width": 50.0});
+        assert!(brush.stroke_options_that_differ(&map(options.clone())).is_err(), "{options}");
+        let drawn = stroke_pieces(&doc, &brush, &path, &with_options(options.clone()));
+        assert!(near(bounds(&drawn).height(), 4.0, 1e-6), "{options} draws the brush: {:?}", bounds(&drawn));
+    }
+    assert!(brush.kind.check_stroke_options_set(&map(json!({"width": 50.0}))).is_ok());
+    let refused = brush.kind.check_stroke_options_set(&past).unwrap_err();
+    assert!(refused.contains("do not include `art_scale`"), "{refused}");
+    let pattern = pattern_brush(PatternFit::Stretch, false);
+    assert!(pattern.stroke_options_that_differ(&past).unwrap_err().contains("do not include `art_scale`"));
+}
+
 #[test]
 fn stroke_options_are_checked_and_kept_within_their_ranges() {
     let brush = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
@@ -4672,6 +4727,134 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
         let expected = original.geometric_bounds().unwrap().center() - origin;
         assert!(rebased.geometric_bounds().unwrap().center().distance(expected) < 1e-7, "each stamp keeps its random offset");
     }
+}
+
+/// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
+/// drawing: a nib that follows the pen samples each subpath many times over, and a nib far larger than
+/// the loops of a path flattens them to a few sharp corners, each with many directions fanned in.
+#[test]
+fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
+    let doc = Document::new(100.0, 100.0);
+    let mut zigzag = BezPath::new();
+    zigzag.move_to((0.0, 0.0));
+    for i in 1..40 {
+        zigzag.line_to((10.0 * f64::from(i), f64::from(i % 2) * 300.0));
+    }
+    zigzag.curve_to((900.0, 0.0), (0.0, 900.0), (900.0, 900.0));
+    let mut many = BezPath::new();
+    for i in 0..30 {
+        many.move_to((0.0, 10.0 * f64::from(i)));
+        many.line_to((400.0, 10.0 * f64::from(i)));
+    }
+    let mut loops = BezPath::new();
+    loops.move_to((0.0, 0.0));
+    for _ in 0..40 {
+        loops.curve_to((1.0, 1.0), (-1.0, 1.0), (0.0, 0.0));
+    }
+    let mut pen = calli(30.0, 40.0, 6.0);
+    let BrushKind::Calligraphic(c) = &mut pen.kind else { panic!("calligraphic") };
+    (c.modes, c.variation) = (Some([Variation::Fixed, Variation::Fixed, Variation::Pressure]), [0.0, 0.0, 3.0]);
+    // A nib that takes its size from a width profile is sampled as often, and at the profile's points.
+    let mut uneven = stroke(1.0);
+    let points = vec![(0.0, 0.2, 0.2), (0.4, 2.0, 1.0), (0.4, 0.5, 0.5), (1.0, 1.0, 1.0)];
+    uneven.set_width_profile(Some(vectorcraft_doc::WidthProfile { points }));
+    for brush in [calli(30.0, 40.0, 6.0), calli(0.0, 100.0, 20.0), pen.clone()] {
+        for (bp, st) in [&zigzag, &many, &loops].into_iter().flat_map(|bp| [(bp, stroke(1.0)), (bp, uneven.clone())]) {
+            let drawn: usize = stroke_pieces(&doc, &brush, bp, &st)
+                .iter()
+                .flat_map(|n| n.path_data().into_iter().flat_map(|p| p.subpaths.iter().map(|s| s.anchors.len())))
+                .sum();
+            assert!(drawn > 100, "{drawn}");
+            assert_eq!(draw_count(&brush, bp, &st, drawn - 1), None, "{drawn}");
+        }
+    }
+    assert_eq!(draw_count(&calli(30.0, 40.0, 6.0), &many, &uneven, 10_000), None);
+    // A curve that turns gently has no corners between its ends: it counts for its points alone.
+    let mut waves = BezPath::new();
+    waves.move_to((0.0, 0.0));
+    for i in 0..40 {
+        let x = 100.0 * f64::from(i);
+        waves.curve_to((x + 30.0, 5.0), (x + 70.0, 5.0), (x + 100.0, 0.0));
+    }
+    let mut points = 0;
+    craft_geom::flatten(waves.iter(), 0.02, |_| points += 1);
+    assert!(draw_count(&calli(0.0, 100.0, 1.0), &waves, &stroke(1.0), 2 * points + 41 * 40).is_some());
+    assert!(draw_count(&calli(30.0, 40.0, 6.0), &many, &stroke(1.0), 10_000).is_some());
+    assert_eq!(draw_count(&pen, &many, &stroke(1.0), 10_000), None);
+    assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_some());
+}
+
+/// [`draw_count`] never counts fewer points than bending an Art brush's art along a path works out,
+/// and works none out itself: a long path takes thousands of steps for each long edge of the art,
+/// however few anchors the art, the path and the drawn pieces have.
+#[test]
+fn an_art_brush_stroke_is_counted_by_the_steps_it_takes() {
+    let doc = Document::new(100.0, 100.0);
+    let oval =
+        Node::path(NodeId(0), shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let long = line(0.0, 0.0, 100_000.0, 0.0);
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((900.0, 0.0), (0.0, 900.0), (900.0, 900.0));
+    let mut corners = BezPath::new();
+    for i in 0..20 {
+        let y = 50.0 * f64::from(i);
+        corners.move_to((0.0, y));
+        corners.line_to((200.0, y));
+        corners.line_to((200.0, y + 300.0));
+        corners.close_path();
+    }
+    let mut uneven = stroke(2.0);
+    let points = (0..=40).map(|i| (f64::from(i) / 40.0, 1.0 + f64::from(i % 3), 2.0)).collect();
+    uneven.set_width_profile(Some(vectorcraft_doc::WidthProfile { points }));
+    let mut overlapping = art_brush(oval.clone(), ArtScale::Stretch);
+    let BrushKind::Art(a) = &mut overlapping.kind else { panic!("art") };
+    a.overlap = true;
+    // Beside a block, 40 subpaths that are the same point, filled and stroked with butt caps, as a path
+    // or as one of a compound path's: they draw nothing.
+    let point = |own: Option<vectorcraft_doc::WidthProfile>, subpaths: usize| {
+        let sub = craft_geom::SubPath::polyline(&[Point::new(3.0, 1.0), Point::new(3.0, 1.0)], false);
+        let path = craft_geom::PathData::new(vec![sub; subpaths]);
+        let black = || Paint::solid(Color::BLACK);
+        let mut n = Node::path(NodeId(0), path, Appearance::basic(black(), black(), 1.0));
+        n.appearance.stroke_mut().unwrap().profile = own;
+        n
+    };
+    let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.3, 3.0, 1.0), (1.0, 0.5, 0.5)] };
+    let beside = |n: Node| art_brush(Node::group(NodeId(0), vec![Arc::new(rect_art(10.0, 4.0)), Arc::new(n)]), ArtScale::Stretch);
+    let mut compound = point(Some(own.clone()), 40);
+    compound.kind = NodeKind::Compound { children: vec![Arc::new(point(None, 40)), Arc::new(point(None, 1))], rule: Default::default() };
+    let brushes = [
+        art_brush(rect_art(10.0, 4.0), ArtScale::Stretch),
+        art_brush(oval, ArtScale::BetweenGuides { start: 0.2, end: 0.7 }),
+        overlapping,
+        beside(point(None, 40)),
+        beside(point(Some(own), 1)),
+        beside(compound),
+    ];
+    for brush in &brushes {
+        for bp in [&long, &curve, &corners] {
+            for st in [&stroke(1.0), &uneven] {
+                warp::DENSE_POINTS.set(0);
+                let count = draw_count(brush, bp, st, usize::MAX).unwrap();
+                assert_eq!(warp::DENSE_POINTS.get(), 0);
+                let pieces = stroke_pieces(&doc, brush, bp, st);
+                let made = warp::DENSE_POINTS.get();
+                assert!(!pieces.is_empty() && made > 100, "{made}");
+                assert!(count >= made, "{count} counted, {made} made");
+                assert_eq!((draw_count(brush, bp, st, count), draw_count(brush, bp, st, count - 1)), (Some(count), None));
+            }
+        }
+    }
+    // Each of the two long edges of the block takes all the steps a chord may.
+    assert!(draw_count(&brushes[0], &long, &stroke(1.0), usize::MAX).is_some_and(|n| n > 8_000));
+    // A stroke in the art that draws is outlined along the path, which isn't counted.
+    let mut lined = rect_art(10.0, 4.0);
+    lined.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    assert_eq!(draw_count(&art_brush(lined, ArtScale::Stretch), &long, &stroke(1.0), usize::MAX), None);
+    let mut dot = point(None, 1);
+    dot.appearance.stroke_mut().unwrap().cap = LineCap::Round;
+    assert_eq!(draw_count(&beside(dot), &long, &stroke(1.0), usize::MAX), None);
 }
 
 /// Room for more pieces than the tests make.

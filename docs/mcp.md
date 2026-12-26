@@ -10001,7 +10001,9 @@ already walks Image Trace. Short agent entry points:
   (counter-clockwise), `modes`,
   `rotation_relative_to_path`, `colorization`, `hue_jitter`, `saturation_jitter` and `brightness_jitter`; art `width`, `width_mode`, `width_max`, `flip_along`, `flip_across`,
   `overlap` and `colorization`; pattern `scale`, `scale_mode`, `scale_max`, `spacing`, `fit`, `flip_along`,
-  `flip_across` and `colorization`.
+  `flip_across` and `colorization`. A path opened from a `.ai` file can also have a scale or guides of its own for its
+  Art brush: the reply's `options` give it as `art_scale` (the form of the brush's `scale`), `params` does not take it,
+  and `reset` clears it.
   For Art, Pattern and Calligraphic brushes, editing width points or applying a profile makes the brush follow that profile.
   Its widths are factors of the brush's own size on each side of the path. A Calligraphic nib keeps its angle and
   roundness, pen-driven ones too, and takes its fixed or random size in place of a pen-driven one.
