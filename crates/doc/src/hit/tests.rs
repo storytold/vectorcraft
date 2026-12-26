@@ -2607,6 +2607,46 @@ fn the_painted_edge_of_adjoining_pieces_is_hit_within_the_whole_tolerance() {
     }
 }
 
+/// Where two pieces overlap, the notch where their edges cross is hit from all of the tolerance away,
+/// also where each piece covers the nearest point of the other's edge: with straight and curved edges,
+/// and among many edges beside each other. A narrow notch is hit where it is wider than a seam.
+#[test]
+fn the_painted_edge_of_overlapping_pieces_is_hit_where_their_edges_cross() {
+    let d = Document::new(300.0, 300.0);
+    let symbols = d.kept_symbol_boxes();
+    let filled = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let turned = |degrees: f64, inset: f64| {
+        let turn = craft_geom::Affine::rotate(degrees.to_radians());
+        let corners = [(-100.0, -100.0), (-inset, -100.0), (-inset, 100.0), (-100.0, 100.0)].map(|(x, y)| turn * Point::new(x, y));
+        Node::path(NodeId(0), craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true)), filled())
+    };
+    let circle = |y: f64| Node::path(NodeId(0), shapes::ellipse(Rect::new(-10.0, y - 10.0, 10.0, y + 10.0)), filled());
+    let hit = |art: &[Node], p: Point| on_painted_edge(art, p, HitOptions { path_only: true, tol: 1.0, ..Default::default() }, &symbols);
+    let rectangles = || vec![turned(10.0, 0.0), turned(-10.0, 0.0)];
+    let mut many = rectangles();
+    many.extend((1..=100).map(|i| turned(10.0, f64::from(i) * 1e-3)));
+    for (what, art, notch) in [("rectangles", rectangles(), 0.0), ("many edges", many, 0.0), ("circles", vec![circle(-6.0), circle(6.0)], 8.0)] {
+        let at = |x: f64| hit(&art, Point::new(x, 0.0));
+        assert!(at(notch - 0.97), "{what}: within the tolerance of the notch");
+        assert!(at(notch + 0.5), "{what}: in the notch");
+        assert!(!at(notch - 1.03), "{what}: farther inside than the tolerance");
+    }
+    let rotated = [turned(66.25, 0.0), turned(-43.75, 0.0)];
+    let along = craft_geom::Vec2::from_angle(11.25_f64.to_radians());
+    assert!(hit(&rotated, Point::ORIGIN - along * 0.97), "within the tolerance of the rotated notch");
+    assert!(!hit(&rotated, Point::ORIGIN - along * 1.03), "farther inside than the tolerance of the rotated notch");
+
+    let mut repeated = vec![circle(-6.0); 101];
+    repeated.push(circle(6.0));
+    assert!(hit(&repeated, Point::new(7.03, 0.0)), "within the tolerance of the notch among duplicate circles");
+
+    // A notch of 40°, which opens at 22.5°.
+    let narrow = [turned(92.5, 0.0), turned(-47.5, 0.0)];
+    let along = craft_geom::Vec2::from_angle(22.5_f64.to_radians());
+    assert!(hit(&narrow, Point::ORIGIN - along * 0.55), "a narrow notch");
+    assert!(!hit(&narrow, Point::ORIGIN - along * 1.03), "farther inside than the tolerance of a narrow notch");
+}
+
 /// Where many pieces lie within the tolerance, the outline of the whole is hit and the edges between
 /// them are not.
 #[test]

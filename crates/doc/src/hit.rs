@@ -4146,9 +4146,10 @@ fn drawn_leaf_hit(n: &Node, art: &[Node], p: Point, opt: HitOptions, symbols: &S
 }
 
 /// Is `p` within the tolerance of the edge of the area that `art`, the drawn art of a mesh, paints as a
-/// whole: on the art, with a point off it the tolerance away, or beside the nearest point of an edge
-/// that lies within the tolerance? The art is made of adjoining pieces, whose shared edges are not an
-/// outline of the mesh.
+/// whole: on the art, with a point off it the tolerance away, or beside the nearest point of an edge, a
+/// corner or a crossing of two edges that lies within the tolerance? The art is made of adjoining pieces,
+/// whose shared edges are not an outline of the mesh. Nor is a gap narrower than a seam, so a narrow
+/// notch between two pieces counts from where it is wider.
 fn on_painted_edge(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
     let on = |p: Point, tol: f64| art.iter().any(|a| hit_any(a, p, HitOptions { path_only: false, tol, ..opt }, symbols).is_some());
     // `steps` points around `q`.
@@ -4198,12 +4199,82 @@ fn on_painted_edge(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxe
         let found = || wide.iter().chain(&cells[cell(q.y, p.y) * side + cell(q.x, p.x)]).copied().find(|i| covers(*i));
         covers(last.get()) || found().inspect(|i| last.set(*i)).is_some()
     };
-    pieces.iter().flat_map(|(bp, ..)| bp.segments()).any(|seg| {
+    let close_radius = 2e-4;
+    let ends_at = |q: Point, steps: u32| {
+        let mut past = around(q, close_radius, steps).zip(around(q, beside, steps));
+        past.any(|(close, far)| !painted(close, 1e-4) && !painted(far, seam))
+    };
+    let mut edges: Vec<(PathSeg, Rect)> = vec![];
+    for seg in pieces.iter().flat_map(|(bp, ..)| bp.segments()) {
         let near = seg.nearest(p, 1e-9);
-        let q = seg.eval(near.t);
-        let mut past = around(q, 2e-4, 16).zip(around(q, beside, 16));
-        near.distance_sq.sqrt() <= opt.tol && past.any(|(close, far)| !painted(close, 1e-4) && !painted(far, seam))
-    })
+        if near.distance_sq.sqrt() > opt.tol {
+            continue;
+        }
+        if ends_at(seg.eval(near.t), 16) {
+            return true;
+        }
+        edges.push((seg, control_box(&seg)));
+    }
+    if edges.is_empty() {
+        return false;
+    }
+    // Where pieces overlap, each can cover the nearest point of the other's edge. The part of an edge that
+    // is outline then starts at a corner or where another edge crosses it, and that can be the point of the
+    // outline nearest to `p`.
+    let within = |q: Point| (q - p).hypot() <= opt.tol;
+    // Many directions find a notch however it is turned. Few, with a small margin, rule out most covered points.
+    let outline_at = |q: Point| within(q) && around(q, close_radius, 16).any(|close| !painted(close, 1e-5)) && ends_at(q, 128);
+    edges.iter().any(|(seg, _)| outline_at(seg.start()))
+        || any_crossing(edges, outline_at)
+        // A narrow notch is no wider than a seam at its corner, but can be the tolerance away from `p`.
+        || around(p, opt.tol, 360).any(|q| !painted(q, seam) && !on(q, seam))
+}
+
+/// How many pairs of edges [`any_crossing`] looks for crossings in.
+const MAX_CROSSED_EDGES: usize = 4096;
+
+/// How many pairs that can't cross [`any_crossing`] passes over in the time it looks at one that can.
+const PASSED_PER_CROSSED: usize = 64;
+
+/// Returns true if `found` accepts a crossing away from both segment ends. The search sorts `edges`
+/// by their boxes and removes adjacent copies of the same segment in either direction. It checks up to
+/// [`MAX_CROSSED_EDGES`] pairs from left to right. It counts [`PASSED_PER_CROSSED`] pairs as one if
+/// they lie apart ([`lie_apart`]), run parallel as lines, or are lines that share an end.
+fn any_crossing(mut edges: Vec<(PathSeg, Rect)>, found: impl Fn(Point) -> bool) -> bool {
+    /// A crossing this near an end of an edge is that end (document units).
+    const AT_END: f64 = 1e-6;
+    // Lines this far from the same direction, as the sine of the angle between them, run side by side.
+    const PARALLEL: f64 = 1e-9;
+    let no_crossing = |a: &Line, b: &Line| {
+        let (along_a, along_b) = (a.p1 - a.p0, b.p1 - b.p0);
+        a.p0 == b.p0 || a.p0 == b.p1 || a.p1 == b.p0 || a.p1 == b.p1 || along_a.cross(along_b).abs() <= PARALLEL * along_a.hypot() * along_b.hypot()
+    };
+    edges.sort_by(|(_, a), (_, b)| {
+        a.x0.total_cmp(&b.x0).then_with(|| a.y0.total_cmp(&b.y0)).then_with(|| a.x1.total_cmp(&b.x1)).then_with(|| a.y1.total_cmp(&b.y1))
+    });
+    edges.dedup_by(|(a, _), (b, _)| *a == *b || *a == b.reverse());
+    let mut left = MAX_CROSSED_EDGES * PASSED_PER_CROSSED;
+    let mut at = vec![];
+    for (i, (a, a_box)) in edges.iter().enumerate() {
+        for (b, b_box) in edges.iter().skip(i + 1).take_while(|(_, b_box)| b_box.x0 <= a_box.x1) {
+            let apart = !boxes_meet(*a_box, *b_box)
+                || matches!((a, b), (PathSeg::Line(a), PathSeg::Line(b)) if no_crossing(a, b))
+                || lie_apart(&a.to_cubic(), &b.to_cubic())
+                || lie_apart(&b.to_cubic(), &a.to_cubic());
+            let Some(rest) = left.checked_sub(if apart { 1 } else { PASSED_PER_CROSSED }) else { return false };
+            left = rest;
+            if apart {
+                continue;
+            }
+            at.clear();
+            boundary_meetings(a, b, &mut at);
+            let away = |q: &Point| [a.start(), a.end(), b.start(), b.end()].iter().all(|e| (*e - *q).hypot() > AT_END);
+            if at.iter().map(|t| a.eval(*t)).filter(away).any(&found) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The filled paths and compound paths in `art`, with their subpaths closed, each with its fill rule
