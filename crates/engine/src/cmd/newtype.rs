@@ -37,7 +37,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Character Settings for New Type",
         [],
         None,
-        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that new type had already when it was chosen, except a `language` that it had from the Hyphenation preferences and a `charAlign` that it had from a Japanese interface; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
+        "{reset?: bool = false (first go back to [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings chosen, less a value that new type had already when it was chosen, except a `language` that it had from the Hyphenation preferences, other than the default English: USA, which a style's language replaces, and a `charAlign` that it had from a Japanese interface; a setting stays when a style later gives the same value, until another value is chosen for it or `reset`; as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
         has_doc,
         set
     )]
@@ -78,7 +78,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     change.localize(&TextObject::point(Point::ZERO, "", style.clone()), ID)?;
     change.apply(&mut style);
     // The language of the preference and the alignment of a Japanese interface follow a style applied
-    // later. Chosen here, the same value is the type's own ([`CharStyle::new_type`]).
+    // later. Chosen here, the same value is the type's own ([`CharStyle::new_type`]). English: USA is
+    // the default language, stored as none, and follows a style whoever set it.
     let from_interface = s.japanese_interface() && !super::create::normal_sets_char_align(s);
     for (key, nobody_set) in [("language", plain.new_type.language.is_some()), ("charAlign", from_interface)] {
         if nobody_set

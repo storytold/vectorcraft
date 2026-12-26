@@ -515,6 +515,25 @@ fn a_language_and_alignment_chosen_for_new_type_are_overrides() {
     assert_eq!(choose(&mut s, chosen), json!({}));
 }
 
+/// English: USA is the default language, so it follows a style like any attribute at its default,
+/// also when it was chosen for new type or set on the type.
+#[test]
+fn english_usa_follows_a_style_whoever_set_it() {
+    let (mut s, _) = german_japanese_session();
+    s.prefs.hyphenation_language = "English: USA".into();
+    let chosen = s.execute("text.newTypeStyle", &json!({"language": "en-US"})).unwrap()["attrs"].clone();
+    assert_eq!(chosen, json!({}));
+    for set in [false, true] {
+        let id = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Three", "attrs": chosen})).unwrap()["id"].as_u64().unwrap();
+        if set {
+            s.execute("text.setFormat", &json!({"ids": [id], "language": "en-US"})).unwrap();
+        }
+        assert_eq!(language_and_align(&s, id).0, None, "set: {set}");
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+        assert_eq!(language_and_align(&s, id).0, body_gives().0, "set: {set}");
+    }
+}
+
 /// A language set on a part of the type, then on all of it, leaves one run: nothing keeps the parts
 /// apart anymore. So does a size set on all of the type. Setting on all of it what it has joins
 /// nothing and is no undo step.
