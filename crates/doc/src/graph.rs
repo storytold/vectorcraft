@@ -2,13 +2,19 @@
 
 use std::collections::HashSet;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+use vectorcraft_color::Color;
+
+use crate::{ColorMode, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer};
 
 /// Most categories (rows) and series (columns) a graph's data grid holds: the grid is built in full for drawing and
 /// for the data window, so a file can't make it allocate without bound.
 pub const MAX_GRAPH_CATEGORIES: usize = 10_000;
 pub const MAX_GRAPH_SERIES: usize = 256;
+
+/// Most bytes of CSV one data set value of a graph variable holds (files and MCP payloads are untrusted).
+pub const MAX_GRAPH_CSV: usize = 256 * 1024;
 
 /// The nine graph types, in the Graph tool group's order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +84,16 @@ impl GraphKind {
         let horizontal = |k| matches!(k, Bar | StackedBar);
         self == graph || (vertical(self) && vertical(graph)) || (horizontal(self) && horizontal(graph))
     }
+
+    /// The weight in points of the white line around the filled marks of a series of this type that keeps no stroke of
+    /// its own: between stacked segments, area bands and pie wedges. 0 for the types whose marks have none.
+    pub fn default_mark_stroke_width(self) -> f64 {
+        match self {
+            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area => 0.25,
+            GraphKind::Pie => 0.5,
+            GraphKind::Column | GraphKind::Bar | GraphKind::Line | GraphKind::Scatter | GraphKind::Radar => 0.0,
+        }
+    }
 }
 
 /// A graph design (Object › Graph › Design…): named art that graphs draw in place of their default marks.
@@ -115,6 +131,15 @@ impl GraphDesign {
             *ch = old.iter().map(|c| std::sync::Arc::new(Self::plain_art(c))).collect();
         }
         n
+    }
+
+    /// The frame design art `art` is drawn around: its backmost object's bounds (the whole art's when the design is a
+    /// single object). `None` for art with no area.
+    pub fn frame(art: &crate::Node) -> Option<Rect> {
+        let usable = |b: &Rect| b.width() > 1e-9 && b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite();
+        let group = matches!(art.kind, crate::NodeKind::Group { .. });
+        let backmost = art.children().filter(|_| group).and_then(|c| c.first()).and_then(|c| c.geometric_bounds()).filter(usable);
+        backmost.or_else(|| art.geometric_bounds().filter(usable))
     }
 }
 
@@ -215,10 +240,15 @@ impl LabelStyles {
         *self == Self::default()
     }
 
-    /// Is the kept legend fill the legend labels' own: set on them ([`Self::legend_fill_set`]), or not black (a file
-    /// saved without the mark)? Otherwise it is the default black, which edits that map the kept paints leave as it is.
+    /// Is the kept legend fill the legend labels' own: set on them ([`Self::legend_fill_set`]), or not the default black
+    /// of either color mode (a file saved without the mark)? Otherwise it is the default black, which edits that map the
+    /// kept paints leave as it is and which the graph draws in the document's color mode. An RGB color with no component
+    /// above 0 is that black too: a reader keeps one so until it knows the color mode.
     pub fn legend_fill_is_own(&self) -> bool {
-        self.legend.as_ref().is_some_and(|st| self.legend_fill_set || st.fill != vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK))
+        use vectorcraft_color::Paint;
+        let black = |c: Color| c == Color::cmyk(0.0, 0.0, 0.0, 1.0) || matches!(c, Color::Rgb { r, g, b } if r <= 0.0 && g <= 0.0 && b <= 0.0);
+        let default = |fill: &Paint| fill.color().is_some_and(|c| black(c) && *fill == Paint::solid(c));
+        self.legend.as_ref().is_some_and(|st| self.legend_fill_set || !default(&st.fill))
     }
 
     /// Mark a kept legend fill that is the labels' own ([`Self::legend_fill_is_own`]) as set on them, before an edit
@@ -374,6 +404,77 @@ impl TickLength {
     }
 }
 
+/// The caps, joins, miter limit and dashes of a series' stroke ([`SeriesPaint::stroke_style`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SeriesStrokeStyle {
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub cap: LineCap,
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub join: LineJoin,
+    #[serde(skip_serializing_if = "is_default_miter_limit")]
+    pub miter_limit: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dash: Option<Dash>,
+}
+
+/// The miter limit of a new stroke.
+const DEFAULT_MITER_LIMIT: f64 = 10.0;
+
+fn is_default_miter_limit(limit: &f64) -> bool {
+    *limit == DEFAULT_MITER_LIMIT
+}
+
+impl Default for SeriesStrokeStyle {
+    fn default() -> Self {
+        SeriesStrokeStyle { cap: LineCap::default(), join: LineJoin::default(), miter_limit: DEFAULT_MITER_LIMIT, dash: None }
+    }
+}
+
+/// Most dash and gap lengths a series keeps. Every mark of the series gets a copy of them, so a file can't make the marks
+/// allocate without bound.
+const MAX_SERIES_DASHES: usize = 64;
+
+/// Whether a series keeps `dash`: at most [`MAX_SERIES_DASHES`] lengths that draw ([`Dash::is_dashed`]) and a finite offset.
+fn keeps_dash(dash: &Dash) -> bool {
+    dash.pattern.len() <= MAX_SERIES_DASHES && dash.offset.is_finite() && dash.is_dashed()
+}
+
+/// `dash` when a series keeps it ([`keeps_dash`]).
+fn series_dash(dash: Option<&Dash>) -> Option<Dash> {
+    dash.filter(|d| keeps_dash(d)).cloned()
+}
+
+impl SeriesStrokeStyle {
+    /// The style of `stroke`, or `None` for the default one. Dashes a series doesn't keep ([`keeps_dash`]) count as none.
+    pub fn of(stroke: &StrokeLayer) -> Option<Self> {
+        let style =
+            SeriesStrokeStyle { cap: stroke.cap, join: stroke.join, miter_limit: stroke.miter_limit, dash: series_dash(stroke.dash.as_ref()) };
+        (style != SeriesStrokeStyle::default()).then_some(style)
+    }
+
+    /// Give `stroke` this style. A miter limit read from a file is held to 1 or more, and one that is not finite is the
+    /// default. Dashes a series doesn't keep ([`keeps_dash`]) are left out.
+    pub fn apply(&self, stroke: &mut StrokeLayer) {
+        (stroke.cap, stroke.join) = (self.cap, self.join);
+        stroke.miter_limit = if self.miter_limit.is_finite() { self.miter_limit.max(1.0) } else { DEFAULT_MITER_LIMIT };
+        stroke.dash = series_dash(self.dash.as_ref());
+    }
+
+    /// Whether a series can draw the line of `stroke` again: it is centered on its path, has no arrowheads, width
+    /// profile, brush or gradient along or across it, and draws no dashes a series doesn't keep ([`keeps_dash`]). The
+    /// stroke's overprint, opacity, blend mode and effects are not looked at.
+    pub fn holds(stroke: &StrokeLayer) -> bool {
+        stroke.align == StrokeAlign::Center
+            && stroke.start_arrow.is_none()
+            && stroke.end_arrow.is_none()
+            && stroke.profile.is_none()
+            && stroke.brush.is_none()
+            && stroke.path_gradient().is_none()
+            && stroke.dash.as_ref().is_none_or(|d| !d.is_dashed() || keeps_dash(d))
+    }
+}
+
 /// The fill and stroke captured from one series' generated marks. An absent paint keeps whatever
 /// the generator draws for that part (greyscale for a series fill, the part's own stroke otherwise).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -386,6 +487,10 @@ pub struct SeriesPaint {
     /// Stroke weight in points, kept with [`Self::stroke`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stroke_width: Option<f64>,
+    /// Caps, joins, miter limit and dashes, kept with [`Self::stroke`]. Absent: butt caps, miter joins, a miter limit of
+    /// 10 and no dashes. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke_style: Option<SeriesStrokeStyle>,
     /// Opacity (0..1) of the topmost fill of each path directly in the series group (graph designs keep their own),
     /// taken from the topmost fill row edited on one of them. Absent: fully opaque.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -400,6 +505,14 @@ pub struct SeriesPaint {
     /// Normal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stroke_blend: Option<vectorcraft_color::BlendMode>,
+    /// The topmost fill of each path directly in the series group overprints, as [`Self::fill_opacity`]. Absent: it knocks
+    /// out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fill_overprint: bool,
+    /// The topmost stroke of each path directly in the series group overprints, as [`Self::fill_opacity`]. Absent: it
+    /// knocks out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stroke_overprint: bool,
     /// Object opacity (0..1) of each path directly in the series group, taken from the object opacity set on one of them.
     /// Absent: fully opaque.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,11 +544,19 @@ pub struct SeriesPaint {
     /// it on its stroke's box (the geometric bounds grown by half the weight).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stroke_unit_box: bool,
+    /// The series is drawn with lines and had an empty stroke as columns, areas or wedges: a change of the graph's type
+    /// back to those gives it the empty stroke again, unless [`Self::stroke`] is set by then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_outline: bool,
+    /// The series is drawn as columns, areas or wedges and its line had the empty stroke in [`Self::stroke`]: a change of
+    /// the graph's type back to one with lines leaves the line empty.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_line: bool,
 }
 
-/// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity and blend mode
-/// of a label's topmost visible fill and stroke row (an absent paint: no row of that kind), the label's object opacity and
-/// blend mode, and where the two rows paint relative to each other and to the characters.
+/// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity, blend mode
+/// and overprint of a label's topmost visible fill and stroke row (an absent paint: no row of that kind), the label's
+/// object opacity and blend mode, and where the two rows paint relative to each other and to the characters.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LabelRows {
@@ -579,16 +700,20 @@ pub struct GraphSpec {
     /// group are measured on these when present; graphs saved without them are measured on [`Self::placed`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed_art: Option<Rect>,
-    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn square to: 0 for a graph square to
+    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn along: 0 for a graph square to
     /// the page, and turned with the art when the graph is rotated ([`Node::transform`](crate::Node::transform)), but not
     /// by a change to its bounding box alone. [`Self::rect`], [`Self::placed`] and [`Self::placed_art`] are measured
-    /// along these axes.
-    #[serde(skip_serializing_if = "no_angle")]
+    /// along these axes ([`Self::axes`]).
+    #[serde(skip_serializing_if = "is_unset")]
     pub angle: f64,
+    /// How far the graph's y axis slants along its x axis, per point down: 0 while the axes are perpendicular. A shear
+    /// of the graph sets it, and so does an uneven scale along other axes than its own.
+    #[serde(skip_serializing_if = "is_unset")]
+    pub shear: f64,
 }
 
-fn no_angle(a: &f64) -> bool {
-    *a == 0.0
+fn is_unset(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn at_most_one(n: &usize) -> bool {
@@ -608,7 +733,61 @@ pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
 /// The weight of the black outline Draw Filled Lines draws around each band, in points.
 pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
 
+/// A [`GraphSpec::shear`] no greater than this is what rounding leaves of perpendicular axes, the rounding of
+/// [`transformed_angle`](crate::orient::transformed_angle) included.
+const EPS_SHEAR: f64 = 2e-8;
+
+/// The weight of the line joining a series' data points when the series keeps no stroke of its own, in points.
+pub const SERIES_LINE_WIDTH: f64 = 1.0;
+
+/// A gray a graph draws with by default: `level` of red, green and blue, or in a CMYK document `ink` of black alone.
+pub fn default_gray(level: f32, ink: f32, mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Rgb => Color::rgb(level, level, level),
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, ink),
+    }
+}
+
+/// The level and ink of each default series color ([`default_gray`]): black, then grays (graphs start in grayscale).
+pub const SERIES_GRAYS: [(f32, f32); 8] = [(0.0, 1.0), (0.55, 0.45), (0.8, 0.2), (0.3, 0.7), (0.68, 0.32), (0.15, 0.85), (0.9, 0.1), (0.42, 0.58)];
+
+/// The color of series `i` when it keeps no paint of its own, in a document of color mode `mode`: [`SERIES_GRAYS`] in
+/// turn.
+pub fn default_series_color(i: usize, mode: ColorMode) -> Color {
+    let (level, ink) = SERIES_GRAYS[i % SERIES_GRAYS.len()];
+    default_gray(level, ink, mode)
+}
+
 impl GraphSpec {
+    /// The frame of the graph's own axes → the page: the slant of its y axis ([`Self::shear`]), then the turn of both
+    /// axes about the page origin ([`Self::angle`]). The identity for a graph square to the page.
+    pub fn axes(&self) -> Affine {
+        let turn = if self.angle == 0.0 { Affine::IDENTITY } else { Affine::rotate(-self.angle.to_radians()) };
+        if self.shear == 0.0 { turn } else { turn * Affine::new([1.0, 0.0, self.shear, 1.0, 0.0, 0.0]) }
+    }
+
+    /// Takes the graph's axes ([`Self::axes`]) to where `a`, a transform of its art, moves them. What is left of `a` in
+    /// the new frame is a move and a scale along each axis. A transform that flattens the graph to a line leaves the
+    /// slant as it is, whichever axis it collapses.
+    pub fn transform_axes(&mut self, a: Affine) {
+        let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+        if (xx, xy, yx, yy) == (1.0, 0.0, 0.0, 1.0) {
+            return;
+        }
+        let [ax, ay, x, y, _, _] = self.axes().as_coeffs();
+        let moved = |x: f64, y: f64| Vec2::new(xx * x + yx * y, xy * x + yy * y);
+        let (along, down) = (moved(ax, ay), moved(x, y));
+        self.angle = crate::orient::transformed_angle(self.angle, a);
+        let (sin, cos) = (-self.angle.to_radians()).sin_cos();
+        let (slide, drop) = (down.x * cos + down.y * sin, down.y * cos - down.x * sin);
+        // An x axis no longer than this has no direction, and [`crate::orient::transformed_angle`] keeps the angle.
+        // A transform with no area flattens the graph also where the rounded angle leaves the y axis a little beside it.
+        if a.determinant() != 0.0 && along.hypot() > 1e-12 && drop.abs() > 1e-9 * down.hypot() {
+            let shear = slide / drop;
+            self.shear = if shear.abs() <= EPS_SHEAR { 0.0 } else { shear };
+        }
+    }
+
     /// The number of series drawn from the rows, bounded by the supported graph size.
     pub fn series_count(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
@@ -732,6 +911,127 @@ impl GraphSpec {
     }
 }
 
+/// One CSV cell: its text, and whether it was in straight quotes (a quoted number is a label, not a value).
+struct CsvCell {
+    text: String,
+    quoted: bool,
+}
+
+impl CsvCell {
+    /// A cell wholly in quotes keeps its inner text (`""` = `"`), others are trimmed.
+    fn read(c: &str) -> Self {
+        let c = c.trim();
+        match c.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+            Some(inner) => Self { text: inner.replace("\"\"", "\""), quoted: true },
+            None => Self { text: c.trim_matches('"').to_string(), quoted: false },
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        if self.quoted { None } else { self.text.parse::<f64>().ok().filter(|v| v.is_finite()) }
+    }
+}
+
+/// Split `s` at each `sep` outside straight quotes (a `""` inside quotes toggles twice, so stays inside).
+fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = vec![];
+    let mut quoted = false;
+    let mut start = 0;
+    for (i, ch) in s.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == sep && !quoted {
+            parts.push(s.get(start..i).unwrap_or_default());
+            start = i + ch.len_utf8();
+        }
+    }
+    parts.push(s.get(start..).unwrap_or_default());
+    parts
+}
+
+/// The series, categories and rows of graph data given as CSV or tab-separated text, as Graph Data and
+/// `graph.setData` read it ([`GraphSpec::to_csv`] writes it): a blank cell is `None`, and without labels there are no
+/// series or no categories.
+pub fn parse_csv(csv: &str) -> (Vec<String>, Vec<String>, Vec<Vec<Option<f64>>>) {
+    let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
+    // Records end at line breaks outside quotes; a record is tab-separated if it has a tab outside quotes.
+    let rows: Vec<Vec<CsvCell>> = split_unquoted(csv, '\n')
+        .into_iter()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            // A lone `""` line is a single blank value (`to_csv` writes it so the row isn't dropped as empty).
+            if l.trim() == "\"\"" {
+                return vec![CsvCell { text: String::new(), quoted: false }];
+            }
+            let tabs = split_unquoted(l, '\t');
+            let parts = if tabs.len() > 1 { tabs } else { split_unquoted(l, ',') };
+            parts.into_iter().map(CsvCell::read).collect()
+        })
+        .collect();
+    let Some(first) = rows.first() else { return (vec![], vec![], vec![]) };
+    // A label is quoted or doesn't read as a number; an empty unquoted cell is a blank value.
+    let label = |c: &CsvCell| c.quoted || (c.number().is_none() && !c.text.is_empty());
+    // A header row has an empty first cell or a label after it, or is a label followed only by empty cells (`Year,,`).
+    // All-empty series names mean no legend.
+    let empty = |c: &CsvCell| c.text.is_empty() && !c.quoted;
+    let header = first.first().is_some_and(empty)
+        || first.iter().skip(1).any(label)
+        || (first.len() > 1 && first.first().is_some_and(label) && first.iter().skip(1).all(empty));
+    let mut series: Vec<String> = if header { first.iter().skip(1).map(|c| c.text.clone()).collect() } else { vec![] };
+    if series.iter().all(String::is_empty) {
+        series.clear();
+    }
+    let data = rows.get(usize::from(header)..).unwrap_or_default();
+    // The first column holds the category labels if any row starts with one; then it does for every row, so a
+    // row with an empty label doesn't shift its values one place left.
+    let labelled = data.iter().any(|r| r.first().is_some_and(label));
+    let mut categories = vec![];
+    let mut values = vec![];
+    for r in data {
+        if labelled {
+            categories.push(r.first().map(|c| c.text.clone()).unwrap_or_default());
+        }
+        values.push(r.iter().skip(labelled as usize).map(CsvCell::number).collect());
+    }
+    (series, categories, values)
+}
+
+/// Take off what a graph doesn't keep of the data it is given: the blank series names at the end, and the rows with
+/// neither a number nor a category.
+pub fn drop_blank_data(series: &mut Vec<String>, categories: &mut Vec<String>, rows: &mut Vec<Vec<Option<f64>>>) {
+    while series.last().is_some_and(String::is_empty) {
+        series.pop();
+    }
+    let keep: Vec<bool> =
+        rows.iter().enumerate().map(|(i, r)| r.iter().any(Option::is_some) || categories.get(i).is_some_and(|l| !l.is_empty())).collect();
+    let mut kept = keep.iter();
+    rows.retain(|_| kept.next().copied().unwrap_or(false));
+    let mut kept = keep.iter();
+    categories.retain(|_| kept.next().copied().unwrap_or(false));
+}
+
+/// The data set value of a graph variable that holds `series`, `categories` and `rows`: their CSV as
+/// [`GraphSpec::to_csv`] writes it, which is also how the value of a captured graph is written. `None` for more than
+/// [`MAX_GRAPH_CATEGORIES`] rows or [`MAX_GRAPH_SERIES`] series (what a graph holds), and for CSV longer than
+/// [`MAX_GRAPH_CSV`] bytes.
+pub fn value_csv(series: Vec<String>, categories: Vec<String>, rows: Vec<Vec<Option<f64>>>) -> Option<String> {
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    // Every row is as long as the longest, with a separator or a line break after each cell.
+    if rows.len() > MAX_GRAPH_CATEGORIES || width.max(series.len()) > MAX_GRAPH_SERIES || rows.len() * width > MAX_GRAPH_CSV {
+        return None;
+    }
+    // A number of a few characters can be hundreds of digits long.
+    let mut room = MAX_GRAPH_CSV;
+    for v in rows.iter().flatten().flatten() {
+        room = room.checked_sub(v.to_string().len())?;
+    }
+    let mut graph = GraphSpec { series, categories, ..GraphSpec::default() };
+    graph.set_cells(rows);
+    let csv = graph.to_csv();
+    (csv.len() <= MAX_GRAPH_CSV).then_some(csv)
+}
+
 impl Default for GraphSpec {
     fn default() -> Self {
         Self {
@@ -784,6 +1084,64 @@ impl Default for GraphSpec {
             placed: None,
             placed_art: None,
             angle: 0.0,
+            shear: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear(a: Affine) -> [f64; 4] {
+        let [xx, xy, yx, yy, _, _] = a.as_coeffs();
+        [xx, xy, yx, yy]
+    }
+
+    /// After a transform of a graph, all that is left of it in the frame of the graph's new axes is a scale along each
+    /// of them, whatever turn and slant the graph had before.
+    #[test]
+    fn a_graphs_axes_take_the_turn_and_slant_of_a_transform() {
+        let uneven = Affine::scale_non_uniform(1.5, 1.0);
+        let down = Affine::new([1.0, 0.4, 0.0, 1.0, 0.0, 0.0]);
+        let mirror = Affine::scale_non_uniform(-1.0, 1.0);
+        let mut g = GraphSpec::default();
+        for (step, a) in
+            [("a turn", Affine::rotate(-0.5)), ("an uneven scale", uneven), ("a shear", down), ("a mirror", mirror), ("a turn", Affine::rotate(2.0))]
+        {
+            let before = g.axes();
+            g.transform_axes(a);
+            let [_, across, along, _] = linear(g.axes().inverse() * a * before);
+            assert!(across.abs() < 1e-7 && along.abs() < 1e-7, "{step} leaves {across} and {along} off the axes {g:?}");
+        }
+        assert!(g.shear.abs() > 0.1, "{g:?}");
+    }
+
+    /// Turns, moves and scales along the graph's own axes leave them perpendicular with no rounding kept, a shear and
+    /// its inverse leave no slant, and a transform that flattens the graph keeps the slant it has.
+    #[test]
+    fn a_graphs_axes_slant_only_under_a_shear() {
+        let turn = Affine::rotate(-0.3);
+        let slant = Affine::new([1.0, 0.0, -0.7, 1.0, 5.0, 5.0]);
+        let mut g = GraphSpec::default();
+        for a in [turn, Affine::translate((40.0, 7.0)), Affine::scale(3.0), turn * Affine::scale_non_uniform(2.0, 0.3) * turn.inverse()] {
+            g.transform_axes(a);
+            assert_eq!(g.shear, 0.0, "{a:?}");
+        }
+        g.transform_axes(slant);
+        let slanted = g.shear;
+        assert!(slanted.abs() > 0.1, "{g:?}");
+        g.transform_axes(Affine::scale(0.0));
+        assert_eq!(g.shear, slanted, "flattened to a point");
+        // The x axis collapses to a point while the y axis stays as long and points another way.
+        let mut square = GraphSpec::default();
+        square.transform_axes(Affine::new([0.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
+        assert_eq!((square.angle, square.shear), (0.0, 0.0), "flattened to a line across the axes");
+        // Both axes land on one line, which is too close to the x axis for the angle to turn to it.
+        square.transform_axes(Affine::new([1.0, 1e-8, 1.0, 1e-8, 0.0, 0.0]));
+        assert_eq!(square.shear, 0.0, "flattened to a line along the x axis");
+        g.transform_axes(slant.inverse());
+        assert_eq!(g.shear, 0.0);
+        assert!((g.angle - 0.3_f64.to_degrees()).abs() < 1e-6, "{g:?}");
     }
 }

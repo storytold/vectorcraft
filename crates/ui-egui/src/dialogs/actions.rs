@@ -369,6 +369,17 @@ fn ask_batch_paths(app: &mut VectorcraftApp) {
     }
 }
 
+/// Takes the answer of a stop's message box: Continue plays the action on → whether Continue was the answer. The status
+/// bar shows the error of a step that fails.
+pub(crate) fn take_stop_answer(app: &mut VectorcraftApp) -> bool {
+    let Some(dialogs) = app.dialogs() else { return false };
+    let proceed = dialogs.with(|host| matches!(host.take::<StopMessage>(), Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed));
+    if proceed && let Err(message) = app.run(CONTINUE_PLAYBACK, json!({})) {
+        app.status(message);
+    }
+    proceed
+}
+
 /// Runs once a frame after the shell pass: gives the open dialogs the app data they show, answers
 /// every OK the dialogs of the Actions panel filed, and takes the answer of a stop's message box.
 /// A pass answers only the OK filed in its own pass, so a second pass of the frame finds none.
@@ -382,16 +393,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     answered |= settle::<SelectObjectDialog>(app);
     answered |= settle::<super::action_playback::PlaybackDialog>(app);
     answered |= settle::<BatchDialog>(app);
-    if let Some(dialogs) = app.dialogs() {
-        let proceed =
-            dialogs.with(|host| matches!(host.take::<StopMessage>(), Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed));
-        if proceed {
-            if let Err(message) = app.run(CONTINUE_PLAYBACK, json!({})) {
-                app.status(message);
-            }
-            answered = true;
-        }
-    }
+    answered |= take_stop_answer(app);
     edits::take_answers(app);
     if answered {
         // The dialog that was answered closes (or shows its reason) in the next pass.

@@ -8,9 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
-pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
-
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -18,6 +15,10 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// The warning for an image left out because its colors can't be converted as the Output
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
+
+/// The warning for an image that a print job in sRGB ([`Exporter::plain_rgb`]) can't convert, and
+/// prints as it is.
+pub(super) const OWN_COLORS: &str = "an image couldn't be converted to sRGB: it prints in its own colors";
 
 /// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
 /// would hold more than the memory budget of one image allows
@@ -55,8 +56,11 @@ impl<'a> Exporter<'a> {
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
+            tile_placement: craft_geom::Affine::IDENTITY,
+            around_stretch: 1.0,
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
@@ -77,6 +81,9 @@ impl<'a> Exporter<'a> {
             repeats_left: None,
             out: Arc::default(),
             convert: true,
+            plain_rgb: false,
+            rich_black: false,
+            ink_colors: false,
             rgb_in_cmyk: RgbInCmyk::default(),
             outline_text: set.advanced.outline_text,
             fonts: HashMap::new(),
@@ -84,6 +91,7 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            shown: None,
             page_unit: 1.0,
             page_height: 0.0,
             symbol_nodes: 0,
@@ -93,6 +101,10 @@ impl<'a> Exporter<'a> {
             mask_objects: 0,
             mask_art_left_out: false,
             overprint: false,
+            tiles_overprint: false,
+            tiles_knock_out: false,
+            tile_inks: HashMap::new(),
+            blending_stand_ins: HashMap::new(),
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
@@ -101,6 +113,9 @@ impl<'a> Exporter<'a> {
             tags: vec![],
             inline_depth: 0,
             pattern_depth: 0,
+            tile_work: Default::default(),
+            mask_tile_work: Default::default(),
+            nested_mask_tiles: 0,
             left_out: HashSet::new(),
         }
     }
@@ -151,7 +166,11 @@ pub(super) fn in_range(values: &[f64]) -> bool {
 /// Can art spanning `b`, in the space `space` maps into the one `s` draws in, be written: `b`, the
 /// transform of `s` followed by `space`, and `b` through that transform all within [`MAX_COORD`]?
 pub(super) fn writable(s: &Surface, space: Affine, b: Rect) -> bool {
-    let t = ctm(s) * space;
+    writable_through(ctm(s) * space, b)
+}
+
+/// [`writable`] for art drawn under the transform `t`.
+pub(super) fn writable_through(t: Affine, b: Rect) -> bool {
     let to = t.transform_rect_bbox(b);
     in_range(&t.as_coeffs()) && in_range(&[b.x0, b.y0, b.x1, b.y1, to.x0, to.y0, to.x1, to.y1])
 }

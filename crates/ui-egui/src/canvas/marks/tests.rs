@@ -30,7 +30,7 @@ fn settled(app: &mut VectorcraftApp, view: &CanvasView, ids: &[NodeId]) -> Vec<A
     (0..100)
         .find_map(|_| {
             marks_of(app, view);
-            let (inputs, before) = (app.canvas.hidden_chars.inputs.clone(), kept_hidden(app, ids));
+            let (inputs, before) = (app.canvas.hidden_chars.inputs, kept_hidden(app, ids));
             marks_of(app, view);
             let after = kept_hidden(app, ids);
             (app.canvas.hidden_chars.inputs == inputs && before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b))).then_some(after)
@@ -52,7 +52,7 @@ fn hidden_characters_lay_out_only_type_that_changed() {
             let ids = [text(&mut app, 20, 40, "a b\nc d"), text(&mut app, 20, 160, "e f")];
             app.ui.view.hidden_chars = true;
             let before = settled(&mut app, &view(), &ids);
-            let inputs = app.canvas.hidden_chars.inputs.clone();
+            let inputs = app.canvas.hidden_chars.inputs;
             app.session.execute("text.setText", &json!({"id": ids[1].0, "text": "e f g"})).unwrap();
             marks_of(&mut app, &view());
             let edited = app.canvas.hidden_chars.inputs == inputs;
@@ -65,9 +65,35 @@ fn hidden_characters_lay_out_only_type_that_changed() {
     assert!(Arc::ptr_eq(&before[0], &after[0]), "the object not edited is not laid out again");
     assert!(!Arc::ptr_eq(&before[1], &after[1]), "the edited object is");
     assert!(zoom.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)), "a zoom lays out no type");
-    app.canvas.hidden_chars.inputs = (u64::MAX, String::new());
+    app.canvas.hidden_chars.inputs ^= 1;
     marks_of(&mut app, &view());
     assert!(kept_hidden(&app, &ids).iter().zip(&after).all(|(a, b)| !Arc::ptr_eq(a, b)), "other fonts lay all type out again");
+}
+
+/// A change of the Language packs lays the hidden characters of every type object out again. Other
+/// tests change the fonts and the hyphenation exceptions, which do the same, so the change is tried
+/// again until both stay the same around it.
+#[test]
+fn hidden_characters_are_laid_out_again_when_the_language_packs_change() {
+    use vectorcraft_text::{FontDb, hyphen::change_language_packs, hyphenation_exceptions, layout_inputs};
+    let others = || (FontDb::global().generation(), hyphenation_exceptions());
+    let mut app = app();
+    let ids = [text(&mut app, 20, 40, "a b"), text(&mut app, 20, 160, "e f")];
+    app.ui.view.hidden_chars = true;
+    let (before, after) = (0..100)
+        .find_map(|_| {
+            let was = others();
+            let before = settled(&mut app, &view(), &ids);
+            let settled_now = app.canvas.hidden_chars.inputs == layout_inputs();
+            change_language_packs(|| ());
+            marks_of(&mut app, &view());
+            let after = kept_hidden(&app, &ids);
+            (settled_now && others() == was).then_some((before, after))
+        })
+        .expect("the fonts settle");
+    for (i, (before, after)) in before.iter().zip(&after).enumerate() {
+        assert!(!Arc::ptr_eq(before, after), "object {i} is laid out again");
+    }
 }
 
 /// Type partly or wholly in a turned view is placed; type wholly outside it is neither placed nor kept.
@@ -120,6 +146,144 @@ fn hidden_characters_off_and_a_closed_document_release_the_text_nodes() {
     marks_of(&mut app, &view());
     assert!(app.canvas.hidden_chars.marks.is_empty(), "no node of the closed document is kept");
     assert!(app.canvas.text_nodes.list.is_none(), "no list of the closed document's text objects is kept");
+}
+
+/// A window shows the marks of its own document while another document is current: the hidden characters of its type and
+/// its print tiles. The document that is not current keeps memos of its own, which go when it closes. Draw Inside's arms
+/// belong to the edit in the current document.
+#[test]
+fn a_window_shows_the_marks_of_its_own_document() {
+    let mut app = app();
+    text(&mut app, 20, 60, "one two");
+    app.session.active_mut().unwrap().print_tiling = true;
+    let first = crate::doc_windows::current(&app).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = NodeId(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 90, "height": 60})).unwrap()["id"].as_u64().unwrap());
+    let second = crate::doc_windows::current(&app).unwrap();
+    assert_ne!(first.0, second.0);
+    app.run("window.arrange.floatInWindow", json!({"index": first.0})).unwrap();
+    app.run("document.activate", json!({"index": second.0})).unwrap();
+    app.ui.view.hidden_chars = true;
+    app.session.draw_mode = vectorcraft_engine::DrawMode::Inside;
+    app.session.draw_inside = Some(id);
+    let shown = |app: &mut VectorcraftApp, win: Win| {
+        let mut marks = Marks::default();
+        with_memos_of(app, win, |app| marks = marks_in(app, &view(), win));
+        (!marks.hidden.is_empty(), !marks.tiles.is_empty(), !marks.arms.is_empty())
+    };
+    assert_eq!(shown(&mut app, first), (true, true, false), "the first document's window");
+    assert_eq!(shown(&mut app, second), (false, false, true), "the current document's window");
+    let kept = |app: &VectorcraftApp| app.canvas.pane_memos.values().next().unwrap().print_tiling.as_ref().unwrap().1.clone();
+    let tiles = kept(&app);
+    shown(&mut app, first);
+    assert!(Arc::ptr_eq(&tiles, &kept(&app)), "the first document's print tiles are kept from pass to pass");
+    assert!(app.canvas.print_tiling.is_none(), "the current document has no print tiles");
+    app.session.execute("file.close", &json!({"index": first.0})).unwrap();
+    let left = crate::doc_windows::current(&app).unwrap();
+    shown(&mut app, left);
+    assert!(app.canvas.pane_memos.is_empty(), "the closed document's memos are dropped");
+}
+
+/// The memos of a pane go when its document becomes the current one or has no window left to show it.
+#[test]
+fn a_document_without_a_pane_keeps_no_pane_memos() {
+    let mut app = app();
+    let first = crate::doc_windows::current(&app).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = crate::doc_windows::current(&app).unwrap();
+    let draw = |app: &mut VectorcraftApp, win: Win| with_memos_of(app, win, |app| _ = marks_in(app, &view(), win));
+    let uids = |app: &VectorcraftApp| app.canvas.pane_memos.keys().copied().collect::<Vec<_>>();
+    let uid = |app: &VectorcraftApp, win: Win| app.session.documents()[win.0].uid;
+    app.run("window.arrange.floatInWindow", json!({"index": first.0})).unwrap();
+    app.run("document.activate", json!({"index": second.0})).unwrap();
+    draw(&mut app, first);
+    draw(&mut app, second);
+    assert_eq!(uids(&app), [uid(&app, first)], "the floating window shows a pane");
+    app.run("document.activate", json!({"index": first.0})).unwrap();
+    draw(&mut app, second);
+    draw(&mut app, first);
+    assert_eq!(uids(&app), [uid(&app, second)], "the main window shows a pane behind the floating current document");
+    app.run("window.arrange.consolidateAllWindows", json!({})).unwrap();
+    draw(&mut app, first);
+    assert!(uids(&app).is_empty(), "the second document is only under its tab");
+}
+
+/// Two windows of one document that show different type each keep the hidden characters and the spelling lines of their
+/// own type from pass to pass, while another document is current and while one of the two windows is.
+#[test]
+fn windows_of_one_document_keep_the_marks_of_the_type_each_shows() {
+    type Laid = (NodeId, Arc<Vec<PlacedMark>>, Underlines);
+    let mut app = app();
+    let ids = [text(&mut app, 20, 60, "qzxv one"), text(&mut app, 3000, 60, "qzxv two")];
+    app.run("window.newWindow", json!({})).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("window.arrange.floatAllInWindows", json!({})).unwrap();
+    app.ui.view.hidden_chars = true;
+    app.ui.view.auto_spell_check = true;
+    let mut far = view();
+    far.center.x += 2980.0;
+    let shown = [((0, 1), view()), ((0, 2), far)];
+    let uid = app.session.documents()[0].uid;
+    // The marks window `win` keeps, with the inputs they were laid out with: other tests change the fonts.
+    let kept = |app: &VectorcraftApp, win: Win| -> (Vec<Laid>, _) {
+        let (hidden, spelling) = if crate::doc_windows::current(app) == Some(win) {
+            (&app.canvas.hidden_chars, &app.canvas.spelling)
+        } else {
+            let memos = &app.canvas.window_memos[&(uid, win.1)];
+            (&memos.hidden_chars, &memos.spelling)
+        };
+        let laid = hidden.marks.iter().map(|(id, (_, marks))| (*id, marks.clone(), spelling.lines[id].1.clone())).collect();
+        (laid, (hidden.inputs, spelling.inputs.clone()))
+    };
+    let pass = |app: &mut VectorcraftApp| {
+        for (win, view) in &shown {
+            with_memos_of(app, *win, |app| _ = marks_in(app, view, *win));
+        }
+        shown.map(|(win, _)| kept(app, win))
+    };
+    for current in [1, 0] {
+        app.run("document.activate", json!({"index": current})).unwrap();
+        let (before, after) = (0..100)
+            .find_map(|_| {
+                let (before, after) = (pass(&mut app), pass(&mut app));
+                before.iter().zip(&after).all(|(a, b)| a.1 == b.1).then_some((before, after))
+            })
+            .expect("the fonts settle");
+        for (window, (before, after)) in before.iter().zip(&after).enumerate() {
+            let [(was, hidden, lines)] = &before.0[..] else { panic!("window {window} keeps the marks of one text object") };
+            let [(now, hidden_now, lines_now)] = &after.0[..] else { panic!("window {window} keeps the marks of one text object") };
+            assert_eq!([*was, *now], [ids[window]; 2], "document {current} current: the text object of window {window}");
+            assert!(Arc::ptr_eq(hidden, hidden_now), "document {current} current: window {window} keeps its hidden characters");
+            assert!(Arc::ptr_eq(lines, lines_now), "document {current} current: window {window} keeps its spelling lines");
+        }
+    }
+}
+
+/// The type in a pane is laid out with its own document's composite fonts, not with the ones of the same name in the
+/// current document.
+#[test]
+fn a_pane_places_its_marks_with_its_own_composite_fonts() {
+    const FAMILY: &str = "Canvas Marks Pane Composite Font";
+    let font = |size| json!({"name": FAMILY, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": size}}});
+    let db = vectorcraft_text::FontDb::global();
+    let fonts = |app: &VectorcraftApp| app.session.active().unwrap().doc.composite_fonts.clone();
+    let mut app = app();
+    app.ui.view.auto_spell_check = true;
+    app.run("type.compositeFonts.set", json!({"fonts": [font(50)]})).unwrap();
+    app.run("text.create", json!({"x": 20, "y": 90, "text": "qzxv", "font": FAMILY, "size": 40})).unwrap();
+    let own = fonts(&app);
+    let first = crate::doc_windows::current(&app).unwrap();
+    let current = {
+        let _lent = db.lend_document_composite_fonts(&own);
+        marks_of(&mut app, &view()).spelling
+    };
+    assert!(!current.is_empty(), "the unknown word is underlined");
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("type.compositeFonts.set", json!({"fonts": [font(150)]})).unwrap();
+    let _lent = db.lend_document_composite_fonts(&fonts(&app));
+    let mut pane = vec![];
+    with_memos_of(&mut app, first, |app| pane = marks_in(app, &view(), first).spelling);
+    assert_eq!(pane, current, "the pane's underline is as long as the word in its document's font");
 }
 
 /// Closing the last document drops the memos' text nodes on the canvas's next frame, whether it
@@ -581,6 +745,81 @@ fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
     std::fs::write(&path, ppd(900)).unwrap();
     assert_eq!(marks_of(&mut app, &view()).tile_boxes, changed);
     std::fs::remove_file(path).unwrap();
+}
+
+/// With Clip to Artboard off, the auto slices on the canvas hold the brush art, as `slice.list` gives
+/// them. The brush art is not measured again for a selection change or during an interaction: the
+/// layout then uses a reach planted in the memo. An edit outside an interaction measures it again.
+#[test]
+fn auto_slices_hold_brush_art_measured_once_for_each_document() {
+    let mut app = app();
+    let mut run = |id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50}));
+    run("brush.apply", json!({"name": "Charcoal"}));
+    run("object.slice.create", json!({"x": 110, "y": 110, "width": 10, "height": 10}));
+    run("object.slice.clipToArtboard", json!({"on": false}));
+    let list = run("slice.list", json!({}))["slices"].as_array().unwrap().clone();
+    let shown = |app: &mut VectorcraftApp| {
+        marks_of(app, &view());
+        app.canvas.slices.as_ref().unwrap().1.clone()
+    };
+    let plain = app.session.active().unwrap().doc.slice_layout();
+    let kept = shown(&mut app);
+    assert_ne!(*kept, plain, "the brush art reaches past the stroke");
+    let listed: Vec<_> = list.iter().map(|v| ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap())).collect();
+    let on_canvas: Vec<_> = kept.iter().map(|a| [a.rect.x0, a.rect.y0, a.rect.width(), a.rect.height()]).collect();
+    assert_eq!(on_canvas, listed);
+
+    // Changes the document as a step of a drag does, without moving the art.
+    let step = |app: &mut VectorcraftApp| {
+        let st = app.session.active_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title.push('x');
+        st.revision += 1;
+    };
+    let right = |layout: &[vectorcraft_doc::SliceArea]| layout.iter().map(|a| a.rect.x1).fold(f64::MIN, f64::max);
+    app.session.begin_interaction("Move").unwrap();
+    step(&mut app);
+    assert_eq!(*shown(&mut app), *kept, "the layout stays when an interaction starts");
+    app.canvas.slice_reach.as_mut().unwrap().reach = Some(Rect::new(0.0, 0.0, 999.0, 200.0));
+    step(&mut app);
+    assert_eq!(right(&shown(&mut app)), 999.0, "a step of an interaction does not measure");
+    app.session.commit_interaction().unwrap();
+    step(&mut app);
+    assert_eq!(right(&shown(&mut app)), right(&kept), "an edit measures again");
+}
+
+/// The reach of the slices is kept for one document and one set of inputs, and an interaction in
+/// another document does not use it.
+#[test]
+fn the_reach_of_the_slices_is_kept_for_its_document_and_inputs() {
+    let app = app();
+    let doc = app.session.active().unwrap().doc.clone();
+    let planted = Rect::new(0.0, 0.0, 999.0, 200.0);
+    let inputs = [1, 2, 3, 4];
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: Arc::downgrade(&doc), inputs, art: None, reach: Some(planted) });
+    assert_eq!(slice_reach(&mut kept, 7, &doc, inputs, false), Some(planted), "the same document and inputs");
+    assert_eq!(slice_reach(&mut kept, 8, &doc, inputs, true), None, "an interaction in another document uses none of it");
+    assert_eq!(kept.as_ref().unwrap().reach, Some(planted));
+    assert_eq!(slice_reach(&mut kept, 7, &doc, [1, 2, 3, 5], false), None, "a file read since: an empty document reaches nowhere");
+    let kept = kept.unwrap();
+    assert_eq!((kept.reach, kept.inputs), (None, [1, 2, 3, 5]));
+}
+
+/// During an interaction the auto slices follow the art, as far past it as the brush art reached
+/// before: art dragged inward leaves no slice where it was.
+#[test]
+fn the_reach_of_the_slices_follows_a_drag() {
+    let mut app = app();
+    app.session.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let art = before.art_bounds().unwrap();
+    let inputs = [0; 4];
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: Arc::downgrade(&before), inputs, art: Some(art), reach: Some(art.inflate(10.0, 10.0)) });
+    app.session.execute("object.move", &json!({"dx": -300, "dy": 0})).unwrap();
+    let after = app.session.active().unwrap().doc.clone();
+    let reach = slice_reach(&mut kept, 7, &after, inputs, true).unwrap();
+    let wanted = art.inflate(10.0, 10.0) - craft_geom::Vec2::new(300.0, 0.0);
+    assert!((reach.x0 - wanted.x0).abs() < 1e-6 && (reach.x1 - wanted.x1).abs() < 1e-6, "{reach:?}, not {wanted:?}");
 }
 
 /// Targeting a sliced layer shows the layer's slice as selected, not the slice of an object in it.

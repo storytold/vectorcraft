@@ -18,8 +18,9 @@
 //! A gray within about 1e-14 % of white reads as 100, since one number cannot hold it; assigning it
 //! to a fill or stroke whose gray also reads as 100 leaves that paint as it is, and assigning it to
 //! any other paint gives white. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>)
-//! can be assigned to a path's `fillColor` and `strokeColor`, not to a swatch's `color`.
-//! `GradientColor` and `PatternColor` can be read from an object but not assigned yet.
+//! and a `GradientColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/>) can be
+//! assigned to a path's `fillColor` and `strokeColor` and to a swatch's `color`. A `PatternColor` can
+//! be read from an object but not assigned yet.
 
 use std::rc::Rc;
 
@@ -30,7 +31,8 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 use super::{Link, current, num, text};
 
 /// The classes whose objects [`assigned`] refuses as not available yet. A path's `fillColor` and
-/// `strokeColor` take a `SpotColor` before [`assigned`] runs; a swatch's or spot's `color` does not.
+/// `strokeColor` and a swatch's `color` take a `SpotColor` and a `GradientColor` before [`assigned`]
+/// runs; a spot's `color`, a text color and the default colors of a document do not.
 const LATER: &[&str] = &["GradientColor", "SpotColor", "PatternColor"];
 
 /// The components of each color class, with the value `new` gives them.
@@ -67,7 +69,7 @@ fn shown_as(exact: f64, v: f32, back: impl Fn(f64) -> f32) -> f64 {
 }
 
 /// A component stored as `v`, from 0 to 1, that the script sees times `scale`.
-fn shown(v: f32, scale: f64) -> f64 {
+pub(super) fn shown(v: f32, scale: f64) -> f64 {
     shown_as(f64::from(v) * scale, v, |r| unit(r, scale))
 }
 
@@ -85,13 +87,14 @@ pub(in crate::script) fn of_color(c: &Color) -> Data {
 }
 
 /// What reading `fillColor` or `strokeColor` gives for `paint`: a new color object, a `SpotColor`
-/// with its `tint` for a color linked to a global or spot swatch.
+/// with its `tint` for a color linked to a global or spot swatch, and a `GradientColor` whose
+/// `gradient` is null for a gradient.
 pub(super) fn of_paint(paint: &Paint) -> Data {
     match paint {
         Paint::None => color_object("NoColor", &[]),
         Paint::Solid { swatch: Some(_), tint, .. } => color_object("SpotColor", &[("tint", shown(*tint, 100.0))]),
         Paint::Solid { color, .. } => of_color(color),
-        Paint::Gradient(_) => color_object("GradientColor", &[]),
+        Paint::Gradient(_) => Data::Object(vec![("typename".into(), text("GradientColor")), ("gradient".into(), Data::Null)]),
         Paint::Pattern { .. } => color_object("PatternColor", &[]),
     }
 }
@@ -124,16 +127,28 @@ fn component(o: &[(String, Data)], class: &str, key: &str, min: f64, max: f64) -
     }
 }
 
+/// The properties of `d` when it is a color object of `class`.
+fn color_of<'a>(d: &'a Data, class: &str) -> Option<&'a [(String, Data)]> {
+    let Data::Object(o) = d else { return None };
+    matches!(property(o, "typename"), Data::String(s) if s == class).then_some(o)
+}
+
+/// The property `key` of the object `o`, `undefined` when it has none.
+fn property<'a>(o: &'a [(String, Data)], key: &str) -> &'a Data {
+    o.iter().find(|(k, _)| k == key).map_or(&Data::Undefined, |(_, v)| v)
+}
+
 /// The `spot` and the `tint` (0 to 100, 0 when left out) of `d` when it is a `SpotColor`, else
 /// `None`.
 pub(super) fn spot_parts(d: &Data) -> std::result::Result<Option<(&Data, f64)>, HostError> {
-    let Data::Object(o) = d else { return Ok(None) };
-    if !matches!(o.iter().find(|(k, _)| k == "typename").map(|(_, v)| v), Some(Data::String(s)) if s == "SpotColor") {
-        return Ok(None);
-    }
+    let Some(o) = color_of(d, "SpotColor") else { return Ok(None) };
     let tint = component(o, "SpotColor", "tint", 0.0, 100.0)?;
-    let spot = o.iter().find(|(k, _)| k == "spot").map_or(&Data::Undefined, |(_, v)| v);
-    Ok(Some((spot, tint)))
+    Ok(Some((property(o, "spot"), tint)))
+}
+
+/// The `gradient` of `d` when it is a `GradientColor`, else `None`.
+pub(super) fn gradient_part(d: &Data) -> Option<&Data> {
+    color_of(d, "GradientColor").map(|o| property(o, "gradient"))
 }
 
 #[allow(clippy::cast_possible_truncation)]

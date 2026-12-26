@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             ["Window", "Stroke"],
             None,
-            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, profileStart?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, profileStart with stroke.widthProfile.setStart, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing: a selected or given group's, layer's or blend's own (a layer targeted in the Layers panel stands for its art) when it has one and `target` is not \"contents\", else that of each object in it (a blend's key objects, and its steps follow); for an object in a compound path or compound shape, the outermost compound's), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
+            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, profileStart?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, profileStart with stroke.widthProfile.setStart, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing: a selected or given group's, layer's or blend's own (a layer targeted in the Layers panel stands for its art) when it has one and `target` is not \"contents\", else that of each object in it (a blend's key objects, and its steps follow); for an object in a compound path or compound shape, the outermost compound's), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores the weight, caps, joins, miter limit and dashes it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
             has_doc,
             stroke_set
         ),
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Weight Up",
             [],
             Some("Cmd+Alt+."),
-            "{ids?|id?, defaultsOnly?: bool (as stroke.set)} raise each selected stroke's weight by one step of Units › Stroke (a quarter unit below one unit, then whole units; up to 1000 pt), each from its own weight: the selected objects' active or top stroke (a group's, layer's or blend's own when it has one, as stroke.set), type's stroked characters; objects without a stroke, and a Live Paint group's faces, are left alone. With nothing selected (and no ids), the weight of the next object drawn, and so while the Live Paint Bucket is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given. On a path directly in a graph series, the graph also stores the new weight of the topmost visible stroke, and on a graph label the new weight of its characters' stroke or its stroke row for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {objects}",
+            "{ids?|id?, defaultsOnly?: bool (as stroke.set), orNewArt?: bool (leave strokes without paint alone, and when no stroke with paint is a target, step the weight of the next object drawn)} raise each selected stroke's weight by one step of Units › Stroke (a quarter unit below one unit, then whole units; up to 1000 pt), each from its own weight: the selected objects' active or top stroke (a group's, layer's or blend's own when it has one, as stroke.set), type's stroked characters; objects without a stroke, and a Live Paint group's faces, are left alone. When the stepped strokes end up with one weight, the next object drawn takes it too. With nothing selected (and no ids), the weight of the next object drawn, and so while the Live Paint Bucket is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given. On a path directly in a graph series, the graph also stores the new weight of the topmost visible stroke, and on a graph label the new weight of its characters' stroke or its stroke row for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {objects}",
             has_doc,
             |s, p| stroke_step(s, p, true)
         ),
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Weight Down",
             [],
             Some("Cmd+Alt+,"),
-            "{ids?|id?, defaultsOnly?: bool (as stroke.set)} lower each selected stroke's weight by one step, as stroke.weightUp raises it, down to a quarter unit (a thinner weight is kept) → {objects}",
+            "{ids?|id?, defaultsOnly?: bool (as stroke.set), orNewArt?: bool (as stroke.weightUp)} lower each selected stroke's weight by one step, as stroke.weightUp raises it, down to a quarter unit (a thinner weight is kept) → {objects}",
             has_doc,
             |s, p| stroke_step(s, p, false)
         ),
@@ -440,7 +440,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
         if let Some(w) = change.weight {
-            s.paint.stroke_width = w;
+            s.choose_new_art_weight(w);
         }
         return Ok(json!({"objects": rows.len()}));
     }
@@ -475,7 +475,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = change.weight
         && !only_design_art
     {
-        s.paint.stroke_width = w;
+        s.choose_new_art_weight(w);
     }
     if new_art {
         s.edit_new_art_stroke(set);
@@ -503,10 +503,73 @@ pub(crate) fn step_weight(w: f64, unit: Unit, up: bool) -> f64 {
     if up { r.max(w) } else { r.min(w) }
 }
 
+/// The weight the painted strokes of one `stroke.weightUp` or `stroke.weightDown` have after the step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SteppedWeight {
+    /// No painted stroke was stepped.
+    #[default]
+    None,
+    /// Every one has this weight, in points.
+    Same(f64),
+    /// They differ.
+    Mixed,
+}
+
+impl SteppedWeight {
+    /// Counts a stroke painted with `paint` that is `w` pt wide after the step. One without paint does not count.
+    fn add(&mut self, paint: &Paint, w: f64) {
+        if paint.is_none() {
+            return;
+        }
+        *self = match *self {
+            Self::None => Self::Same(w),
+            Self::Same(v) if (v - w).abs() < 1e-9 => Self::Same(v),
+            Self::Same(_) | Self::Mixed => Self::Mixed,
+        };
+    }
+
+    /// Gives the next object drawn the weight the strokes share, as `stroke.set` gives it the weight it sets.
+    /// Without a shared weight it keeps its own. The undo step made since the one numbered `last`, or the one the
+    /// interaction in progress ends as, keeps both weights, so undo and redo turn this back too; a step of an open undo
+    /// group does not. A preview leaves new art as it is until it is committed, so canceling it leaves no trace. In the
+    /// preview of a batch new art takes the weight at once, for the steps after it, and a cancel puts it back.
+    fn give_new_art(self, s: &mut Session, last: Option<u64>) {
+        let Self::Same(w) = self else { return };
+        let before = s.paint.stroke_width;
+        let previewing = s.previewing && s.batch_stash.is_none();
+        if !previewing {
+            s.paint.stroke_width = w;
+        }
+        let Some(st) = s.active_mut() else { return };
+        if let Some(it) = &mut st.interaction {
+            match &mut it.new_art_weight {
+                // A preview's steps so far left `before` as it is, unless another step of it chose a weight between.
+                Some((start, end)) if !previewing || *start == before => *end = w,
+                slot => *slot = Some((before, w)),
+            }
+        } else if st.undo_group.is_none()
+            && let Some(step) = st.history.undo.last_mut().filter(|e| Some(e.serial()) != last)
+        {
+            step.new_art_weight = Some((before, w));
+        }
+    }
+}
+
+/// Steps the weight of the next object drawn.
+fn step_new_art(s: &mut Session, unit: Unit, up: bool) -> Value {
+    let w = step_weight(s.paint.stroke_width, unit, up);
+    s.choose_new_art_weight(w);
+    s.edit_new_art_stroke(|st| st.width = w);
+    json!({"objects": 0})
+}
+
 /// `stroke.weightUp` / `stroke.weightDown`: validate targeting, then step each target stroke from its own weight.
 fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let c = if up { "stroke.weightUp" } else { "stroke.weightDown" };
     let unit = s.stroke_unit();
+    // With `orNewArt`, strokes without paint keep their weight, and new art's steps when no other stroke does.
+    let or_new_art = switch_or(p, "orNewArt", false, c)?;
+    let last = s.active().and_then(|st| st.history.undo.last()).map(crate::HistoryEntry::serial);
     // The weight the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
     let bucket_p = super::paint::tool_color_params(s, p, c, true)?;
@@ -518,24 +581,29 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         let index = super::typepath::item(s, p, &type_paths, false, c)?;
         let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
         let mut objects = 0;
+        let mut stepped = SteppedWeight::default();
         super::typepath::edit(s, &type_paths, label, |ap, _, _| {
-            if let Some(st) = ap.stroke_at_mut(index) {
+            if let Some(st) = ap.stroke_at_mut(index).filter(|st| !(or_new_art && st.paint.is_none())) {
                 objects += 1;
                 st.width = step_weight(st.width, unit, up);
+                stepped.add(&st.paint, st.width);
             }
             Ok(())
         })?;
+        if or_new_art && stepped == SteppedWeight::None {
+            s.note_defaults_only();
+            return Ok(step_new_art(s, unit, up));
+        }
+        stepped.give_new_art(s, last);
         return Ok(json!({"objects": objects}));
     }
     let (ids, skipped) = if bucket { (vec![], false) } else { stroke_targets(s, p, item)? };
     if bucket || (no_targets(&ids, p) && !skipped) {
-        let w = step_weight(s.paint.stroke_width, unit, up);
-        s.paint.stroke_width = w;
-        s.edit_new_art_stroke(|st| st.width = w);
-        return Ok(json!({"objects": 0}));
+        return Ok(step_new_art(s, unit, up));
     }
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, c)?;
     let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
+    let mut stepped = SteppedWeight::default();
     edit_items(s, &ids, item, None, c, label, false, |n, index| {
         if index.is_none()
             && let NodeKind::Text(t) = &mut n.kind
@@ -543,18 +611,32 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
             // Character strokes are drawn in text space, scaled by the type's transform.
             let (k, limit) = (char_stroke_scale(t), char_length_limit(t));
             for r in t.runs.iter_mut().filter(|r| !matches!(r.style.stroke, Paint::None)) {
-                let change = StrokeChange { weight: Some(step_weight(r.style.stroke_width * k, unit, up)), ..StrokeChange::default() };
+                let w = step_weight(r.style.stroke_width * k, unit, up);
+                let change = StrokeChange { weight: Some(w), ..StrokeChange::default() };
                 change.check_char_lengths(k, || limit, c)?;
                 change.apply_char_scaled(&mut r.style, k);
+                stepped.add(&r.style.stroke, w);
             }
+            return Ok(());
+        }
+        if or_new_art && n.appearance.stroke_at(index).is_none_or(|st| st.paint.is_none()) {
             return Ok(());
         }
         if let Some(st) = n.appearance.stroke_at_mut(index) {
             st.width = step_weight(st.width, unit, up);
         }
         super::object::snap_if_aligned(n);
+        // Read after the snap, which rounds the weight of an object aligned to the pixel grid.
+        if let Some(st) = n.appearance.stroke_at_mut(index) {
+            stepped.add(&st.paint, st.width);
+        }
         Ok(())
     })?;
+    if or_new_art && stepped == SteppedWeight::None {
+        s.note_defaults_only();
+        return Ok(step_new_art(s, unit, up));
+    }
+    stepped.give_new_art(s, last);
     Ok(json!({"objects": ids.iter().collect::<std::collections::BTreeSet<_>>().len()}))
 }
 

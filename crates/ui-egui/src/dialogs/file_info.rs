@@ -508,6 +508,8 @@ impl StackDialog for FileInfoDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(value, keyword);
+
     /// Sets a field of the form, or the keyword being typed. The dates are read only; `file.info` judges the values at OK.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == PENDING {
@@ -583,15 +585,11 @@ fn save_template(app: &mut VectorcraftApp, picked: PathBuf, fields: Info) -> Res
     }
     // The save pick does not ask about the completed name.
     app.session.execute("file.info.templates", &json!({ "create": true })).map_err(|e| e.to_string())?;
-    let save = {
-        let path = path.clone();
-        move |app: &mut VectorcraftApp| app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
-    };
-    if path != picked && std::path::Path::new(&path).exists() {
-        file_asks::ask_replace(app, &path, &picked, save);
-        return Ok(());
-    }
-    save(app).map(|_| ())
+    let there = std::path::Path::new(&path).exists();
+    crate::io::save::replaces_found(app, &picked, &path, there, move |app, path| {
+        app.run("file.info.saveTemplate", json!({ "path": path, "fields": fields }))
+    })
+    .map(|_| ())
 }
 
 /// A save pick for a metadata template, suggesting `name`.
@@ -708,6 +706,17 @@ mod tests {
     fn set(app: &VectorcraftApp, field: &str, value: serde_json::Value) -> Result<(), String> {
         let ctx = app.ui_ctx.clone().unwrap_or_default();
         app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), field, value))
+    }
+
+    /// A refused batch leaves out a field that the dialog did not have.
+    #[test]
+    fn a_refused_batch_adds_no_field() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        let before = with_dialog(&app, |d| d.value.clone()).unwrap();
+        crate::dialogs::batch::refused_in::<FileInfoDialog>(&app, &[("note", json!("Draft")), ("created", json!("now"))]);
+        assert_eq!(with_dialog(&app, |d| d.value.clone()), Some(before));
     }
 
     #[test]

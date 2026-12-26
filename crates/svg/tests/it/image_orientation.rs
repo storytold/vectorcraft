@@ -266,6 +266,29 @@ fn a_gray_tiff_with_alpha_imports_turned_or_not() {
     }
 }
 
+/// A CMYK TIFF with alpha converts its inks through the CMYK profile it embeds, and through the
+/// active color settings without one.
+#[test]
+fn a_cmyk_tiff_with_alpha_converts_through_its_profile() {
+    use vectorcraft_color::cms::{Cms, FOGRA51_CMYK, active, icc_bytes};
+    let icc = icc_bytes(FOGRA51_CMYK).unwrap();
+    let own = active().with_cmyk_icc(&icc).unwrap();
+    let expected = |cms: &Cms| cms.cmyk_to_srgb([1.0, 0.0, 0.0, 0.0], false).map(|v| (v * 255.0).round() as u8);
+    let (through_own, through_active) = (expected(&own), expected(&active()));
+    assert_ne!(through_own, through_active);
+    let channels = [vec![255; 4], vec![0; 4], vec![0; 4], vec![0; 4], vec![128; 4]];
+    let tiff =
+        vectorcraft_testkit::tiff::Tiff { width: 2, height: 2, photometric: 5, bits: 8, extra: &[2], channels: &channels, ..Default::default() };
+    let bytes = vectorcraft_testkit::tiff::tiff(&tiff);
+    for (what, file, [r, g, b]) in [("tagged", tiff_with_icc(&bytes, &icc), through_own), ("untagged", bytes.clone(), through_active)] {
+        let href = format!("data:image/tiff;base64,{}", base64_encode(&file));
+        let (d, im) = import_one(&format!(r#"<image href="{href}" width="20" height="20"/>"#), None);
+        assert_eq!(stored_icc(&d, &im).0, None, "{what}: the pixels are sRGB");
+        let px = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
+        assert_eq!(px.get_pixel(0, 0).0, [r, g, b, 128], "{what}");
+    }
+}
+
 /// A turned TIFF whose header claims more strips than the decoder can count (2^31 + 1 rows a
 /// strip each, times 5 planes) is refused without a panic: linked, it is a placeholder with a
 /// warning; as a data URL, it is left out.
