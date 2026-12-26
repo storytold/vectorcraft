@@ -56,6 +56,11 @@ pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can 
 pub(super) const CLIPS_LEFT_OUT: &str =
     "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
 
+/// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
+/// ([`Builder::pop_clip`]).
+pub(super) const LAYERS_CLIPPED_TOGETHER: &str = "the file cuts the art of several layers with too many clipping paths, or too long ones, \
+     to clip the art of each layer alone: some of it opened on another layer, and some art of hidden layers opened unclipped";
+
 /// Warning: [`MAX_KEPT_LENGTH`] parted see-through glyphs that text knockout keeps one element.
 pub(super) const GLYPHS_PARTED: &str =
     "some see-through text kept as outlines was too long to stay one object: its glyphs may show through each other where they overlap";
@@ -855,7 +860,7 @@ fn reopen_with_groups_on(
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
             // This walk of the pages reports no steps of its own; Cancel stops it between pages.
             cancel::check().map_err(|_| PdfError::Cancelled)?;
-            let read = reopen_changes_visibility(page, ocgs, opts.crop, original.decode_limits().max_decoded_stream());
+            let read = reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream());
             #[cfg(test)]
             if let Some(token) = tests::CANCEL_VISIBILITY_READ.take() {
                 token.cancel();

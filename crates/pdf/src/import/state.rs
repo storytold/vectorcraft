@@ -211,6 +211,9 @@ pub(super) struct OpenGroups {
     /// The groups drawn without a layer that have a frame of their own: how many clips were open round
     /// each.
     pub(super) layerless: Vec<usize>,
+    /// How many groups are open up to the outermost one that composites its art together
+    /// ([`Self::set_whole`]). `None`: none of them does.
+    whole: Option<usize>,
 }
 
 impl OpenGroups {
@@ -228,12 +231,24 @@ impl OpenGroups {
 
     pub(super) fn pop(&mut self) {
         self.groups.pop();
+        self.whole = self.whole.filter(|open| *open <= self.groups.len());
+    }
+
+    /// The innermost group composites its art together, so it stays one object, on one layer.
+    pub(super) fn set_whole(&mut self) {
+        self.whole = self.whole.or(Some(self.groups.len()));
+    }
+
+    /// Is one of the groups a knockout group or one that [`Self::set_whole`] was told of?
+    pub(super) fn is_whole(&self) -> bool {
+        self.whole.is_some()
     }
 
     /// The innermost group is a knockout group.
     pub(super) fn set_knockout(&mut self) {
         if let Some((knockout, _)) = self.groups.last_mut() {
             *knockout = true;
+            self.set_whole();
         }
     }
 
@@ -750,7 +765,8 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
-    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`],
+    /// [`Builder::pop_clip`]).
     pub(super) clip_anchors_left: usize,
     /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
     pub(super) mask_points_left: usize,

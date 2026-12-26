@@ -3789,9 +3789,12 @@ apart by gaps wider than a space keep their places. Strokes stay live strokes (w
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
 or a view state that is off), print state and lock, nested as sublayers the way the file's layer order nests them, stacked as the pages mark them
-(layers with no art come in empty); art that is off comes in as a hidden layer. When the layers cannot keep that art
-hidden and the other art showing, for example when a visible layer's group draws inside art that is off or takes a clip
-around it, or a hidden layer takes a clip around art that shows, the art that is off is left out and the import warns
+(layers with no art come in empty); art that is off comes in as a hidden layer. A clip around the art of several layers
+comes in as a clip group on each of them, or as one path where the art on a layer is one gradient that fills the clip. It stays one clip
+group on one layer in a transparency group that is see-through, blended, masked or a knockout group. Past a limit on the copies of clips,
+the shown art shares one clip group, the hidden art opens on its layers without that clip, and the import warns. When the layers cannot keep that art
+hidden and the other art showing, for example when a visible layer's group draws inside art that is off or a transparency
+group holds both, the art that is off is left out and the import warns
 that the art of hidden layers was left out. Art outside them goes to a layer per page (except the opaque white page a `.ai`
 paints under its layers, which isn't art). `layers: false` gives one layer per page of only what shows:
 
