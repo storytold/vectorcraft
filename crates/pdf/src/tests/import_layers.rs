@@ -310,8 +310,8 @@ fn a_clip_round_a_layer_that_does_not_print_is_split_by_layer() {
 }
 
 /// A transparency group that stays one object goes to the layer that doesn't print only when all of
-/// its art is on it, and else prints whole, with a warning. A clip in a knockout group stays one
-/// element of it, and is split by layer when the group adds nothing and goes.
+/// its art is on it, and else prints whole, with a warning. So does a clip in a knockout group,
+/// or round all of its art. A clip in a group that adds nothing, and goes, is split by layer.
 #[test]
 fn a_transparency_group_with_art_outside_the_groups_prints_whole() {
     // The layer of each object on the page, how many objects it holds and its clip groups, and
@@ -334,9 +334,12 @@ fn a_transparency_group_with_art_outside_the_groups_prints_whole() {
     for bbox in [whole_page, "10 10 95 95"] {
         let element = (page.clone(), 2, vec![((40.0, 40.0), 2)]);
         assert_eq!(open(1.0, bbox, "/K true", &format!("{TWO} {clipped}")), (vec![element], true), "{bbox}");
+        // The clip round all of the art goes round the knockout group.
+        let around = (page.clone(), 2, vec![((40.0, 40.0), 1)]);
+        assert_eq!(open(1.0, bbox, "/K true", &clipped), (vec![around], true), "{bbox}");
         // Each clip group holds its clip and one object.
         let split = ["Hidden", "Page 1"].map(|layer| (layer.to_string(), 2, vec![((40.0, 40.0), 1)]));
-        assert_eq!(open(1.0, bbox, "/K true", &clipped), (split.to_vec(), false), "{bbox}");
+        assert_eq!(open(1.0, bbox, "", &clipped), (split.to_vec(), false), "{bbox}");
     }
 }
 
