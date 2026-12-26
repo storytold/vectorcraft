@@ -732,6 +732,17 @@ fn a_quit_after_the_answer_about_a_picture_is_still_by_who_asked() {
 }
 
 #[test]
+fn a_quit_question_stays_open_when_the_picture_is_done_meanwhile() {
+    let (mut rig, state) = Rig::making();
+    assert!(asks_to_quit(&mut rig.app, By::Person(None)));
+    state.send(rig.service.usual(JOB)).unwrap();
+    rig.until("the end of the work", |rig| finishing(&rig.app) == 0);
+    assert_eq!(unfinished(&rig.app), (false, 0));
+    assert!(asks_to_quit(&mut rig.app, By::Other), "the person has not answered");
+    assert!(matches!(rig.app.artcraft_generate.question, Some((_, Question::Quit(By::Person(None))))));
+}
+
+#[test]
 fn a_picture_is_not_placed_under_an_open_dialog() {
     let mut rig = Rig::ready();
     let file = rig.service.folder.path().join("small.png");
@@ -916,6 +927,12 @@ fn a_list_read_drops_previews_past_the_first_rows() {
     let open = rig.app.artcraft_generate.open.as_ref().unwrap();
     assert!(open.previews.get(&kept).is_some_and(Option::is_some));
     assert!(!open.previews.contains_key(&dropped));
+
+    // The pictures and the dialog of a graphics context go with it.
+    assert!(asks_to_quit(&mut rig.app, By::Person(None)));
+    rig.app.adopt_context(&crate::testing::ui_context());
+    assert!(rig.app.artcraft_generate.open.as_ref().unwrap().previews.is_empty());
+    assert!(rig.app.artcraft_generate.question.is_none());
 }
 
 #[test]

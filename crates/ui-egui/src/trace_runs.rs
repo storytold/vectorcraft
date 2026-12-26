@@ -251,6 +251,12 @@ pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on
     }
     if let Err(e) = start(app, &command, p, from_panel) {
         app.status(e);
+        return;
+    }
+    // The warnings of the place show once the new trace ends, beside its notes, and not when the one before it stops.
+    let mut runs = app.trace_runs.running.iter_mut().rev().filter(|r| r.doc == doc && r.target == target);
+    if let (Some(new), Some(before)) = (runs.next(), runs.next()) {
+        new.placed = std::mem::take(&mut before.placed);
     }
 }
 
@@ -301,18 +307,26 @@ pub fn wait_until_done(app: &mut VectorcraftApp, limit: std::time::Duration) -> 
 /// [`poll`] does once it is done.
 #[cfg(test)]
 pub(crate) fn finish_all(app: &mut VectorcraftApp) {
-    while let Some(r) = app.trace_runs.running.first() {
-        let done = r.done.recv().ok();
-        land(app, 0, done, &mut vec![]);
-    }
+    while finish_first(app) {}
+}
+
+/// Waits for the trace that started first and applies it → whether there was one.
+#[cfg(test)]
+pub(crate) fn finish_first(app: &mut VectorcraftApp) -> bool {
+    let Some(r) = app.trace_runs.running.first() else { return false };
+    let done = r.done.recv().ok();
+    land(app, 0, done, &mut vec![]);
+    true
 }
 
 /// Takes trace `i`, which has ended with `done`, off the list and applies it. `earlier` holds the warnings that the
 /// traces before it in this frame showed, and gets the ones of this trace.
 fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>, earlier: &mut Vec<String>) {
     let mut r = app.trace_runs.running.remove(i);
-    // The status bar no longer says it is tracing.
-    if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
+    // The status bar no longer says it is tracing, unless the trace that took its place still runs.
+    if !(r.superseded && r.placed.is_empty() && app.trace_runs.running.iter().any(|other| !other.token.is_cancelled()))
+        && app.ui.status == format!("{}…", crate::i18n::msg(LABEL))
+    {
         app.ui.status.clear();
     }
     forget_old_notes(app);
