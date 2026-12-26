@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde::{Deserialize, Serialize};
@@ -914,6 +914,22 @@ impl ReadDocument {
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)
     }
+
+    /// Collect placements in the main and stored brush art under the names their mounted resources use.
+    fn collect_read_placements(&self, key: &str, placements: &mut BTreeMap<String, Vec<PlacedDocument>>) {
+        if self.preview || nesting(key) >= MAX_DEPTH || self.doc.images.is_empty() {
+            return;
+        }
+        let namespace = prefix(key);
+        for art in std::iter::once(self.expanded_art()).chain(self.doc.mounted_art.iter().map(|(art, _)| art.as_ref())) {
+            walk_all(art, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    let key = format!("{namespace}{}", p.key);
+                    placements.entry(key.clone()).or_default().push(PlacedDocument { key, ..(**p).clone() });
+                }
+            });
+        }
+    }
 }
 
 /// The document and art of a read with the template sublayers that drawing leaves out.
@@ -1701,11 +1717,6 @@ pub fn check_kept(p: &PlacedDocument, check: impl FnOnce(&Node, &Document) -> bo
     kept_read(&p.key).is_some_and(|kept| kept.here && check(&kept.read.art, &kept.read.doc))
 }
 
-/// [`read_cached`] when only the placement key is known, using the kept read's placement.
-fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
-    read_for_caller(kept_read(key)?, None, None)
-}
-
 /// Find a kept read without reading any files, using the prepared selection when present.
 fn kept_read(key: &str) -> Option<KeptRead> {
     let prepared = |read| KeptRead { read, placed: None, here: true, cached: false };
@@ -1723,9 +1734,10 @@ fn kept_read(key: &str) -> Option<KeptRead> {
 }
 
 /// Use a kept read for this caller, or read again using `blob` and the bytes allowed for this caller.
-/// When supplied, `placement` gives the new read's link base and its path must also be readable
-/// before reusing another caller's bytes. A preview kept for another caller is never given: only the
-/// one saved in `blob`.
+/// `placement` gives the new read's link base. Another caller's bytes are used only when a placement
+/// is supplied and both paths are readable. Without a placement, only this caller's read, a full
+/// blob held by the document, or the preview saved in `blob` is given.
+/// A preview kept for another caller is never given: only the one saved in `blob`.
 fn read_for_caller(
     KeptRead { read: kept, placed, here, cached }: KeptRead,
     blob: Option<&ImageBlob>,
@@ -1745,7 +1757,7 @@ fn read_for_caller(
     let shown = placement.unwrap_or(&p);
     let file = if let Some(blob) = blob.filter(|blob| !blob.is_proxy()) {
         read(shown, &blob.bytes)
-    } else if may_read(&p.link.path) && (shown.link.path == p.link.path || may_read(&shown.link.path)) {
+    } else if placement.is_some() && may_read(&p.link.path) && (shown.link.path == p.link.path || may_read(&shown.link.path)) {
         read(shown, &kept.bytes)
     } else {
         None
@@ -1943,6 +1955,38 @@ fn show_unsliced(art: &mut Node, doc: &Document, xf: Affine, prefix: &str) {
 /// Most placed documents [`Document::with_placed_art`] reads for one export, nested ones included.
 pub const MAX_PLACED_READS: usize = 256;
 
+// Weak identities keep allocations distinct without keeping their contents alive.
+struct ReadPlacements {
+    roots: Vec<Weak<Node>>,
+    named: Weak<BTreeMap<String, Arc<ReadDocument>>>,
+    placements: BTreeMap<String, BTreeMap<String, PlacedDocument>>,
+}
+
+impl ReadPlacements {
+    fn distinct_paths(placements: BTreeMap<String, Vec<PlacedDocument>>) -> BTreeMap<String, BTreeMap<String, PlacedDocument>> {
+        placements.into_iter().map(|(key, copies)| (key, copies.into_iter().map(|p| (p.link.path.clone(), p)).collect())).collect()
+    }
+
+    /// Prefer the kept source path, then the smallest readable path, using current permissions.
+    fn get(&self, key: &str, source: Option<&PlacedDocument>) -> Option<&PlacedDocument> {
+        let candidates = self.placements.get(key)?;
+        let kept = source.and_then(|source| candidates.get(&source.link.path));
+        if let Some(p) = kept
+            && may_read(&p.link.path)
+        {
+            return Some(p);
+        }
+        candidates
+            .values()
+            .find(|p| kept.is_none_or(|kept| kept.link.path != p.link.path) && may_read(&p.link.path))
+            .or_else(|| candidates.values().next())
+    }
+}
+
+thread_local! {
+    static READ_PLACEMENTS: RefCell<Option<Arc<ReadPlacements>>> = const { RefCell::new(None) };
+}
+
 impl Document {
     /// Resolve a writer's linked brushes in their own files and mount the placements they use.
     pub fn scope_placed_brushes(&mut self, dependencies: PlacementDependencies) {
@@ -1967,8 +2011,10 @@ impl Document {
 
     /// This document with the resources of its placed files that are read already, under the names
     /// their art asks for once expanded ([`RESOURCE_PREFIX`]), for effects and live objects.
-    /// When only another caller's read is kept, a placement within the limits may be read again
-    /// from its blob or the kept bytes and may load linked files.
+    /// When only another caller's read is kept, a file within the limits may be read again from a
+    /// full blob held by this document, or from kept bytes when a placement in this document has
+    /// the key and both its path and the kept source path are readable. Linked files may load.
+    /// Otherwise a proxy gives only its saved preview, or nothing without one.
     /// The files placed in those files, and read already, are included up to [`MAX_DEPTH`] deep, at most
     /// [`MAX_PLACED_READS`] of them; those past either limit show their saved previews in the copy,
     /// or nothing without one, as in [`Self::with_placed_art`]. `None` when no resources are
@@ -1984,6 +2030,7 @@ impl Document {
         for _ in 0..=MAX_DEPTH {
             let d = out.as_ref().unwrap_or(self);
             let mut found = vec![];
+            let mut placements = None;
             for key in read_keys(d) {
                 if d.prepared_placement(&key) || d.placed_reads.named.contains_key(&key) {
                     continue;
@@ -1992,9 +2039,19 @@ impl Document {
                 let depth = nesting(&key);
                 if !kept.read.preview && (depth >= MAX_DEPTH || (depth > 0 && nested >= MAX_PLACED_READS)) {
                     found.push((key, kept.read, true));
-                } else if let Some(read) = read_for_caller(kept, d.images.get(&key), None) {
-                    nested += usize::from(depth > 0 && !read.preview);
-                    found.push((key, read, false));
+                } else {
+                    let placement = if kept.here
+                        || (d.images.get(&key).is_none_or(ImageBlob::is_proxy)
+                            && kept.placed.as_ref().is_none_or(|p| !may_read(&p.link.path)))
+                    {
+                        None
+                    } else {
+                        placements.get_or_insert_with(|| d.read_placements()).get(&key, kept.placed.as_ref())
+                    };
+                    if let Some(read) = read_for_caller(kept, d.images.get(&key), placement) {
+                        nested += usize::from(depth > 0 && !read.preview);
+                        found.push((key, read, false));
+                    }
                 }
             }
             if found.is_empty() {
@@ -2254,13 +2311,47 @@ impl Document {
         scoped.into_iter().flat_map(|files| files.iter()).filter_map(|(key, read)| Some((key.as_str(), read.as_ref()?.doc.as_ref())))
     }
 
+    /// Placements in this document and its mounted parents, indexed by art identity.
+    fn read_placements(&self) -> Arc<ReadPlacements> {
+        READ_PLACEMENTS.with_borrow_mut(|cached| {
+            if let Some(index) = cached
+                && index.roots.len() == roots(self).count()
+                && index.roots.iter().zip(roots(self)).all(|(a, b)| Weak::ptr_eq(a, &Arc::downgrade(b)))
+                && Weak::ptr_eq(&index.named, &Arc::downgrade(&self.placed_reads.named))
+            {
+                return index.clone();
+            }
+            let mut placements = BTreeMap::<String, Vec<PlacedDocument>>::new();
+            self.visit_placed(|_, p| placements.entry(p.key.clone()).or_default().push(p.clone()));
+            for (key, read) in self.placed_reads.named.iter() {
+                read.collect_read_placements(key, &mut placements);
+            }
+            let index = Arc::new(ReadPlacements {
+                roots: roots(self).map(Arc::downgrade).collect(),
+                named: Arc::downgrade(&self.placed_reads.named),
+                placements: ReadPlacements::distinct_paths(placements),
+            });
+            *cached = Some(index.clone());
+            index
+        })
+    }
+
     /// The document that holds the brushes of the art placed under `key`: that of the file mounted
     /// here, or, when none was mounted under `key`, that of the read whose resources this document
     /// holds, else that of the file as read already: the read [`PlacedDocument::art_read`] gives.
+    /// Another caller's kept bytes require a placement here and permission to read both paths.
     pub fn placed_brush_owner(&self, key: &str) -> Option<Arc<Document>> {
         let read = match self.placed_reads.files.get(key) {
             Some(read) => read.clone(),
-            None => self.placed_reads.named.get(key).cloned().or_else(|| read_cached_key(key)),
+            None => self.placed_reads.named.get(key).cloned().or_else(|| {
+                let kept = kept_read(key)?;
+                let placements = (!kept.here
+                    && (self.images.get(key).is_some_and(|blob| !blob.is_proxy())
+                        || kept.placed.as_ref().is_some_and(|p| may_read(&p.link.path))))
+                .then(|| self.read_placements());
+                let placement = placements.as_ref().and_then(|placements| placements.get(key, kept.placed.as_ref()));
+                read_for_caller(kept, self.images.get(key), placement)
+            }),
         };
         Some(read?.doc.clone())
     }
@@ -3607,6 +3698,24 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static TEST_READ_ALLOWED: Cell<bool> = const { Cell::new(true) };
+        static TEST_READ_PATHS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        static TEST_READ_POLICY: Cell<Option<fn(&str) -> bool>> = const { Cell::new(None) };
+    }
+
+    fn test_read_check(path: &str) -> bool {
+        TEST_READ_PATHS.with_borrow_mut(|paths| {
+            if let Some(paths) = paths {
+                paths.push(path.to_string());
+            }
+        });
+        if let Some(policy) = TEST_READ_POLICY.get() {
+            return policy(path);
+        }
+        TEST_READ_ALLOWED.get() && !matches!(path, "/art/read-scope-denied.vectorcraft" | "/art/resources-denied.vectorcraft")
+    }
+
     /// A caller that may read other files gets its own read of a placed file with images. Nested
     /// files are read for that caller when requested directly or when their resources are mounted.
     /// A file without images shares its read among callers.
@@ -3615,7 +3724,7 @@ mod tests {
         const DENIED_PATH: &str = "/art/read-scope-denied.vectorcraft";
         set_loader(stub_loader);
         set_read_scope(|| Arc::new(Caller(CALLER.get())));
-        set_read_check(|path| path != DENIED_PATH);
+        set_read_check(test_read_check);
         let outer = placed("read-scope");
         let inner = placed("inner").within(&outer);
         let files = [(outer.clone(), Arc::new(b"nest".to_vec())), (inner, Arc::new(b"leaf".to_vec()))];
@@ -3663,6 +3772,388 @@ mod tests {
         CALLER.set(0);
         let again = kept().map(|e| e.map(|e| Arc::as_ptr(&e)));
         assert_eq!(again, first.each_ref().map(|e| Some(Arc::as_ptr(e))), "the first caller keeps its reads");
+    }
+
+    #[test]
+    fn brush_owner_uses_the_documents_full_blob_for_another_caller() {
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        set_read_check(test_read_check);
+        CALLER.set(0);
+        let p = placed("brush-owner-full-blob");
+        let first = read(&p, &Arc::new(b"leaf".to_vec())).unwrap();
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(p.key.clone(), ImageBlob::new("application/json", b"nest".to_vec()));
+
+        CALLER.set(1);
+        assert!(!kept_read(&p.key).unwrap().here);
+        let owner = host.placed_brush_owner(&p.key).unwrap();
+        let art = p.art_read(Some(&host)).0.unwrap();
+        assert!(Arc::ptr_eq(&owner, &art.doc));
+        assert!(Arc::ptr_eq(&art.bytes, &host.images[&p.key].bytes));
+        assert!(!Arc::ptr_eq(&owner, &first.doc));
+        assert!(owner.images.contains_key("inner"));
+        CALLER.set(0);
+    }
+
+    #[test]
+    fn brush_owner_reuses_placements_and_checks_current_permissions() {
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        CALLER.set(0);
+        let p = PlacedDocument { link: LinkInfo::new("/art/resources.vectorcraft"), ..placed("brush-owner-index") };
+        let bytes = Arc::new(b"plain".to_vec());
+        prime(&p, bytes, (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let mut host = Document::new(100.0, 100.0);
+        host.layers.push(Arc::new(Node::new(NodeId(52), NodeKind::PlacedDocument(Box::new(p.clone())))));
+        CALLER.set(1);
+        set_read_check(test_read_check);
+        let index = host.read_placements();
+        assert!(host.placed_brush_owner(&p.key).is_some());
+        assert!(!kept_read(&p.key).unwrap().here);
+        assert!(Arc::ptr_eq(&index, &host.read_placements()));
+        TEST_READ_ALLOWED.set(false);
+        assert!(host.placed_brush_owner(&p.key).is_none());
+        assert!(Arc::ptr_eq(&index, &host.read_placements()));
+        TEST_READ_ALLOWED.set(true);
+        assert!(host.placed_brush_owner(&p.key).is_some());
+        CALLER.set(0);
+    }
+
+    #[test]
+    fn read_check_uses_current_thread_permissions() {
+        set_read_check(test_read_check);
+        assert!(may_read("/art/resources.vectorcraft"));
+        TEST_READ_ALLOWED.set(false);
+        assert!(!may_read("/art/resources.vectorcraft"));
+        TEST_READ_ALLOWED.set(true);
+        assert!(may_read("/art/resources.vectorcraft"));
+        assert!(!may_read("/art/resources-denied.vectorcraft"));
+    }
+
+    #[test]
+    fn placement_index_does_not_keep_document_roots_or_mounted_reads_alive() {
+        let host = Document::new(100.0, 100.0);
+        let roots: Vec<_> = roots(&host).map(Arc::downgrade).collect();
+        assert!(!roots.is_empty());
+        let named = Arc::downgrade(&host.placed_reads.named);
+        let index = host.read_placements();
+        assert!(Arc::ptr_eq(&index, &host.read_placements()));
+        drop(host);
+        assert!(roots.iter().all(|root| root.upgrade().is_none()));
+        assert!(named.upgrade().is_none());
+        let next = Document::new(100.0, 100.0);
+        assert!(!Arc::ptr_eq(&index, &next.read_placements()));
+    }
+
+    #[test]
+    fn placement_index_prefers_the_kept_path_then_a_stable_readable_path() {
+        set_read_check(test_read_check);
+        let source = PlacedDocument { link: LinkInfo::new("/b/file.vectorcraft"), ..placed("placement-path") };
+        let first = PlacedDocument { link: LinkInfo::new("/a/file.vectorcraft"), ..source.clone() };
+        let last = PlacedDocument { link: LinkInfo::new("/c/file.vectorcraft"), ..source.clone() };
+        let denied = PlacedDocument { link: LinkInfo::new("/art/resources-denied.vectorcraft"), ..source.clone() };
+        for candidates in [vec![source.clone(), first.clone(), last.clone()], vec![last.clone(), first.clone(), source.clone()]] {
+            let mut index = ReadPlacements {
+                roots: vec![],
+                named: Weak::new(),
+                placements: ReadPlacements::distinct_paths(BTreeMap::from([(source.key.clone(), candidates)])),
+            };
+            assert_eq!(index.get(&source.key, Some(&source)).unwrap().link.path, source.link.path);
+            assert_eq!(index.get(&source.key, Some(&denied)).unwrap().link.path, first.link.path);
+            index.placements.get_mut(&source.key).unwrap().insert(denied.link.path.clone(), denied.clone());
+            assert_eq!(index.get(&source.key, Some(&denied)).unwrap().link.path, first.link.path);
+            TEST_READ_ALLOWED.set(false);
+            assert_eq!(index.get(&source.key, Some(&source)).unwrap().link.path, first.link.path);
+            TEST_READ_ALLOWED.set(true);
+        }
+    }
+
+    #[test]
+    fn proxy_resources_skip_placement_checks_when_the_source_is_denied() {
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        set_read_check(test_read_check);
+        let source = placed("proxy-source-permission");
+        CALLER.set(0);
+        let bytes = Arc::new(b"leaf".to_vec());
+        read(&source, &bytes).unwrap();
+        let mut host = Document::new(100.0, 100.0);
+        let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
+        blob.proxy = Some(blob.bytes.clone());
+        host.images.insert(source.key.clone(), blob);
+        for (i, path) in ["/a/file.vectorcraft", "/b/file.vectorcraft", "/c/file.vectorcraft"].into_iter().enumerate() {
+            let p = PlacedDocument { link: LinkInfo::new(path), ..source.clone() };
+            host.layers.push(Arc::new(Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(p)))));
+        }
+        let mut caller = 0;
+        for allowed in [false, true, false] {
+            TEST_READ_ALLOWED.set(allowed);
+            for resources in [false, true] {
+                CALLER.set(0);
+                read(&source, &bytes).unwrap();
+                caller += 1;
+                CALLER.set(caller);
+                assert!(!kept_read(&source.key).unwrap().here);
+                TEST_READ_PATHS.with_borrow_mut(|paths| *paths = Some(Vec::new()));
+                let doc = if resources {
+                    host.with_read_resources().unwrap().placed_reads.named[&source.key].doc.clone()
+                } else {
+                    host.placed_brush_owner(&source.key).unwrap()
+                };
+                assert_eq!(doc.symbols.iter().any(|s| s.name == "Star"), allowed);
+                TEST_READ_PATHS.with_borrow(|paths| {
+                    let paths = paths.as_ref().unwrap();
+                    assert!(paths.iter().any(|path| path == &source.link.path));
+                    assert_eq!(paths.iter().any(|path| path == "/a/file.vectorcraft"), allowed);
+                    assert!(!paths.iter().any(|path| path == "/b/file.vectorcraft" || path == "/c/file.vectorcraft"));
+                });
+            }
+        }
+        TEST_READ_ALLOWED.set(true);
+        TEST_READ_PATHS.with_borrow_mut(|paths| *paths = None);
+        CALLER.set(0);
+    }
+
+    #[test]
+    fn placement_index_keeps_only_distinct_paths_in_order() {
+        let source = placed("placement-distinct-paths");
+        let copies = ["/c/file.vectorcraft", "/a/file.vectorcraft", "/c/file.vectorcraft", "/b/file.vectorcraft"]
+            .into_iter()
+            .map(|path| PlacedDocument { link: LinkInfo::new(path), ..source.clone() })
+            .collect();
+        let index = ReadPlacements {
+            roots: vec![],
+            named: Weak::new(),
+            placements: ReadPlacements::distinct_paths(BTreeMap::from([(source.key.clone(), copies)])),
+        };
+        let paths: Vec<_> = index.placements[&source.key].values().map(|p| p.link.path.as_str()).collect();
+        assert_eq!(paths, ["/a/file.vectorcraft", "/b/file.vectorcraft", "/c/file.vectorcraft"]);
+    }
+
+    #[test]
+    fn placement_index_checks_each_path_once_and_stops_at_a_readable_path() {
+        fn check(path: &str) -> bool {
+            path == "/c/file.vectorcraft" || (path == "/b/file.vectorcraft" && TEST_READ_ALLOWED.get())
+        }
+        set_read_check(test_read_check);
+        TEST_READ_POLICY.set(Some(check));
+        TEST_READ_PATHS.with_borrow_mut(|paths| *paths = Some(Vec::new()));
+        let source = PlacedDocument { link: LinkInfo::new("/b/file.vectorcraft"), ..placed("placement-check-count") };
+        let candidates = ["/d/file.vectorcraft", "/c/file.vectorcraft", "/b/file.vectorcraft", "/a/file.vectorcraft"]
+            .into_iter()
+            .flat_map(|path| std::iter::repeat_n(PlacedDocument { link: LinkInfo::new(path), ..source.clone() }, 128))
+            .collect();
+        let index = ReadPlacements {
+            roots: vec![],
+            named: Weak::new(),
+            placements: ReadPlacements::distinct_paths(BTreeMap::from([(source.key.clone(), candidates)])),
+        };
+        for allowed in [true, false, true] {
+            TEST_READ_ALLOWED.set(allowed);
+            for _ in 0..128 {
+                TEST_READ_PATHS.with_borrow_mut(|paths| paths.as_mut().unwrap().clear());
+                let found = index.get(&source.key, Some(&source)).unwrap();
+                assert_eq!(found.link.path, if allowed { "/b/file.vectorcraft" } else { "/c/file.vectorcraft" });
+                TEST_READ_PATHS.with_borrow(|paths| {
+                    let expected =
+                        if allowed { vec!["/b/file.vectorcraft"] } else { vec!["/b/file.vectorcraft", "/a/file.vectorcraft", "/c/file.vectorcraft"] };
+                    assert_eq!(paths.as_ref().unwrap(), &expected);
+                });
+            }
+        }
+        TEST_READ_POLICY.set(None);
+        TEST_READ_PATHS.with_borrow_mut(|paths| *paths = None);
+    }
+
+    #[test]
+    fn resources_without_a_placement_do_not_reuse_another_callers_bytes() {
+        const DENIED_PATH: &str = "/art/resources-denied.vectorcraft";
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        set_read_check(test_read_check);
+        for allowed in [false, true] {
+            CALLER.set(0);
+            let source = placed(if allowed { "resources-allowed" } else { "resources-denied" });
+            let bytes = Arc::new(b"leaf".to_vec());
+            let first = read(&source, &bytes).unwrap();
+            let p = PlacedDocument { link: LinkInfo::new(if allowed { "/art/resources.vectorcraft" } else { DENIED_PATH }), ..source };
+            let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
+            blob.proxy = Some(blob.bytes.clone());
+            let preview_bytes = blob.bytes.clone();
+            let mut host = Document::new(100.0, 100.0);
+            host.images.insert(p.key.clone(), blob);
+
+            CALLER.set(1);
+            let owner = host.placed_brush_owner(&p.key).unwrap();
+            let preview = read_preview(&p.key, p.natural(), &preview_bytes).unwrap();
+            assert!(Arc::ptr_eq(&owner, &preview.doc));
+            assert!(Arc::ptr_eq(&owner.images["preview"].bytes, &preview_bytes));
+            assert!(owner.symbols.is_empty());
+            assert!(first.doc.images.keys().all(|key| !owner.images.contains_key(key)));
+            if allowed {
+                read_in_active_colors(&p, host.images.get(&p.key));
+            }
+            let resources = host.with_read_resources().unwrap();
+            let mounted = &resources.placed_reads.named[&p.key];
+            let art = p.art_read(Some(&resources)).0.unwrap();
+            let cached = read_cached(&p);
+            assert!(Arc::ptr_eq(mounted, &art));
+            assert!(Arc::ptr_eq(&resources.placed_brush_owner(&p.key).unwrap(), &mounted.doc));
+            assert!(host.placed_brush_owner(&p.key).is_none_or(|owner| Arc::ptr_eq(&owner, &mounted.doc)));
+            assert_eq!(mounted.preview, !allowed);
+            if allowed {
+                assert!(Arc::ptr_eq(mounted, &cached.unwrap()));
+                assert!(Arc::ptr_eq(&mounted.bytes, &bytes));
+                assert!(!Arc::ptr_eq(mounted, &first), "the caller reads the placement for itself");
+                assert!(mounted.doc.symbols.iter().any(|s| s.name == "Star"));
+            } else {
+                assert!(cached.is_none_or(|read| read.preview && Arc::ptr_eq(&read.bytes, &preview_bytes)));
+                assert!(Arc::ptr_eq(&mounted.bytes, &preview_bytes));
+                assert!(read_cached_file(&p, &bytes).is_none(), "the denied placement has no full read for this caller");
+                assert!(mounted.doc.symbols.is_empty());
+            }
+        }
+        CALLER.set(0);
+    }
+
+    #[test]
+    fn resources_find_a_nested_placement_in_read_art_for_another_caller() {
+        check_nested_read_placements(false, false);
+    }
+
+    #[test]
+    fn resources_find_a_nested_placement_in_stored_brush_art_for_another_caller() {
+        check_nested_read_placements(true, false);
+    }
+
+    #[test]
+    fn resources_find_nested_placements_in_already_mounted_parents() {
+        check_nested_read_placements(false, true);
+        check_nested_read_placements(true, true);
+    }
+
+    fn check_nested_read_placements(brush_art: bool, mounted_parent: bool) {
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        set_read_check(test_read_check);
+        for (source_allowed, placement_allowed) in [(true, true), (false, true), (true, false)] {
+            CALLER.set(0);
+            let outer = placed(&format!("resources-nested-{brush_art}-{mounted_parent}-{source_allowed}-{placement_allowed}"));
+            let inner = placed("inner");
+            let source = PlacedDocument {
+                link: LinkInfo::new(if source_allowed { "/art/inner.vectorcraft" } else { "/art/resources-denied.vectorcraft" }),
+                ..inner.within(&outer)
+            };
+            let bytes = Arc::new(b"leaf".to_vec());
+            let first = read(&source, &bytes).unwrap();
+            let placement = PlacedDocument {
+                link: LinkInfo::new(if placement_allowed { "/art/inner.vectorcraft" } else { "/art/resources-denied.vectorcraft" }),
+                ..inner
+            };
+            let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
+            blob.proxy = Some(blob.bytes.clone());
+            let preview_bytes = blob.bytes.clone();
+            let mut file = Document::new(40.0, 20.0);
+            file.layers.clear();
+            file.images.insert(placement.key.clone(), blob);
+            let art = Node::new(NodeId(52), NodeKind::PlacedDocument(Box::new(placement)));
+            let art = if brush_art {
+                file.mounted_art.push((Arc::new(art), serde_json::Value::Null));
+                Node::group(NodeId(0), vec![])
+            } else {
+                art
+            };
+            let frame = file.artboards[0].rect;
+
+            CALLER.set(1);
+            let parent_bytes = Arc::new(b"parent".to_vec());
+            prime_with_inks(&outer, parent_bytes.clone(), None, (file, art, frame));
+            let mut host = Document::new(100.0, 100.0);
+            host.images.insert(outer.key.clone(), ImageBlob { bytes: parent_bytes, ..ImageBlob::new("application/json", vec![]) });
+            assert!(host.read_placements().placements.is_empty(), "the nested placement exists only in the parent's stored art");
+            assert!(!kept_read(&source.key).unwrap().here);
+
+            if mounted_parent {
+                let parent = kept_read(&outer.key).unwrap().read;
+                add_resources(&mut host, &parent.named_resources(&outer.key), &outer.key, "");
+                Arc::make_mut(&mut host.placed_reads.named).insert(outer.key.clone(), parent);
+            }
+            let resources = host.with_read_resources().unwrap();
+            let mounted = &resources.placed_reads.named[&source.key];
+            let allowed = source_allowed && placement_allowed;
+            assert_eq!(mounted.preview, !allowed);
+            if allowed {
+                assert!(Arc::ptr_eq(&mounted.bytes, &bytes));
+                assert!(!Arc::ptr_eq(mounted, &first));
+                assert!(mounted.doc.symbols.iter().any(|s| s.name == "Star"));
+            } else {
+                assert!(Arc::ptr_eq(&mounted.bytes, &preview_bytes));
+                assert!(mounted.doc.symbols.is_empty());
+                assert!(read_cached_file(&source, &bytes).is_none());
+            }
+        }
+        CALLER.set(0);
+    }
+
+    #[test]
+    fn resources_find_a_readable_placement_for_another_caller() {
+        set_loader(stub_loader);
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        set_read_check(test_read_check);
+        for images in [false, true] {
+            for allowed in [false, true] {
+                CALLER.set(0);
+                let source = placed(&format!("resources-placement-{images}-{allowed}"));
+                let bytes = Arc::new(b"leaf".to_vec());
+                let mut file = stub_loader(&source, &bytes).unwrap();
+                if !images {
+                    file.0.images.clear();
+                }
+                let first = prime_with_inks(&source, bytes.clone(), None, file);
+                let denied = PlacedDocument { link: LinkInfo::new("/art/resources-denied.vectorcraft"), ..source.clone() };
+                let p = if allowed { source } else { denied.clone() };
+                let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
+                blob.proxy = Some(blob.bytes.clone());
+                let preview_bytes = blob.bytes.clone();
+                let mut host = Document::new(100.0, 100.0);
+                host.images.insert(p.key.clone(), blob);
+                let layer = host.layers[0].id;
+                for (i, placement) in [denied, p.clone()].into_iter().enumerate() {
+                    let node = Node::new(NodeId(100 + i as u64), NodeKind::PlacedDocument(Box::new(placement)));
+                    host.insert(Some(layer), i, node).unwrap();
+                }
+
+                CALLER.set(1);
+                assert!(!kept_read(&p.key).unwrap().here);
+                let resources = host.with_read_resources().unwrap();
+                let mounted = &resources.placed_reads.named[&p.key];
+                assert_eq!(mounted.preview, !allowed);
+                if allowed {
+                    assert!(Arc::ptr_eq(&mounted.bytes, &bytes));
+                    assert!(mounted.doc.symbols.iter().any(|s| s.name == "Star"));
+                    assert_eq!(Arc::ptr_eq(mounted, &first), !images);
+                } else {
+                    assert!(Arc::ptr_eq(&mounted.bytes, &preview_bytes));
+                    assert!(mounted.doc.symbols.is_empty());
+                }
+
+                CALLER.set(2);
+                assert!(!kept_read(&p.key).unwrap().here);
+                let owner = host.placed_brush_owner(&p.key);
+                if allowed {
+                    assert!(owner.unwrap().symbols.iter().any(|s| s.name == "Star"));
+                } else {
+                    let owner = owner.unwrap();
+                    let preview = read_preview(&p.key, p.natural(), &preview_bytes).unwrap();
+                    assert!(Arc::ptr_eq(&owner, &preview.doc));
+                    assert!(Arc::ptr_eq(&owner.images["preview"].bytes, &preview_bytes));
+                    assert!(owner.symbols.is_empty());
+                    assert!(first.doc.images.keys().all(|key| !owner.images.contains_key(key)));
+                }
+            }
+        }
+        CALLER.set(0);
     }
 
     /// A caller that can't read the file again is given the preview that its own document holds, and
