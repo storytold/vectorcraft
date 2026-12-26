@@ -1,0 +1,3 @@
+# Don't Fill Open Paths: effects on paths of open and closed subpaths
+
+With File › Document Setup › Don't Fill Open Paths on, the effects of a path with open and closed subpaths, and those of its fills, measure the whole path, so the fill of the closed subpaths stays inside its stroke. The fill of a group paints the subpaths of its members that were closed before their effects. Object › Expand keeps the hidden fill of the open subpaths as a path of its own, where the effects put it. Tests are in `crates/effects/src/tests.rs`, `crates/effects/src/group/tests.rs` and `crates/engine-tests-draw/src/tests/open_path_fills.rs`. Headline numbers unchanged.

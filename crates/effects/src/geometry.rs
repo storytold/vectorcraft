@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::Affine;
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, open_fills};
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
 /// Whether a visible effect uses the object's ID as its random seed: a Transform effect with Random
@@ -41,6 +41,13 @@ pub struct GeomContext<'a> {
     /// ([`vectorcraft_plugins::deferred`]). When `None`, it is the object `seed` names, `item` and
     /// the effect's index in the list being applied.
     pub stage: Option<vectorcraft_plugins::deferred::Stage>,
+    /// The path or compound path that has these effects, as it is before them. A fill that paints
+    /// only some of its subpaths ([`open_fills::CLOSED_PARTS`]) goes by the subpaths it has there,
+    /// since the object's effects can close an open one or join it to another. `None` where the
+    /// object's effects are in the geometry already.
+    pub source: Option<&'a Node>,
+    /// The subpaths that the fill of [`Self::item`] paints, where it holds them itself.
+    pub part: Option<&'a open_fills::FillPart>,
     /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
     /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
     pub ran: Option<craft_geom::Affine>,
@@ -60,7 +67,7 @@ impl<'a> GeomContext<'a> {
             _ => FillRule::NonZero,
         };
         let stroke = n.appearance.stroke().filter(|s| !s.paint.is_none() && s.width > 0.0);
-        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), item: None, doc: None, stage: None, ran: None }
+        Self { stroke, rule, seed: n.id.0, appearance: Some(&n.appearance), source: Some(n), ..Self::default() }
     }
 
     /// The context of the effects on the object's fills and strokes, once `carry`'s pass applied
@@ -88,8 +95,8 @@ impl<'a> GeomContext<'a> {
     pub fn item(self, item: &'a AppearanceItem) -> Self {
         let at = self.appearance.and_then(|a| a.items.iter().position(|i| std::ptr::eq(i, item)));
         match item {
-            AppearanceItem::Stroke(s) => Self { stroke: Some(s), item: at, ..self },
-            AppearanceItem::Fill(_) => Self { item: at, ..self },
+            AppearanceItem::Stroke(s) => Self { stroke: Some(s), item: at, part: None, ..self },
+            AppearanceItem::Fill(f) => Self { item: at, part: f.part.as_deref(), ..self },
         }
     }
 }
@@ -462,12 +469,24 @@ pub fn apply_geometry_bez_showing(
 #[derive(Clone, Debug, Default)]
 pub struct Steps(Vec<Step>);
 
+/// Which evaluation of an effect a [`Step`] keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepAt {
+    /// The list the effect is in: the object's, or the index of the fill or stroke whose effects it
+    /// is in ([`GeomContext::item`]).
+    list: Option<usize>,
+    /// The object's effects run again for a fill that paints a [`Part`] of its path.
+    again: bool,
+    /// The effect runs on the part that such a fill paints, and not on the whole path.
+    part: bool,
+    /// The effect's place among those the chain runs.
+    effect: usize,
+}
+
 /// One effect's result in [`Steps`], and what it was given.
 #[derive(Clone, Debug)]
 struct Step {
-    /// The list the effect is in (the object's, or the index of the fill or stroke whose effects
-    /// it is in, [`GeomContext::item`]) and its place among those the chain runs.
-    at: (Option<usize>, usize),
+    at: StepAt,
     bounds: Rect,
     limit: Budget,
     input: PathData,
@@ -483,12 +502,7 @@ impl Steps {
 
     /// What the effect at `at` made of `input` with reference box `bounds` within `limit`, when it
     /// was given just that last time; else it runs `make` and keeps what it makes.
-    fn made(
-        &mut self,
-        at: (Option<usize>, usize),
-        (input, bounds, limit): (&PathData, Rect, Budget),
-        make: impl FnOnce() -> Option<PathData>,
-    ) -> Option<PathData> {
+    fn made(&mut self, at: StepAt, (input, bounds, limit): (&PathData, Rect, Budget), make: impl FnOnce() -> Option<PathData>) -> Option<PathData> {
         let i = self.0.iter().position(|s| s.at == at);
         if let Some(s) = i.and_then(|i| self.0.get(i)).filter(|s| s.bounds == bounds && s.limit == limit && s.input == *input) {
             return s.made.clone();
@@ -516,8 +530,431 @@ pub(crate) fn chain(
     bounds: Rect,
     ctx: &GeomContext,
     budget: Budget,
-    (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
+    out: (Option<&mut Carry>, Option<Showing<'_>>),
 ) -> Option<PathData> {
+    let (whole, part) = run(effects, path, bounds, ctx, budget, None, out)?;
+    Some(part.map_or(whole, |p| p.path))
+}
+
+/// [`apply_geometry_carrying_within`] with, for a fill that paints a [`Part`] of its path, the whole
+/// path as the effects leave it, which the effects after them measure, and the [`Places`] of the part
+/// in it when they are known.
+pub(crate) fn apply_geometry_measured_within(
+    effects: &[Effect],
+    path: &PathData,
+    bounds: Rect,
+    ctx: &GeomContext,
+    budget: Budget,
+    carry: &mut Carry,
+) -> (PathData, Option<(PathData, Option<Places>)>) {
+    match run(effects, path, bounds, ctx, budget, None, (Some(carry), None)) {
+        Some((whole, Some(part))) => {
+            let places = part.at.map(|at| Places { at, count: whole.subpaths.len() });
+            (part.path, Some((whole, places)))
+        }
+        Some((whole, None)) => (whole, None),
+        // Without overlays to show, the chain always comes to its end.
+        None => (path.clone(), None),
+    }
+}
+
+/// The places of the subpaths of a [`Part`] among the `count` subpaths of its whole path.
+#[derive(Clone, Debug)]
+pub(crate) struct Places {
+    at: Vec<usize>,
+    count: usize,
+}
+
+impl Places {
+    /// Does the geometry effect `id` go by the place of a subpath in its path (the noise of Roughen and
+    /// Tweak)?
+    fn counts(id: &str) -> bool {
+        matches!(id, "distort.roughen" | "distort.tweak")
+    }
+
+    /// These places once effect `id` ran on the part: `None` when it does not keep them.
+    pub(crate) fn after(self, id: &str) -> Option<Self> {
+        open_fills::keeps_places(id).then_some(self)
+    }
+
+    /// These places once an effect made `next`, whole copies, of `whole`: without the subpaths that have
+    /// no anchors when it left them out ([`places_without_empty`]).
+    pub(crate) fn drawn(self, whole: &PathData, next: &[PathData]) -> Self {
+        let drawn = places_without_empty(&self.at, whole).filter(|_| !next.iter().any(has_empty));
+        drawn.map_or(self, |(at, count)| Self { at, count })
+    }
+
+    /// What `make`, the effect `id`, makes of `part`, the subpaths at these places or whole copies of
+    /// them. An effect that goes by the places of the subpaths finds each at its own, with a single
+    /// point at every other place.
+    pub(crate) fn apply(&self, id: &str, part: &PathData, make: impl FnOnce(&PathData) -> Option<PathData>) -> Option<PathData> {
+        let copies = if self.at.is_empty() { 0 } else { part.subpaths.len() / self.at.len() };
+        let made = copies * self.count;
+        let places = followed_places(Some(&self.at), self.count, made).filter(|places| Self::counts(id) && places.len() == part.subpaths.len());
+        let (Some(places), Some(point)) = (places, part.subpaths.iter().find_map(|sp| sp.anchors.first())) else { return make(part) };
+        let mut whole = vec![craft_geom::SubPath::polyline(&[point.p], false); made];
+        for (&place, sp) in places.iter().zip(&part.subpaths) {
+            whole.get_mut(place)?.clone_from(sp);
+        }
+        let out = make(&PathData::new(whole))?;
+        Some(PathData::new(places.iter().filter_map(|&place| out.subpaths.get(place).cloned()).collect()))
+    }
+}
+
+/// The subpaths of a path that a fill paints: the closed ones ([`open_fills::CLOSED_PARTS`]), or the
+/// open ones ([`open_fills::OPEN_PARTS`]).
+#[derive(Clone, Debug, Default)]
+struct Part {
+    path: PathData,
+    /// See [`open_fills::FillPart::at`].
+    at: Option<Vec<usize>>,
+    /// See [`open_fills::FillPart::reclosed`].
+    reclosed: bool,
+}
+
+/// The place of each subpath that had a place `at` among `count`, once effects that keep the places of
+/// subpaths ([`open_fills::keeps_places`]) made `made` subpaths of them. `None` when those are not the
+/// same subpaths, once or in copies.
+pub(crate) fn followed_places(at: Option<&[usize]>, count: usize, made: usize) -> Option<Vec<usize>> {
+    let at = at.filter(|_| count > 0 && made > 0 && made.is_multiple_of(count))?;
+    Some((0..made / count).flat_map(|copy| at.iter().map(move |i| copy * count + i)).collect())
+}
+
+/// Does `path` hold a subpath without anchors?
+pub(crate) fn has_empty(path: &PathData) -> bool {
+    path.subpaths.iter().any(|sp| sp.anchors.is_empty())
+}
+
+/// The places `at` among the subpaths of `path` once those without anchors are left out of it, as a
+/// Transform effect that makes copies does ([`distort::drop_empty_subpaths`]), and how many subpaths are
+/// left. `None` when it has none without anchors.
+pub(crate) fn places_without_empty(at: &[usize], path: &PathData) -> Option<(Vec<usize>, usize)> {
+    if !has_empty(path) {
+        return None;
+    }
+    let mut left = 0;
+    let mut places = vec![];
+    for (i, _) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.anchors.is_empty()) {
+        if at.binary_search(&i).is_ok() {
+            places.push(left);
+        }
+        left += 1;
+    }
+    Some((places, left))
+}
+
+impl Part {
+    /// The part of `path` that the effect `id` keeps. `at`: the places of the subpaths of `path`.
+    fn kept(id: &str, path: &PathData, at: Option<Vec<usize>>, reclosed: bool) -> Self {
+        let closed = id == open_fills::CLOSED_PARTS;
+        let at = at.map(|at| at.into_iter().zip(&path.subpaths).filter(|(_, sp)| sp.closed == closed).map(|(i, _)| i).collect());
+        Self { path: open_fills::parts(id, path).unwrap_or_default(), at, reclosed }
+    }
+
+    /// The part of `path`, a whole path, that the effect `id` keeps.
+    fn of(id: &str, path: &PathData) -> Self {
+        Self::kept(id, path, Some((0..path.subpaths.len()).collect()), false)
+    }
+
+    /// The part that was at the places `at` of `whole` ([`followed_places`]) once the effect `id` made
+    /// `next` of it. `reclosed`: as it was for that part. `None` when the effect keeps no places.
+    fn followed(id: &str, (at, reclosed): (Option<&[usize]>, bool), whole: &PathData, next: &PathData) -> Option<Self> {
+        if !open_fills::keeps_places(id) {
+            return None;
+        }
+        let drawn = at.and_then(|at| places_without_empty(at, whole)).filter(|_| !has_empty(next));
+        let (at, count) = drawn.as_ref().map_or((at, whole.subpaths.len()), |(at, count)| (Some(at.as_slice()), *count));
+        let at = followed_places(at, count, next.subpaths.len())?;
+        let subpaths = at.iter().filter_map(|&i| next.subpaths.get(i).cloned()).collect();
+        Some(Self { path: PathData { subpaths }, at: Some(at), reclosed: reclosed || !open_fills::keeps_ends(id) })
+    }
+
+    /// The part that the effect `id` made of the geometry `part` alone, `made`, as it made `next` of
+    /// `whole`. A Transform effect can make fewer copies of the whole path, which is larger: the part
+    /// then has no more of them.
+    fn remade(id: &str, (part, mut made): (&PathData, PathData), (whole, next): (&PathData, &PathData)) -> Self {
+        let drawn = |path: &PathData| path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count();
+        if id == "distort.transform"
+            && let Some(copies) = drawn(next).checked_div(drawn(whole))
+        {
+            distort::drop_empty_subpaths(&mut made);
+            made.subpaths.truncate(copies * drawn(part));
+        }
+        Self { path: made, at: None, reclosed: true }
+    }
+
+    /// Keep this part on `item`, a fill whose first effect gives a part of its path: the path holds
+    /// effects of the object, so that its subpaths do not tell the part.
+    fn keep(self, item: &mut AppearanceItem) {
+        if let AppearanceItem::Fill(f) = item {
+            f.part = Some(Arc::new(self.into()));
+        }
+    }
+}
+
+impl From<Part> for open_fills::FillPart {
+    fn from(part: Part) -> Self {
+        Self { path: part.path, at: part.at, reclosed: part.reclosed }
+    }
+}
+
+/// The part that `item`, a fill that paints one, holds ([`Part::keep`]).
+fn kept_part(item: &AppearanceItem) -> Option<&open_fills::FillPart> {
+    match item {
+        AppearanceItem::Fill(f) if paints_part(item) => f.part.as_deref(),
+        _ => None,
+    }
+}
+
+/// Keep, on each fill of `one` that paints a [`Part`] of its path, that part of the path as it is: the
+/// effects of the object are to be applied to the path one by one ([`advanced_parts`]), and one of them
+/// can close or join its subpaths.
+pub(crate) fn start_parts(one: &mut Node) {
+    if !one.appearance.items.iter().any(paints_part) {
+        return;
+    }
+    let Some((path, _)) = crate::reshape::leaf_geometry(one) else { return };
+    // Fills that paint the same subpaths share them.
+    let mut parts: Vec<(String, Arc<open_fills::FillPart>)> = vec![];
+    for item in one.appearance.items.iter_mut().filter(|i| paints_part(i)) {
+        let Some(id) = item.effects().first().map(|e| e.id.clone()) else { continue };
+        let known = parts.iter().find(|(part, _)| *part == id).map(|(_, part)| part.clone());
+        let part = known.unwrap_or_else(|| {
+            let part: Arc<open_fills::FillPart> = Arc::new(Part::of(&id, &path).into());
+            parts.push((id, part.clone()));
+            part
+        });
+        if let AppearanceItem::Fill(f) = item {
+            f.part = Some(part);
+        }
+    }
+}
+
+/// Does one of `items` keep the [`Part`] of its path that it paints ([`start_parts`]) and need it: does
+/// the path no longer tell the part by which of its subpaths are closed?
+pub(crate) fn needs_parts(items: &[AppearanceItem]) -> bool {
+    items.iter().filter_map(kept_part).any(|part| part.reclosed || part.at.is_none())
+}
+
+/// Let the subpaths of the path of `items` tell each [`Part`] that they paint.
+pub(crate) fn forget_parts(items: &mut [AppearanceItem]) {
+    for i in items {
+        if let AppearanceItem::Fill(f) = i {
+            f.part = None;
+        }
+    }
+}
+
+/// The subpaths without anchors are left out of `path`, the path of `items`: each [`Part`] that they
+/// keep finds its subpaths among those that are left ([`places_without_empty`]).
+pub(crate) fn parts_without_empty(items: &mut [AppearanceItem], path: &PathData) {
+    if !has_empty(path) {
+        return;
+    }
+    for i in items {
+        if let AppearanceItem::Fill(f) = i
+            && let Some(part) = &mut f.part
+        {
+            let part = Arc::make_mut(part);
+            part.at = part.at.as_deref().and_then(|at| places_without_empty(at, path)).map(|(at, _)| at);
+            distort::drop_empty_subpaths(&mut part.path);
+        }
+    }
+}
+
+/// The fills and strokes `items` of a path, once effect `id` with params `p`, whose reference box is
+/// `b`, made `next` of the path, which was `whole`: each part they keep has taken the effect too.
+/// The parts together keep to `limit`, or to what they cost already where that is more. `None` when the
+/// effect is left out for one of them, and so for the path. The inner one is `None` when they keep no
+/// part.
+pub(crate) fn advanced_parts(
+    items: &[AppearanceItem],
+    (id, p, b): (&str, &Value, Rect),
+    (whole, next): (&PathData, &PathData),
+    ctx: &GeomContext,
+    limit: Budget,
+) -> Option<Option<Vec<AppearanceItem>>> {
+    if !items.iter().any(paints_part) {
+        return Some(None);
+    }
+    // Fills that paint the same subpaths share them.
+    let mut parts: Vec<(&open_fills::FillPart, Option<Arc<open_fills::FillPart>>)> = vec![];
+    for part in items.iter().filter_map(kept_part) {
+        if parts.iter().all(|(p, _)| *p != part) {
+            parts.push((part, None));
+        }
+    }
+    let held = parts.iter().fold(Budget { anchors: 0, lines: 0 }, |all, (part, _)| all.plus(Budget::of(&part.path)));
+    let mut left = limit.at_least(held);
+    for (part, made) in &mut parts {
+        let part = match Part::followed(id, (part.at.as_deref(), part.reclosed), whole, next) {
+            Some(part) => part,
+            None if part.path.is_empty() => Part::default(),
+            None => {
+                // The whole path was charged for the copies the effect makes.
+                let again = || apply_one(id, p, &part.path, b, ctx, left, false);
+                let made = vectorcraft_doc::live::without_second_charge(vectorcraft_doc::live::generation_refusals(), again)?;
+                Part::remade(id, (&part.path, made), (whole, next))
+            }
+        };
+        let cost = Budget::of(&part.path);
+        if !left.fits(cost) {
+            note_incomplete_effect();
+            return None;
+        }
+        left = left.minus(cost);
+        *made = Some(Arc::new(part.into()));
+    }
+    let mut out = items.to_vec();
+    for (item, source) in out.iter_mut().zip(items) {
+        let made = kept_part(source).and_then(|part| parts.iter().find(|(p, _)| *p == part)).and_then(|(_, made)| made.clone());
+        if let (AppearanceItem::Fill(f), Some(made)) = (item, made) {
+            f.part = Some(made);
+        }
+    }
+    Some(Some(out))
+}
+
+/// `m` is the path or compound path `n` with the geometry effects of the object in its geometry.
+/// Keep, on each fill of `m` that paints a [`Part`] of its path, that part as those effects make it:
+/// the subpaths of `m` do not tell it.
+pub fn keep_parts(n: &Node, m: &mut Node, doc: Option<&Document>) {
+    if !n.appearance.effects.iter().any(crate::group::can_close) || !n.appearance.items.iter().any(paints_part) {
+        return;
+    }
+    let Some((path, _)) = crate::reshape::leaf_geometry(m) else { return };
+    let ctx = GeomContext { doc, ..GeomContext::of(n) };
+    // Fills that paint the same subpaths share them, and the effects run once for them.
+    let mut parts: Vec<(&AppearanceItem, Option<Arc<open_fills::FillPart>>)> = vec![];
+    for (item, source) in m.appearance.items.iter_mut().zip(&n.appearance.items).filter(|(_, source)| paints_part(source)) {
+        let same = |of: &AppearanceItem| of.effects()[0].id == source.effects()[0].id && kept_part(of) == kept_part(source);
+        let known = parts.iter().find(|(of, _)| same(of)).map(|(_, part)| part.clone());
+        let part = known.unwrap_or_else(|| {
+            let part = part_after(source, &path, &ctx).map(|part| Arc::new(part.into()));
+            parts.push((source, part.clone()));
+            part
+        });
+        if let (AppearanceItem::Fill(f), Some(part)) = (item, part) {
+            f.part = Some(part);
+        }
+    }
+}
+
+/// `item` of a new path `path`, which has the geometry effects of the object of `ctx` in it, made
+/// from `source`, the object's own fill or stroke: it keeps the [`Part`] that it paints, which `path`
+/// does not tell. Unchanged when `path` does.
+pub(crate) fn with_part(mut item: AppearanceItem, source: &AppearanceItem, path: &PathData, ctx: &GeomContext) -> AppearanceItem {
+    if ctx.source.is_some_and(|n| n.appearance.effects.iter().any(crate::group::can_close))
+        && let Some(part) = part_after(source, path, ctx)
+    {
+        part.keep(&mut item);
+    }
+    item
+}
+
+/// The [`Part`] that `item`, a fill of the object of `ctx`, paints of `path`, the object's path after
+/// its geometry effects. `None` when it paints the whole path.
+fn part_after(item: &AppearanceItem, path: &PathData, ctx: &GeomContext) -> Option<Part> {
+    let e = item.effects().first().filter(|_| paints_part(item))?;
+    row_part(e, path, &ctx.item(item), Budget::EFFECTS, None)
+}
+
+/// Does `item` paint a [`Part`] of its path? The effect for it is the first of its effects.
+pub(crate) fn paints_part(item: &AppearanceItem) -> bool {
+    item.effects().first().is_some_and(|e| open_fills::is_part_effect(&e.id))
+}
+
+/// The part of `path` that a fill with the effect `e` first paints: the one it keeps ([`Part::keep`]),
+/// or the subpaths of `path` that `e` tells. An effect of the object that can close an open subpath, or
+/// join it to another, runs again on the part that the object's path has before it. `None` when
+/// `showing` has no result for a live-effect plug-in in it.
+fn row_part(e: &Effect, path: &PathData, ctx: &GeomContext, budget: Budget, showing: Option<&mut Steps>) -> Option<Part> {
+    if let Some(part) = ctx.part {
+        return Some(Part { path: part.path.clone(), at: part.at.clone(), reclosed: part.reclosed });
+    }
+    let source = ctx.source.filter(|n| ctx.item.is_some() && n.appearance.effects.iter().any(crate::group::can_close));
+    let Some((n, (path, _))) = source.and_then(|n| Some((n, crate::reshape::leaf_geometry(n)?))) else {
+        return Some(Part::of(&e.id, path));
+    };
+    let object = GeomContext { doc: ctx.doc, ..GeomContext::of(n) };
+    let bounds = path.bounds().unwrap_or_default();
+    let start = Part::of(&e.id, &path);
+    // What the plug-ins of the object show is shown for the whole path.
+    let mut shown = vec![];
+    let showing = showing.map(|steps| (&mut shown, steps));
+    // The object's path was charged for the copies these effects make.
+    let again = || run(&n.appearance.effects, &path, bounds, &object, budget, Some(start), (None, showing));
+    let (_, part) = vectorcraft_doc::live::without_second_charge(vectorcraft_doc::live::generation_refusals(), again)?;
+    Some(part.unwrap_or_default())
+}
+
+/// One effect of a chain, and what it is given besides the geometry.
+struct Link<'a> {
+    e: &'a Effect,
+    p: &'a Value,
+    bounds: Rect,
+    limit: Budget,
+    ctx: &'a GeomContext<'a>,
+    at: StepAt,
+}
+
+impl Link<'_> {
+    /// What the effect makes of `input`: the inner `None` when it is left out, the outer one when
+    /// `showing` needs the result of a plug-in that is not in the cache. `part`: `input` is the part
+    /// that a fill paints. `shows`: whether what a plug-in shows is gathered.
+    fn apply(&self, input: &PathData, (part, shows): (bool, bool), showing: &mut Option<Showing<'_>>) -> Option<Option<PathData>> {
+        let Self { e, p, bounds, limit, ctx, at } = *self;
+        let one = || apply_one(&e.id, p, input, bounds, ctx, limit, false);
+        Some(match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
+            (Some((out, _)), Some(plugin)) => {
+                let ran = vectorcraft_plugins::effect::cached(plugin, p, input, bounds, ctx.rule, ctx.paints())?;
+                // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
+                // with it, so that the canvas shows nothing for geometry drawing left out.
+                if limit.fits(Budget::of(&ran.path)) {
+                    if shows {
+                        out.extend(ran.overlay);
+                    }
+                    Some(ran.path)
+                } else {
+                    None
+                }
+            }
+            (Some((_, steps)), None) => steps.made(StepAt { part, ..at }, (input, bounds, limit), one),
+            (None, _) => one(),
+        })
+    }
+
+    /// What the effect makes of `whole`, and of the `part` of it that a fill paints. It measures
+    /// `whole` for both, and is left out for both when it is for one.
+    fn apply_part(&self, whole: &PathData, part: &Part, showing: &mut Option<Showing<'_>>) -> Option<Option<(PathData, Part)>> {
+        let refusals = vectorcraft_doc::live::generation_refusals();
+        let Some(next) = self.apply(whole, (false, false), showing)? else { return Some(None) };
+        // An effect can go by the place of a subpath in the path (the noise of Roughen).
+        let part = match Part::followed(&self.e.id, (part.at.as_deref(), part.reclosed), whole, &next) {
+            Some(part) => part,
+            // The whole path was charged for the copies the effect makes.
+            None => match vectorcraft_doc::live::without_second_charge(refusals, || self.apply(&part.path, (true, true), showing))? {
+                Some(made) => Part::remade(&self.e.id, (&part.path, made), (whole, &next)),
+                None => return Some(None),
+            },
+        };
+        Some(Some((next, part)))
+    }
+}
+
+/// [`chain`], for the whole path and for the [`Part`] of it that a fill paints, once an effect of the
+/// list gives one or from the start with `part`. Each effect measures the whole path, so that the fill
+/// is where it is when it paints every subpath.
+fn run(
+    effects: &[Effect],
+    path: &PathData,
+    bounds: Rect,
+    ctx: &GeomContext,
+    budget: Budget,
+    mut part: Option<Part>,
+    (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
+) -> Option<(PathData, Option<Part>)> {
+    let again = part.is_some();
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
     let fx = optimize_geometry_effects(&visible_fx, offsets_first(ctx));
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
@@ -532,39 +969,36 @@ pub(crate) fn chain(
     // counts the raster effects as they are then drawn.
     let mut ran = Cow::Borrowed(effects);
     for (at, e) in fx.into_iter().enumerate() {
+        if part.as_ref().map_or(&cur, |p| &p.path).is_empty() {
+            break;
+        }
+        if open_fills::is_part_effect(&e.id) {
+            part = Some(match part {
+                Some(p) => Part::kept(&e.id, &p.path, p.at, p.reclosed),
+                None if first => row_part(e, &cur, ctx, budget, showing.as_mut().map(|(_, steps)| &mut **steps))?,
+                None => Part::of(&e.id, &cur),
+            });
+            continue;
+        }
         if !first {
             b = cur.bounds().unwrap_or(b);
         }
         first = false;
-        if cur.is_empty() {
-            break;
-        }
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
         let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
         distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
-        let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
-            (Some((out, _)), Some(plugin)) => {
-                let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
-                // Kept as `apply_one` keeps a plug-in's geometry: only when it fits. The overlay goes
-                // with it, so that the canvas shows nothing for geometry drawing left out.
-                if limit.fits(Budget::of(&ran.path)) {
-                    out.extend(ran.overlay);
-                    Some(ran.path)
-                } else {
-                    None
-                }
-            }
-            (Some((_, steps)), None) => {
-                steps.made((ctx.item, at), (&cur, b, limit), || apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false))
-            }
-            (None, _) => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit, false),
+        let place = StepAt { list: ctx.item, again, part: false, effect: at };
+        let link = Link { e, p: &p, bounds: b, limit, ctx: &ctx.at(effects, e), at: place };
+        let next = match &part {
+            None => link.apply(&cur, (false, true), &mut showing)?.map(|next| (next, None)),
+            Some(part) => link.apply_part(&cur, part, &mut showing)?.map(|(next, part)| (next, Some(part))),
         };
-        if let Some(next) = next {
+        if let Some((next, made)) = next {
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
-            cur = next;
+            (cur, part) = (next, made);
         } else if e.id == "distort.transform"
             && !crate::raster::holds_back(e)
             && let Some(i) = index
@@ -576,7 +1010,7 @@ pub(crate) fn chain(
             }
         }
     }
-    Some(cur)
+    Some((cur, part))
 }
 
 /// Convenience wrapper on kurbo paths.
@@ -880,7 +1314,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
         _ => match id.strip_prefix("warp.").and_then(WarpStyle::from_id) {
             Some(style) => warp::warp(path, b, style, p, max),
             // Don't Fill Open Paths draws a path's open and closed subpaths apart.
-            None => vectorcraft_doc::open_fills::parts(id, path).unwrap_or_else(|| path.clone()),
+            None => open_fills::parts(id, path).unwrap_or_else(|| path.clone()),
         },
     }
 }

@@ -8221,6 +8221,119 @@ fn a_groups_fill_leaves_out_the_open_paths_its_own_effects_close() {
     }
 }
 
+/// The region of an open clipping path stays out of the fill around it beside a member that its own
+/// effect reshapes, as it does without one: also when the clipping path has an effect that leaves it
+/// open.
+#[test]
+fn a_groups_fill_leaves_out_an_open_clipping_path_beside_a_member_with_an_effect() {
+    for own in [None, Some("addon.path.split"), Some("addon.path.dashes")] {
+        fill_leaves_out_an_open_clipping_path(own);
+    }
+}
+
+fn fill_leaves_out_an_open_clipping_path(own: Option<&str>) {
+    let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+    let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let mut clip = Node::path(NodeId(2), PathData::single(line), Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    // One long dash: the first anchors, which enclose an area.
+    clip.appearance.effects.extend(own.map(|id| effect(id, serde_json::json!({"dash1": 35.0, "gap1": 100.0}))));
+    let mut mask = Node::group(NodeId(3), vec![Arc::new(clip), Arc::new(Node::path(NodeId(4), square(60.0), Appearance::default()))]);
+    if let NodeKind::Group { clip, .. } = &mut mask.kind {
+        *clip = true;
+    }
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let first = with_effect(Node::path(NodeId(1), square(0.0), Appearance::default()), offset_10());
+    let mut g = Node::group(NodeId(10), vec![Arc::new(first), Arc::new(mask)]);
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+    g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 1.0})));
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+    let mut rights = vec![];
+    drawn.walk(&mut |n| {
+        if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+            && let Some(b) = n.geometric_bounds()
+        {
+            rights.push(b.x1);
+        }
+    });
+    assert!(!rights.is_empty(), "{own:?}: the square is filled");
+    assert!(rights.iter().all(|x| *x < 50.0), "{own:?}: the fill reaches {rights:?}");
+}
+
+/// The fill of a group leaves out the open steps of a blend in it whose own effect closes them, in
+/// a repeat too, and paints them with the setting off.
+#[test]
+fn a_groups_fill_leaves_out_the_open_steps_a_live_members_own_effect_closes() {
+    let bare = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let key = |id, x: f64| {
+        let line = craft_geom::SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 20.0, 0.0), Point::new(x, 20.0)], false);
+        Arc::new(Node::path(NodeId(id), PathData::single(line), bare.clone()))
+    };
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    let blend = Node::new(NodeId(20), NodeKind::Blend { children: vec![key(21, 60.0), key(22, 120.0)], spec: Box::new(spec) });
+    let blend = with_effect(blend, offset_10());
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(30), NodeKind::Repeat(grid));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), bare.clone()));
+    for (what, live) in [("a blend", blend), ("a blend in a repeat", repeat)] {
+        for on in [false, true] {
+            let mut g = Node::group(NodeId(10), vec![square.clone(), Arc::new(live.clone())]);
+            g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+            g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 1.0})));
+            let mut d = Document::new(200.0, 100.0);
+            d.setup.dont_fill_open_paths = on;
+            let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+            let mut rights = vec![];
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    rights.push(b.x1);
+                }
+            });
+            assert!(!rights.is_empty(), "{what}, setting {on}: the square is filled");
+            assert_eq!(rights.iter().all(|x| *x < 50.0), on, "{what}, setting {on}: the fill reaches {rights:?}");
+        }
+    }
+}
+
+/// The fill of a group paints the closed steps of a blend at the size its own effect gives them, also
+/// when the blend is in a group with a 3D effect.
+#[test]
+fn a_groups_fill_paints_the_closed_steps_of_a_blend_with_its_own_effect() {
+    let blend = with_effect(blend_of_squares(), offset_10());
+    let solid = with_effect(Node::group(NodeId(5), vec![Arc::new(blend.clone())]), effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, member) in [("a blend", blend), ("a blend in a solid", solid)] {
+        for on in [false, true] {
+            let mut g =
+                with_effect(Node::group(NodeId(10), vec![Arc::new(member.clone())]), effect("distort.transform", serde_json::json!({"moveH": 1.0})));
+            g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+            let mut d = Document::new(800.0, 800.0);
+            d.setup.dont_fill_open_paths = on;
+            let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+            let mut right = f64::MIN;
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    right = right.max(b.x1);
+                }
+            });
+            // The last square ends at 400 pt, 410 pt with the offset, and moves by 1 pt.
+            assert!((right - 411.0).abs() < 1e-6, "{what}, setting {on}: the fill ends at {right}");
+        }
+    }
+}
+
 /// A path that was closed keeps the fill of its group when the group's own effect opens it.
 #[test]
 fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {
@@ -8242,6 +8355,135 @@ fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {
         }
     });
     assert_eq!(fills, [(true, Some(true))], "the square's dashes, with no effect left to drop them");
+}
+
+/// The fill of a group paints the closed subpath of a member with an open one where the effects of the
+/// group put it in the whole member: Roughen goes by the place of a subpath in its path.
+#[test]
+fn a_groups_fill_follows_the_closed_subpath_of_a_member_with_an_open_one() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let roughen = effect("distort.roughen", serde_json::json!({"size": 10, "detail": 5}));
+    let copies = effect("distort.transform", serde_json::json!({"moveV": 60, "copies": 1}));
+    let close = effect("addon.path.close", serde_json::json!({}));
+    let outline = effect("path.offsetPath", serde_json::json!({"offset": 0.001}));
+    for (what, effects, count) in [
+        ("closed", vec![close.clone(), roughen.clone()], 1),
+        ("copied", vec![close.clone(), copies, roughen.clone()], 2),
+        ("split", vec![close, roughen, outline], 1),
+    ] {
+        for name in [None, Some(format!("{}#0", open_fills::OPEN_PARTS))] {
+            let corner = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)).subpaths[0].clone();
+            let mut member = Node::path(NodeId(1), PathData::new(vec![corner, square]), Appearance::default());
+            member.name = name.clone();
+            let mut g = Node::group(NodeId(10), vec![Arc::new(member)]);
+            g.appearance.effects = effects.clone();
+            g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+            let fills = |on: bool| {
+                let mut d = Document::new(200.0, 200.0);
+                d.setup.dont_fill_open_paths = on;
+                let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+                let mut subpaths = vec![];
+                drawn.walk(&mut |n| {
+                    if let NodeKind::Path { path, .. } = &n.kind
+                        && n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    {
+                        subpaths.extend(path.subpaths.clone());
+                    }
+                });
+                subpaths
+            };
+            let lefts = |all: &[craft_geom::SubPath]| {
+                let mut xs: Vec<_> = all.iter().filter_map(|sp| PathData::single(sp.clone()).bounds()).map(|b| (b.y0, b.x0, b.x1)).collect();
+                xs.retain(|(_, x0, _)| *x0 < 40.0);
+                xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                xs
+            };
+            let (whole, closed) = (fills(false), fills(true));
+            assert_eq!(closed.len(), count, "{what}, member named {name:?}: the squares alone");
+            let (whole, closed) = (lefts(&whole), lefts(&closed));
+            let near = |(a, b): (&(f64, f64, f64), &(f64, f64, f64))| [a.0 - b.0, a.1 - b.1, a.2 - b.2].iter().all(|d| d.abs() < 1e-3);
+            assert!(
+                whole.len() == count && closed.len() == count && whole.iter().zip(&closed).all(near),
+                "{what}, member named {name:?}: {closed:?} for {whole:?}"
+            );
+        }
+    }
+}
+
+/// The effects of a member that follow one closing its open subpaths measure the whole member, so the
+/// fill of its group is on the closed subpath where the member draws it.
+#[test]
+fn a_groups_fill_follows_a_member_whose_own_effects_close_and_turn_it() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let corner = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)).subpaths[0].clone();
+    let path = Node::path(NodeId(1), PathData::new(vec![square, corner]), Appearance::default());
+    let close_and_turn = |n: Node| {
+        let n = with_effect(n, effect("addon.path.close", serde_json::json!({})));
+        with_effect(n, effect("distort.transform", serde_json::json!({"rotate": 180})))
+    };
+    let members = [("a path", close_and_turn(path.clone())), ("a group", close_and_turn(Node::group(NodeId(3), vec![Arc::new(path)])))];
+    for (what, member) in members {
+        let turned = effect("distort.transform", serde_json::json!({"moveH": 1}));
+        let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), turned);
+        g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+        for (on, expected) in [(false, (1.0, 81.0)), (true, (61.0, 81.0))] {
+            let mut d = Document::new(200.0, 200.0);
+            d.setup.dont_fill_open_paths = on;
+            let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+            let mut filled: Option<Rect> = None;
+            drawn.walk(&mut |n| {
+                if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    filled = Some(filled.map_or(b, |f| f.union(b)));
+                }
+            });
+            let b = filled.unwrap_or_else(|| panic!("{what}, setting {on}: the square is filled"));
+            assert!(
+                (b.x0 - expected.0).abs() < 1e-6 && (b.x1 - expected.1).abs() < 1e-6,
+                "{what}, setting {on}: the fill is from {} to {}, not {expected:?}",
+                b.x0,
+                b.x1
+            );
+        }
+    }
+}
+
+/// A hidden member with open and closed subpaths stays out of the box that the effects of a layer
+/// measure, so the layer's fill is where it is without Don't Fill Open Paths.
+#[test]
+fn a_hidden_member_does_not_move_the_fill_of_a_layer() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+    let line = craft_geom::SubPath::polyline(&[Point::new(560.0, 0.0), Point::new(580.0, 0.0), Point::new(560.0, 20.0)], false);
+    let far = shapes::rectangle(Rect::new(500.0, 0.0, 520.0, 20.0)).subpaths[0].clone();
+    let mut hidden = Node::path(NodeId(3), PathData::new(vec![line, far]), Appearance::default());
+    hidden.visible = false;
+    // An open path that is drawn, so that the closed ones are looked for.
+    let open = craft_geom::SubPath::polyline(&[Point::new(2.0, 2.0), Point::new(18.0, 2.0), Point::new(2.0, 18.0)], false);
+    let open = Node::path(NodeId(4), PathData::single(open), Appearance::default());
+    let mut layer = Node::layer(NodeId(10), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = vec![Arc::new(square), Arc::new(open), Arc::new(hidden)];
+    // The offset closes the open paths and joins what it makes of them; the Transform scales about the box.
+    let scale = effect("distort.transform", serde_json::json!({"scaleH": 50}));
+    layer.appearance.effects = vec![effect("path.offsetPath", serde_json::json!({"offset": 1})), scale];
+    layer.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+    let square_fill = |on: bool| {
+        let mut d = Document::new(800.0, 200.0);
+        d.setup.dont_fill_open_paths = on;
+        let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&layer)).unwrap();
+        let mut lefts = vec![];
+        drawn.walk(&mut |n| {
+            if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red) {
+                lefts.extend(n.geometric_bounds().map(|b| b.x0));
+            }
+        });
+        lefts.into_iter().reduce(f64::min).unwrap_or_else(|| panic!("setting {on}: nothing has the fill"))
+    };
+    let (whole, closed) = (square_fill(false), square_fill(true));
+    assert!((whole - closed).abs() < 1e-6, "the fill starts at {closed}, and at {whole} with the setting off");
 }
 
 /// Which subpaths a group's fill leaves out does not depend on the names of its members.

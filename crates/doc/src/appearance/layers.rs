@@ -72,6 +72,9 @@ pub struct FillLayer {
     /// ([`crate::Document::with_open_fills_hidden`]). Never saved.
     #[serde(skip)]
     pub open: crate::open_fills::OpenFill,
+    /// The subpaths that this fill paints, where its path no longer tells them. Never saved.
+    #[serde(skip)]
+    pub part: Option<std::sync::Arc<crate::open_fills::FillPart>>,
 }
 
 impl FillLayer {
@@ -94,6 +97,7 @@ impl FillLayer {
             overprint: false,
             darkened: false,
             open: Default::default(),
+            part: None,
         }
     }
 }

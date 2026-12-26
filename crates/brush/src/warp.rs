@@ -1066,6 +1066,7 @@ fn outline_profile_art(
                 overprint: st.overprint,
                 darkened: st.darkened,
                 open: Default::default(),
+                part: None,
             };
             Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else {

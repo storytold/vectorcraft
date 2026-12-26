@@ -672,10 +672,18 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], builder: bool) -> (Vec<po:
     (shapes, used)
 }
 
+/// Does a fill of `leaf`, an object of `doc`, draw over the area of its open subpaths, so that
+/// Consider Open Filled Paths as Closed closes them? None does with Document Setup › Don't Fill Open
+/// Paths on ([`Document::hides_open_fill_of`]).
+pub fn fill_closes(doc: &Document, leaf: &Node) -> bool {
+    leaf.appearance.has_drawn_fill() && !doc.hides_open_fill_of(leaf.id)
+}
+
 /// Shape Builder inputs: [`shapes_for`], with the open subpaths of filled paths closed where that
 /// encloses an area (the fill bounds a region, as if an invisible edge closed it) when
 /// `open_filled_as_closed`. Unfilled open paths and straight lines stay open and cut the regions
-/// they cross, and so do filled open paths without `open_filled_as_closed`. A path, face or edge
+/// they cross, and so do filled open paths without `open_filled_as_closed` or whose fills Don't Fill
+/// Open Paths keeps from drawing ([`fill_closes`]). A path, face or edge
 /// counts as filled or stroked when any of its fill or stroke rows draws
 /// ([`vectorcraft_doc::Appearance::has_drawn_fill`], [`vectorcraft_doc::Appearance::has_drawn_stroke`]),
 /// whichever row is on top. A Live Paint group contributes its filled faces as shapes and its
@@ -691,7 +699,7 @@ pub fn shape_builder_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled
             s.path.subpaths = s.path.subpaths.iter().flat_map(|sp| sp.cut_at(&start)).collect();
             continue;
         }
-        if !open_filled_as_closed || !l.appearance.has_drawn_fill() {
+        if !open_filled_as_closed || !fill_closes(doc, l) {
             continue;
         }
         for sp in s.path.subpaths.iter_mut().filter(|sp| !sp.closed) {

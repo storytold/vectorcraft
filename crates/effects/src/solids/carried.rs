@@ -259,8 +259,22 @@ impl Own<'_> {
             whole: self.shape.whole.clone(),
             ..Profile::new(self.shape.path.clone(), self.shape.rule, vec![item.clone()])
         }];
-        reshape(before, &mut shapes, &self.ctx.item(source), Room { most: 0, drawn: Drawn::Every });
-        shapes.pop()
+        let ctx = self.ctx.item(source);
+        let room = Room { most: 0, drawn: Drawn::Every };
+        if !crate::geometry::paints_part(source) {
+            reshape(before, &mut shapes, &ctx, room);
+            return shapes.pop();
+        }
+        // A fill that paints only some subpaths of the shape is where it is when it paints them all, and
+        // so are its gradients: its later effects reshape the whole shape too.
+        let mut later = before.to_vec();
+        if let Some(part) = later.first_mut() {
+            part.visible = false;
+        }
+        reshape(&later, &mut shapes, &ctx, room);
+        let whole = &self.shape.path;
+        let path = crate::apply_geometry_with(before, whole, whole.bounds().unwrap_or_default(), &ctx);
+        shapes.pop().map(|shape| Profile { path, ..shape })
     }
 }
 

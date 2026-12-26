@@ -90,8 +90,10 @@ impl Interp<'_> {
             Gsave => self.gsave()?,
             Grestore => {
                 let unpainted = self.out.unpainted(self.saved.len(), &self.g.clips);
+                // Nothing shows on the null device, an unpainted path included.
+                let null = self.g.null;
                 self.grestore_to_save()?;
-                if let Some(path) = unpainted {
+                if let Some(path) = unpainted.filter(|_| !null) {
                     self.out.push(path, &self.g.clips);
                 }
             }
