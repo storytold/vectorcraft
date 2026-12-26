@@ -355,7 +355,7 @@ fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// A control of the Control bar whose popover's open state the app keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BarOpener {
-    /// The Fill or Stroke chip with this response id, which the bar's place in the window changes.
+    /// The Fill or Stroke chip with this response id, the one its open palette keeps.
     PaintChip(egui::Id),
     /// The "Stroke:" link.
     Stroke,
@@ -378,6 +378,8 @@ pub(crate) struct BarPopovers {
     pub(crate) transparency: bool,
     /// The Global Edit Options are open.
     pub(crate) global_edit: bool,
+    /// Whether the bar last ran floating.
+    floating: bool,
     /// The controls drawn in this pass.
     drawn: Vec<BarOpener>,
     /// The bar ran in this pass to be drawn.
@@ -900,6 +902,14 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.bar_popovers.ran = true;
     }
     let floating = control_bar_place(&app.ui).floating;
+    if app.ui.bar_popovers.floating != floating {
+        // The bar left the window's edge or docked: the popovers opened from it before close, as when it is hidden.
+        let popovers = &mut app.ui.bar_popovers;
+        popovers.floating = floating;
+        (popovers.stroke, popovers.transparency, popovers.global_edit) = (false, false, false);
+        app.ui.transform_panel.popover = false;
+        crate::panels::close_hidden_bar_palette(app, |_| false);
+    }
     let menu_rows = panel_menu_rows(app);
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`

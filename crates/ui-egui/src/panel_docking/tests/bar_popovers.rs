@@ -120,17 +120,18 @@ fn a_bar_popover_closes_when_the_tool_takes_its_control_away() {
     }
 }
 
-/// The Fill palette belongs to the chip that opened it: a bar that leaves the window's edge to float closes it, and it
-/// does not open again when the bar docks.
+/// A bar that leaves the window's edge to float closes its open popover, and docking it does not open the popover again.
 #[test]
-fn the_fill_palette_closes_when_the_bar_starts_to_float() {
-    let (_, _, _, is_open) = FILL;
-    let mut h = wide_window();
-    open(&mut h, FILL);
-    for edge in ["float", "top"] {
-        h.app.run("window.control.dock", json!({"edge": edge})).unwrap();
-        settle(&mut h);
-        assert!(!is_open(&h), "{edge}: the palette is closed");
+fn a_bar_popover_closes_when_the_bar_starts_to_float() {
+    for opener in [FILL, STROKE, OPACITY, GLOBAL_EDIT, TRANSFORM] {
+        let (label, _, _, is_open) = opener;
+        let mut h = wide_window();
+        open(&mut h, opener);
+        for edge in ["float", "top"] {
+            h.app.run("window.control.dock", json!({"edge": edge})).unwrap();
+            settle(&mut h);
+            assert!(!is_open(&h), "{label}: closed after a move to {edge}");
+        }
     }
 }
 
