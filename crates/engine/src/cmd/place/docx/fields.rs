@@ -24,8 +24,9 @@ use super::{El, MAX_DEPTH, Reader, attr, child, items, local};
 enum Step<'a> {
     /// A field character. true: it is in a deleted row or cell.
     Char(&'a El, bool),
-    /// The start and the end of a row or a cell that is left out.
-    Out,
+    /// The start of a row or a cell that is left out. true: it is a deleted one.
+    Out(bool),
+    /// Its end.
     In,
 }
 
@@ -43,7 +44,7 @@ fn blocks<'a>(n: &'a El, depth: usize, deleted: bool, steps: &mut Vec<Step<'a>>)
                     if let Content::Placed(cell) = content {
                         blocks(cell, depth + 1, deleted, steps);
                     } else {
-                        steps.push(Step::Out);
+                        steps.push(Step::Out(matches!(content, Content::Deleted(_))));
                         left_out(content, depth, deleted, steps);
                         steps.push(Step::In);
                     }
@@ -113,35 +114,37 @@ struct Begun {
 }
 
 /// Pairs the field characters in `steps`. Gives the fields without an end, and the `begin`s of those that
-/// begin in a row or cell that is left out and end after it, in the order of their ends. A field of
-/// `forgotten`, in ascending order, is one no more after the row or cell it begins in.
+/// begin in a row or cell that is left out and end after it, in the order of their ends. One that begins and
+/// ends in the same deleted row or cell is not listed, as both are deleted with it. A field of `forgotten`,
+/// in ascending order, is one no more after the row or cell it begins in.
 fn pair(steps: &[Step<'_>], forgotten: &[usize]) -> (Vec<Begun>, Vec<usize>) {
     let (mut open, mut ended): (Vec<Begun>, Vec<usize>) = (vec![], vec![]);
-    // The rows and cells left out around the step, the innermost one last: the place of its start, and how
-    // many of the fields open before it still are.
-    let mut around: Vec<(usize, usize)> = vec![];
+    // The rows and cells left out around the step, the innermost one last: the place of its start, whether
+    // it is deleted, and how many of the fields open before it still are.
+    let mut around: Vec<(usize, bool, usize)> = vec![];
     for (step, what) in steps.iter().enumerate() {
         match what {
-            Step::Out => around.push((step, open.len())),
+            Step::Out(deleted) => around.push((step, *deleted, open.len())),
             Step::In => {
-                let Some((_, before)) = around.pop() else { continue };
+                let Some((.., before)) = around.pop() else { continue };
                 if !forgotten.is_empty() {
                     let begun = open.split_off(before);
                     open.extend(begun.into_iter().filter(|field| forgotten.binary_search(&field.step).is_err()));
                 }
-                if let Some((_, outer)) = around.last_mut() {
+                if let Some((.., outer)) = around.last_mut() {
                     *outer = before.min(*outer);
                 }
             }
             Step::Char(c, _) => match attr(c, "fldCharType") {
-                Some("begin") => open.push(Begun { step, left_out: around.last().map(|(start, _)| *start), ended: ended.len() }),
+                Some("begin") => open.push(Begun { step, left_out: around.last().map(|(start, ..)| *start), ended: ended.len() }),
                 Some("end") => {
                     if let Some(field) = open.pop()
-                        && field.left_out.is_some_and(|its| around.iter().all(|(start, _)| *start != its))
+                        && let Some(its) = field.left_out
+                        && !around.iter().any(|&(start, deleted, _)| start == its || (deleted && start < field.step))
                     {
                         ended.push(field.step);
                     }
-                    if let Some((_, before)) = around.last_mut() {
+                    if let Some((.., before)) = around.last_mut() {
                         *before = open.len().min(*before);
                     }
                 }
@@ -305,7 +308,7 @@ impl<'a> Fields<'a> {
     fn step(&mut self, step: Step<'_>) {
         match step {
             Step::Char(c, deleted) => self.read(c, deleted),
-            Step::Out => self.around.push(self.open.len()),
+            Step::Out(_) => self.around.push(self.open.len()),
             Step::In => self.leave(),
         }
     }
@@ -326,7 +329,7 @@ impl<'a> Reader<'a> {
         if matches!(content, Content::Placed(_)) {
             return;
         }
-        let mut steps = vec![Step::Out];
+        let mut steps = vec![Step::Out(matches!(content, Content::Deleted(_)))];
         left_out(content, depth, false, &mut steps);
         steps.push(Step::In);
         for step in steps {
