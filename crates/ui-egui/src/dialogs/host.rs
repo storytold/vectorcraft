@@ -61,9 +61,9 @@ struct Record {
 #[derive(Default)]
 pub(crate) struct Held {
     records: Vec<Record>,
-    /// The openings the last pump left on the window's dialog host, so the next pump tells which
-    /// dialogs opened since ([`foreground_new_modal`]).
-    seen: Vec<(DialogId, u64)>,
+    /// The openings the last pump left on the window's dialog host, scoped to its graphics context,
+    /// so the next pump tells which dialogs opened since ([`foreground_new_modal`]).
+    seen: Vec<(u64, DialogId, u64)>,
 }
 
 impl Held {
@@ -332,8 +332,10 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// the opening sends: a dialog that stays open sends nothing more, and one opened from the main
 /// window, or with no window focused, needs nothing.
 fn foreground_new_modal(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let open: Vec<(DialogId, u64)> =
-        app.dialogs().map_or_else(Vec::new, |host| host.with(|h| h.openings().into_iter().map(|opening| (opening.id, opening.serial)).collect()));
+    let open: Vec<(u64, DialogId, u64)> = app.ui_ctx.as_ref().map_or_else(Vec::new, |host_ctx| {
+        let context = context_tag(host_ctx);
+        window_dialogs(host_ctx).with(|h| h.openings().into_iter().map(|opening| (context, opening.id, opening.serial)).collect())
+    });
     let fresh = open.iter().any(|opening| !app.held.seen.contains(opening));
     app.held.seen = open;
     if !fresh || !app.dialogs().is_some_and(|host| host.with(|h| h.shows_modal())) {
@@ -506,5 +508,24 @@ mod opening_tests {
         pump(&mut app, &fresh);
         assert_eq!(*log.borrow(), ["old cancel", "new ok"]);
         assert_eq!(host.with(|h| h.held_state(id)), Some(HeldOk::Accepted));
+    }
+
+    #[test]
+    fn a_replacement_graphics_context_treats_reused_id_and_serial_as_fresh() {
+        let (mut app, ctx) = app();
+        let first = open_held(&mut app, dialog(&ctx), |_, _| Ok(())).unwrap();
+        let old_serial = app.dialogs().unwrap().with(|h| h.open_serial(first)).unwrap();
+        pump(&mut app, &ctx);
+        assert_eq!(app.held.seen, [(context_tag(&ctx), first, old_serial)]);
+
+        let fresh = crate::testing::ui_context();
+        app.adopt_context(&fresh);
+        let host = app.dialogs().unwrap();
+        let id = host.with(|h| h.open(dialog(&fresh).held_ok()));
+        assert_eq!((id, host.with(|h| h.open_serial(id))), (first, Some(old_serial)));
+        let opening = (context_tag(&fresh), id, old_serial);
+        assert!(!app.held.seen.contains(&opening));
+        pump(&mut app, &fresh);
+        assert_eq!(app.held.seen, [opening]);
     }
 }
