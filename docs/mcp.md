@@ -23502,6 +23502,9 @@ handles scale by one factor along their own lines, as in `path.setHandle`; it ca
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
 Area type inside such a group flows around the wrap objects above it in the group and above the group.
+When Auto Size changes the frame of that type, the type below the group is wrapped again. If that takes too much work
+for one edit, the type below keeps its shapes and the command's result has a `warning`, or a `previewWarning` beside
+the command's own `warning`.
 A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
 members there keep no text away. When a clip group clips to where the members of its clipping path overlap, as Make
 Clipping Mask does with a group on top, it is wrapped by that overlap: paths and compound paths count by their shapes,

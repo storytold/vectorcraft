@@ -1033,23 +1033,35 @@ fn symbol_wrap_roots(art: &Arc<Node>, group: bool) -> &[Arc<Node>] {
 /// Resolve Text Wrap in a symbol's own coordinate system. An editing layer for a group
 /// holds its members directly, so use those members as the wrap stack in that case.
 pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
-    fn apply(node: &Arc<Node>, updates: &mut HashMap<NodeId, Vec<WrapShape>>, refresh: &impl Fn(&mut TextObject)) -> Option<Arc<Node>> {
+    resolve_symbol_wrap_with_context(art, group, |text, _| refresh(text))
+}
+
+/// Resolve stored wrap shapes and tell `refresh` whether the type is inside a group with wrap options.
+pub fn resolve_symbol_wrap_with_context(art: &Arc<Node>, group: bool, mut refresh: impl FnMut(&mut TextObject, bool)) -> Option<Arc<Node>> {
+    fn apply(
+        node: &Arc<Node>,
+        updates: &mut HashMap<NodeId, Vec<WrapShape>>,
+        skip_root: bool,
+        grouped: bool,
+        refresh: &mut impl FnMut(&mut TextObject, bool),
+    ) -> Option<Arc<Node>> {
         if let Some(shapes) = updates.remove(&node.id)
             && matches!(node.kind, NodeKind::Text(_))
         {
             let mut copy = (**node).clone();
             if let NodeKind::Text(text) = &mut copy.kind {
                 text.wrap = shapes;
-                refresh(text);
+                refresh(text, grouped);
             }
             return Some(Arc::new(copy));
         }
+        let grouped = grouped || (!skip_root && matches!(node.kind, NodeKind::Group { .. }) && node.extras().wrap.is_some());
         let mut copy = None;
         for (i, child) in node.children().into_iter().flatten().enumerate() {
             if updates.is_empty() {
                 break;
             }
-            if let Some(child) = apply(child, updates, refresh)
+            if let Some(child) = apply(child, updates, false, grouped, refresh)
                 && let Some(children) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
             {
                 children[i] = child;
@@ -1068,5 +1080,5 @@ pub fn resolve_symbol_wrap(art: &Arc<Node>, group: bool, refresh: impl Fn(&mut T
             }
         }
     });
-    if updates.is_empty() { None } else { apply(art, &mut updates, &refresh) }
+    if updates.is_empty() { None } else { apply(art, &mut updates, group, false, &mut refresh) }
 }

@@ -1770,27 +1770,31 @@ fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
         (ids, on, planned, converted)
     };
     if !planned.is_empty() {
-        s.edit("Dynamic Text", |d, _| {
+        let settled = s.edit("Dynamic Text", |d, _| {
             for (id, after) in &planned {
                 if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
                     **t = after.clone();
                 }
             }
             if converted.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             // The new area type takes the Text Wrap shapes above it; one that has any is fitted
             // again around them, with the depth that holds every line.
             let changed = vectorcraft_doc::text::resolve_wrap(None, d);
-            super::textwrap::lay_out_wrapped(d, changed, |id, t| {
+            let mut work = super::textwrap::MAX_WRAP_WORK;
+            let settled = super::textwrap::lay_out_wrapped(d, changed, &mut work, |id, t| {
                 let block = converted.iter().find(|(c, _)| *c == id).and_then(|(_, src)| point_to_block(src, &t.wrap));
                 match block {
                     Some(block) => *t = block,
                     None => refresh_bounds(t),
                 }
             });
-            Ok(())
+            Ok(settled)
         })?;
+        if !settled {
+            s.note_settled_warning(super::textwrap::NOT_WRAPPED_AGAIN);
+        }
     }
     let d = &s.doc()?.doc;
     let fit =
