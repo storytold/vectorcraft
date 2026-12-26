@@ -105,11 +105,15 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"nested-extent") {
         return Some(nested_extent_page(bytes));
     }
-    if let Some(key) = bytes.strip_prefix(b"places ") {
+    if let Some(key) = bytes.strip_prefix(b"places ").or_else(|| bytes.strip_prefix(b"places-moved ")) {
         let key = std::str::from_utf8(key).ok()?;
         let mut d = Document::new(40.0, 20.0);
         d.images.insert(key.into(), white_preview());
-        return Some((d, placed_node(2, key, 40.0, 20.0, Affine::IDENTITY), Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+        if bytes.starts_with(b"places-moved") {
+            art = reshaped(Arc::new(art), "effect");
+        }
+        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     if bytes.starts_with(b"later-ink") {
         return Some(spot_page("Later Ink"));
@@ -485,13 +489,14 @@ fn later_reads(key: &str) -> Vec<std::thread::ThreadId> {
 }
 
 /// The files the draft tests read again; `draft-3d-missing` cannot be read. Also those whose key
-/// starts with `later-`, once the gate is open: each reads as its key, and `later-missing` cannot be
-/// read.
+/// starts with `later-`, once the gate is open: each reads as its key, `later-missing` cannot be
+/// read, and the first read of `later-restored` fails.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if p.key.starts_with("later-") {
         LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
         wait_for_gate();
-        return (p.key != "later-missing").then(|| p.key.as_bytes().to_vec());
+        let missing = p.key == "later-missing" || (p.key == "later-restored" && later_reads(&p.key).len() == 1);
+        return (!missing).then(|| p.key.as_bytes().to_vec());
     }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1628,6 +1633,45 @@ fn a_canvas_frame_shows_an_effects_art_of_a_nested_file_once_a_worker_has_read_i
     let exact = RenderOptions { progressive_placed: false, ..opts };
     assert_ne!(drawn, [255; 4], "the effect's art");
     assert_eq!(drawn, Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &exact).pixel(50, 30));
+}
+
+/// A nested file that an effect shows and that could not be read is tried again after the pause, and
+/// then its art shows in place of the preview.
+#[test]
+fn an_effect_shows_a_nested_file_that_can_be_read_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = doc_with("nested-later-restored", b"places-moved later-restored");
+    parse_file(&d, d.node(NodeId(50)).unwrap());
+    let mut r = Renderer::new();
+    let mut frame = || {
+        let pixel = r.render(&d, 100, 100, Affine::IDENTITY, &exact_canvas_opts()).pixel(50, 30);
+        settle();
+        pixel
+    };
+    for _ in 0..3 {
+        assert_eq!(frame(), [255; 4], "the preview");
+    }
+    assert_eq!(later_reads("later-restored").len(), 1, "not tried again before the pause ends");
+    placed_document::end_pauses();
+    frame();
+    assert_eq!(later_reads("later-restored").len(), 2);
+    assert_ne!(frame(), [255; 4], "the file's art");
+}
+
+/// A worker reads the files nested in a file that an effect shows only as deep as the frame that
+/// asked for it can show them.
+#[test]
+fn a_worker_reads_nested_files_up_to_the_depth_the_frame_shows() {
+    let _serial = serial();
+    let deepest = vectorcraft_doc::placed_document::MAX_DEPTH - 1;
+    let read = |key: &str, depth: usize| {
+        let d = doc_with(key, b"loop");
+        let NodeKind::PlacedDocument(p) = &d.node(NodeId(50)).unwrap().kind else { panic!("expected a placed document") };
+        placed_document::files_read_from_depth(p, &d.images[&p.key], depth)
+    };
+    assert_ne!(read("loop-from-the-top", 0), 0);
+    assert_eq!(read("loop-from-the-deepest", deepest), 0);
 }
 
 /// A pattern tile shows the art that an effect in it makes of a placed file not read before.

@@ -470,6 +470,22 @@ impl Drop for Inside {
     }
 }
 
+/// While alive, this thread works at another depth ([`depth`]); it holds the depth put back when
+/// dropped.
+struct AtDepth(usize);
+
+impl AtDepth {
+    fn set(depth: usize) -> Self {
+        Self(DEPTH.replace(depth))
+    }
+}
+
+impl Drop for AtDepth {
+    fn drop(&mut self) {
+        DEPTH.set(self.0);
+    }
+}
+
 thread_local! {
     /// The outermost placed file that this thread is drawing inside, by the key that the document
     /// drawn shows it by.
@@ -559,6 +575,8 @@ struct NestedJob {
     blob: ImageBlob,
     /// As in [`read_later`].
     reshaped: bool,
+    /// How many placed documents deep the frame draws where it asks ([`depth`]).
+    depth: usize,
     /// The scope the frame reads files in, as in [`Job::scope`].
     scope: Option<Scoped>,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -608,7 +626,7 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
         nested.reading += 1;
     }
     let scope = SCOPE_CAPTURE.get().map(|capture| capture());
-    let job = NestedJob { object: p.clone(), blob: blob.clone(), reshaped, scope, cms: vectorcraft_color::cms::active() };
+    let job = NestedJob { object: p.clone(), blob: blob.clone(), reshaped, depth: depth(), scope, cms: vectorcraft_color::cms::active() };
     #[cfg(not(target_arch = "wasm32"))]
     let job = match workers::submit(workers::Work::Nested(Box::new(job))) {
         Ok(()) | Err(workers::Work::Bitmap(_)) => return Later::Asked,
@@ -619,11 +637,38 @@ fn read_later(p: &PlacedDocument, blob: &ImageBlob, reshaped: bool) -> Later {
     Later::Asked
 }
 
+/// Whether [`NESTED_READS_PAUSE`] has elapsed since the file of `key` was read, and no read is pending.
+fn pause_over(key: &NestedKey) -> bool {
+    let nested = lock(&NESTED);
+    nested.files.get(key).is_none_or(|file| !file.reading && crate::clock::now().saturating_sub(file.last_read) >= NESTED_READS_PAUSE)
+}
+
+/// End the pauses of all files ([`NESTED_READS_PAUSE`]).
+#[cfg(test)]
+pub(crate) fn end_pauses() {
+    lock(&NESTED).files.values_mut().for_each(|file| file.last_read = 0);
+}
+
+/// Have a canvas frame that draws `depth` placed documents deep ask for `p`'s file (`blob`) for an
+/// effect, and wait for the read: how many files placed in it were read.
+#[cfg(test)]
+pub(crate) fn files_read_from_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> usize {
+    let inside: Vec<Inside> = (0..depth).map(|_| Inside::of(&p.key)).collect();
+    let reads = CanvasReads::set(true);
+    leave_reshaped_file(p, blob);
+    drop(reads);
+    drop(inside);
+    wait_idle();
+    lock(&FILE_READS).get(&unread_key(p)).map_or(0, |known| known.nested.len())
+}
+
 /// Read `job`'s file into the file cache. The generation changes for each file of a document that
 /// shows it before the read stops being pending, so a screen that sees nothing pending sees the
 /// change.
 fn read_nested(mut job: NestedJob) {
     let _reads = CanvasReads::set(false);
+    // The files placed in it are read up to the depth that the frame can show.
+    let _depth = AtDepth::set(job.depth);
     let key = nested_key(&job.object, &job.blob, job.reshaped);
     let scope = job.scope.take();
     let mut found = false;
@@ -1371,10 +1416,16 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
 }
 
 /// Have a worker read `p`'s file (`blob`), which an effect or a live object makes art of, for a later
-/// canvas frame. This frame makes that art of the saved preview.
+/// canvas frame. This frame makes that art of the saved preview. A file that a background read has
+/// given up on is tried again once [`NESTED_READS_PAUSE`] has elapsed since.
 fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
     if !wants_read(p, true) {
-        return note_known_unread(p);
+        if !wants_read(p, false) || !pause_over(&nested_key(p, blob, true)) {
+            return note_known_unread(p);
+        }
+        if let Some(known) = lock(&FILE_READS).get_mut(&unread_key(p)) {
+            known.times = 0;
+        }
     }
     read_later(p, blob, true);
     // Read here where no worker started.
