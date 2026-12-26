@@ -20,6 +20,7 @@ use crate::doc_windows::Win;
 use crate::{CacheKey, VectorcraftApp, caches::PatchCache};
 
 const WORKER_PATCH_BUDGET_MS: f64 = 8.0;
+const RENDER_FAILED: &str = "The canvas couldn't draw the document in this view";
 
 /// The raster `img` rendered in words ([`vectorcraft_render::Renderer::render_words`]) as an egui
 /// image, in the buffer `img` holds: a word and a [`egui::Color32`] are both four bytes aligned to
@@ -1176,6 +1177,19 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
             &[],
         ));
     }
+    if app.canvas.key.as_ref() == Some(&key) {
+        // Another view that failed is asked for again when the canvas goes to it.
+        for worker in [&mut app.canvas.worker, &mut app.canvas.fill_worker].into_iter().flatten() {
+            worker.forget_other(&key);
+        }
+        if app.ui.status == RENDER_FAILED && !app.canvas.worker.as_ref().is_some_and(|w| w.gave_up(&key)) {
+            app.status("");
+        }
+    }
+    // After the other messages, which it replaces: the canvas shows an earlier frame.
+    if app.canvas.worker.as_mut().is_some_and(|w| w.take_gave_up(&key)) {
+        app.status(RENDER_FAILED);
+    }
     // The pages carry the transparency grid, so the display draws no checkerboard of its own.
     // PLAN: assumed the display's document space is the frame's pixels (Pixel Preview's region
     // size, else the canvas's frame size), as `RasterDisplay::painted` takes a `PixelSize`.
@@ -1392,6 +1406,9 @@ pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
             app.canvas.worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
             app.canvas.fill_worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
         }
+    }
+    if let Some(worker) = app.canvas.fill_worker.as_mut() {
+        worker.look();
     }
     if let Some(done) = app.canvas.worker.as_mut().and_then(|w| w.poll()) {
         show_worker_frame(app, ui.ctx(), done, key_doc);
@@ -1801,10 +1818,17 @@ fn edit_in_frame_shown(
 
 fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     let Frame { key, doc, effects, size: (w, h), view, opts, pixel } = frame;
+    // The frame shown stays when the worker gave this one up, and the status bar says so ([`picture`]).
+    if app.canvas.worker.as_ref().is_some_and(|w| w.gave_up(key)) {
+        return;
+    }
+    // After either worker fails, let the main worker draw the document if it is available.
+    let failing =
+        app.canvas.worker.as_ref().is_some_and(|w| w.failed_in(key.doc) || app.canvas.fill_worker.as_ref().is_some_and(|w| w.failed_in(key.doc)));
     let patch_start = monotonic_ms();
     // Going back to an isolation shows the frame kept from before it changed, when only a part of
     // it needs drawing again.
-    let back = isolation_changed(app, key, doc, &opts, view, (w, h));
+    let back = if failing { None } else { isolation_changed(app, key, doc, &opts, view, (w, h)) };
     // Frames that would be slow on this thread (the last one took over 8 ms) go
     // to the worker. An interaction's frames stay on the worker once it drew the frame shown:
     // its renderer keeps the rasters of the art's effects that make those frames fast, and this
@@ -1825,8 +1849,8 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
     // ([`show_worker_frame`]).
     let over_budget =
         app.canvas.from_worker && app.canvas.patch_renderer.as_ref().and_then(|cache| cache.last_ms).is_some_and(|ms| ms > WORKER_PATCH_BUDGET_MS);
-    let heavy = doc.canvas.is_infinite() || first || app.canvas.last_ms > 8.0 || settling || staying || over_budget;
-    let changed = back.or_else(|| if over_budget { None } else { changed_pixels(app, key, doc, &opts, view, w, h) });
+    let heavy = doc.canvas.is_infinite() || first || app.canvas.last_ms > 8.0 || settling || staying || over_budget || failing;
+    let changed = back.or_else(|| if over_budget || failing { None } else { changed_pixels(app, key, doc, &opts, view, w, h) });
     // A new view can copy from the worker's last frame. The frame shown asked for again renders
     // whole. The worker keeps either one for the next pan to copy from.
     let may_copy = app.canvas.key.as_ref() != Some(key);
@@ -2296,6 +2320,94 @@ mod tests {
             let key = fixture.app.canvas.key.as_ref().unwrap();
             assert_eq!((key.zoom, key.cx, key.cy), (2.0, 220.0, 150.0));
             assert!(fixture.picture.as_ref() == Some(&fresh), "the changed view's pixels show");
+        });
+    }
+
+    /// A view whose render fails on the worker is asked for once more. When that fails too, the last
+    /// frame stays, this thread does not draw the view, and the status bar says so once. The next
+    /// view is drawn on the worker as before. Returning to the first view lets the failed view retry.
+    #[test]
+    fn a_view_whose_render_fails_twice_keeps_the_last_frame_until_the_view_changes() {
+        with_default_colors(|| {
+            for newer_message in [None, Some("A newer message")] {
+                let mut fixture = OverWorkerFrame::new(12.0);
+                let before = fixture.picture.clone().unwrap();
+                let shown = fixture.app.canvas.key.clone();
+                fixture.app.status("");
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                for said in ["", RENDER_FAILED] {
+                    let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+                    assert_eq!(job.key.zoom, 2.0);
+                    fixture.completed.fail(job.key).unwrap();
+                    fixture.frame(12.0);
+                    assert_eq!(fixture.app.ui.status, said);
+                }
+                if let Some(message) = newer_message {
+                    fixture.app.status(message);
+                }
+                fixture.frame(12.0);
+                assert!(fixture.jobs.try_recv().is_err(), "not asked for a third time");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(RENDER_FAILED), "said once");
+                assert!(fixture.app.canvas.key == shown && fixture.app.canvas.from_worker);
+                assert!(fixture.picture.as_ref() == Some(&before), "the last frame stays");
+
+                fixture.look_at(1.0, Point::new(200.0, 150.0));
+                fixture.frame(12.0);
+                assert!(fixture.jobs.try_recv().is_err(), "the first view is already drawn");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""), "the first view clears only the render failure");
+
+                fixture.look_at(2.0, Point::new(220.0, 150.0));
+                fixture.frame(12.0);
+                let job = fixture.jobs.try_recv().expect("the worker is asked for the failed view again");
+                assert_eq!((job.key.zoom, job.key.cx, job.key.cy), (2.0, 220.0, 150.0));
+
+                fixture.look_at(2.0, Point::new(200.0, 150.0));
+                fixture.frame(12.0);
+                fixture.finish(12.0);
+                assert_eq!(fixture.app.canvas.key.as_ref().map(|k| (k.zoom, k.cx)), Some((2.0, 200.0)));
+                assert!(fixture.picture.as_ref() != Some(&before), "the next view shows");
+                assert_eq!(fixture.app.ui.status, newer_message.unwrap_or(""));
+            }
+        });
+    }
+
+    /// Once a render of a document has failed on the worker, the worker draws the document's views
+    /// and edits, however fast they are, also after it has finished a frame again.
+    #[test]
+    fn a_failed_render_of_a_fast_document_is_not_tried_on_this_thread() {
+        with_default_colors(|| {
+            let mut fixture = OverWorkerFrame::new(1.0);
+            assert_eq!(fixture.edit(1.0), 1, "this thread draws an edit of a fast document");
+            let shown = fixture.app.canvas.key.clone();
+            // The worker's render of a view asked for earlier failed.
+            let failed = CacheKey { zoom: 3.0, ..shown.clone().unwrap() };
+            fixture.completed.fail(failed).unwrap();
+            fixture.look_at(2.0, Point::new(200.0, 150.0));
+            fixture.frame(1.0);
+            let job = fixture.jobs.try_recv().expect("the worker is asked for the view");
+            assert!(fixture.app.canvas.key == shown, "nothing is drawn on this thread");
+            fixture.completed.fail(job.key).unwrap();
+            assert_eq!(fixture.edit(1.0), 0, "the edit goes to the worker");
+            fixture.finish(1.0);
+            assert_eq!(fixture.edit(1.0), 0, "the next edit goes there too");
+            assert!(fixture.jobs.try_recv().is_ok());
+        });
+    }
+
+    #[test]
+    fn a_failed_fill_of_a_fast_document_sends_the_next_edit_to_the_main_worker() {
+        with_default_colors(|| {
+            let mut fixture = OverWorkerFrame::new(1.0);
+            assert_eq!(fixture.edit(1.0), 1, "this thread draws an edit of a fast document");
+
+            let (fill_worker, _fill_jobs, fill_completed) = crate::render_worker::Worker::test_channel();
+            let key = CacheKey { zoom: 3.0, ..fixture.app.canvas.key.clone().unwrap() };
+            fill_completed.fail(key).unwrap();
+            fixture.app.canvas.fill_worker = Some(fill_worker);
+
+            assert_eq!(fixture.edit(1.0), 0, "the edit goes to the main worker");
+            fixture.finish(1.0);
         });
     }
 

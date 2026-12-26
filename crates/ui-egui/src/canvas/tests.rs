@@ -11160,6 +11160,92 @@ fn the_worker_discards_a_frame_when_stroke_trimming_changes() {
     });
 }
 
+/// The worker thread draws on after a render that panics, with a new renderer and no kept frame. It
+/// takes the same frame once more, and not a third time until it has finished another one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_draws_on_after_a_render_that_panics() {
+    let (doc, key) = pan_doc();
+    let (held, holds) = std::sync::mpsc::channel();
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        || 0,
+        move |renderer, kept, job| {
+            held.send(kept.is_some()).unwrap();
+            assert!(job.key.cx != 120.0, "a render that fails");
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+    let (good, bad) = (|| pan_job(&doc, &key, (0.0, 0.0)), || pan_job(&doc, &key, (8.0, 0.0)));
+    assert!(worker.submit(good()));
+    assert!(worker.wait_for_completion().is_some());
+    assert!(!holds.recv().unwrap());
+
+    assert!(worker.submit(bad()));
+    assert!(worker.wait_for_completion().is_none(), "the render failed");
+    assert!(holds.recv().unwrap(), "the frame before was kept");
+    assert!(worker.pending.is_none() && !worker.disconnected());
+    assert!(worker.failed_in(key.doc) && !worker.gave_up(&bad().key) && !worker.take_gave_up(&bad().key), "it is tried again");
+
+    assert!(worker.submit(bad()));
+    assert!(worker.wait_for_completion().is_none(), "the render failed again");
+    assert!(!holds.recv().unwrap(), "what the failed render left is dropped");
+    assert!(worker.gave_up(&bad().key) && !worker.gave_up(&good().key));
+    assert!(!worker.take_gave_up(&good().key), "another frame");
+    assert!(worker.take_gave_up(&bad().key));
+    assert!(!worker.take_gave_up(&bad().key), "told once");
+    assert!(!worker.submit(bad()), "not taken a third time");
+
+    assert!(worker.submit(good()));
+    assert_eq!(worker.wait_for_completion().unwrap().key, good().key);
+    assert!(!worker.gave_up(&bad().key), "another frame was finished since");
+    assert!(worker.failed_in(key.doc) && !worker.failed_in(key.doc + 1), "the document's failure is kept");
+}
+
+/// A frame that leaves stacks for later does not end the count of its view's failed renders: the
+/// render that makes those stacks may fail each time.
+#[test]
+fn a_frame_with_stacks_left_for_later_keeps_the_count_of_failed_renders() {
+    let (doc, key) = pan_doc();
+    let (mut worker, _jobs, done) = crate::render_worker::Worker::test_channel();
+    for deferred in [true, false] {
+        let job = pan_job(&doc, &key, (0.0, 0.0));
+        done.fail(job.key.clone()).unwrap();
+        done.send(crate::render_worker::Done { deferred, ..finished(&job) }).unwrap();
+        done.fail(job.key.clone()).unwrap();
+        assert!(worker.poll().is_some());
+        assert_eq!(worker.gave_up(&job.key), deferred);
+        // Another view finished: the next pass counts from none.
+        done.send(finished(&pan_job(&doc, &key, (8.0, 0.0)))).unwrap();
+        assert!(worker.poll().is_some() && !worker.gave_up(&job.key));
+    }
+}
+
+/// A finished frame shows also when the worker sends a failure after it, before the canvas looks.
+#[test]
+fn a_failed_render_leaves_the_frame_finished_before_it() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    let (first, next) = (|| pan_job(&doc, &key, (0.0, 0.0)), || pan_job(&doc, &key, (8.0, 0.0)));
+    done.send(finished(&first())).unwrap();
+    assert!(worker.submit(next()));
+    done.fail(jobs.try_recv().unwrap().key).unwrap();
+    worker.look();
+    assert!(worker.failed_in(key.doc));
+    assert_eq!(worker.poll().unwrap().key, first().key);
+    assert!(worker.poll().is_none(), "the frame is returned once");
+    assert!(worker.pending.is_none(), "the failed frame can be asked for again");
+
+    assert!(worker.submit(first()));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    assert!(worker.submit(next()));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    assert!(worker.submit(first()));
+    assert_eq!(worker.poll().unwrap().key, next().key);
+    assert!(worker.pending.as_ref() == Some(&first().key), "the first view was queued again");
+}
+
 /// An Objects on Path click that attaches nothing says why in the status bar. The click that then
 /// attaches clears that message, and leaves a message set since in place.
 #[test]
