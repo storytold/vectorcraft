@@ -536,8 +536,18 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
 /// The anchors and subpaths of the outline type wraps around when `n` is a wrap object
 /// ([`wrap_outline`]), counted without making it.
 pub fn wrap_outline_units(n: &Node) -> usize {
-    let (anchors, subpaths) = outline_size(n, &mut OverlapBudget::new());
-    anchors.saturating_add(subpaths)
+    outline_units_together([n])
+}
+
+/// [`wrap_outline_units`] of `objects` (bottom first) together. One budget goes to the overlaps of all
+/// their clipping paths from the top down, as for the wrap objects of a layer ([`each_text_in`]).
+pub(crate) fn outline_units_together<'a>(objects: impl IntoIterator<Item = &'a Node>) -> usize {
+    let objects: Vec<&Node> = objects.into_iter().collect();
+    let mut budget = OverlapBudget::new();
+    objects.into_iter().rev().fold(0, |all: usize, n| {
+        let (anchors, subpaths) = outline_size(n, &mut budget);
+        all.saturating_add(anchors).saturating_add(subpaths)
+    })
 }
 
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:

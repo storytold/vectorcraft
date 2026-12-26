@@ -5804,7 +5804,8 @@ through `$`:
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
-  a group takes the compound path's paint and pixel alignment, as Release Compound Path gives them to its paths.
+  a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
+  them to its paths.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -5959,8 +5960,10 @@ through `$`:
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
   groups shown and unlocked too, and not on a locked artboard unless it is new art there that is still selected), where the path
   gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
-  path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
-  alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. `node.move` leaves the
+  path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint, fill rule,
+  transparency (opacity, blend mode and opacity mask among it) and pixel alignment, as one does that
+  `layer.move`, `layer.merge` or `layer.collectInNew` takes out. A pixel-aligned compound path snaps a path it takes to
+  the pixel grid. `node.move` leaves the
   clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
   is released, and puts a row given index 0 there directly above the clipping path.
 - `app.preferences` (https://ai-scripting.docsforadobe.dev/jsobjref/Preferences/) has `getBooleanPreference(key)`,
@@ -14014,10 +14017,12 @@ and `layerRows`, the rows highlighted in the panel.
   and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
   and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
-  stacking order; refused for the clipping path of another clip group or clipping layer, or for a sublayer that
-  is a clipping path, and off in the menu then; the clipping masks of the emptied layers are released, and so is
-  that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become
-  ordinary objects in their places),
+  stacking order; refused for the clipping path of another clip group or clipping layer, for a sublayer that
+  is a clipping path, for the sources group of a Live Paint group or a Shaper Group, or for a path that
+  `layer.collectInNew` refuses to take from such a group, and off in the menu then; a row that leaves a Live Paint
+  group's paths or an Intertwine group changes that group as `layer.move` does; the clipping masks of the emptied
+  layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in:
+  their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
   clipping masks are released as by `layer.merge`),
   `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for the
@@ -23520,12 +23525,15 @@ For other unusually complex groups, the layout can leave less room for text to s
 The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
 to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
 outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
-wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
-instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
-the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
-objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, art that has
-a text wrap, or wrap objects inside it, keeps those and the instance's options are dropped. Art without any gets the
-instance's options. When a raster effect other than a drop shadow or outer glow (a blur, feather
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. When the
+art of a symbol instance has no text wrap itself but holds wrap objects, these keep their options and the instance's
+are dropped. When every shown object in that art has the same options, Break Link to Symbol and Expand replace them with
+the instance's instead, if the instance has some and the objects are not too large for them (see below). Hidden objects
+do not count for this, and keep their own. When the art itself has a text wrap in the symbol, Break Link to
+Symbol and Expand replace it with the instance's, and wrap objects inside the art keep their own. When Expand Appearance
+turns an instance into the art of its symbol, art that has a text wrap, or wrap objects inside it, keeps those and the
+instance's options are dropped. Art without any gets the instance's options. When a raster effect other than a drop
+shadow or outer glow (a blur, feather
 or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
 with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
 whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
@@ -23534,6 +23542,40 @@ hidden image, so Release gives them back, tracing again gives them to a smaller 
 Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
 or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
 object and leaves those of the image. These rules are VectorCraft's own.
+
+An envelope, blend, Repeat, Repeater, Intertwine group, Live Paint group or compound path made of wrap objects takes
+their text wrap options when every shown object it is made of has the same ones, and area type wraps around it instead
+of them. When the options differ, or one of the objects has none, the new object has no text wrap and the objects in it
+keep theirs. Release gives the object's options to every shown object it gives back, with any change made to them since;
+when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
+takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
+objects, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
+copied out of it, or put in a new group or live object outside it, takes its options, unless the object already has
+options, which it keeps. Art drawn in a Live Paint group takes them too, and the group's faces and edges do not. The path on top in Make with Top Object, the boundary of a
+Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint group that takes more
+objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
+to the members in the same way.
+
+The result of a Pathfinder command other than Trap or of Expand Compound Shape, and the instance that replaces the art of
+a new, duplicated or redefined symbol, have the options that all the shown objects they are made of have, or else none.
+The group of traps that Trap adds has none, and the objects it traps keep theirs. An object that
+leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
+Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs
+when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
+does not count, so the result can have the options of the clipped objects when the clipping path has none or different
+ones, and Break Link to Symbol and Expand leave the clipping path its own. Make Compound Path looks in such groups too, and counts
+the clipping path like the other paths.
+
+The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
+those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
+Make Compound Path drops those of a group when the paths in the group are over the limit and larger than its outline.
+Release counts the outlines of all the shown objects it gives back together: when they are over the limit and larger
+than that of the object it releases, none of them gets its options, however small each one is. A Pathfinder result,
+expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it
+is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol and Expand when their
+outlines together are over the limit and larger than the instance's. An object that leaves a live object counts by
+its own outline, and the pieces of a path copied out of one count by theirs together. A whole path that leaves a compound
+path always has its options. These rules are VectorCraft's own.
 
 An Object Mosaic has the options of its image, whether the image stays or not. A Vector Halftone has the options that
 type runs around all of its source art with, on the group of dots. It has none when they differ, when some of the art has

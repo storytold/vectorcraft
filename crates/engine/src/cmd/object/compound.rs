@@ -13,13 +13,14 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
         // The compound path is pixel-aligned when any of its paths was, or any compound path whose
         // paths it takes; its paths snap with its stroke, so they do not keep the property themselves.
         let mut aligned = false;
+        let to = ids.last().and_then(|id| d.parent_of(*id));
         for id in &ids {
-            let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            let n = crate::cmd::textwrap::taken_to(d, *id, to).ok_or(EngineError::NoNode(*id))?;
             if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. }) {
                 return Err(EngineError::Other("compound paths can only contain paths".into()));
             }
             n.walk(&mut |c| aligned |= c.extras().pixel_aligned);
-            compound_members(n, &mut backmost, &mut units);
+            compound_members(&n, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
         // Under the even-odd rule the paths cut holes where they overlap whichever way they run.
@@ -73,6 +74,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             c.extras_mut().pixel_aligned = true;
             super::pixelgrid::snap_if_aligned(&mut c);
         }
+        c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
         sel.set([cid]);
         Ok(cid)
@@ -91,21 +93,35 @@ struct Unit {
 /// path or compound path found so far, whose appearance and transparency are what painted it. A
 /// group has no paint of its own to give: a group of outlined type made a compound path that drew
 /// nothing. A group's transparency applies to all of its members, so the backmost found in it
-/// takes that transparency too (see [`take_group_transparency`]).
+/// takes that transparency too (see [`take_group_transparency`]). A shown path has the text wrap
+/// options of the outermost object it is in that has some to give it ([`Node::text_wrap_to_give`]),
+/// else its own.
 fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+    let first = out.len();
+    let found = backmost.is_some();
     match (&n.kind, n.children()) {
-        (NodeKind::Path { rule, .. }, _) => out.push(Unit { paths: vec![Arc::new(n.clone())], rule: *rule }),
-        (NodeKind::Compound { rule, .. }, Some(paths)) if !paths.is_empty() => out.push(Unit { paths: paths.clone(), rule: *rule }),
+        (NodeKind::Path { rule, .. }, _) => {
+            out.push(Unit { paths: vec![Arc::new(n.clone())], rule: *rule });
+            backmost.get_or_insert_with(|| n.clone());
+            return;
+        }
+        (NodeKind::Compound { rule, .. }, Some(paths)) if !paths.is_empty() => {
+            out.push(Unit { paths: paths.clone(), rule: *rule });
+            backmost.get_or_insert_with(|| n.clone());
+        }
         (_, children) => {
-            let found = backmost.is_some();
             children.into_iter().flatten().for_each(|c| compound_members(c, backmost, out));
             if !found && let Some(b) = backmost {
                 take_group_transparency(b, n);
             }
-            return;
         }
     }
-    backmost.get_or_insert_with(|| n.clone());
+    let taken = &mut out[first..];
+    if let Some(wrap) = n.text_wrap_to_give(taken.iter().flat_map(|u| &u.paths).map(Arc::as_ref)) {
+        for p in taken.iter_mut().flat_map(|u| &mut u.paths) {
+            *p = Node::with_text_wrap(p, Some(wrap));
+        }
+    }
 }
 
 /// Give `member` the transparency of `group`, which holds it: the two opacities multiply, and the
@@ -131,6 +147,58 @@ fn take_group_transparency(member: &mut Node, group: &Node) {
 pub(crate) fn copy_transparency(to: &mut Node, from: &Node) {
     (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) = (from.opacity, from.blend, from.isolate, from.knockout, from.knockout_shape);
     to.extras_mut().mask = from.extras().mask.clone();
+}
+
+/// Give `path`, a path of `compound`, the look the compound path drew it with: its paint, fill rule,
+/// transparency and pixel alignment. The path keeps its own opacity mask when the compound path has
+/// none. A gradient without a placement of its own fits the bounds of the path, not those of the
+/// compound path, after Release Compound Path as after a move. The art of the compound path's mask
+/// keeps its ids.
+pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
+    if let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&compound.kind, &mut path.kind) {
+        *rule = *compound_rule;
+    }
+    path.appearance = compound.appearance.clone();
+    let own_mask = path.extras().mask.clone();
+    copy_transparency(path, compound);
+    if compound.extras().mask.is_none() && own_mask.is_some() {
+        path.extras_mut().mask = own_mask;
+    }
+    if compound.extras().pixel_aligned {
+        path.extras_mut().pixel_aligned = true;
+    }
+}
+
+/// The look that compound path `id` of `d` gives a path that leaves it ([`give_compound_look`]), as a
+/// compound path without paths. The art of its opacity mask is a copy with ids of its own, since the
+/// compound path keeps the mask. `None` when `id` is not a compound path.
+pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
+    let n = d.node(id)?;
+    let NodeKind::Compound { rule, .. } = &n.kind else { return None };
+    let mut look = Node::new(id, NodeKind::Compound { children: vec![], rule: *rule });
+    look.appearance = n.appearance.clone();
+    copy_transparency(&mut look, n);
+    look.extras_mut().pixel_aligned = n.extras().pixel_aligned;
+    if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        mask.art = Arc::new(d.reid_with_connectors(&mask.art));
+    }
+    Some(look)
+}
+
+/// Give `id`, a path now in place, the look of container `from` when that is a compound path the path
+/// left for a layer or a group ([`give_compound_look`]).
+pub(crate) fn take_compound_look(d: &mut Document, id: NodeId, from: NodeId) {
+    if d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
+        return;
+    }
+    let Some(look) = compound_look(d, from) else { return };
+    if let Some(n) = d.node_mut(id) {
+        give_compound_look(n, &look);
+    }
+    // Type in the copied mask art whose layout caches `reid` dropped has them again.
+    if look.extras().mask.is_some() {
+        crate::cmd::typecmd::refresh_bounds_of(d, &[id]);
+    }
 }
 
 /// Is `n` a compound path to release: a compound path, or a path of several subpaths (an SVG `d`
@@ -161,30 +229,21 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                 NodeKind::Compound { children, .. } => {
                     for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
-                        c.appearance = n.appearance.clone();
-                        // A path keeps its own opacity mask when the compound path has none.
-                        let own_mask = c.extras().mask.clone();
-                        copy_transparency(&mut c, &n);
-                        if n.extras().mask.is_none() && own_mask.is_some() {
-                            c.extras_mut().mask = own_mask;
-                        }
+                        give_compound_look(&mut c, &n);
                         // Each path keeps the compound path's opacity mask; after the first, a copy
                         // of its art with ids of its own.
                         if k > 0
                             && let Some(m) = n.extras().mask.as_deref()
                         {
-                            let art = Arc::new(d.reid(&m.art));
+                            let art = Arc::new(d.reid_with_connectors(&m.art));
                             if let Some(mask) = c.extras_if_any().and_then(|e| e.mask.as_mut()) {
                                 mask.art = art;
                             }
                         }
-                        // Each path keeps the compound path's pixel-aligned property.
-                        if n.extras().pixel_aligned {
-                            c.extras_mut().pixel_aligned = true;
-                        }
                         out.push(c.id);
                         parts.push(c);
                     }
+                    n.give_text_wrap(&mut parts);
                 }
                 // Each subpath becomes a path of its own with the path's paint, in the same
                 // stacking order; the first keeps the path's id.
@@ -368,7 +427,7 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
         crate::cmd::intertwine::check_joining(d, &ids, "object.clippingMask.make")?;
         let gid = d.alloc_id();
         // The topmost object, the clipping path, goes first, and the others follow in paint order.
-        d.wrap(&ids, |mut children| {
+        crate::cmd::textwrap::wrap_objects(d, &ids, |mut children| {
             children.rotate_right(1);
             let mut g = Node::new(gid, NodeKind::Group { children, clip: true });
             g.extras_mut().clip_wrapper = true;
