@@ -44,7 +44,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, built-in Mojikumi set, character and paragraph styles, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -223,6 +223,11 @@ const MOJIKUMI_SETS: [(Mojikumi, &str); 7] = [
 /// The place of Mojikumi set `set` in the document's sets ([`MOJIKUMI_SETS`]), if it is one of them.
 fn mojikumi_index(set: Mojikumi) -> Option<i64> {
     MOJIKUMI_SETS.iter().position(|(s, _)| *s == set).and_then(|i| i64::try_from(i).ok())
+}
+
+/// The index of the paragraph's Mojikumi set, or of the set its custom set is based on.
+fn para_mojikumi(p: &ParaStyle) -> Option<i64> {
+    mojikumi_index(p.mojikumi_set.as_ref().map_or(p.mojikumi, |custom| custom.base))
 }
 
 /// A resource set: its resources, each `<< /0 resource >>`, and its display list.
@@ -438,9 +443,9 @@ fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
 }
 
 /// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room
-/// for them: manual kerning other than 0, language, hyphenation options, justification options and
-/// tab stops. Type with Block on keeps its justification options, whose word spacing its sizes are
-/// fitted with.
+/// for them: manual kerning other than 0, language, hyphenation options, justification options,
+/// tab stops and the Mojikumi set. Type with Block on keeps its justification options, whose word
+/// spacing its sizes are fitted with.
 fn without_options(t: &TextObject) -> TextObject {
     let mut bare = t.clone();
     for r in &mut bare.runs {
@@ -454,6 +459,10 @@ fn without_options(t: &TextObject) -> TextObject {
             p.justification = JustificationOptions::default();
         }
         p.tabs.clear();
+        if para_mojikumi(p).is_some() {
+            p.mojikumi = Mojikumi::None;
+            p.mojikumi_set = None;
+        }
     }
     bare
 }
@@ -472,9 +481,9 @@ fn story_options(story: &mut V, block: bool, [chars, paras]: [&Sheets; 2], f: &m
     if let Some(V::Dict(model)) = story.at(&[0]) {
         f(model, &[8]);
     }
-    // The hyphenation options and tab stops of a paragraph with its justification options, and the
-    // language of a run.
-    let para: [&[u32]; 3] = [&[10, 11, 12, 13, 14, 15], &[30], if block { &[] } else { &[7, 17, 18, 19] }];
+    // The hyphenation options, tab stops, Mojikumi set and justification options of a paragraph,
+    // and the language of a run.
+    let para: [&[u32]; 4] = [&[10, 11, 12, 13, 14, 15], &[30], &[MOJIKUMI], if block { &[] } else { &[7, 17, 18, 19] }];
     let char: [&[u32]; 1] = [&[38]];
     let (para_unset, char_unset) = (para_sheets::unset(&[]), char_sheets::unset(&[]));
     for (key, attributes, based_on, sheets, unset) in [(5, &para[..], 6, paras, &para_unset), (6, &char[..], 5, chars, &char_unset)] {
@@ -1916,10 +1925,8 @@ impl TextDoc {
                 },
             ),
         ]);
-        // The Mojikumi set, or the one a custom set is based on: its index in the document's sets. No
-        // key is None, except where the paragraph's style sets another ([`para_sheets::unset`]).
-        let mojikumi = p.mojikumi_set.as_ref().map_or(p.mojikumi, |custom| custom.base);
-        d.extend(mojikumi_index(mojikumi).map(|i| (MOJIKUMI, V::Int(i))));
+        // Without a Mojikumi key the paragraph uses None or the set from its style ([`para_sheets::unset`]).
+        d.extend(para_mojikumi(p).map(|i| (MOJIKUMI, V::Int(i))));
         if !tabs.is_empty() {
             d.push(tab_entry(tabs, scale));
         }
@@ -2803,14 +2810,16 @@ mod tests {
     }
 
     /// A story the text document has no room for with its kerning, language, tab stops, hyphenation
-    /// and justification options is written without them and reported, in one object and in a
-    /// thread; one that just fits keeps them, and one that doesn't fit without them isn't written.
+    /// options, justification options and Mojikumi set is written without them and reported, in one
+    /// object and in a thread. One that just fits keeps them, and one that doesn't fit without them
+    /// isn't written.
     #[test]
     fn a_story_without_room_for_its_options_is_written_without_them() {
         let para = ParaStyle {
             tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
             hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
             justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            mojikumi: Mojikumi::BetaGumi,
             ..ParaStyle::default()
         };
         let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
@@ -2836,7 +2845,8 @@ mod tests {
             };
             let ((full, whole_story), (least, bare_story)) = (alone(&frames), alone(&bare));
             assert!(least < full, "{label}: {least} {full}");
-            for (key, held) in [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /30 ", true), (" /11 0", false)] {
+            let keys = [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /28 ", true), (" /30 ", true), (" /11 0", false)];
+            for (key, held) in keys {
                 assert!(whole_story.contains(key), "{label}: {key} {whole_story}");
                 assert_eq!(bare_story.contains(key), !held, "{label}: {key} {bare_story}");
             }
@@ -2883,6 +2893,7 @@ mod tests {
             tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
             hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
             justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            mojikumi: Mojikumi::BetaGumi,
             ..ParaStyle::default()
         };
         let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };

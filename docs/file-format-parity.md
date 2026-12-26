@@ -346,7 +346,7 @@ private editing data. VectorCraft:
   and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period, Single Word Justification,
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
   written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
-  language, hyphenation options, justification options and tab stops is written without them, with the warning, and the stories before it lose
+  language, hyphenation options, justification options, tab stops and Mojikumi set is written without them, with the warning, and the stories before it lose
   theirs too when it still doesn't fit. Type written with an art style doesn't lose them: when there is no room for them in its
   story, or stories before it have lost theirs, it is written as its outlines. A pattern fill or stroke of type is written as black in the
   text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
