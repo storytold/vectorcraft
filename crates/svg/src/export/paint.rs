@@ -1328,9 +1328,10 @@ const MAX_BOX_OBJECTS: usize = 65_536;
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
 /// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
-/// clipping path counts. `left` is how many more objects symbol instances and live objects, those
-/// nested in them included, may expand to. The boxes of the first one that needs more and of all
-/// after it grow by the conservative reach instead. Type itself uses none of them.
+/// clipping path counts, and of a compound shape what its area shows; the box of one that holds a clip
+/// grows by the reach. `left` is how many more objects symbol instances and live objects, those nested
+/// in them included, may expand to. The boxes of the first one that needs more and of all after it
+/// grow by the conservative reach instead. Type itself uses none of them.
 ///
 /// With `to`, the box in the space its map takes the document to, and only of the objects that hold
 /// type painting past its box. The flag in `to` says that `n` is the outlines of such an object,
@@ -1347,6 +1348,14 @@ fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, le
         };
     }
     let base = if to.is_some() { None } else { visual };
+    let united = vectorcraft_effects::united_type(symbols.document(), n, false);
+    let n: &Node = &united;
+    // The strokes of type in a clip group can join the area around it.
+    let mut clips = false;
+    n.walk_art(&mut |c| clips |= c.clips());
+    if clips && vectorcraft_effects::has_pathfinder(n) {
+        return visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
+    }
     let members = match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if !children.is_empty() => {
             let clip = box_with_type(symbols, &vectorcraft_effects::clipping_type(&children[0]), to, left);
