@@ -507,10 +507,14 @@ impl Node {
         if self.extras().wrap.is_some() {
             return;
         }
-        let units = crate::text::wrap_outline_units(self);
         let boundary = usize::from(self.repeater_boundary().is_some());
+        let sources = self.children().map_or(0, Vec::len).saturating_sub(boundary);
+        // Measuring a Repeater lays out its copies, so it waits until there are options to move.
+        if self.children().is_none_or(|children| shared_text_wrap(&children[..sources]).is_none()) {
+            return;
+        }
+        let units = crate::text::wrap_outline_units(self);
         let Some(children) = self.children_mut() else { return };
-        let sources = children.len().saturating_sub(boundary);
         let wrap = Self::move_text_wrap(units, &mut children[..sources]);
         self.extras_mut().wrap = wrap;
     }
@@ -522,7 +526,7 @@ impl Node {
     /// [`crate::text::MAX_TAKEN_WRAP`] and larger than the other's. The options of what a group
     /// holds do not count as the group's.
     pub fn move_text_wrap(units: usize, sources: &mut [Arc<Node>]) -> Option<crate::TextWrap> {
-        let wrap = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.extras().wrap))?;
+        let wrap = shared_text_wrap(sources)?;
         let all = shown_outline_units(sources.iter().map(Arc::as_ref));
         if !wrap_fits(units, all) || !wrap_fits(all, units) {
             return None;
@@ -714,6 +718,11 @@ impl Node {
 fn same_text_wrap(mut wraps: impl Iterator<Item = Option<crate::TextWrap>>) -> Option<crate::TextWrap> {
     let first = wraps.next().flatten()?;
     wraps.all(|w| w == Some(first)).then_some(first)
+}
+
+/// The text wrap options that every shown object of `objects` has itself, when there is one.
+fn shared_text_wrap(objects: &[Arc<Node>]) -> Option<crate::TextWrap> {
+    same_text_wrap(objects.iter().filter(|n| n.visible).map(|n| n.extras().wrap))
 }
 
 /// The anchors and subpaths of the outlines type would wrap around with each shown object of

@@ -22883,10 +22883,11 @@ keep theirs. Release gives the object's options to every shown object it gives b
 when it has none, those objects have the ones they kept. `object.textWrap.release` on an object that has a text wrap
 takes the options off the shown objects in it too, and off those in a live object or compound path among these. Hidden
 objects, and what a plain group in it holds, keep their own options. An object moved out of it in the Layers panel,
-copied out of it, or put in a new group or live object outside it, has its options. The path on top in Make with Top
-Object, the boundary of a Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint
-group that takes more objects keeps its own options. Release Compound Shape, and Release All Containers on a compound
-path, give the options to the members in the same way.
+copied out of it, or put in a new group or live object outside it, has its options; art drawn in a Live Paint group has
+them too, and the group's faces and edges have none. The path on top in Make with Top Object, the boundary of a
+Repeater, the envelope's own shape and a blend's spine do not take part. A blend or Live Paint group that takes more
+objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
+to the members in the same way.
 
 The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
 or redefined symbol, have the options that all the objects they are made of have, or else none. An object that leaves a
@@ -22896,6 +22897,7 @@ These commands and Make Compound Path also look in groups that have no text wrap
 
 The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
+Make Compound Path drops those of a group when the paths in the group are over the limit and larger than its outline.
 Release counts the outlines of all the shown objects it gives back together: when they are over the limit and larger
 than that of the object it releases, none of them gets its options, however small each one is. A Pathfinder result,
 expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it

@@ -171,7 +171,9 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
     let (mut left, mut is_sources) = (id, false);
     for at in d.ancestry(from)?.into_iter().rev() {
         let holder = d.node(at).filter(|_| !stays_in.contains(&at))?;
-        if is_sources || stands_in_for_children(holder) {
+        // Art drawn in a Live Paint group beside its faces and edges.
+        let drawn = !is_sources && is_live_paint(holder) && d.node(left).is_some_and(|n| !super::buildcmds::is_face_or_edge(n));
+        if is_sources || drawn || stands_in_for_children(holder) {
             if holder.repeater_boundary() == Some(left) {
                 return None;
             }
@@ -1633,6 +1635,56 @@ mod tests {
         assert_eq!(above_type(&s).1, [(compound, WRAP)]);
         run(&mut s, "layer.move", json!({"ids": [large], "target": compound, "place": "above"}));
         assert_eq!(above_type(&s).1, [(compound, WRAP), (large, WRAP)]);
+    }
+
+    /// Make Compound Path of a wrapped clip group takes its text wrap options, and none when the paths
+    /// it holds are past the outline limit, which its clipping path is not.
+    #[test]
+    fn a_compound_path_of_a_large_clip_group_has_no_text_wrap() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
+
+        for (anchors, takes) in [(100, true), (MAX_TAKEN_WRAP, false)] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            s.edit("Add", |d, sel| {
+                let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 20.0, 10.0, 30.0)), Appearance::default_art());
+                mask.set_clipping_path(true);
+                let content = Node::path(d.alloc_id(), zigzag(anchors), Appearance::default_art());
+                let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+                group.extras_mut().wrap = Some(WRAP);
+                let layer = d.default_layer();
+                sel.set([d.insert(layer, 0, group)?]);
+                Ok(())
+            })
+            .unwrap();
+            let made = run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+            let mut wraps = vec![];
+            s.doc().unwrap().doc.layers[0].children().unwrap()[0].walk(&mut |n| wraps.extend(n.extras().wrap.map(|w| (n.id.0, w))));
+            assert_eq!(wraps, if takes { vec![(made, WRAP)] } else { vec![] }, "{anchors} anchors");
+        }
+    }
+
+    /// A path drawn in a Live Paint group has the group's text wrap options when it is copied out of it.
+    /// The faces of the group take none.
+    #[test]
+    fn a_path_drawn_in_a_live_paint_group_takes_its_text_wrap() {
+        let (mut s, _, _) = type_page();
+        let path = ellipse(&mut s);
+        let group = apply(&mut s, &[path], "livePaint.make", &json!({})).unwrap();
+        wrap_each(&mut s, &[(group, Some(WRAP))]);
+        run(&mut s, "object.isolate", json!({"id": group}));
+        let drawn = square(&mut s);
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.parent_of(NodeId(drawn)), Some(NodeId(group)));
+        let face = vectorcraft_tools::builder::faces(d.node(NodeId(group)).unwrap())[0].id.0;
+        for (id, wrap) in [(drawn, Some(WRAP)), (face, None)] {
+            apply(&mut s, &[id], "edit.copy", &json!({}));
+            let copied: Vec<_> = s.clipboard.nodes.iter().map(|n| n.extras().wrap).collect();
+            assert_eq!(copied, [wrap], "object {id}");
+        }
     }
 
     /// Release Compound Shape gives the members the options set on the shape, and leaves them theirs

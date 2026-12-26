@@ -75,10 +75,13 @@ fn gather_text_wrap(g: &mut Node) {
 /// isolation mode. A group or other object named like a part is one of them.
 fn others_in(g: &Node) -> impl Iterator<Item = &Arc<Node>> {
     let src = b::sources(g).map(|s| s.id);
-    g.children()
-        .into_iter()
-        .flatten()
-        .filter(move |c| Some(c.id) != src && !(c.path_data().is_some() && matches!(c.name.as_deref(), Some(FACE_NAME | EDGE_NAME))))
+    g.children().into_iter().flatten().filter(move |c| Some(c.id) != src && !is_face_or_edge(c))
+}
+
+/// Whether `n`, directly in a Live Paint group, is one of its faces or edges: a path named
+/// [`FACE_NAME`] or [`EDGE_NAME`].
+pub(crate) fn is_face_or_edge(n: &Node) -> bool {
+    n.path_data().is_some() && part_name(n.name.as_deref())
 }
 
 /// The source paths of Live Paint group `g` and the objects drawn in it besides its parts
