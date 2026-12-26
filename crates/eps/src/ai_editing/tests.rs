@@ -16210,7 +16210,8 @@ fn images_on_a_large_canvas_keep_their_effects() {
             let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
             let NodeKind::Image(im) = &n.kind else { panic!("{what}: {:?}", n.kind) };
             let at = im.xf.as_coeffs();
-            assert!(at.iter().zip([10.0, 0.0, 0.0, 10.0, 20.0, 10.0]).all(|(g, w)| (g - w).abs() < 1e-2), "{what}: {at:?}");
+            let near = at.iter().zip([10.0, 0.0, 0.0, 10.0, 20.0, 10.0]).filter(|(g, w)| (*g - w).abs() < 1e-2).count();
+            assert_eq!(near, 6, "{what}: {at:?}");
             assert!(writer::same_appearance(&n.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{what}: {:?}", n.appearance);
         }
     }
