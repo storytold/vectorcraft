@@ -467,6 +467,84 @@ fn a_fills_or_strokes_own_rasterize_then_transform_exports_the_moved_image() {
     }
 }
 
+/// The image of a stroke's own Rasterize effect with Create Clipping Mask turns with the Transform effect
+/// after it in PDF export, SVG export and Expand Appearance too, clipped to the outline of the stroke: it
+/// shows the half of the stroke outside the path. It has the effect's own resolution and background, not
+/// those of the document.
+#[test]
+fn a_strokes_own_clipped_rasterize_exports_the_turned_image_of_the_stroke() {
+    let mut s = session();
+    let r = red_rectangle(&mut s);
+    s.edit("Stroke with a clipped image", |d, _| {
+        d.raster_effects_ppi = 300.0;
+        d.raster_effects.background = vectorcraft_doc::Background::White;
+        let n = d.node_mut(r).unwrap();
+        let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent", "clippingMask": true});
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut stroke = vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black, 8.0));
+        stroke.effects_mut().extend([effect("rasterize", raster), effect("distort.transform", json!({"rotate": 30}))]);
+        n.appearance.items = vec![stroke];
+        Ok(())
+    })
+    .unwrap();
+    // The rectangle is over 50.5 to 90.5 × 50.25 to 80.25 pt.
+    let center = craft_geom::Affine::translate((70.5, 65.25));
+    let map = center * craft_geom::Affine::rotate(-30f64.to_radians()) * center.inverse();
+    let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
+        // Exports keep the object as a group around the image.
+        let n = match &n.kind {
+            NodeKind::Group { children, clip: false } if children.len() == 1 => &*children[0],
+            _ => n,
+        };
+        let (w, _, xf, png, clip) = rasterized(d, n);
+        let turn = xf.as_coeffs()[1].atan2(xf.as_coeffs()[0]).to_degrees();
+        assert!((turn + 30.0).abs() < 1e-6 && (xf.determinant() - 1.0).abs() < 1e-6, "{what}: {xf:?}, a pixel a point");
+        let clip = clip.expect("a clipping path").to_bezpath();
+        assert!(craft_geom::Shape::contains(&clip, map * craft_geom::Point::new(48.5, 65.25)), "{what}: the stroke outside the path");
+        let pixels = craft_image_codecs::decode(&png).unwrap().to_rgba8();
+        let alpha = |x: f64, y: f64| {
+            let at = xf.inverse() * map * craft_geom::Point::new(x, y);
+            pixels[(at.y.floor() as usize * w as usize + at.x.floor() as usize) * 4 + 3]
+        };
+        // Outside the path in the stroke, inside the path in the stroke, and inside the stroke.
+        assert_eq!((alpha(48.5, 65.25), alpha(52.5, 65.25), alpha(70.5, 65.25)), (255, 255, 0), "{what}");
+    };
+    let source = &s.doc().unwrap().doc;
+    for (what, flat) in [("PDF", crate::flatten_raster_effects(source)), ("SVG", crate::cmd::rasterfx::flatten_pixel_effects(source))] {
+        let flat = flat.unwrap();
+        check(&flat, &flat.layers[0].children().unwrap()[0], what);
+    }
+    s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    check(d, d.node(r).unwrap(), "Expand Appearance");
+}
+
+/// The moved image of a brushed stroke's own Rasterize effect with Create Clipping Mask is clipped to the
+/// outline of the brush art in PDF export: here a 20 pt nib along a line from 140 to 160 pt, moved from
+/// x 100 to 200.
+#[test]
+fn a_brushed_strokes_own_clipped_rasterize_exports_all_of_its_brush_art() {
+    let (mut s, n) = nib_art("a moved path");
+    s.edit("Rasterize the stroke", |d, _| {
+        let params = json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true});
+        let stroke = d.node_mut(n).unwrap().appearance.stroke_mut().unwrap();
+        stroke.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+        Ok(())
+    })
+    .unwrap();
+    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    let object = &flat.layers[0].children().unwrap()[0];
+    let image = match &object.kind {
+        NodeKind::Group { children, clip: false } => &children[0],
+        _ => object,
+    };
+    let clip = rasterized(&flat, image).4.expect("a clipping path").to_bezpath();
+    let bounds = craft_geom::Shape::bounding_box(&clip);
+    let off = [bounds.x0 - 190.0, bounds.y0 - 130.0, bounds.x1 - 210.0, bounds.y1 - 170.0];
+    assert!(off.iter().all(|v| v.abs() < 0.5), "{bounds:?}");
+}
+
 /// Exports keep a fill whose Rasterize image moves apart from the fill under it: a path and a turned
 /// image, each with an id of its own, in a group with the object's id.
 #[test]

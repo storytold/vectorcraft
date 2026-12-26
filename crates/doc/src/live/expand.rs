@@ -265,6 +265,9 @@ pub(super) struct Warper<'a> {
     pub(super) hidden: bool,
     /// Which opacity masks bend with the art they mask.
     pub(super) scope: MaskScope,
+    /// Does the object being mapped stand for an instance whose symbol was put in
+    /// [`BENDING_SYMBOLS`] last? Its opacity mask is the instance's own, not art of the symbol.
+    pub(super) stands_for_instance: bool,
 }
 
 impl Warper<'_> {
@@ -538,9 +541,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             if let Some(d) = deeper {
                 // An instance of a symbol in that symbol's own art bends without end, so it is left
                 // out, as the canvas leaves it out.
-                let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
-                let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
-                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
+                let Some(bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
+                let stands_for_instance = bending.0;
+                let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, &Warper { stands_for_instance, ..*w }) };
+                let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), stands_for_instance, ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
         }
@@ -596,10 +600,15 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
         let _mask = RepeatersInMask::enter();
         let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
+        // The mask of an instance can show the instance's symbol again.
+        let _outside = w.stands_for_instance.then(OutsideBendingSymbol::enter);
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, ..*w })? });
+        let inside = Warper { hidden, hooks, scope: w.scope.mask_art(), shown: None, stands_for_instance: false, ..*w };
+        m.art = Arc::new(Node { visible, ..map_node(&art, &inside)? });
     }
+    // The members of what stands for an instance are art of its symbol.
+    let w = &Warper { stands_for_instance: false, ..*w };
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             if placement_counts_anchors() && !w.reserve(mapped_anchors(path, w.piece)) {
@@ -1729,6 +1738,23 @@ impl Drop for BendingSymbol {
     fn drop(&mut self) {
         if self.0 {
             BENDING_SYMBOLS.with_borrow_mut(Vec::pop);
+        }
+    }
+}
+
+/// Takes the symbol put in [`BENDING_SYMBOLS`] last out of it until it is dropped.
+struct OutsideBendingSymbol(Option<(usize, String)>);
+
+impl OutsideBendingSymbol {
+    fn enter() -> Self {
+        Self(BENDING_SYMBOLS.with_borrow_mut(Vec::pop))
+    }
+}
+
+impl Drop for OutsideBendingSymbol {
+    fn drop(&mut self) {
+        if let Some(symbol) = self.0.take() {
+            BENDING_SYMBOLS.with_borrow_mut(|bending| bending.push(symbol));
         }
     }
 }

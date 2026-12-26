@@ -1818,6 +1818,62 @@ fn a_moved_strokes_own_effects_cut_to_the_outline_of_the_stroke() {
     }
 }
 
+/// The moved image of a brushed stroke's own Rasterize with Create Clipping Mask is cut to the outline
+/// of the brush art, here 6 pt wide because the 2 pt stroke scales the 3 pt nib. The mask clears the
+/// white padding outside the brush outline.
+#[test]
+fn a_moved_brushed_strokes_clipped_image_holds_its_brush_art() {
+    let raster = ("rasterize", hard(json!({"background": "white", "clippingMask": true, "addAround": 3})));
+    let mut d = on_item(stroked(&[raster, ("distort.transform", json!({"moveH": 6}))]), &[]);
+    set_nib(&mut d, 3.0);
+    let l = d.layers[0].id;
+    Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let drawn = draw(&d, 10.0, 400);
+    // The left side of the path is moved to x 16: the brush art starts at 13 and the plain stroke at 15.
+    assert!(pixel(&drawn, 140, 180)[3] > 200, "the brush art past the plain stroke");
+    assert_eq!(pixel(&drawn, 115, 180)[3], 0, "inside the image padding past the brush art");
+}
+
+/// The pixel grid of the image that a stroke's own Rasterize with Create Clipping Mask makes turns with
+/// a Transform effect, in the stroke's list or the object's: inside the turned stroke, whose gradient
+/// shows the pixels, the canvas draws what it does without the clipping mask.
+#[test]
+fn a_transform_turns_the_pixel_grid_of_a_strokes_clipped_image() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let graded = |fx: &[(&str, Value)]| {
+        let mut d = stroked(fx);
+        let l = d.layers[0].id;
+        let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.stroke_mut().unwrap().paint = ramp;
+        d
+    };
+    let raster = |clip: bool| ("rasterize", hard(json!({"background": "transparent", "clippingMask": clip})));
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let center = Affine::translate((20.0, 18.0));
+    let back = (Affine::scale(10.0) * center * Affine::rotate(-30f64.to_radians()) * center.inverse()).inverse();
+    // Inside the stroke of 2 pt along the rectangle, a margin away from its edges.
+    let in_stroke = |x: usize, y: usize| {
+        let p = back * Point::new(x as f64 + 0.5, y as f64 + 0.5);
+        Rect::new(9.4, 9.4, 30.6, 26.6).contains(p) && !Rect::new(10.6, 10.6, 29.4, 25.4).contains(p)
+    };
+    for own in [true, false] {
+        let drawn = |clip: bool| {
+            let d = if own { on_item(graded(&[raster(clip), turn()]), &[]) } else { on_item(graded(&[raster(clip)]), &[turn()]) };
+            draw(&d, 10.0, 400)
+        };
+        let (clipped, whole) = (drawn(true), drawn(false));
+        let (mut seen, mut off) = (0, 0);
+        for (x, y) in (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|(x, y)| in_stroke(*x, *y)) {
+            let (a, b) = (pixel(&clipped, x, y), pixel(&whole, x, y));
+            seen += usize::from(b[3] == 255);
+            off += usize::from(a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 2));
+        }
+        assert!(seen > 5000, "the stroke's own list {own}: {seen} pixels of the stroke");
+        assert_eq!(off, 0, "the stroke's own list {own}");
+    }
+}
+
 /// The bounds kept for a path with a brushed stroke follow the brush art: a symbol in the brush that
 /// grows is in the image that the path's or the stroke's Rasterize effect makes in the next frame. A
 /// frame with nothing changed measures nothing.
@@ -1849,23 +1905,27 @@ fn kept_bounds_of_a_brushed_path_follow_a_symbol_in_its_brush() {
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
 
         let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
-        let mut renderer = Renderer::new();
-        renderer.threads = 1;
-        let mut measured = vec![];
-        let mut frame = |d: &Document| {
-            let drawn = renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
-            measured.push(renderer.brushes.measured);
-            drawn
-        };
-        frame(&d);
-        frame(&d);
-        d.symbols[0].art = square(&mut d, 35.0);
-        let warm = frame(&d);
+        let mut grown = d.clone();
+        grown.symbols[0].art = square(&mut grown, 35.0);
+        let (measured, warm) = super::widelayer::with_bounds_kept(|| {
+            let mut renderer = Renderer::new();
+            renderer.threads = 1;
+            let mut measured = vec![];
+            let mut frame = |d: &Document| {
+                let drawn = renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
+                measured.push(renderer.brushes.measured);
+                drawn
+            };
+            frame(&d);
+            frame(&d);
+            let warm = frame(&grown);
+            (measured, warm)
+        });
         let what = &on_object[0].id;
         assert_eq!(measured, [1, 1, 2], "{what}");
         // The line's brush art reaches 24 pt from it at most without the symbol.
         assert!(pixel(&warm, 45, 20)[3] > 200, "{what}");
-        assert!(warm.pixels == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}");
+        assert!(warm.pixels == Renderer::new().render(&grown, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}");
     }
 }
 

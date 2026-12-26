@@ -70,10 +70,10 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
-    copies_carry_raster, crop_marks_art, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment,
-    has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder,
-    has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
-    placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
+    copies_carry_raster, crop_marks_art, cuts_to_stroke, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids,
+    has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
+    has_pathfinder, has_revolve, has_solid, has_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art,
+    paints, placed_image_group, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster,
     stage_maps, staged, without_clipped_raster,
 };
 
@@ -1688,10 +1688,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         // The clip, the box on the page and the extent are on the document's grid, the same in every frame.
         let clip = self.once(n, |p| &p.clip, || self.raster_clip(n, None, fx));
-        let page = needs_raster_page(fx, a, clip.is_some()).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
+        let clipped_stroke = cuts_to_stroke(n) && has_raster_clip(fx);
+        let clipped = clip.is_some() || clipped_stroke;
+        let page = needs_raster_page(fx, a, clipped).then(|| self.once(n, |p| &p.page, || self.apart(on_page).flatten())).flatten();
         let extent = needs_extent(fx).then(|| self.once(n, |p| &p.extent, || self.apart(|| self.raster_extent(n)).flatten())).flatten();
         let Some(base) = RasterBounds::painted(content.bounds, page, extent, a) else { return Painted { bounds: None, raster: true } };
-        let clip = clip.map(|g| outline_bounds(&g, a, base.page.is_some()));
+        let clip =
+            clip.map(|g| outline_bounds(&g, a, base.page.is_some())).or_else(|| clipped_stroke.then_some(RasterBounds { empty: false, ..base }));
         Painted { bounds: spread_stack(fx, base, clip, a, self.symbols.document().raster_ppi()).reach(), raster: true }
     }
 
@@ -2450,9 +2453,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
         fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
     }
 
-    /// The effected outline used to clip a Rasterize stack.
+    /// The effected outline used to clip a Rasterize stack. `None` for the effects of a stroke, which
+    /// cut to the outline of what the stroke paints ([`cuts_to_stroke`]).
     fn raster_clip(&self, n: &Node, item: Option<&AppearanceItem>, fx: &[RasterFx]) -> Option<BezPath> {
-        if !has_raster_clip(fx) || item.is_some_and(|item| !item.is_fill()) {
+        if !has_raster_clip(fx) || cuts_to_stroke(n) || item.is_some_and(|item| !item.is_fill()) {
             return None;
         }
         // A 3D effect clips to the outline of the projected art.

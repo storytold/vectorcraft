@@ -1,4 +1,4 @@
-use super::brush_reach::{brush_art_bounds, brush_art_bounds_before_raster, path_brush_bounds};
+use super::brush_reach::{brush_art_bounds, brush_art_bounds_before_raster, path_brush_bounds, stroke_outline};
 use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
@@ -1343,13 +1343,15 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
 /// Crop Marks the object's own. After a Rasterize effect on white without Create Clipping Mask it is
 /// the box of the image, and where Transform effects place the image of the object's Rasterize effect
 /// ([`rasterize_stage`]), the box or the outline of the art in the places of the image
-/// ([`image_outline`]). For other objects it is [`effects::clip_outline`]. The symbols of instances
-/// are found in `symbols`.
+/// ([`image_outline`]). For a path whose raster effects are those of its one stroke
+/// ([`effects::cuts_to_stroke`]) it is the outline of what the stroke paints ([`stroke_outline`]). For
+/// other objects it is [`effects::clip_outline`]. The symbols of instances are found in `symbols`.
 pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     if let Some(art) = effects::crop_marks_art(n) {
         return drawn_outline(symbols, art.children()?.first()?);
     }
-    drawn_image_outline(symbols, n).or_else(|| art_outline(symbols, n))
+    let stroke = || effects::cuts_to_stroke(n).then(|| stroke_outline(symbols, n)).flatten();
+    drawn_image_outline(symbols, n).or_else(stroke).or_else(|| art_outline(symbols, n))
 }
 
 /// The outline of the image that the raster effects around `n`'s art draw it as ([`image_outline`]);

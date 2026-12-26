@@ -4490,7 +4490,7 @@ pub(crate) fn has_item_image(n: &Node) -> bool {
 
 /// Do the effects of a fill or stroke cut what it draws to the outline of what it paints: Feather,
 /// Inner Glow, and Rasterize with Create Clipping Mask? On an object they cut to the outline of its path,
-/// which is also what a fill paints but not what a stroke does.
+/// which is also what a fill paints but not what a stroke does ([`cuts_to_stroke`]).
 fn clips_to_paint(effects: &[Effect]) -> bool {
     crate::raster_effects(effects).iter().any(|fx| match fx {
         RasterFx::Feather { .. } | RasterFx::InnerGlow { .. } => true,
@@ -4499,8 +4499,24 @@ fn clips_to_paint(effects: &[Effect]) -> bool {
     })
 }
 
-/// See [`has_item_image`]. A stroke whose effects cut to the outline of what it paints
-/// ([`clips_to_paint`]) has none: as effects of a path of its own they would cut it to its path.
+/// Are the raster effects of path or compound path `n` those of its one stroke, which cut to the outline
+/// of what the stroke paints ([`ImageMarks::cuts_to_stroke`])? Only a member of [`item_image_group`] and
+/// what [`crate::staged`] makes of it are marked so.
+pub fn cuts_to_stroke(n: &Node) -> bool {
+    n.extras().image_marks.as_ref().is_some_and(|marks| marks.cuts_to_stroke)
+}
+
+/// Does an effect in `effects`, those of a stroke, cut to the outline of what the stroke paints
+/// ([`clips_to_paint`]) after a Transform effect that moves the image of an earlier Rasterize effect?
+/// Such an effect cuts the images that Transform effect places, which are outlined by the path.
+fn cuts_placed_image(effects: &[Effect]) -> bool {
+    let image = effects.iter().position(|e| e.visible && e.id == crate::RASTERIZE).unwrap_or(effects.len());
+    let moved = effects.iter().skip(image).position(crate::raster::moves_image);
+    moved.is_some_and(|i| clips_to_paint(&effects[image + i..]))
+}
+
+/// See [`has_item_image`]. A stroke with an effect that cuts images already placed to the outline of what
+/// it paints ([`cuts_placed_image`]) has none.
 fn images_item(n: &Node, item: &AppearanceItem) -> bool {
     let own = &n.appearance.effects;
     let mut from = item.effects().iter().skip_while(|e| !(e.visible && e.id == crate::RASTERIZE));
@@ -4508,7 +4524,7 @@ fn images_item(n: &Node, item: &AppearanceItem) -> bool {
     if from.next().is_none() || !crate::paints(item) || n.extras().image_marks.as_ref().is_some_and(|marks| marks.items_stay) {
         return false;
     }
-    if !item.is_fill() && clips_to_paint(item.effects()) {
+    if !item.is_fill() && cuts_placed_image(item.effects()) {
         return false;
     }
     let art = crate::raster::moves_art(n);
@@ -4545,8 +4561,8 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 ///
 /// `None` when no image of a fill or stroke moves, within the limits on the images one object draws
 /// ([`crate::raster::ImageRoom`]) and on the anchors its geometry effects make ([`Budget::EFFECTS`]); a
-/// fill or stroke past them stays with the others, and so does a stroke whose effects cut it to the
-/// outline of what it paints ([`clips_to_paint`]). Also `None` for an object in perspective or drawn
+/// fill or stroke past them stays with the others, and so does a stroke with an effect that cuts placed
+/// images to its outline ([`cuts_placed_image`]). Also `None` for an object in perspective or drawn
 /// through other art ([`places_no_image`]), and where the pieces would draw something else than the
 /// object: with a plug-in effect, which is told every fill and stroke of the object, with Outline Stroke
 /// on the object or on a fill, which takes the object's stroke, and with several fills and strokes that
@@ -4666,7 +4682,9 @@ impl<'a> ItemPieces<'a> {
         alone.effects_mut().clear();
         let mut image = self.piece(vec![alone], list);
         // The fill or stroke of `image` has no effects left, so no more images are counted from its marks.
-        image.extras_mut().image_marks = (!moves_art.is_empty()).then(|| Box::new(ImageMarks { moves_art, ..Default::default() }));
+        let cuts_to_stroke = !item.is_fill() && clips_to_paint(item.effects());
+        let marked = cuts_to_stroke || !moves_art.is_empty();
+        image.extras_mut().image_marks = marked.then(|| Box::new(ImageMarks { moves_art, cuts_to_stroke, ..Default::default() }));
         (places_own_image(&image) && self.room.take(&image)).then_some(image)
     }
 
