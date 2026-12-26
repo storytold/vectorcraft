@@ -2365,12 +2365,7 @@ fn a_transform_places_the_image_of_the_stroke_or_fill_that_becomes_art() {
     use vectorcraft_render::effects::new_effect;
     let outline = ("object.path.outlineStroke", json!({}));
     let expand = ("object.expand", json!({"object": false, "steps": 64}));
-    let commands = [
-        (Painted::Stroke, outline),
-        (Painted::Stroke, expand.clone()),
-        (Painted::Gradient, expand.clone()),
-        (Painted::Pattern, expand),
-    ];
+    let commands = [(Painted::Stroke, outline), (Painted::Stroke, expand.clone()), (Painted::Gradient, expand.clone()), (Painted::Pattern, expand)];
     let half = json!({"scaleH": 50, "scaleV": 50});
     let transforms = [half.clone(), json!({"scaleH": 50, "scaleV": 50, "moveH": 50, "copies": 1})];
     for (painted, (command, params)) in &commands {
