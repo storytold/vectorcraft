@@ -21112,10 +21112,12 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   each placed document is saved as an instance of a new symbol that holds its art with the fills, strokes and effects
   of the placed document, so the design has as many objects as before the save. The fills and strokes of a group around
   the placed document then no longer paint its art. A placed document that is a clipping path is saved as the rectangle
-  it clips to. A blend of placed documents in a clipping path is saved with its steps as objects of their own. In a
-  graph design it keeps its own objects, as rectangles, when its steps could take the design past 2,000 objects or when
-  one of its objects also shows a placed document's art, in an opacity mask or clipped by another object. The region it
-  clips to then changes when its objects are turned to different angles.
+  it clips to. A blend of placed documents in a clipping path is saved with its steps as objects of their own. It keeps
+  its own objects, as rectangles, when it does not fit in the 4,000,000 objects that all such blends in the document
+  share. Each blend counts there with its own objects and the most that its steps can hold. In a graph design it also
+  keeps them when its steps could take the design past 2,000 objects or when one of its objects also shows a placed
+  document's art, in an opacity mask or clipped by another object. The region it clips to then changes when its objects
+  are turned to different angles.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one

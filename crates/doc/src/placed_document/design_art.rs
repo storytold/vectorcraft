@@ -122,7 +122,9 @@ fn placements_as_symbols(n: &mut Arc<Node>, was: &Arc<Node>, d: &mut Document, n
         if !clips && let Some(children) = n.children_mut().filter(|c| !c.is_empty()) {
             let mut art = Node::group(d.alloc_id(), std::mem::take(children));
             // A group's own fills and strokes paint its paths but not the instances in it, so they
-            // go into the symbol with the art.
+            // go into the symbol with the art. A Transform with Random on draws its shares from the
+            // object's id, so its values are set before the group of another id takes it.
+            crate::random_transform::settle_own(n);
             art.appearance = std::mem::take(&mut n.appearance);
             n.kind = symbol_instance(&art, p.bounds(), d, names.take(name));
         }
@@ -386,6 +388,30 @@ mod tests {
         assert_eq!((filled.id, &*filled.appearance), (NodeId(10), &Appearance::default()));
         let symbol = older.symbols.iter().find(|s| s.name == instance_of(filled).0).unwrap();
         assert_eq!((symbol.name.as_str(), &symbol.art.appearance), ("Design 2", &look));
+    }
+
+    /// The art in the symbol has another id than the placed document, whose random shares its Transform
+    /// effects keep, on the object and on a fill.
+    #[test]
+    fn a_random_transform_keeps_the_shares_of_the_placed_document_in_the_symbol() {
+        let random = json!({"scaleH": 200, "moveH": 30, "rotate": 90, "random": true});
+        let transform = crate::Effect { id: "distort.transform".into(), params: random, visible: true };
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = placement(&mut d, 7, GraphDesign::MAX_NODES);
+        n.appearance.set_fill(Paint::solid(Color::WHITE));
+        n.appearance.items[0].effects_mut().push(transform.clone());
+        n.appearance.effects.push(transform);
+        let mut settled = n.clone();
+        crate::random_transform::settle_own(&mut settled);
+        assert_ne!(settled.appearance, n.appearance);
+        design(&mut d, "Coin", Node::group(NodeId(8), vec![Arc::new(n)]));
+
+        let older = saved_for_older_apps(&d);
+        let (name, _) = instance_of(&older.graph_designs[0].art.children().unwrap()[0]);
+        let art = &older.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_ne!(art.id, NodeId(7));
+        let effects = |a: &Appearance| [&a.effects[0], &a.items[0].effects()[0]].map(|e| e.params.clone());
+        assert_eq!(effects(&art.appearance), effects(&settled.appearance));
     }
 
     /// An instance has no shape to clip with, so a placed document that is a clipping path becomes
