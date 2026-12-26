@@ -330,8 +330,8 @@ const MAX_LOOK_DEPTH: usize = 32;
 const WARPED_COPIES: usize = 4;
 
 /// The objects and the images that [`Writer::styled_object`] writes in the group of a drawn look of
-/// `n`, an image as baking left it: its copies, each in its clipping path, or the pieces of its Warp.
-/// `None` for art that isn't made of those.
+/// `n`, an image as baking left it: its copies in their clipping path, a compound path of a frame for
+/// each copy of a Transform, or the pieces of its Warp. `None` for art that isn't made of those.
 fn look_size(n: &Node) -> Option<(usize, usize)> {
     match &n.kind {
         NodeKind::Group { children, clip: false } => members_size(children, 0),
@@ -353,8 +353,9 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
         NodeKind::Image(_) if !n.is_distorted_image() => Some((1, 1)),
         NodeKind::Group { children, clip } if depth < MAX_LOOK_DEPTH => {
             let (own, members) = if *clip {
-                let (path, rest) = children.split_first()?;
-                let subpaths: Vec<_> = path.path_data()?.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
+                let (clip, rest) = children.split_first()?;
+                let (path, _) = super::clip_path(clip)?;
+                let subpaths: Vec<_> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
                 (1 + super::clip_object_count(&subpaths, None, None), rest)
             } else {
                 (1, children.as_slice())
