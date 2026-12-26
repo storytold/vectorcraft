@@ -19811,7 +19811,7 @@ fn a_brush_a_path_opened_with_keeps_its_name_from_a_brush_whose_art_comes_later(
     };
     let before = plugin_object(ART_BRUSH, "Ribbon", &RIBBON.replace("Ribbon art", "Late art"));
     let def = format!("{}{}", brush_art("Ribbon art", 4.0), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
-    let lib = read(&before, &format!("{def}{}", art_style("Ribbon", 1.0, &STRETCHED, "")), &brushed_path());
+    let lib = read(&before, &format!("{def}{}", art_style("Ribbon", 1.0, STRETCHED,"")), &brushed_path());
     let BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
     assert_eq!(ribbon.art.geometric_bounds().map(|b| b.width()), Some(4.0), "not the late art, 40 wide");
     let before = plugin_object(SCATTER, "Six D", &SPRAY.replace("Dot art", "Late art"));
@@ -20296,7 +20296,7 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
     let own = serde_json::json!({"width": 200.0});
     let (_, wide) = ribbon_with(&[(1, "2"), (7, "2"), (8, "2")]);
     let at = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]) + &real_array("BSCenteredWidthsArray", &[2.0, 0.5]);
-    let varied = art_style("Ribbon", 1.0, &STRETCHED, &varying(FROM_WIDTHS, WIDTHS_VERSION, &at));
+    let varied = art_style("Ribbon", 1.0, STRETCHED,&varying(FROM_WIDTHS, WIDTHS_VERSION, &at));
     let cases = [
         ("its own width", wide, drawn_with(&def, "Ribbon", &own, None)),
         ("a varying width", varied, drawn_with(&def, "Ribbon", &serde_json::json!({}), Some(&[(0.0, 2.0, 2.0), (1.0, 0.5, 0.5)]))),
@@ -20502,7 +20502,7 @@ fn a_path_whose_art_brush_follows_a_varying_width_opens_with_its_profile() {
         ),
     ];
     for (why, widths, points) in cases {
-        let style = art_style("Ribbon", 1.0, &STRETCHED, &varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{widths}")));
+        let style = art_style("Ribbon", 1.0, STRETCHED,&varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{widths}")));
         let none = serde_json::json!({});
         let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &none, Some(&points)));
         assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
@@ -20525,7 +20525,7 @@ fn a_varying_width_that_isnt_read_keeps_the_look_without_a_check() {
     let at = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]);
     let both = real_array("BSCenteredWidthsArray", &[2.0, 0.5]);
     let whole = varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{both}"));
-    let (n, checks) = brushed_as(&def, &art_style("Ribbon", 1.0, &STRETCHED, &whole), &look);
+    let (n, checks) = brushed_as(&def, &art_style("Ribbon", 1.0, STRETCHED,&whole), &look);
     assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
     assert_eq!(checks, 1);
     let cases = [
@@ -20550,7 +20550,7 @@ fn a_varying_width_that_isnt_read_keeps_the_look_without_a_check() {
         ("another array", varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{both}{}", real_array("Others", &[2.0, 0.5])))),
     ];
     for (why, more) in cases {
-        let (n, checks) = brushed_as(&def, &art_style("Ribbon", 1.0, &STRETCHED, &more), &look);
+        let (n, checks) = brushed_as(&def, &art_style("Ribbon", 1.0, STRETCHED,&more), &look);
         assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
         assert_eq!(checks, 0, "{why}");
     }
