@@ -2135,12 +2135,12 @@ impl TileWork {
 
     /// Reserve `copies` (at least one) of the evaluated art, `size` objects each, before cloning
     /// them. Evaluating the art paid for the first. The live art in the others is charged as if each
-    /// were evaluated. The `objects` of each copy ([`Node::count`]) are not charged here, as the
-    /// finished art is, but more of them than are left are refused.
+    /// were evaluated. The `objects` of each copy ([`Node::count`]) are charged with the finished
+    /// art, so they are not charged here, and there must be room for them.
     pub(crate) fn reserve_copies(self, size: impl Fn() -> usize, objects: impl FnOnce() -> usize, copies: usize) -> bool {
         if let (Some(before), Some(left)) = (self.generated, generation_left()) {
             let more = before.saturating_sub(left).saturating_mul(copies.saturating_sub(1));
-            if more.max(objects().saturating_mul(copies)) > left {
+            if more.saturating_add(objects().saturating_mul(copies)) > left {
                 PlacementBudget::refuse();
                 GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
                 return false;

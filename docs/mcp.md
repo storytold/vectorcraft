@@ -26848,7 +26848,9 @@ an envelope: each copy of a Transform effect bends where it stands, and the grad
 When the bent pieces of an object's images need more room than one evaluation has left of its 4,000,000 objects, a
 Warp effect on it leaves its images unwarped. The pieces count when they are made and again in the finished art.
 Without Distort Appearance, the effects apply to the bent image or mesh. Also with Distort Appearance, Distort Linear
-Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. A tile is placed before it bends, and its
+strokes, dashes and effects scale and stretch with the pattern. Brushed strokes and the strokes of type in it stay
+strokes, at the scaled weight; type's become outlines where the pattern is stretched or slanted. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless

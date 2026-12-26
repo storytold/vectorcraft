@@ -6751,12 +6751,12 @@ mod tests {
             (placed.map(|(tiles, _)| tiles), left)
         };
         assert_eq!((bounded(4), bounded(3)), ((Some(4), 0), (None, 3)));
-        // Evaluating the art generates 10 objects.
+        // Evaluating the art generates 10 objects, and each tile is an object of the finished art.
         let generated = |budget: usize| {
             let evaluate = |a: &Node| charge_generated(10).then(|| a.clone());
             with_generation_budget(budget, || (place(&evaluate).map(|tiles| tiles.len()), generation_left()))
         };
-        assert_eq!((generated(40), generated(39)), ((Some(4), Some(0)), (None, Some(29))));
+        assert_eq!((generated(44), generated(43)), ((Some(4), Some(4)), (None, Some(33))));
         // Evaluating the art gives 3 objects that nothing is charged for.
         let uncharged = |budget: usize| {
             let evaluate = |a: &Node| Some(Node::group(NodeId(9), vec![Arc::new(a.clone()), Arc::new(a.clone())]));
