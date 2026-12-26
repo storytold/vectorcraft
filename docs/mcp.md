@@ -23368,14 +23368,18 @@ out glyphs it has yet to rank or compare when a budget runs out.
 
 When outlines and letters traced from an image are matched against one index, the outlines take at most half of its
 budget first. The letters take the other half and what the outlines leave, and the outlines that ran short are then
-compared again with the rest. When an image has letters in its other ink, that rest stays for those letters. When an
-index runs out of its budget and a shape stays unmatched, the reply sets `truncated`. Reaching the budget of one
-lookup does not set it.
+compared again with the rest. When an image has letters in its other ink, those letters are read first, and the
+outlines are compared again with what they leave. When an index runs out of its budget and a shape stays unmatched,
+the reply sets `truncated`. Reaching the budget of one lookup does not set it.
 
 The 256 outlines can all belong to other fonts. If a whole shape has near matches only in fonts other than the
 preceding line's font and cannot join that line, Retype searches the main indexes for up to 256 of the closest
 outlines in that font per index. The shape joins when one of those glyphs fits the line. An exact match, a split
-shape or an intervening unmatched shape prevents this lookup.
+shape, an intervening unmatched shape or another paint, group or image than the line's prevents this lookup. When the
+index with that font runs out of comparisons and no glyph found joins, the shape starts a line of its own and the
+reply sets `truncated`. A shape that no glyph of that font fits does not set it while comparisons are left. A shape
+does not set it either when that font has no indexed glyph close to it in proportion, when it reaches more than one and
+a half times the size above the baseline or one below it, or when it lies before the last glyph of the line.
 
 After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
 highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. In each font,

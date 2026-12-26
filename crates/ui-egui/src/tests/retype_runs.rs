@@ -337,7 +337,7 @@ fn the_status_bar_says_when_retype_reached_a_limit() {
         retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();
         retype_runs::wait(&mut app);
         assert_eq!(undos(&app), before + 1, "the words are type again: {}", app.ui.status);
-        let expected = "Retype reached a processing limit: some shapes or image parts were left as they were";
+        let expected = "Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split";
         assert_eq!(app.ui.status, expected, "away: {away}");
     }
 }

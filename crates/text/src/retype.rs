@@ -244,6 +244,11 @@ impl GlyphMatch {
         (1.0 - self.residual / MAX_TOLERANCE).clamp(0.0, 1.0)
     }
 
+    /// Whether the glyph lies turned on the shape: [`RetypeIndex::near_matches`] lists upright ones first.
+    pub fn is_turned(&self) -> bool {
+        wrapped(self.angle).abs() >= 1e-3
+    }
+
     /// This match in each pose it fits: its own first, then [`Self::alts`].
     pub fn poses(&self) -> impl Iterator<Item = GlyphMatch> + '_ {
         let own = (Pose { scale: self.scale, angle: self.angle, origin: self.origin }, self.pose_residual);
@@ -748,12 +753,32 @@ impl RetypeIndex {
             out.push((e.face, m));
         }
         self.give_back_near_work(work);
-        let upright = |m: &GlyphMatch| wrapped(m.angle).abs() >= 1e-3;
         out.sort_by(|a, b| {
-            upright(&a.1).cmp(&upright(&b.1)).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
+            a.1.is_turned().cmp(&b.1.is_turned()).then(a.1.residual.total_cmp(&b.1.residual)).then(a.0.cmp(&b.0)).then(a.1.ch.cmp(&b.1.ch))
         });
         keep_per_face(&mut out);
         out.into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// Whether the face with id `face` has a glyph here that [`Self::near_matches_in`] ranks for
+    /// `shape` while comparisons are left. It takes none of them.
+    pub fn has_near_candidates_in(&self, shape: &BezPath, face: u32) -> bool {
+        let Some(only) = self.faces.iter().position(|f| f.id() == face) else { return false };
+        near_signature(shape).is_some_and(|s| self.near_entries(&s, Some(only)).next().is_some())
+    }
+
+    /// The glyphs, with their index, of as many contours as `s` whose spread-to-length ratio is
+    /// within [`NEAR_INVARIANT_SLACK`] of its own, by that ratio. With `only`, those of that face.
+    fn near_entries(&self, s: &Signature, only: Option<usize>) -> impl Iterator<Item = (usize, &Entry)> {
+        let list = self.buckets.get(&s.contours).map(Vec::as_slice).unwrap_or_default();
+        let lo = s.invariant * (1.0 - NEAR_INVARIANT_SLACK);
+        let hi = s.invariant * (1.0 + NEAR_INVARIANT_SLACK);
+        let start = list.partition_point(|i| self.entries.get(*i).is_some_and(|e| e.sig.invariant < lo));
+        list.iter()
+            .skip(start)
+            .filter_map(move |i| Some((*i, self.entries.get(*i)?)))
+            .take_while(move |(_, e)| e.sig.invariant <= hi)
+            .filter(move |(_, e)| only.is_none_or(|f| e.face == f))
     }
 
     /// The glyphs of as many contours as near-matching shape `s` whose outlines are among the
@@ -768,10 +793,6 @@ impl RetypeIndex {
     /// its distance and the number of its outline in the list, the same for every glyph drawn
     /// alike. With `only`, the glyphs of that face (an index into `faces`) alone.
     fn ranked_near(&self, s: &Signature, only: Option<usize>, work: &mut u64) -> Vec<(f64, usize, &Entry)> {
-        let Some(list) = self.buckets.get(&s.contours) else { return vec![] };
-        let lo = s.invariant * (1.0 - NEAR_INVARIANT_SLACK);
-        let hi = s.invariant * (1.0 + NEAR_INVARIANT_SLACK);
-        let start = list.partition_point(|i| self.entries.get(*i).is_some_and(|e| e.sig.invariant < lo));
         // Each contour's share of the length, longest first (a near-matched shape has at most
         // MAX_NEAR_CONTOURS contours, and the glyphs ranked as many).
         let shares = |sig: &Signature| {
@@ -793,10 +814,7 @@ impl RetypeIndex {
         // is sorted by invariant and then by index, so each outline's first glyph is its lowest.
         let mut outlines: Vec<(f64, Vec<(usize, &Entry)>)> = vec![];
         let mut by_drawn: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (i, e) in list.iter().skip(start).filter_map(|i| Some((*i, self.entries.get(*i)?))).take_while(|(_, e)| e.sig.invariant <= hi) {
-            if only.is_some_and(|f| e.face != f) {
-                continue;
-            }
+        for (i, e) in self.near_entries(s, only) {
             let Some(left) = work.checked_sub(cost) else {
                 *work = 0;
                 break;

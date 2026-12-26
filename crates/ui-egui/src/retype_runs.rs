@@ -122,11 +122,11 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
 }
 
 /// Runs Type › Retype's `command` with params `p`. The status bar says when a limit left shapes or
-/// parts of an image as they were.
+/// parts of an image as they were, or kept a letter off its line.
 fn run_command(app: &mut VectorcraftApp, command: &str, p: Value) -> Result<Value, String> {
     let r = app.run(command, p)?;
     if r["truncated"] == json!(true) {
-        app.status("Retype reached a processing limit: some shapes or image parts were left as they were");
+        app.status("Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split");
     }
     Ok(r)
 }

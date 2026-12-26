@@ -1077,29 +1077,30 @@ fn outlines_that_use_up_the_comparisons_leave_an_image_letter_its_share() {
     let matched = |pieces: &[super::Piece], kept: bool, work: u64| {
         let index = RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near).with_near_work(work);
         let groups = vec![vec![]; pieces.len()];
-        let (found, limited) = super::match_pieces(pieces, &groups, &[&index], tolerance, tolerance, kept);
+        let (found, ran_out) = super::match_pieces(pieces, &groups, &[&index], tolerance, tolerance, kept);
         let found: Vec<bool> = found.iter().map(|parts| !parts.is_empty()).collect();
-        (found, limited, work - index.near_work_left())
+        (found, ran_out, work - index.near_work_left())
     };
     let alone = |pc: &super::Piece| {
-        let (found, limited, made) = matched(std::slice::from_ref(pc), false, NEAR_WORK);
-        assert!(found == [true] && !limited && made > 0, "the shape alone matches nearly");
+        let (found, ran_out, made) = matched(std::slice::from_ref(pc), false, NEAR_WORK);
+        assert!(found == [true] && ran_out == super::RanOut::default() && made > 0, "the shape alone matches nearly");
         made
     };
     let one = alone(&letter).max(alone(&outline));
     // Eight outlines come before the letter, with comparisons for three shapes.
     let mut pieces = vec![outline; 8];
     pieces.push(letter);
-    let (found, limited, _) = matched(&pieces, false, 3 * one);
+    let (found, ran_out, _) = matched(&pieces, false, 3 * one);
     assert!(found[0] && !found[7], "the outlines have comparisons for the first ones only: {found:?}");
     assert!(found[8], "the image letter has its share");
-    assert!(limited, "the result names the limit");
+    assert!(ran_out.limited && ran_out.cut.is_empty(), "the result names the limit: {ran_out:?}");
     // The outlines past their half take what the letter leaves.
-    let (found, limited, _) = matched(&pieces, false, 12 * one);
-    assert_eq!((found, limited), (vec![true; 9], false));
-    // Letters in the images' other ink are matched later: what is left stays for them.
-    let (found, limited, made) = matched(&pieces, true, 12 * one);
-    assert!(found[8] && !found[7] && limited, "{found:?}");
+    let (found, ran_out, _) = matched(&pieces, false, 12 * one);
+    assert_eq!((found, ran_out), (vec![true; 9], super::RanOut::default()));
+    // Letters in the images' other ink are matched first: the outlines cut short are named for later.
+    let (found, ran_out, made) = matched(&pieces, true, 12 * one);
+    assert!(found[8] && !found[7] && !ran_out.limited, "{found:?}");
+    assert_eq!(ran_out.cut.last(), Some(&7), "{ran_out:?}");
     assert!(made < 12 * one, "{made} of {}", 12 * one);
 }
 
@@ -1135,8 +1136,8 @@ fn retry_matches_keep_partial_results_and_take_complete_ones() {
         parts.iter().map(|ms| ms.iter().map(|m| (m.face.id(), m.ch, m.angle, m.exact)).collect::<Vec<_>>()).collect::<Vec<_>>()
     };
     let expected = [
-        vec![(face.id(), 'T', 0.0, true), (face.id(), 'T', 1.0, true), (serif.id(), 'T', 0.0, true), (face.id(), 'y', 0.0, true)],
-        vec![(face.id(), 'y', 0.0, true), (face.id(), 'T', 0.0, true)],
+        vec![(face.id(), 'T', 0.0, true), (face.id(), 'y', 0.0, true), (serif.id(), 'T', 0.0, true), (face.id(), 'T', 1.0, true)],
+        vec![(face.id(), 'T', 0.0, true), (face.id(), 'y', 0.0, true)],
     ];
     assert_eq!(matches(&parts), expected);
 
@@ -1162,13 +1163,140 @@ fn comparison_shares_retry_outlines_from_the_cut_after_image_letters() {
     let (keys, near) = super::lookup_keys(std::iter::once((&letter.path, &[][..])), super::image::DEFAULT_TOLERANCE);
     let index = RetypeIndex::build_near(&db, db.face("Source Sans 3", "Regular"), &keys, &near).with_near_work(14);
     let mut calls = Vec::new();
-    let limited = super::in_shares(&[0, 1, 2], &[3], false, &[&index], &mut |i, retry| {
+    let ran_out = super::in_shares(&[0, 1, 2], &[3], false, &[&index], &mut |i, retry| {
         let spent = index.take_near_work([4, 4, 1, 1][i]);
         calls.push((i, retry, spent));
     });
 
     assert_eq!(calls, [(0, false, 4), (1, false, 3), (2, false, 0), (3, false, 1), (1, true, 4), (2, true, 1)]);
-    assert!(!limited);
+    assert_eq!(ran_out, super::RanOut::default());
+}
+
+#[test]
+fn outlines_cut_short_take_what_the_other_ink_leaves() {
+    use kurbo::Shape;
+    use vectorcraft_text::{FontDb, retype::NEAR_WORK};
+    let mut s = session();
+    let (_, letter, outline) = traced_t_and_y(&mut s);
+    // Two letters in one outline: the search in the fonts of the shapes beside it compares it whole only.
+    let mut path = outline.path.clone();
+    path.extend((kurbo::Affine::translate((2.0 * path.bounding_box().width(), 0.0)) * outline.path.clone()).iter());
+    let outline = super::Piece { path, ..outline };
+    let other = super::Piece { other: Some(0), ..letter.clone() };
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"], "tolerance": super::image::DEFAULT_TOLERANCE})).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let d = &s.doc().unwrap().doc;
+    let matched = |outlines: u64, work: u64| {
+        super::NEAR_LIMIT.with(|limit| limit.set(work));
+        let outlines = (0..outlines).map(|i| super::Piece { id: NodeId(1_000_000 + i), ..outline.clone() });
+        let pieces: Vec<super::Piece> = outlines.chain([letter.clone(), other.clone()]).collect();
+        let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
+        super::match_shapes(&db, d, (pieces, false, vec![]), &asked, Some(handed), false).unwrap()
+    };
+    let used = |m: &super::Matched| NEAR_WORK - m.indexes[0].near_work_left();
+    let left = |m: &super::Matched| m.pieces.iter().zip(&m.found).filter(|(pc, parts)| pc.image.is_none() && parts.is_empty()).count();
+
+    // What each outline takes, and what the letters in the two inks take.
+    let (one, two) = (matched(1, NEAR_WORK), matched(2, NEAR_WORK));
+    assert_eq!((left(&one), one.truncated, left(&two), two.truncated), (0, false, 0, false));
+    let each = used(&two) - used(&one);
+    assert!(each > 0 && one.other.used > 0, "both are matched nearly");
+    let count = 12 + (8 * one.other.used + used(&one)) / each;
+    // The outlines need three quarters of the comparisons, and the letters leave enough for them.
+    let enough = matched(count, count * each / 3 * 4);
+    assert_eq!((left(&enough), enough.truncated), (0, false), "{count} outlines");
+    // The outlines need more than all of the comparisons.
+    let short = matched(count, count * each / 3 * 2);
+    assert!(left(&short) > 0 && short.truncated, "{} of {count} outlines", left(&short));
+    super::NEAR_LIMIT.with(|limit| limit.set(NEAR_WORK));
+}
+
+#[test]
+fn a_closer_glyph_from_the_retry_comes_first() {
+    use vectorcraft_text::{FontDb, retype::GlyphMatch};
+    let db = FontDb::with_font_dirs(vec![]);
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    let glyph = |ch: char, residual: f64, angle: f64| GlyphMatch {
+        face: face.clone(),
+        gid: 1,
+        ch,
+        scale: 1.0,
+        angle,
+        origin: kurbo::Point::ORIGIN,
+        residual,
+        exact: false,
+        contours: 1,
+        alts: vec![],
+        alt_residuals: vec![],
+        pose_residual: residual,
+    };
+    let mut parts = vec![vec![glyph('I', 0.02, 0.0)]];
+    assert!(super::apply_retry(&mut parts, vec![vec![glyph('l', 0.01, 0.0), glyph('i', 0.03, 0.0), glyph('z', 0.0, 1.0)]], true));
+    let order: Vec<char> = parts[0].iter().map(|m| m.ch).collect();
+    assert_eq!(order, ['l', 'I', 'i', 'z'], "the upright ones first, then the closest");
+}
+
+#[test]
+fn a_shape_that_cannot_join_its_line_for_lack_of_comparisons_is_reported() {
+    use kurbo::Shape;
+    use vectorcraft_text::{FontDb, retype::NEAR_WORK};
+    let mut s = session();
+    let (t, y, _) = traced_t_and_y(&mut s);
+    let asked = super::Asked::new(&json!({"fonts": ["Source Sans 3"]})).unwrap();
+    let tolerance = super::image::DEFAULT_TOLERANCE;
+    let db = FontDb::with_font_dirs(vec![]);
+    let (sans, serif) = (db.face("Source Sans 3", "Regular").unwrap(), db.face("Source Serif 4", "Regular").unwrap());
+    let scanned: Vec<u32> = db.loaded_faces().iter().map(|f| f.id()).collect();
+    let d = &s.doc().unwrap().doc;
+    // The T in its own font, then the y with glyphs of another font alone.
+    let matched = |work: u64| {
+        let handed = super::installed::Installed { scanned: scanned.clone(), ..Default::default() };
+        let pieces = vec![t.clone(), y.clone()];
+        let mut m = super::match_shapes(&db, d, (pieces, false, vec![]), &asked, Some(handed), false).unwrap();
+        assert_eq!((m.pieces.len(), m.truncated), (2, false));
+        m.found[0][0].retain(|own| own.face.id() == sans.id());
+        m.found[0][0].truncate(1);
+        for own in m.found[1].iter_mut().flatten() {
+            own.face = serif.clone();
+        }
+        m.indexes = m.indexes.into_iter().map(|ix| ix.with_near_work(work)).collect();
+        m
+    };
+    let comb = kurbo::BezPath::from_svg("M0 0H40V30H36V4H28V22H24V4H14V34H10V4H4V12H0Z").unwrap();
+    for (work, reported) in [(NEAR_WORK, false), (0, true)] {
+        let m = matched(work);
+        let mut line = super::new_line(&t, &m.found[0][0], tolerance).unwrap();
+        let mut truncated = false;
+        let own = super::join_in_line_face(&mut line, &y, &m.found[1][0], &m.indexes, tolerance, &mut truncated);
+        assert_eq!((own.is_some(), truncated), (!reported, reported), "{work} comparisons");
+        assert_eq!(m.set_in_lines(&asked, false).truncated, reported, "{work} comparisons");
+    }
+    // A shape that the line's font has no glyph for, one on the next row and one with another paint
+    // than the line.
+    let mut m = matched(NEAR_WORK);
+    m.pieces[1].path = comb;
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    // Nor has it one of two contours among the glyphs indexed for the T and the y.
+    let mut m = matched(0);
+    m.pieces[1].path.extend(y.path.iter());
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    let mut m = matched(0);
+    let row = kurbo::Affine::translate((0.0, 3.0 * t.path.bounding_box().height()));
+    m.pieces[1].path = row * y.path.clone();
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    let mut m = matched(0);
+    m.pieces[1].opacity = 0.5;
+    assert!(!m.set_in_lines(&asked, false).truncated);
+    // The shape below the line reaches it when the line's one glyph may turn to run downward.
+    let m = matched(0);
+    let mut turned = m.found[0][0][0].clone();
+    turned.angle = std::f64::consts::FRAC_PI_2;
+    let mut line = super::new_line(&t, &m.found[0][0], tolerance).unwrap();
+    let below = super::Piece { path: row * y.path.clone(), ..y.clone() };
+    assert!(!super::may_reach(&line, &below));
+    line.first_cands.push(turned);
+    assert!(super::may_reach(&line, &below));
 }
 
 #[test]
