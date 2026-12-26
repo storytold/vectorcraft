@@ -2737,13 +2737,13 @@ mod tests {
         let mut t = TextObject::point(Point::ZERO, "Level", CharStyle::default());
         t.kind = TextKind::OnPath { path, start: 0.100_04, end: Some(0.500_06) };
         t.xf = Affine::IDENTITY;
-        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t, Affine::IDENTITY);
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
         let TextKind::OnPath { start, end: Some(end), .. } = held.kind else { panic!("{:?}", held.kind) };
         assert!((start - 0.1).abs() < 1e-5 && (end - 0.500_1).abs() < 1e-5, "{start} {end}");
         // The path has its points as written on the canvas, here turned up and a tenth of the size.
         let mut off = t.clone();
         off.xf = Affine::translate((0.000_4, 0.0));
-        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&off, Affine::scale_non_uniform(0.1, -0.1));
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&off, Affine::scale_non_uniform(0.1, -0.1));
         let TextKind::OnPath { path, .. } = held.kind else { panic!("{:?}", held.kind) };
         let first = off.xf * path.subpaths[0].anchors[0].p;
         assert!((first.x - 20.0).abs() < 1e-9 && (first.y - 50.0).abs() < 1e-9, "{first:?}");
@@ -2760,7 +2760,7 @@ mod tests {
         // A full turn round a closed path, its end bracket at its start, stays one.
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 120.0, 120.0));
         t.kind = TextKind::OnPath { path: square, start: 0.999_95, end: Some(0.999_95) };
-        let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t, Affine::IDENTITY);
+        let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
         let (from, to) = held.kind.path_span().unwrap();
         assert!((from - 0.999_95).abs() < 1e-3 && to - from > 0.999, "{from} {to}");
     }
@@ -2810,7 +2810,7 @@ mod tests {
             let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 12.0, ..CharStyle::default() });
             t.kind = TextKind::OnPath { path: curve(radius, inside), start: 0.1, end: Some(0.9) };
             (t.path_spacing, t.xf) = (spacing, Affine::scale(scale));
-            let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t, Affine::IDENTITY);
+            let held = TextDoc::for_document(&Document::new(300.0, 200.0)).spaced_as_read(&t, Affine::IDENTITY);
             assert!((held.path_spacing - spacing).abs() > 0.01, "{what}: a whole number moves it: {}", held.path_spacing);
             let (read, _) = saved(&t, Appearance::default());
             let [NodeKind::Text(read)] = read.iter().map(|n| &n.kind).collect::<Vec<_>>()[..] else { panic!("{what}: type: {read:?}") };
