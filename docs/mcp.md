@@ -3757,6 +3757,7 @@ warnings don't name an available font that lacks a glyph). A line whose see-thro
 other in the file (text knockout off, or glyphs of two text objects) comes in as outlines instead, with a warning.
 Where only see-through strokes overlap, over opaque fills with replacement text (`ActualText`) or, with text knockout
 off, over fills that come in as type apart from them, they stay type, and a warning says that they can look different.
+With replacement text, a line whose overlapping strokes have more than eight opacities can still come in as outlines.
 `textAs: "outlines"` keeps the glyph outlines the file draws instead
 (its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
 a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`
