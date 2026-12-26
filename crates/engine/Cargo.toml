@@ -59,6 +59,7 @@ vectorcraft-doc = { workspace = true }
 # The readers of images, PSD layers, `.pcraft`, Affinity, FreeHand and `.cdr` files.
 vectorcraft-import = { workspace = true }
 vectorcraft-tools = { workspace = true }
+vectorcraft-flatten = { workspace = true }
 vectorcraft-font = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
@@ -189,6 +190,8 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 # Glyphs from a list, and the archive reader of the tests.
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
+# The counters and internals of flattening that its tests with a session read.
+vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 # The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }

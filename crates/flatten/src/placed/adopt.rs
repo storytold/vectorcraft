@@ -11,15 +11,15 @@ use std::sync::Arc;
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol, name_template_sources};
-pub(super) use vectorcraft_engine_art::each_mut;
+pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
-use super::super::Result;
-use super::super::clipboard::SymbolOptions;
-use super::super::clipboard::resources::{numbered_swatch_copy, numbered_swatch_name};
-use super::super::compositefonts::{CompositeImport, node_families, plan_import};
-use super::super::links::{SpotPlates, document_plate_usage, mapped_plate_names, rename_image_plates};
-use super::unique_name;
+use crate::families::{CompositeImport, node_families, plan_import};
+use crate::names::SymbolOptions;
+use crate::names::unique_name;
+use crate::names::{numbered_swatch_copy, numbered_swatch_name};
+use crate::plates::{SpotPlates, document_plate_usage, mapped_plate_names, rename_image_plates};
+use vectorcraft_engine_base::Result;
 
 /// A reference from art to a document resource.
 enum Ref<'a> {
@@ -336,7 +336,7 @@ fn clear_layout_caches(art: &mut Node) {
 }
 
 /// [`canon`] of `dst`'s own art `n`, with the names that art to place has already got for the sources
-/// of its Template Repeaters that draw a variant ([`super::symbols::fit`]).
+/// of its Template Repeaters that draw a variant ([`crate::placed::symbols::fit`]).
 fn canon_own(dst: &Document, n: &Node) -> Node {
     let mut own = canon(dst, n);
     name_template_sources(&mut own, &|name| dst.variant_base(name));
@@ -772,7 +772,7 @@ impl PlateAliases {
         let alias = (2..=taken.len().saturating_add(2))
             .map(|index| numbered_swatch_name(name, index, true))
             .find(|candidate| !taken.contains(candidate))
-            .ok_or_else(|| super::super::bad(cmd, "could not choose a free name for a placed image plate"))?;
+            .ok_or_else(|| vectorcraft_engine_base::bad(cmd, "could not choose a free name for a placed image plate"))?;
         self.taken.insert(alias.clone());
         self.names.insert(name.to_owned(), alias.clone());
         Ok(alias)
@@ -1186,7 +1186,7 @@ fn placed_raster_inks<'a>(dst: &Document, src: &Document, used: &'a Used, cmd: &
     let mut renamed_images = reuse_verified_plate_aliases(dst, src, &embedded, &destination, &incoming, &mut aliases);
     for key in embedded.into_keys() {
         if let std::collections::btree_map::Entry::Vacant(entry) = renamed_images.entry(key)
-            && let Some(renamed) = rename_image_plates(&src.images[key], &aliases).map_err(|why| super::super::bad(cmd, why))?
+            && let Some(renamed) = rename_image_plates(&src.images[key], &aliases).map_err(|why| vectorcraft_engine_base::bad(cmd, why))?
         {
             entry.insert(renamed);
         }
@@ -1211,7 +1211,7 @@ fn map_renamed_raster_keys(
         let existing = dst.images.get(&key).filter(|blob| !blob.is_proxy());
         let conflicts = |other: &ImageBlob| other.bytes != blob.bytes;
         if existing.is_some_and(conflicts) || planned.get(&key).is_some_and(|other| conflicts(other)) {
-            return Err(super::super::bad(cmd, "renamed image plates conflict with existing image data"));
+            return Err(vectorcraft_engine_base::bad(cmd, "renamed image plates conflict with existing image data"));
         }
         let copy = existing.is_none() && !planned.contains_key(&key);
         planned.insert(key.clone(), blob);
@@ -1224,7 +1224,7 @@ fn map_renamed_raster_keys(
 /// `nodes` at the names they got. The perspective grid of `src` stays there, so `nodes` leave its
 /// planes ([`leave_planes`]). → the keys of images and placed documents that changed, each with its
 /// new one.
-pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<BTreeMap<String, String>> {
+pub fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<BTreeMap<String, String>> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
     // The source's type was measured without its composite fonts that fail their checks (the font
@@ -1382,7 +1382,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
 
 /// Take `nodes`, and all they hold, off the perspective planes of the document they come from, as
 /// Release with Perspective does.
-pub(crate) fn leave_planes(nodes: &mut [Node]) {
+pub fn leave_planes(nodes: &mut [Node]) {
     for n in nodes {
         each_mut(n, &mut |n| {
             if attachment(n).is_some() {
@@ -1595,59 +1595,9 @@ mod linked_swatch_tests {
 #[cfg(test)]
 mod separated_image_tests {
     use super::*;
-    use serde_json::json;
     use vectorcraft_color::Color;
     use vectorcraft_doc::separated::{InkPlate, Separated};
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeId};
-
-    #[test]
-    fn editable_placement_and_swatch_edit_keep_the_raster_spot_plate() {
-        let mut source = Document::new(10.0, 10.0);
-        let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] };
-        let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, vec![plate]).unwrap(), None, &[]).unwrap();
-        let source_key = blob.content_key();
-        source.images.insert(source_key.clone(), blob);
-        source.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
-        let mut art = Node::new(
-            NodeId(0),
-            NodeKind::Image(Box::new(ImageObject {
-                key: source_key.clone(),
-                width: 1,
-                height: 1,
-                xf: craft_geom::Affine::IDENTITY,
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            })),
-        );
-        let mut s = crate::Session::new();
-        s.execute("file.new", &json!({"width": 10, "height": 10})).unwrap();
-        s.execute("swatch.new", &json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
-        s.edit("Place", |d, _| {
-            let mut second = art.clone();
-            adopt(d, &source, std::slice::from_mut(&mut art), "file.place")?;
-            adopt(d, &source, std::slice::from_mut(&mut second), "file.place")?;
-            assert!(d.swatch("Ink 3").is_none());
-            art.id = d.alloc_id();
-            d.insert(d.default_layer(), 0, art).unwrap();
-            Ok(())
-        })
-        .unwrap();
-        let check = |s: &crate::Session, name: &str| {
-            let d = &s.doc().unwrap().doc;
-            let NodeKind::Image(image) = &d.layers[0].children().unwrap()[0].kind else { panic!("placed image") };
-            assert_eq!(image.key, d.images[&image.key].content_key());
-            let separated = d.images[&image.key].separated().unwrap();
-            assert_eq!(separated.plates[0].name, name);
-            assert_eq!(separated.plates[0].data, [128]);
-            assert!(d.swatch(name).unwrap().spot);
-        };
-        check(&s, "Ink 2");
-        s.execute("swatch.edit", &json!({"name": "Ink 2", "newName": "Print Ink"})).unwrap();
-        check(&s, "Print Ink");
-        s.execute("edit.undo", &json!({})).unwrap();
-        check(&s, "Ink 2");
-    }
 
     #[test]
     fn editable_placement_refuses_conflicting_renamed_raster_storage() {

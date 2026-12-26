@@ -14,18 +14,18 @@ use craft_geom::path::MAX_READ_ANCHORS;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
+    Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
     name_template_sources, name_template_sources_in,
 };
 use vectorcraft_engine_art::{is_tiled, overrides_tiles, place_override_tiles};
+use vectorcraft_engine_base::{Result, bad};
 use vectorcraft_render::effects::scale_effect;
 
-use super::super::clipboard::SymbolOptions;
-use super::super::{NodeId, Result, bad};
-use super::adopt::{each_mut, used_symbols};
+use crate::names::SymbolOptions;
+use crate::placed::adopt::{each_mut, used_symbols};
 
 mod weight;
-pub(super) use weight::copied_bytes;
+pub use weight::copied_bytes;
 use weight::weight;
 
 /// Fit the symbols that the instances in `nodes`, art of `src`, show for placing the art by `m`:
@@ -37,14 +37,14 @@ use weight::weight;
 /// 9-slice guides, and the symbols that show it, different copies depending on how its instances
 /// are turned and sized. Art that needs too many distinct fits or too much additional symbol art is an error for `cmd`.
 /// Template Repeaters keep the art of a dynamic symbol's changed instances ([`name_changed_sources`]).
-pub(super) fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
+pub fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
     fit_all(src, nodes, &[m], &mut Spent::default(), cmd).map(|_| ())
 }
 
 /// What the fitted copies of a file's symbols that one command has made so far take of the limits.
 /// A command that places the file in several passes gives each pass the same `Spent`.
 #[derive(Default)]
-pub(super) struct Spent {
+pub struct Spent {
     /// The number of placements of each pass, added up.
     placements: usize,
     /// [`Fitter::copied`].
@@ -61,7 +61,7 @@ pub(super) struct Spent {
 
 /// The symbols that art placed several times shows in each placement ([`fit_all`]).
 #[derive(Default)]
-pub(super) struct Fitted {
+pub struct Fitted {
     /// An instance of each symbol that the copies show, by which the symbols join a document with
     /// the art ([`Self::adopt`]). None when every copy shows the symbols the art itself shows.
     carriers: Vec<Node>,
@@ -73,18 +73,18 @@ pub(super) struct Fitted {
 }
 
 impl Fitted {
-    /// [`super::adopt::adopt`] for the art `nodes` and the symbols its copies show.
-    pub(super) fn adopt(&mut self, d: &mut Document, src: &Document, nodes: &mut Vec<Node>, cmd: &str) -> Result<()> {
+    /// [`crate::placed::adopt::adopt`] for the art `nodes` and the symbols its copies show.
+    pub fn adopt(&mut self, d: &mut Document, src: &Document, nodes: &mut Vec<Node>, cmd: &str) -> Result<()> {
         let art = nodes.len();
         nodes.append(&mut self.carriers);
-        super::adopt::adopt(d, src, nodes, cmd)?;
+        crate::placed::adopt::adopt(d, src, nodes, cmd)?;
         let symbol = |n: Node| if let NodeKind::SymbolInstance { symbol, .. } = n.kind { symbol } else { String::new() };
         self.names = nodes.split_off(art).into_iter().map(symbol).collect();
         Ok(())
     }
 
     /// Point the instances in `nodes`, a copy of the art, at the symbols of placement `at`.
-    pub(super) fn show(&self, at: usize, nodes: &mut [Node]) {
+    pub fn show(&self, at: usize, nodes: &mut [Node]) {
         if let Some(shown) = self.shown.get(at) {
             show_copies(nodes, shown, &self.names);
         }
@@ -97,7 +97,7 @@ impl Fitted {
 /// together, except that a symbol is fitted for up to [`MAX_MET`] turns and sizes in each. They
 /// include what `spent` has from earlier passes over the same file, and this pass adds to it. A
 /// copy that an earlier pass made too counts again.
-pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], spent: &mut Spent, cmd: &str) -> Result<Fitted> {
+pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], spent: &mut Spent, cmd: &str) -> Result<Fitted> {
     let mut fitted = Fitted::default();
     spent.placements += placements.len();
     let several = spent.placements > 1;
@@ -1481,7 +1481,7 @@ mod tests {
         let mut n = instance(&mut d, "Star");
         n.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(pattern_paint("Tile")), ..Default::default() }];
         let m = Affine::new([2.0, 0.0, 0.0, 2.0, 30.0, 40.0]);
-        let n = super::super::placed(n, m);
+        let n = vectorcraft_engine_art::placed(n, m);
         let Some(Paint::Pattern { xf, .. }) = n.extras().symbol_overrides[0].fill else { panic!("the override keeps its pattern") };
         assert_eq!(xf, m);
         assert_eq!(n.art_stroke_scale(), 2.0);

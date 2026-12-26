@@ -8,6 +8,7 @@ pub mod arrowheads;
 mod artboardalign;
 mod assets;
 pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names, mesh_file_count};
+pub(crate) use vectorcraft_flatten::names::unique_name;
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -614,9 +615,8 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
-pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
-    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
-}
+pub(crate) use vectorcraft_engine_base::{bad, str_param};
+
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
@@ -671,9 +671,6 @@ pub(crate) fn check_switches(p: &Value, keys: &[&str], cmd: &str) -> Result<()> 
         switch_or(p, key, false, cmd)?;
     }
     Ok(())
-}
-pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
-    p.get(key).and_then(Value::as_str)
 }
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null and `5`
 /// included, is an error: "`{key}` must be a string".
@@ -1014,14 +1011,6 @@ fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Re
 /// [`leaf_targets`] of a command's [`targets`] (`ids`, `id` or the selection).
 pub(crate) fn paint_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     leaf_targets(s, &targets(s, p)?)
-}
-
-/// `base` if `taken` doesn't claim it, else the first free "base 2", "base 3", …
-pub(crate) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
 /// [`unique_name`] for names given one after another (an import): `next` keeps, per base (in

@@ -175,6 +175,7 @@ vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-flatten = { workspace = true, features = ["test-access"] }
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-graph = { workspace = true, features = ["test-access"] }

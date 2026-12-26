@@ -4,11 +4,11 @@ use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
-use super::super::textwrap_results::{is_wrap_object, shows_wrap_object, wraps_clip_region};
 use super::analysis::{draws_image, effects_bounds, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
 };
+use crate::wraps::{is_wrap_object, shows_wrap_object, wraps_clip_region};
 
 // ---------- the compositor ----------
 
@@ -35,14 +35,14 @@ impl Kind {
 }
 
 /// A solid fill, or the one gradient fill of a [`Kind::Ramp`] shape, as the compositor uses it.
-pub(super) struct Fill {
+pub struct Fill {
     /// What it composites: its screen colour (twice), or in a CMYK document its two ink planes
     /// ([`cmyk_planes`]). A gradient fill composites its color at [`Composer::along`] instead.
-    pub(super) planes: [[f32; 3]; 2],
+    pub planes: [[f32; 3]; 2],
     opacity: f32,
     blend: BlendMode,
-    pub(super) paint: Paint,
-    pub(super) overprint: bool,
+    pub paint: Paint,
+    pub overprint: bool,
     /// A gradient fill's colors and opacity in each of [`Self::planes`], mixed as the renderer
     /// mixes them: its expanded stops turned into the plane, then mixed linearly.
     ramp: Option<Box<[Ramp; 2]>>,
@@ -50,7 +50,7 @@ pub(super) struct Fill {
 
 impl Fill {
     /// Whether the composed sample still has this gradient's color and alpha, including inks.
-    pub(super) fn unchanged_at(&self, t: f32, px: &Px, k: Option<f32>) -> bool {
+    pub fn unchanged_at(&self, t: f32, px: &Px, k: Option<f32>) -> bool {
         let Some(ramps) = &self.ramp else { return false };
         let source = ramps[0].at(t);
         let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
@@ -179,7 +179,7 @@ impl PlacedRamp {
 
 /// Source boundaries are prepared once, before any region samples the gradient.
 pub(super) fn source_places(gradient: &vectorcraft_color::Gradient) -> Option<Vec<f32>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-access"))]
     SOURCE_PREPARATIONS.with(|n| n.set(n.get() + 1));
     let mut places: Option<Vec<f32>> = gradient.expanded().map(|(t, ..)| t.is_finite().then_some(t.clamp(0.0, 1.0))).collect();
     if let Some(places) = &mut places {
@@ -190,14 +190,14 @@ pub(super) fn source_places(gradient: &vectorcraft_color::Gradient) -> Option<Ve
     places
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-access"))]
 thread_local! {
     static SOURCE_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Count boundary preparations during one flattening operation, without timing assertions.
-#[cfg(test)]
-pub(crate) fn with_source_preparations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+#[cfg(any(test, feature = "test-access"))]
+pub fn with_source_preparations<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let before = SOURCE_PREPARATIONS.with(std::cell::Cell::get);
     let result = f();
     let after = SOURCE_PREPARATIONS.with(std::cell::Cell::get);
@@ -1009,7 +1009,7 @@ pub(super) type Px = [f32; 4];
 
 pub(super) const CLEAR: Px = [0.0; 4];
 
-pub(super) const WHITE: Px = [1.0; 4];
+pub const WHITE: Px = [1.0; 4];
 
 /// Whether the visible paints in a region composite smoothly along a gradient.
 pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
@@ -1297,7 +1297,7 @@ mod tests {
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientStop};
     use vectorcraft_doc::{Appearance, NodeId};
 
-    include!("../../tests/support/cmd/flatten/compose/tests.rs");
+    include!("../../engine/src/tests/support/cmd/flatten/compose/tests.rs");
 
     /// A blue square inside `levels` groups, each over a red square and set up by `tweak`,
     /// composited where they all overlap: the color and how many times a group's contents were
