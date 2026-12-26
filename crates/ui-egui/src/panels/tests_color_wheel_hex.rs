@@ -397,6 +397,23 @@ fn a_wheel_click_in_one_frame_after_typing_applies_both() {
     assert_eq!(undo_count(&p.app()), before + 2);
 }
 
+/// On an object with no fill whose last color was black, a click on the hue ring in one frame that takes the focus
+/// from an edited field applies the text and then the hue alone: the saturation and brightness stay the typed ones.
+#[test]
+fn a_ring_click_after_typing_on_no_fill_keeps_the_typed_brightness() {
+    let mut app = app();
+    let rect = selected(&app)[0];
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let mut p = panel(app);
+    type_pending(&mut p, "#804040");
+    let wheel = p.node("Color wheel").rect;
+    // Left of the center on the ring: cyan (180°).
+    quick_click(&mut p, wheel.center() - vec2(wheel.width().min(wheel.height()) / 2.0 - 8.0, 0.0));
+    let [r, g, b] = rgb8(&fill_color(&p.app(), rect));
+    assert!(r.abs_diff(0x40) < 3 && g.abs_diff(0x80) < 3 && b.abs_diff(0x80) < 3, "the typed color turned to cyan: {r:02x}{g:02x}{b:02x}");
+}
+
 /// A lightness typed in the OKLCH L field and committed by a click on the C row in one frame keeps
 /// both edits: the color takes the typed L and the clicked C, and the hue stays.
 #[test]
