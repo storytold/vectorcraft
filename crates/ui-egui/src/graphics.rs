@@ -19,6 +19,8 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use craft::theme::ModeChoice;
+
 use crate::VectorcraftApp;
 
 /// Raised by the host when the window's graphics device is lost (from any thread), read on the UI
@@ -96,12 +98,13 @@ impl VectorcraftApp {
     /// The window's graphics device was lost (`why`, from [`GraphicsLoss::take`]): recovery copies
     /// of the modified documents are written now, since the window may never draw again (even
     /// with Data Recovery turned off: they go when the documents are saved or closed) → whether
-    /// every modified document has an up-to-date copy (none modified counts).
+    /// every modified document has an up-to-date copy (none modified counts, and neither does what
+    /// only an open dialog previews).
     pub fn graphics_lost(&mut self, why: &str) -> bool {
         if let Err(e) = self.session.execute("file.recovery.save", &serde_json::json!({})) {
             log::warn!("vectorcraft: no recovery copies after losing the graphics ({why}): {e}");
         }
-        self.session.documents().iter().filter(|st| st.is_dirty()).all(|st| st.recovery.as_ref().is_some_and(|c| st.same_content(&c.doc)))
+        self.session.documents().iter().all(vectorcraft_engine::cmd::recovery::nothing_to_lose)
     }
 
     /// The window, whose graphics device is lost ([`Self::graphics_lost`]), was asked to close. It
@@ -130,6 +133,12 @@ impl VectorcraftApp {
             return;
         }
         ctx.add_plugin(crate::menus::model::MenuInputPass);
+        // egui follows the system's light or dark mode until it is given one. The root's `EguiStyle::Theme` gives it the
+        // interface theme's only where the two differ, so without this a later change of the system's mode would show.
+        ctx.set_theme(match crate::theme::root_theme(&self.session.prefs).1 {
+            ModeChoice::Light => egui::Theme::Light,
+            _ => egui::Theme::Dark,
+        });
         if self.context != 0 {
             // These questions belong to the adopted context's dialog host. Its replacement
             // cannot deliver their answers: cancel them before file polling can wait on them.
@@ -290,6 +299,26 @@ mod tests {
         assert_eq!(texture_name(&new, canvas).as_deref(), Some("canvas"), "uploaded to the new context");
     }
 
+    /// egui's own style is that of the interface theme, also when the system's mode changes while the app runs.
+    #[test]
+    fn the_interface_theme_sets_eguis_style_in_either_system_mode() {
+        use egui::Theme;
+
+        let mut app = app();
+        let ctx = crate::testing::ui_context();
+        for (brightness, theme) in [("mediumDark", Theme::Dark), ("light", Theme::Light)] {
+            app.session.prefs.ui_brightness = brightness.into();
+            for system in [Theme::Dark, Theme::Light] {
+                for _ in 0..2 {
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+                    let raw = egui::RawInput { screen_rect, system_theme: Some(system), ..Default::default() };
+                    crate::testing::app_frame(&mut app, &ctx, raw);
+                }
+                assert_eq!(ctx.theme(), theme, "{brightness} on a {system:?} system");
+            }
+        }
+    }
+
     #[test]
     fn losing_the_graphics_keeps_recovery_copies_at_once() {
         let store = Arc::new(MemoryStore::default());
@@ -300,6 +329,11 @@ mod tests {
         app.session.prefs.autosave_recovery = false;
         assert!(app.graphics_lost("test"), "copied even with Data Recovery off");
         assert_eq!(store.list().unwrap().iter().filter(|n| n.ends_with(".vectorcraft")).count(), 1);
+        // The copy holds all the confirmed work while a dialog previews its values.
+        app.session.begin_interaction("Move").unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+        assert!(app.graphics_lost("test"), "a preview is not work to lose");
         // Without a store the work isn't safe.
         assert!(!self::app().graphics_lost("test"));
     }

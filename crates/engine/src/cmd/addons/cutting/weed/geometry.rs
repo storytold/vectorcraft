@@ -341,7 +341,7 @@ fn intersected(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// line counts as past it.
 fn crosses(a: Point, b: Point, vertical: bool, c: f64) -> Option<(f64, i32)> {
     let ((u0, v0), (u1, v1)) = (uv(a, vertical), uv(b, vertical));
-    ((v0 <= c && v1 > c) || (v1 <= c && v0 > c)).then(|| (u0 + (c - v0) * (u1 - u0) / (v1 - v0), if v1 > v0 { 1 } else { -1 }))
+    ((v0 <= c && v1 > c) || (v1 <= c && v0 > c)).then_some((u0 + (c - v0) * (u1 - u0) / (v1 - v0), if v1 > v0 { 1 } else { -1 }))
 }
 
 /// The stretches inside an area filled by `rule`, from where its outlines cross a line, sorted

@@ -527,3 +527,54 @@ fn file_open_refuses_an_importer_s_file_past_the_limit_before_reading_it() {
     app.run("plugin.remove", json!({"id": "test.ui.big"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Where only the start of a file can be read, File › Open looks at an importer's file up to the
+/// importer's input limit first, or up to the FreeHand limit where that is smaller (32-bit builds).
+/// A file that ends within it is not read a second time.
+#[test]
+fn file_open_reads_an_importer_s_file_within_the_limit_once() {
+    let mut app = app();
+    install(&mut app, &tpl::module(&tpl::importer("test.ui.once", r#"["tuo"]"#, "{}"), tpl::ECHO, "", 1));
+    let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = reads.clone();
+    app.services.read = Some(Box::new(|_| Err("the whole file was read again".into())));
+    app.services.read_head = Some(Box::new(move |_, max| {
+        log.borrow_mut().push(max);
+        Ok(RECT.bytes().take(max).collect())
+    }));
+    crate::io::open_path(&mut app, "small.tuo").unwrap();
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+    let first = vectorcraft_plugins::import::MAX_INPUT_BYTES.min(vectorcraft_engine::cmd::fileio::freehand_input_limit());
+    assert_eq!(*reads.borrow(), [first + 1]);
+    app.run("plugin.remove", json!({"id": "test.ui.once"})).unwrap();
+}
+
+/// Where only the start of a file can be read and the FreeHand limit is below the importers' (32-bit
+/// builds), here 8 bytes, a longer file of an importer's extension is read up to the importer's
+/// limit and refused past it, a FreeHand drawing is refused after the first read, and other files are read whole.
+#[test]
+fn an_importer_s_file_past_the_freehand_limit_needs_no_whole_file_reader() {
+    let mut app = app();
+    install(&mut app, &tpl::module(&tpl::importer("test.ui.reach", r#"["tur"]"#, "{}"), tpl::ECHO, "", 1));
+    let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = reads.clone();
+    app.services.read = Some(Box::new(|_| Err("the whole file was read".into())));
+    app.services.read_head = Some(Box::new(move |path, max| {
+        log.borrow_mut().push(max);
+        let text = if path == "drawing.tur" { "AGD6 and more" } else { RECT };
+        // A file that goes on in spaces past every limit.
+        let more = if path == "huge.tur" { max } else { 0 };
+        Ok(text.bytes().chain(std::iter::repeat_n(b' ', more)).take(max).collect())
+    }));
+    let reach = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+    for (name, read, maxes) in [
+        ("large.tur", Ok(RECT.as_bytes().to_vec()), vec![9, reach + 1]),
+        ("huge.tur", Err(vectorcraft_plugins::import::too_large().to_string()), vec![9, reach + 1]),
+        ("drawing.tur", Err("the FreeHand file is larger than can be read".to_string()), vec![9]),
+        ("other.unlisted", Err("the whole file was read".to_string()), vec![9]),
+    ] {
+        assert_eq!(crate::io::read_for_open(&app, name, 8), read, "{name}");
+        assert_eq!(reads.take(), maxes, "{name}");
+    }
+    app.run("plugin.remove", json!({"id": "test.ui.reach"})).unwrap();
+}

@@ -1,10 +1,12 @@
+use std::collections::HashSet;
+
 use super::axis::LABEL_SIZE;
 use super::columns::{Allowance, ColumnArt};
 use super::markers::fit_design;
-use super::series::{default_series_paint, series_marks};
+use super::series::{default_gray, default_series_color, default_series_paint, series_marks};
 use super::{
-    Affine, Appearance, Arc, BezPath, CharStyle, Color, Document, GraphSpec, Justify, Node, NodeId, NodeKind, Paint, PathData, Point, Rect,
-    TextObject, refresh_bounds, shapes,
+    Affine, Appearance, Arc, BezPath, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, Justify, Node, NodeId, NodeKind, Paint, PathData,
+    Point, Rect, TextObject, default_black, default_white, refresh_bounds, shapes,
 };
 
 pub(super) struct Gen<'a> {
@@ -14,6 +16,8 @@ pub(super) struct Gen<'a> {
     pub(super) styles: &'a vectorcraft_doc::LabelStyles,
     /// What the column designs may still add.
     pub(super) columns: Allowance,
+    /// The Filled Lines bands drawn so far ([`Self::data_line`]), whose outline is not their series' stroke.
+    pub(super) bands: HashSet<NodeId>,
 }
 
 /// What a graph label shows, for its kept character style.
@@ -24,14 +28,103 @@ pub(crate) enum Role {
     Legend,
 }
 
-/// The character style labels of `role` are set in: the kept one, else 9 pt black.
-pub(super) fn label_style(styles: &vectorcraft_doc::LabelStyles, role: Role) -> CharStyle {
+/// The color a graph draws a part with by default, in an RGB document and in a CMYK one.
+#[derive(Clone, Copy)]
+pub(crate) struct Defaults {
+    rgb: Color,
+    cmyk: Color,
+}
+
+impl Defaults {
+    fn of(color: impl Fn(ColorMode) -> Color) -> Self {
+        Self { rgb: color(ColorMode::Rgb), cmyk: color(ColorMode::Cmyk) }
+    }
+
+    /// The default that `paint` is, in either color mode.
+    pub(crate) fn shown(self, paint: &Paint) -> Option<Color> {
+        [self.rgb, self.cmyk].into_iter().find(|c| *paint == Paint::solid(*c))
+    }
+
+    /// The default of the color mode that `color`'s model is for.
+    pub(crate) fn like(self, color: &Color) -> Option<Color> {
+        match color {
+            Color::Rgb { .. } => Some(self.rgb),
+            Color::Cmyk { .. } => Some(self.cmyk),
+            _ => None,
+        }
+    }
+}
+
+/// `visit` each paint graph `g` keeps for its series, labels and lines, with the default colors of the part it paints. A
+/// kept paint equal to one of them can be there only because the graph keeps a size, a weight or an opacity with it. Paints
+/// that have no default, and a legend fill of the labels' own, come without.
+pub(crate) fn each_kept_paint(g: &mut GraphSpec, visit: &mut dyn FnMut(&mut Paint, Option<Defaults>)) {
+    let kinds: Vec<GraphKind> = (0..g.series_paints.len()).map(|i| g.series_kind(i)).collect();
+    for ((i, p), kind) in g.series_paints.iter_mut().enumerate().zip(kinds) {
+        let gray = Defaults::of(|mode| default_series_color(i, mode));
+        if let Some(fill) = &mut p.fill {
+            visit(fill, Some(gray));
+        }
+        let stroke = match kind {
+            GraphKind::Line | GraphKind::Scatter | GraphKind::Radar => Some(gray),
+            GraphKind::StackedColumn | GraphKind::StackedBar | GraphKind::Area | GraphKind::Pie => Some(Defaults::of(default_white)),
+            GraphKind::Column | GraphKind::Bar => None,
+        };
+        if let Some(paint) = &mut p.stroke {
+            visit(paint, stroke);
+        }
+    }
+    let styles = &mut g.label_styles;
+    let black = Defaults::of(default_black);
+    let legend = (!styles.legend_fill_is_own()).then_some(black);
+    for (st, fill) in [(&mut styles.values, Some(black)), (&mut styles.categories, Some(black)), (&mut styles.legend, legend)] {
+        let Some(st) = st else { continue };
+        visit(&mut st.fill, fill);
+        visit(&mut st.stroke, None);
+    }
+    for (rows, stroke) in [
+        (&mut styles.values_rows, None),
+        (&mut styles.categories_rows, None),
+        (&mut styles.legend_rows, None),
+        (&mut styles.axis_rows, Some(Defaults::of(|mode| Line::Axis.default_color(mode)))),
+        (&mut styles.ring_rows, Some(Defaults::of(|mode| Line::Ring.default_color(mode)))),
+    ] {
+        let Some(rows) = rows else { continue };
+        if let Some(fill) = &mut rows.paint.fill {
+            visit(fill, None);
+        }
+        if let Some(paint) = &mut rows.paint.stroke {
+            visit(paint, stroke);
+        }
+    }
+}
+
+/// Give the default colors that graph `g` keeps for either color mode those of `mode`, the mode of the document that is
+/// about to draw `g` again. Every way a graph with the other mode's defaults comes to be in a document goes through here:
+/// a paste, a placed file or a library, also in the art of a symbol, pattern, brush or graph design; Document Color Mode
+/// without a conversion; and a file saved before the defaults followed the color mode.
+pub(super) fn defaults_in_mode(g: &mut GraphSpec, mode: ColorMode) {
+    each_kept_paint(g, &mut |paint, defaults| {
+        if let Some(d) = defaults
+            && d.shown(paint).is_some()
+        {
+            *paint = Paint::solid(match mode {
+                ColorMode::Rgb => d.rgb,
+                ColorMode::Cmyk => d.cmyk,
+            });
+        }
+    });
+}
+
+/// The character style labels of `role` are set in, in a document of color mode `mode`: the kept one, else 9 pt in the
+/// mode's black.
+pub(super) fn label_style(styles: &vectorcraft_doc::LabelStyles, role: Role, mode: ColorMode) -> CharStyle {
     let kept = match role {
         Role::Value => &styles.values,
         Role::Category => &styles.categories,
         Role::Legend => &styles.legend,
     };
-    let mut st = kept.clone().unwrap_or_else(|| CharStyle { size: LABEL_SIZE, fill: Paint::solid(Color::BLACK), ..CharStyle::default() });
+    let mut st = kept.clone().unwrap_or_else(|| CharStyle { size: LABEL_SIZE, fill: Paint::solid(default_black(mode)), ..CharStyle::default() });
     // A file's style within the limits the Character controls keep to (it is copied onto every label).
     let within = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
     st.size = within(st.size, 0.1, 1296.0, LABEL_SIZE);
@@ -90,19 +183,36 @@ pub(crate) enum Line {
 }
 
 impl Line {
-    /// The stroke and weight the graph draws lines of this kind with when they keep no rows. They have no fill.
-    fn default_stroke(self) -> (Paint, f64) {
+    /// The stroke and weight a graph in a document of color mode `mode` draws lines of this kind with when they keep no
+    /// rows. They have no fill.
+    fn default_stroke(self, mode: ColorMode) -> (Paint, f64) {
+        let width = match self {
+            Line::Axis => 0.5,
+            Line::Ring => 0.25,
+        };
+        (Paint::solid(self.default_color(mode)), width)
+    }
+
+    /// The color of [`Self::default_stroke`].
+    pub(super) fn default_color(self, mode: ColorMode) -> Color {
         match self {
-            Line::Axis => (Paint::solid(Color::BLACK), 0.5),
-            Line::Ring => (Paint::solid(Color::rgb(0.6, 0.6, 0.6)), 0.25),
+            Line::Axis => default_black(mode),
+            Line::Ring => default_gray(0.6, 0.4, mode),
         }
     }
 
-    /// The rows ([`super::series::label_rows`]) a line of this kind shows as the graph draws it with no kept rows.
-    pub(super) fn default_rows(self) -> vectorcraft_doc::LabelRows {
-        let (stroke, width) = self.default_stroke();
+    /// The rows ([`super::series::label_rows`]) a line of this kind shows as the graph draws it with no kept rows in a
+    /// document of color mode `mode`.
+    pub(super) fn default_rows(self, mode: ColorMode) -> vectorcraft_doc::LabelRows {
+        let (stroke, width) = self.default_stroke(mode);
         let paint = vectorcraft_doc::SeriesPaint { fill: Some(Paint::None), stroke: Some(stroke), stroke_width: Some(width), ..Default::default() };
         vectorcraft_doc::LabelRows { paint, ..Default::default() }
+    }
+
+    /// Are `rows` how a graph draws lines of this kind with no kept rows, in a document of either color mode? The lines
+    /// keep the other mode's default until the graph is drawn again ([`defaults_in_mode`]).
+    pub(super) fn shows_default(self, rows: &vectorcraft_doc::LabelRows) -> bool {
+        [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| *rows == self.default_rows(mode))
     }
 }
 
@@ -133,6 +243,7 @@ fn apply_label_rows(n: &mut Node, kept: &vectorcraft_doc::LabelRows) {
         let mut f = FillLayer::new(paint.clone());
         f.opacity = unit(rows.fill_opacity).unwrap_or(1.0);
         f.blend = rows.fill_blend.unwrap_or_default();
+        f.overprint = rows.fill_overprint;
         AppearanceItem::Fill(f)
     });
     let stroke = rows.stroke.as_ref().map(|paint| {
@@ -140,6 +251,7 @@ fn apply_label_rows(n: &mut Node, kept: &vectorcraft_doc::LabelRows) {
         let mut st = StrokeLayer::new(paint.clone(), width);
         st.opacity = unit(rows.stroke_opacity).unwrap_or(1.0);
         st.blend = rows.stroke_blend.unwrap_or_default();
+        st.overprint = rows.stroke_overprint;
         AppearanceItem::Stroke(st)
     });
     let items: Vec<AppearanceItem> = if kept.stroke_under { [stroke, fill] } else { [fill, stroke] }.into_iter().flatten().collect();
@@ -153,7 +265,8 @@ fn apply_label_rows(n: &mut Node, kept: &vectorcraft_doc::LabelRows) {
 
 /// How big labels of `role` are set: a kept style's size, else 9 pt. The labels' spacing follows it.
 pub(super) fn label_size(styles: &vectorcraft_doc::LabelStyles, role: Role) -> f64 {
-    label_style(styles, role).size
+    // The size is the same in both color modes.
+    label_style(styles, role, ColorMode::default()).size
 }
 
 impl Gen<'_> {
@@ -172,7 +285,7 @@ impl Gen<'_> {
     }
     /// A graph line of kind `line` through `pd`, with the rows lines of its kind keep, else its default stroke.
     fn kept_line(&mut self, line: Line, pd: PathData) -> Arc<Node> {
-        let (stroke, width) = line.default_stroke();
+        let (stroke, width) = line.default_stroke(self.d.color_mode);
         let mut n = Node::path(self.d.alloc_id(), pd, Appearance::basic(Paint::None, stroke, width));
         if let Some(rows) = kept_line_rows(self.styles, line) {
             apply_label_rows(&mut n, rows);
@@ -193,7 +306,7 @@ impl Gen<'_> {
     }
     /// Label `s` of `role` set at `at` and laid out, not yet in the document.
     fn text_object(&self, role: Role, at: Point, s: &str, justify: Justify) -> TextObject {
-        let style = label_style(self.styles, role);
+        let style = label_style(self.styles, role, self.d.color_mode);
         let mut t = TextObject::point(at, s, style);
         t.para = label_para(self.styles, role);
         t.anti_alias = label_anti_alias(self.styles, role);
@@ -233,6 +346,7 @@ impl Gen<'_> {
     /// Filled Lines a band as wide as the graph's Line Width ([`GraphSpec::filled_line_width`]) filled with it and outlined
     /// in black.
     pub(super) fn data_line(&mut self, g: &GraphSpec, s: usize, pd: PathData, filled: bool) -> Arc<Node> {
+        let mode = self.d.color_mode;
         let band = if filled {
             craft_pathops::outline_stroke(&pd, g.filled_line_width(), craft_pathops::Cap::Butt, craft_pathops::Join::Miter, 4.0)
         } else {
@@ -242,11 +356,14 @@ impl Gen<'_> {
         if !band.is_empty() {
             // The band takes the series' color, set as a fill or, on a thin line, as a stroke with paint; a thin black outline.
             let slot = g.series_paints.get(s);
-            let fill =
-                slot.and_then(|p| p.fill.clone().or_else(|| p.stroke.clone().filter(|st| !st.is_none()))).unwrap_or_else(|| default_series_paint(s));
-            return self.path(band, fill, Paint::solid(Color::BLACK), vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH);
+            let fill = slot
+                .and_then(|p| p.fill.clone().or_else(|| p.stroke.clone().filter(|st| !st.is_none())))
+                .unwrap_or_else(|| default_series_paint(s, mode));
+            let n = self.path(band, fill, Paint::solid(default_black(mode)), vectorcraft_doc::FILLED_LINE_OUTLINE_WIDTH);
+            self.bands.insert(n.id);
+            return n;
         }
-        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s), 1.0);
+        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s, mode), vectorcraft_doc::SERIES_LINE_WIDTH, mode);
         self.path(pd, fill, stroke, w)
     }
     /// A data point's marker filling `cell`: the series' marker design, else the default square in the series' paint.
@@ -260,7 +377,7 @@ impl Gen<'_> {
     /// draws nothing else, its [`Self::marker`].
     pub(super) fn swatch(&mut self, column: Option<&ColumnArt>, marker: Option<&Arc<Node>>, cell: Rect, paint: (Paint, Paint, f64)) -> Arc<Node> {
         let fitted = match column.and_then(|c| Some((c, c.legend.as_ref()?))) {
-            Some((c, legend)) if self.columns.take(legend.count()) => c.fit(self.d, legend, cell),
+            Some((c, legend)) if self.columns.take(copy_cost(legend)) => c.fit(self.d, legend, cell),
             _ => None,
         };
         match fitted {
@@ -269,7 +386,7 @@ impl Gen<'_> {
         }
     }
     /// A copy of design art drawn in a series: a single path gets a group of its own, as painting a series paints the
-    /// paths directly inside its group and the design keeps its own paint.
+    /// paths directly inside its group and the design keeps its own paint ([`copy_cost`]).
     fn design_copy(&mut self, n: Arc<Node>) -> Arc<Node> {
         let mut n = if matches!(n.kind, NodeKind::Path { .. }) { Arc::new(Node::group(self.d.alloc_id(), vec![n])) } else { n };
         Arc::make_mut(&mut n).extras_mut().graph_design_art = true;
@@ -283,6 +400,12 @@ impl Gen<'_> {
         g.extras_mut().series_index = u32::try_from(index).ok();
         Arc::new(g)
     }
+}
+
+/// How many objects a copy of design art `art` adds to a graph ([`Gen::design_copy`]): those of the art, the art of its
+/// opacity masks included, and the group a single path gets.
+pub(super) fn copy_cost(art: &Node) -> usize {
+    art.count_with_masks().saturating_add(usize::from(matches!(art.kind, NodeKind::Path { .. })))
 }
 
 /// Add Drop Shadow: how far the shadow sits down and right of its mark, and how dark it is.
@@ -300,21 +423,27 @@ pub(super) fn filled_lines_on(g: &GraphSpec, series: usize) -> bool {
 /// Most marks a graph draws shadows for (each is a copy).
 pub(super) const SHADOW_BUDGET: usize = 200_000;
 
-/// Mark `n`'s shadow: a black copy moved down and right, its fill and stroke (whichever it has) black.
+/// Mark `n`'s shadow: a black copy moved down and right, its fill and stroke (whichever it has) black, the stroke with
+/// the mark's weight, caps, joins, miter limit and dashes.
 pub(super) fn shadow_of(d: &mut Document, n: &Node) -> Arc<Node> {
-    // Generated marks carry only paint and a stroke width, so that's all a shadow keeps.
+    let style = n.appearance.stroke().and_then(vectorcraft_doc::SeriesStrokeStyle::of);
     let mut c = n.clone();
     c.transform(Affine::translate((SHADOW_OFFSET, SHADOW_OFFSET)), false);
-    let fill = if c.appearance.fill_paint().is_none() { Paint::None } else { Paint::solid(Color::BLACK) };
-    let stroke = if c.appearance.stroke_paint().is_none() { Paint::None } else { Paint::solid(Color::BLACK) };
+    let black = Paint::solid(default_black(d.color_mode));
+    let fill = if c.appearance.fill_paint().is_none() { Paint::None } else { black.clone() };
+    let stroke = if c.appearance.stroke_paint().is_none() { Paint::None } else { black };
     c.appearance = Appearance::basic(fill, stroke, c.appearance.stroke_width()).into();
+    if let (Some(style), Some(st)) = (style, c.appearance.stroke_mut()) {
+        style.apply(st);
+    }
     Arc::new(d.reid(&c))
 }
 
 /// The bounds of legend label `s` set from the origin with paragraph attributes `para` and the document's System
 /// Layout setting `system_layout`, as [`Gen::text`] sets it, without adding it to a document.
 fn legend_label_bounds(styles: &vectorcraft_doc::LabelStyles, s: &str, para: vectorcraft_doc::ParaStyle, system_layout: bool) -> Option<Rect> {
-    let style = label_style(styles, Role::Legend);
+    // The bounds are the same in both color modes.
+    let style = label_style(styles, Role::Legend, ColorMode::default());
     let mut t = TextObject::point(Point::ZERO, &s.replace('|', "\n"), style);
     t.para = para;
     t.para.justify = Justify::Left;
@@ -359,12 +488,14 @@ pub(super) fn blank_label(s: &str) -> bool {
     s.chars().all(|c| c == '|')
 }
 
-/// Text node `t` with its characters painted `colour`.
-pub(super) fn recolour_text(t: &Arc<Node>, colour: Color) -> Arc<Node> {
+/// Text node `t` with characters in color mode `mode`'s white whose fill knocks out: a white that overprints does not show
+/// in print.
+pub(super) fn whiten_text(t: &Arc<Node>, mode: ColorMode) -> Arc<Node> {
     let mut n = (**t).clone();
     if let NodeKind::Text(text) = &mut n.kind {
         for run in &mut text.runs {
-            run.style.fill = Paint::solid(colour);
+            run.style.fill = Paint::solid(default_white(mode));
+            run.style.overprint_fill = false;
         }
     }
     Arc::new(n)

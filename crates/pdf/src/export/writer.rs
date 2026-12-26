@@ -75,6 +75,29 @@ pub(crate) struct Sheet<'a> {
     pub links: bool,
 }
 
+impl Sheet<'_> {
+    /// A box, in document space, around the parts of [`Self::area`] that the copies show on the page
+    /// and in the window. `None`: no copy shows any of it, or a copy that shows none of it can still
+    /// show art that reaches past it.
+    fn shown(&self) -> Option<Rect> {
+        let (w, h) = self.size;
+        let least = 1.0 / self.unit;
+        let paper = self.view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, w.max(least), h.max(least)));
+        let paper = self.window.map_or(paper, |r| r.intersect(paper));
+        let moves = if self.copies.is_empty() { &[Vec2::ZERO][..] } else { self.copies };
+        let mut shown: Option<Rect> = None;
+        for m in moves {
+            let part = self.place.inverse().transform_rect_bbox(paper - *m).intersect(self.area);
+            if part.x0 < part.x1 && part.y0 < part.y1 {
+                shown = Some(shown.map_or(part, |all| all.union(part)));
+            } else if !self.clip {
+                return None;
+            }
+        }
+        shown
+    }
+}
+
 impl Writer {
     /// A PDF with `set`'s version, standard, compression and colour output, and `doc`'s metadata
     /// and language under `title`, created at `created` (Unix seconds). With `cmyk`, transparency
@@ -169,6 +192,7 @@ impl Writer {
         }
         ex.page_unit = sheet.unit;
         ex.page_height = h;
+        ex.shown = sheet.shown();
         let r = sheet.area;
         // Page Isolated Blending / Page Knockout Group: the page content is one group (the PDF
         // writer has no page group attributes; a flat PDF 1.3 file has none). In CMYK, transparency
@@ -234,9 +258,9 @@ impl Writer {
             let shown = sheet.view.inverse().transform_rect_bbox(paper);
             let shown = sheet.window.map_or(shown, |r| r.intersect(shown));
             let knockout = std::mem::replace(&mut ex.knockout, false);
-            // Marks keep their inks: they aren't converted to the destination. The page
-            // information is drawn as glyph shapes, like the other marks, not as text.
-            let convert = std::mem::replace(&mut ex.convert, false);
+            // Marks keep their inks: they aren't converted to the destination, except in a plain RGB
+            // file. The page information is drawn as glyph shapes, like the other marks, not as text.
+            let convert = std::mem::replace(&mut ex.convert, ex.plain_rgb);
             let outline = std::mem::replace(&mut ex.outline_text, true);
             // Nor is it in the structure tree: printer's marks are artifacts.
             let tagging = std::mem::take(&mut ex.tagging);
@@ -282,7 +306,10 @@ impl Writer {
                 self.warnings.push(w);
             }
         }
-        self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        // A plain RGB file writes no CMYK for the warning to name.
+        if !ex.plain_rgb {
+            self.rgb_in_cmyk.merge(ex.rgb_in_cmyk);
+        }
         for spot in ex.lab_spots {
             if !self.lab_spots.iter().any(|(n, _)| *n == spot.0) {
                 self.lab_spots.push(spot);
@@ -293,9 +320,8 @@ impl Writer {
                 self.rgb_spots.push(spot);
             }
         }
-        // The exporter caches images by their key, followed by their size and mask after a NUL.
         for (cache, image) in ex.images {
-            if let (Some(key), Some(image)) = (cache.split('\0').next(), image) {
+            if let (Some(key), Some(image)) = (cache.document_key(), image) {
                 self.images.push((key.to_string(), image));
             }
         }

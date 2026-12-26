@@ -181,6 +181,32 @@ fn an_anchor_label_follows_the_art_covering_it() {
     assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
 }
 
+thread_local! {
+    /// How many times this thread has found images that do not decode: with any, no image does.
+    static UNDECODABLE_IMAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An anchor under an image is labeled on the next move once the image turns out not to decode, at the
+/// same document revision.
+#[test]
+fn an_anchor_label_shows_once_the_image_over_it_does_not_decode() {
+    vectorcraft_doc::hit::set_image_decodes(|_| UNDECODABLE_IMAGES.get() == 0, || UNDECODABLE_IMAGES.get());
+    let _held = hold_outside_inputs();
+    let (mut d, cover) = doc_with_rect();
+    let anchor = Point::new(120.0, 130.0);
+    add_anchors_below(&mut d, &[anchor]);
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1]));
+    let xf = Affine::IDENTITY;
+    let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 200, height: 200, xf, link: None, placement: Default::default(), pixels: None };
+    d.node_mut(cover).unwrap().kind = NodeKind::Image(Box::new(im));
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), None, "the image covers the anchor");
+    UNDECODABLE_IMAGES.set(1);
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), Some((anchor, "anchor")));
+}
+
 /// Two paths with an anchor at the same place, one over some art and one under it, each keep their
 /// own answer.
 #[test]
@@ -1730,19 +1756,81 @@ fn a_guide_locked_during_a_move_from_inside_stops_landing() {
             let previewed = cx(&copied, &copies, &p);
             let (m, _) = dragged_with(&mut t, &previewed, press, by, Mods { alt: true, ..mods });
             assert!(moved_by(m, want), "{m:?}: a copy, {name}");
-            // A command deletes, locks or hides just the guide, which leaves the drag.
-            for change in ["deleted", "locked", "hidden"].into_iter().filter(|_| !grouped) {
-                let mut changed = d.clone();
-                match change {
-                    "deleted" => drop(changed.remove(held).unwrap()),
-                    "locked" => changed.node_mut(held).unwrap().locked = true,
-                    _ => changed.node_mut(held).unwrap().visible = false,
-                }
-                let (m, _) = dragged_with(&mut t, &cx(&changed, &after_lock, &p), press, by, mods);
-                assert!(moved_by(m, by), "{m:?}: the guide {change} during the drag, {name}");
-            }
         }
     }
+}
+
+/// Snap Moved Objects by Nearest Point: an object that a command deletes, hides or locks during the
+/// drag leaves it, and the rest of the selection no longer lands by that object's anchor: a guide object
+/// or a path, selected itself or inside a selected group.
+#[test]
+fn art_changed_during_a_move_from_inside_stops_landing() {
+    let (square, id) = doc_with_rect();
+    let d = with_lines(square, &[((371.0, 259.0), (600.0, 560.0))]);
+    let (press, by, want) = ((130.0, 160.0), (240.0, 128.0), (241.0, 129.0));
+    for (guide, grouped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = d.clone();
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(130.0, 130.0), Point::new(160.0, 145.0)], false));
+        let mut line = vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art());
+        if let NodeKind::Path { guide: made, .. } = &mut line.kind {
+            *made = guide;
+        }
+        if grouped {
+            line = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(line)]);
+        }
+        let held = line.id;
+        d.insert(Some(l), 1, line).unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(id);
+        let alone = s.clone();
+        s.add(held);
+        let on = cx(&d, &s, &p);
+        for change in ["deleted", "hidden", "locked"] {
+            let name = format!("{change} during the drag, guide {guide}, grouped {grouped}");
+            let mut t = SelectionTool::default();
+            t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+            let (m, _) = dragged_with(&mut t, &on, press, by, Mods::default());
+            assert!(moved_by(m, want), "{m:?}: before it was {name}");
+            let mut changed = d.clone();
+            match change {
+                "deleted" => drop(changed.remove(n).unwrap()),
+                "hidden" => changed.node_mut(n).unwrap().visible = false,
+                _ => changed.node_mut(held).unwrap().locked = true,
+            }
+            // The group stays selected without what it held, but not once it is locked.
+            let kept = if grouped && change != "locked" { &s } else { &alone };
+            let after = ToolContext { interaction_doc: Some(&changed), interaction_base: Some((kept, 1)), ..cx(&changed, kept, &p) };
+            let (m, _) = dragged_with(&mut t, &after, press, by, Mods::default());
+            assert!(moved_by(m, by), "{m:?}: {name}");
+        }
+    }
+}
+
+/// Snap Moved Objects by Nearest Point: the path that the art lands on stops pulling once a command
+/// deletes it during the drag. While the previews start from the same document, a preview's own changes
+/// to it gather nothing again.
+#[test]
+fn a_target_deleted_during_a_move_from_inside_stops_pulling() {
+    let (square, id) = doc_with_rect();
+    let d = with_lines(square, &[((304.0, 403.0), (600.0, 560.0))]);
+    let target = d.layers[0].children().unwrap().iter().map(|n| n.id).find(|n| *n != id).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let on = cx(&d, &s, &p);
+    let (press, by, want) = ((130.0, 160.0), (102.0, 202.0), (104.0, 203.0));
+    let mut t = SelectionTool::default();
+    t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+    let mut gone = d.clone();
+    gone.remove(target).unwrap();
+    let (m, _) = dragged_with(&mut t, &on, press, by, Mods::default());
+    assert!(moved_by(m, want), "{m:?}: before the command");
+    let preview = ToolContext { revision: (0, 7), interaction_doc: Some(&d), interaction_base: Some((&s, 0)), ..cx(&gone, &s, &p) };
+    let (m, _) = dragged_with(&mut t, &preview, press, by, Mods::default());
+    assert!(moved_by(m, want), "{m:?}: the preview on show does not hold the target");
+    let after = ToolContext { interaction_doc: Some(&gone), interaction_base: Some((&s, 8)), ..preview };
+    let (m, _) = dragged_with(&mut t, &after, press, by, Mods::default());
+    assert!(moved_by(m, by), "{m:?}: after the command");
 }
 
 /// #3716: a press a few pixels from an anchor grabs the object by that anchor, but the drag
@@ -2920,6 +3008,12 @@ fn a_move_shows_the_filled_arrow_hollow_on_a_snap_and_alt_the_copy_cursor() {
     let alt = Mods { alt: true, ..none };
     t.pointer(&c, &ev(PointerKind::Drag, 377.0, 371.0).with_mods(alt));
     assert_eq!(t.cursor(&c, Point::new(377.0, 371.0), alt), Cursor::SelectionCopy);
+    // Let go, Alt leaves the copy's cursor only with the preference that keeps the copy.
+    let keeps = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+    for (c, want) in [(&keeps, Cursor::SelectionCopy), (&c, Cursor::Arrow)] {
+        t.pointer(c, &ev(PointerKind::Drag, 377.0, 371.0));
+        assert_eq!(t.cursor(c, Point::new(377.0, 371.0), none), want);
+    }
 }
 
 /// #740, #1816: with Snap to Grid on, a moved object lands on the grid (every 9 pt by default)
@@ -3090,6 +3184,164 @@ fn a_shift_move_snapped_to_pixels_stays_on_its_line() {
     // 0.46 on x.
     let (m, _) = shift_moved(&cx, (163.0, 164.0));
     assert!(moved_by(m, (13.6, 13.6)), "{m:?}");
+}
+
+/// With Snap to Pixel on, a selection moved freely, with Shift or as a copy goes to whole pixels,
+/// and Smart Guides show the other square's edge it lines up with there, but not one between pixels.
+#[test]
+fn a_move_to_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
+    let p = paint();
+    for edge in [280.0, 280.4] {
+        let (mut d, id) = doc_with_rect();
+        let (l, other) = (d.layers[0].id, d.alloc_id());
+        let square = craft_geom::shapes::rectangle(Rect::new(edge, 400.0, edge + 50.0, 450.0));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let mut s = Selection::default();
+        s.add(id);
+        for smart_guides in [true, false] {
+            let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+            for (shift, alt) in [(false, false), (true, false), (false, true)] {
+                let mods = Mods { shift, alt, ..Mods::default() };
+                let case = format!("edge={edge} smart_guides={smart_guides} shift={shift} alt={alt}");
+                let mut snap = MoveSnap::new(&c);
+                let (start, drag) = (Point::new(150.0, 150.0), Vec2::new(80.3, 20.2));
+                let (moved, guides) = match mods.shift {
+                    true => snap.snap_along(&c, start, Vec2::new(drag.x, 0.0), mods.alt),
+                    false => snap.snap(&c, start, drag, mods.alt),
+                };
+                assert!(moved_by(moved, (80.0, if shift { 0.0 } else { 20.0 })), "{case}: {moved:?}");
+                let xs: Vec<(f64, f64)> =
+                    guides.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((a.x, b.x)) } else { None }).collect();
+                assert_eq!(!xs.is_empty(), smart_guides && edge == 280.0, "{case}: {guides:?}");
+                for (a, b) in xs {
+                    assert!((a - 280.0).abs() < 1e-9 && (b - 280.0).abs() < 1e-9, "{case}: {guides:?}");
+                }
+            }
+        }
+    }
+}
+
+/// With Snap to Pixel on, a square grabbed by its center and moved freely, with Shift or as a copy
+/// shows the label of another path's anchor that the center lies on, on a whole pixel, but not of one
+/// between pixels.
+#[test]
+fn a_grabbed_point_moved_to_a_whole_pixel_shows_the_anchor_it_lies_on() {
+    let p = paint();
+    let start = Point::new(150.0, 150.0);
+    for (shift, alt) in [(false, false), (true, false), (false, true)] {
+        for fraction in [0.0, 0.4] {
+            let (to, anchor_y) = if shift { (Vec2::new(110.0, 0.0), 150.0) } else { (Vec2::new(110.0, 120.0), 270.0) };
+            let corners = [Point::new(230.0, 410.0), Point::new(260.0 + fraction, anchor_y), Point::new(400.0, 240.0)];
+            let (mut d, id) = doc_with_rect();
+            let (l, other) = (d.layers[0].id, d.alloc_id());
+            let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, triangle, vectorcraft_doc::Appearance::default_art())).unwrap();
+            let mut s = Selection::default();
+            s.add(id);
+            for smart_guides in [true, false] {
+                let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+                let case = format!("shift={shift} alt={alt} fraction={fraction} smart_guides={smart_guides}");
+                let mut snap = MoveSnap::new(&c);
+                let (moved, guides) = match shift {
+                    true => snap.snap_along(&c, start, Vec2::new(109.8, 0.0), alt),
+                    false => snap.snap(&c, start, Vec2::new(109.8, 119.8), alt),
+                };
+                assert!(moved_by(moved, (to.x, to.y)), "{case}: {moved:?}");
+                let labels: Vec<(Point, &str)> =
+                    guides.iter().filter_map(|o| if let Overlay::Label { p, text, .. } = o { Some((*p, text.as_str())) } else { None }).collect();
+                let on_anchor = smart_guides && fraction == 0.0;
+                assert_eq!(labels, if on_anchor { vec![(start + to, "anchor")] } else { vec![] }, "{case}");
+            }
+            // The level move also puts the square's center in line with the top of the triangle, which
+            // shows with the labels off.
+            if shift {
+                let c = ToolContext { snap_to_pixel: true, anchor_path_labels: false, ..cx(&d, &s, &p) };
+                let (_, guides) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(109.8, 0.0), alt);
+                let level = |o: &Overlay| matches!(o, Overlay::Line { a, b, .. } if a.y == 150.0 && b.y == 150.0);
+                assert!(!guides.is_empty() && guides.iter().all(level), "fraction={fraction}: {guides:?}");
+            }
+        }
+    }
+}
+
+/// With Use Preview Bounds on, Snap to Pixel puts the drawn edge of a 1 pt stroke on a whole pixel,
+/// and Smart Guides show the geometric edges half a point beside it that line up, for a move and for
+/// a resize. With it off, the geometric edge goes to a whole pixel, and the other one lies between.
+#[test]
+fn stroked_art_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach.
+    let mut d = Document::new(2000.0, 2000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let hairline = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), hairline)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.5, 100.5, 200.5, 200.5));
+    add(Rect::new(300.5, 400.5, 350.5, 450.5));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    for preview_bounds in [true, false] {
+        let c = ToolContext { snap_to_pixel: true, preview_bounds, ..cx(&d, &s, &p) };
+        let right = if preview_bounds { 201.0 } else { 200.5 };
+        for (what, from) in [("move", 150.0), ("resize", right)] {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, from, 150.5));
+            t.pointer(&c, &ev(PointerKind::Drag, from + 99.8, 150.5));
+            let overlays = t.overlays(&c);
+            let at = |x: f64| (x - 300.5).abs() < 1e-6;
+            let shown = overlays.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a.x) && at(b.x)));
+            assert_eq!(shown, preview_bounds, "{what}, preview {preview_bounds}: {overlays:?}");
+        }
+    }
+}
+
+/// With Measure Type by Glyph Bounds, Snap to Pixel puts the ink of moved point type on whole pixels,
+/// and Smart Guides show an edge the ink meets there, but nothing for one between pixels that the em
+/// box meets, with Use Preview Bounds on or off. An edge in reach of the ink alone does not pull the
+/// type off the whole pixel it goes to.
+#[test]
+fn type_measured_by_glyph_bounds_lines_up_on_whole_pixels_by_its_ink() {
+    use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
+    // An artboard whose edges and center are out of reach.
+    let mut d = Document::new(2000.0, 2000.0);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let text = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let p = paint();
+    let left = |glyph_bounds| selection_bounds(&ToolContext { glyph_bounds, ..cx(&d, &s, &p) }).unwrap().x0;
+    let (em, ink) = (left(false), left(true));
+    let on_pixel = (ink + 80.2).round();
+    let between = em + (on_pixel - ink);
+    assert!((between - between.round()).abs() > 1e-3, "the em box lies between pixels: {between}");
+    let with_edge_at = |x: f64| {
+        let mut d = d.clone();
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 700.0, x + 500.0, 760.0));
+        d.insert(Some(l), 0, Node::path(other, square, Appearance::default_art())).unwrap();
+        d
+    };
+    let start = Point::new(120.0, 290.0);
+    let beside = on_pixel + 3.0;
+    let reach = cx(&d, &s, &p).snap_tol();
+    assert!((beside - ink - 80.2).abs() < reach && (beside - em - 80.2).abs() > reach, "in reach of the ink alone: {beside}");
+    for (edge, lines_up) in [(on_pixel, true), (between, false), (beside, false)] {
+        let d = with_edge_at(edge);
+        for (preview_bounds, shift) in [(false, false), (false, true), (true, false), (true, true)] {
+            let c = ToolContext { snap_to_pixel: true, glyph_bounds: true, preview_bounds, ..cx(&d, &s, &p) };
+            let mut snap = MoveSnap::new(&c);
+            let by = Vec2::new(80.2, 0.0);
+            let (moved, guides) = if shift { snap.snap_along(&c, start, by, false) } else { snap.snap(&c, start, by, false) };
+            assert!((ink + moved.x - on_pixel).abs() < 1e-6, "edge {edge}, preview {preview_bounds}, shift {shift}: {moved:?}");
+            let at = |p: &Point| (p.x - edge).abs() < 1e-6;
+            let shown = guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a) && at(b)));
+            assert_eq!(shown, lines_up, "edge {edge}, preview {preview_bounds}, shift {shift}: {guides:?}");
+        }
+    }
 }
 
 /// A Shift-constrained move that Smart Guides line up with another object stays on its line:
@@ -5892,6 +6144,33 @@ fn selection_edge_mask_sampling_composites_alpha_and_keeps_uncertain_coverage() 
         let value = crate::xform::eyedropper::sample_mask_value(&c, &mask, at).unwrap();
         assert_eq!(value > 0.0, alpha < 1.0, "black over white must composite before becoming coverage");
     }
+}
+
+/// A white square in a template layer of a mask's art lets the masked art show only while the view
+/// shows template layers; art beside it counts either way.
+#[test]
+fn selection_edge_mask_sampling_leaves_out_hidden_template_layers() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
+    let white = |id, x: f64| {
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 20.0, x + 40.0, 60.0));
+        std::sync::Arc::new(Node::path(NodeId(id), square, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(50), "Template", LayerColor::Preset(0));
+    if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+        *template = true;
+        children.push(white(51, 20.0));
+    }
+    let mask = OpacityMask::new(Node::group(NodeId(52), vec![std::sync::Arc::new(layer), white(53, 100.0)]), true);
+    let d = Document::new(200.0, 200.0);
+    let (s, paint) = (Selection::default(), paint());
+    let lets_through = |hide_templates: bool, x: f64| {
+        let c = ToolContext { hide_templates, ..cx(&d, &s, &paint) };
+        crate::xform::eyedropper::sample_mask_value(&c, &mask, Point::new(x, 40.0)).unwrap() > 0.0
+    };
+    assert!(lets_through(false, 40.0), "the template is shown");
+    assert!(!lets_through(true, 40.0), "the template is hidden");
+    assert!(lets_through(true, 120.0), "art outside the template");
 }
 
 #[test]
