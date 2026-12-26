@@ -213,6 +213,8 @@ impl Exporter<'_> {
         let image_left_out = self.image_left_out.replace(false);
         let (brush_plate, brush_colors) = (self.brush_plate.take(), self.brush_colors.take());
         let shared_masks = std::mem::take(&mut self.shared_masks);
+        // What the mask hides is the luminance of its colors as they show.
+        let shown_colors = std::mem::replace(&mut self.shown_colors, true);
         // Blending in the art doesn't reach the backdrop. An isolated group keeps it in, also where no
         // backdrop is drawn: `crate::import_mask::mask_spec` takes a rectangle under art that blends
         // outside such a group for the backdrop.
@@ -224,7 +226,7 @@ impl Exporter<'_> {
         if apart {
             ms.pop();
         }
-        (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
+        (self.ink_colors, self.rich_black, self.shown_colors) = (ink_colors, rich_black, shown_colors);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         (self.brush_plate, self.brush_colors) = (brush_plate, brush_colors);
@@ -1280,7 +1282,7 @@ impl Exporter<'_> {
         match p {
             Paint::Pattern { pattern, .. } => self.brush_plate.is_some() || self.doc.pattern(pattern).is_some(),
             Paint::Gradient(g) => {
-                let sweep_unwritable = || !self.sweeps || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
+                let sweep_unwritable = || !self.calculators || g.gradient.expanded().nth(super::paint::MAX_SWEEP_STOPS).is_some();
                 (g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill))
                     || (g.gradient.kind == GradientKind::Conic && sweep_unwritable())
                     || g.gradient.kind == GradientKind::Diamond
@@ -1681,7 +1683,12 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
-        let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
+        // The slices of a gradient along or across the stroke meet at colors that are no ink's.
+        let outer = self.shown_colors;
+        self.shown_colors |= st.path_gradient().is_some();
+        let paint = self.paint(s, &st.paint, st.paint_bounds(bounds));
+        self.shown_colors = outer;
+        let Some(paint) = paint else { return };
         let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
@@ -1753,6 +1760,7 @@ impl Exporter<'_> {
                         pushes += 1;
                     }
                     self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
+                    let outer = std::mem::replace(&mut self.shown_colors, true);
                     for (shape, slice) in &ws.slices {
                         let b = shape.bounding_box();
                         if let (Some(paint), Some(p)) = (self.paint(s, slice, b), to_path(s, shape)) {
@@ -1760,6 +1768,7 @@ impl Exporter<'_> {
                             self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
                         }
                     }
+                    self.shown_colors = outer;
                     s.set_fill(None);
                     s.pop();
                 }

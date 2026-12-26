@@ -119,9 +119,14 @@ pub(crate) struct Exporter<'a> {
     /// drawing the art of a page.
     masked: bool,
     translucent_contour: bool,
-    /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
-    /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
-    sweeps: bool,
+    /// The file may hold PostScript calculator functions, which PDF/A forbids. Without them a
+    /// conic gradient is drawn as an image, not a sweep shading ([`Self::area_paint`]), and a
+    /// gradient of several inks has no DeviceN space ([`Self::spot_stops`]).
+    calculators: bool,
+    /// While opacity mask art, a gradient along or across a stroke, or a composite print job is
+    /// written: a gradient or mesh that mixes a spot ink with colors written in RGB or Lab keeps
+    /// those as they show, without the ink ([`Self::spot_stops`]).
+    pub(crate) shown_colors: bool,
     /// Images may have 16 bits a sample (PDF 1.5 and later); in earlier files they are written at
     /// 8 bits ([`embed`]).
     sixteen_bit: bool,

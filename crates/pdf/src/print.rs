@@ -1282,6 +1282,8 @@ fn print_inner(
         // Draw overprinting characters with the same blend as their appearance rows.
         ex.darken_overprints =
             separations || (opts.settings.output.mode == OutputMode::Composite && opts.settings.advanced.overprints == PrintOverprints::Simulate);
+        // Composite output shows the RGB and Lab stops of a spot gradient as they are.
+        ex.shown_colors = opts.settings.output.mode == OutputMode::Composite;
         ex.left_out = left_out.clone();
         if opts.settings.output.mode == OutputMode::InRip {
             ex.brush_colors = doc.brush_plate.as_ref();
