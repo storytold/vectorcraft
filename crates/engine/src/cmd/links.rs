@@ -921,7 +921,9 @@ pub(super) enum OutputArt<'a> {
     All,
     /// [`Self::All`], with the template sublayers that drawing leaves out of a placed file's art.
     /// Linked images that keep only their previews give a warning when `image_warnings` is set.
-    Editable { image_warnings: bool },
+    Editable {
+        image_warnings: bool,
+    },
     AllWithReadableLinks(&'a SvgLinkChecks),
     Visible,
 }

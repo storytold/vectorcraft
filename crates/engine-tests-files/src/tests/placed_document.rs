@@ -904,10 +904,9 @@ fn an_ai_file_warns_for_each_placed_document_with_a_missing_linked_image() {
     let tall = dir.file("missing-ai-tall.png");
     let parent = dir.file("missing-ai-image-parent.vectorcraft");
     let mut s = session();
-    for (photo, name, width, height, color) in [
-        (&wide, "missing-ai-wide.vectorcraft", 600, 300, RED),
-        (&tall, "missing-ai-tall.vectorcraft", 300, 700, BLUE),
-    ] {
+    for (photo, name, width, height, color) in
+        [(&wide, "missing-ai-wide.vectorcraft", 600, 300, RED), (&tall, "missing-ai-tall.vectorcraft", 300, 700, BLUE)]
+    {
         let card = dir.file(name);
         write(photo, &crate::tests_links::png(width, height, color));
         let mut inner = session();
