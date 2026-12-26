@@ -378,10 +378,8 @@ impl Renderer {
             self.note_brush_library(symbols);
         }
         if !effects::render_allowance::refused() {
-            self.geom.insert(
-                key,
-                GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp },
-            );
+            self.geom
+                .insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, hairlines: None, widened: None, stamp: self.stamp });
         }
         b
     }

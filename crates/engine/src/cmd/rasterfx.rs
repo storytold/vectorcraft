@@ -195,7 +195,8 @@ fn render(
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     if let Some(root) = root {
-        r.prepay_effect_image(root);
+        let (w, h) = vectorcraft_render::region_pixels(region, scale);
+        r.prepay_effect_image(root, u64::from(w) * u64::from(h));
     }
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
     let opts =

@@ -1733,7 +1733,7 @@ impl Renderer {
             add_rasterize_band_fallbacks(1);
             return None;
         }
-        if !bands.is_empty() && !self.take_effect_image(Some(content.node.id), band_pixels) {
+        if !bands.is_empty() && !self.take_effect_bands(content.node.id, band_pixels) {
             return None;
         }
         // The frame reserves the full plan even when the draw discards its bands.

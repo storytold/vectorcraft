@@ -342,8 +342,9 @@ pub struct Renderer {
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,
-    /// The object whose next effect image its export has charged ([`Self::prepay_effect_image`]).
-    prepaid_effect: Option<NodeId>,
+    /// The object whose next effect image its export has charged, and the pixels charged for it
+    /// ([`Self::prepay_effect_image`]).
+    prepaid_effect: Option<(NodeId, u64)>,
     /// The object whose shadow or glow is drawn with a filter.
     filter_effect_owner: Option<NodeId>,
     /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,

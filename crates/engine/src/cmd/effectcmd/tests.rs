@@ -1458,6 +1458,39 @@ fn an_image_past_the_pixels_left_stays_unmade() {
     assert!(super::raster_image(&mut d, &n, rows, &mut budget).is_err(), "no image is left");
 }
 
+/// The Rasterize image of art longer than an image can be is drawn in bands at its own resolution, for
+/// an image of fewer pixels. The bands' pixels past that image's size are charged to the images that may
+/// be rendered, and the object stays as it is when they don't fit.
+#[test]
+fn the_bands_of_a_long_rasterize_image_count_their_pixels() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 50_000})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let params = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "rasterize", "params": params})).unwrap();
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let n = d.node(id).cloned().unwrap();
+    let rows = n.appearance.items.len();
+    let drawn = 100 * 50_000;
+    let counted = super::rasterfx::raster_pixels(&d, &n, false, true);
+    assert!(counted < drawn, "the image is smaller than its bands: {counted}");
+    let budget = |pixels| super::RasterBudget { renders: Some(super::Renders { images: 10, pixels, refused: false }), ..super::RasterBudget::new() };
+
+    let mut enough = budget(4 * drawn);
+    assert!(super::raster_image(&mut d, &n, rows, &mut enough).unwrap().is_some());
+    let left = enough.renders.unwrap();
+    assert_eq!((left.images, left.refused, enough.left), (9, false, 0));
+    // The bands' pixels, with the few rows they share, and not the image's on top of them.
+    let used = 4 * drawn - left.pixels;
+    assert!((drawn..drawn + counted).contains(&used), "{used} pixels used");
+
+    let mut short = budget(drawn - 1);
+    assert!(super::raster_image(&mut d, &n, rows, &mut short).is_err());
+    assert!(short.render_refused());
+    assert_eq!((short.images, short.pixels, short.left), (super::MAX_RASTER_IMAGES, super::MAX_RASTER_PIXELS, 1));
+}
+
 /// An object whose upper fill casts a shadow on the fill under it stays as it is when the raster
 /// budget has no image left for that shadow: the document holds no image its expansion made, the
 /// budget gets its charge back, and one object is counted.

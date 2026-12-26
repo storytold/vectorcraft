@@ -3668,13 +3668,16 @@ effects are written without the art of the template sublayers inside it, and tha
 effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. A layer
 stays a layer when its own effects are expanded: Crop Marks become a group above its art, outside its clipping. The
 format has no layer transparency, so a layer with opacity, a blending mode or an opacity mask is written opaque, with a
-warning. The fills, strokes and effects in a symbol's art are expanded for each of its instances, those in nested
-symbols too. VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
+warning. A layer at 0% opacity is written without its art, and neither it nor a transparent layer without art to write
+gives that warning. The fills, strokes and effects in a symbol's art are expanded for each of its instances, those in
+nested symbols too. VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
 another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. They also render
 up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
-discarded art. An instance past one of these limits, in a blend, repeat or other live object, or with a random Transform
-effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
-so. Another warning says when art more than 8 deep in symbols and live objects is left out. With
+discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
+a blend, repeat or other live object, or with a random Transform effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
+so. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
+included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
+instance's other objects are still expanded. Another warning says when art more than 8 deep in symbols and live objects is left out. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without

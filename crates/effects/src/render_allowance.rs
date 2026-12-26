@@ -39,14 +39,24 @@ pub fn refused() -> bool {
 
 /// Charges one image before it is made. A refusal leaves the balances and blocks later images.
 pub fn take_image(pixels: u64) -> bool {
+    take(1, pixels)
+}
+
+/// Charges `pixels` more for an image that was charged before with fewer than it takes. Refuses as
+/// [`take_image`] does.
+pub fn take_pixels(pixels: u64) -> bool {
+    take(0, pixels)
+}
+
+fn take(images: u32, pixels: u64) -> bool {
     let Some(mut allowance) = CURRENT.get() else { return true };
     if allowance.refused {
         return false;
     }
-    if allowance.images == 0 || pixels > allowance.pixels {
+    if images > allowance.images || pixels > allowance.pixels {
         allowance.refused = true;
     } else {
-        allowance.images -= 1;
+        allowance.images -= images;
         allowance.pixels -= pixels;
     }
     CURRENT.set(Some(allowance));
@@ -70,6 +80,18 @@ mod tests {
         assert_eq!(result, 7);
         assert_eq!(left, Allowance { images: 1, pixels: 4, refused: true });
         assert!(take_image(u64::MAX));
+    }
+
+    #[test]
+    fn charges_more_pixels_without_an_image() {
+        let allowance = Allowance { images: 0, pixels: 10, refused: false };
+        let ((), left) = with_allowance(allowance, || {
+            assert!(take_pixels(4));
+            assert!(!take_pixels(7));
+            assert!(!take_pixels(0));
+        });
+        assert_eq!(left, Allowance { images: 0, pixels: 6, refused: true });
+        assert!(take_pixels(u64::MAX));
     }
 
     #[test]
