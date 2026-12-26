@@ -452,7 +452,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         // preferences share one value.
         "view.preciseCursors" => {
             let on = !app.session.prefs.use_precise_cursors;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "usePreciseCursors", on)).map(|()| json!(on))
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "usePreciseCursors", on)).map(|()| json!(on))
         }
         // The preference itself (File Handling › Save Changes to File Automatically), as
         // view.preciseCursors does. The web saves by downloading and makes no automatic saves.
@@ -461,8 +461,9 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("the web version makes no automatic saves".into()));
             }
             let on = !app.session.prefs.save_to_file_automatically;
-            only_params(p, &[]).and_then(|()| crate::prefs_dialog::set_by_command(app, "saveToFileAutomatically", on)).map(|()| json!(on))
+            only_params(p, &[]).and_then(|()| crate::prefs_dialog::save_switch(app, "saveToFileAutomatically", on)).map(|()| json!(on))
         }
+        id if let Some(switch) = super::tool_switches::switch(id) => super::tool_switches::run(app, switch, p),
         "view.textThreads" => flag(&mut app.ui.view.text_threads),
         "type.hiddenCharacters" => flag(&mut app.ui.view.hidden_chars),
         "edit.autoSpellCheck" => flag(&mut app.ui.view.auto_spell_check),

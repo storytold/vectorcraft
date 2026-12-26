@@ -67,6 +67,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
         "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
+        id if let Some(switch) = super::tool_switches::switch(id) => switch.is_on(&app.session.prefs),
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
