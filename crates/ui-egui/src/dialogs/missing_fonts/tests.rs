@@ -387,6 +387,23 @@ fn one_dialog_at_a_time_document_by_document() {
     assert_eq!(family(&app).as_deref(), Some("Beta Missing Family"));
 }
 
+/// A question that comes while a drag or typing is under way waits for its end.
+#[test]
+fn the_question_does_not_cut_into_an_edit() {
+    let root = folder("edit");
+    let mut app = app_for(&root);
+    let a = root.join("a.vectorcraft");
+    save_doc(&mut app, &a, "Alpha Missing Family", false);
+    open(&mut app, &a);
+    app.session.begin_interaction("Typing").unwrap();
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app) && app.ui.pending_fonts.len() == 1);
+    assert!(!waiting(&mut app), "requests go on meanwhile");
+    app.session.cancel_interaction().unwrap();
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("Alpha Missing Family"));
+}
+
 /// Another dialog opened over the Missing Fonts dialog (Import PDF for a PDF opened after the
 /// document) leaves the question on the stack under it, and it is the open one again once that
 /// closes.

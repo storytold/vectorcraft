@@ -804,27 +804,39 @@ fn a_discarded_dialog_preview_does_not_supply_the_last_settings() {
 /// Installs a filter `id` that calls `object.repeater.make` with `args` and then returns no
 /// objects, so it removes the objects it was given.
 fn install_make_repeater_then_remove(s: &mut Session, id: &str, args: &Value) {
+    install_calls_then_remove(s, id, &[("object.repeater.make", args.clone())]);
+}
+
+/// Installs a filter `id` that makes `calls`, each a command with its args, and then returns no
+/// objects, so it removes the objects it was given.
+fn install_calls_then_remove(s: &mut Session, id: &str, calls: &[(&str, Value)]) {
     use vectorcraft_plugins::wat as tpl;
 
     s.allow_plugin_grants_from_requests();
     let grant = json!(["doc.read", "doc.write", "commands"]);
-    let command = "object.repeater.make";
+    let commands: Vec<_> = calls.iter().map(|(command, _)| *command).collect();
     let manifest = json!({
         "id": id,
         "name": format!("Test {id}"),
         "kind": "filter",
         "api": 2,
         "permissions": &grant,
-        "commandAllowlist": [command]
+        "commandAllowlist": commands
     });
-    let args = args.to_string();
-    let imports = format!(
-        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
-  (data (i32.const 0x2000) "{command}")
-  (data (i32.const 0x2100) "{}")"#,
-        tpl::string(&args),
-    );
-    let first = format!("(drop (call $vc_call (i32.const 0x2000) (i32.const {}) (i32.const 0x2100) (i32.const {})))", command.len(), args.len());
+    let mut imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))"#.to_string();
+    let mut first = String::new();
+    let mut at = 0x2000;
+    for (command, args) in calls {
+        let args = args.to_string();
+        let args_at = at + command.len();
+        imports.push_str(&format!(r#" (data (i32.const {at}) "{command}{}")"#, tpl::string(&args)));
+        first.push_str(&format!(
+            "(drop (call $vc_call (i32.const {at}) (i32.const {}) (i32.const {args_at}) (i32.const {})))",
+            command.len(),
+            args.len()
+        ));
+        at = args_at + args.len();
+    }
     let wasm = wat::parse_str(tpl::with_imports(&manifest.to_string(), &imports, &first, r#"{"objects":[]}"#)).unwrap();
     s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
 }
@@ -854,6 +866,71 @@ fn a_make_called_by_a_plugin_uses_defaults_live_and_on_replay() {
     s.replay(&command, &params).unwrap();
     s.execute("select.all", &json!({})).unwrap();
     assert_eq!(info(&mut s)["spaceX"], json!(2.5), "the replayed filter run uses default spacing");
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// The journal entry of a plug-in run cannot hold the `repeaterResizeChangesCount` preference for the make the run
+/// calls, so its Repeater has no Resize Changes Copy Count option, in the run and when the entry plays back.
+#[test]
+fn a_make_called_by_a_plugin_leaves_the_resize_option_unset_live_and_on_replay() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+    let (boundary, square) = shapes(&mut s);
+    let input = rect(&mut s, 20.0, 20.0, 5.0, 5.0);
+    select(&mut s, &[input]);
+    let id = "test.engine.repeaterresizeoption";
+    install_make_repeater_then_remove(&mut s, id, &json!({"ids": [boundary.0, square.0]}));
+    let options = |s: &Session| {
+        let mut found = vec![];
+        s.doc().unwrap().doc.walk(|node| {
+            if let NodeKind::Repeat(spec) = &node.kind
+                && let RepeatKind::Repeater(grid) = &spec.kind
+            {
+                found.push(grid.resize_changes_count);
+            }
+        });
+        found
+    };
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(options(&s), [None], "the live run");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[input]);
+    s.replay(&command, &params).unwrap();
+    assert_eq!(options(&s), [None], "the replayed run");
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// The journal entry of a plug-in run cannot hold what a Transform Again that the run calls took from the stretch it
+/// repeats, so the call scales the whole Repeater after a stretch with `repeaterExtent: false`, in the run and when
+/// the entry plays back.
+#[test]
+fn a_transform_again_called_by_a_plugin_scales_the_whole_repeater_live_and_on_replay() {
+    let mut s = session();
+    shapes(&mut s);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"resizeChangesCount": true})).unwrap());
+    let input = rect(&mut s, 200.0, 200.0, 5.0, 5.0);
+    let id = "test.engine.repeatertransformagain";
+    install_calls_then_remove(&mut s, id, &[("select.set", json!({"ids": [repeater.0]})), ("object.transformAgain", json!({}))]);
+    select(&mut s, &[repeater]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100, "repeaterExtent": false})).unwrap();
+    let (w, h, copies) = cells_and_copies(&mut s);
+
+    select(&mut s, &[input]);
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(command, "plugin.run", "the journal records the filter run");
+    select(&mut s, &[repeater]);
+    assert_eq!(cells_and_copies(&mut s), (2.0 * w, h, copies), "the live run");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[repeater]);
+    assert_eq!(cells_and_copies(&mut s), (w, h, copies));
+    select(&mut s, &[input]);
+    s.replay(&command, &params).unwrap();
+    select(&mut s, &[repeater]);
+    assert_eq!(cells_and_copies(&mut s), (2.0 * w, h, copies), "the replayed run");
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }
 
