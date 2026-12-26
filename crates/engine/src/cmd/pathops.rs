@@ -2978,25 +2978,27 @@ fn file_brush(d: &Document, key: &Arc<str>, name: &str) -> FileBrush {
     read()
 }
 
-/// The brush of stroke `st` of art in `d`: the brush of that name in `brushes`, or in the library of
-/// the placed file whose art holds the stroke ([`StrokeLayer::brush_placement`]). A brush of a placed
-/// file whose art uses resources that `d` does not hold gives way to the one in `brushes`, as
+/// The brush of stroke `st` of art in `d`, and the stroke to draw: the brush of that name in
+/// `brushes`, or in the library of the placed file whose art holds the stroke
+/// ([`StrokeLayer::brush_placement`]). A brush of a placed file whose art uses resources that `d` does
+/// not hold gives way to the one in `brushes`, and the stroke given back then names no placed file, as
 /// [`vectorcraft_brush::resolve_stroke`] has it. `None` when the stroke has no brush or its library
-/// has none of that name.
+/// has none of that name: a stroke of a placed file does not take a brush of `brushes` that its file
+/// lacks, as on the canvas.
 pub(super) fn stroke_brush<'a>(
     d: &Document,
     brushes: &'a [vectorcraft_brush::Brush],
-    st: &StrokeLayer,
-) -> Option<std::borrow::Cow<'a, vectorcraft_brush::Brush>> {
+    st: &'a StrokeLayer,
+) -> Option<(std::borrow::Cow<'a, vectorcraft_brush::Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
     use std::borrow::Cow;
     let name = st.brush.as_deref()?;
-    if let Some(key) = &st.brush_placement {
-        let (brush, uses_resources) = file_brush(d, key, name)?;
-        if !uses_resources || d.holds_placed_resources(key) {
-            return Some(Cow::Owned(Arc::unwrap_or_clone(brush)));
-        }
+    let own = || brushes.iter().find(|b| b.name == name).map(Cow::Borrowed);
+    let Some(key) = &st.brush_placement else { return Some((own()?, Cow::Borrowed(st))) };
+    let (brush, uses_resources) = file_brush(d, key, name)?;
+    if uses_resources && !d.holds_placed_resources(key) {
+        return Some((own()?, Cow::Owned(StrokeLayer { brush_placement: None, ..st.clone() })));
     }
-    brushes.iter().find(|b| b.name == name).map(Cow::Borrowed)
+    Some((Cow::Owned(Arc::unwrap_or_clone(brush)), Cow::Borrowed(st)))
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
@@ -3010,8 +3012,8 @@ pub(crate) fn outlined_stroke(
     rule: FillRule,
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
-    if let Some(b) = stroke_brush(d, brushes, st) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
+    if let Some((b, st)) = stroke_brush(d, brushes, st) {
+        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), &st);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),

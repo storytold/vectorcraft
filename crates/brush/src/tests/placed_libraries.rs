@@ -125,9 +125,10 @@ fn a_placed_file_with_the_documents_brushes_adds_none() {
     assert!(matches!(carry_placed_brushes(&doc, false), std::borrow::Cow::Borrowed(_)));
 }
 
-/// Under its new name a brush keeps the random variation it has in its file.
+/// Under its new name a brush draws a path at the same coordinates with the random values it has in
+/// its file.
 #[test]
-fn a_renamed_brush_of_a_placed_file_draws_as_in_its_file() {
+fn a_renamed_brush_draws_the_same_path_as_in_its_file() {
     let varied = |size: f64| {
         let nib = Calligraphic { size, variation: [180.0, 40.0, 4.0], ..Default::default() };
         Brush { name: "Pen".into(), kind: BrushKind::Calligraphic(nib) }

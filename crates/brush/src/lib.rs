@@ -1194,7 +1194,7 @@ impl BrushLookup {
 
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
     /// ([`resolve_stroke`]).
-    fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+    pub fn resolved_stroke<'a>(&self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
         resolve_stroke(doc, stroke, |key, name| {
             let Some(key) = key else { return self.get(doc, name).map(|brush| (brush, false)) };
             doc.placed_brush_owner(key)?;
@@ -1361,10 +1361,13 @@ fn names_in_use(doc: &Document, library: &[Brush]) -> std::collections::HashSet<
 /// [`Document::with_placed_art`] mounts the files, the strokes of their art, symbols and patterns
 /// name those brushes ([`Document::set_carried_brushes`]). A brush that the document has with the
 /// same name and look is used as it is; any other is added, under its own name when nothing in the
-/// document uses that, else numbered ("Name 2", "Name 3"…). It keeps its random variation. A stroke
-/// whose file or brush can't be read keeps its brush name. With `editable`, the brushes are those of
-/// the art that editable copies are made from ([`Document::with_editable_placed_art`]). Borrowed when
-/// no stroke needs another name or brush.
+/// document uses that, else numbered ("Name 2", "Name 3"…). Its random variation starts from the name
+/// it has in its file ([`SEED_NAMES`]) and from the coordinates of the path it draws, so the art of a
+/// file that is moved, scaled or rotated gets other random values than the canvas shows. A stroke
+/// whose file or brush can't be read keeps its brush name, and draws with the document's own brush of
+/// that name when there is one. With `editable`, the brushes are those of the art that editable copies
+/// are made from ([`Document::with_editable_placed_art`]). Borrowed when no stroke needs another name
+/// or brush.
 pub fn carry_placed_brushes(doc: &Document, editable: bool) -> std::borrow::Cow<'_, Document> {
     use std::borrow::Cow;
 

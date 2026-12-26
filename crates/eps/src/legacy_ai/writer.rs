@@ -724,10 +724,10 @@ impl<'a> Writer<'a> {
         if self.brush_room == 0 || s.brush.is_none() || self.nest >= MAX_NEST {
             return false;
         }
-        let Some(brush) = self.brushes.stroke(self.doc, s) else { return false };
+        let Some((brush, s)) = self.brushes.resolved_stroke(self.doc, s) else { return false };
         // The budget includes one extra unit so the writer detects when the art exceeds the limit.
         let mut left = self.brush_room.saturating_add(1);
-        let mut pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), s, &mut left);
+        let mut pieces = vectorcraft_brush::stroke_pieces_within(self.doc, &brush, &path.to_bezpath(), &s, &mut left);
         // Brushes with their own art count pieces as they generate them.
         if !brush.has_art() {
             for piece in &pieces {
@@ -868,8 +868,8 @@ impl<'a> Writer<'a> {
         let doc = self.doc;
         let brushes = &self.brushes;
         let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
-            let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let ((brush, st), path) = (brushes.resolved_stroke(doc, st)?, path?);
+            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &st, left))
         };
         self.tile_work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
             if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
