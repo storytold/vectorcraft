@@ -800,14 +800,21 @@ fn a_gradient_on_type_fits_the_layout() {
     assert!(made[0].paint.is_none() && made[0].averaged);
 }
 
-/// The gradient of a painted type path lies on each solid where flat art with the same effects places
-/// it, although a raised letter reaches past the path: one fitted to the path fits it as the effects
-/// leave it, and Free Distort and Warp move one with a place along with the box of the whole type.
-#[test]
-fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
+fn area_type() -> vectorcraft_doc::TextObject {
     let style = vectorcraft_doc::CharStyle { size: 24.0, baseline_shift: 30.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
     let mut text = vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "x", style);
     text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 40.0)) };
+    text
+}
+
+/// The gradient of a painted type path lies on each solid where flat art with the same effects places
+/// it, although a raised letter reaches past the path: one fitted to the path fits it as the effects
+/// leave it, and the effects that reshape the type move one with a place along with the box of the
+/// whole type, each copy of a Transform effect on its own. So do the gradients of the type itself and
+/// of its characters.
+#[test]
+fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
+    let text = area_type();
     let type_with = |fill: Paint| {
         let type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
         Node::new(NodeId(33), NodeKind::Text(Box::new(vectorcraft_doc::TextObject { type_path_paint, ..text.clone() })))
@@ -823,21 +830,45 @@ fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
     let corners = ("distort.freeDistort", json!({"corners": [[0.1, 0.0], [0.9, 0.1], [1.5, 1.0], [0.0, 0.8]]}));
     let arc = ("warp.arc", json!({"bend": 40}));
     let after_offset = [
+        vec![],
         vec![turn.clone()],
         vec![corners.clone()],
         vec![turn.clone(), arc.clone()],
         vec![shift, arc.clone()],
         vec![copies.clone(), corners.clone()],
-        vec![copies, arc.clone()],
+        vec![copies.clone(), arc.clone()],
     ]
-    .map(|list| (red_to_blue(), [vec![offset.clone()], list].concat()));
-    let with_a_place = [vec![turn.clone()], vec![corners], vec![turn, arc]].map(|list| (at_a_place.clone(), list));
+    .map(|list| (type_with(red_to_blue()), [vec![offset.clone()], list].concat()));
+    let with_a_place = [
+        vec![turn.clone()],
+        vec![corners.clone()],
+        vec![turn.clone(), arc.clone()],
+        vec![offset.clone()],
+        vec![offset.clone(), turn.clone()],
+        vec![copies.clone(), offset.clone()],
+        vec![copies.clone(), corners],
+        vec![copies.clone(), arc.clone()],
+        vec![copies.clone(), copies.clone(), arc.clone()],
+    ]
+    .map(|list| (type_with(at_a_place.clone()), list));
+    let mut characters = vectorcraft_doc::TextObject { kind: vectorcraft_doc::TextKind::Point, ..text.clone() };
+    let mut object = Node::new(NodeId(34), NodeKind::Text(Box::new(characters.clone())));
+    object.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+    for run in &mut characters.runs {
+        run.style.fill = red_to_blue();
+    }
+    let characters = Node::new(NodeId(35), NodeKind::Text(Box::new(characters)));
+    let on_the_letters = [characters, object].into_iter().flat_map(|n| {
+        let lists =
+            [vec![offset.clone(), turn.clone()], vec![copies.clone()], vec![copies.clone(), offset.clone()], vec![copies.clone(), arc.clone()]];
+        lists.map(|list| (n.clone(), list))
+    });
     let sorted = |mut places: Vec<GradientGeom>| {
         places.sort_by(|a, b| a.start.x.total_cmp(&b.start.x));
         places
     };
-    for (fill, effects) in after_offset.into_iter().chain(with_a_place) {
-        let n = effects.iter().fold(type_with(fill), |n, (id, params)| with(n, id, params.clone()));
+    for (n, effects) in after_offset.into_iter().chain(with_a_place).chain(on_the_letters) {
+        let n = effects.iter().fold(n, |n, (id, params)| with(n, id, params.clone()));
         let mut flat = vec![];
         crate::reshape::reshape(None, &n, None).unwrap().walk(&mut |c| {
             if let (Some(path), Some(Paint::Gradient(g))) = (c.path_data(), c.appearance.items.first().map(AppearanceItem::paint)) {
@@ -847,26 +878,354 @@ fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
             }
         });
         let n = with(n, EXTRUDE, json!({}));
-        // Each face on the canvas shows its part of the gradient, not one of its own.
-        let mut faces = 0;
+        // Each face on the canvas shows its part of the gradient, not one of its own. The ramps that
+        // shade the faces have other stops.
+        let Paint::Gradient(own) = red_to_blue() else { panic!("a gradient") };
+        let mut faces = vec![];
         solid_art_in(None, &n).unwrap().walk(&mut |c| {
             for item in &c.appearance.items {
-                if let Paint::Gradient(g) = item.paint() {
-                    faces += 1;
-                    assert!(g.geom.is_some(), "{effects:?}: a face without a place for its gradient");
+                if let Paint::Gradient(g) = item.paint()
+                    && g.gradient.stops == own.gradient.stops
+                {
+                    faces.push(g.geom);
                 }
             }
         });
-        assert!(faces > 0, "{effects:?}");
+        assert!(!faces.is_empty(), "{effects:?}");
+        let near = |a: &GradientGeom, b: &GradientGeom| a.start.distance(b.start) < 0.01 && a.end.distance(b.end) < 0.01;
+        for face in &faces {
+            assert!(face.is_some_and(|face| flat.iter().any(|f| near(&face, f))), "{effects:?}: a face shows {face:?}, not one of {flat:?}");
+        }
+        for f in &flat {
+            assert!(faces.iter().flatten().any(|face| near(face, f)), "{effects:?}: no face shows {f:?}");
+        }
         let made = three_d_meshes(&n).unwrap();
         let placed = made.iter().filter_map(|m| if let Paint::Gradient(g) = &m.paint.as_ref()?.paint { g.geom } else { None });
         let (placed, flat) = (sorted(placed.collect()), sorted(flat));
         assert!(!flat.is_empty() && placed.len() == flat.len(), "{effects:?}: {placed:?}, not {flat:?}");
         // A Warp effect fits its curves anew to the outlines it is given.
         for (p, f) in placed.iter().zip(&flat) {
-            assert!(p.start.distance(f.start) < 0.01 && p.end.distance(f.end) < 0.01, "{effects:?}: {placed:?}, not {flat:?}");
+            assert!(near(p, f), "{effects:?}: {placed:?}, not {flat:?}");
         }
     }
+}
+
+/// The gradient of a fill of type that has no 3D effect lies beside the solid of another fill where it
+/// lies on the type without that fill, fitted to the layout and not to the outlines.
+#[test]
+fn a_flat_gradient_beside_a_solid_of_type_lies_as_on_flat_type() {
+    let text = vectorcraft_doc::TextObject { kind: vectorcraft_doc::TextKind::Point, ..area_type() };
+    let gradients = |art: &Node| {
+        let Paint::Gradient(own) = red_to_blue() else { panic!("a gradient") };
+        let mut out = vec![];
+        art.walk(&mut |c| {
+            for item in &c.appearance.items {
+                if let Paint::Gradient(g) = item.paint()
+                    && g.gradient.stops == own.gradient.stops
+                {
+                    out.push(g.geom);
+                }
+            }
+        });
+        out
+    };
+    let moves = [vec![], vec![("distort.transform", json!({"moveH": 50.0}))], vec![("path.offsetPath", json!({"offset": 10.0}))]];
+    for (effects, id) in moves.iter().flat_map(|effects| [EXTRUDE, crate::REVOLVE].map(|id| (effects, id))) {
+        let mut plain = Node::new(NodeId(41), NodeKind::Text(Box::new(text.clone())));
+        plain.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+        let plain = effects.iter().fold(plain, |n, (id, params)| with(n, id, params.clone()));
+        let flat = if effects.is_empty() { crate::outline_text(&plain) } else { crate::reshape::reshape(None, &plain, None) };
+        let [Some(want)] = gradients(&flat.unwrap())[..] else { panic!("one placed gradient on flat type, {effects:?}") };
+
+        let mut lifted = FillLayer::new(Paint::solid(Color::BLACK));
+        lifted.effects.push(crate::new_effect(id, &json!({})).unwrap());
+        let mut n = plain;
+        n.appearance.items.push(AppearanceItem::Fill(lifted));
+        let made = gradients(&art(&Document::new(100.0, 100.0), &n, id).unwrap());
+        let [got] = made[..] else { panic!("{id} {effects:?}: {made:?}") };
+        let near = got.is_some_and(|got| got.start.distance(want.start) < 0.01 && got.end.distance(want.end) < 0.01);
+        assert!(near, "{id} {effects:?}: {got:?}, not {want:?}");
+    }
+}
+
+/// The group Warp reshapes the fitted frame left by the type's Offset Path.
+#[test]
+fn a_group_warp_refits_the_gradient_of_an_offset_type_frame() {
+    let mut text = area_type();
+    text.type_path_paint = Some(Box::new(Appearance::basic(red_to_blue(), Paint::None, 0.0)));
+    let n = Node::new(NodeId(33), NodeKind::Text(Box::new(text)));
+    let n = with(n, "path.offsetPath", json!({"offset": 2.0}));
+    let frame_bounds = |art: &Node| {
+        let mut frame = None;
+        art.walk(&mut |c| {
+            if matches!(c.appearance.items.first().map(AppearanceItem::paint), Some(Paint::Gradient(_))) {
+                assert!(frame.is_none());
+                frame = c.geometric_bounds();
+            }
+        });
+        frame.unwrap()
+    };
+    let before = frame_bounds(&crate::reshape::reshape(None, &n, None).unwrap());
+    let group = with(Node::group(NodeId(40), vec![Arc::new(n)]), "warp.arc", json!({"bend": 40}));
+    let flat = crate::group::evaluate_container(None, &group).unwrap();
+    let after = frame_bounds(&flat);
+    assert!(!close(before, after, 0.01), "Warp left the frame at {before:?}");
+    let want = fitted(after).unwrap();
+    let matches_frame = |got: Option<GradientGeom>| {
+        assert!(got.is_some_and(|g| g.start.distance(want.start) < 0.01 && g.end.distance(want.end) < 0.01), "{got:?}, expected {want:?}");
+    };
+
+    let solid = with(group, EXTRUDE, json!({}));
+    matches_frame(mesh_gradient(&solid));
+    let Paint::Gradient(frame) = red_to_blue() else { panic!("a gradient") };
+    let mut faces = 0;
+    solid_art_in(None, &solid).unwrap().walk(&mut |c| {
+        for item in &c.appearance.items {
+            if let Paint::Gradient(g) = item.paint()
+                && g.gradient.stops == frame.gradient.stops
+            {
+                matches_frame(g.geom);
+                faces += 1;
+            }
+        }
+    });
+    assert!(faces > 0);
+}
+
+/// Measuring the type path that a gradient fits makes no copies of it for a Transform effect that
+/// leaves its copies in place: they would take from the room for the copies that are drawn.
+#[test]
+fn a_type_path_is_not_copied_to_measure_copies_left_in_place() {
+    let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 60.0));
+    let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+    let shape = Profile {
+        fit: Some(frame),
+        frame: Some(shapes::rectangle(frame)),
+        is_type: true,
+        ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill)
+    };
+    let mut made = vec![shape];
+    crate::distort::COPIES_MADE.with(|n| n.set(0));
+    let copies = [crate::new_effect("distort.transform", &json!({"copies": 3})).unwrap()];
+    carried::reshape(&copies, &mut made, &GeomContext::default(), Room { most: 0, drawn: carried::Drawn::Every });
+    carried::pin_frames(&mut made);
+    assert_eq!(crate::distort::COPIES_MADE.with(std::cell::Cell::get), 3, "the copies of the outline alone");
+    let Some(Paint::Gradient(g)) = made[0].items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+    assert!(same_place(g.geom, fitted(frame)), "{:?}", g.geom);
+}
+
+/// Offset Path leaves a fitted gradient unpinned when Transform puts its copies in one outline.
+#[test]
+fn a_type_path_gradient_stays_unpinned_on_copies_in_one_outline() {
+    let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 60.0));
+    let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+    let shape = Profile {
+        fit: Some(frame),
+        frame: Some(shapes::rectangle(frame)),
+        is_type: true,
+        ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill)
+    };
+    let effects = [("path.offsetPath", json!({"offset": 10.0})), ("distort.transform", json!({"moveH": 150.0, "copies": 1}))];
+    let effects = effects.map(|(id, params)| crate::new_effect(id, &params).unwrap());
+    let mut made = vec![shape];
+    carried::reshape(&effects, &mut made, &GeomContext::default(), Room { most: 0, drawn: carried::Drawn::Every });
+    carried::pin_frames(&mut made);
+    assert_eq!(made.len(), 1);
+    assert!(made[0].path.bounds().unwrap().width() > 150.0);
+    let Some(Paint::Gradient(g)) = made[0].items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+    assert!(g.geom.is_none(), "{:?}", g.geom);
+}
+
+/// Offset Path can remove the type frame while leaving the letters.
+#[test]
+fn a_removed_type_frame_places_its_gradient_unless_copies_share_one_outline() {
+    let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 44.0));
+    let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+    let shape = Profile {
+        fit: Some(frame),
+        frame: Some(shapes::rectangle(frame)),
+        is_type: true,
+        ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill)
+    };
+    let effects = [
+        crate::new_effect("path.offsetPath", &json!({"offset": -5.0})).unwrap(),
+        crate::new_effect("distort.transform", &json!({"moveH": 150.0, "copies": 1})).unwrap(),
+    ];
+    let room = Room { most: 0, drawn: carried::Drawn::Every };
+    for (effects, want) in [(&effects[..1], fitted(frame)), (&effects[..], None)] {
+        let mut made = vec![shape.clone()];
+        carried::reshape(effects, &mut made, &GeomContext::default(), room);
+        assert_eq!(made.len(), 1);
+        assert!(made[0].frame.is_none());
+        carried::pin_frames(&mut made);
+        let Some(Paint::Gradient(g)) = made[0].items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+        assert!(same_place(g.geom, want), "{:?}, expected {want:?}", g.geom);
+    }
+}
+
+/// An effect left out past the budget leaves the gradient of a type path on that path for the faces too.
+#[test]
+fn a_skipped_effect_places_the_gradient_on_the_unchanged_type_frame() {
+    let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 60.0));
+    let path = shapes::rectangle(letters);
+    let frame_path = shapes::rectangle(frame);
+    let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
+    let shape = Profile {
+        fit: Some(frame),
+        frame: Some(frame_path.clone()),
+        is_type: true,
+        // The share leaves room for the original anchors, but round joins add more.
+        share: crate::geometry::Budget::EFFECTS.anchors / path.anchor_count(),
+        ..Profile::new(path.clone(), FillRule::NonZero, fill)
+    };
+    let effects = [crate::new_effect("path.offsetPath", &json!({"offset": 10.0, "joins": "round"})).unwrap()];
+    let mut made = vec![shape];
+    carried::reshape(&effects, &mut made, &GeomContext::default(), Room { most: 0, drawn: carried::Drawn::Every });
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].path, path, "the budget skipped Offset Path");
+    assert_eq!(made[0].frame.as_ref(), Some(&frame_path));
+    assert!(!made[0].adrift.freeform());
+    carried::pin_frames(&mut made);
+    let Some(Paint::Gradient(g)) = made[0].items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+    let want = fitted(frame);
+    assert!(same_place(g.geom, want), "{:?}, expected {want:?}", g.geom);
+}
+
+/// The gradient of type's characters keeps its length on each copy that a Transform effect makes, and
+/// a Warp effect after it bends each copy with a gradient of its own, not one across all of them.
+#[test]
+fn the_gradient_of_copied_type_stays_on_each_copy() {
+    let style = vectorcraft_doc::CharStyle { size: 24.0, fill: red_to_blue(), ..Default::default() };
+    let plain = Node::new(NodeId(36), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::new(20.0, 60.0), "x", style))));
+    let letters = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |c| {
+            if let (Some(path), Some(Paint::Gradient(g))) = (c.path_data(), c.appearance.items.first().map(AppearanceItem::paint))
+                && let Some(geom) = g.geom
+            {
+                out.push((geom, path.bounds().unwrap()));
+            }
+        });
+        out.sort_by(|a, b| a.0.start.x.total_cmp(&b.0.start.x));
+        out
+    };
+    let [(own, _)] = letters(&crate::outline_text(&plain).unwrap())[..] else { panic!("one gradient on one letter") };
+    let copied = with(plain, "distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let made = letters(&crate::reshape::reshape(None, &copied, None).unwrap());
+    let shift = craft_geom::Vec2::new(150.0, 0.0);
+    let want = GradientGeom { start: own.start + shift, end: own.end + shift, ..own };
+    assert_eq!(made.len(), 2);
+    assert!(same_place(Some(made[0].0), Some(own)) && same_place(Some(made[1].0), Some(want)), "{made:?}, not {own:?} and {want:?}");
+    let bent = crate::reshape::reshape(None, &with(copied, "warp.arc", json!({"bend": 40})), None).unwrap();
+    let bent = letters(&bent);
+    assert_eq!(bent.len(), 2);
+    let fractions = |p: Point, b: Rect| ((p.x - b.x0) / b.width(), (p.y - b.y0) / b.height());
+    for ((g, before), (h, after)) in made.into_iter().zip(bent) {
+        assert_ne!(before, after);
+        for (p, q) in [(g.start, h.start), (g.end, h.end)] {
+            let ((x, y), (u, v)) = (fractions(p, before), fractions(q, after));
+            assert!((x - u).abs() <= 1e-6 && (y - v).abs() <= 1e-6, "{p:?} in {before:?}, {q:?} in {after:?}");
+        }
+    }
+}
+
+#[test]
+fn warp_gradients_follow_group_bounds_until_all_painted_outlines_are_marked() {
+    let boxes = [Rect::new(0.0, 0.0, 20.0, 30.0), Rect::new(150.0, 0.0, 180.0, 30.0)];
+    let warp = crate::new_effect("warp.arc", &json!({"bend": 40})).unwrap();
+    let fractions = |p: Point, b: Rect| ((p.x - b.x0) / b.width(), (p.y - b.y0) / b.height());
+    for both_marked in [false, true] {
+        let children = boxes
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let ap = Appearance::basic(red_to_blue(), Paint::None, 0.0);
+                let mut path = Node::path(NodeId(37 + i as u64), shapes::rectangle(b), ap);
+                path.appearance.pin_gradients(b);
+                path.extras_mut().type_outlines = i == 0 || both_marked;
+                Arc::new(path)
+            })
+            .collect();
+        let mut art = Node::group(NodeId(39), children);
+        art.extras_mut().type_outlines = true;
+        crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), None);
+
+        let children = art.children().unwrap();
+        assert_eq!(children.len(), boxes.len());
+        let warped = [0, 1].map(|i| children[i].path_data().unwrap().bounds().unwrap());
+        for (i, path) in children.iter().enumerate() {
+            let Some(Paint::Gradient(g)) = path.appearance.items.first().map(AppearanceItem::paint) else { panic!("no gradient") };
+            let (original, got) = (fitted(boxes[i]).unwrap(), g.geom.unwrap());
+            assert!(original.start.distance(got.start) > 1e-9 || original.end.distance(got.end) > 1e-9, "{got:?} stayed in place");
+            if both_marked {
+                let want = fitted(warped[i]).unwrap();
+                assert!(got.start.distance(want.start) < 1e-9 && got.end.distance(want.end) < 1e-9, "{got:?} on {:?}", warped[i]);
+            } else {
+                let (before, after) = (boxes[0].union(boxes[1]), warped[0].union(warped[1]));
+                for (p, q) in [(original.start, got.start), (original.end, got.end)] {
+                    let ((x, y), (u, v)) = (fractions(p, before), fractions(q, after));
+                    assert!((x - u).abs() <= 1e-9 && (y - v).abs() <= 1e-9, "{p:?} in {before:?}, {q:?} in {after:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Copies of converted type are marked as converted type, which Outline view draws hollow.
+#[test]
+fn transform_copies_preserve_converted_type_on_marked_outlines() {
+    let transform = crate::new_effect("distort.transform", &json!({"moveH": 150.0, "copies": 1})).unwrap();
+    for path_count in [1_u64, 2] {
+        let children = (0..path_count)
+            .map(|i| {
+                let x = 30.0 * i as f64;
+                let bounds = Rect::new(x, 0.0, x + 20.0, 30.0);
+                let mut appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0);
+                appearance.pin_gradients(bounds);
+                Arc::new(Node::path(NodeId(i + 1), shapes::rectangle(bounds), appearance))
+            })
+            .collect();
+        let mut art = Node::group(NodeId(3), children);
+        {
+            let mut extras = art.extras_mut();
+            extras.type_outlines = true;
+            extras.converted_type = true;
+        }
+        crate::reshape::reshape_leaves(&mut art, &[&transform], std::slice::from_ref(&transform), None);
+
+        let mut marked = 0;
+        for child in art.children().unwrap() {
+            child.walk(&mut |node| {
+                if node.extras().type_outlines {
+                    assert!(node.extras().converted_type, "group with {path_count} paths");
+                    marked += 1;
+                }
+            });
+        }
+        assert_eq!(marked, 2, "group with {path_count} paths");
+    }
+}
+
+/// Marking the letters of type for its copies clones no art that holds no type.
+#[test]
+fn marking_lone_letters_shares_art_without_type() {
+    let plain = Arc::new(Node::group(NodeId(1), vec![Arc::new(rect(2, 0.0, 0.0, 20.0, 30.0, 0.0))]));
+    let path = Node::path(NodeId(3), shapes::rectangle(Rect::new(30.0, 0.0, 50.0, 30.0)), Appearance::basic(red_to_blue(), Paint::None, 0.0));
+    let mut outlines = Node::group(NodeId(4), vec![Arc::new(path)]);
+    {
+        let mut extras = outlines.extras_mut();
+        extras.type_outlines = true;
+        extras.converted_type = true;
+    }
+    let art = Node::group(NodeId(5), vec![Arc::clone(&plain), Arc::new(outlines)]);
+
+    let marked = crate::reshape::mark_lone_letters(&art).unwrap();
+    let children = marked.children().unwrap();
+    assert!(Arc::ptr_eq(&plain, &children[0]));
+    let path = &children[1].children().unwrap()[0];
+    assert!(path.extras().type_outlines);
+    assert!(path.extras().converted_type);
+    assert!(crate::reshape::mark_lone_letters(&marked).is_none());
 }
 
 /// The gradient of a type path that an effect leaves nothing of keeps its last box, and moves from there.
@@ -874,8 +1233,12 @@ fn the_gradient_of_a_type_path_lies_on_a_solid_as_on_flat_art() {
 fn the_gradient_of_a_type_path_that_an_effect_removed_moves_with_the_letters() {
     let (letters, frame) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 40.0, 80.0, 44.0));
     let fill = Appearance::basic(red_to_blue(), Paint::None, 0.0).items;
-    let shape =
-        Profile { fit: Some(frame), frame: Some(shapes::rectangle(frame)), ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill) };
+    let shape = Profile {
+        fit: Some(frame),
+        frame: Some(shapes::rectangle(frame)),
+        is_type: true,
+        ..Profile::new(shapes::rectangle(letters), FillRule::NonZero, fill)
+    };
     let effects = [("path.offsetPath", json!({"offset": -5.0})), ("distort.transform", json!({"moveH": 50.0}))];
     let effects = effects.map(|(id, params)| crate::new_effect(id, &params).unwrap());
     let mut made = vec![shape];

@@ -6152,11 +6152,11 @@ impl Step<'_> {
         // ([`crate::Carry`]): under Free Distort and Warp (`boxes`) each path's move and scale from
         // its bounds before the effect to its bounds after it. Under those and the other effects,
         // the placed gradients of type's outlines in `art` (`outline_text`) move and scale with
-        // the outlines' bounds.
+        // the outlines' bounds. A Transform effect moves them itself, on each of its copies.
         let follows = crate::Carry::follows(&e.id, params, bounds, seed);
         let boxes = follows && crate::Carry::by_bounds(&e.id);
         let mut outlines = vec![];
-        if !follows || boxes {
+        if e.id != "distort.transform" && (!follows || boxes) {
             type_outline_bounds(art, &mut outlines);
         }
         let mut leaves = vec![];
@@ -6246,6 +6246,9 @@ impl Step<'_> {
         // several pieces, are copied whole, each copy with the mask moved with it, and their pieces
         // and masks take nothing more below.
         let objects = transform.is_some_and(|(_, copies, _, _)| copies > 0);
+        if objects && let Some(marked) = mark_lone_letters(art) {
+            *art = marked;
+        }
         if let Some((m, copies, options, _)) = transform
             && objects
         {
@@ -7089,7 +7092,8 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). For any other reason, fewer
 /// copies than asked of art that has bounds fail an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
-/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
+/// Shaper group ([`crate::group::drop_shaper_sources`]). The original and the copies of type's outlines
+/// with a gradient are type's outlines too ([`each_letters`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> Budget {
     copy_art_counting(art, m, copies, scaling, budget, (room, 0))
 }
@@ -7109,6 +7113,12 @@ fn copy_art_counting(
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut original = Node::group(art.id, members);
+    // The gradients of each copy of type then follow that copy alone ([`each_letters`]).
+    if is_type_outlines(art) && holds_gradient(&original) {
+        let mut extras = original.extras_mut();
+        extras.type_outlines = true;
+        extras.converted_type = art.extras().converted_type;
+    }
     if let Some(bounds) = art.clip_paint_bounds() {
         original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
     }
@@ -8452,12 +8462,97 @@ fn lift_later_raster(p: &mut Node, after: usize) {
     }
 }
 
-/// The bounds of each group of type's outlines under `n` ([`outline_text`]), `n` included, in
-/// order: those of its letters when it has some ([`letter_bounds`]). A group inside one of them is
+/// Is `n` a group of type's outlines ([`outline_text`])? A path with the mark is one of the copies in
+/// such a group ([`mark_lone_letters`]).
+fn is_type_outlines(n: &Node) -> bool {
+    n.extras().type_outlines && matches!(n.kind, NodeKind::Group { .. })
+}
+
+/// Does a fill or stroke of `n`, or of an object under it outside the inline graphics, hold a gradient?
+fn holds_gradient(n: &Node) -> bool {
+    let ap = &n.appearance;
+    ap.has_positioned_gradient()
+        || ap.has_unplaced_gradient()
+        || n.children().into_iter().flatten().any(|c| !is_inline_graphic(c) && holds_gradient(c))
+}
+
+/// `n` with the letters of each group of type's outlines that holds them in one path marked as type's
+/// outlines too, when a gradient paints them: each copy that a Transform effect makes of the path then
+/// has the mark, and its gradient follows that copy alone ([`each_letters`]). [`copy_art`] marks the
+/// copies of letters in several paths. `None` when nothing takes a mark; art without one stays shared.
+pub(crate) fn mark_lone_letters(n: &Node) -> Option<Node> {
+    /// The marked copy of `n`, which is `inside` a group of type's outlines, outside its inline graphics.
+    fn marked(n: &Node, inside: bool) -> Option<Node> {
+        let of_type = !inside && is_type_outlines(n);
+        let children = n.children().filter(|_| inside || matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))?;
+        let mut copy: Option<Node> = None;
+        for (i, c) in children.iter().enumerate() {
+            let new = if of_type && is_lone_letter(children, c) {
+                let mut letters = Node::clone(c);
+                let mut extras = letters.extras_mut();
+                extras.type_outlines = true;
+                extras.converted_type = n.extras().converted_type;
+                drop(extras);
+                Some(letters)
+            } else {
+                marked(c, (inside || of_type) && !c.extras().inline_art)
+            };
+            if let Some(new) = new
+                && let Some(children) = copy.get_or_insert_with(|| n.clone()).children_mut()
+            {
+                children[i] = Arc::new(new);
+            }
+        }
+        copy
+    }
+    /// Is `c` the one path among the letters of type's outlines `members`, painted with a gradient and
+    /// without a mark?
+    fn is_lone_letter(members: &[Arc<Node>], c: &Node) -> bool {
+        matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+            && !c.extras().type_outlines
+            && members.iter().filter(|m| !is_inline_graphic(m)).take(2).count() == 1
+            && holds_gradient(c)
+    }
+    marked(n, false)
+}
+
+/// Does `n` hold type copies? It must have at least one gradient-bearing child, and each
+/// must be marked ([`copy_art`], [`mark_lone_letters`]) or hold type copies. Skip inline graphics.
+fn holds_type_copies(n: &Node) -> bool {
+    let mut painted = n.children().into_iter().flatten().filter(|c| !is_inline_graphic(c) && holds_gradient(c)).peekable();
+    painted.peek().is_some() && painted.all(|c| c.extras().type_outlines || holds_type_copies(c))
+}
+
+/// Run `f` on `n` if its gradients follow the whole group's bounds. If it [`holds_type_copies`],
+/// visit each child in order instead. Skip inline graphics.
+fn each_letters<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
+    if holds_type_copies(n) {
+        for c in n.children().into_iter().flatten().filter(|c| !is_inline_graphic(c)) {
+            each_letters(c, f);
+        }
+    } else {
+        f(n);
+    }
+}
+
+/// [`each_letters`] to change the art.
+fn each_letters_mut(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
+    if holds_type_copies(n) {
+        for c in n.children_mut().into_iter().flatten().filter(|c| !is_inline_graphic(c)) {
+            each_letters_mut(Arc::make_mut(c), f);
+        }
+    } else {
+        f(n);
+    }
+}
+
+/// The bounds of the letters in each group of type's outlines under `n` ([`outline_text`]), `n`
+/// included, in order, those of each copy of the type on their own ([`each_letters`]): the bounds
+/// without the inline graphics when it has some ([`letter_bounds`]). A group inside one of them is
 /// part of it, except in the art of an inline graphic.
 fn type_outline_bounds(n: &Node, out: &mut Vec<Option<Rect>>) {
-    if n.extras().type_outlines {
-        out.push(letter_bounds(n, Node::geometric_bounds).or_else(|| n.geometric_bounds()));
+    if is_type_outlines(n) {
+        each_letters(n, &mut |letters| out.push(letter_bounds(letters, Node::geometric_bounds).or_else(|| letters.geometric_bounds())));
         each_inline(n, &mut |inline| type_outline_bounds(inline, out));
     } else if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &n.kind {
         for c in children {
@@ -8466,11 +8561,11 @@ fn type_outline_bounds(n: &Node, out: &mut Vec<Option<Rect>>) {
     }
 }
 
-/// Move and scale the placed gradients of each group of type's outlines under `n` from its bounds
-/// in `before` ([`type_outline_bounds`] before its paths changed) to its bounds now. Those in the
-/// art of its inline graphics stay.
+/// Move and scale the placed gradients of each group of type's outlines under `n`, or of each copy of
+/// the type in it, from its bounds in `before` ([`type_outline_bounds`] before its paths changed) to
+/// its bounds now. Those in the art of its inline graphics stay.
 fn rebase_type_outlines(n: &mut Node, before: &mut std::vec::IntoIter<Option<Rect>>) {
-    if !n.extras().type_outlines {
+    if !is_type_outlines(n) {
         if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
             for c in children.iter_mut() {
                 rebase_type_outlines(Arc::make_mut(c), before);
@@ -8478,16 +8573,18 @@ fn rebase_type_outlines(n: &mut Node, before: &mut std::vec::IntoIter<Option<Rec
         }
         return;
     }
-    if let Some(Some(from)) = before.next()
-        && let Some(to) = letter_bounds(n, Node::geometric_bounds).or_else(|| n.geometric_bounds())
-        && from != to
-    {
-        for_each_letter(n, &mut |leaf| {
-            if leaf.appearance.has_positioned_gradient() {
-                follow_boxes(&mut leaf.appearance, from, to);
-            }
-        });
-    }
+    each_letters_mut(n, &mut |letters| {
+        if let Some(Some(from)) = before.next()
+            && let Some(to) = letter_bounds(letters, Node::geometric_bounds).or_else(|| letters.geometric_bounds())
+            && from != to
+        {
+            for_each_letter(letters, &mut |leaf| {
+                if leaf.appearance.has_positioned_gradient() {
+                    follow_boxes(&mut leaf.appearance, from, to);
+                }
+            });
+        }
+    });
     each_inline_mut(n, &mut |inline| rebase_type_outlines(inline, before));
 }
 
