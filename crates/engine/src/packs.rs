@@ -458,7 +458,12 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
 /// The pack that spell-checks a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
 /// (`sr-latn` for `sr-Latn-RS`, `nl` for `nl-NL`), the first `packs` lists. A variant after the
 /// region is tried without the region before the region alone (`ca-ES-valencia` is the
-/// `ca-valencia` pack's). `None` for English and for a tag no pack with a dictionary is for.
+/// `ca-valencia` pack's). A tag in its language's default script
+/// ([`vectorcraft_doc::setup::default_script`]) tries the same fallbacks without the script after
+/// the ones with it (`sa-deva-in`, `sa-deva`, `sa-in`, `sa`). A tag in another script keeps it
+/// (`ks-Deva-IN` tries `ks-deva-in` and `ks-deva`), and one without a script tries the default one
+/// last (`sr-cyrl` for `sr`). With no known default, the usual prefixes apply.
+/// `None` for English and for a tag no pack with a dictionary is for.
 pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
     pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| p.spelling && &p.locale == c))
 }
@@ -472,21 +477,37 @@ fn is_region(subtag: &str) -> bool {
 fn pack_candidates(tag: &str) -> Vec<String> {
     // A tag is a handful of short subtags; anything longer is junk and only its start is read.
     let tag: String = tag.trim().chars().take(64).collect::<String>().replace('_', "-").to_ascii_lowercase();
-    let parts: Vec<&str> = tag.split('-').collect();
+    let mut parts: Vec<&str> = tag.split('-').collect();
     let base = parts.first().copied().unwrap_or("");
     if base.is_empty() || base == "en" {
         return Vec::new();
     }
+    let script = parts.get(1).copied().filter(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()));
+    let default_script = vectorcraft_doc::setup::default_script(base);
+    let known_script = script.zip(default_script);
+    let min_prefix_len = if known_script.is_some() { 2 } else { 1 };
     let mut out: Vec<String> = Vec::new();
-    for n in (1..=parts.len()).rev() {
-        let prefix = parts.get(..n).unwrap_or_default();
-        // The prefix, then without its regions: the variant's pack before the region alone.
-        let stripped: Vec<&str> = prefix.iter().enumerate().filter(|(i, p)| *i == 0 || !is_region(p)).map(|(_, p)| *p).collect();
-        for c in [prefix.join("-"), stripped.join("-")] {
-            if !out.contains(&c) {
-                out.push(c);
+    let mut add_prefixes = |parts: &[&str], min_len: usize| {
+        for n in (min_len..=parts.len()).rev() {
+            let prefix = parts.get(..n).unwrap_or_default();
+            // The prefix, then without its regions: the variant's pack before the region alone.
+            let stripped: Vec<&str> = prefix.iter().enumerate().filter(|(i, p)| *i == 0 || !is_region(p)).map(|(_, p)| *p).collect();
+            for c in [prefix.join("-"), stripped.join("-")] {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
             }
         }
+    };
+    add_prefixes(&parts, min_prefix_len);
+    if known_script.is_some_and(|(script, default)| script == default) {
+        parts.remove(1);
+        add_prefixes(&parts, 1);
+    }
+    if script.is_none()
+        && let Some(default) = default_script
+    {
+        out.push(format!("{base}-{default}"));
     }
     out
 }

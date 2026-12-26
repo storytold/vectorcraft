@@ -20,6 +20,7 @@ use craft_proof::hyphen::{Patterns, ProofLang, Source, installed_run_breaks, wor
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::canonical_combining_class;
 use unicode_script::{Script, UnicodeScript};
+use vectorcraft_doc::setup::default_script;
 
 /// `lang`, the language craft-proof reads `tag` as, with the region and script that craft-proof
 /// leaves out of Turkish, Bulgarian, Russian, Polish, Italian and the other languages it has a name
@@ -81,6 +82,28 @@ fn without_region(lang: ProofLang) -> Option<ProofLang> {
         end += 1 + part.len();
     }
     None
+}
+
+/// `lang` without its script, when that is the one the language is written in by default
+/// ([`default_script`]), so that its packs without a script serve it too: `sa` for `sa-Deva`, `sa-IN`
+/// for `sa-Deva-IN` and `sr` for `sr-Cyrl`. `None` for another script (`ks-Deva`, as `ks` is Arabic
+/// letters) and a tag without one.
+fn without_default_script(lang: ProofLang) -> Option<ProofLang> {
+    let ProofLang::Pack(locale) = lang else { return None };
+    let primary = locale.primary();
+    // The script comes right after the language.
+    let rest = locale.as_str().strip_prefix(primary)?.strip_prefix('-')?.strip_prefix(default_script(primary)?)?;
+    if !rest.is_empty() && !rest.starts_with('-') {
+        return None;
+    }
+    PackLocale::new(&format!("{primary}{rest}")).map(ProofLang::Pack)
+}
+
+/// The languages whose packs are read after `lang`'s own, in order: without the region, without the
+/// script when it is the language's default, and without both.
+fn fallbacks(lang: ProofLang) -> impl Iterator<Item = ProofLang> {
+    let bare = without_default_script(lang);
+    [without_region(lang), bare, bare.and_then(without_region)].into_iter().flatten()
 }
 
 /// The pattern file of a pattern language, `None` for any other language.
@@ -150,15 +173,15 @@ fn fits(lang: ProofLang, word: &str) -> Option<&'static [Source]> {
 /// Character-index candidates for one language, before the paragraph's limits; empty when the
 /// word isn't in the language's script, or when neither an installed pack nor the language's own
 /// rules give it any. The letters on each side of an apostrophe hyphenate by themselves. Letters
-/// that the patterns of a region's pack don't cover are left to the pack of the language without a
-/// region, and then to the language's own rules. So are, in a language broken between aksharas, the
-/// words that are no exception word of a pack.
+/// that the patterns of a pack don't cover are left to the packs of the [`fallbacks`], and then to the
+/// language's own rules. So are, in a language broken between aksharas, the words that are no
+/// exception word of a pack.
 pub(super) fn points(word: &str, lang: ProofLang) -> Vec<usize> {
     let Some(own) = fits(lang, word) else { return vec![] };
     let mut out = vec![];
     let mut start = 0;
     for part in word.split(super::is_apostrophe) {
-        let of_packs = pack_points(part, lang).or_else(|| pack_points(part, without_region(lang)?));
+        let of_packs = pack_points(part, lang).or_else(|| fallbacks(lang).find_map(|next| pack_points(part, next)));
         let points = of_packs.unwrap_or_else(|| own_points(part, family(lang), own));
         out.extend(points.into_iter().map(|p| start + p));
         start += part.chars().count() + 1;

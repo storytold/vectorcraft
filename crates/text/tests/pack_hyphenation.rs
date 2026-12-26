@@ -224,6 +224,10 @@ fn a_packs_exception_words_come_before_the_akshara_rules() {
         packs.remove(language);
         assert_eq!(points(inside, language), [2, 4], "{language}: the pack removed");
     }
+    // A pattern file with exceptions and no pattern isn't read.
+    packs.install("sa", Some("\\hyphenation{किकि-किकि}\n"));
+    assert_eq!(points(listed, "sa"), [2, 4, 6], "a file without patterns");
+    packs.remove("sa");
     // Qa as one letter, which normalization writes as two.
     let qa = "\u{958}ि\u{958}ि\u{958}ि";
     assert_eq!(points(qa, "sa"), [2, 4], "no pack");
@@ -236,6 +240,38 @@ fn a_packs_exception_words_come_before_the_akshara_rules() {
     assert_eq!(points(dead, "sa"), [4], "a word the pack doesn't list");
     packs.install("sa", Some(&lists("श्रीमा-न्\u{200c}को")));
     assert_eq!(points(dead, "sa"), [6], "the pack marks the break");
+}
+
+/// A tag that names its language's default script reads the pack for that script, then the packs
+/// without a script. A tag in another script never reads those.
+#[test]
+fn a_tag_with_the_default_script_goes_on_to_the_packs_without_one() {
+    let _turn = serial();
+    let packs = Packs::new("scripts");
+    let (listed, inside) = ("किकिकिकि", "किकिकि");
+    let lists = |exceptions: &str| format!("\\hyphenation{{{exceptions}}}\nक1ख\n");
+    packs.install("sa", Some(&lists("किकि-किकि")));
+    packs.install("sa-deva", Some(&lists(inside)));
+    for tag in ["sa-Deva", "sa-Deva-IN"] {
+        assert!(points(inside, tag).is_empty(), "{tag}: an exception of the pack for the script");
+        assert_eq!(points(listed, tag), [4], "{tag}: an exception of the pack without the script");
+    }
+    packs.install("sa-in", Some(&lists("किकिकि-कि")));
+    assert_eq!(points(listed, "sa-Deva-IN"), [6], "the region's pack comes before the language's");
+    assert_eq!(points(listed, "sa-Deva"), [4], "no region");
+    // Kashmiri without a script is written in Arabic letters.
+    packs.install("ks", Some(&lists("किकि-किकि")));
+    packs.install("ks-deva", Some(&lists(inside)));
+    assert!(points(inside, "ks-Deva").is_empty(), "its own pack");
+    assert_eq!(points(listed, "ks-Deva"), [2, 4, 6], "the pack for ks is not read");
+    // Serbian breaks at a pack's patterns: letters that the first pack doesn't know go on to the next.
+    packs.install("sr-cyrl", Some("бе1оград"));
+    packs.install("sr", Some("нови1сад"));
+    for tag in ["sr-Cyrl", "sr-Cyrl-RS"] {
+        assert_eq!(points("београд", tag), [2], "{tag}: the pack for the script");
+        assert_eq!(points("новисад", tag), [4], "{tag}: the pack without the script");
+    }
+    assert!(points("новисад", "sr-Latn").is_empty(), "another script");
 }
 
 /// The paragraph's limits, the exceptions and the rule for capitals apply to a pack's points, and

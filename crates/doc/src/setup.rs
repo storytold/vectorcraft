@@ -208,11 +208,16 @@ pub const LANGUAGES: &[(&str, &str, Quotes)] = &[
     ("Urdu", "ur", Quotes::ENGLISH),
     // “…” outside, ‘…’ inside: CLDR gives these no delimiters of their own (`↑↑↑`, inherited), so
     // they take root's (https://github.com/unicode-org/cldr/blob/main/common/main/root.xml,
-    // `delimiters`): sa.xml, ne.xml, as.xml, kok.xml and sd.xml (Arabic script; sd_Deva.xml for
-    // Devanagari inherits too) in https://github.com/unicode-org/cldr/blob/main/common/main/.
+    // `delimiters`): sa.xml, ne.xml, as.xml, kok.xml, sd.xml (Arabic script; sd_Deva.xml for
+    // Devanagari inherits too), mai.xml, bho.xml, ks.xml (Arabic script) and ks_Deva.xml in
+    // https://github.com/unicode-org/cldr/blob/main/common/main/.
     ("Nepali", "ne", Quotes::ENGLISH),
     ("Konkani", "kok", Quotes::ENGLISH),
     ("Sindhi", "sd", Quotes::ENGLISH),
+    ("Maithili", "mai", Quotes::ENGLISH),
+    ("Bhojpuri", "bho", Quotes::ENGLISH),
+    ("Kashmiri: Arabic", "ks", Quotes::ENGLISH),
+    ("Kashmiri: Devanagari", "ks-Deva", Quotes::ENGLISH),
 ];
 
 /// The quotes of a [`LANGUAGES`] entry (case-insensitive).
@@ -225,6 +230,21 @@ pub fn language_quotes(language: &str) -> Option<Quotes> {
 /// as in an exported file. `None` for a language not in the list.
 pub fn language_tag(language: &str) -> Option<&'static str> {
     LANGUAGES.iter().find(|(n, t, _)| n.eq_ignore_ascii_case(language) || t.eq_ignore_ascii_case(language)).map(|(_, t, _)| *t)
+}
+
+/// The script, in lowercase, that a language is written in when its tag names none (CLDR:
+/// <https://github.com/unicode-org/cldr/blob/main/common/supplemental/likelySubtags.xml>), by the
+/// language's code in lowercase: the languages of [`LANGUAGES`] that are written in more than one.
+/// `None` for any other language.
+pub fn default_script(language: &str) -> Option<&'static str> {
+    Some(match language {
+        "hi" | "hin" | "mr" | "mar" | "ne" | "npi" | "sa" | "san" | "mai" | "bho" | "kok" | "gom" => "deva",
+        "ks" | "kas" | "sd" | "snd" | "ur" | "urd" => "arab",
+        "pa" | "pan" => "guru",
+        "sr" | "srp" => "cyrl",
+        "zh" | "zho" => "hans",
+        _ => return None,
+    })
 }
 
 /// The [`LANGUAGES`] entry named or tagged `language` (case-insensitive) as a character's

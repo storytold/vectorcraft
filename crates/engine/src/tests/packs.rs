@@ -615,6 +615,31 @@ fn a_tag_finds_its_pack_without_its_region() {
     assert_eq!(packs::pack_for_tag("nl-BE", &index).map(|p| p.locale.as_str()), Some("nl"));
 }
 
+/// A pack without a script is found for a tag that names its language's default script, not for one in
+/// another script, whose text it can't spell-check. The pack for the script comes first, then the
+/// pack for the region, then the pack for the bare language.
+#[test]
+fn a_tag_in_another_script_does_not_find_the_languages_pack() {
+    let index = [pack("ks"), pack("ks-in"), pack("sr"), pack("sa"), pack("de"), pack("de-at")];
+    let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.clone());
+    for (tag, locale) in [("ks", "ks"), ("ks-Arab-IN", "ks-in"), ("ks-Arab", "ks"), ("sr-Cyrl", "sr"), ("sa_Deva", "sa"), ("de-Latn-AT", "de")] {
+        assert_eq!(found(tag).as_deref(), Some(locale), "{tag}");
+    }
+    for tag in ["ks-Deva", "ks-Deva-IN", "sr-Latn", "sa-Latn"] {
+        assert_eq!(found(tag), None, "{tag}");
+    }
+    let index = [pack("ks"), pack("ks-deva")];
+    assert_eq!(packs::pack_for_tag("ks-Deva-IN", &index).map(|p| p.locale.as_str()), Some("ks-deva"));
+
+    let index = [pack("sa"), pack("sa-in"), pack("sa-deva")];
+    assert_eq!(packs::pack_for_tag("sa-Deva-IN", &index[..2]).map(|p| p.locale.as_str()), Some("sa-in"));
+    assert_eq!(packs::pack_for_tag("sa-Deva-IN", &index).map(|p| p.locale.as_str()), Some("sa-deva"));
+
+    // A tag without a script finds the pack that names the default one.
+    let index = [pack("sr-latn"), pack("sr-cyrl")];
+    assert_eq!(packs::pack_for_tag("sr-RS", &index).map(|p| p.locale.as_str()), Some("sr-cyrl"));
+}
+
 /// Downloading is turned on in the shared store only by the app for the person's click
 /// (`packs::enable_downloads`); a backend that can't (a stand-in) refuses.
 #[test]

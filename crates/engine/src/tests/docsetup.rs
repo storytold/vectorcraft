@@ -198,6 +198,33 @@ fn the_further_indian_languages_are_document_and_text_languages() {
     }
 }
 
+/// Maithili, Bhojpuri and Kashmiri in either script are document languages, and a text set to one by
+/// name or tag breaks its Devanagari words between syllables. Kashmiri in Arabic letters does not.
+#[test]
+fn maithili_bhojpuri_and_kashmiri_can_be_set_and_hyphenate() {
+    let mut s = session();
+    let open = vectorcraft_doc::HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    for (name, tag, word, points) in [
+        ("Maithili", "mai", "मैथिली", vec![2, 4]),
+        ("Bhojpuri", "bho", "भोजपुरी", vec![2, 3, 5]),
+        ("Kashmiri: Devanagari", "ks-Deva", "कॉशुर", vec![2, 4]),
+        ("Kashmiri: Arabic", "ks", "کٲشُر", vec![]),
+    ] {
+        s.execute("document.setup", &json!({"language": name})).unwrap();
+        assert_eq!((setup(&s).language.as_str(), setup(&s).quotes.double, setup(&s).quotes.single), (name, ['“', '”'], ['‘', '’']));
+        s.execute("document.setup", &json!({"language": "English: USA"})).unwrap();
+        for language in [name.to_string(), tag.to_uppercase()] {
+            let id = create_text(&mut s, word);
+            assert_eq!(text(&s, id).runs[0].style.language, None, "new type in the document's language");
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("text.setFormat", &json!({"language": language})).unwrap();
+            let set = text(&s, id).runs[0].style.language.clone();
+            assert_eq!(set.as_deref(), Some(tag), "{language}");
+            assert_eq!(vectorcraft_text::hyphen::hyphen_points_for_language(word, &open, set.as_deref()), points, "{language}: {word}");
+        }
+    }
+}
+
 #[test]
 fn typographers_quotes_setting_changes_typed_quotes() {
     let mut s = session();

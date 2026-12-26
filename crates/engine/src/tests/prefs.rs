@@ -1351,6 +1351,8 @@ fn default_language_is_the_language_of_new_type() {
     assert_eq!(s.prefs.hyphenation_language, "de", "a name is stored as its tag");
     assert_eq!(new_type(&mut s).1.as_deref(), Some("de"));
     assert_eq!(type_language(&s, before), None, "type already there stays as it is");
+    set_pref(&mut s, "hyphenationLanguage", json!("Kashmiri: Devanagari"));
+    assert_eq!(new_type(&mut s).1.as_deref(), Some("ks-Deva"), "the tag keeps its script");
 
     s.execute("document.setup", &json!({"language": "French"})).unwrap();
     assert_eq!(new_type(&mut s).1.as_deref(), Some("fr"), "the document's own language comes first");
