@@ -497,6 +497,11 @@ fn in_one_swatch(g: &vectorcraft_color::Gradient, inks: &[Vec<f32>], name: &str)
     g.stops.iter().zip(inks).all(|(s, v)| alone(s) || bare(v))
 }
 
+/// Whether a stop linked to a spot swatch named for a process plate contributes any ink.
+fn has_process_named_ink(doc: &Document, g: &vectorcraft_color::Gradient, inks: &[Vec<f32>]) -> bool {
+    g.stops.iter().zip(inks).any(|(s, v)| v.iter().any(|&t| t > 0.0) && spot_link(doc, s).and_then(process_plate).is_some())
+}
+
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
@@ -1812,7 +1817,7 @@ impl<'a> Scene<'a> {
     /// ([`vectorcraft_doc::inks::stop_inks`]); a mix of it with process inks alone is in CMYK at
     /// both levels. A stop whose color is otherwise written in RGB is separated into the
     /// process inks, with a warning, except where the colors shown are kept, with a warning for a
-    /// gradient that mixes such a color or an ink named for a process plate
+    /// gradient that mixes such a color or ink from a stop linked to a spot swatch named for a process plate
     /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
     /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
@@ -1849,7 +1854,7 @@ impl<'a> Scene<'a> {
             ([name], []) => Some(name.as_str()),
             _ => None,
         };
-        if one.is_none() && self.process_rgb_mixes && plate_named.contains(&true) {
+        if one.is_none() && self.process_rgb_mixes && has_process_named_ink(self.doc, g, &inks) {
             self.warn(SPOT_GRADIENTS_RGB);
             return None;
         }

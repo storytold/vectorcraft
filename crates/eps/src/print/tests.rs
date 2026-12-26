@@ -599,6 +599,26 @@ fn composite_jobs_show_the_colors_of_a_spot_ink_named_for_a_process_plate() {
     assert_eq!(warned, 1, "{:?}", out.warnings);
 }
 
+/// A zero-coverage stop linked to a spot swatch named Cyan adds no ink to a composite gradient.
+#[test]
+fn composite_jobs_keep_spot_ink_beside_a_zero_coverage_cyan_stop() {
+    let mut d = Document::new(200.0, 100.0);
+    name_a_spot_cyan(&mut d);
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    d.swatches.push(Swatch { name: "Gold Ink".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let ink = GradientStop { swatch: Some("Gold Ink".into()), ..GradientStop::new(0.0, gold) };
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(0.5, Color::rgb(1.0, 1.0, 1.0)) };
+    let magenta = GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let g = Gradient::new(GradientKind::Linear, vec![ink, cyan, magenta]);
+    let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let out = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/DeviceN [/Magenta (Gold Ink) cvn ]"), "{ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
 /// On a page that the output device separates, a spot ink named Cyan is the process ink in a
 /// gradient with another spot ink, which keeps its plate. Overprinting, each ink is drawn alone.
 #[test]
