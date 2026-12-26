@@ -52,6 +52,12 @@ pub(crate) fn denoise_keeping(labels: &mut [u16], w: usize, h: usize, min_area: 
 /// of the longest border ([`NEAREST_PIXELS`] limits this for a single pixel). Every region below
 /// `min_area` still goes.
 pub(crate) fn denoise_nearest(labels: &mut [u16], w: usize, h: usize, min_area: usize, keep: &[bool], source: Option<&Source>) {
+    denoise_scaled(labels, w, h, min_area, keep, source, 1);
+}
+
+/// [`denoise_nearest`] of an image that has `pixel_area` pixels for each one of the original: a region
+/// `keep` marks stays when it is at least [`RARE_ISLAND`] pixels of the original.
+pub(crate) fn denoise_scaled(labels: &mut [u16], w: usize, h: usize, min_area: usize, keep: &[bool], source: Option<&Source>, pixel_area: usize) {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
@@ -113,11 +119,12 @@ pub(crate) fn denoise_nearest(labels: &mut [u16], w: usize, h: usize, min_area: 
     // Scratch for one merge: `(other region, shared pixel edges)` and `(colour, shared pixel edges)`.
     let mut borders: Vec<(u32, usize)> = Vec::new();
     let mut by_colour: Vec<(u16, usize)> = Vec::new();
+    let least_kept = RARE_ISLAND.saturating_mul(pixel_area.max(1));
     while let Some(Reverse((area, id))) = pending.pop() {
         if size[id as usize] != area {
             continue; // absorbed region or an old heap entry for a region that grew
         }
-        if area as usize >= RARE_ISLAND && keep.get(colour[id as usize] as usize).copied().unwrap_or(false) {
+        if area as usize >= least_kept && keep.get(colour[id as usize] as usize).copied().unwrap_or(false) {
             continue;
         }
         borders.clear();
@@ -448,6 +455,7 @@ mod tests {
         // The brown speck has 11 pixel edges against the ground and 1 against the ink: 1 < 0.1 × 11.
         let out = denoised_nearest(&labels, w, h, 15);
         assert_eq!(out[11 * w + 11], 0);
+        // test-lint: allow all-unguarded the slice holds the 16 pixels of the line
         assert!(out[10 * w + 13..10 * w + 29].iter().all(|&l| l == 1), "the line stays");
     }
 

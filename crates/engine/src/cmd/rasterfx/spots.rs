@@ -8,12 +8,17 @@ use std::sync::Arc;
 use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{BlendMode, Color, Paint, cms};
-use vectorcraft_doc::inks::{spot_color, visit_node_colors};
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint, cms};
+use vectorcraft_doc::inks::{spot_color, tree_blends_on_spot_ink, visit_node_colors};
+use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::separated::MAX_PLATES;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
+
+use repainted::{Stain, copy_symbols};
+
+mod repainted;
 
 /// The spot inks some art is painted with.
 pub(super) struct Spots {
@@ -22,6 +27,12 @@ pub(super) struct Spots {
     /// The symbols and patterns the art shows, by name.
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    /// Whether the art has a mode that [`blends_inks`] refuses: its process image then differs from
+    /// what the art shows without its plates.
+    pub needs_plates: bool,
+    /// Discard White Overprint for art that overprints, in a job that prints every ink on a plate of
+    /// its own: its images show the overprints ([`Self::overprints`]).
+    overprints: Option<DiscardWhite>,
 }
 
 impl Spots {
@@ -30,14 +41,42 @@ impl Spots {
     /// every ink alike ([`keeps_inks`], [`blends_inks`]). `None` for other art and for art without
     /// spot inks.
     pub fn of(d: &Document, art: &Node) -> Option<Spots> {
+        Self::for_plates(d, art, None)
+    }
+
+    /// [`Self::of`] for a job that prints the spot inks named in `separate` on plates of their own.
+    /// Art whose spot inks are all among them keeps them whatever its blending modes: the plates of
+    /// spot inks are drawn with the modes that spot inks blend with ([`BlendMode::on_spot_ink`]), and
+    /// the process colors with the art's. The images then also show the overprints of the art
+    /// ([`Self::overprints`]).
+    pub fn for_plates(d: &Document, art: &Node, separate: Option<&BTreeSet<String>>) -> Option<Spots> {
         let look = &d.raster_effects;
         if !look.preserve_spot_colors || look.color_model != RasterColorModel::Document {
             return None;
         }
-        let mut found = Found::default();
+        let mut found = Found { any_mode: separate.is_some_and(|s| !s.is_empty()), ..Default::default() };
         found.visit(d, art, true).then_some(())?;
-        let inks: Vec<String> = found.inks.into_iter().collect();
-        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols: found.symbols, patterns: found.patterns })
+        let separate = separate.filter(|s| found.inks.is_subset(s));
+        if found.needs_plates && separate.is_none() {
+            return None;
+        }
+        let overprints = separate.filter(|_| found.overprints).map(|s| DiscardWhite::printing(d, |name| s.contains(name)));
+        let Found { inks, symbols, patterns, needs_plates, .. } = found;
+        let inks: Vec<String> = inks.into_iter().collect();
+        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols, patterns, needs_plates, overprints })
+    }
+
+    /// Whether the documents of [`Self::plate`] and [`Self::process`] are drawn as Overprint Preview
+    /// draws them. Overprinting paint then leaves the ink below it on a spot plate, where only a solid
+    /// tint of that ink replaces it, and the process colors below it when it has no process ink.
+    pub fn overprints(&self) -> bool {
+        self.overprints.is_some()
+    }
+
+    /// Whether the process image differs from what the art shows drawn at once, so that it stays
+    /// where no plate holds any ink.
+    pub fn keeps_process(&self) -> bool {
+        self.needs_plates || self.overprints()
     }
 
     /// How many images the art's raster effects make at most: each ink's, the process colors' and
@@ -66,14 +105,36 @@ impl Spots {
 
     fn recolored(&self, d: &Document, art: &Node, ink: Option<&str>) -> (Document, Node) {
         let (mut out, mut art) = (d.clone(), art.clone());
+        // Whether a color overprints depends on the paint it shows.
+        let copies = if self.overprints() { copy_symbols(d, self, &mut out, &mut art) } else { BTreeMap::new() };
         let mut white = BTreeMap::new();
-        for s in out.symbols.iter_mut().filter(|s| self.symbols.contains(&s.name)) {
-            recolor(d, Arc::make_mut(&mut s.art), ink, &mut white);
+        let mut change = |n: &mut Node, stain: Option<&Stain>| {
+            if let Some(discard_white) = &self.overprints {
+                keep_overprints(n, &|p, place| {
+                    let shown = Stain::mixed(stain.filter(|_| place == Place::Row), p);
+                    !shown.iter().all(|p| discard_white.discards(p))
+                        && match ink {
+                            Some(ink) => place == Place::Image || !shown.iter().any(|p| solid_in_ink(p, ink)),
+                            None => shown.iter().all(|p| no_process_ink(d, p, discard_white)),
+                        }
+                });
+            }
+            recolor(d, n, ink, &mut white);
+        };
+        for s in &mut out.symbols {
+            let copy = copies.get(&s.name);
+            if copy.is_some() || self.symbols.contains(&s.name) {
+                change(Arc::make_mut(&mut s.art), copy.and_then(Option::as_ref));
+            }
         }
         for n in out.patterns.iter_mut().filter(|p| self.patterns.contains(&p.name)).flat_map(|p| &mut p.art) {
-            recolor(d, Arc::make_mut(n), ink, &mut white);
+            change(Arc::make_mut(n), None);
         }
-        recolor(d, &mut art, ink, &mut white);
+        change(&mut art, None);
+        if self.overprints.is_some() {
+            // The setting has been applied to the art's own colors: white is now where an ink is absent.
+            out.setup.discard_white_overprint = false;
+        }
         out.images.extend(white);
         (out, art)
     }
@@ -85,9 +146,27 @@ struct Found {
     inks: BTreeSet<String>,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    /// Whether modes that [`blends_inks`] refuses are taken, noting in `needs_plates` that there is
+    /// one: they work only where every spot ink prints on a plate of its own.
+    any_mode: bool,
+    needs_plates: bool,
+    /// Whether a fill, stroke, character or image color overprints.
+    overprints: bool,
 }
 
 impl Found {
+    /// Can art that blends with `mode` be made ink by ink?
+    fn takes(&mut self, mode: BlendMode) -> bool {
+        let every_job = blends_inks(mode);
+        self.needs_plates |= !every_job;
+        every_job || self.any_mode
+    }
+
+    /// Can art with `effects` be made ink by ink ([`keeps_inks`])?
+    fn takes_effects(&mut self, effects: &[Effect]) -> bool {
+        effects.iter().all(|e| keeps_inks(e, &mut |mode| self.takes(mode)))
+    }
+
     /// Note the spot inks, symbols and patterns of `n` and what it shows. `false` when its raster
     /// effects can't be made ink by ink. The members of `n` follow it unless it is not the `top`.
     fn visit(&mut self, d: &Document, n: &Node, top: bool) -> bool {
@@ -98,27 +177,29 @@ impl Found {
                     self.inks.insert(name.clone());
                 }
             });
+            self.overprints |= n.has_overprint();
         }
         if !n.visible || n.is_guide() {
             return true;
         }
         let e = n.extras();
-        let own = blends_inks(n.blend)
+        let own = self.takes(n.blend)
             && e.color_mask.is_none()
             && e.mask.as_ref().is_none_or(|m| plain(&m.art))
-            && n.appearance.effects.iter().all(keeps_inks)
+            && self.takes_effects(&n.appearance.effects)
             && n.appearance.items.iter().all(|i| self.item(d, i));
         let shown = own
             && match &n.kind {
                 NodeKind::PlacedDocument(_) => false,
                 NodeKind::Text(t) => {
+                    self.overprints |= t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke);
                     n.type_path_shape().is_none_or(|frame| self.visit(d, &frame, false))
                         && t.runs.iter().all(|r| self.paint(d, &r.style.fill) && self.paint(d, &r.style.stroke))
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
                     e.symbol_overrides
                         .iter()
-                        .all(|o| o.blend.is_none_or(blends_inks) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
+                        .all(|o| o.blend.is_none_or(|mode| self.takes(mode)) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
                         && (!self.symbols.insert(symbol.clone())
                             || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &root_shown(&s.art), true)))
                 }
@@ -136,7 +217,7 @@ impl Found {
             AppearanceItem::Stroke(l) => (l.blend, l.brush.is_some()),
         };
         // A brush's art has colors of its own.
-        !brushed && blends_inks(blend) && item.effects().iter().all(keeps_inks) && self.paint(d, item.paint())
+        !brushed && self.takes(blend) && self.takes_effects(item.effects()) && self.paint(d, item.paint())
     }
 
     fn paint(&mut self, d: &Document, p: &Paint) -> bool {
@@ -160,7 +241,8 @@ fn plain(n: &Node) -> bool {
 
 /// Does blending mode `mode` work with the white that replaces colors absent from a plate?
 /// Normal knocks out the ink below; Multiply, Darken and Color Burn leave it there. Other modes
-/// either change that ink or combine channels, so their art falls back to process colors.
+/// either change that ink or combine channels, so their art falls back to process colors, except
+/// where its spot inks print on plates of their own ([`Spots::for_plates`]).
 fn blends_inks(mode: BlendMode) -> bool {
     matches!(mode, BlendMode::Normal | BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn)
 }
@@ -168,7 +250,8 @@ fn blends_inks(mode: BlendMode) -> bool {
 /// Does effect `e` treat every ink alike? Those that move geometry, shadows, glows, Feather,
 /// nonlinear Gaussian Blur, Radial Blur, and Rasterize in the document's color model do. Linear
 /// Gaussian Blur, the other raster effects, 3D and color adjustments work on the mixed colors.
-fn keeps_inks(e: &Effect) -> bool {
+/// `takes` says whether the mode of a shadow or glow is one the images can be made with.
+fn keeps_inks(e: &Effect, takes: &mut dyn FnMut(BlendMode) -> bool) -> bool {
     if !e.visible || effects::is_geometry(&e.id) {
         return !e.visible || vectorcraft_plugins::effect::plugin_id(&e.id).is_none();
     }
@@ -178,8 +261,68 @@ fn keeps_inks(e: &Effect) -> bool {
             RasterFx::GaussianBlur { linear, .. } => !linear,
             RasterFx::Rasterize(r) => r.color_model == RasterColorModel::Document,
             RasterFx::Pixel(_) => false,
-            shadow_or_glow => shadow_or_glow.mode().is_none_or(blends_inks),
+            shadow_or_glow => shadow_or_glow.mode().is_none_or(&mut *takes),
         })
+}
+
+/// Whether paint `p` is a solid tint of spot ink `ink` above 0%, which covers all it paints.
+fn solid_in_ink(p: &Paint, ink: &str) -> bool {
+    matches!(p, Paint::Solid { swatch: Some(name), tint, .. } if (name == ink || name == REGISTRATION) && *tint > 0.0)
+}
+
+/// Whether paint `p` puts down no process ink: a solid color or a gradient in spot inks of `d`, or
+/// paper white.
+fn no_process_ink(d: &Document, p: &Paint, discard_white: &DiscardWhite) -> bool {
+    match p {
+        Paint::Solid { swatch, .. } => swatch.as_deref().is_some_and(|name| spot_color(d, name).is_some()) || discard_white.paper_white(p),
+        Paint::Gradient(g) if g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => g.gradient.stops.iter().all(|s| {
+            let solid = Paint::Solid { color: s.color, swatch: s.swatch.clone(), tint: s.tint };
+            s.plates.is_none_or(|p| p.iter().all(|v| *v <= 0.0)) && no_process_ink(d, &solid, discard_white)
+        }),
+        _ => false,
+    }
+}
+
+/// Where [`keep_overprints`] finds a paint.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// A fill, stroke or character, which a symbol instance's stain changes.
+    Row,
+    /// A fill or stroke of an area type frame or a type path.
+    Frame,
+    /// The color of an image.
+    Image,
+}
+
+/// Stop the fills, strokes, characters and image colors of `n` and its members overprinting where
+/// `keeps` refuses their paint. Those in opacity masks all stop, as a mask draws without overprints.
+fn keep_overprints(n: &mut Node, keeps: &dyn Fn(&Paint, Place) -> bool) {
+    let frame = match &mut n.kind {
+        NodeKind::Text(t) => {
+            for r in &mut t.runs {
+                r.style.overprint_fill &= keeps(&r.style.fill, Place::Row);
+                r.style.overprint_stroke &= keeps(&r.style.stroke, Place::Row);
+            }
+            t.type_path_paint.as_deref_mut()
+        }
+        _ => None,
+    };
+    let rows = n.appearance.items.iter_mut().map(|item| (item, Place::Row));
+    for (item, place) in rows.chain(frame.into_iter().flat_map(|a| &mut a.items).map(|item| (item, Place::Frame))) {
+        let kept = keeps(item.paint(), place);
+        *item.overprint_mut() &= kept;
+    }
+    if n.colorize_overprints() && !n.extras().colorize.as_deref().is_some_and(|p| keeps(p, Place::Image)) {
+        n.extras_mut().colorize_overprint = false;
+    }
+    if n.extras().mask.is_some()
+        && let Some(mask) = &mut n.extras_mut().mask
+    {
+        keep_overprints(Arc::make_mut(&mut mask.art), &|_, _| false);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        keep_overprints(Arc::make_mut(c), keeps);
+    }
 }
 
 /// Recolor `n` and its members as the plate of spot ink `ink`, or in process colors
@@ -204,6 +347,8 @@ fn recolor(d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<S
     });
     if ink.is_some() {
         uncolor(d, n, white);
+        // Changes no mode that `blends_inks` takes.
+        tree_blends_on_spot_ink(n);
     }
 }
 
@@ -271,12 +416,14 @@ pub(super) fn coverage(plate: &[u8]) -> Vec<u8> {
 /// [`coverage`]) multiplied over them. Art in one solid ink only needs that ink's image. Where the
 /// art is see-through, the images are opaque and an opacity mask holds the art's alpha: multiplied
 /// over the process colors alone, an ink leaves what is below the art as it is. `place` makes the
-/// image node of the pixels it is given. `None` when no plate holds any ink or an image can't be
-/// made.
+/// image node of the pixels it is given. Where no plate holds any ink, the process colors alone when
+/// `keeps_process`, for art that looks different when drawn at once ([`Spots::keeps_process`]), else
+/// `None`. `None` too when an image can't be made.
 pub(super) fn group(
     d: &mut Document,
     (pixels, width): (&[u8], u32),
     mut plates: Vec<(String, Vec<u8>)>,
+    keeps_process: bool,
     place: &dyn Fn(&mut Document, ImageBlob) -> Node,
 ) -> Option<Node> {
     plates.retain(|(_, cover)| cover.iter().any(|c| *c > 0));
@@ -287,7 +434,7 @@ pub(super) fn group(
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok().map(ImageBlob::png)
     };
     let alone = match &plates[..] {
-        [] => return None,
+        [] if !keeps_process => return None,
         // Nothing but that ink, solid wherever the art is: no process ink, and no paper white to
         // knock out what is below.
         [(_, cover)] => px.iter().zip(cover).all(|(p, c)| {

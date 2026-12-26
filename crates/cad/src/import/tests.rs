@@ -1211,6 +1211,47 @@ fn text_and_multiline_text() {
     assert!((leading - 3.5 * 5.0 / 3.0).abs() < 1e-9, "{leading}");
 }
 
+#[test]
+fn multiline_text_wider_than_its_column_is_reported() {
+    // Two words 3.5 high are over 10 wide: in a column as wide (41), in one of two columns (75, 48),
+    // and in a block.
+    let columns: &[(i32, &str)] = &[(75, "1"), (76, "2"), (48, "10"), (49, "5")];
+    let none: &[(i32, &str)] = &[];
+    for (width, columns, over) in [("10", none, true), ("500", none, false), ("0", none, false), ("500", columns, true)] {
+        let mut e = vec![(0, "MTEXT"), (10, "100"), (20, "100"), (40, "3.5"), (41, width), (1, "First words")];
+        e.extend(columns);
+        let insert = [(0, "INSERT"), (2, "Note"), (10, "0"), (20, "0")];
+        let mut block = vec![(0, "BLOCK"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+        block.extend(&e);
+        block.push((0, "ENDBLK"));
+        for r in [open(&entities(&e), &points()), open(&drawing(&[], &[], &block, &insert), &points())] {
+            assert_eq!(r.warnings.iter().any(|w| w.contains("its own line breaks")), over, "{width}, {columns:?}: {:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
+    // At 5 pt (3.5 / 0.7), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
+    // back by half, the stop would be at 18 units and leave room for the b.
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (41, "30"), (1, "a^Ib")];
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+}
+
+#[test]
+fn multiline_text_past_the_measuring_limit_is_reported() {
+    // Texts of 1,000 bytes that fit their column: the fifth goes past the 4 KB that tests allow.
+    let words = "word ".repeat(200);
+    let one = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "1"), (41, "100000"), (1, words.as_str())];
+    for (texts, over) in [(4, false), (5, true)] {
+        let r = open(&entities(&one.repeat(texts)), &points());
+        assert_eq!(leaves(&r.document).len(), texts);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("only 1 MB in all")), over, "{:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+    }
+}
+
 /// Where the first line's baseline starts and ends, in document coordinates.
 fn baseline_ends(t: &TextObject) -> (Point, Point) {
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -1585,6 +1626,37 @@ fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
     let symbol_of = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { panic!() };
     assert_eq!(symbol_of(ten), symbol_of(ten_again));
     assert_ne!(symbol_of(one), symbol_of(ten));
+}
+
+/// A polyline's width and a linetype's dashes, scaled by `$LTSCALE`, come in within the range a
+/// document takes.
+#[test]
+fn polyline_widths_and_dashes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    for (ltscale, width, dash, want) in [("2", "3", [20.0, 10.0], 3.0), ("1000000", "9000000", [max, max], max)] {
+        let e = [
+            (0, "LINE"),
+            (6, "DASHED"),
+            (10, "0"),
+            (20, "0"),
+            (11, "100"),
+            (21, "0"),
+            (0, "LWPOLYLINE"),
+            (90, "2"),
+            (70, "0"),
+            (43, width),
+            (10, "0"),
+            (20, "10"),
+            (10, "100"),
+            (20, "10"),
+        ];
+        let doc = open(&drawing(&[(9, "$LTSCALE"), (40, ltscale)], &tables, &[], &e), &points()).document;
+        let art = leaves(&doc);
+        let [line, wide] = &art[..] else { panic!("{art:?}") };
+        assert_eq!(dash_and_weight(line).0, dash);
+        assert_eq!(dash_and_weight(wide), (vec![], want));
+    }
 }
 
 #[test]
@@ -3000,6 +3072,35 @@ fn drawings_the_export_writes_read_back() {
             let w = stroked.appearance.stroke().unwrap().width;
             assert!((w - 2.0).abs() < 0.2, "{version:?}: lineweight {w}");
         }
+    }
+}
+
+/// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
+/// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
+#[test]
+fn a_binary_export_reads_back_as_the_ascii_one() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    Arc::make_mut(&mut doc.layers[0]).name = Some("Größe".into());
+    let id = doc.alloc_id();
+    let rect = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 70.0));
+    let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0);
+    doc.insert(Some(layer), 0, Node::path(id, rect, look)).unwrap();
+    for version in [crate::DxfVersion::R12, crate::DxfVersion::R13, crate::DxfVersion::R2004, crate::DxfVersion::R2018] {
+        let ascii = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let binary = crate::DxfOptions { binary: true, ..ascii.clone() };
+        let (ascii, binary) = (crate::export(&doc, &ascii).unwrap(), crate::export(&doc, &binary).unwrap());
+        assert!(ascii.bytes.starts_with(b"  0"), "{version:?}: ASCII by default");
+        assert!(binary.bytes.starts_with(BINARY_SENTINEL), "{version:?}");
+        assert_eq!(craft_dxf::parse(&binary.bytes).unwrap(), craft_dxf::parse(&ascii.bytes).unwrap(), "{version:?}");
+        assert_eq!(binary.warnings, ascii.warnings, "{version:?}");
+        let (want, got) = (open(&ascii.bytes, &points()), open(&binary.bytes, &points()));
+        let art = |r: &Imported| leaves(&r.document).iter().map(bounds).collect::<Vec<_>>();
+        assert!(!art(&want).is_empty(), "{version:?}");
+        assert_eq!(art(&got), art(&want), "{version:?}");
+        let layers = |r: &Imported| r.document.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(layers(&got), layers(&want), "{version:?}");
+        assert_eq!(got.warnings, want.warnings, "{version:?}");
     }
 }
 

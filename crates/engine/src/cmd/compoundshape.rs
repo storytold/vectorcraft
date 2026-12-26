@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
 use super::edit::{roots_of, selected_roots};
-use super::pathops::{Style, pf_leaves, shape_node, style_of, with_trim_param};
+use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -168,6 +168,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
         let gid = d.alloc_id();
         let id = d.wrap(&roots, |children| {
             let children = children
@@ -233,39 +234,28 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
 /// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
 /// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode. A compound shape, a blend or an
-/// envelope that Pathfinder effects leave nothing of gives none.
+/// a warped group, also takes that object's opacity and blend mode. `None` for a hidden object, and for a
+/// compound shape that its own effects leave nothing of, which add no area; a shape in that art that the
+/// effects leave no points of gives no paint.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
-    let own_effects = n.is_compound_shape() && n.appearance.effects.iter().any(|e| effects::is_pathfinder(&e.id));
-    let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. });
-    if (own_effects || live) && effects::member_leaves(Some(d), n, Some(hook)).is_empty() {
+    if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
         return None;
     }
-    // A compound shape gives its own paint, not that of the pieces its Pathfinder effects leave.
-    let plain;
-    let n = if own_effects {
-        let mut m = n.clone();
-        m.appearance.effects.retain(|e| !effects::is_pathfinder(&e.id));
-        plain = m;
-        &plain
-    } else {
-        n
-    };
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
         let inside = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !art.is_compound_shape();
-        return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
+        return lv.iter().rfind(|l| has_points(l)).map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
+            super::pathops::members(n).iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
-        NodeKind::SymbolInstance { .. } => effects::member_leaves_in_own_paint(Some(d), n, Some(hook)).last().map(style_of),
+        NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {
             let mut lv = vec![];
             pf_leaves(d, n, &mut lv);
-            lv.last().map(style_of)
+            lv.iter().rfind(|l| has_points(l)).map(style_of)
         }
     }
 }
@@ -334,7 +324,9 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
         for id in &shapes {
             let shape = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
             let hook = |c: &Node| effects::outline_object(Some(d), c);
-            let area = effects::compound_shape_area(Some(d), &shape, Some(&hook))
+            // In a clipping path, placed documents take part as their frames, by which it clips.
+            let framed = if d.stored_in_clipping_path(*id) { shape.with_placed_frames(Some(&effects::clipping_text_outline)) } else { None };
+            let area = effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook))
                 .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
             if area.is_empty() {
                 return Err(EngineError::Other(format!("{LABEL} produced an empty result")));

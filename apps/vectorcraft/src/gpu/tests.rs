@@ -749,6 +749,7 @@ fn linux_starts_again_on_mesa_through_wgpu() {
 /// ("power preference LowPower, 0 adapters") and the app ended without a window. Such a start now
 /// starts again with eframe's OpenGL renderer, and only when that fails too does the app end,
 /// saying the window needs Metal or OpenGL.
+// test-lint: allow never-run macOS only; CI runs tests on Linux, FreeBSD and Windows
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_without_a_metal_adapter_starts_again_with_opengl() {
@@ -803,6 +804,7 @@ fn an_ended_start_frees_the_start_file_while_a_copy_of_its_handle_is_open() {
     starting.track(&dir, None, false);
     let copy = starting.start.lock().unwrap().as_ref().map(|start| start.file.try_clone().unwrap());
     assert!(copy.is_some(), "the start holds the file");
+    assert!(matches!(StartFile::open(&dir), Ok(None)), "no other start takes the file while this one runs");
     starting.ended();
     assert!(StartFile::open(&dir).unwrap().is_some(), "an ended start frees the start file");
     drop(copy);

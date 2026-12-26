@@ -320,7 +320,7 @@ fn character_spacing_in_horizontally_scaled_type_is_the_files_tc() {
     assert_eq!(t.len(), 1);
     assert!(t[0].runs.iter().all(|r| (r.style.h_scale - 80.0).abs() < 1e-6), "{:?}", t[0].runs);
     let tracking: Vec<f64> = t[0].runs.iter().map(|r| r.style.tracking).collect();
-    assert!(tracking.iter().all(|v| (v - 93.75).abs() < 0.5), "{tracking:?}");
+    assert!(!tracking.is_empty() && tracking.iter().all(|v| (v - 93.75).abs() < 0.5), "{tracking:?}");
     assert!(displacement(&bytes) < 0.02);
 }
 
@@ -508,6 +508,10 @@ fn type3_with_actual_text() {
     let t = texts(&d);
     assert_eq!(t.len(), 1, "Type 3 with ActualText should import as live text");
     assert_eq!(t[0].plain_text(), "XYZ");
+
+    // Two pieces of type on one baseline take a word each.
+    let d = open_as(&page("/Span << /ActualText (XY Z) >> BDC BT /T3U 20 Tf 20 50 Td (a) Tj 150 0 Td (b) Tj ET EMC", ""), TextAs::Text);
+    assert_eq!(plain(&d), ["XY ", "Z"]);
 
     // Empty ActualText suppresses mapped text while keeping both glyphs' artwork.
     let empty = page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");

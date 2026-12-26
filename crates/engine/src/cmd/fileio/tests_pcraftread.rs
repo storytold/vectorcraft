@@ -1,103 +1,15 @@
 //! Reading `.pcraft` documents built here from scratch (a hand-written manifest, PNG previews
-//! encoded here and layers whose surfaces are one default pixel, in a stored ZIP archive): the
-//! full-size composite is the image when the bundle has one; otherwise visible Normal raster layers
-//! are combined at the canvas's size; otherwise the preview is read, with a note when it is smaller
-//! than the canvas. Damaged and unreadable bundles are refused with a message.
+//! encoded here and layers whose surfaces are one default pixel, one with a tile over it, in a
+//! stored ZIP archive). The full-size composite is used when the bundle has one. Otherwise,
+//! visible Normal raster layers are combined at the canvas's size if possible. The preview is
+//! the fallback, with a note when it is smaller than the canvas. Damaged and unreadable bundles
+//! are refused with a message.
 
+use super::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use super::*;
-
-/// A surface of one `pixel` (hex of its bytes) everywhere, in `sample` (U8 or U16).
-fn surface(sample: &str, mode: &str, alpha: bool, pixel: &str) -> String {
-    format!(r#"{{"format":{{"mode":"{mode}","sample":"{sample}","alpha":{alpha}}},"default":"{pixel}","tiles":[]}}"#)
-}
-
-/// An 8-bit RGBA surface of one pixel everywhere.
-fn rgba8(p: [u8; 4]) -> String {
-    surface("U8", "Rgb", true, &p.iter().map(|b| format!("{b:02x}")).collect::<String>())
-}
-
-/// Effects that are on, with none in the list.
-const NO_EFFECTS: &str = r#"{"enabled":true,"items":[],"psd_raw":null}"#;
-
-/// A layer: `visible`, `blend`, `opacity`, `content`, its `mask` and `effects` (JSON), and `extra`
-/// members (each `,"key":value`).
-fn layer_with(visible: bool, blend: &str, opacity: f32, content: &str, mask: &str, effects: &str, extra: &str) -> String {
-    format!(
-        r#"{{"id":1,"name":"L","visible":{visible},"locks":{{}},"blend":"{blend}","opacity":{opacity},"fill_opacity":1.0,"clipped":false,
-            "mask":{mask},"effects":{effects},"label":"None","content":{content},"psd_blocks":[],"psd_id":null,"fill_cache":null{extra}}}"#
-    )
-}
-
-/// [`layer_with`] without a mask or effects.
-fn layer(visible: bool, blend: &str, opacity: f32, content: &str, extra: &str) -> String {
-    layer_with(visible, blend, opacity, content, "null", NO_EFFECTS, extra)
-}
-
-fn raster(surface: &str) -> String {
-    format!(r#"{{"kind":"raster","surface":{surface}}}"#)
-}
-
-/// A visible Normal raster layer of `pixel` at `opacity`.
-fn plain(pixel: [u8; 4], opacity: f32) -> String {
-    layer(true, "Normal", opacity, &raster(&rgba8(pixel)), "")
-}
-
-/// A `w` × `h` PNG of `pixel`.
-fn png(w: u32, h: u32, pixel: [u8; 4]) -> Vec<u8> {
-    let mut out = vec![];
-    image::RgbaImage::from_pixel(w, h, image::Rgba(pixel)).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-    out
-}
-
-/// What a test bundle holds besides its layers.
-struct Bundle<'a> {
-    size: (u32, u32),
-    dpi: f32,
-    depth: &'a str,
-    version: u32,
-    layers: Vec<String>,
-    /// The full-size composite's entry, when the manifest names it (`None` bytes: not in the archive).
-    full: Option<Option<Vec<u8>>>,
-    /// The preview's entry, likewise.
-    preview: Option<Option<Vec<u8>>>,
-}
-
-impl Bundle<'_> {
-    fn new(layers: Vec<String>) -> Self {
-        Bundle { size: (300, 200), dpi: 150.0, depth: "U8", version: 1, layers, full: None, preview: Some(Some(png(30, 20, [9, 9, 9, 255]))) }
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let (w, h) = self.size;
-        let named = |m: &Option<Option<Vec<u8>>>, path: &str| if m.is_some() { format!(r#""{path}""#) } else { "null".into() };
-        let mut manifest = format!(
-            r#"{{"format_version":{},"generator":"test 0.1.0",
-                "document":{{"id":1,"name":"Untitled","size":{{"width":{w},"height":{h}}},"resolution_dpi":{},"mode":"Rgb","depth":"{}",
-                  "icc_profile":null,"layers":[{}],"channels":[],"guides":{{}},"selection":null,"metadata":{{}},"global_light":{{}}}},
-                "thumbnail":null,"composite":{}"#,
-            self.version,
-            self.dpi,
-            self.depth,
-            self.layers.join(","),
-            named(&self.preview, "composite/preview.png"),
-        );
-        if self.full.is_some() {
-            manifest.push_str(r#","full_composite":"composite/full.png""#);
-        }
-        manifest.push('}');
-        let mut files: Vec<(&str, Vec<u8>)> = vec![("manifest.json", manifest.into_bytes())];
-        if let Some(Some(b)) = &self.preview {
-            files.push(("composite/preview.png", b.clone()));
-        }
-        if let Some(Some(b)) = &self.full {
-            files.push(("composite/full.png", b.clone()));
-        }
-        super::zip::store(&files).unwrap()
-    }
-}
+include!("../../tests/support/cmd/fileio/tests_pcraftread_import.rs");
 
 /// Place `file` (named `art.pcraft`) in a new document: the reply and the placed image's (natural
 /// width in points, its stored pixels).
@@ -142,6 +54,36 @@ fn the_full_size_composite_is_placed_rather_than_the_layers_or_the_preview() {
     assert!((width - 144.0).abs() < 0.5, "{width}");
 }
 
+/// A full-size image turned by its EXIF orientation is stored without a profile that is not one of
+/// RGB colors. Opening the document says so when Color Settings' RGB policy converts colors.
+#[test]
+fn a_turned_composite_with_a_damaged_profile_warns_when_the_policy_converts() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::cms;
+    let mut full = vec![];
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut full);
+    encoder.set_icc_profile(vec![7; 200]).unwrap();
+    // Orientation 3: a half turn.
+    let exif = [b"II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 3, 0, 0, 0], &[0; 4]].concat();
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder.write_image(&[0, 200, 0].repeat(300 * 200), 300, 200, image::ExtendedColorType::Rgb8).unwrap();
+    let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+    b.full = Some(Some(full));
+    let file = b.bytes();
+    for (policy, count) in [(cms::Policy::Off, 0), (cms::Policy::Convert, 1)] {
+        let settings = cms::ColorSettings { rgb_policy: policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let mut s = Session::new();
+        let p = json!({"name": "art.pcraft", "dataBase64": vectorcraft_format::base64_encode(&file)});
+        let r = cms::with_active(active, || s.execute("document.open", &p)).unwrap();
+        let says = warnings(&r);
+        assert_eq!(says.len(), count, "{policy:?}: {says:?}");
+        for warning in &says {
+            assert!(warning.contains("isn't a profile of RGB colors"), "{policy:?}: {warning}");
+        }
+    }
+}
+
 #[test]
 fn visible_normal_raster_layers_are_combined_at_the_canvas_size() {
     let file = Bundle::new(vec![
@@ -182,8 +124,50 @@ fn a_layer_mask_hides_by_its_density_unless_it_is_off() {
     assert!(w.is_empty() && red > 100 && blue > 100, "half hidden: {red} {blue}");
     let (w, [red, _, blue, _]) = blue_at(&mask(false, 0.0));
     assert!(w.is_empty() && red == 0 && blue == 255, "a mask that is off hides nothing: {red} {blue}");
+    // The pixels of a mask that is off are not read, so a color mode masks aren't read in is no error.
+    let unread = mask(false, 0.0).replace(r#""Grayscale""#, r#""Cmyk""#).replace(r#""default":"00""#, r#""default":"00000000""#);
+    let (w, [red, _, blue, _]) = blue_at(&unread);
+    assert!(w.is_empty() && red == 0 && blue == 255, "a mask that is off is not read: {red} {blue}");
     let (w, [red, ..]) = blue_at(&mask(true, 4.0));
     assert!(w.iter().any(|w| w.contains("feathered layer mask")) && red == 9, "a feathered mask leaves the preview: {w:?}");
+}
+
+/// Two layers that name the same tile file are both drawn with it.
+#[test]
+fn layers_that_share_a_tile_are_each_drawn_with_it() {
+    // A tile of 256 × 256 RGBA pixels of 128, half opaque: a zstd frame (its size, then two blocks
+    // that each repeat one byte 131,072 times) and the BLAKE3 hash of its samples.
+    let frame = b"\x28\xb5\x2f\xfd\xa0\x00\x00\x04\x00\x02\x00\x10\x80\x03\x00\x10\x80";
+    let hash = "35279805f2762d7ec270e30492b2005fae8dce0b82b00ee801a429270dfbcfd8";
+    let tiled = rgba8([0; 4]).replace(r#""tiles":[]"#, &format!(r#""tiles":[{{"tx":0,"ty":0,"hash":"{hash}"}}]"#));
+    let alpha = |layers: usize| {
+        let file = Bundle::new(vec![layer(true, "Normal", 1.0, &raster(&tiled), ""); layers]).bytes();
+        let mut files = super::zip::entries(&file).unwrap();
+        files.push((format!("tiles/{hash}.zst"), frame.to_vec()));
+        let (r, _, pixels) = place(&super::zip::store(&files).unwrap());
+        assert!(warnings(&r).is_empty(), "{r}");
+        let pixels = pixels.to_rgba8();
+        assert_eq!(pixels.get_pixel(290, 5).0, [0; 4], "right of the tile");
+        let [gray @ .., alpha] = pixels.get_pixel(5, 5).0;
+        assert_eq!(gray, [128; 3]);
+        alpha
+    };
+    let (one, two) = (alpha(1), alpha(2));
+    assert!(one == 128 && two > one, "{one}, then {two}");
+}
+
+/// A document whose layers are all hidden is a transparent canvas, also when a hidden layer's
+/// samples are of a type this version doesn't read. It has no layers to read, so nothing counts
+/// toward the file's allowance.
+#[test]
+fn a_document_without_visible_layers_is_transparent() {
+    use super::pcraftread::{image_within, limits};
+    let odd = rgba8([255; 4]).replace(r#""sample":"U8""#, r#""sample":"U24""#);
+    let file = Bundle::new(vec![layer(false, "Normal", 1.0, &raster(&odd), "")]).bytes();
+    let (r, _, pixels) = place(&file);
+    assert!(warnings(&r).is_empty() && pixels.width() == 300, "{r}");
+    assert_eq!(pixels.to_rgba8().get_pixel(150, 100).0, [0; 4]);
+    assert_eq!(image_within(&file, &limits(), 0).unwrap().width, 300);
 }
 
 #[test]
@@ -230,6 +214,75 @@ fn layers_that_cant_be_combined_leave_the_preview_with_a_note() {
     assert!(warnings(&r).is_empty() && pixels.width() == 30, "{r}");
 }
 
+/// A bundle whose list of files may not be the one craft-doc reads leaves the preview.
+#[test]
+fn a_bundle_whose_files_cant_be_measured_is_not_combined() {
+    // The archive's comment is itself an end record, of the same files in a list of no bytes.
+    let mut commented = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let n = commented.len();
+    let mut second = commented[n - 22..].to_vec();
+    second[12..16].fill(0);
+    commented[n - 2..].copy_from_slice(&22u16.to_le_bytes());
+    commented.extend_from_slice(&second);
+    let (r, _, pixels) = place(&commented);
+    let w = warnings(&r);
+    assert!(pixels.width() == 30 && w.len() == 1 && w[0].contains("sizes of the files"), "{w:?}");
+}
+
+/// A canceled read says it was canceled, wherever the image was asked for.
+#[test]
+fn a_canceled_read_stops_as_canceled() {
+    use crate::EngineError::Cancelled;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    let token = CancelToken::new();
+    token.cancel();
+    assert!(super::pcraftread::image(&file).is_ok());
+    assert!(matches!(scope(&token, None, || super::pcraftread::image(&file)), Err(Cancelled)));
+    assert!(matches!(scope(&token, None, || crate::cmd::clipboard::read_image(&file)), Err(Cancelled)));
+}
+
+/// Relink, a data set, an effect's texture and Embed stopped while they read their file change
+/// nothing: the file is neither missing nor refused.
+#[test]
+fn a_canceled_read_of_a_linked_file_changes_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let dir = vectorcraft_testkit::TempDir::new("pcraft-cancel");
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (art, doc) = (at("art.pcraft"), at("poster.vectorcraft"));
+    // Larger than the preview a document saves of a linked image.
+    let file = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]).bytes();
+    std::fs::write(&art, &file).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    let r = s.execute("file.place", &json!({"path": art, "link": true})).unwrap();
+    let id = r["ids"][0].clone();
+    s.execute("document.save", &json!({"path": doc})).unwrap();
+    // Opened without its file, the image shows that preview; Embed then reads the file.
+    std::fs::remove_file(&art).unwrap();
+    s.execute("document.open", &json!({"path": doc})).unwrap();
+    std::fs::write(&art, &file).unwrap();
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id]})).unwrap();
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Photo": art}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    for (command, params) in [
+        ("links.relink", json!({"ids": [id], "path": art})),
+        ("dataset.select", json!({"name": "A"})),
+        ("effect.apply", json!({"effect": "distort.glass", "params": {"textureImage": {"path": art}}})),
+        ("links.embed", json!({"ids": [id]})),
+    ] {
+        let undo = s.doc().unwrap().history.undo.len();
+        let r = scope(&token, None, || s.execute(command, &params));
+        assert!(matches!(r, Err(crate::EngineError::Cancelled)), "{command}: {r:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command}");
+    }
+    let r = s.execute("links.embed", &json!({"ids": [id]})).unwrap();
+    assert_eq!(r["embedded"], json!([id]), "{r}");
+}
+
 /// A linked preview keeps its size when it is read again: the resolution it was placed at is the
 /// one its stored PNG gives back, at least 1 ppi when the canvas is far larger than the preview.
 #[test]
@@ -254,6 +307,22 @@ fn a_linked_preview_keeps_its_size_when_it_is_updated() {
         // The 30 px preview places at the canvas's width, or at 1 ppi when that would take less.
         let ppi = (f64::from(dpi) * 30.0 / f64::from(size.0)).max(1.0);
         assert!((placed - 30.0 * 72.0 / ppi).abs() < 0.5, "{size:?} at {dpi} ppi: {placed}");
+    }
+}
+
+/// For the question File › Open asks, the full-size image of a document that is RGB and names no
+/// profile is missing one. There is nothing to ask about the untagged image of a document in another
+/// mode or with a profile.
+#[test]
+fn only_an_rgb_document_without_a_profile_is_missing_one() {
+    use super::imagepolicy::ImageProfile;
+    for (mode, icc, missing) in [("Rgb", "null", true), ("Rgb", r#""profile.icc""#, false), ("Cmyk", "null", false)] {
+        let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+        (b.mode, b.icc) = (mode, icc);
+        b.full = Some(Some(png(300, 200, [0, 200, 0, 255])));
+        let loaded = super::load::load_with("art.pcraft", &b.bytes(), &super::pdfimport::LoadOptions::default()).unwrap();
+        let says = loaded.image_profile.unwrap();
+        assert_eq!(matches!(says, ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb)), missing, "{mode}, {icc}");
     }
 }
 

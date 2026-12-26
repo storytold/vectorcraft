@@ -9,6 +9,7 @@ mod tests;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
@@ -108,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Missing Fonts…",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols and patterns included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
+            "{font?: family (default: the default type font, Source Sans 3; any of its names)} set every character of the document's type (the type in its opacity masks and in the art of its symbols, patterns and graph designs included, hidden or locked type and disabled masks too) whose font family is unavailable or whose retained PostScript name differs from the displayed face in `font`, in the style it has closest to the one each had, as one undo step; an unavailable replacement font is an error that includes any font folder problems → {runs (style runs changed), font}",
             has_doc,
             replace_fonts
         ),
@@ -873,14 +874,10 @@ fn break_cuts(text: &str, a: usize, b: usize, brk: char) -> Vec<(usize, bool)> {
 }
 
 /// Remove the breaks `brk` at the bytes of `cuts` from `t`, each one that `cuts` marks becoming a
-/// space → how many went.
-fn apply_cuts(t: &mut TextObject, cuts: &[(usize, bool)], brk: char) -> usize {
+/// space → how many went. `styles`: the document's type styles.
+fn apply_cuts(t: &mut TextObject, cuts: &[(usize, bool)], brk: char, styles: &TypeStyles) -> usize {
     for &(at, space) in cuts.iter().rev() {
-        let insert = if space { " " } else { "" };
-        let end = at + brk.len_utf8();
-        t.splice_paras(at, end, insert);
-        edit::replace_range(&mut t.runs, at, end, insert);
-        t.ruby_after_replace(at, end, insert.len());
+        edit::replace_plain(t, at, at + brk.len_utf8(), if space { " " } else { "" }, styles);
     }
     cuts.len()
 }
@@ -968,9 +965,10 @@ fn remove_breaks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (removed, ids) = s.edit(label, |d, _| {
         let (mut removed, mut ids) = (0, vec![]);
+        let styles = TypeStyles::of(d);
         for (id, cuts) in targets {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
-            let n = apply_cuts(t, &cuts, brk);
+            let n = apply_cuts(t, &cuts, brk, &styles);
             if n > 0 {
                 refresh_bounds(t);
                 removed += n;
@@ -1108,8 +1106,8 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
             }
         });
     }
-    // The type in opacity masks and in the art of symbols and patterns too, hidden or locked type
-    // included, which exports name when its font is missing.
+    // The type in opacity masks and in the art of symbols, patterns and graph designs too, hidden or
+    // locked type included, which exports name when its font is missing.
     if ids.is_empty() && !art_texts_of(d).into_iter().any(|(_, t, _)| lacks(t)) {
         return Err(EngineError::Other("No fonts are missing".into()));
     }

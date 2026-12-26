@@ -117,6 +117,7 @@ fn ui_color_wheel_sets_and_reads_the_settings() {
 
 /// `ui.colorWheel` answers every junk parameter, with and without a document, without a panic.
 #[test]
+// test-lint: allow no-assertion junk parameters may run or fail, and only a panic is a fault
 fn ui_color_wheel_answers_junk_params_without_a_panic() {
     let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorWheel").expect("registered").3;
     let mut app = app(json!("#3366cc"));
