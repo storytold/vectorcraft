@@ -164,18 +164,6 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     holding(s, [id], |s| f(s, &q))
 }
 
-/// `p` with 0 for a `dx` or `dy` left out, for a command that reads them so: a turn makes it part of
-/// the other one.
-pub(crate) fn with_whole_offset(p: &Value) -> Value {
-    let mut q = p.clone();
-    if let Some(o) = q.as_object_mut() {
-        for key in ["dx", "dy"] {
-            o.entry(key).or_insert(json!(0.0));
-        }
-    }
-    q
-}
-
 /// Run `f`, the command `cmd`, with the params `p`, with the turned blend keys that hold the object
 /// `id` keeping their placement ([`holding`]): for an edit that takes no coordinates.
 pub(crate) fn keeping_turn(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Session, &Value) -> Result<Value>) -> Result<Value> {

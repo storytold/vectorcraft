@@ -25,6 +25,35 @@ fn a_text_item_closed_without_a_change_is_not_written() {
     assert_eq!(kept(&s), before);
 }
 
+/// A moved text item that the other library has already joins the one there. A document open for that
+/// one stays the only one that saves to it.
+#[test]
+fn a_text_item_moved_onto_one_open_elsewhere_leaves_its_document_without_a_file() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let items = json!([{"kind": "text", "item": "Sale now"}]);
+    run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+    let open = |s: &mut Session, library: &str| -> (u64, NodeId) {
+        run(s, "library.editText", json!({"library": library, "item": "Sale now"}));
+        (s.doc().unwrap().uid, type_object(s))
+    };
+    let (there, id) = open(&mut s, &to);
+    let (moved, _) = open(&mut s, &from);
+    let r = run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    assert_eq!(r["items"][0]["existing"], true);
+    let doc = |s: &Session, uid: u64| s.docs.iter().position(|d| d.uid == uid).unwrap();
+    let st = &s.docs[doc(&s, moved)];
+    assert!(st.is_dirty(), "no item is saved from it");
+    assert!(s.libraries.edited_in(st).is_none(), "it saves to no item");
+    let at = doc(&s, there);
+    s.set_active(at);
+    assert!(!s.doc().unwrap().is_dirty());
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now")));
+}
+
 /// A library file that can't be written keeps the old item, and the document stays open with its
 /// change. Once it can be written, Save puts the text there.
 #[cfg(not(target_arch = "wasm32"))]

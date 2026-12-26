@@ -3036,10 +3036,7 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
             let corners = if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
             drawn_instance_art_reach(symbols, n, place) * symbols.placed_stretch(symbol, *xf) * corners
         }
-        NodeKind::Repeat(r) => {
-            let reach: Vec<f64> = r.repeated().iter().map(|c| drawn_type_reach_in(symbols, c, place)).collect();
-            r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
-        }
+        NodeKind::Repeat(r) => r.reach_of_copies(symbols, |c| drawn_type_reach_in(symbols, c, place)) * std::f64::consts::SQRT_2,
         NodeKind::Blend { children, spec } => {
             let mut stroked = false;
             n.walk_art(&mut |c| stroked |= matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke())));

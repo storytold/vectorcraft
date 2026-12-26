@@ -440,12 +440,12 @@ pub(crate) mod stored {
         }
     }
 
-    /// What [`pin_zoom_primary`] did.
+    /// What [`pin_zoom_primary`] or [`pin_shared_points`] did.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum ZoomPin {
-        /// Zoom In already had an entry, or no other command took the shifted chord.
+    pub(crate) enum DefaultPin {
+        /// The command already had an entry, or no other command took its newer default.
         Nothing,
-        /// Zoom In's Cmd+= entry was added.
+        /// The command's entry without that default was added.
         Added,
         /// The set is full: the entry could not be added.
         Full,
@@ -457,30 +457,65 @@ pub(crate) mod stored {
     }
 
     /// A set saved before Zoom In gained Cmd+Shift+= may give that chord to Fit All and leave Zoom In on its
-    /// defaults. Pin Zoom In to Cmd+= so the saved assignment keeps the shifted chord. `p` compares chords as the
-    /// platform matches them: outside macOS Control is Command, and macOS keeps the two apart. Superscript's own
-    /// default is not a reassignment: it shares the chord by design. `is_app` says whether a command competes on the
-    /// document canvas (an app-scope command, a dynamic menu row) rather than in a panel, context or dialog.
-    pub(crate) fn pin_zoom_primary(overrides: &mut Overrides, p: Platform, is_app: &dyn Fn(&str) -> bool) -> ZoomPin {
-        if overrides.iter().any(|(key, _)| same_command(key, "view.zoomIn")) {
-            return ZoomPin::Nothing;
+    /// defaults. Pin Zoom In to Cmd+= so the saved assignment keeps the shifted chord. Superscript's own default is
+    /// not a reassignment: it shares the chord by design. `p` and `is_app` are those of [`pin_default`].
+    pub(crate) fn pin_zoom_primary(overrides: &mut Overrides, p: Platform, is_app: &dyn Fn(&str) -> bool) -> DefaultPin {
+        pin_default(overrides, "view.zoomIn", "Cmd+Shift+=", vec![vc_to_crate("Cmd+=")], Some("type.superscript"), p, is_app)
+    }
+
+    /// A set saved before the Shared Points tool had Shift+A may give that key to another command. Leave the tool
+    /// without a shortcut there, so the saved assignment keeps the key. `p` and `is_app` are those of [`pin_default`].
+    pub(crate) fn pin_shared_points(overrides: &mut Overrides, p: Platform, is_app: &dyn Fn(&str) -> bool) -> DefaultPin {
+        pin_default(overrides, &format!("tool:{}", vectorcraft_tools::shared::ID), "Shift+A", vec![], None, p, is_app)
+    }
+
+    /// After an edit of a set: where `edited` gives Zoom In's or the Shared Points tool's newer default to another
+    /// command too, writes that command's defaults as an entry of its own, so [`pin_zoom_primary`] and
+    /// [`pin_shared_points`] leave both commands with the shortcut. Where the set `before` the edit was still to be
+    /// pinned (it was full), pins it instead. Returns whether it added an entry. `p` and `is_app` are those of
+    /// [`pin_default`].
+    pub(crate) fn keep_shared_defaults(before: &Overrides, edited: &mut Overrides, p: Platform, is_app: &dyn Fn(&str) -> bool) -> bool {
+        let tool = format!("tool:{}", vectorcraft_tools::shared::ID);
+        let mut keep = |command: &str, pin: &dyn Fn(&mut Overrides) -> DefaultPin| {
+            let unpinned = pin(&mut before.clone()) != DefaultPin::Nothing;
+            let added = pin(edited) == DefaultPin::Added;
+            if added && !unpinned {
+                edited.insert(command, super::defaults_of(command, p).iter().map(ToString::to_string).collect());
+            }
+            added
+        };
+        let zoom = keep("view.zoomIn", &|o| pin_zoom_primary(o, p, is_app));
+        keep(&tool, &|o| pin_shared_points(o, p, is_app)) || zoom
+    }
+
+    /// Gives `command` the entry `kept` when it has none and the set gives its default `chord` to another command than
+    /// `sharer`. `p` compares chords as the platform matches them: outside macOS Control is Command, and macOS keeps
+    /// the two apart. `is_app` says whether a command competes on the document canvas (an app-scope command, a dynamic
+    /// menu row) rather than in a panel, context or dialog.
+    fn pin_default(
+        overrides: &mut Overrides,
+        command: &str,
+        chord: &str,
+        kept: Vec<String>,
+        sharer: Option<&str>,
+        p: Platform,
+        is_app: &dyn Fn(&str) -> bool,
+    ) -> DefaultPin {
+        if overrides.iter().any(|(key, _)| same_command(key, command)) {
+            return DefaultPin::Nothing;
         }
-        let Some(shifted) = vc_binding("Cmd+Shift+=").map(|b| b.trigger.effective(p)) else { return ZoomPin::Nothing };
+        let Some(taken) = vc_binding(chord).map(|b| b.trigger.effective(p)) else { return DefaultPin::Nothing };
         let assigned = overrides.iter().any(|(other, texts)| {
-            !same_command(other, "view.zoomIn")
-                && !same_command(other, "type.superscript")
-                && texts.iter().any(|text| {
-                    Binding::parse(text).is_ok_and(|b| {
-                        let chord = b.trigger.effective(p);
-                        b.scope.as_ref().is_none_or(Scope::is_app) && chord == shifted
-                    })
-                })
+            !sharer.is_some_and(|sharer| same_command(other, sharer))
+                && texts
+                    .iter()
+                    .any(|text| Binding::parse(text).is_ok_and(|b| b.scope.as_ref().is_none_or(Scope::is_app) && b.trigger.effective(p) == taken))
                 && is_app(other)
         });
         if !assigned {
-            return ZoomPin::Nothing;
+            return DefaultPin::Nothing;
         }
-        if overrides.insert("view.zoomIn", vec![vc_to_crate("Cmd+=")]) { ZoomPin::Added } else { ZoomPin::Full }
+        if overrides.insert(command, kept) { DefaultPin::Added } else { DefaultPin::Full }
     }
 
     /// Reads VectorCraft chord text. `~` is the backtick key; `+` and `=` are one key: Plus alone,
@@ -765,9 +800,48 @@ mod tests {
     #[test]
     fn an_equivalent_zoom_in_key_keeps_its_saved_binding() {
         let mut ov = stored::from_value(json!({"view.zoomIn {}": "F8", "view.fitAll": "Cmd+Shift+="}));
-        assert_eq!(stored::pin_zoom_primary(&mut ov, Platform::Windows, &app_scope), stored::ZoomPin::Nothing);
+        assert_eq!(stored::pin_zoom_primary(&mut ov, Platform::Windows, &app_scope), stored::DefaultPin::Nothing);
         assert_eq!(texts(&ov, "view.zoomIn {}"), Some(vec!["F8"]));
         assert!(ov.get("view.zoomIn").is_none(), "no canonical entry is added");
+    }
+
+    /// A set that gives Shift+A to another command leaves the Shared Points tool without a shortcut. A hold of Shift+A,
+    /// a key in a dialog and an entry of the tool's own leave the set as it is.
+    #[test]
+    fn a_set_that_gives_shift_a_away_leaves_shared_points_without_a_shortcut() {
+        let mut taken = stored::from_value(json!({"tool:pen": "Shift+A"}));
+        assert_eq!(stored::pin_shared_points(&mut taken, Platform::Windows, &|_| false), stored::DefaultPin::Nothing, "a dialog's key");
+        for p in [Platform::Windows, Platform::Linux, Platform::Mac] {
+            let mut ov = taken.clone();
+            assert_eq!(stored::pin_shared_points(&mut ov, p, &app_scope), stored::DefaultPin::Added, "{p:?}");
+            assert_eq!(texts(&ov, "tool:sharedPoints"), Some(vec![]), "{p:?}");
+            assert_eq!(texts(&ov, "tool:pen"), Some(vec!["Shift+A"]), "{p:?}: the saved assignment stays");
+            assert_eq!(stored::pin_shared_points(&mut ov, p, &app_scope), stored::DefaultPin::Nothing, "{p:?}: only once");
+        }
+        for kept in [json!({"tool:pen": "Shift+A", "tool:sharedPoints": "Shift+9"}), json!({"tool:pen": "Hold Shift+A"}), json!({"tool:pen": "A"})] {
+            let mut ov = stored::from_value(kept.clone());
+            let before = ov.clone();
+            assert_eq!(stored::pin_shared_points(&mut ov, Platform::Windows, &app_scope), stored::DefaultPin::Nothing, "{kept}");
+            assert_eq!(ov, before, "{kept}");
+        }
+    }
+
+    /// An edit that gives Shift+A or Cmd+Shift+= to another command too leaves both with it, and the next pin does not
+    /// take it away. A set that was too full to pin before the edit is pinned after it.
+    #[test]
+    fn an_edit_that_shares_a_newer_default_keeps_it_shared() {
+        let p = Platform::Windows;
+        let shared = stored::from_value(json!({"tool:pen": "Shift+A", "view.fitAll": "Cmd+Shift+="}));
+        let mut edited = shared.clone();
+        assert!(stored::keep_shared_defaults(&Overrides::new(), &mut edited, p, &app_scope));
+        assert_eq!(texts(&edited, "tool:sharedPoints"), Some(vec!["Shift+A"]));
+        assert!(texts(&edited, "view.zoomIn").is_some_and(|t| t.contains(&"Cmd+Shift+=")), "Zoom In keeps the shifted key");
+        assert_eq!(stored::pin_shared_points(&mut edited, p, &app_scope), stored::DefaultPin::Nothing);
+        assert_eq!(stored::pin_zoom_primary(&mut edited, p, &app_scope), stored::DefaultPin::Nothing);
+        let mut unpinned = shared.clone();
+        assert!(stored::keep_shared_defaults(&shared, &mut unpinned, p, &app_scope));
+        assert_eq!(texts(&unpinned, "tool:sharedPoints"), Some(vec![]));
+        assert_eq!(texts(&unpinned, "view.zoomIn"), Some(vec!["Cmd+="]));
     }
 
     /// Superscript's own Cmd+Shift+=, which a hold shortcut writes beside the hold, is not a reassignment: Zoom In
@@ -777,7 +851,7 @@ mod tests {
         let mut ov = stored::from_value(json!({"type.superscript": "Cmd+Shift+="}));
         stored::add_holds(&mut ov, &json!({"type.superscript": "P"}));
         assert!(texts(&ov, "type.superscript").is_some_and(|t| t.contains(&"Cmd+Shift+=")));
-        assert_eq!(stored::pin_zoom_primary(&mut ov, Platform::Windows, &app_scope), stored::ZoomPin::Nothing, "nothing to pin");
+        assert_eq!(stored::pin_zoom_primary(&mut ov, Platform::Windows, &app_scope), stored::DefaultPin::Nothing, "nothing to pin");
         assert!(ov.get("view.zoomIn").is_none(), "Zoom In keeps its shared default");
     }
 

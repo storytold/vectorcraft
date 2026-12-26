@@ -459,6 +459,8 @@ pub(crate) fn settle(
     let (inline, snapped) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
+    // A later edit that commits a changed copy of this document is not checked for these Repeaters.
+    Arc::make_mut(doc).clear_checked_templates();
     if doc.too_deep(Some(before)) {
         // Deeper trees overflow the stack of what walks them.
         return Err(EngineError::Other(TOO_DEEP.into()));
@@ -653,6 +655,18 @@ impl Session {
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
         self.edit_validated(label, f, |_| Ok(()))
+    }
+
+    /// Like [`Self::edit`], for an `f` that takes the objects `ids` apart or puts others in their place:
+    /// refused when that takes the last source a Template Repeater around them can place
+    /// ([`Document::keep_template_sources`]).
+    pub(crate) fn edit_keeping_template_sources<T>(
+        &mut self,
+        label: &str,
+        ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.edit(label, |d, sel| d.keep_template_sources(ids, |d| f(d, sel)))
     }
 
     /// Like [`Self::edit`], except Global Edit keeps each matching peer's own stroke width profile
@@ -1638,7 +1652,9 @@ impl Session {
             };
         // Path edits can change which points the drag's indices name, and text edits can change
         // which characters a field's byte offsets name. An invalid target ends the interaction.
-        let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc) || field_changed;
+        let ends = renumbered(&it.selection, &self.tool.dragged_paths(), &it.doc, &st.doc)
+            || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc)
+            || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
         let text_place = text_place.filter(|&(frame, anchor, caret)| {
             let end = anchor.max(caret);
@@ -3143,15 +3159,16 @@ fn field_target_changed(params: &Value, began: &Document, doc: &Document) -> boo
     })
 }
 
-/// Whether a path with anchors or segments in `selection` is other in `doc` than in `began`, the
+/// Whether a path with anchors or segments in `selection`, or one of the paths `with` that the drag
+/// takes along ([`vectorcraft_tools::Tool::dragged_paths`]), is other in `doc` than in `began`, the
 /// document a drag began from, in more than a move: its anchors added, removed, put in another
 /// order (Reverse Path Direction) or reshaped, or a subpath opened or closed. A path the command
 /// moved as a whole keeps its numbers.
-fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
-    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[craft_geom::SubPath]> {
+fn renumbered(selection: &Selection, with: &[NodeId], began: &Document, doc: &Document) -> bool {
+    fn path(d: &Document, id: NodeId) -> Option<&[craft_geom::SubPath]> {
         d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.as_slice())
     }
-    selection.anchors.keys().chain(selection.segments.keys()).any(|&id| match (path(began, id), path(doc, id)) {
+    selection.anchors.keys().chain(selection.segments.keys()).chain(with).any(|&id| match (path(began, id), path(doc, id)) {
         (Some(was), Some(now)) => !moved_whole(was, now),
         (was, now) => was.is_some() != now.is_some(),
     })

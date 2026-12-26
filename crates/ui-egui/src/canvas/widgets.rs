@@ -120,11 +120,11 @@ fn corner_target(doc: &Document, id: NodeId, mut geometry: impl Iterator<Item = 
 }
 
 /// The tool's Live Corners widgets `tool` shows at `zoom`: Selection and the shape tools on a live rectangle or polygon
-/// while Show Shape Widgets is on, Direct Selection on any path, within the Hide Corner Widget angle. `tool` is the
-/// tool whose widgets the canvas shows ([`super::shown_tool`]).
+/// while Show Shape Widgets is on, Direct Selection and Shared Points on any path, within the Hide Corner Widget angle.
+/// `tool` is the tool whose widgets the canvas shows ([`super::shown_tool`]).
 fn shown_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<vectorcraft_tools::corners::CornerWidgets> {
-    let direct = tool == "directSelection";
-    if !(matches!(tool, "selection" | "directSelection") || shape_tool_idle(app, tool)) {
+    let direct = matches!(tool, "directSelection" | vectorcraft_tools::shared::ID);
+    if !(tool == "selection" || direct || shape_tool_idle(app, tool)) {
         return None;
     }
     let st = app.session.active()?;

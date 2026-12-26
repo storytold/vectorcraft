@@ -756,6 +756,31 @@ fn an_edited_text_item_is_saved_under_its_new_name() {
     assert_eq!(obj(&s, placed).plain_text(), "Deal now");
 }
 
+/// A text item that moves to another library while it is open is saved there, under the name it has
+/// there. The other library's item of its old name stays.
+#[test]
+fn an_edited_text_item_is_saved_in_the_library_it_moved_to() {
+    let (mut s, _) = sale();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    let other = text(&mut s, "Other sale");
+    run(&mut s, "library.add", json!({"library": to, "kind": "text", "ids": [other.0], "name": "Sale now"}));
+    run(&mut s, "library.editText", json!({"library": from, "item": "Sale now"}));
+    let id = type_object(&s);
+    let moved = run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "text", "item": "Sale now"}], "to": to}));
+    assert_eq!(moved["items"][0]["item"], "Sale now 2");
+    assert!(!s.doc().unwrap().is_dirty(), "the library still holds the text");
+    retype(&mut s, id, 0, 4, "Deals");
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), &r["item"]), (Some(to.as_str()), &json!("Sale now 2")));
+    s.set_active(0);
+    for (item, want) in [("Sale now", "Other sale"), ("Sale now 2", "Deals now")] {
+        let placed = placed(&run(&mut s, "library.use", json!({"library": to, "kind": "text", "item": item})));
+        assert_eq!(obj(&s, placed).plain_text(), want);
+    }
+    assert_eq!(run(&mut s, "library.editText", json!({"library": to, "item": "Sale now 2"}))["index"], 1, "still the open document");
+}
+
 /// A failed `command.batch` that closed a text item's document and opened another item's puts the
 /// first one back, and Save there writes to its own item.
 #[test]

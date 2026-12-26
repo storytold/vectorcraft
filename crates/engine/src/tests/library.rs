@@ -81,3 +81,112 @@ fn a_library_too_large_to_read_again_is_not_written() {
     max.set(usual);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A library file that was replaced before its save failed (only its folder could not be flushed)
+/// is saved: the session and the file agree. A move goes on only from a flushed file, and a file
+/// the save damaged leaves the moved items in the other library's file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let item = |name: &str| json!({"kind": "charStyle", "item": name});
+    // Each command, what its writes leave, whether it succeeds, and the items of both libraries
+    // after it: in the session, and in the files (none: a file that can't be read).
+    let (unflushed, damaged, refused) = (Some(Left::Written), Some(Left::Damaged), Some(Left::Unchanged));
+    let (both, moved): (&[&str], &[&str]) = (&["A", "B"], &["B"]);
+    type Case<'a> = (&'a str, &'a [Option<Left>], bool, [&'a [&'a str]; 2], [Option<&'a [&'a str]>; 2]);
+    let cases: [Case<'_>; 10] = [
+        ("library.copyItems", &[unflushed], true, [both, &["C", "A"]], [Some(both), Some(&["C", "A"])]),
+        ("library.copyItems", &[damaged], false, [both, &["C"]], [Some(both), None]),
+        ("library.moveItems", &[None, unflushed], true, [moved, &["C", "A"]], [Some(moved), Some(&["C", "A"])]),
+        ("library.moveItems", &[unflushed], false, [both, &["C"]], [Some(both), Some(&["C"])]),
+        ("library.moveItems", &[unflushed, unflushed], false, [both, &["C"]], [Some(both), Some(&["C"])]),
+        ("library.moveItems", &[unflushed, refused], false, [both, &["C", "A"]], [Some(both), Some(&["C", "A"])]),
+        ("library.moveItems", &[None, refused], false, [both, &["C"]], [Some(both), Some(&["C"])]),
+        ("library.moveItems", &[None, refused, refused], false, [both, &["C", "A"]], [Some(both), Some(&["C", "A"])]),
+        ("library.moveItems", &[None, damaged], false, [both, &["C", "A"]], [None, Some(&["C", "A"])]),
+        ("library.moveItems", &[None, refused, damaged], false, [both, &["C", "A"]], [Some(both), None]),
+    ];
+    for (command, writes, succeeds, in_session, in_files) in cases {
+        let case = format!("{command} {writes:?}");
+        let dir = vectorcraft_testkit::TempDir::new("library-save-fails");
+        let folder = dir.to_string_lossy().to_string();
+        let mut s = session();
+        s.libraries.set_dir(Some(folder.clone()));
+        let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+        let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+        WRITES_LEAVE.with(|w| w.borrow_mut().extend(writes));
+        let r = s.execute(command, &json!({"library": from, "items": [item("A")], "to": to}));
+        let unused = WRITES_LEAVE.with(|w| std::mem::take(&mut *w.borrow_mut()));
+        assert!(unused.is_empty(), "{case}: {unused:?} were not made");
+        assert_eq!(r.is_ok(), succeeds, "{case}: {r:?}");
+        if let Err(e) = r {
+            for left in writes.iter().flatten().filter(|left| **left == Left::Damaged) {
+                assert!(e.to_string().contains(&format!("the write left {left:?}")), "{case}: {e}");
+            }
+            // The flush error alone says that the file was written.
+            if writes.first() == Some(&unflushed) {
+                assert!(e.to_string().contains("the items were not moved"), "{case}: {e}");
+            }
+        }
+        let mut t = session();
+        t.libraries.set_dir(Some(folder));
+        for ((id, session_has), file_has) in [&from, &to].into_iter().zip(in_session).zip(in_files) {
+            assert_eq!(names_in(&mut s, id, "charStyles"), session_has, "{case}: {id} in the session");
+            assert_eq!(t.libraries.get(id).is_some(), file_has.is_some(), "{case}: the file of {id}");
+            if let Some(names) = file_has {
+                assert_eq!(names_in(&mut t, id, "charStyles"), names, "{case}: the file of {id}");
+            }
+        }
+    }
+}
+
+/// A folder that does not answer in time is not known to be flushed: a move leaves the items where
+/// they are, and a copy, which takes nothing away, is made.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_move_waits_for_a_folder_known_to_be_flushed() {
+    use crate::cmd::fileio::FOLDERS_SILENT;
+    for (command, silent, from_has, to_has) in [
+        ("library.moveItems", true, vec!["A", "B"], vec!["C"]),
+        ("library.moveItems", false, vec!["B"], vec!["C", "A"]),
+        ("library.copyItems", true, vec!["A", "B"], vec!["C", "A"]),
+    ] {
+        let case = format!("{command}, silent: {silent}");
+        let dir = vectorcraft_testkit::TempDir::new("library-folder-silent");
+        let folder = dir.to_string_lossy().to_string();
+        let mut s = session();
+        s.libraries.set_dir(Some(folder.clone()));
+        let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+        let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+        FOLDERS_SILENT.set(silent);
+        let r = s.execute(command, &json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to}));
+        FOLDERS_SILENT.set(false);
+        if let Err(e) = &r {
+            assert!(e.to_string().contains("the items were not moved"), "{case}: {e}");
+        }
+        assert_eq!(r.is_err(), silent && command == "library.moveItems", "{case}: {r:?}");
+        let mut t = session();
+        t.libraries.set_dir(Some(folder));
+        for s in [&mut s, &mut t] {
+            assert_eq!(names_in(s, &from, "charStyles"), from_has, "{case}");
+            assert_eq!(names_in(s, &to, "charStyles"), to_has, "{case}");
+        }
+    }
+}
+
+/// A new library whose file was written, though its folder could not be flushed, is made.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_whose_folder_cannot_be_flushed_is_made() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let dir = vectorcraft_testkit::TempDir::new("library-create-unflushed");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    WRITES_LEAVE.with(|w| w.borrow_mut().push_back(Some(Left::Written)));
+    let made = s.execute("library.create", &json!({"name": "Brand"}));
+    WRITES_LEAVE.with(|w| w.borrow_mut().clear());
+    let id = made.unwrap()["id"].as_str().unwrap().to_string();
+    assert!(s.libraries.get(&id).is_some());
+    assert!(dir.join(format!("{id}.vclibrary")).is_file());
+}

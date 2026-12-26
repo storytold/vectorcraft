@@ -293,7 +293,7 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
 
 pub(super) fn env_release(s: &mut Session, _: &Value) -> Result<Value> {
     let envs = selected_of(s, is_envelope);
-    let ids = s.edit("Release Envelope", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Envelope", &envs, |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &envs);
         for e in &envs {

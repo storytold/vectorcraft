@@ -18,7 +18,7 @@ use vectorcraft_doc::{Artboard, CanvasKind, Guide, NodeId, SymbolVariant, TypeFr
 #[cfg(feature = "craft-objects")]
 use craft_objects::Report;
 
-use super::{Clipboard, NormalType, SourceLayer, SymbolOptions};
+use super::{Clipboard, NormalType, SourceLayer, SourceSettings, SymbolOptions};
 #[cfg(feature = "craft-objects")]
 use super::{OBJECTS, objects};
 use crate::cmd::{Result, bad};
@@ -65,6 +65,9 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
+    /// A new document's in a copy from a version that did not write them.
+    #[serde(default)]
+    source_settings: SourceSettings,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -131,6 +134,7 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
+            source_settings: self.source_settings.clone(),
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
         out.write_all(&[0; HEADER]).ok()?;
@@ -208,6 +212,7 @@ impl Clipboard {
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
+            source_settings: side.source_settings.within_limits(),
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -296,6 +301,13 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
+            source_settings: SourceSettings {
+                color_mode: vectorcraft_doc::ColorMode::Cmyk,
+                color_profiles: vectorcraft_doc::ColorProfiles { rgb: None, cmyk: Some("FOGRA39".into()) },
+                raster_effects: vectorcraft_doc::RasterEffectsSettings { add_around: 12.0, ..Default::default() },
+                raster_effects_ppi: 150.0,
+                ..Default::default()
+            },
             ..Clipboard::default()
         }
     }
@@ -317,6 +329,18 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A copy's raster effects settings are held to the limits a document's file is.
+    #[test]
+    fn a_copys_raster_effects_settings_are_kept_within_limits() {
+        for ((ppi, around), want) in [((1e300, 1e9), (2400.0, 1000.0)), ((-300.0, -5.0), (1.0, 0.0))] {
+            let mut clip = copy();
+            clip.source_settings.raster_effects_ppi = ppi;
+            clip.source_settings.raster_effects.add_around = around;
+            let back = Clipboard::from_private(&clip.to_private()).unwrap().source_settings;
+            assert_eq!((back.raster_effects_ppi, back.raster_effects.add_around), want);
+        }
     }
 
     /// A copy holding an object past a standard canvas's limit keeps it through the private flavour;

@@ -45,13 +45,13 @@ fn silent() -> MutexGuard<'static, Silent> {
 }
 
 /// Flushes `folder`, which `open` opens, and returns the answer when it comes within
-/// [`FLUSH_WAIT`].
+/// [`FLUSH_WAIT`]: `true` only when `folder` itself has been flushed.
 ///
-/// Past that time this is `Ok` although the folder is not known to be flushed: the files in it are
+/// Past that time this is `Ok(false)`, as the folder is not known to be flushed: the files in it are
 /// whole, but a power failure or system crash can still undo a rename or creation the folder has
 /// not stored. The flush is left running. Until it answers, further calls for the same folder
-/// return `Ok` at once without starting another. After it answers, the folder is flushed again for
-/// the last of them, through the handle that is already open: a folder that was renamed or replaced
+/// return `Ok(false)` at once without starting another. After it answers, the folder is flushed
+/// again for the last of them, through the handle that is already open: a folder that was renamed or replaced
 /// meanwhile is still the one that is flushed. Where the first flush failed, opened another folder
 /// or was already closing it when it was given up on, the `open` of the last call is used instead.
 /// Late answers are not reported.
@@ -61,11 +61,11 @@ fn silent() -> MutexGuard<'static, Silent> {
 /// starts a flush and waits for it, although another one may still be stuck.
 ///
 /// Where `open` gives another folder, one put in place of `folder` since the write, that one is
-/// flushed and this is `Ok`: no path to `folder` is known any more.
+/// flushed and this is `Ok(false)`: no path to `folder` is known any more.
 ///
 /// Where the system starts no thread, the folder is flushed on the calling thread, for as long as
 /// that takes.
-pub(crate) fn flush_folder(folder: FolderId, open: impl Fn() -> io::Result<File> + Send + Sync + 'static) -> io::Result<()> {
+pub(crate) fn flush_folder(folder: FolderId, open: impl Fn() -> io::Result<File> + Send + Sync + 'static) -> io::Result<bool> {
     #[cfg(test)]
     if let Some((wait, injected)) = tests::INJECTED.with_borrow(Clone::clone) {
         return flush_within(folder, wait, injected);
@@ -96,7 +96,7 @@ fn flush_opened(folder: FolderId, open: impl Fn() -> io::Result<File>) -> impl F
 }
 
 /// [`flush_folder`] with `flush`, waiting `wait` at most.
-fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<()> {
+fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<bool> {
     {
         let mut silent = silent();
         if let Some(next) = silent.get_mut(&folder) {
@@ -105,7 +105,7 @@ fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<()
             let replaced = next.replace(flush);
             drop(silent);
             drop(replaced);
-            return Ok(());
+            return Ok(false);
         }
     }
     let (answer, answered) = mpsc::channel();
@@ -135,23 +135,23 @@ fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<()
         }
     });
     if started.is_err() {
-        return flush().map(drop);
+        return flush();
     }
     // The thread waits for this. Were it gone, the wait below would report it.
     let _ = hand_over.send(flush);
     match answered.recv_timeout(wait) {
-        Ok(result) => result.map(drop),
+        Ok(result) => result,
         Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the folder flush stopped")),
         Err(RecvTimeoutError::Timeout) => {
             let mut silent = silent();
             // The answer may have come between the timeout and the lock.
             if let Ok(result) = answered.try_recv() {
-                return result.map(drop);
+                return result;
             }
             silent.entry(folder).or_default();
             // Dropped under the lock: the flush then finds nobody waiting and settles its entry.
             drop(answered);
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -193,7 +193,7 @@ mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
-    use crate::{put_in_place, write_atomic, write_atomic_checked, write_new_with};
+    use crate::{parent_flushed, put_in_place, write_atomic, write_atomic_checked, write_new_with};
 
     thread_local! {
         /// Every folder flush started from this thread waits this long and runs this instead.
@@ -314,6 +314,27 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"fourth");
     }
 
+    /// A write that goes without its flush succeeds, but the folder counts as flushed only once a
+    /// flush has reached it: not while it is silent, nor when its path led to another folder.
+    #[test]
+    fn a_folder_counts_as_flushed_only_when_a_flush_reached_it() {
+        let dir = TempDir::new("flush-known");
+        let path = dir.join("doc.txt");
+        let flushed = || parent_flushed(&path);
+        let (release, _runs, flush) = blocked();
+        with_flush(Duration::ZERO, flush, || {
+            write_atomic(&path, b"kept").unwrap();
+            assert!(!flushed().unwrap(), "the folder is silent");
+        });
+        drop(release);
+        wait_until_settled(&dir);
+        assert!(!flush_within(id(&dir), Duration::MAX, Arc::new(|| Ok(false))).unwrap(), "another folder was flushed");
+        let (runs, flush) = counted();
+        assert!(with_flush(Duration::MAX, flush, flushed).unwrap());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(with_flush(Duration::MAX, denied, flushed).is_err());
+    }
+
     #[test]
     fn a_late_error_is_followed_by_the_flush_of_the_last_write() {
         let dir = TempDir::new("flush-late-error");
@@ -424,7 +445,9 @@ mod tests {
         let (release_first, _, first) = blocked();
         let (_release_second, _, second) = blocked();
         with_flush(Duration::ZERO, first, || {
-            WHILE_RUNNING.set(Some(Box::new(move || flush_within(folder, Duration::ZERO, reaching(second)).unwrap())));
+            WHILE_RUNNING.set(Some(Box::new(move || {
+                flush_within(folder, Duration::ZERO, reaching(second)).unwrap();
+            })));
             write_atomic(&path, b"first").unwrap();
             assert_eq!(STARTED.get(), 2);
         });

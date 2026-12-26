@@ -6,13 +6,15 @@
 //! Knife and Path Eraser helpers). Each command is one undo step; the tools in
 //! `vectorcraft_tools::cut` preview it live while dragging.
 
-use craft_geom::{Affine, Anchor, FillRule, PathData, Point, Rect, SubPath, Vec2};
+use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, Shape, SubPath, Vec2};
 use craft_pathops as po;
 use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
-use super::draw2::{components, erase_outline, erase_outline_within, ids_json, replace_cut_pieces};
+use super::draw2::{
+    components, erase_outline, erase_outline_within, filled_areas, ids_json, keeps_pieces_in_one_path, replace_cut_pieces, running_like,
+};
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
 use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param, str_param};
@@ -33,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Cut",
             [],
             None,
-            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend stays one object with the pieces as its subpaths; as one undo step → {ids, removed: 0}",
+            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend stays one object with the pieces of this and earlier cuts as its subpaths; as one undo step → {ids, removed: 0}",
             has_selection,
             line_cut
         ),
@@ -42,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle Cut",
             [],
             None,
-            "{rect: [x, y, width, height]} or {from: [x,y], to: [x,y]} (opposite corners) crop the selected paths and compound paths to the rectangle as real geometry (not a clipping mask): filled shapes are intersected with it, open paths keep their parts inside, art wholly outside is deleted; as one undo step → {ids, removed}",
+            "{rect: [x, y, width, height]} or {from: [x,y], to: [x,y]} (opposite corners) crop the selected paths and compound paths to the rectangle as real geometry (not a clipping mask): filled shapes are intersected with it, open paths keep their parts inside, art wholly outside is deleted, and the pieces of an earlier cut in a key of a blend stay separate subpaths; as one undo step → {ids, removed}",
             has_selection,
             rect_cut
         ),
@@ -59,6 +61,9 @@ fn max_coord() -> f64 {
 }
 /// How close an open path's end must be to the axis to be joined to its reflection.
 const AXIS_TOL: f64 = 1e-3;
+
+/// Contours no wider than this on average are left by rounding, not by the cut.
+const SLIVER_WIDTH: f64 = 1e-5;
 
 /// A straight line through `p` along the unit vector `d`.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +84,14 @@ impl Axis {
     /// quarter turn clockwise on screen (y pointing down).
     fn side(&self, q: Point) -> f64 {
         self.d.cross(q - self.p)
+    }
+
+    /// Whether all of `pd` lies on one side of the line, judged by the box around its anchors and handles.
+    fn misses(&self, pd: &PathData) -> bool {
+        pd.control_bounds().is_none_or(|b| {
+            let sides = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|c| self.side(c.into()));
+            sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0)
+        })
     }
 
     /// `q` moved onto the line.
@@ -149,7 +162,14 @@ type Cut = std::result::Result<Option<Vec<PathData>>, po::PathOpsError>;
 
 /// Run `cut` on every target's geometry (`None`: unchanged) and apply the result as one undo step. A shape the
 /// booleans refuse (too complex, too far out) fails the command with the art untouched: it is not "nothing on that side".
-fn run_cut(s: &mut Session, cmd: &str, label: &str, cut: &dyn Fn(&PathData, FillRule) -> Cut) -> Result<Value> {
+/// With `cut_area`, an object that keeps its pieces in one path is cut piece by piece ([`cut_each_area`]).
+fn run_cut(
+    s: &mut Session,
+    cmd: &str,
+    label: &str,
+    cut: &dyn Fn(&PathData, FillRule) -> Cut,
+    cut_area: Option<&dyn Fn(&PathData) -> Cut>,
+) -> Result<Value> {
     let targets = cut_targets(s)?;
     if targets.is_empty() {
         return Err(bad(cmd, "select paths or compound paths"));
@@ -161,12 +181,42 @@ fn run_cut(s: &mut Session, cmd: &str, label: &str, cut: &dyn Fn(&PathData, Fill
         if pd.subpaths.iter().flat_map(|sp| &sp.anchors).any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())) {
             return Err(bad(cmd, "paths contain invalid coordinates"));
         }
-        let pieces = cut(&pd, rule).map_err(|e| bad(cmd, format!("the cut cannot be made on this art: {e}")))?;
-        if let Some(pieces) = pieces {
-            plan.push((id, pieces));
+        let refused = |e: String| bad(cmd, format!("the cut cannot be made on this art: {e}"));
+        let Some(mut pieces) = cut(&pd, rule).map_err(|e| refused(e.to_string()))? else { continue };
+        if let Some(cut_area) = cut_area
+            && pd.is_closed()
+            && keeps_pieces_in_one_path(doc, id)
+        {
+            let areas = filled_areas(&pd, rule, true).map_err(refused)?;
+            // A single area is what `cut` has cut already.
+            if areas.len() > 1 {
+                match cut_each_area(areas, cut_area).map_err(|e| refused(e.to_string()))? {
+                    Some(apart) => pieces = apart,
+                    None => continue,
+                }
+            }
         }
+        plan.push((id, pieces));
     }
     apply(s, label, plan)
+}
+
+/// What `cut_area` makes of `areas` ([`filled_areas`] of one object), `None` when it changes none of them. The pieces of
+/// an earlier cut share an edge, and a cut of the whole object would unite them.
+fn cut_each_area(areas: Vec<PathData>, cut_area: &dyn Fn(&PathData) -> Cut) -> Cut {
+    let mut changed = false;
+    let mut out = vec![];
+    for area in areas {
+        match cut_area(&area)? {
+            Some(pieces) => {
+                changed = true;
+                // All contours run the way the areas do, which the next cut needs to tell a hole from a piece in it.
+                out.extend(pieces.into_iter().map(|piece| running_like(piece, &area)));
+            }
+            None => out.push(area),
+        }
+    }
+    Ok(changed.then_some(out))
 }
 
 fn apply(s: &mut Session, label: &str, plan: Plan) -> Result<Value> {
@@ -197,7 +247,13 @@ fn reach(pd: &PathData) -> Rect {
 
 /// `pd ∩ region`, dropping slivers.
 fn intersect(pd: &PathData, rule: FillRule, region: &PathData) -> std::result::Result<PathData, po::PathOpsError> {
-    let r = po::try_boolean(pd, rule, region, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+    let mut r = po::try_boolean(pd, rule, region, FillRule::NonZero, BoolOp::Intersect, po::DEFAULT_PRECISION)?;
+    // Where the region ends along a slanted edge of the art, rounding leaves strips up to about 1e-6 pt wide.
+    r.subpaths.retain(|sp| {
+        let mut outline = BezPath::new();
+        sp.to_bezpath_into(&mut outline);
+        sp.area().abs() > SLIVER_WIDTH * outline.perimeter(1e-3) / 2.0
+    });
     Ok(if po::try_area(&r, FillRule::NonZero)? <= 1e-6 { PathData::default() } else { r })
 }
 
@@ -206,7 +262,8 @@ fn intersect(pd: &PathData, rule: FillRule, region: &PathData) -> std::result::R
 fn line_cut(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.lineCut";
     let axis = Axis::through(point_req(p, "from", C)?, point_req(p, "to", C)?).ok_or_else(|| bad(C, "`from` and `to` must differ"))?;
-    run_cut(s, C, "Line Cut", &|pd, rule| split_by_line(pd, rule, &axis))
+    let cut_area = |area: &PathData| if axis.misses(area) { Ok(None) } else { split_by_line(area, FillRule::NonZero, &axis) };
+    run_cut(s, C, "Line Cut", &|pd, rule| split_by_line(pd, rule, &axis), Some(&cut_area))
 }
 
 /// `pd` split by the line: the pieces on both sides, `None` when the line misses it.
@@ -248,7 +305,7 @@ fn rect_cut(s: &mut Session, p: &Value) -> Result<Value> {
     if !finite || rect.width() <= 1e-9 || rect.height() <= 1e-9 {
         return Err(bad(C, "the rectangle must have a width and a height"));
     }
-    run_cut(s, C, "Rectangle Cut", &|pd, rule| crop(pd, rule, rect))
+    run_cut(s, C, "Rectangle Cut", &|pd, rule| crop(pd, rule, rect), Some(&|area| crop(area, FillRule::NonZero, rect)))
 }
 
 /// `pd` cropped to `rect`: `None` when it lies inside, no pieces when it lies outside.
@@ -314,7 +371,8 @@ fn mirror_cut(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad(C, format!("unknown axis `{other}` (vertical|horizontal|free)"))),
     };
     let sign = keep_sign(&axis, str_param(p, "keep")).map_err(|e| bad(C, e))?;
-    run_cut(s, C, "Mirror & Cut", &|pd, rule| mirror(pd, rule, &axis, sign).map(Some))
+    // Joins both halves into one shape, so the pieces of an earlier cut are united too.
+    run_cut(s, C, "Mirror & Cut", &|pd, rule| mirror(pd, rule, &axis, sign).map(Some), None)
 }
 
 /// The sign of [`Axis::side`] on the side `keep` names (default: left, or top when the axis runs
@@ -407,6 +465,27 @@ mod tests {
         let h = Axis { p: Point::ZERO, d: Vec2::new(1.0, 0.0) };
         let top = keep_sign(&h, None).unwrap();
         assert!(h.side(Point::new(0.0, -5.0)) * top > 0.0);
+    }
+
+    #[test]
+    fn a_line_misses_art_on_one_side_of_it() {
+        let square = |x: f64| polygon(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)]);
+        let axis = Axis { p: Point::new(20.0, 0.0), d: Vec2::new(0.0, 1.0) };
+        // Beside the line, and touching it from either side.
+        for x in [0.0, 10.0, 20.0, 30.0] {
+            assert!(axis.misses(&square(x)), "{x}");
+        }
+        assert!(!axis.misses(&square(15.0)));
+    }
+
+    #[test]
+    fn intersect_drops_slivers_along_a_long_edge() {
+        let strip = |x0: f64, x1: f64| polygon(&[Point::new(x0, 0.0), Point::new(x1, 0.0), Point::new(x1, 100.0), Point::new(x0, 100.0)]);
+        let region = strip(10.0, 50.0);
+        let kept = |art: &PathData| intersect(art, FillRule::NonZero, &region).unwrap().subpaths.len();
+        // 2e-6 pt of the art lies in the region: 2e-4 square points.
+        assert_eq!(kept(&strip(0.0, 10.000002)), 0);
+        assert_eq!(kept(&strip(0.0, 10.1)), 1);
     }
 
     #[test]

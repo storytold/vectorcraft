@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Health Check",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}], warning?: a stroke outline was too complex to trim}",
+            "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), kinds?: [kind…] (default: all: emptyText, strayPoints (paths of one anchor), unpainted, zeroOpacity, duplicateObjects (a path stacked on an identical one, or type on the same type within 1 pt), offArtboard, duplicateAnchors (neighbours within 0.01 pt), tinyHandles (under 0.01 pt), collinearAnchors (corners on a straight run, turning less than sine 0.005), nearPoints (anchors within 0.01 pt of other paths' anchors), nearlyClosed (ends within 0.01 pt), filledOpenPaths (filled, unstroked open paths), needlessClipGroups (an unpainted clip that clips nothing, hides everything, or is a rectangle round all its art, which keeps the group while a Template Repeater around it places it by name), needlessCompounds (one path or none), needlessGroups (one member or none, nothing of their own), emptyArtboards (the document only)), trimInnerStrokeLobes?: bool (default: the General preference)} find issues without changing anything; locked and hidden objects are left out → {scope, total, findings: [{kind, label, count, ids (the objects, at most 1000), artboards (indexes)}], warning?: a stroke outline was too complex to trim}",
             has_doc,
             check
         ),
@@ -395,7 +395,7 @@ fn deep_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     if count == 0 {
         selected = s.doc()?.selection.objects.to_vec();
     } else {
-        selected = s.edit("Deep Ungroup", move |d, sel| {
+        selected = s.edit_keeping_template_sources("Deep Ungroup", &groups, move |d, sel| {
             d.insert_beside(items, true)?;
             // Members that are locked or hidden themselves keep that, and are not selected.
             let editable = d.editable();

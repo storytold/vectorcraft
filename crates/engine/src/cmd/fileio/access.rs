@@ -626,27 +626,83 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
-    // Work that stops early for a cancel can leave a truncated result: none of it is written.
-    vectorcraft_doc::cancel::check()?;
-    may_write(path)?;
-    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+    write_file_leaving(path, bytes).map_err(|failed| failed.error)
 }
 
-/// [`write_file`] for a file whose contents the session keeps too, and takes back when the write
-/// fails: a file that is in place counts as written, also when only flushing its folder failed
-/// afterwards ([`vectorcraft_format::put_in_place`]), which is logged.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_placed_file(path: &str, bytes: &[u8]) -> Result<()> {
-    vectorcraft_doc::cancel::check()?;
-    may_write(path)?;
-    match write_checked(path, |f| std::io::Write::write_all(f, bytes)) {
-        Err(e) if vectorcraft_format::put_in_place(&e) => {
-            log::warn!("{e}");
-            Ok(())
-        }
-        written => written.map_err(|e| write_error(path, e)),
+/// What a write that failed left at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum Left {
+    /// The file as it was, or none where there was none.
+    Unchanged,
+    /// The new content, whole: only the folder could not be flushed afterwards.
+    Written,
+    /// A part of the new content. The error names where the whole content is kept, and the file as
+    /// it was.
+    Damaged,
+}
+
+/// A failed [`write_file_leaving`].
+pub(crate) struct WriteFailed {
+    pub(crate) left: Left,
+    pub(crate) error: EngineError,
+}
+
+impl From<EngineError> for WriteFailed {
+    fn from(error: EngineError) -> Self {
+        WriteFailed { left: Left::Unchanged, error }
     }
+}
+
+/// [`write_file`], with what a failed write left at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Result<(), WriteFailed> {
+    // Work that stops early for a cancel can leave a truncated result: none of it is written.
+    vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
+    may_write(path)?;
+    #[cfg(test)]
+    if let Some(Some(left)) = WRITES_LEAVE.with(|w| w.borrow_mut().pop_front()) {
+        let there = match left {
+            Left::Unchanged => None,
+            Left::Written => Some(bytes),
+            Left::Damaged => bytes.get(..bytes.len() / 2),
+        };
+        if let Some(there) = there {
+            std::fs::write(path, there).map_err(|e| write_error(path, e))?;
+        }
+        return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
+    }
+    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| {
+        let left = match &e {
+            e if vectorcraft_format::put_in_place(e) => Left::Written,
+            e if vectorcraft_format::overwrite_cut_short(e) => Left::Damaged,
+            _ => Left::Unchanged,
+        };
+        WriteFailed { left, error: write_error(path, e) }
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// What the next writes of [`write_file_leaving`] on this thread fail with, one entry a write.
+    /// `None` writes as usual.
+    pub(crate) static WRITES_LEAVE: std::cell::RefCell<std::collections::VecDeque<Option<Left>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// The folders of files written on this thread don't answer [`folder_flushed`].
+    pub(crate) static FOLDERS_SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Flushes the folder of the file just written at `path`. A write is not held up by a folder that
+/// does not answer in time ([`vectorcraft_format::sync_parent`]); here that is an error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn folder_flushed(path: &str) -> Result<()> {
+    let flushed = vectorcraft_format::parent_flushed(std::path::Path::new(path)).map_err(|e| write_error(path, e))?;
+    #[cfg(test)]
+    let flushed = flushed && !FOLDERS_SILENT.get();
+    if !flushed {
+        return Err(EngineError::Other(format!("{path}: The file was written. Its folder could not be flushed: it did not answer in time")));
+    }
+    Ok(())
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
@@ -1155,7 +1211,12 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn write_placed_file(path: &str, _: &[u8]) -> Result<()> {
+pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
+    Err(no_fs(path).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn folder_flushed(path: &str) -> Result<()> {
     Err(no_fs(path))
 }
 

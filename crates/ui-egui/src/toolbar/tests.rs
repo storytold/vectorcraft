@@ -16,6 +16,24 @@ fn saved_slot_keys_keep_their_order_when_circle_moves() {
     );
 }
 
+/// The Shared Points tool joined a group in the middle of the catalog without moving the slots saved before it.
+#[test]
+fn the_shared_points_tool_moves_no_saved_slot() {
+    assert_eq!(slot_id("selectByPath"), slot_id("groupSelection") + 1);
+}
+
+/// The Shared Points tool follows Group Selection in the flyout of Direct Selection, in the Basic and the Advanced
+/// toolbar.
+#[test]
+fn the_shared_points_tool_follows_group_selection_in_the_flyout() {
+    for advanced in [false, true] {
+        let slots = shipped_slots(advanced);
+        let (_, slot) = slots.iter().find(|(_, tools)| tools[0] == "directSelection").unwrap();
+        let place = |tool: &str| slot.iter().position(|t| *t == tool).unwrap();
+        assert_eq!(place(vectorcraft_tools::shared::ID), place("groupSelection") + 1, "advanced: {advanced}");
+    }
+}
+
 #[test]
 fn a_custom_polygon_slot_keeps_its_saved_star_selection() {
     let tools = ["polygon", "star"];
@@ -199,7 +217,7 @@ fn tools_open_their_options() {
     assert_eq!(kind(&mut app, "pieGraph"), "graphType");
     // Nothing selected: the transform and selection tools refuse, as their menu items are disabled.
     app.run("select.set", json!({"ids": []})).unwrap();
-    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection"] {
+    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
         assert_eq!(open_options(&mut app, tool), Err("nothing selected".into()), "{tool}");
     }
     assert!(open_options(&mut app, "lasso").is_err(), "a tool without options");
