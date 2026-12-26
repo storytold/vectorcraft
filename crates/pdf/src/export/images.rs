@@ -132,12 +132,13 @@ impl Exporter<'_> {
     /// as its soft mask, so white pixels are transparent. A spot color is written as its tint of
     /// that ink (a DeviceN space of the one ink, which lists its Separation space; one named for a
     /// process plate is that process ink, or the swatch's own color in process inks where the file
-    /// keeps the colors shown), Registration in every process ink and every spot ink of the document,
-    /// other colors in gray, RGB or CMYK as the Output settings write them. The coverage is resampled
-    /// as the Compression settings ask ([`crate::images::coverage_sized`]). `None` when the paint
-    /// isn't a solid color, the image is missing or left out, its pixels can't be decoded, or its
-    /// color channel exceeds [`vectorcraft_doc::MAX_RASTER_ALLOC`]; cached by key and paint (and size
-    /// when images are resampled), image rejections too.
+    /// keeps the colors shown), Registration in every process ink and every spot ink of the document
+    /// (the process inks alone, with a warning, when those are more than a DeviceN space of the file
+    /// holds), other colors in gray, RGB or CMYK as the Output settings write them. The coverage is
+    /// resampled as the Compression settings ask ([`crate::images::coverage_sized`]). `None` when the
+    /// paint isn't a solid color, the image is missing or left out, its pixels can't be decoded, or
+    /// its color channel exceeds [`vectorcraft_doc::MAX_RASTER_ALLOC`]; cached by key and paint (and
+    /// size when images are resampled), image rejections too.
     /// With `interpolate` (and the export's own setting), viewers may smooth it, unless every
     /// pixel is covered or not ([`vectorcraft_doc::bilevel_coverage`]). With `overprint`
     /// a gray or CMYK color is written as a DeviceN space of the process inks it holds, so the plates it
@@ -210,17 +211,21 @@ impl Exporter<'_> {
         };
         let pdf_a = self.out.standard == Standard::PdfA2b;
         let spot = !inks.is_empty();
-        let direct_tints = registration || (spot && !pdf_a);
+        let direct_tints = registration || (spot && !pdf_a && !as_shown);
         if pdf_a && spot {
             self.warn("images colored with a spot color are written in process colors in PDF/A files, without the spot ink");
         }
+        let too_many = registration && Process::ALL.len() + inks.len() > self.most_colorants;
+        if too_many && !pdf_a {
+            self.warn("images colored with Registration are written without the spot inks, which are too many for a DeviceN color space");
+        }
         let spot_colorants =
             inks.into_iter().map(|(name, full)| Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) });
-        let device_n = if pdf_a {
+        let device_n = if pdf_a || too_many || as_shown {
             None
         } else if registration {
             DeviceNSpace::new(Process::ALL.into_iter().map(Colorant::Process).chain(spot_colorants))
-        } else if let Some(plate) = plate.filter(|_| spot && !as_shown) {
+        } else if let Some(plate) = plate.filter(|_| spot) {
             DeviceNSpace::new([Colorant::Process(plate)])
         } else {
             DeviceNSpace::new(spot_colorants)

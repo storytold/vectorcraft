@@ -407,6 +407,27 @@ fn a_spot_ink_named_for_a_process_plate_joins_that_plate_in_a_gradient() {
     assert!(text.contains("[/DeviceN[/Cyan/Magenta]") && has_tints(&text, "/C0", &[0.75, 0.0]), "{text}");
 }
 
+/// A spot swatch named for a process plate whose paint is not a solid color is no ink: a gradient of
+/// it, alone or with other inks, is in the colors its stops store.
+#[test]
+fn a_gradient_of_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_colors() {
+    let paper = || GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, ORANGE), paper()]))));
+    for paint in [gradient, Paint::None] {
+        for (what, stops, ends) in [
+            ("alone", vec![named_stop("Cyan", 0.0, 1.0), paper()], [[0.0, 0.5, 1.0, 0.0], [0.0; 4]]),
+            ("with Gold", vec![named_stop("Cyan", 0.0, 1.0), gold_stop(1.0, 1.0)], [[0.0, 0.5, 1.0, 0.0], [0.0, 0.2, 0.8, 0.1]]),
+        ] {
+            let mut d = named_inks_doc(&["Cyan"], stops, false);
+            let Some(swatch) = d.swatches.iter_mut().find(|w| w.name == "Cyan") else { panic!("the Cyan swatch") };
+            swatch.paint = paint.clone();
+            let text = String::from_utf8_lossy(&pdf(&d, json!({})).bytes).into_owned();
+            assert!(text.contains("/ShadingType 2") && !text.contains("/DeviceN"), "{what}, {paint:?}: {text}");
+            assert!(has_tints(&text, "/C0", &ends[0]) && has_tints(&text, "/C1", &ends[1]), "{what}, {paint:?}: {text}");
+        }
+    }
+}
+
 /// Only a process plate's exact name is that plate: a name in another case, and one of every plate or
 /// of none, keep a plate of their own.
 #[test]
