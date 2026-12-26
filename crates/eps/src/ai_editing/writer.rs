@@ -3375,13 +3375,13 @@ fn object_count(subpaths: usize) -> usize {
 }
 
 /// The objects that group `n`'s own fills and strokes
-/// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that paints,
+/// ([`vectorcraft_effects::has_plain_group_paint`]) are written as, at least: for each that draws,
 /// the shapes of `n`'s members ([`object_count`]), in a group when there are several.
 fn own_paint_objects(doc: &Document, n: &Node) -> usize {
     let shapes = vectorcraft_effects::member_shapes(Some(doc), n);
     let count = |p: &PathData| object_count(p.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count());
     let each = shapes.iter().map(|(p, _)| count(p)).fold(usize::from(shapes.len() > 1), usize::saturating_add);
-    n.appearance.items.iter().filter(|i| vectorcraft_effects::paints(i)).count().saturating_mul(each)
+    n.appearance.items.iter().filter(|i| vectorcraft_effects::draws(i)).count().saturating_mul(each)
 }
 
 /// [`own_paint_objects`] of `n` and of the groups in it.

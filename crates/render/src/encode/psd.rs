@@ -1146,7 +1146,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
             members.any(|c| inside(c)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
-                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
+                || items().any(|i| effects::draws(i) && has_shape(by.doc, n, i))
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c))),

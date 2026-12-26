@@ -462,6 +462,12 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     drawn
 }
 
+/// Whether every primitive preserves transparency. Inputs read the source or earlier results,
+/// with unknown names reading the previous result or the source on the first primitive.
+fn needs_input(f: roxmltree::Node) -> bool {
+    primitives_of(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
+}
+
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or
 /// the one before it. An `feOffset` of another result has that result's subregion in resvg, so the
 /// one it moves counts too.
@@ -1614,6 +1620,7 @@ pub struct SvgFilterFx {
     box_units: bool,
     /// Does resvg need the object's box and the region as they are ([`fitted`])?
     fitted: bool,
+    needs_input: bool,
     /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
     /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
     /// is drawn over its result at the raster's own pixels.
@@ -1854,7 +1861,8 @@ impl SvgFilterFx {
         let scale = scale_param(p);
         let under = under_source(f, head).map(Box::new);
         let cut = cut_of(f);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, under, cut })
+        let needs_input = needs_input(f);
+        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, needs_input, under, cut })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -1971,6 +1979,10 @@ impl SvgFilterFx {
     /// document's (`scale` 1, no `axes`)?
     pub fn moves_only(&self) -> bool {
         self.scale == 1.0 && self.axes == Affine::IDENTITY
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.needs_input
     }
 
     /// Can SVG import store the filter's user space ([`Self::to_doc`]) again ([`user_space`])? Its

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextKind, TextObject};
 use vectorcraft_render::{Rendered, Renderer, effects};
 
 use crate::*;
@@ -313,4 +313,213 @@ fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
     add(&mut d, g);
 
     assert_written("a group's fill below its members", &d);
+}
+
+/// Checks that PDF export writes the shadow on a fill of type's own, below and above its characters
+/// and over a painted frame, and that the characters over the fill stay type.
+#[test]
+fn a_shadow_on_types_own_fill_is_written_to_pdf() {
+    for (below, framed) in [(true, false), (false, false), (true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let style = CharStyle { size: 60.0, fill: Paint::solid(Color::rgb(0.8, 0.1, 0.1)), ..Default::default() };
+        let mut text = TextObject::point(Point::new(20.0, 120.0), "Ab", style);
+        if framed {
+            text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, -80.0, 150.0, 40.0)) };
+            text.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.9, 0.9, 0.5)), Paint::None, 0.0)));
+        }
+        let mut t = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        t.appearance = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.9)), Paint::None, 0.0).into();
+        t.appearance.set_contents_at(usize::from(below));
+        t.appearance.effects_mut(Some(0)).unwrap().push(shadow());
+        add(&mut d, t);
+
+        assert_written(&format!("type's own fill, below the characters {below}, framed {framed}"), &d);
+        if below {
+            let mut type_objects = 0;
+            for l in &crate::flatten_raster_effects(&d).unwrap().layers {
+                l.walk(&mut |n| type_objects += usize::from(matches!(n.kind, NodeKind::Text(_))));
+            }
+            assert_eq!(type_objects, 1, "the characters stay type");
+        }
+    }
+}
+
+/// Checks that PDF export writes the white background that a Rasterize paints on a stroke of no weight,
+/// one of type's own and one of its frame, also when the type is a clipping path. A dark rectangle lies
+/// behind the type.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_of_type_is_written_to_pdf() {
+    for (on_frame, clips) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dark = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.1, 0.1, 0.3));
+        add(&mut d, dark);
+        let mut row = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let white = Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true };
+        row.stroke_mut().unwrap().effects.push(white);
+        let style = CharStyle { size: 120.0, fill: Paint::solid(Color::rgb(0.8, 0.1, 0.1)), ..Default::default() };
+        let mut text = TextObject::point(Point::ZERO, "H", style);
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)) };
+        text.type_path_paint = on_frame.then(|| Box::new(row.clone()));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if !on_frame {
+            n.appearance = row.into();
+        }
+        if clips {
+            n.set_clipping_path(true);
+            let blue = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
+            n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(blue)], clip: true });
+        }
+        add(&mut d, n);
+
+        let what = format!("on the frame {on_frame}, clipping {clips}");
+        let white = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().all(|v| *v > 240)).count();
+        let canvas = render(&d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        assert!(white(&canvas) > 1000, "{what}: the background is drawn: {} pixels", white(&canvas));
+        assert!(white(&written) > 1000, "{what}: the background is written: {} pixels", white(&written));
+        assert!(mean_diff(&canvas, &written) < 0.02, "{what}");
+    }
+}
+
+/// Checks that PDF export writes the white background that a Rasterize paints on a stroke of no weight
+/// of a group, of a layer and of an instance of a symbol whose art has a stroke of no weight.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_of_a_container_is_written_to_pdf() {
+    let weightless = || Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    for holder in ["group", "layer", "symbol instance"] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut row = weightless();
+        row.stroke_mut().unwrap().effects.push(Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true });
+        let mut member = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), Color::rgb(0.8, 0.1, 0.1));
+        let n = match holder {
+            "group" => {
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+                g.appearance = row.into();
+                g
+            }
+            "layer" => {
+                Arc::make_mut(&mut d.layers[0]).appearance = row.into();
+                member
+            }
+            _ => {
+                member.appearance.items.extend(weightless().items);
+                d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(member) });
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+                n.appearance = row.into();
+                n
+            }
+        };
+        add(&mut d, n);
+
+        let red = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60).count();
+        let canvas = render(&d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        assert_eq!(red(&canvas), 0, "{holder}: the white image covers the art");
+        assert_eq!(red(&written), 0, "{holder}: the image is written over the art");
+        assert!(mean_diff(&canvas, &written) < 0.02, "{holder}");
+    }
+}
+
+fn type_over_blue_frame(d: &mut Document, frame_effects: Vec<Effect>) -> Node {
+    let style = CharStyle { size: 120.0, fill: Paint::None, ..Default::default() };
+    let mut text = TextObject::point(Point::ZERO, "H", style);
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(12.0, 12.0, 188.0, 188.0)) };
+    let mut frame = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    frame.effects = frame_effects;
+    text.type_path_paint = Some(Box::new(frame));
+    Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+}
+
+fn assert_pdf_blends_with_blue_frame(d: &Document, what: &str) {
+    let pdf = crate::cmd::rasterfx::export_pdf(d, &Default::default()).unwrap();
+    let imported = render(&vectorcraft_pdf::import(&pdf).unwrap());
+    let canvas = render(d);
+    // Red multiplied over the blue frame is dark in both channels. The unblended paints are bright in one.
+    let at =
+        (20..180).flat_map(|y| (20..180).map(move |x| (y * 200 + x) * 4)).min_by_key(|&at| canvas.pixels[at].max(canvas.pixels[at + 2])).unwrap();
+    let expected = &canvas.pixels[at..at + 3];
+    let actual = &imported.pixels[at..at + 3];
+    assert!(expected[0] < 16 && expected[2] < 128, "{what}, the effect darkens the blue frame: {expected:?}");
+    assert_eq!(expected.len(), actual.len());
+    assert!(expected.iter().zip(actual).all(|(a, b)| a.abs_diff(*b) < 16), "{what}, PDF pixel {actual:?}, canvas pixel {expected:?}");
+}
+
+#[test]
+fn pdf_keeps_a_blurred_type_fill_blended_with_its_frame() {
+    let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let translate = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    for (what, frame_effects) in [
+        ("plain frame", vec![]),
+        ("blurred frame", vec![blur()]),
+        ("offset frame", vec![offset]),
+        ("rasterized and moved frame", vec![rasterize, translate]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = type_over_blue_frame(&mut d, frame_effects);
+        t.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        t.appearance.set_contents_at(1);
+        let fill = t.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects.push(blur());
+        add(&mut d, t);
+
+        assert_pdf_blends_with_blue_frame(&d, what);
+    }
+}
+
+#[test]
+fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut t = type_over_blue_frame(&mut d, vec![]);
+    t.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 8.0).into();
+    t.appearance.set_contents_at(0);
+    t.appearance.stroke_mut().unwrap().effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    add(&mut d, t);
+
+    assert_pdf_blends_with_blue_frame(&d, "Multiply shadow on a Normal stroke");
+}
+
+#[test]
+fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
+    for (stroke, layer) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let text = TextObject::point(Point::new(35.0, 145.0), "H", CharStyle { size: 130.0, ..Default::default() });
+        let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let (fill, line) = if stroke { (Paint::None, red) } else { (red, Paint::None) };
+        clip.appearance = Appearance::basic(fill, line, if stroke { 4.0 } else { 0.0 }).into();
+        let effect = if stroke { shadow() } else { blur() };
+        clip.appearance.effects_mut(Some(usize::from(stroke))).unwrap().push(effect);
+        let region = effects::clip_region_path(&clip).unwrap();
+        let blue = rect(&mut d, Rect::new(75.0, 0.0, 200.0, 200.0), Color::rgb(0.0, 0.0, 1.0));
+        if layer {
+            add(&mut d, clip);
+            add(&mut d, blue);
+            Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        } else {
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(blue)], clip: true });
+            add(&mut d, group);
+        }
+
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut clips = Vec::new();
+        flat.layers[0].walk(&mut |n| {
+            if n.clips()
+                && let Some(first) = n.children().and_then(|ch| ch.first())
+            {
+                clips.push(effects::clip_outline(first));
+            }
+        });
+        assert_eq!(clips, vec![effects::clip_outline(&region)], "stroke {stroke}, layer {layer}");
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let imported = vectorcraft_pdf::import(&pdf).unwrap();
+        assert!(mean_diff(&render(&d), &render(&imported)) < 0.02, "stroke {stroke}, layer {layer}");
+    }
 }

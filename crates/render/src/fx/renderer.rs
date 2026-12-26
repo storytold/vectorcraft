@@ -14,7 +14,7 @@ use super::entries::{
     Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
 };
 use super::pixels::{FilterReach, crop_budget};
-use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
+use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, grid_start, image_size, linear_key, margin_view, note_band_work_fallback,
@@ -1056,6 +1056,19 @@ impl Renderer {
     /// effects, see [`effects::reshape`]) with the raster effects painted around it as for paths,
     /// the art standing for the object's silhouette.
     pub(crate) fn draw_object_fx(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
+        if f.opts.outline
+            && draws_type_rows(a)
+            && let NodeKind::Text(t) = &a.kind
+        {
+            // Outline view leaves raster effects out: live type, with the hairline of its frame or path.
+            let outer = cache.then(|| self.fx_owner.replace(a.clone()));
+            self.draw_text(ctx, f, a, t);
+            if let Some(outer) = outer {
+                self.fx_owner = outer;
+            }
+            self.stats.drawn += 1;
+            return;
+        }
         let (opacity, blend) = self.object_composite(f, a);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(f.symbols, a);
@@ -1159,14 +1172,18 @@ impl Renderer {
             && (!whole_color || drafted)
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
-            // Symbol effects outline their type before drawing, so live foreground
-            // restoration cannot reach it. Evaluate from source inks before separating.
-            let source = f.unseparated.and_then(|symbols| {
-                matches!(a.kind, NodeKind::SymbolInstance { .. }).then(|| f.unseparated_node(a.id).map(|source| (symbols, source))).flatten()
+            // Outlined type generates its glyph colors from the source inks. Separate the
+            // resulting art once, with the generated colors and the original paints together.
+            let type_rows = draws_type_rows(a);
+            let instance = matches!(a.kind, NodeKind::SymbolInstance { .. });
+            let source = f.unseparated.filter(|_| type_rows || instance).and_then(|symbols| {
+                let source = f.unseparated_node(a.id)?;
+                let original = if type_rows { crate::renderer::type_with_source_paints(a, source)? } else { source.clone() };
+                Some((symbols, original))
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
-                    let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
+                    let original = self.make_fx_art_with_inks(symbols, &Arc::new(source), type_rows);
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
@@ -1585,16 +1602,21 @@ impl Renderer {
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+        self.make_fx_art_with_inks(symbols, a, false)
+    }
+
+    fn make_fx_art_with_inks(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, ink_links: bool) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
         let draft = self.three_d_draft;
-        let (art, solids) = effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a)));
+        let (art, solids) =
+            effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a, ink_links)));
         self.stats.three_d_built += solids;
         art
     }
 
     /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.
-    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+    fn built_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, ink_links: bool) -> Arc<Node> {
         let placed = crate::placed_document::shown_resources(symbols, a);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);
@@ -1622,7 +1644,7 @@ impl Renderer {
                 three_d |= art.is_some();
                 art
             })
-            .or_else(|| effects::reshape(Some(doc), a, symbol.as_ref()))
+            .or_else(|| if ink_links { effects::reshape_type_rows_for_proof(doc, a) } else { effects::reshape(Some(doc), a, symbol.as_ref()) })
         {
             Some(r) => r,
             None if container => effects::evaluate_container(Some(doc), a).unwrap_or_else(|| (**a).clone()),
@@ -1692,8 +1714,44 @@ impl Renderer {
     /// drawn as `fx_owner`, so [`Self::draw_text`] takes its glyph geometry from `texts`. For an
     /// instance, `art` is drawn as the art of its symbol ([`Self::in_symbol_art`]), unless the
     /// instance itself is in it, as Crop Marks leaves it: that then draws as an instance does.
+    ///
+    /// Of shadows alone ([`crate::RenderOptions::shadows_only`]), it draws those of the lowest fill or
+    /// stroke of type drawn as its outlines for the raster effects on them, when that one is below the
+    /// characters ([`super::casts_alone`]).
     fn draw_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, art: &Arc<Node>) {
+        let type_pieces = art.children().filter(|_| draws_type_rows(a));
+        let below = &art.extras().type_rows_below;
         if f.opts.shadows_only {
+            if below.start == 0
+                && !below.is_empty()
+                && let Some(rows) = type_pieces.and_then(|pieces| pieces.first())
+                && rows
+                    .appearance
+                    .items
+                    .iter()
+                    .find(|i| effects::paints(i))
+                    .is_some_and(|i| super::bounds::item_raster(rows, i).iter().any(RasterFx::is_below))
+            {
+                self.draw_node(ctx, f, rows, true);
+            }
+            return;
+        }
+        if let Some(pieces) = type_pieces
+            && f.opts.highlight_substitutions
+            && !f.opts.outline
+        {
+            // The highlights go over the type's fills and strokes below its characters, as in live type.
+            let (under, over) = pieces.split_at(below.end.min(pieces.len()));
+            let part = |pieces: &[Arc<Node>]| {
+                let mut part = (**art).clone();
+                if let Some(children) = part.children_mut() {
+                    *children = pieces.to_vec();
+                }
+                part
+            };
+            self.draw_node(ctx, f, &part(under), true);
+            self.draw_outlined_type_highlights(ctx, f, a);
+            self.draw_node(ctx, f, &part(over), true);
             return;
         }
         if let Some(shown) = shown_symbol(f.symbols, a) {

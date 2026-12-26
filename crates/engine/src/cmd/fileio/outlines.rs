@@ -466,7 +466,7 @@ fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mu
     }
     // The effects of a fill or stroke work on type as one shape, and on each piece of its outlines
     // (such as those of a run of another color) by itself.
-    let painted_with_effects = |item: &AppearanceItem| effects::paints(item) && item.effects().iter().any(|e| e.visible);
+    let painted_with_effects = |item: &AppearanceItem| effects::draws(item) && item.effects().iter().any(|e| e.visible);
     let fits = n.appearance.has_unplaced_gradient()
         || effects::has_geometry(&n.appearance.effects)
         || effects::has_crop_marks(n)

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::appearance::{MAX_RASTERIZE, effects_paint_without_input};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -530,6 +531,38 @@ fn opacity(p: &Value) -> f32 {
     (num(p, "opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32
 }
 
+/// The blend mode raster effect `e` paints with (`None`: not a raster effect, or one without).
+pub fn effect_mode(e: &Effect) -> Option<BlendMode> {
+    raster_effects(std::slice::from_ref(e)).first().and_then(RasterFx::mode)
+}
+
+/// The raster effects of `n` and its painted fills and strokes below `row`.
+/// Guides and clipping paths that paint nothing have no raster effects.
+pub fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
+    if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
+        return vec![];
+    }
+    let rows = n.appearance.items.iter().take(row).filter(|i| crate::draws_effects(n, i)).map(AppearanceItem::effects);
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| raster_effects_of(e, n.id.0)).collect()
+}
+
+/// Whether all raster effects paint below their source, with no effect on a row at or above `over`.
+pub fn below_only_from(n: &Node, over: usize) -> bool {
+    let over = n.appearance.items.iter().skip(over).filter(|i| crate::draws_effects(n, i));
+    raster_fx_below(n, n.appearance.items.len()).iter().all(RasterFx::is_below) && over.flat_map(|i| raster_effects(i.effects())).next().is_none()
+}
+
+/// The index of the first appearance row with art below it, ignoring the painted type frame.
+pub fn over_art_without_frame(n: &Node) -> usize {
+    let items = &n.appearance.items;
+    let painted = items.iter().position(crate::draws).map_or(items.len(), |i| i + 1);
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
+        painted.min(n.appearance.contents_at())
+    } else {
+        painted
+    }
+}
+
 /// The visible raster effects of `effects`, in stack order, each following the Transform effects
 /// listed after it ([`followed`]). This is for lists whose Transform effects have been applied, and
 /// for asking which effects there are: one listed before a Transform effect with Random on is read as
@@ -594,18 +627,63 @@ pub fn has_raster_effects(n: &Node) -> bool {
     raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
 }
 
+/// Whether `effects`, those of an object whose art paints nothing, leave pixels: a Rasterize on
+/// white or an SVG filter that can create pixels ([`effects_paint_without_input`]). The outline
+/// of the object is taken to have an area.
+pub fn paints_without_input(effects: &[Effect]) -> bool {
+    paints_without_input_with(effects, true, can_create_pixels)
+}
+
+/// Do the effects of `item` itself, whether it is visible or not, leave pixels where its paint gives
+/// none, as a Rasterize on white does? The outline of a stroke of no weight has no area for Create
+/// Clipping Mask to clip to.
+pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
+    let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    paints_without_input_with(item.effects(), !weightless, can_create_pixels)
+}
+
+/// Do the opacity and blend mode of `item` act on its paint alone, under pixels that its effects
+/// create and that stay as they are? They do under a Rasterize on white, whose background is opaque,
+/// and on a stroke of no weight, which has no paint for them to act on, when its effects draw.
+pub(crate) fn fades_only_paint(item: &AppearanceItem) -> bool {
+    let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    let reads = |e: &Effect| (weightless || e.id == crate::RASTERIZE) && can_create_pixels(e);
+    paints_without_input_with(item.effects(), !weightless, reads)
+}
+
+/// [`effects_paint_without_input`] where a Transform effect places the image of the effects before it
+/// as [`rasterize_stage`] and [`placed_image_end`] read the list: only Transform effects after the
+/// last visible effect that is neither a raster effect nor a Transform effect do.
+fn paints_without_input_with(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool) -> bool {
+    let start = effects.iter().rposition(|e| e.visible && !crate::is_raster(&e.id) && e.id != "distort.transform").map_or(0, |i| i + 1);
+    let rest = effects[start..].as_ptr_range();
+    effects_paint_without_input(effects, area, reads, |e| rest.contains(&std::ptr::from_ref(e)) && may_place_image(e))
+}
+
+/// Whether a Transform effect can place an image when the object's id is unknown. With Random on,
+/// the movement depends on the object's share of each value.
+fn may_place_image(e: &Effect) -> bool {
+    let p = merged_params(&e.id, &e.params);
+    flag(&p, "objects", true) && (flag(&p, "random", false) || transform_image_places(&p, 0).is_some())
+}
+
+/// An SVG filter can create pixels when it is readable and may draw without painted input.
+fn can_create_pixels(e: &Effect) -> bool {
+    e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some_and(|f| !f.needs_input())
+}
+
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
-/// SVG filter can. `brush_art` gives the art of a stroke's brush, which draws under a gradient with
-/// only clear stops too, and may place no copy. It is asked only about brushed strokes with raster
-/// effects. What is looked at comes off `left`, as in [`crate::art_draws`].
+/// SVG filter that can create pixels draw. `brush_art` gives the art of a stroke's brush, which
+/// draws under a gradient with only clear stops too, and may place no copy. It is asked only about
+/// brushed strokes with raster effects. What is looked at comes off `left`, as in [`crate::art_draws`].
 pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
     let draw = |effects: &[Effect], drawn: bool| {
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
         }
-        raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
+        paints_without_input(effects)
     };
     let mut item_draws = |i: &AppearanceItem| {
         // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
@@ -613,7 +691,7 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usi
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return i.opacity() > 0.0 && draw(i.effects(), drawn);
         }
-        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
+        item_paints_without_input(i) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
     };
     draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))
 }
@@ -944,6 +1022,12 @@ impl ImageDraws {
     }
 }
 
+/// The number of image placements made by a Transform effect that moves or copies the image.
+fn transform_image_places(p: &Value, seed: u64) -> Option<usize> {
+    let (map, copies) = crate::distort::transform_map(Rect::ZERO, p, seed);
+    (copies > 0 || map != Affine::IDENTITY).then_some(copies + 1)
+}
+
 /// The visible effects of `effects`, those of the object `seed` names, after its first visible
 /// Rasterize effect, without the Transform effects that leave the art where it is (Transform Objects
 /// off, or no move and no copies). Those at `moves_art` ([`within_image_limits`]) move the art that a
@@ -964,8 +1048,7 @@ fn image_steps(effects: &[Effect], moves_art: &[usize], seed: u64) -> Option<Vec
         if moves_art.binary_search(&i).is_ok() {
             return Some(ImageStep::Other);
         }
-        let (map, copies) = crate::distort::transform_map(Rect::ZERO, &p, seed);
-        (copies > 0 || map != Affine::IDENTITY).then_some(ImageStep::Move(copies + 1))
+        transform_image_places(&p, seed).map(ImageStep::Move)
     };
     Some(effects.iter().enumerate().skip(first + 1).filter(|(_, e)| e.visible).filter_map(|(i, e)| Some((i, step(i, e)?))).collect())
 }
@@ -1105,9 +1188,6 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
     let ImageRun { at, tail, .. } = last_image_run(&n.appearance.effects, moves_art(n), n.id.0)?;
     (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
 }
-
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
 pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {

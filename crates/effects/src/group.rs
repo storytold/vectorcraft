@@ -643,7 +643,7 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
 }
 
 /// `l`, a path or compound path from [`leaves`], as the shape its paint draws: when all its fills and
-/// strokes that paint have the same visible geometry effects and those make one shape of them, the
+/// strokes that draw have the same visible geometry effects and those make one shape of them, the
 /// effects are applied to its geometry and removed from them. Otherwise (an inset fill in a plain
 /// stroke) its fills and strokes draw different shapes around its path: `l` stays as it is, and the
 /// shapes the operation leaves keep the effects. So it does with a live-effect plug-in that paints
@@ -651,7 +651,7 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
 fn shaped_by_paint(doc: Option<&Document>, mut l: Node) -> Node {
     let of = |i: &AppearanceItem| -> Vec<Effect> { i.effects().iter().filter(|e| e.visible && crate::is_geometry(&e.id)).cloned().collect() };
     let items = &l.appearance.items;
-    let mut painting = items.iter().filter(|i| paints(i));
+    let mut painting = items.iter().filter(|i| draws(i));
     let Some(fx) = painting.next().map(of).filter(|fx| !fx.is_empty()) else { return l };
     if painting.any(|i| of(i) != fx) || crate::has_painted_effects(&l) {
         return l;
@@ -661,7 +661,7 @@ fn shaped_by_paint(doc: Option<&Document>, mut l: Node) -> Node {
     let mut shape: Option<PathData> = None;
     let mut shaped = vec![];
     for i in items {
-        if !paints(i) {
+        if !draws(i) {
             shaped.push(i.clone());
             continue;
         }
@@ -2072,11 +2072,18 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
         }
 }
 
+/// Does `item` draw anything: does it paint ([`paints`]), or is it a stroke of no weight whose own
+/// effects create pixels without painted input, such as a Rasterize on white or an SVG filter with
+/// a flood ([`crate::raster::item_paints_without_input`])?
+pub fn draws(item: &AppearanceItem) -> bool {
+    paints(item) || (item.visible() && !item.paint().is_none() && crate::raster::item_paints_without_input(item))
+}
+
 /// Does `item` make a piece of its own when a path's fills and strokes are taken apart: does it
-/// paint, or does it stand for an open path that a vector file holds unpainted
+/// draw ([`draws`]), or does it stand for an open path that a vector file holds unpainted
 /// ([`vectorcraft_doc::open_fills::OpenFill::Outline`])?
 pub(crate) fn makes_piece(item: &AppearanceItem) -> bool {
-    paints(item) || matches!(item, AppearanceItem::Fill(f) if f.open == vectorcraft_doc::open_fills::OpenFill::Outline)
+    draws(item) || matches!(item, AppearanceItem::Fill(f) if f.open == vectorcraft_doc::open_fills::OpenFill::Outline)
 }
 
 /// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
@@ -2092,18 +2099,18 @@ fn has_visible_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
 }
 
-/// Do the own fills or strokes of `n`, a group or layer, paint anything?
+/// Do the own fills or strokes of `n`, a group or layer, draw anything ([`draws`])?
 pub(crate) fn has_own_paint(n: &Node) -> bool {
-    is_container(n) && n.appearance.items.iter().any(paints)
+    is_container(n) && n.appearance.items.iter().any(draws)
 }
 
 /// Does `n`, a group or layer, have an appearance of its own to evaluate: a fill or stroke that
-/// paints, or a visible effect other than Pathfinder (evaluated by [`pathfinder_children`])?
+/// draws, or a visible effect other than Pathfinder (evaluated by [`pathfinder_children`])?
 pub fn has_container_appearance(n: &Node) -> bool {
     is_container(n) && (has_own_paint(n) || n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)))
 }
 
-/// Does `n`, a group, have fills or strokes of its own that paint ([`paints`]), and no geometry or
+/// Does `n`, a group, have fills or strokes of its own that draw ([`draws`]), and no geometry or
 /// Pathfinder effects, which change the art they paint?
 pub fn has_plain_group_paint(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. }) && has_own_paint(n) && !crate::has_geometry(&n.appearance.effects) && !has_pathfinder(n)
@@ -2130,7 +2137,7 @@ pub fn paint_groups(doc: Option<&Document>, art: &mut Node) -> bool {
     }
     let mut painted = true;
     if has_plain_group_paint(art) {
-        let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+        let rows = art.appearance.items.iter().filter(|i| draws(i)).count();
         let shapes = most_shapes(art);
         if vectorcraft_doc::live::charge_generated(rows.saturating_mul(shapes + usize::from(shapes > 1))) {
             if let Some(evaluated) = evaluate_container(doc, art) {
@@ -2245,7 +2252,9 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 
 /// One of a container's own fills or strokes as art: `item` painting every shape of `shapes`, an
 /// unplaced gradient placed across `bounds` (the whole group). Several shapes share the item's
-/// opacity and blend mode as one layer, as one fill would. `None` when there are no shapes.
+/// opacity and blend mode as one layer, as one fill would. An item with a Rasterize on white keeps
+/// them on each path, where they fade and blend its paint and not the white background
+/// ([`crate::raster::fades_only_paint`]). `None` when there are no shapes.
 pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
     if shapes.is_empty() {
         return None;
@@ -2257,14 +2266,18 @@ pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, F
     if let [(path, rule)] = shapes {
         return Some(shape_node(id, path.clone(), *rule, ap));
     }
-    let (opacity, blend) = (item.opacity(), item.blend());
-    match &mut ap.items[0] {
-        AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, Default::default()),
-        AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, Default::default()),
+    let shared = !crate::raster::fades_only_paint(item);
+    if shared {
+        match &mut ap.items[0] {
+            AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, Default::default()),
+            AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, Default::default()),
+        }
     }
     let children = shapes.iter().map(|(p, r)| Arc::new(shape_node(id, p.clone(), *r, ap.clone()))).collect();
     let mut g = Node::group(id, children);
-    (g.opacity, g.blend) = (opacity, blend);
+    if shared {
+        (g.opacity, g.blend) = (item.opacity(), item.blend());
+    }
     Some(g)
 }
 
@@ -2545,7 +2558,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
 /// Pathfinder effect, whose result those paint, not there either: the art holds the shapes the group
 /// draws and is no Shaper group.
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    evaluate_container_rows(doc, n, paints)
+    evaluate_container_rows(doc, n, draws)
 }
 
 /// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
@@ -2600,7 +2613,7 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node, keep: fn(&Appea
 /// those of the members of a group in it with geometry effects of its own.
 pub(crate) fn evaluate_live_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let _refused = RefusedScope::enter_drawing(doc);
-    evaluated_container(doc, n, paints).map(|(art, _)| art)
+    evaluated_container(doc, n, draws).map(|(art, _)| art)
 }
 
 /// [`evaluate_container_carrying`] of `n` with the 3D effects that its members still have left on them.
@@ -2801,19 +2814,19 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// those of `n`, as its own fills and strokes take their geometry.
 fn pinned_own_appearance(doc: &Document, n: &Node) -> Option<Appearance> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        let (_, _, source) = copied_container_source(Some(doc), n, t, paints);
+        let (_, _, source) = copied_container_source(Some(doc), n, t, draws);
         let pinned = pinned_container_appearance(doc, &source)?;
         let mut out = (*n.appearance).clone();
         out.items = pinned.items;
         return Some(out);
     }
-    let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n, paints)?;
+    let PreparedContainer { mut m, carry, .. } = prepare_container(Some(doc), n, draws)?;
     drop_shaper_sources(&mut m);
     let bounds = crate::reshape::clip_bounds(&m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;
     for (item, original) in out.items.iter_mut().zip(&n.appearance.items) {
-        if paints(original)
+        if draws(original)
             && matches!(original.paint(), Paint::Gradient(g) if !g.is_placed())
             && let Some(pinned) = crate::pinned_gradient_item(original, bounds, &[&carry])
         {

@@ -250,10 +250,12 @@ fn check_bridge_parent(parent: &Node) -> Result<()> {
 }
 
 fn reshapes_cut_members(node: &Node) -> bool {
+    // A Rasterize on white draws on a fill or stroke at 0% opacity too.
+    let shows = |item: &AppearanceItem| effects::draws(item) && (item.opacity() > 0.0 || effects::item_paints_without_input(item));
     effects::has_pathfinder(node)
         || effects::addons::halftone::has_halftone(node)
         || node.appearance.effects.iter().any(|effect| effect.visible && (effects::is_geometry(&effect.id) || effects::is_three_d(&effect.id)))
-        || node.appearance.items.iter().any(|item| item.opacity() > 0.0 && effects::paints(item) && effects::has_geometry(item.effects()))
+        || node.appearance.items.iter().any(|item| shows(item) && effects::has_geometry(item.effects()))
 }
 
 fn cut_destination(doc: &Document, name: &str) -> Result<Option<NodeId>> {

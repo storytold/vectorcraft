@@ -62,7 +62,7 @@ fn stay_outside(n: &Node) -> bool {
     offsets_stay_outside(n)
         || n.locked
         || n.knockout == Knockout::On
-        || (!n.clips() && n.appearance.items.iter().any(effects::paints))
+        || (!n.clips() && n.appearance.items.iter().any(effects::draws))
         || n.appearance.effects.iter().any(reshapes)
 }
 

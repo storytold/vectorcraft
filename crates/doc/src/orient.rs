@@ -214,8 +214,10 @@ impl Node {
     /// Returns whether this is an unclipped container with no members that add selection bounds.
     /// `painted` indicates that an enclosing container paints along its members.
     pub fn all_group_members_hidden(&self, painted: bool) -> bool {
-        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
-            && self.drawn_children().all(|child| child.adds_no_selection_bounds(painted || self.appearance.paints_members()))
+        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && {
+            let painted = painted || self.appearance.paints_members();
+            self.drawn_children().all(|child| child.adds_no_selection_bounds(painted))
+        }
     }
 
     /// Returns whether this member contributes no selection bounds. A clip group or clip layer
@@ -267,7 +269,7 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, members)) = children.split_first() else { return false };
-                if members.iter().any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                if members.iter().any(|child| child.shows_art()) || self.appearance.paints_members() {
                     return true;
                 }
                 let paint = clip.clip_paint();
