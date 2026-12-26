@@ -123,6 +123,9 @@ fn wrong_field_values_are_refused() {
         assert!(set(&app, field, wrong.clone()).is_err(), "{field}: {wrong}");
         assert_eq!(fields(&app), before);
     }
+    // A refused field undoes the ones set with it.
+    crate::dialogs::batch::refused_in::<AddArtDialog>(&app, &[("characters", json!("AB")), ("art", json!("link"))]);
+    assert_eq!(fields(&app), before);
     set(&app, "scale", Value::Null).unwrap();
     assert_eq!(fields(&app)["scale"], Value::Null);
 }

@@ -8,7 +8,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
+    Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, WrapWidth,
+    announce,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::Text;
@@ -32,8 +33,10 @@ use vectorcraft_engine::font_export::{
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
 pub(crate) mod add_art;
+pub(crate) mod auto_kern;
 #[cfg(not(target_arch = "wasm32"))]
 mod install;
+mod letter_grid;
 mod live_preview;
 mod master_view;
 mod preview_well;
@@ -195,6 +198,12 @@ pub(crate) struct Studio {
     features: Features,
     sequence: String,
     pairs: String,
+    /// The record of Auto Space and Kern, as the font settings save it.
+    #[serde(rename = "autoKerning", skip_serializing_if = "String::is_empty")]
+    auto_kerning: String,
+    /// The run of Auto Space and Kern, and its options.
+    #[serde(skip)]
+    auto_kern: auto_kern::AutoKern,
     sample: String,
     baseline: Option<u16>,
     #[serde(rename = "autoSpace")]
@@ -228,6 +237,9 @@ pub(crate) struct Studio {
     /// The live preview of the drawing and font settings.
     #[serde(skip)]
     live: live_preview::LivePreview,
+    /// The letters of the font on the Glyphs tab.
+    #[serde(skip)]
+    letters: letter_grid::Letters,
     /// The installed font of the drawing.
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
@@ -244,6 +256,11 @@ pub(crate) struct Studio {
     /// Which new message below the settings still has to scroll into view.
     #[serde(skip)]
     show_message: Option<Message>,
+    /// Whether the status of the installed font scrolls into view once more when the preview is drawn, which adds the line
+    /// with the mapped characters above it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    status_moves: bool,
     #[serde(skip)]
     spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
@@ -522,7 +539,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                     }
                 }
                 for (key, original) in colors {
-                    ui.horizontal_wrapped(|ui| {
+                    list_row(ui, key, |ui| {
                         Text::new(format!("#{key}")).show(ui);
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
@@ -712,6 +729,8 @@ impl Studio {
                 let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?.to_owned();
                 let studio = app.ui.font_studio.as_mut().ok_or("The font project closed.")?;
                 studio.features = features;
+                studio.auto_kerning = vectorcraft_engine::font_auto_kern::record_after_import(&studio.pairs, &pairs, &studio.auto_kerning);
+                studio.auto_kern.settings_changed();
                 studio.pairs = pairs;
                 studio.drop_preview();
                 studio.checked_format = None;
@@ -767,10 +786,21 @@ impl Studio {
         Ok(())
     }
 
-    fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
-        let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+    /// The settings shown, as `document.setFontSettings` takes them.
+    fn settings_value(&self) -> Result<serde_json::Value, String> {
+        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
-        session.execute("document.setFontSettings", &value).map(|_| ()).map_err(|e| match e {
+        Ok(value)
+    }
+
+    fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
+        let value = self.settings_value()?;
+        self.save(session, &value)
+    }
+
+    /// Saves the font settings `value` in the drawing.
+    fn save(&mut self, session: &mut vectorcraft_engine::Session, value: &serde_json::Value) -> Result<(), String> {
+        session.execute("document.setFontSettings", value).map(|_| ()).map_err(|e| match e {
             vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
             other => other.to_string(),
         })?;
@@ -791,7 +821,12 @@ impl Studio {
 
     /// Drops everything made from the settings before the user changed them.
     fn settings_changed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.status_moves = false;
+        }
         self.suggestion = None;
+        self.auto_kern.settings_changed();
         self.drop_preview();
         self.error.clear();
         self.outline_error = None;
@@ -802,11 +837,14 @@ impl Studio {
         self.clear_specimen_notice();
     }
 
-    /// Settings read again from the drawing keep the window state, including its picture, pending preview job,
+    /// Settings read again from the drawing keep the window state, including its picture, pending preview job, letters,
     /// measured heights, export format and installed font. The pending preview job becomes stale.
     fn keep_window_state(&mut self, before: Studio) {
         self.live = before.live;
         self.live.restart();
+        self.auto_kern = before.auto_kern;
+        self.auto_kern.settings_changed();
+        self.letters = before.letters;
         self.parts = before.parts;
         self.export_format = before.export_format;
         #[cfg(not(target_arch = "wasm32"))]
@@ -830,7 +868,7 @@ impl Studio {
         }
     }
 
-    /// The glyphs of these settings in `doc`, checked for an export in the format `ext`. The preview has the format "".
+    /// The glyphs of these settings in `doc`, checked for an export in the format `ext`.
     fn compile_letters(&mut self, doc: &vectorcraft_doc::Document, ext: &str) -> Result<Letters, String> {
         let baseline = self.baseline.unwrap_or(800);
         let mut letters = collect_with_metrics(doc, &self.sequence, baseline, self.auto_space, self.margin, &self.features, ext)?;
@@ -849,7 +887,7 @@ impl Studio {
     fn proof_picture(&self, letters: &Letters) -> Result<(Vec<u8>, live_preview::Picture), String> {
         let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
         let art = vectorcraft_engine::font_sample::SampleArt::new(&bytes, self.sample_text(), letters, &self.features)?;
-        Ok((bytes, live_preview::Picture::new(art)))
+        Ok((bytes, live_preview::Picture::new(art, letters)))
     }
 
     /// Checks the outlines, then whether the font builds as TTF. The outline report shows also when the font does not
@@ -901,11 +939,21 @@ impl Studio {
             set_import_error(app, error);
             return;
         }
+        if action == "open" {
+            clear_panel_error(app);
+            if let Err(error) = app.run("file.open", serde_json::json!({}))
+                && error != "cancelled"
+            {
+                self.fail(error);
+            }
+            return;
+        }
         let result = match action {
             "settings" => self.store(&mut app.session),
             "metric-link-set" => self.set_metric_link(&mut app.session),
             "metric-link-update" => self.update_metric_links(&mut app.session, self.features.clone()),
             "check" => self.check(app),
+            "auto-kern" => auto_kern::start(self, app),
             _ => self.build(app, action),
         };
         self.show_message = self.suggestion.is_some().then_some(Message::Suggestion);
@@ -1131,12 +1179,10 @@ impl Studio {
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
         let letters = self.compile_letters(doc, ext)?;
-        if ext.is_empty() || ext == "spacing" {
+        if ext == "spacing" {
             let (bytes, picture) = self.proof_picture(&letters)?;
-            if ext == "spacing" {
-                self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
-                self.show_results = Some(Results::SpacingProof);
-            }
+            self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, self.sample_text(), &letters, &self.features)?);
+            self.show_results = Some(Results::SpacingProof);
             self.preview = Some(picture.art.clone());
             self.live.settle(Ok(picture));
             return Ok(());
@@ -1687,6 +1733,15 @@ fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&m
     });
 }
 
+/// A row of a [`control_list`] whose controls continue on a new line. Each line is as high as its own tallest control, in
+/// the pass that measures the section around the list and in the pass that paints it, so the section shows the last line
+/// whole. In a line of `ui.horizontal_wrapped`, a control shorter than the line above takes its own height while it is
+/// measured and the height of the line above once it is painted. The ids of the controls belong to `key`, so a focused one
+/// keeps the focus when the rows above it change.
+fn list_row(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut controls: impl FnMut(&mut egui::Ui)) {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room).id_salt(key).show(ui, |ui, _| controls(ui));
+}
+
 /// Scrolls the [`control_list`] around `control`, which shows its rows in `view`, when the control takes the focus outside of `view`.
 /// The dialog's body scrolls by itself to a control that the list shows ([`reveal_focused`]).
 fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
@@ -1943,6 +1998,18 @@ fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
 // Keep their shared mapping lazy so collapsed sections do no mapping work.
 type FrameGlyphMapping = std::cell::OnceCell<Result<Vec<(char, usize)>, String>>;
 
+/// Why no artboard can be added to `doc` for another character: `sequence` or the saved settings map the artboards in
+/// order, or the font is full with its `mapped` glyphs.
+fn add_refusal(doc: &vectorcraft_doc::Document, sequence: &str, mapped: usize) -> Option<&'static str> {
+    if !sequence.is_empty() || require_saved_artboard_name_mapping(doc).is_err() {
+        Some(ARTBOARD_NAME_MAPPING_GUIDANCE)
+    } else if mapped >= MAX_MAPPED_GLYPHS {
+        Some(tl_later!("The font already has the maximum number of mapped glyphs."))
+    } else {
+        None
+    }
+}
+
 fn coverage_ui(
     ui: &mut egui::Ui,
     studio: &mut Studio,
@@ -1984,15 +2051,7 @@ fn coverage_ui(
             }
         }
         if !missing.is_empty() {
-            let by_name = studio.sequence.is_empty() && require_saved_artboard_name_mapping(doc).is_ok();
-            let at_capacity = glyphs.len() >= MAX_MAPPED_GLYPHS;
-            let unavailable = if !by_name {
-                Some(ARTBOARD_NAME_MAPPING_GUIDANCE)
-            } else if at_capacity {
-                Some("The font already has the maximum number of mapped glyphs.")
-            } else {
-                None
-            };
+            let unavailable = add_refusal(doc, &studio.sequence, glyphs.len());
             if let Some(reason) = unavailable {
                 Notice::new(Tone::Neutral, tr(reason)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
@@ -2305,24 +2364,38 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
-/// Drops the import choices of a closed Create Font and stops the updates of its installed font.
+/// Drops the import choices of a closed Create Font, and stops its kerning runs and the updates of its installed font.
 fn window_closed(app: &mut VectorcraftApp) {
     app.ui.font_import_pick = None;
     app.ui.font_import_collection = None;
     app.ui.font_import_coverage = None;
+    for studio in app.ui.font_studio.iter_mut().chain(app.ui.font_drafts.values_mut()) {
+        studio.auto_kern.cancel();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     install::window_closed(app);
+}
+
+/// Drops the drafts and export warnings of closed documents, and stops their kerning runs.
+fn forget_closed_documents(app: &mut VectorcraftApp) {
+    if !app.ui.font_drafts.is_empty() {
+        app.ui.font_drafts.retain(|uid, studio| {
+            let open = app.session.documents().iter().any(|doc| doc.uid == *uid);
+            if !open {
+                studio.auto_kern.cancel();
+            }
+            open
+        });
+    }
+    if !app.ui.font_export_warnings.is_empty() {
+        app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
+    }
 }
 
 /// Shows Create Font as a modeless dialog layer of the window, so the pointer and the wheel over it stay in it.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    if !app.ui.font_drafts.is_empty() {
-        app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
-    }
-    if !app.ui.font_export_warnings.is_empty() {
-        app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
-    }
+    forget_closed_documents(app);
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
         window_closed(app);
         app.ui.font_studio_view.follow_import(false);
@@ -2442,6 +2515,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     dialog.show(ui, |ui, _| {
         dropped_art = dropped_art.take().or_else(|| add_art::dropped(ui, st.map(|st| (st.uid, st.reverts))?));
         let body_width = ui.max_rect().width();
+        // The tabs and the open settings can take less than the contents need for their wide layout.
+        if fit_rect.is_none() {
+            ui.set_min_width(window::OPENING.min(ui.available_width()));
+        }
         let scroll = ui.push_id(uid, |ui| contents.show(ui)).inner;
         if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
             let scrollbar = if scroll.content.y > scroll.inner.height() { ui.spacing().scroll.allocated_width() } else { 0. };
@@ -2533,17 +2610,23 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         }
     }
     add_art::asked(app, &mut s, &ctx, add_art, dropped_art.as_deref());
-    if let Some(ext) = action {
+    if open {
+        auto_kern::save_result(&mut s, app, &ctx);
+    }
+    let kern_asked = std::mem::take(&mut app.ui.font_studio_view.auto_kern) && uid.is_some() && open;
+    if let Some(ext) = action.or(kern_asked.then_some("auto-kern")) {
         s.perform_action(app, ext);
     }
     apply_collection_action(app, &ctx, collection, open);
     apply_coverage_action(app, &mut s, &ctx, coverage, open);
     if open {
         live_preview::update(&mut s, app, &ctx, preview);
+        letter_grid::update(&mut s, app, &ctx, preview);
         #[cfg(not(target_arch = "wasm32"))]
         install::update(&mut s, app, &ctx, asked_install);
     } else {
         // `window_closed` reaches only the settings in the window state, and these are not back there yet.
+        s.auto_kern.cancel();
         #[cfg(not(target_arch = "wasm32"))]
         s.install.window_closed();
         window_closed(app);
@@ -2876,7 +2959,8 @@ mod tests {
         let uid = app.session.active().unwrap().uid;
         let revision = app.session.active().unwrap().revision;
         let picker = crate::tests::picks::scripted_browser(&mut app);
-        let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
+        let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20, VA -20".into(), ..Default::default() };
+        studio.auto_kerning = "AV -20, VA -20".into();
         studio.perform_action(&mut app, "fea-import");
         app.ui.font_studio = Some(studio);
         assert_eq!(picker.requests()[0].filters[0].extensions, ["fea"]);
@@ -2884,6 +2968,7 @@ mod tests {
         file_asks::poll(&mut app);
         let mut studio = app.ui.font_studio.take().unwrap();
         assert_eq!(studio.pairs, "AV -80");
+        assert_eq!(studio.auto_kerning, "AV -20", "a pair that the file took away was not deleted by hand");
         assert_eq!(app.session.active().unwrap().revision, revision);
         assert!(!app.session.active().unwrap().doc.unknown.contains_key(KEY));
 
@@ -4418,6 +4503,7 @@ mod tests {
         app.run("type.createFont", json!({})).unwrap();
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
+        open_section(&mut panel, "Import font outlines");
         panel.type_into("Characters to import", "A");
         let choose = "Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC";
         panel.focus(choose);
@@ -4522,6 +4608,7 @@ mod tests {
         app.run("type.createFont", json!({})).unwrap();
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
+        open_section(&mut panel, "Import font outlines");
         panel.type_into("Characters to import", "A");
         let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
 
@@ -4562,6 +4649,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         assert!(!panel.shows("More font actions"));
+        open_section(&mut panel, "Import font outlines");
         assert!(panel.shows_role("Characters to import", Role::TEXT_INPUT));
         panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.focused("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"));
@@ -4586,16 +4674,23 @@ mod tests {
         file_asks::poll(&mut panel.app());
         panel.frame();
         assert_eq!(panel.app().session.active().unwrap().doc.artboards[0].name, "U+0041");
-        assert!(panel.texts().iter().any(|(text, _)| text == "Family"));
+        assert!(panel.shows("Family and characters"));
 
-        panel.click("Import font outlines");
-        panel.advance(1.);
+        // With a drawing, the import is below the letter grid, where the settings scroll: each control takes the focus,
+        // which scrolls it into view, before the pointer uses it.
+        panel.focus_role("Import font outlines", Role::BUTTON);
+        settle_preview(&mut panel);
+        open_section(&mut panel, "Import font outlines");
+        panel.focus_role("Characters to import", Role::TEXT_INPUT);
+        settle_preview(&mut panel);
         panel.type_into("Characters to import", "A");
+        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        settle_preview(&mut panel);
         panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
         assert!(panel.app().session.close_document(0));
         panel.frame();
         assert!(panel.shows("Import font outlines"));
-        assert!(!panel.texts().iter().any(|(text, _)| text == "Family"));
+        assert!(!panel.shows("Family and characters"));
         picker.answer_contents(&[("proof.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -4619,6 +4714,7 @@ mod tests {
         app.run("type.createFont", json!({}))?;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
+        open_section(&mut panel, "Import font outlines");
         panel.type_into("Characters to import", "A");
         let choose = "Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC";
         for cancel in [true, false] {
@@ -4654,7 +4750,7 @@ mod tests {
         Ok(())
     }
 
-    fn coverage_fixture(characters: &str) -> Result<Vec<u8>, String> {
+    pub(super) fn coverage_fixture(characters: &str) -> Result<Vec<u8>, String> {
         let mut doc = Document::new(300., 500.);
         let layer = doc.layers[0].id;
         let template = doc.artboards[0].clone();
@@ -4687,7 +4783,7 @@ mod tests {
         app.run("type.createFont", json!({}))?;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        panel.click("Browse font characters");
+        panel.click("Import from a Font…");
         picker.answer_contents(&[("Browse.ttf", &font)]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -4729,7 +4825,7 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
         for cancel in [true, false] {
-            panel.click("Browse font characters");
+            panel.click("Import from a Font…");
             picker.answer_contents(&[("Poster.ttc", &data)]);
             file_asks::poll(&mut panel.app());
             panel.frame();
@@ -4769,7 +4865,7 @@ mod tests {
         app.run("type.createFont", json!({}))?;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        panel.click("Browse font characters");
+        panel.click("Import from a Font…");
         picker.answer(&[path]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -4777,7 +4873,7 @@ mod tests {
         panel.click("Choose font for import");
         assert_eq!(picker.requests().len(), 2);
         assert!(panel.app().session.documents().is_empty());
-        assert_eq!(panel.value_role("Characters to import", Role::TEXT_INPUT).as_deref(), Some("A"));
+        assert_eq!(panel.app().ui.font_studio.as_ref().map(|studio| studio.import_characters.clone()).as_deref(), Some("A"));
         picker.answer(&[path]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -4808,7 +4904,7 @@ mod tests {
         app.run("type.createFont", json!({}))?;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
-        panel.click("Browse font characters");
+        panel.click("Import from a Font…");
         picker.answer(&[path]);
         file_asks::poll(&mut panel.app());
         panel.frame();
@@ -4852,6 +4948,7 @@ mod tests {
         app.run("type.createFont", json!({}))?;
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 800.));
+        open_section(&mut panel, "Import font outlines");
         panel.type_into("Characters to import", "A");
         for chosen in [None, Some(1)] {
             panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
@@ -5002,6 +5099,9 @@ mod tests {
                 assert!(shown(&panel, field), "document {doc} shows the {field} field");
             }
         }
+        // The section is open in the other document, whose font has no name yet.
+        open_tab(&mut panel, "Glyphs");
+        open_section(&mut panel, "Family and characters");
         for (tab, value, fields) in [
             ("Features", "f=g", sections.map(|(_, field)| field)),
             ("Features", "a=b", sections.map(|(_, field)| field)),
@@ -5133,7 +5233,7 @@ mod tests {
         family_drawing(&mut app, "bold")?;
         let mut studio = family_drawing(&mut app, "regular")?;
         let picker = crate::tests::picks::scripted(&mut app);
-        for action in ["", "spacing", "validate"] {
+        for action in ["spacing", "validate"] {
             studio.specimen_sizes = Some(vec![72., 36.]);
             studio.perform_action(&mut app, action);
             assert!(studio.error.is_empty(), "{action}: {}", studio.error);
@@ -5601,7 +5701,6 @@ mod tests {
         panel.exact_window(egui::vec2(320., 1600.)).frame();
         panel.frame();
 
-        // The first control on the Glyphs tab.
         panel.focus_role("Import font outlines", Role::BUTTON);
         assert!(panel.focused_role("Import font outlines", Role::BUTTON), "Import font outlines receives focus");
         for action in ["More font actions", "Export TTF"] {
@@ -5644,9 +5743,18 @@ mod tests {
         let tabs: [TabControls; 6] = [
             (
                 "Glyphs",
-                &["Import font outlines", "Glyph components and anchors", "Assign glyph artboards", "Glyph coverage", "Character set coverage"],
+                &[
+                    "Import font outlines",
+                    "Glyph components and anchors",
+                    "Assign glyph artboards",
+                    "Family and characters",
+                    "Glyph coverage",
+                    "Character set coverage",
+                ],
                 &[],
                 &[
+                    "Import Letters…",
+                    "Letters",
                     "Characters to import",
                     "Components (Á=A+´@300:720)",
                     "Mark anchors (choose top or bottom)",
@@ -5821,15 +5929,17 @@ mod tests {
         }
         panel.exact_window(egui::vec2(320., 1600.)).frame();
         panel.frame();
+        open_section(&mut panel, "Family and characters");
         let family = panel.rect_role_with_value(Role::TEXT_INPUT, "Proof");
         open_tab(&mut panel, "Style");
         panel.frame();
         let name = panel.rect_role_with_value(Role::TEXT_INPUT, "Semibold");
-        // The section's indent takes a little of the width.
+        // The caption beside a field can take a little of the width.
         assert!(name.width() > family.width() * 0.75, "Style name is {} wide beside a {} wide Family", name.width(), family.width());
     }
 
-    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog.
+    /// The layer order and replacement color rows of Color palettes wrap in a narrow dialog, and the section shows their
+    /// last line whole.
     #[test]
     fn color_palette_rows_wrap_in_a_narrow_dialog() {
         use crate::tests::panel_harness::Panel;
@@ -5856,6 +5966,20 @@ mod tests {
             let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
             assert!(top(last) > top(first), "{last} wraps below {first}");
         }
+
+        // The last field is in the last line. The section around the list has no scroll that could show the rest of it.
+        let blue = "Blue #FF0000";
+        panel.focus(blue);
+        panel.frame();
+        assert!(panel.focused(blue), "{blue} receives focus");
+        assert!(focused_shows_whole(&panel), "the section shows the whole {blue} field in the last line of its row");
+
+        // A new color's row goes above the focused field's row.
+        panel.app().ui.font_studio.as_mut().unwrap().features.layers = "A=B#FF0000+B#0066FF".into();
+        panel.frame();
+        let top = |text: &str| panel.painted(text).first().unwrap_or_else(|| panic!("{text} is painted")).top();
+        assert!(top("Red #0066FF") < top("Red #FF0000"), "the new color's row is above");
+        assert!(panel.focused(blue), "{blue} keeps the focus when a row is added above its row");
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
@@ -6240,7 +6364,8 @@ mod tests {
         app
     }
 
-    fn clean_glyph_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
+    /// Create Font of `app` in a panel.
+    pub(super) fn clean_glyph_panel(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel

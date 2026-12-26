@@ -1,3 +1,4 @@
+use super::super::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use super::state::{GState, Space, Table, Tiling, Warned, process, tiling_hash};
 use super::{
     Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
@@ -78,7 +79,17 @@ impl Interp<'_> {
                 }
                 let mut names: Vec<Rc<str>> = Vec::with_capacity(inks.len());
                 for ink in &inks {
-                    names.extend(self.space_text(ink)?);
+                    let Some(name) = self.space_text(ink)? else { continue };
+                    // As the editing data's swatches are named, which take the place of the page's.
+                    match short_swatch_name(&name) {
+                        Some(short) => {
+                            // Made again each time the space is selected, and kept with it.
+                            self.alloc(short.len())?;
+                            names.push(short.into());
+                            self.out.warn(SWATCH_NAMES_SHORTENED);
+                        }
+                        None => names.push(name),
+                    }
                 }
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }

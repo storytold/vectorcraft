@@ -175,11 +175,14 @@ pub(crate) struct Interp<'a> {
     /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
     /// set in and the names they can have (see `text`).
     pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
-    /// The CIDFonts a FontSet's Compact Font Format data defined, by their dictionaries: the
-    /// data and the font's index in it (see `cid`).
+    /// The CIDFonts a FontSet's Compact Font Format data defined, by the dictionary that stands for
+    /// the data in theirs: the data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
     /// The decrypted subroutines of Type 0 CIDFonts (see `cid`).
     pub cid_subrs: super::cid::CidSubrs,
+    /// The character collections of the CIDFonts the file only names, by name, and the CID →
+    /// Unicode CMaps read for them (see `cid`).
+    pub cid_collections: super::cid::Collections,
     /// The font number `usefont` gave the CMap mappings that follow.
     pub cmap_font: i64,
     /// The predefined CMaps type was set in so far, by name, with how their strings decode
@@ -403,6 +406,7 @@ impl<'a> Interp<'a> {
             char_strings: HashMap::new(),
             cff: vec![],
             cid_subrs: vec![],
+            cid_collections: super::cid::Collections::default(),
             cmap_font: 0,
             predefined_cmaps: vec![],
             kshow_font: None,

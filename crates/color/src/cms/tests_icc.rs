@@ -797,16 +797,16 @@ fn relative_colorimetric_maps_black_to_the_black_of_the_perceptual_table() {
 }
 
 /// The file of a built-in press has the black of that press, though its version 4 tables start at
-/// zero and not at the reference medium's black. So has one of an earlier version, with somewhat
-/// different tables.
+/// zero and not at the reference medium's black. So has a file whose inks show as somewhat different
+/// colors, which is not recognized as that press.
 #[test]
 fn the_file_of_a_builtin_press_keeps_its_black() {
     let rel = Intent::RelativeColorimetric;
     let current = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    let mut earlier = current.clone();
+    let mut similar = current.clone();
     let slightly = craft_cms::Curve::Gamma(1.001);
-    earlier.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 4]));
-    for (file, profile, same) in [("current", current, true), ("earlier", earlier, false)] {
+    similar.a2b[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 3]));
+    for (file, profile, same) in [("current", current, true), ("similar", similar, false)] {
         let press = IccProfile::from_profile(None, profile).unwrap();
         assert_eq!(press.builtin_cmyk().is_some(), same, "{file}");
         let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, rel).unwrap()).l;

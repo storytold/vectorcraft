@@ -356,6 +356,8 @@ impl StackDialog for AddArtDialog {
         }
         Ok(())
     }
+
+    crate::dialogs::batch::sets_all_or_none!(values);
 }
 
 /// What a check depends on besides the values: the uid and the revision of the drawing in front, and the settings the

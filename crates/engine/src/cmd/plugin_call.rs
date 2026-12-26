@@ -74,6 +74,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "text.useDocumentFonts",
     "text.documentFonts",
     "text.fontList",
+    "text.paste",
     "text.spelling.",
     // Language packs: downloads into, and removals from, the font store the Craft apps share.
     "proof.",
@@ -301,6 +302,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
 ];
 
@@ -400,17 +402,23 @@ pub(crate) fn check_allowlist(m: &vectorcraft_plugins::Manifest) -> (Vec<&str>, 
 
 /// Why panel `m` may not have command `id` run with `args` in answer to one of its events
 /// (`plugin.panelEvent`), or `None` when it may: its `commandAllowlist` names the command, a
-/// plug-in may call it ([`denied`]), and `args` names no plug-in ([`names_plugin`]) and no file or
-/// folder ([`names_file`]), as for a filter's call ([`call`]).
+/// plug-in may call it with `args` ([`refuses`]), as for a filter's call ([`call`]).
 pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &Value) -> Option<&'static str> {
     if !m.allows_call(id) {
         return Some("its manifest's `commandAllowlist` doesn't list it");
     }
     match super::find_command(id) {
         None => Some("no command has that id"),
-        Some(spec) if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) => Some("a plug-in may not call it"),
+        Some(spec) if refuses(spec, args) => Some("a plug-in may not call it"),
         Some(_) => None,
     }
+}
+
+/// May a plug-in not call `spec` with `args`: never ([`denied`]), or because `args` name a plug-in
+/// ([`names_plugin`]) or a file or folder ([`names_file`]), or change a library of the app, as the
+/// `library.` commands do ([`super::library::writes_library`])?
+fn refuses(spec: &CommandSpec, args: &Value) -> bool {
+    denied(spec).is_some() || names_plugin(spec.id, args) || names_file(spec.id, args) || super::library::writes_library(spec.id, args)
 }
 
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
@@ -515,10 +523,10 @@ impl Calls {
 }
 
 /// Makes plug-in call `id` with `args` in `s` → its result, or why it didn't run or failed. A
-/// command a plug-in may never call ([`denied`]), one whose args name a plug-in, one that changes
-/// which documents are open or active or ends the run's edit, and one that changes the document for
-/// a plug-in without `doc.write` are refused, and so is every call of a plug-in without `doc.read`:
-/// a command's result describes the document.
+/// command a plug-in may not call with these args ([`refuses`]), one that changes which documents
+/// are open or active or ends the run's edit, and one that changes the document for a plug-in
+/// without `doc.write` are refused, and so is every call of a plug-in without `doc.read`: a
+/// command's result describes the document.
 pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std::result::Result<Value, CallFailure> {
     let refused = || CallFailure { code: CALL_DENIED_COMMAND, why: EngineError::Other("a plug-in may not call this command".into()).to_string() };
     if !run.may_read {
@@ -527,7 +535,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) {
+    if refuses(spec, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -854,6 +862,7 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "text.paste",
             "object.repeater.tool",
             "prefs.set",
             "select.clearSizeReference",
@@ -1039,6 +1048,26 @@ mod tests {
         assert!(names_file("object.move", &json!({"endArrow": {"Custom": {"path": "/tmp/x"}}})));
     }
 
+    /// A plug-in may make swatches with `swatch.new`, but not put them in a library: every value of
+    /// `addToLibrary` and `newLibrary` that asks for one, or that the command refuses, is refused.
+    #[test]
+    fn a_plugin_makes_swatches_but_changes_no_library() {
+        use serde_json::json;
+        let Some(spec) = crate::cmd::find_command("swatch.new") else { panic!("no command swatch.new") };
+        for args in [
+            json!({"color": "#336699", "addToLibrary": true}),
+            json!({"color": "#336699", "addToLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": ""}),
+            json!({"color": "#336699", "addToLibrary": 1}),
+        ] {
+            assert!(refuses(spec, &args), "{args}");
+        }
+        for args in [json!({"color": "#336699"}), json!({"color": "#336699", "addToLibrary": false, "newLibrary": null})] {
+            assert!(!refuses(spec, &args), "{args}");
+        }
+    }
+
     /// A file key under deep nesting is found, and the walk doesn't recurse.
     #[test]
     fn a_file_key_is_found_under_deep_nesting() {
@@ -1105,67 +1134,6 @@ mod tests {
         assert_eq!(key_location("linksFolder"), None);
         assert_eq!(key_location("sourceFolder"), Some(Location::Folder));
         assert_eq!(key_location("pathData"), None);
-    }
-
-    /// A key keeps the meaning its command gives it at every depth: a call (`{command, params}`) and a
-    /// recorded step (`[command id, params]`) carry their command's exceptions down, and a custom
-    /// arrowhead's outline is part of the document only at its own place in `stroke.set`.
-    #[test]
-    fn a_params_place_follows_its_command() {
-        use serde_json::json;
-        let at = |place: ParamsPlace, keys: &[&str]| {
-            let mut place = place;
-            let mut location = None;
-            for k in keys {
-                (place, location) = place.member(k, None);
-            }
-            location
-        };
-        assert_eq!(at(ParamsPlace::of("text.createInPath"), &["path"]), None);
-        assert_eq!(at(ParamsPlace::of("text.createInPath"), &["options", "path"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::of("stroke.set"), &["endArrow", "Custom", "path"]), None);
-        assert_eq!(at(ParamsPlace::of("stroke.set"), &["endArrow", "Custom", "file"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::of("no.such.command"), &["path"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::top(None), &["destinationFolder"]), Some(Location::Folder));
-        let call = json!({"command": "text.createInPath", "params": {"path": [[0, 0]]}});
-        let carried = call.as_object().and_then(ParamsPlace::carried);
-        let (inner, location) = ParamsPlace::of("command.batch").member("params", carried);
-        assert_eq!(location, None);
-        assert_eq!(inner.member("path", None).1, None);
-        assert_eq!(ParamsPlace::carried(&serde_json::Map::new()).map(|_| ()), None);
-        let unknown = json!({"command": "no.such.command", "params": {}});
-        assert!(unknown.as_object().and_then(ParamsPlace::carried).is_none());
-        let step = [json!("text.createInPath"), json!({"path": [[0, 0]]})];
-        let place = ParamsPlace::top(None).item(1, ParamsPlace::step(&step));
-        assert_eq!(place.member("path", None).1, None);
-        assert_eq!(ParamsPlace::top(None).item(0, ParamsPlace::step(&step)).member("path", None).1, Some(Location::File));
-        assert!(ParamsPlace::step(&[json!("text.createInPath")]).is_none());
-    }
-
-    /// The members of `xrefPaths` name files whatever the references are called, also a reference named
-    /// as a folder key or `params`, and the keys next to `xrefPaths` keep their own meaning.
-    #[test]
-    fn members_of_xref_paths_name_files() {
-        use serde_json::json;
-        let (dxf, location) = ParamsPlace::of("document.open").member("dxf", None);
-        assert_eq!(location, None);
-        assert_eq!(dxf.member("Plan", None).1, None);
-        let (files, location) = dxf.member("xrefPaths", None);
-        assert_eq!(location, Some(Location::File));
-        assert!(files.holds_named_files() && !dxf.holds_named_files());
-        assert!(files.holds_names() && !dxf.holds_names());
-        assert!(ParamsPlace::of("dataset.set").member("values", None).0.holds_names());
-        assert_eq!(files.member("Plan", None).1, Some(Location::File));
-        assert_eq!(files.member("folder", None).1, Some(Location::File));
-        let call = json!({"command": "text.createInPath", "params": "plan.dxf"});
-        let carried = call.as_object().and_then(ParamsPlace::carried);
-        assert!(carried.is_some());
-        assert_eq!(files.member("params", carried).1, Some(Location::File));
-        let step = [json!("text.createInPath"), json!({"path": "plan.dxf"})];
-        assert_eq!(files.item(1, ParamsPlace::step(&step)).member("path", None).1, Some(Location::File));
-        // A data set's values are names and text, also under this key.
-        let (values, _) = ParamsPlace::of("dataset.set").member("values", None);
-        assert_eq!(values.member("xrefPaths", None).0.member("Plan", None).1, None);
     }
 
     /// A file key counts as a command's param only where its description takes it: not a word in

@@ -5,8 +5,10 @@
 //! the selection's graphic, text, colors, pattern, gradient or text styles, and the Swatches panel
 //! adds a color group as a color theme. A click on a color, gradient or pattern paints the selection
 //! through the active Fill/Stroke proxy, a style click applies it to the selected type, a double
-//! click on a color theme adds it to the document's swatches, and a graphic or a text item is dragged
-//! onto the canvas (or double-clicked) to place a copy. A text item's menu also places it without its
+//! click on a color theme adds it to the document's swatches, a graphic or a text item is dragged
+//! onto the canvas to place a copy, and a double click opens a graphic or a text item as a document
+//! whose Save puts the art or the text back into the library. A text item dropped on type goes into
+//! its text at the character under the pointer, and its menu places a copy too, also without its
 //! styles, or inline in the type being edited. Libraries are kept on this machine.
 //!
 //! The search field filters the items by name; items move into user-named groups, shown as
@@ -62,6 +64,11 @@ const NEW_GROUP: &str = "ui.libraries.newGroup";
 const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
 
+/// Opens a graphic as a document whose Save puts its art back into the library.
+const EDIT_GRAPHIC: &str = "library.editGraphic";
+/// Opens a text item as a document whose Save puts its text back into the library.
+const EDIT_TEXT: &str = "library.editText";
+
 /// The kinds of item in the order their collections show, each under its heading.
 const KINDS: [ItemKind; 8] = [
     ItemKind::Color,
@@ -108,6 +115,14 @@ fn report<T>(app: &mut VectorcraftApp, r: Result<T, String>) {
 // PLAN: renamed from `run`: the panel menu's `run` (ap.AS3, conflicts A15) takes that name in this module.
 fn run_and_report(app: &mut VectorcraftApp, cmd: &str, p: Value) {
     let r = app.run(cmd, p);
+    // Missing links and fonts are asked about as for a document opened with File › Open. The reply
+    // lists the links only when the item wasn't open already.
+    if matches!(cmd, EDIT_GRAPHIC | EDIT_TEXT)
+        && let Ok(opened) = &r
+        && !opened["missingLinks"].is_null()
+    {
+        crate::io::opened(app, opened);
+    }
     report(app, r);
 }
 
@@ -561,8 +576,8 @@ impl<'a> View<'a> {
             DropPlace::Between,
             move |drag: &PanelDrag, _: &DropAt<String>| matches!(self.membership.grabbed(drag), Some(Grab::Item(k, _) | Grab::New(k, _)) if k == kind),
         );
-        // A graphic or a text item is placed and a color theme added to the swatches by a double
-        // click; every other item is used by a click.
+        // A graphic or a text item opens for editing and a color theme is added to the swatches by a
+        // double click; every other item is used by a click.
         let activate =
             if matches!(kind, ItemKind::Graphic | ItemKind::Text | ItemKind::ColorTheme) { ActivateOn::DoubleClick } else { ActivateOn::Click };
         let label = heading(kind);
@@ -607,8 +622,9 @@ impl<'a> View<'a> {
     }
 
     /// What the collection of `kind` in `group` (showing `keys`, in order) reported: a move within
-    /// it, a drop from elsewhere, a click or double click that uses an item, and a request for an
-    /// item's menu, which the menu shown after the collection reads.
+    /// it, a drop from elsewhere, a click that uses an item, a double click that opens a graphic or a
+    /// text item for editing or adds a color theme to the swatches, and a request for an item's menu,
+    /// which the menu shown after the collection reads.
     fn handle<E>(
         &self,
         cx: &mut BodyCx<'_>,
@@ -627,6 +643,8 @@ impl<'a> View<'a> {
                 CollectionEvent::Dropped { at: DropAt::Gap { insert, .. }, payload, .. } => {
                     payload.get::<PanelDrag>().and_then(|drag| self.dropped(drag, kind, beside(keys, insert), group))
                 }
+                CollectionEvent::Activate(key) if kind == ItemKind::Graphic => Some(Act::Run(EDIT_GRAPHIC, json!({ "item": key }))),
+                CollectionEvent::Activate(key) if kind == ItemKind::Text => Some(Act::Run(EDIT_TEXT, json!({ "item": key }))),
                 CollectionEvent::Activate(key) if kind == ItemKind::ColorTheme => Some(Act::Run("library.addToSwatches", json!({ "item": key }))),
                 CollectionEvent::Activate(key) => Some(Act::Run("library.use", self.use_params(kind, &key))),
                 CollectionEvent::ContextMenu(request) => {
@@ -669,8 +687,7 @@ impl<'a> View<'a> {
     }
 
     /// The `library.use` params of item `key` of `kind`: a paint goes through the active
-    /// Fill/Stroke proxy, a style onto the selected type, a graphic or a text item to the view's
-    /// center.
+    /// Fill/Stroke proxy, a style onto the selected type.
     fn use_params(&self, kind: ItemKind, key: &str) -> Value {
         match kind {
             ItemKind::Color | ItemKind::Gradient | ItemKind::Pattern => {
@@ -771,8 +788,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item`, hanging from its collection: Place for a graphic; Place Copy,
-    /// Place Without Styles and Place Inline (while the Type tool edits type) for a text item; Apply
+    /// The context menu of `item`, hanging from its collection: Edit and Place for a graphic; Edit, Place
+    /// Copy, Place Without Styles and Place Inline (while the Type tool edits type) for a text item; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
     /// applied) for a character style; Add to Swatches for a color theme; Move to Group (No Group,
     /// the library's groups, New Group…); Rename… for every kind but a color; and Delete.
@@ -781,10 +798,18 @@ impl<'a> View<'a> {
         let this = json!({ "kind": kind_param(kind), "item": key });
         let shown = Menu::context(item.name.to_string(), opener).show(ui, |ui, _| {
             let mut act = None;
-            if kind == ItemKind::Graphic && MenuItem::new(tl!("Place")).show(ui).ran {
-                act = Some(Act::Run("library.use", this.clone()));
+            if kind == ItemKind::Graphic {
+                if MenuItem::new(tl!("Edit")).show(ui).ran {
+                    act = Some(Act::Run(EDIT_GRAPHIC, json!({ "item": key })));
+                }
+                if MenuItem::new(tl!("Place")).show(ui).ran {
+                    act = Some(Act::Run("library.use", this.clone()));
+                }
             }
             if kind == ItemKind::Text {
+                if MenuItem::new(tl!("Edit")).show(ui).ran {
+                    act = Some(Act::Run(EDIT_TEXT, json!({ "item": key })));
+                }
                 let has_doc = self.allows.document.is_some();
                 for (label, place, enabled) in [
                     (tl!("Place Copy"), "copy", has_doc),

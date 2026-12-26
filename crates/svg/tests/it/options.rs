@@ -88,6 +88,23 @@ fn image_doc(key: &str, bytes: Vec<u8>) -> Document {
     d
 }
 
+/// The decimals limit where a photo is placed, not how large it is: 3000 pixels scaled down to
+/// 100 pt stay 100 pt wide.
+#[test]
+fn a_scaled_down_photo_keeps_its_size_with_few_decimals() {
+    let mut d = image_doc("photo", vec![1, 2, 3]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!() };
+    (im.width, im.height, im.xf) = (3000, 2000, Affine::translate((20.0, 10.0)) * Affine::rotate(0.3) * Affine::scale(100.0 / 3000.0));
+    for decimals in 1..=3 {
+        let s = export(&d, &ExportOptions { decimals, ..Default::default() });
+        let m = s.split_once("matrix(").and_then(|(_, m)| m.split_once(')')).unwrap().0;
+        let m: Vec<f64> = m.split(' ').map(|v| v.parse().unwrap()).collect();
+        let width = 3000.0 * m[0].hypot(m[1]);
+        assert!((width - 100.0).abs() <= 10f64.powi(-i32::from(decimals)), "{decimals} decimals: {width} pt wide\n{s}");
+    }
+}
+
 #[test]
 fn linked_images_are_named_after_their_bytes() {
     let link = ExportOptions { images: ImageMode::Link, ..Default::default() };
