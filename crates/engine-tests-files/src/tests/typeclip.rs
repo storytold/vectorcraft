@@ -1120,6 +1120,85 @@ fn flattening_one_painted_clipping_frame_keeps_the_other_frames_paint() {
 }
 
 #[test]
+fn outlining_one_clipping_frame_leaves_the_path_painted_once() {
+    let _fonts = adding_fonts();
+    let (mut s, _, [first, second]) = story_clip(framed);
+    let color = Paint::solid(Color::rgb8(120, 40, 180));
+    let path = s
+        .edit("Add a painted clip piece", |d, _| {
+            let group = d.parent_of(first).unwrap();
+            let shape = craft_geom::shapes::rectangle(Rect::new(430.0, 370.0, 480.0, 420.0));
+            let mut appearance = vectorcraft_doc::Appearance::basic(color.clone(), Paint::None, 1.0);
+            appearance.items.retain(|item| item.is_fill());
+            let mut path = Node::path(d.alloc_id(), shape, appearance);
+            path.opacity = 0.4;
+            Ok(d.insert(Some(group), usize::MAX, path)?)
+        })
+        .unwrap();
+    let before = picture(&s.doc().unwrap().doc);
+
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    let left = doc.node(path).unwrap().appearance.items.iter().filter(|item| !item.paint().is_none()).count();
+    assert_eq!(left, 0, "the path in the clipping group paints nothing now");
+    let mut live = vec![];
+    let mut painted_paths = 0;
+    doc.walk(|n| {
+        live.extend(matches!(n.kind, NodeKind::Text(_)).then_some(n.id));
+        painted_paths += usize::from(n.appearance.items.iter().any(|item| item.paint() == &color));
+    });
+    assert_eq!(live, [second]);
+    assert_eq!(painted_paths, 1);
+    vectorcraft_testkit::invariants::check_document(doc).unwrap();
+    same_look("one outlined frame beside a path", &before, &picture(doc)).unwrap();
+}
+
+#[test]
+fn outlining_a_hidden_clipping_frame_keeps_its_paint_hidden() {
+    let _fonts = adding_fonts();
+    let (mut s, mask, [first, hidden]) = story_clip(framed);
+    let frame = Paint::solid(Color::rgb8(120, 40, 180));
+    let letters = Paint::solid(Color::rgb8(50, 200, 120));
+    s.edit("Hide a painted frame", |d, _| {
+        let n = d.node_mut(hidden).unwrap();
+        n.visible = false;
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(frame.clone(), Paint::None, 1.0)));
+        for run in &mut t.runs {
+            run.style.fill = letters.clone();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = picture(&s.doc().unwrap().doc);
+
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let n = s.doc().unwrap().doc.node(hidden).unwrap();
+    let NodeKind::Text(t) = &n.kind else { panic!("type") };
+    assert!(!n.visible && t.type_path_paint.as_ref().unwrap().items.iter().any(|item| item.paint() == &frame));
+    assert!(t.runs.iter().any(|run| run.style.fill == letters));
+
+    create_outlines(&mut s, mask, "hidden clipping frame");
+
+    let doc = &s.doc().unwrap().doc;
+    for paint in [frame, letters] {
+        let mut found = false;
+        doc.walk(|n| {
+            if n.appearance.items.iter().any(|item| item.paint() == &paint) {
+                found = true;
+                let ancestry = doc.ancestry(n.id).unwrap();
+                assert!(ancestry.iter().any(|id| !doc.node(*id).unwrap().visible));
+            }
+        });
+        assert!(found, "{paint:?}");
+    }
+    same_look("outlined hidden frame", &before, &picture(doc)).unwrap();
+}
+
+#[test]
 fn creating_outlines_of_one_overlapping_clipping_frame_requires_all_linked_type() {
     let _fonts = adding_fonts();
     let (mut s, _, [first, second]) = story_clip(framed);

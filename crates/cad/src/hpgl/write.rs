@@ -41,7 +41,7 @@ use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -1203,15 +1203,18 @@ impl<'a> Walk<'a> {
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
+        let clips_as_type = first.clips_as_type();
+        let grouped_type = clips_as_type && matches!(first.kind, NodeKind::Group { .. });
+        let stroked_frames = if clips_as_type && paint.stroke.is_some() { stroked_type_frames(doc, brushes, first) } else { HashSet::new() };
         let outline = vectorcraft_effects::clip_outline(first);
         let mut spread_asked = false;
-        if let Some(fill) = &paint.fill {
+        if let Some(fill) = &mut paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
             let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
             let outer = std::mem::replace(&mut self.fill_clip, clip);
-            if paint.stroke.is_none() {
+            if paint.stroke.is_none() || (grouped_type && retain_type_pass(fill, &stroked_frames, false)) {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !first.clips_as_type() && first.visible && first.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !clips_as_type && first.visible && first.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1240,8 +1243,11 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if first.clips_as_type() {
-                self.node(&without_frame_paint(first), false);
+            if clips_as_type {
+                let mut above = (**first).clone();
+                if retain_type_pass(&mut above, &stroked_frames, true) {
+                    self.node(&above, false);
+                }
             } else if first.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
@@ -1675,19 +1681,30 @@ fn type_stroke(n: &Node) -> bool {
     }
 }
 
-/// Type `n`, or a group of it, without the paint of its type paths and frames.
-fn without_frame_paint(n: &Node) -> Node {
-    let mut n = n.clone();
-    match &mut n.kind {
-        NodeKind::Text(t) => t.type_path_paint = None,
-        NodeKind::Group { children, clip: false } => {
-            for c in children {
-                *c = Arc::new(without_frame_paint(c));
-            }
+/// The type frames whose strokes determine their plotting pass.
+fn stroked_type_frames(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> HashSet<NodeId> {
+    let mut frames = HashSet::new();
+    n.walk(&mut |frame| {
+        if matches!(frame.kind, NodeKind::Text(_)) && (top_stroke(doc, brushes, frame).is_some() || type_stroke(frame)) {
+            frames.insert(frame.id);
         }
-        _ => {}
+    });
+    frames
+}
+
+/// Keep fill-only type below the clipped art and stroked type above it, with the frames drawn separately.
+fn retain_type_pass(n: &mut Node, stroked_frames: &HashSet<NodeId>, above: bool) -> bool {
+    match &mut n.kind {
+        NodeKind::Text(t) => {
+            t.type_path_paint = None;
+            stroked_frames.contains(&n.id) == above
+        }
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| retain_type_pass(Arc::make_mut(c), stroked_frames, above));
+            !children.is_empty()
+        }
+        _ => above,
     }
-    n
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a stroke that paints ([`top_stroke`]),

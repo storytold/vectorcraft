@@ -2300,10 +2300,10 @@ pub(crate) enum SeparateClippingPiecesError {
 /// paints ([`Node::clips_as_type`]), put what the group paints beside the region it clips to
 /// ([`effects::separate_clipping_text_paint`]): its frames and its strokes around the clip group, its
 /// fills behind the clipped art. The type stays in the clipping path without paint, and the copies
-/// that paint stay type for the caller to outline. The paint of a hidden group stays hidden. Type that
-/// `outlined` does not hold for stays in the group with its paint. Returns an error if that changes
-/// how the group looks ([`stays_apart`], [`keep_type`]) or a seeded mask cannot be baked in full.
-/// Returns `Ok(None)` for other type.
+/// that paint stay type for the caller to outline. The paint of hidden type and groups stays hidden.
+/// Type that `outlined` does not hold for stays in the group with its paint. Returns an error if that
+/// changes how the group looks ([`stays_apart`], [`keep_clip_paint`]) or a seeded mask cannot be baked in full.
+/// Returns `Ok(None)` if the target type has no paint to separate.
 /// In either case `d` stays unchanged.
 pub(crate) fn separate_clipping_pieces(
     d: &mut Document,
@@ -2319,21 +2319,34 @@ pub(crate) fn separate_clipping_pieces(
         return Ok(None);
     }
     let mut stays = false;
-    each_type(first, &mut |n| {
-        if !outlined(n.id) {
-            effects::clear_clipping_text_paint(n);
-            stays = true;
+    let mut hidden = HashSet::new();
+    let mut progresses = false;
+    let mut extracts = |n: &Node| {
+        let selected = outlined(n.id);
+        if selected && n.id == id {
+            let paint = Node { visible: true, ..n.clone() }.clip_paint();
+            progresses = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
         }
-    });
-    let (clip, visible, locked) = (first.id, std::mem::replace(&mut first.visible, true), first.locked);
-    let Some(mut separated) = effects::separate_clipping_text_paint(&shown, true) else { return Ok(None) };
-    if stays {
-        let region = clipping_group_mut(&mut separated, clip).ok_or(SeparateClippingPiecesError::KeepLinkedPaint)?;
-        if !stays_apart(d, &source, outlined) || !keep_type(region, &source, outlined) {
-            return Err(SeparateClippingPiecesError::KeepLinkedPaint);
-        }
-        region.extras_mut().clip_pieces = true;
+        selected
+    };
+    prepare_clipping_pieces(first, &mut extracts, &mut stays, &mut hidden);
+    if !progresses {
+        return Ok(None);
     }
+    let (clip, visible, locked) = (first.id, source.visible, first.locked);
+    let paint = first.clip_paint();
+    let mut copied = HashSet::new();
+    for piece in paint.fill.iter().chain(paint.stroke.iter()) {
+        piece.walk(&mut |n| {
+            copied.insert(n.id);
+        });
+    }
+    let Some(mut separated) = effects::separate_clipping_text_paint(&shown, true) else { return Ok(None) };
+    let region = clipping_group_mut(&mut separated, clip).ok_or(SeparateClippingPiecesError::KeepLinkedPaint)?;
+    if (stays && !stays_apart(d, &source, outlined)) || !keep_clip_paint(region, &source, outlined, &copied, stays) {
+        return Err(SeparateClippingPiecesError::KeepLinkedPaint);
+    }
+    region.extras_mut().clip_pieces = stays;
     keep_sublayers(&mut separated);
     let mut out = SeparatedPieces { copies: vec![], art: vec![], moved: None };
     let clips = separated.clips();
@@ -2343,13 +2356,13 @@ pub(crate) fn separate_clipping_pieces(
         let c = Arc::make_mut(c);
         if c.id == holder {
             for (i, c) in c.children_mut().into_iter().flatten().enumerate().filter(|(_, c)| c.id == clip) {
-                settle_piece(&mut staged, Arc::make_mut(c), i == 0, (visible, locked), &mut out)
+                settle_piece(&mut staged, Arc::make_mut(c), i == 0, (visible, locked), &hidden, &mut out)
                     .map_err(|_| SeparateClippingPiecesError::IncompleteEffect)?;
             }
             c.id = staged.alloc_id();
             out.moved = Some((holder, c.id));
         } else if c.id == clip {
-            settle_piece(&mut staged, c, clips && i == 0, (visible, locked), &mut out)
+            settle_piece(&mut staged, c, clips && i == 0, (visible, locked), &hidden, &mut out)
                 .map_err(|_| SeparateClippingPiecesError::IncompleteEffect)?;
         }
     }
@@ -2363,13 +2376,30 @@ pub(crate) fn separate_clipping_pieces(
     Ok(Some(out))
 }
 
-/// Pass each type object in `n`, a plain group or one of its members, to `f`.
-fn each_type(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
-    match &mut n.kind {
-        NodeKind::Text(_) => f(n),
-        NodeKind::Group { children, clip: false } => children.iter_mut().for_each(|c| each_type(Arc::make_mut(c), f)),
-        _ => {}
+/// Show the type to extract and the groups around it. Leave the other type out of the paint.
+fn prepare_clipping_pieces(n: &mut Node, selected: &mut dyn FnMut(&Node) -> bool, stays: &mut bool, hidden: &mut HashSet<NodeId>) -> bool {
+    let extracts = match &mut n.kind {
+        NodeKind::Text(_) => {
+            let extracts = selected(n);
+            if !extracts {
+                effects::clear_clipping_text_paint(n);
+                *stays = true;
+            }
+            extracts
+        }
+        NodeKind::Group { children, clip: false } => {
+            let mut extracts = false;
+            for child in children {
+                extracts |= prepare_clipping_pieces(Arc::make_mut(child), selected, stays, hidden);
+            }
+            extracts
+        }
+        _ => false,
+    };
+    if extracts && !std::mem::replace(&mut n.visible, true) {
+        hidden.insert(n.id);
     }
+    extracts
 }
 
 /// Whether what the type in `group` that `outlined` holds for paints is beside what the other type there
@@ -2383,7 +2413,7 @@ fn stays_apart(d: &Document, group: &Node, outlined: &dyn Fn(NodeId) -> bool) ->
         {
             known = false;
         }
-        if !known || !matches!(n.kind, NodeKind::Text(_)) {
+        if !known || !n.visible || !matches!(n.kind, NodeKind::Text(_)) {
             return;
         }
         let paint = n.clip_paint();
@@ -2412,18 +2442,30 @@ fn clipping_group_mut(n: &mut Node, clip: NodeId) -> Option<&mut Node> {
     if clips { Some(child) } else { child.children_mut()?.first_mut().map(Arc::make_mut) }
 }
 
-/// Restore the paint of type outside `outlined` in `region`. Return false if the region wraps
-/// outlined type in a group to preserve strokes for an Outline Stroke effect.
-fn keep_type(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -> bool) -> bool {
-    if matches!(source.kind, NodeKind::Text(_)) {
-        if outlined(source.id) {
-            return matches!(region.kind, NodeKind::Text(_));
+/// Restore the other type's paint and remove copied non-type paint while keeping its region effects.
+fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -> bool, copied: &HashSet<NodeId>, stays: bool) -> bool {
+    match &source.kind {
+        NodeKind::Text(_) if outlined(source.id) => !stays || matches!(region.kind, NodeKind::Text(_)),
+        NodeKind::Text(_) => {
+            *region = source.clone();
+            true
         }
-        *region = source.clone();
-        return true;
+        NodeKind::Group { children, clip: false } => region.children_mut().is_some_and(|members| {
+            members.iter_mut().zip(children).all(|(member, source)| keep_clip_paint(Arc::make_mut(member), source, outlined, copied, stays))
+        }),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } if copied.contains(&source.id) => {
+            for item in &mut region.appearance.items {
+                *item.paint_mut() = vectorcraft_doc::color::Paint::None;
+            }
+            true
+        }
+        _ if copied.contains(&source.id) => {
+            region.appearance.items.clear();
+            region.appearance.contents_index = None;
+            true
+        }
+        _ => true,
     }
-    let (Some(members), Some(sources)) = (region.children_mut(), source.children()) else { return true };
-    members.iter_mut().zip(sources).all(|(member, source)| keep_type(Arc::make_mut(member), source, outlined))
 }
 
 /// Give what is in `n` with a random Transform effect the values it draws with under its own id, so
@@ -2446,8 +2488,18 @@ fn settle_piece(
     piece: &mut Node,
     region: bool,
     (visible, locked): (bool, bool),
+    hidden: &HashSet<NodeId>,
     out: &mut SeparatedPieces,
 ) -> Result<(), effects::IncompleteEffect> {
+    fn restore_visibility(n: &mut Node, hidden: &HashSet<NodeId>) {
+        let id = n.id;
+        if hidden.contains(&id) {
+            n.visible = false;
+        }
+        for child in n.children_mut().into_iter().flatten().filter(|c| c.id != id) {
+            restore_visibility(Arc::make_mut(child), hidden);
+        }
+    }
     fn pair(n: &mut Node, sources: &mut impl Iterator<Item = (NodeId, bool)>, copies: &mut Vec<(NodeId, NodeId)>) {
         let id = n.id;
         if let NodeKind::Text(t) = &mut n.kind
@@ -2468,6 +2520,9 @@ fn settle_piece(
         if shared {
             n.id = d.alloc_id();
         }
+    }
+    if !hidden.is_empty() {
+        restore_visibility(piece, hidden);
     }
     (piece.visible, piece.locked) = (visible, locked);
     if region {
