@@ -56,9 +56,6 @@ pub(crate) struct PendingOpen {
     /// once the question is answered. An open that answers at once (a path a caller asked for)
     /// finishes before the answer returns.
     read: OpenRead,
-    /// The question the dialog asked ([`question_key`]); `Null` before one was asked. An answer the
-    /// file refuses while the question is unchanged is a failure, not a new question.
-    asked: Value,
     /// Runs only after installation succeeds, including after a queued question or remaining read.
     then: Option<crate::opening::Then>,
 }
@@ -106,7 +103,7 @@ pub(crate) fn open_or_ask_then(
     read: OpenRead,
     then: Option<crate::opening::Then>,
 ) -> Result<Value, String> {
-    ask_or_open(app, Box::new(PendingOpen { file, path, scope: ScopeHandle::capture(), read, asked: Value::Null, then }))
+    ask_or_open(app, Box::new(PendingOpen { file, path, scope: ScopeHandle::capture(), read, then }))
 }
 
 /// [`open_or_ask_then`] for a file that has its scope already. While another dialog is open (a paste
@@ -153,8 +150,7 @@ fn ask_or_open(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>) -> Resul
 }
 
 /// Ask question `q` about `pending` on the host, and keep the file waiting for the answer.
-fn ask(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, q: &ProfileQuestion) -> Result<Value, String> {
-    pending.asked = question_key(q);
+fn ask(app: &mut VectorcraftApp, pending: Box<PendingOpen>, q: &ProfileQuestion) -> Result<Value, String> {
     let Some(dialogs) = app.dialogs() else {
         // No window to ask in: the policy decides, as when the Ask box is off.
         let choice = ProfileChoice::parse(q.default.id(), None, "document.open").map_err(|e| e.to_string())?;
@@ -164,11 +160,6 @@ fn ask(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, q: &ProfileQuest
     app.pending_profile_open = Some(pending);
     dialogs.with(|h| h.open(dialog));
     Ok(json!({ "dialog": OPEN_KIND }))
-}
-
-/// What identifies question `q`: when it is the same after a refused answer, nothing changed.
-fn question_key(q: &ProfileQuestion) -> Value {
-    json!({ "issue": q.issue.id(), "model": q.model_label(), "profile": q.profile, "working": q.working })
 }
 
 /// The dialog that asks `q` about the file named `name`, starting on the choice the policy makes.
@@ -281,19 +272,25 @@ fn answer_open(app: &mut VectorcraftApp, answer: ProfileAnswer) {
 }
 
 /// Open the waiting `pending` as `choice`, under the automation roots of the open and those of the
-/// caller that answers both. When Color Settings changed the question since it was asked, the
-/// dialog asks the question as it stands now instead, or the file opens as its policy says when
-/// there is no question any more.
+/// caller that answers both. When Color Settings changed the question since it was asked
+/// ([`ReadFile::question_changed`]), the dialog asks the question as it stands now instead, and the
+/// status bar says why, or the file opens as its policy says when there is no question any more. An
+/// answer the file refuses while the question is unchanged is a failure, not a new question.
 fn finish_open(app: &mut VectorcraftApp, mut pending: Box<PendingOpen>, choice: ProfileChoice) -> Result<Value, String> {
     let scope = pending.scope.clone().within_current();
+    let changed = pending.file.question_changed();
     if let Err(e) = scope.clone().run(|| pending.file.answer(choice)) {
         let e = e.to_string();
         return match pending.file.ask() {
-            Some(q) if question_key(&q) == pending.asked => {
+            Some(_) if !changed => {
                 crate::io::report_open_error(app, &pending.file.name(), &e);
                 Err(e)
             }
-            Some(q) => ask(app, pending, &q),
+            Some(q) => {
+                // The new question can read the same as the one that was answered.
+                app.status(tl!("Color Settings changed while the profile question was open. Choose again."));
+                ask(app, pending, &q)
+            }
             None => open_pending(app, pending, scope),
         };
     }
