@@ -137,6 +137,10 @@ struct Measure<'a, 'd> {
 
 impl Measure<'_, '_> {
     fn object(&self, n: &Node) -> Option<Rect> {
+        // A measure of made brush art gives nothing once an estimate stands in for some of it.
+        if self.estimated.is_some_and(Cell::get) {
+            return None;
+        }
         if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
             return None;
         }
@@ -950,6 +954,23 @@ mod tests {
         assert!(within.is_some_and(|b| b.is_some()), "within the budget: {within:?}");
         assert_eq!(made_brush_art_bounds(&symbols, &dots, &Cell::new(5)), None, "past the budget");
         assert_eq!(made_brush_art_bounds(&symbols, &clear, &Cell::new(5)), Some(None), "transparent");
+    }
+
+    /// A second repeat takes nothing from the budget after one that does not fit in it.
+    #[test]
+    fn a_repeat_past_the_budget_stops_measurement_of_later_members() {
+        let doc = dots_doc();
+        let symbols = doc.symbol_boxes();
+        let first = Arc::new(dots_grid(1.0));
+        let second = Arc::new(dots_grid(1.0));
+        // The repeat and its expanded root each take one. Its nine copies need 18 more.
+        let (alone, together) = (Cell::new(5), Cell::new(5));
+
+        assert_eq!(made_brush_art_bounds(&symbols, &first, &alone), None);
+        let group = Node::group(NodeId(4), vec![first, second]);
+        assert_eq!(made_brush_art_bounds(&symbols, &group, &together), None);
+        assert!(alone.get() > 0);
+        assert_eq!(together.get(), alone.get());
     }
 
     /// The effects of a repeat, of a group around it and of an instance of it do not make its nine
