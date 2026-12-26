@@ -2536,6 +2536,28 @@ fn paste_remembers_layers_restores_the_source_layers() {
     assert!(ids.iter().all(|id| doc(&s).parent_of(*id) == Some(other)));
 }
 
+/// Paste puts area type and a wrap object of the layer above it on the current layer, where the type
+/// flows around the object. With Paste Remembers Layers they stay on layers of their own, and it does
+/// not.
+#[test]
+fn pasted_type_flows_around_a_wrap_object_of_another_layer_only_on_one_layer() {
+    for (remember, shapes) in [(false, 1), (true, 0)] {
+        let mut s = session();
+        let area = json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": {"width": 200, "height": 200}});
+        let text = id_of(&s.execute("text.create", &area).unwrap());
+        s.execute("layer.new", &json!({"name": "Art"})).unwrap();
+        let art = rect(&mut s, 50.0, 60.0, 60.0, 60.0);
+        s.execute("object.textWrap.make", &json!({"ids": [art.0]})).unwrap();
+        copy(&mut s, &[text, art]);
+        new_doc(&mut s);
+        s.execute("layer.pasteRemembersLayers", &json!({"on": remember})).unwrap();
+        let ids = ids_of(&s.execute("edit.paste", &json!({})).unwrap());
+        let NodeKind::Text(t) = &node(&s, ids[0]).kind else { panic!("the first object is not the type") };
+        assert_eq!(t.wrap.len(), shapes, "remember: {remember}");
+        assert!(node(&s, ids[1]).extras().wrap.is_some(), "remember: {remember}");
+    }
+}
+
 /// A sublayer `name` made inside `parent`; it becomes the current layer.
 fn sublayer(s: &mut Session, parent: NodeId, name: &str) -> NodeId {
     id_of(&s.execute("layer.newSublayer", &json!({"parent": parent.0, "name": name})).unwrap())

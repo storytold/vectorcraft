@@ -22,6 +22,7 @@
 //! A text item is kept as a native document of one type object with the resources it uses, and a
 //! thumbnail. It is placed as it was added, without its formatting, or into type.
 
+mod layers;
 mod text;
 
 use std::collections::{HashMap, HashSet};
@@ -1032,7 +1033,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options, and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: text (a graphic whose type can flow another way)} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
             has_doc,
             use_item
         ),
@@ -1523,13 +1524,14 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
         _ => String::new(),
     };
     let name = if name.trim().is_empty() || name.starts_with('<') { "Graphic".to_string() } else { name };
-    stored_graphic(&Clipboard::copy(st, &roots, false), st.doc.color_mode, name, "the selection draws nothing", cmd)
+    let from: Vec<NodeId> = roots.iter().filter_map(|id| st.doc.ancestry(*id)?.first().copied()).collect();
+    stored_graphic(&Clipboard::copy(st, &roots, false), &from, st.doc.color_mode, name, "the selection draws nothing", cmd)
 }
 
-/// The art of `clip`, from a document in `mode`, as a library graphic called `name` (its id set by
-/// the caller), with its document, size and thumbnail ([`stored_art`]).
-fn stored_graphic(clip: &Clipboard, mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
-    let StoredArt { bounds, data, thumbnail } = stored_art(clip, mode, nothing, cmd)?;
+/// The art of `clip`, from the top-level layers `from` of a document in `mode`, as a library graphic
+/// called `name` (its id set by the caller), with its document, size and thumbnail ([`stored_art`]).
+fn stored_graphic(clip: &Clipboard, from: &[NodeId], mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
+    let StoredArt { bounds, data, thumbnail } = stored_art(clip, from, mode, nothing, cmd)?;
     Ok(LibraryGraphic { id: String::new(), name, width: bounds.width(), height: bounds.height(), data, thumbnail })
 }
 
@@ -1544,10 +1546,12 @@ struct StoredArt {
 
 /// The art of `clip`, from a document in `mode`, as a library keeps it. Hidden art, guides, template
 /// layers in a symbol's art and instances of symbols that draw nothing are kept without adding to
-/// the size. Art that draws nothing is the error `nothing`.
-fn stored_art(clip: &Clipboard, mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
+/// the size. Art that draws nothing is the error `nothing`. `from` is the top-level layer of each
+/// object, for [`layers::keep_layers_apart`].
+fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str, cmd: &str) -> Result<StoredArt> {
     let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
     let mut doc = clip.document_in(mode);
+    layers::keep_layers_apart(&mut doc, from);
     // The artboard stops at the edge of the canvas the art needs: a stroke, an effect or the margin
     // may reach past it.
     let limit = doc.canvas.coord_limit();
@@ -1670,7 +1674,8 @@ fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd:
     }
     document_notes(doc, "graphic", warnings);
     let nothing = "the graphic has no art: draw or show something before saving it";
-    stored_graphic(&Clipboard::from_layers(doc), doc.color_mode, name, nothing, cmd)
+    let (clip, from) = Clipboard::from_layers(doc);
+    stored_graphic(&clip, &from, doc.color_mode, name, nothing, cmd)
 }
 
 /// What an `item` (graphic, text item) does not keep of the settings and data of the document `doc`
@@ -1942,6 +1947,10 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let mut doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
             // Its type is measured for the center it is placed on.
             text::measure_all(&mut doc);
+            let flows_between_layers = layers::put_on_one_layer(&mut doc);
+            if flows_between_layers {
+                text::measure_all(&mut doc);
+            }
             let clip = Clipboard::from_document(&doc);
             if clip.is_empty() {
                 return Err(bad(C, "the graphic is empty"));
@@ -1949,6 +1958,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let center = place_center(s, p)?;
             let mut r = super::edit::place_clip(s, &clip, center)?;
             r["kind"] = json!("graphic");
+            if flows_between_layers {
+                r["warning"] = json!(layers::FLOWS_BETWEEN_LAYERS);
+            }
             Ok(r)
         }
         Kind::FillColor | Kind::StrokeColor => {

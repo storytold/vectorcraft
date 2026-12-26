@@ -2160,6 +2160,121 @@ fn an_edited_graphic_keeps_what_its_layers_draw() {
     assert_eq!(got, [(false, true, 1.0, 0, false), (true, true, 0.5, 1, false), (true, false, 1.0, 1, false)]);
 }
 
+/// Area type of `words` words in a frame 200 points square at `x`, on the current layer.
+fn square_of_type(s: &mut Session, x: f64, words: usize) -> Value {
+    run(s, "text.create", json!({"x": x, "y": 0, "text": "word ".repeat(words), "size": 12, "area": {"width": 200, "height": 200}}))["id"].clone()
+}
+
+/// A square wrap object over the type [`square_of_type`] makes at 0, on the current layer.
+fn wrap_square(s: &mut Session) -> Value {
+    let art = run(s, "shape.rectangle", json!({"x": 50, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    run(s, "object.textWrap.make", json!({"ids": [art]}));
+    art
+}
+
+/// Where the lines of type object `id` start and end in its text.
+fn line_ends(s: &Session, id: &Value) -> Vec<(usize, usize)> {
+    let d = &s.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Text(t) = &d.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("{id} is not type") };
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| (l.start, l.end)).collect()
+}
+
+fn has_wrap(s: &Session, id: &Value) -> bool {
+    s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().extras().wrap.is_some()
+}
+
+/// The id of the first object of layer `layer`.
+fn first_on(s: &Session, layer: usize) -> Value {
+    json!(s.doc().unwrap().doc.layers[layer].children().unwrap()[0].id.0)
+}
+
+/// Area type and a wrap object of the layer above it keep their layers in the graphic, where the type
+/// keeps its lines, also once the graphic is edited. They are placed on one layer with those lines.
+#[test]
+fn a_graphic_keeps_the_lines_of_type_under_a_wrap_object_of_another_layer() {
+    for with_ids in [false, true] {
+        let mut s = session();
+        let text = square_of_type(&mut s, 0.0, 100);
+        let plain = line_ends(&s, &text);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let art = wrap_square(&mut s);
+        assert_eq!(line_ends(&s, &text), plain, "setup: the type does not flow around art of another layer");
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let mut add = json!({"kind": "graphic"});
+        if with_ids {
+            run(&mut s, "select.none", json!({}));
+            add["ids"] = json!([text, art]);
+        } else {
+            run(&mut s, "select.set", json!({"ids": [text, art]}));
+        }
+        let item = run(&mut s, "library.add", add)["id"].clone();
+        let counts = |s: &Session| stored(&graphic(s, "Brand")).layers.iter().map(|l| l.children().unwrap().len()).collect::<Vec<_>>();
+        assert_eq!(counts(&s), [1, 1], "with ids: {with_ids}");
+
+        run(&mut s, "library.editGraphic", json!({"item": item}));
+        assert_eq!(line_ends(&s, &first_on(&s, 0)), plain, "with ids: {with_ids}");
+        assert!(has_wrap(&s, &first_on(&s, 1)), "the graphic keeps the text wrap options");
+        run(&mut s, "shape.ellipse", json!({"x": 150, "y": 150, "width": 20, "height": 20}));
+        run(&mut s, "document.save", json!({}));
+        assert_eq!(counts(&s).iter().sum::<usize>(), 3);
+        assert_eq!(counts(&s).len(), 2, "a saved graphic keeps the layers apart too");
+
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!((s.doc().unwrap().doc.layers.len(), objects(&s)), (1, 3));
+        assert_eq!(line_ends(&s, &r["ids"][0]), plain, "with ids: {with_ids}");
+        assert!(!has_wrap(&s, &r["ids"][1]));
+        assert!(r["warning"].is_null(), "{r}");
+    }
+}
+
+/// Type and a wrap object of one layer are stored on one layer, and the type flows around the object
+/// where the graphic is placed.
+#[test]
+fn a_graphic_of_one_layer_keeps_type_flowing_around_its_wrap_object() {
+    let mut s = session();
+    let text = square_of_type(&mut s, 0.0, 100);
+    let plain = line_ends(&s, &text);
+    let art = wrap_square(&mut s);
+    let wrapped = line_ends(&s, &text);
+    assert_ne!(wrapped, plain, "setup: the type flows around the art");
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [text, art]}))["id"].clone();
+    assert_eq!(stored(&graphic(&s, "Brand")).layers.len(), 1);
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert_eq!(line_ends(&s, &r["ids"][0]), wrapped);
+    assert!(has_wrap(&s, &r["ids"][1]));
+    assert!(r["warning"].is_null(), "{r}");
+}
+
+/// A wrap object that changes the lines of its own layer's type too keeps its text wrap options where
+/// the graphic is placed, and the reply tells that type of the other layer can flow around it. Type
+/// of its own layer in a frame that it does not reach, or that ends above it, is no reason to keep
+/// them.
+#[test]
+fn a_graphic_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() {
+    for (x, words, reached) in [(0.0, 100, true), (1000.0, 100, false), (0.0, 1, false)] {
+        let mut s = session();
+        let below = square_of_type(&mut s, 0.0, 100);
+        let plain = line_ends(&s, &below);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let own = square_of_type(&mut s, x, words);
+        let alone = line_ends(&s, &own);
+        let art = wrap_square(&mut s);
+        let flowing = line_ends(&s, &own);
+        assert_eq!(flowing != alone, reached, "setup: type at {x}");
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [below, own, art]}))["id"].clone();
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!(line_ends(&s, &r["ids"][1]), flowing, "type at {x}");
+        assert_eq!(line_ends(&s, &r["ids"][0]) == plain, !reached, "type at {x}");
+        assert_eq!(has_wrap(&s, &r["ids"][2]), reached, "type at {x}");
+        assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), reached, "{r}");
+    }
+}
+
 /// A save that would leave the graphic without art, and one after the graphic or its library is
 /// gone, change no graphic of a library.
 #[test]

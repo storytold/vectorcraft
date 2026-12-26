@@ -629,9 +629,9 @@ impl Clipboard {
     /// The art of `src` as it draws, with its resources: the contents of each top-level layer, or
     /// the layer as a group when it is hidden, clips its art or has a look of its own
     /// ([`layer_looks`]). Sublayers become groups. Template layers, empty layers and ruler guides
-    /// are left out.
-    pub(crate) fn from_layers(src: &Document) -> Self {
-        let mut nodes = vec![];
+    /// are left out. Also gives the top-level layer each object came from.
+    pub(crate) fn from_layers(src: &Document) -> (Self, Vec<NodeId>) {
+        let (mut nodes, mut from) = (vec![], vec![]);
         for layer in &src.layers {
             let Some(group) = layer_as_group(layer) else { continue };
             if layer_looks(layer) {
@@ -639,8 +639,9 @@ impl Clipboard {
             } else {
                 nodes.extend(group.children().into_iter().flatten().map(|c| (**c).clone()));
             }
+            from.resize(nodes.len(), layer.id);
         }
-        Self::gather(src, nodes)
+        (Self::gather(src, nodes), from)
     }
 
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the

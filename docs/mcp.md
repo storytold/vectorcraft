@@ -12717,9 +12717,14 @@ path), its perspective, flow around wrap objects, text wrap, slice options and a
 kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
 add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
 removing the resolved wrap moves the lines; to keep that flow, add the wrap objects the type flows around with the text as a graphic. Type flows only around wrap
-objects above it in its own top-level layer, and a placed graphic is in one layer, so a wrap object added from another
-top-level layer can change the flow. So can a clipping path added without its clip group, or one
-that clips a layer, since a graphic doesn't keep layers. With `ids`, name the frames and the wrap objects in the order the
+objects above it in its own top-level layer
+([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/wrap-or-unwrap-text-around-objects.html)).
+A graphic with area type and a wrap object from different top-level layers is stored on several layers. It is placed on
+one layer, and a wrap object that would change the lines of type from another layer is placed without its text wrap
+options. It keeps them when it also changes the lines of type from its own layer, reaches a frame of threaded text there
+or holds area type, and the
+`warning` of `library.use` then tells that type can flow around it. A clipping path added without its clip group, or one
+that clips a layer, can change the flow, since a graphic doesn't keep those. With `ids`, name the frames and the wrap objects in the order the
 document stacks them, from the bottom up: a graphic stacks the objects it copies in the order of `ids` (an object inside a
 group that is named too stays in the group).
 A graphic made from the selection keeps the stacking of the document.
