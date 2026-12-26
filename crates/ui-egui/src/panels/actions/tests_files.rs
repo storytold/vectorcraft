@@ -113,7 +113,9 @@ fn the_built_in_reflect_follows_the_page() {
     play(&mut app, 0, reflect).unwrap();
     assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
     let after = bounds(&app);
-    assert!(before.into_iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{before:?} became {after:?}");
+    for (side, (a, b)) in ["left", "top", "right", "bottom"].into_iter().zip(before.into_iter().zip(after)) {
+        assert!((a - b).abs() < 1e-6, "{side}: {before:?} became {after:?}");
+    }
     let step = |params: Value| action("Reflect", &[("object.reflect", params)]);
     app.ui.actions = ActionList::new();
     push_set(&mut app, "Old", vec![step(json!({"axis": "vertical", "basis": "box"})), step(json!({"axis": "vertical"}))]);
