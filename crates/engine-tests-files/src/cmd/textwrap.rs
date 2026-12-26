@@ -545,6 +545,39 @@ mod tests {
         assert_eq!(copied(&s), [(anchors, None)]);
     }
 
+    /// Pieces copied out of a compound path with Direct Selection have its text wrap options when they
+    /// are within the outline limit together. Pieces past it that are larger than the compound path have
+    /// none: each has two ends, so pieces that meet at no anchor add up to more than their path.
+    #[test]
+    fn many_pieces_of_a_compound_path_past_the_outline_limit_have_no_text_wrap() {
+        use vectorcraft_doc::{Appearance, Node};
+
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        ellipse(&mut s);
+        let small = ellipse(&mut s);
+        let large = s
+            .edit("Add", |d, _| {
+                let n = Node::path(d.alloc_id(), zigzag(18_000), Appearance::default_art());
+                let layer = d.default_layer();
+                Ok(d.insert(layer, 2, n)?)
+            })
+            .unwrap()
+            .0;
+        wrap_each(&mut s, &[(small, Some(WRAP)), (large, Some(WRAP))]);
+        let compound = apply(&mut s, &[small, large], "object.compoundPath.make", &json!({})).unwrap();
+        assert_eq!(above_type(&s).1, [(compound, WRAP)]);
+        // Two segments of every three make pieces of three anchors: 24,000 anchors and subpaths of
+        // 6,000 pieces, where the compound path has 18,006.
+        for (segments, pieces, wrap) in [(6, 2, Some(WRAP)), (18_000, 6_000, None)] {
+            let picked: Vec<[usize; 2]> = (0..segments).filter(|i| i % 3 != 2).map(|i| [0, i]).collect();
+            run(&mut s, "select.segments", json!({"id": large, "segments": picked, "mode": "set"}));
+            run(&mut s, "edit.copy", json!({}));
+            let copied: Vec<_> = s.clipboard.nodes.iter().map(|n| (n.path_data().unwrap().anchors().count(), n.extras().wrap)).collect();
+            assert_eq!(copied, vec![(3, wrap); pieces]);
+        }
+    }
+
     /// Release Text Wrap on a live object or compound path takes the options off the objects in it
     /// too, so Release does not bring them back.
     #[test]

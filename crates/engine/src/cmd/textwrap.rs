@@ -161,15 +161,16 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
 /// none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
-    wrap_from_holder(wrap_holder_left(d, id, from, to)?, std::slice::from_ref(d.node(id)?))
+    wrap_from_holder(wrap_holder_left(d, id, from, to)?, d.node(id)?)
 }
 
-/// The text wrap options that `art`, an object or the pieces copied of one, takes along from `holder`
-/// ([`wrap_holder_left`]). None when its outlines together are too large for them.
-pub(crate) fn wrap_from_holder(holder: &Node, art: &[Node]) -> Option<TextWrap> {
+/// The text wrap options that whole object `art` takes along from `holder` ([`wrap_holder_left`]). None
+/// when its outline is too large for them. Pieces of an object are measured together instead
+/// ([`Node::text_wrap_to_give`]): each has its own ends, so they can be larger than the object.
+pub(crate) fn wrap_from_holder(holder: &Node, art: &Node) -> Option<TextWrap> {
     // An object is no larger than the compound path it was in.
     let part = matches!(holder.kind, NodeKind::Compound { .. });
-    if part { holder.extras().wrap } else { holder.text_wrap_to_give(art) }
+    if part { holder.extras().wrap } else { holder.text_wrap_to_give([art]) }
 }
 
 /// The live object or compound path whose text wrap options object `id` takes along
@@ -648,23 +649,8 @@ mod tests {
     /// Adds an object above area type and gives its id.
     type Add = fn(&mut Session) -> u64;
 
-    fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
-        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
-    }
-
     fn headline(s: &mut Session) -> u64 {
         run(s, "text.create", json!({"x": 140, "y": 200, "text": "HH", "size": 90}))["id"].as_u64().unwrap()
-    }
-
-    /// The objects above the lowest one of the first layer, bottom to top, and the text wrap options
-    /// in them, each with its object's id.
-    fn above_type(s: &Session) -> (Vec<u64>, Vec<(u64, vectorcraft_doc::TextWrap)>) {
-        let (mut ids, mut wraps) = (vec![], vec![]);
-        for n in s.doc().unwrap().doc.layers[0].children().unwrap().iter().skip(1) {
-            ids.push(n.id.0);
-            n.walk(&mut |c| wraps.extend(c.extras().wrap.map(|w| (c.id.0, w))));
-        }
-        (ids, wraps)
     }
 
     /// A command that makes other art of one object leaves its text wrap on that art, once, so the
@@ -745,14 +731,6 @@ mod tests {
                 assert_eq!((above_type(&s), lines(&s, t)), (art, around), "{name}: undone");
             }
         }
-    }
-
-    /// A closed path of `anchors` corners.
-    fn zigzag(anchors: usize) -> craft_geom::PathData {
-        use craft_geom::{PathData, Point, SubPath};
-
-        let corners: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64 * 0.05, if i % 2 == 0 { 0.0 } else { 5.0 })).collect();
-        PathData::single(SubPath::polyline(&corners, true))
     }
 
     /// Break Link gives the instance's text wrap to the symbol's art. Art too large to take it keeps

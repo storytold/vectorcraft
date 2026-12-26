@@ -504,7 +504,7 @@ impl Clipboard {
             // options, unless what is copied is too large for them.
             let wrap = d.parent_of(*id).and_then(|p| {
                 let holder = super::textwrap::wrap_holder_left(d, *id, p, None)?;
-                super::textwrap::wrap_from_holder(holder, pieces.as_deref().unwrap_or(std::slice::from_ref(n)))
+                pieces.as_ref().map_or_else(|| super::textwrap::wrap_from_holder(holder, n), |pieces| holder.text_wrap_to_give(pieces))
             });
             // A compound's member or piece copied on its own takes the compound's look (its paint,
             // transparency, opacity mask, pixel alignment and fill rule), so it pastes as it looked.
