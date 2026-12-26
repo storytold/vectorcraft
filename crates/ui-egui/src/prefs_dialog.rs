@@ -30,6 +30,7 @@ mod placement;
 mod runtime;
 mod script_access;
 
+pub(crate) use descriptions::description;
 pub(crate) use placement::section_titles;
 pub use runtime::*;
 
@@ -523,6 +524,15 @@ pub fn confirm(app: &mut VectorcraftApp) -> Result<Value, String> {
 pub(crate) fn cancel(app: &mut VectorcraftApp) {
     if let Some(mut w) = app.prefs.take() {
         (Live { app: &mut *app, w: &mut w }).cancel();
+    }
+}
+
+/// Shows `value`, which a command just saved as the preference `key`, in the row of the open window. A row the user
+/// has edited there keeps the edit.
+pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
+    if let Some(w) = app.prefs.as_mut() {
+        w.read_external(key, value);
+        w.sync_strings();
     }
 }
 
