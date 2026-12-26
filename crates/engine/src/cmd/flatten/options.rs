@@ -493,12 +493,7 @@ fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
 
 /// Plan and apply the flattening using the current trimming setting. `applied` takes what is left to
 /// report ([`Applied`]).
-fn flatten_targets(
-    s: &mut Session,
-    Targets { roots: named, clip_layers }: Targets,
-    mut o: FlattenOptions,
-    applied: &mut Applied,
-) -> Result<Value> {
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, applied: &mut Applied) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;

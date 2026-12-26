@@ -1747,9 +1747,9 @@ pub fn capture_label_paragraphs(doc: &mut Document, ids: &[NodeId], change: &dyn
 /// the graph's black or white.
 pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, change: &mut dyn FnMut(&mut vectorcraft_doc::TextObject)) {
     let picks_fill = picks_legend_fill(g);
-    let styles = &mut g.label_styles;
     for role in [Role::Value, Role::Category, Role::Legend] {
-        let (style, para) = (label_style(styles, role, mode), label_para(styles, role));
+        let (style, para) = (label_style(g, role, mode), label_para(&g.label_styles, role));
+        let styles = &mut g.label_styles;
         let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "0", style.clone());
         t.para = para.clone();
         change(&mut t);
