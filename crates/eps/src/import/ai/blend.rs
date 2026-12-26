@@ -690,9 +690,7 @@ fn contours_draw_one_point(contours: &[&SubPath]) -> bool {
         point(sp) == first
             && (sp.segment_count() == 0
                 || sp.anchors.iter().enumerate().all(|(i, a)| {
-                    a.p == first
-                        && (a.h_in == first || (!sp.closed && i == 0))
-                        && (a.h_out == first || (!sp.closed && i + 1 == sp.anchors.len()))
+                    a.p == first && (a.h_in == first || (!sp.closed && i == 0)) && (a.h_out == first || (!sp.closed && i + 1 == sp.anchors.len()))
                 }))
     })
 }
