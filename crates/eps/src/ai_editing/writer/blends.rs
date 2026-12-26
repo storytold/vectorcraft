@@ -22,8 +22,12 @@
 //!
 //! Each blend is checked with the reader's own reading ([`crate::import::blend_reads`]) before it is
 //! written: one the reader would read with other settings is written as its steps.
+//!
+//! On a large canvas a blend is written at the canvas's scale with the rest of the layers, its
+//! distance too, and stays live only where it makes as many steps at that scale as at its own. The
+//! others are written as the steps they make at their own size ([`counted_at_full_size`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -32,15 +36,17 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_steps_settled, pin_spine};
 use vectorcraft_doc::inks::map_node_colors;
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer, TextKind, TextObject};
 
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
 use crate::ai_ops;
 use crate::import::{
-    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
+    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, same_steps_scaled, texts_in, type_as_read,
+    wrapped_around,
 };
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and blends that make another number of steps at the reduced scale of a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -81,7 +87,11 @@ impl Writer<'_> {
         // Hidden lines (pattern tiles, opacity masks), symbols' definitions and art cut to a
         // clipping object aren't read as live blends. (No blend is drawn in a look: styled objects
         // hold only paths, compound paths and groups of them.)
-        if !self.blends_live || self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+        if self.hidden > 0 || self.in_symbol || self.clip.is_some() || self.nest >= MAX_NEST {
+            return None;
+        }
+        // At a large canvas's scale it makes other steps than the ones drawn ([`counted_at_full_size`]).
+        if self.full_size.contains_key(&n.id) {
             return None;
         }
         // Baking changes its keys, or the art it sits in ([`unbaked_blends`]).
@@ -201,7 +211,7 @@ impl Writer<'_> {
         // The spine part as written: the first subpath of the spine laid out.
         let part = written.spine.as_ref().and_then(|s| s.subpaths.first()).map(|sp| PathData::single(sp.clone()));
         let mut budget = self.blend_budget;
-        let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, &mut budget)?;
+        let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, self.canvas_scale, &mut budget)?;
         if read != written {
             return None;
         }
@@ -228,6 +238,47 @@ impl Writer<'_> {
             map_node_colors(Arc::make_mut(&mut n), &mut |c, link| ai_ops::linked_in_mode(doc, *c, link));
         }
         n
+    }
+
+    /// Object `n` as it is at the document's own size, when its blends are drawn from there
+    /// ([`counted_at_full_size`]): one of the layers, or of the art that [`Self::node_on_canvas`]
+    /// is writing. `None` for the others, and for a definition's art.
+    pub(super) fn at_full_size(&self, n: &Node) -> Option<Arc<Node>> {
+        let own = self.on_reduced_canvas() && self.drawn == self.full_size_drawn;
+        self.full_size.get(&n.id).filter(|_| own).cloned().flatten()
+    }
+
+    /// Is the art being written at the scale of a large canvas: not in a symbol's or pattern's
+    /// definition, whose art keeps its own size?
+    pub(super) fn on_reduced_canvas(&self) -> bool {
+        self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
+    }
+
+    /// Is the art of `symbol` placed at the document's own size and then written by
+    /// [`Self::node_on_canvas`]: on a large canvas, art that draws a blend ([`symbols_with_blends`])?
+    /// Not in a pattern fill's tiles, which are written in the pattern's space.
+    pub(super) fn places_at_full_size(&self, symbol: &str) -> bool {
+        self.on_reduced_canvas() && !self.pattern_mask_art && self.blend_symbols.contains(symbol)
+    }
+
+    /// Write `art`, drawn at the document's own size for an object, at the canvas's scale, as the
+    /// layers are. The blends left in it make the steps they make at their own size.
+    pub(super) fn node_on_canvas(&mut self, mut art: Arc<Node>) {
+        let (doc, symbols, files, k) = (self.symbol_doc, &self.blend_symbols, &mut self.file_blends, 1.0 / self.canvas_scale);
+        let mut count = |art: &Arc<Node>| counted_at_full_size(doc, std::slice::from_ref(art), symbols, files, k);
+        let mut counted = count(&art);
+        if tell_apart(&mut art, &counted) {
+            counted = count(&art);
+        }
+        let outer = (std::mem::replace(&mut self.full_size, counted), std::mem::replace(&mut self.full_size_drawn, self.drawn));
+        // Its strokes and effects are scaled here, and those of its unlinked opacity masks where the
+        // masks are written ([`Self::mask_art_in_layer`]).
+        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, false);
+        crate::ai_editing::unmark_design_copies(&mut art);
+        crate::import::scale_art(Arc::make_mut(&mut art), 1.0 / self.canvas_scale);
+        self.node(&art);
+        self.expanded_mask_art = expanded_mask_art;
+        (self.full_size, self.full_size_drawn) = outer;
     }
 
     /// Has an object of the document text wrap options?
@@ -430,6 +481,166 @@ pub(in crate::ai_editing) fn unbaked_blends(doc: &Document) -> HashSet<NodeId> {
     out
 }
 
+/// The objects [`counted_at_full_size`] finds, by id: each as it is at its own size, or `None` where
+/// two of them have the same id, which are then drawn at the canvas's scale.
+pub(in crate::ai_editing) type FullSize = HashMap<NodeId, Option<Arc<Node>>>;
+
+/// The objects in `art` (of `doc`, at its own size), opacity masks' art included, whose blends are
+/// drawn from there when `art` is written `k` times as large: the blends that make another number of
+/// steps at that size ([`same_steps_scaled`]), which are written as the steps they make at their own,
+/// and the blends, envelopes, repeats, intertwined groups and placed documents that hold a blend (in
+/// an opacity mask or in the art of one of `symbols` too, [`symbols_with_blends`]), whose art is
+/// drawn with those of the blends in them. `files`: the answers for the placed files.
+pub(in crate::ai_editing) fn counted_at_full_size(
+    doc: &Document,
+    art: &[Arc<Node>],
+    symbols: &HashSet<String>,
+    files: &mut FileBlends,
+    k: f64,
+) -> FullSize {
+    /// Does `n` hold a blend, or is it one?
+    fn walk(n: &Arc<Node>, doc: &Document, symbols: &HashSet<String>, files: &mut FileBlends, k: f64, out: &mut FullSize) -> bool {
+        let mut holds = false;
+        for c in n.children().into_iter().flatten() {
+            holds |= walk(c, doc, symbols, files, k, out);
+        }
+        // `n`'s own mask is written with `n`, not drawn with its art.
+        let masked = n.extras().mask.as_ref().is_some_and(|mask| walk(&mask.art, doc, symbols, files, k, out));
+        let full = match &n.kind {
+            NodeKind::Blend { .. } => holds || !same_steps_scaled(&n.kind, k),
+            NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => holds,
+            NodeKind::PlacedDocument(p) => files.may_hold(doc, p),
+            _ => false,
+        };
+        if full {
+            out.entry(n.id).and_modify(|e| *e = None).or_insert_with(|| Some(n.clone()));
+        }
+        full || holds || masked || matches!(n.kind, NodeKind::Blend { .. }) || symbols_shown(n).any(|s| symbols.contains(s))
+    }
+    let mut out = FullSize::new();
+    for n in art {
+        walk(n, doc, symbols, files, k, &mut out);
+    }
+    out
+}
+
+/// The symbols that object `n` draws the art of: an instance's, and those of type's inline graphics.
+fn symbols_shown(n: &Node) -> impl Iterator<Item = &str> {
+    let (instance, text) = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => (Some(symbol.as_str()), None),
+        NodeKind::Text(t) => (None, Some(t)),
+        _ => (None, None),
+    };
+    let inline = text.into_iter().flat_map(|t| &t.runs).filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str());
+    instance.into_iter().chain(inline)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects of placed files' art [`may_draw_blend`] has looked at on this thread.
+    pub(in crate::ai_editing) static FILE_OBJECTS_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the art of each placed file that a save has met can draw a blend ([`may_draw_blend`]), by
+/// the address of that art (which each entry keeps). Every placement of the file shares the answer.
+#[derive(Default)]
+pub(in crate::ai_editing) struct FileBlends(HashMap<usize, (Arc<Node>, bool)>);
+
+impl FileBlends {
+    /// Can the art that placed document `p` of `doc` shows draw a blend?
+    fn may_hold(&mut self, doc: &Document, p: &PlacedDocument) -> bool {
+        let Some(read) = p.art_read(Some(doc)).0 else { return false };
+        self.0.entry(Arc::as_ptr(&read.art) as usize).or_insert_with(|| (read.art.clone(), may_draw_blend(&read.art))).1
+    }
+}
+
+/// Can `n`, of a placed file's art, draw a blend: does it hold one, in its opacity masks too, or a
+/// symbol's art ([`symbols_shown`]) or another placed document, which aren't looked into? Looks no
+/// further than the first of these.
+fn may_draw_blend(n: &Node) -> bool {
+    #[cfg(test)]
+    FILE_OBJECTS_LOOKED_AT.with(|c| c.set(c.get() + 1));
+    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_))
+        || symbols_shown(n).next().is_some()
+        || n.extras().mask.as_ref().is_some_and(|mask| may_draw_blend(&mask.art))
+        || n.children().into_iter().flatten().any(|c| may_draw_blend(c))
+}
+
+/// The names of the symbols of `doc` whose art draws a blend: in the art itself, its opacity masks'
+/// art, a file it places (`files`), or the art of a symbol that one of these shows, at any depth.
+pub(in crate::ai_editing) fn symbols_with_blends(doc: &Document, files: &mut FileBlends) -> HashSet<String> {
+    // The symbols whose art shows each symbol.
+    let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut todo: Vec<&str> = vec![];
+    for s in &doc.symbols {
+        let mut holds = false;
+        walk_with_masks(&s.art, &mut |n| {
+            holds |= match &n.kind {
+                NodeKind::Blend { .. } => true,
+                NodeKind::PlacedDocument(p) => files.may_hold(doc, p),
+                _ => false,
+            };
+            for symbol in symbols_shown(n) {
+                shown_by.entry(symbol).or_default().push(&s.name);
+            }
+        });
+        if holds {
+            todo.push(&s.name);
+        }
+    }
+    let mut found = HashSet::new();
+    while let Some(name) = todo.pop() {
+        if found.insert(name.to_string()) {
+            todo.extend(shown_by.get(name).into_iter().flatten());
+        }
+    }
+    found
+}
+
+/// Gives the live objects in `art` that have the id of another one there (9-slice guides draw an
+/// object once in each cell, and a repeat once for each copy) ids of their own where `counted` has
+/// that id, so [`counted_at_full_size`] finds each. True when it changed any.
+fn tell_apart(art: &mut Arc<Node>, counted: &FullSize) -> bool {
+    fn shared(n: &Node, counted: &FullSize) -> bool {
+        let live = matches!(
+            n.kind,
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } | NodeKind::PlacedDocument(_)
+        );
+        live && counted.contains_key(&n.id)
+    }
+    /// `used`: every id in the art; `met`: those of the shared ids passed; `next`: above the ids left
+    /// to give.
+    fn renumber(n: &mut Arc<Node>, counted: &FullSize, used: &mut HashSet<NodeId>, met: &mut HashSet<NodeId>, next: &mut u64) {
+        let n = Arc::make_mut(n);
+        if shared(n, counted) && !met.insert(n.id) {
+            while *next > 0 {
+                *next -= 1;
+                if used.insert(NodeId(*next)) {
+                    n.id = NodeId(*next);
+                    break;
+                }
+            }
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            renumber(&mut mask.art, counted, used, met, next);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            renumber(c, counted, used, met, next);
+        }
+    }
+    let (mut used, mut met, mut twice) = (HashSet::new(), HashSet::new(), false);
+    walk_with_masks(art, &mut |n| {
+        used.insert(n.id);
+        twice |= shared(n, counted) && !met.insert(n.id);
+    });
+    if twice {
+        met.clear();
+        let mut next = u64::MAX;
+        renumber(art, counted, &mut used, &mut met, &mut next);
+    }
+    twice
+}
+
 /// Whether blend `spec` of `keys` matches its closed contours as a blend without stored matches
 /// would ([`BlendSpec::matches`]).
 fn keeps_fresh_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
@@ -520,4 +731,46 @@ fn plain_key(k: &Node) -> bool {
         plain &= kind && fills <= 1 && strokes <= 1 && order && quiet && n.appearance.effects.is_empty() && n.extras().mask.is_none();
     });
     plain
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Affine, Point, Rect, shapes};
+    use vectorcraft_doc::{Appearance, CharStyle, InlineArt, MAX_SYMBOL_NODES, OpacityMask, Symbol, TextRun};
+
+    use super::super::SYMBOL_LIMIT;
+    use super::*;
+
+    /// On a large canvas, the art of a symbol whose opacity mask holds a blend counts against the
+    /// limit on symbol art with the mask's objects, for an instance and for an inline graphic: a
+    /// path, and the mask's blend of two paths, fit where there is room for four objects and are
+    /// left out, with the warning, where there is room for three.
+    #[test]
+    fn symbol_art_placed_at_full_size_counts_with_its_masks() {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut square = |x: f64| {
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let (mut art, keys) = (square(0.0), vec![Arc::new(square(0.0)), Arc::new(square(100.0))]);
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(BlendSpec::default()) });
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(blend, true)));
+        assert_eq!((art.count(), art.count_with_masks()), (1, 4));
+        doc.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: Affine::IDENTITY });
+        let mut t = TextObject::point(Point::new(10.0, 70.0), "A", CharStyle::default());
+        t.runs.push(TextRun::inline(InlineArt::new("Masked"), CharStyle::default()));
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        for (what, n) in [("instance", &instance), ("inline graphic", &text)] {
+            for (room, fits) in [(4, true), (3, false)] {
+                let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+                (w.symbols_live, w.canvas_scale, w.mask_canvas_scale) = (false, 10.0, 10.0);
+                w.blend_symbols = symbols_with_blends(&doc, &mut w.file_blends);
+                w.symbol_nodes = MAX_SYMBOL_NODES - room;
+                w.node(n);
+                assert_eq!(MAX_SYMBOL_NODES - w.symbol_nodes, if fits { 0 } else { room }, "{what}, room for {room}");
+                assert_eq!(w.warnings.iter().any(|x| x == SYMBOL_LIMIT), !fits, "{what}, room for {room}: {:?}", w.warnings);
+            }
+        }
+    }
 }

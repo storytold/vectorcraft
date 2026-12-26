@@ -15,6 +15,7 @@ use super::{
 use crate::import::ai::envelope::{DashedLook, WarpedLook};
 use craft_geom::SubPath;
 use kurbo::Point;
+use vectorcraft_doc::live::BlendSpacing;
 use vectorcraft_doc::{Appearance, OpacityMask, ShapeMode, TextKind, TextObject, TextWrap, VariableKind};
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
@@ -2463,6 +2464,10 @@ impl<'a> Reader<'a> {
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
         let mut record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
+        // The record's distance is in the art's units, and the art is at its size here.
+        if let Some(BlendSpacing::Distance(d)) = record.as_mut().and_then(|r| r.spacing.as_mut()) {
+            *d = crate::import::ai::blend::scaled_distance(*d, self.space_scale());
+        }
         if self.wait_for_key_type(&mut record) {
             // The state block that follows is the drawn steps', which the live blend takes over.
             self.look_ended = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
@@ -2490,7 +2495,9 @@ impl<'a> Reader<'a> {
         // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
         let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
         let mut budget = self.blend_budget;
-        let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
+        let live = record
+            .and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget))
+            .filter(|kind| crate::import::ai::blend::same_steps_scaled(kind, self.symbol_grown));
         self.blend_budget = budget;
         let mut steps = f.children.remove(drawn);
         f.children.remove(at);
@@ -2517,6 +2524,7 @@ impl<'a> Reader<'a> {
                     self.own_states.insert(blend.id, own);
                 }
                 super::perspective::take_plane(&mut blend, &steps);
+                self.drawn_steps.remember(&blend, steps.kind);
                 f.children.push(blend);
             }
             None => {

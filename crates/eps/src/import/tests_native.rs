@@ -39,7 +39,7 @@ fn native(layers: &str) -> String {
 /// The editing copy of a Large Canvas file (#2031): art and boxes written at 1/`scale`, declared
 /// with `%AI24_LargeCanvasScale` as Illustrator writes it. The file's page is `size × scale`
 /// points.
-fn native_large_canvas(size: f64, scale: f64, layers: &str) -> String {
+pub(super) fn native_large_canvas(size: f64, scale: f64, layers: &str) -> String {
     format!(
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 {size} {size}\n%%HiResBoundingBox: 0 0 {size} {size}\n%AI3_Cropmarks: 0 0 {size} {size}\n%AI24_LargeCanvasScale: {scale}\n%AI5_NumLayers: 1\n{layers}%%Trailer\n"
     )

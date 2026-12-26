@@ -286,6 +286,9 @@ pub struct Structure {
     pub warped_type: super::envelope::WarpedType,
     /// The blends whose key objects hold type, made live once their type is in its slots.
     pub typed_blends: super::blend::TypedBlends,
+    /// The drawn steps of the layers' live blends whose step count can change where the document is
+    /// drawn at another scale than it was read at.
+    pub drawn_steps: super::blend::DrawnSteps,
     /// The text frames (story and frame) that the key objects of blends held which came in as their
     /// drawn steps before their type was read.
     pub frames_of_left_keys: Vec<(u32, usize)>,
@@ -994,6 +997,14 @@ struct Reader<'a> {
     blend_budget: usize,
     /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
     typed_blends: Vec<super::blend::TypedBlend>,
+    /// [`Structure::drawn_steps`].
+    drawn_steps: super::blend::DrawnSteps,
+    /// In a symbol's definition, how many times as large the file's declared large canvas scale draws
+    /// the symbol's art; a blend of it is live only where it makes as many steps at both sizes. 1
+    /// elsewhere.
+    symbol_grown: f64,
+    /// The document's names of the symbols read that hold a blend that kept its drawn steps.
+    symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
     blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
@@ -1491,6 +1502,9 @@ impl<'a> Reader<'a> {
             blend_record: None,
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
+            drawn_steps: Default::default(),
+            symbol_grown: 1.0,
+            symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
