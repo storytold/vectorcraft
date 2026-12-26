@@ -14,23 +14,34 @@ use super::{
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, SymbolBoxes, WrittenShape, krilla, stroke,
 };
 
-/// Does `n`, or the art of a symbol it shows as its instance colors it, paint a stroke?
+/// Does `n`, or the art of a symbol it shows as its instance colors it, paint a stroke? Hidden objects
+/// and disabled opacity masks do not count. The root of a symbol's or mask's art is drawn when it is
+/// hidden too, and so can the objects of a blend be.
 fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
     let shows = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
-    let (mut left, mut seen, mut strokes) = (vec![n], HashSet::new(), false);
-    while !strokes && let Some(art) = left.pop() {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-            strokes |= n.appearance.items.iter().any(shows);
-            strokes |= matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(shows)));
-            strokes |= n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none()));
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && seen.insert(symbol.as_str())
-            {
-                left.extend(doc.symbols.iter().find(|s| s.name == *symbol).map(|s| &*s.art));
-            }
-        });
+    let (mut left, mut symbols, mut masks) = (vec![(n, n.visible)], HashSet::new(), HashSet::new());
+    while let Some((n, shown)) = left.pop() {
+        if !shown {
+            continue;
+        }
+        if n.appearance.items.iter().any(shows)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(shows)))
+            || n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none()))
+        {
+            return true;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && symbols.insert(symbol.as_str())
+        {
+            left.extend(doc.symbols.iter().find(|s| s.name == *symbol).map(|s| (&*s.art, true)));
+        }
+        if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled && masks.insert(address(&m.art))) {
+            left.push((&*m.art, true));
+        }
+        let in_blend = matches!(n.kind, NodeKind::Blend { .. });
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, c.visible || in_blend)));
     }
-    strokes
+    false
 }
 
 /// The warnings for a pattern fill of too many tiles that is written as one color, and that is left out
@@ -1490,7 +1501,8 @@ impl Exporter<'_> {
                         // One copy at a time: art this large can reach the area from many tiles.
                         for (n, _) in art {
                             // The placement scales strokes and effects, as in the space of the tile. An
-                            // uneven one scales them by its mean scale, as it scales any art.
+                            // uneven one scales them by its mean scale, as it scales any art. The effects
+                            // in a symbol's art keep their size.
                             if evened.insert(address(n))
                                 && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none()
                                 && shows_stroke(self.doc, n)
@@ -2528,6 +2540,31 @@ mod tests {
         };
         assert!(shows_stroke(&d, &frame(1.0)));
         assert!(!shows_stroke(&d, &frame(0.0)));
+    }
+
+    #[test]
+    fn a_hidden_stroke_and_one_in_a_disabled_mask_show_no_stroke() {
+        use vectorcraft_doc::OpacityMask;
+        let mut d = Document::new(10.0, 10.0);
+        let line = |visible| {
+            let look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            Node { visible, ..Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), look) }
+        };
+        let group = |visible| Node::group(NodeId(2), vec![Arc::new(line(visible))]);
+        assert!(shows_stroke(&d, &group(true)));
+        assert!(!shows_stroke(&d, &group(false)));
+        assert!(!shows_stroke(&d, &line(false)));
+        let masked = |disabled| {
+            let mut n = Node::group(NodeId(3), vec![]);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(line(true), true) }));
+            n
+        };
+        assert!(shows_stroke(&d, &masked(false)));
+        assert!(!shows_stroke(&d, &masked(true)));
+        // The hidden root of a symbol's art is drawn.
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(line(false)), dynamic: false });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        assert!(shows_stroke(&d, &instance));
     }
 
     #[test]
