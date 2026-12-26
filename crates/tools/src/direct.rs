@@ -1369,8 +1369,7 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
 /// whole, each where it is drawn: as Use Preview Bounds says for where it goes, and their geometric
 /// bounds for its Smart Guides.
 fn partial_grid(cx: &ToolContext) -> MoveSnap {
-    let shown = drawn::shown_selection(cx.doc, cx.selection);
-    let bounds = |m| vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown, m);
+    let bounds = |m| vectorcraft_effects::preview::drawn_anchor_bounds_with(cx.selection, cx.doc, m);
     MoveSnap::grid_only(bounds(cx.bounds_measure()), bounds(cx.edges_measure()))
 }
 

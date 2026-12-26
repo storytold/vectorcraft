@@ -528,6 +528,9 @@ pub struct Renderer {
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,
+    /// The addresses of the symbol art being drawn for an instance, the outermost first. An instance
+    /// of a symbol in that symbol's own art draws nothing ([`Self::in_symbol_art`]).
+    open_symbols: Vec<usize>,
     /// How the frame being drawn is rasterized ([`RenderOptions::precise`]): its offscreen groups,
     /// masks and patterns too.
     raster: vello_cpu::RasterizerSettings,
