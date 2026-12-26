@@ -3928,8 +3928,10 @@ only the default for new art and leave the characters as they are. A graph keeps
 the same kind only when the whole text of the label is selected. A gradient stroke kept that way takes the weight the
 label shows when the graph keeps none for that kind. When the selected characters have different gradients, an edit
 of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
-that stop stay as they are. Characters without that point make the point edit an error, and nothing changes. When a
-whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
+that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
+`stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
+as they are and edits the others. Characters without that point make the point edit an error, and nothing changes.
+When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
 the stops, of a point `splitLine` adds and of a point `addPoint` adds without `color` is a mix
