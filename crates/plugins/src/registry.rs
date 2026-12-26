@@ -1346,6 +1346,7 @@ mod tests {
 
     /// A module file whose folder a junction to a folder elsewhere replaces after its path was
     /// checked is refused at its real path. Making a junction needs no privilege.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(windows)]
     #[test]
     fn a_module_opened_through_a_swapped_junction_is_refused() {
@@ -1653,6 +1654,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(r.loaded, ids.to_vec(), "{r:?}");
         let serials: Vec<u64> = ids.iter().map(|id| get(id).unwrap().serial()).collect();
+        // test-lint: allow all-unguarded serials holds the revision of each of the 3 ids
         assert!(serials.windows(2).all(|w| w[0] < w[1]), "installed in file-name order: {serials:?}");
         for id in ids {
             assert!(remove(id));

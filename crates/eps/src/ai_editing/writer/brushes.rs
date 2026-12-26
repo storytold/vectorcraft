@@ -58,11 +58,28 @@ pub(super) struct Brushes {
     sections: usize,
     /// A brush of the document was left out.
     left_out: bool,
+    /// The art of one of them held more objects than there was room for.
+    pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
+}
+
+impl Brushes {
+    /// The reader's work comparing the colors of the paths checked so far
+    /// ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> usize {
+        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    }
+
+    /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
+    pub fn compare_back(&mut self, compared: usize) {
+        if let Some(read) = &mut self.read {
+            read.compare_back(compared);
+        }
+    }
 }
 
 /// A number with at most six decimals, as brush parameters hold factors.
@@ -207,12 +224,13 @@ const ART_SETTINGS: [(&str, &str); 14] = [
 ];
 
 /// An Art brush's parameters, its art the section `art`: `None` for options the reader doesn't read
-/// ([`art_settings`]).
-fn art_params(a: &ArtBrush, art: &str) -> Option<String> {
+/// ([`art_settings`]). The `newest` files have a field, `0 0`, that older versions' don't.
+fn art_params(a: &ArtBrush, art: &str, newest: bool) -> Option<String> {
     let settings = art_settings(a)?;
     let mut numbers = vec![1.0];
     numbers.extend(settings);
-    Some(format!("2 / {art}/ / / / / 0 0/ 5 0 0 0 /  {}", nums6(&numbers)))
+    let field = if newest { " 0 0/" } else { "" };
+    Some(format!("2 / {art}/ / / / /{field} 5 0 0 0 /  {}", nums6(&numbers)))
 }
 
 /// Most opacity masks in one another's art in a brush's art: a brush's art section writes its art
@@ -410,8 +428,8 @@ impl Writer<'_> {
         let (params, art) = match &b.kind {
             BrushKind::Calligraphic(c) => (calligraphic_params(c), None),
             BrushKind::Scatter(s) => (scatter_params(s, &section)?, Some((s.art.clone(), Affine::IDENTITY))),
-            BrushKind::Art(_) if self.v14 => return None,
-            BrushKind::Art(a) => (art_params(a, &section)?, Some((a.art.clone(), Affine::IDENTITY))),
+            BrushKind::Art(_) if !self.version.holds(15) => return None,
+            BrushKind::Art(a) => (art_params(a, &section, self.version.number().is_none())?, Some((a.art.clone(), Affine::IDENTITY))),
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => return None,
         };
         let read_art = match &art {
@@ -458,9 +476,9 @@ impl Writer<'_> {
             // The art is the brush's own: not on `%_` lines, in a drawn look or in a symbol that
             // first uses the brush.
             (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol)),
-            // The layers' objects written with art styles, by id: none of them is the brush's art,
-            // which may hold objects with the same ids.
-            std::mem::take(&mut self.styled),
+            // The document's objects written with art styles, and those warned about for their hidden
+            // members, by id: none of them is the brush's art, which may hold objects with the same ids.
+            (std::mem::take(&mut self.styled), std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.hidden_moved)),
         );
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (to_section, to_section, to_section, usize::MAX);
         self.state(false, false);
@@ -496,11 +514,13 @@ impl Writer<'_> {
             (self.clip, self.shown),
             (self.block_start, self.block_end),
             (self.hidden, self.in_look, self.in_symbol),
-            self.styled,
+            (self.styled, self.applied_groups, self.hidden_moved),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
             self.give_back(before, &text);
+            self.replaced_since(before);
+            self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
                 self.warn(super::OBJECT_LIMIT);
             }
@@ -519,7 +539,8 @@ impl Writer<'_> {
     /// its settings for the object (the stroke's own in place of the brush's), an Art brush's width
     /// along the path where the stroke's width profile gives it, the stroke's style and the brush by
     /// name. `closed`: as [`super::styles::path_profile`] takes it. `None` when the brush isn't
-    /// written live, or for settings or a profile that aren't written.
+    /// written live, for settings or a profile that aren't written, and for a Calligraphic stroke that
+    /// follows its width points.
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
@@ -530,7 +551,11 @@ impl Writer<'_> {
         }
         let ops = self.color_ops(&st.paint, true);
         let mut d = String::new();
-        let title = match &kind {
+        let filter = super::styles::plugin_filter(plugin, visible)?;
+        match &kind {
+            // The reader gives a Calligraphic stroke no width points, so one that follows them is
+            // written as it is drawn.
+            BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
             BrushKind::Calligraphic(c) => {
                 let modes = c.modes().map(code);
                 for (key, value, variation, mode) in [
@@ -543,7 +568,6 @@ impl Writer<'_> {
                     let _ = writeln!(d, "{} /Int ({key}DependsOn) ,", mode as i64);
                 }
                 d.push_str("0 /Int (AngleRelativeTo) ,\n");
-                "(Calligraphic Brush) /Title ,\n"
             }
             BrushKind::Art(a) => {
                 d.push_str("15 /Int (Adobe Effect Expand Before Version) ,\n"); // brand-ok: the entry's name in the files
@@ -562,12 +586,10 @@ impl Writer<'_> {
                     }
                     d.push_str("; (kAIBeautifulStrokesParamsDictKey) ,\n");
                 }
-                "(Art Brush) /Title ,\n"
             }
             _ => return None,
-        };
-        super::styles::basic(s, plugin, true, visible);
-        s.push_str(title);
+        }
+        s.push_str(&filter);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
         s.push_str(&d);
         s.push_str("/StrokeStyle : 0 R\n");

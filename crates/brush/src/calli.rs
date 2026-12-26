@@ -8,11 +8,17 @@
 //! A Calligraphic brush with Pressure, Tilt, Bearing or Rotation variation changes its nib along
 //! the stroke with what the pen recorded on it (`StrokeLayer::pressure`, `tilt`, `bearing` and
 //! `rotation`): the sweep is sampled densely and each sample takes the nib for the pen there.
+//!
+//! A Calligraphic stroke that follows its width profile (`StrokeLayer::brush_uses_width_profile`)
+//! scales the nib at each point by the mean of the profile's two side factors there, and moves it
+//! sideways so that each side reaches its own factor times as far as the brush's nib does. The nib
+//! keeps its angle and roundness.
 
 use craft_geom::{BezPath, PathData, Point, SubPath, Vec2};
-use vectorcraft_doc::{Node, StrokeLayer};
+use vectorcraft_doc::{Node, StrokeLayer, WidthProfile};
 
 use crate::track::{Rng, Track, corner_cos, normal, tracks};
+use crate::warp::{active_profile, profile_marks, profile_sides};
 use crate::{Bristle, BristleShape, Calligraphic, PenAt, Variation, filled, tolerance};
 
 /// The most pieces a varying nib cuts one segment of a subpath into, and about how many samples
@@ -65,8 +71,9 @@ pub(crate) fn fanned(a: Vec2, b: Vec2) -> usize {
 
 /// Samples (point, tangent, fraction of the track's length) along a track, with extra tangents
 /// fanned in at corners so the outer edge of the sweep follows the nib around the corner. `step`
-/// (for a nib that varies along the track): segments are cut into pieces at most that long.
-fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
+/// (for a nib that varies along the track): segments are cut into pieces at most that long, and at
+/// each of `marks`, arc lengths in ascending order.
+fn samples(t: &Track, step: Option<f64>, marks: &[f64]) -> Vec<(Point, Vec2, f64)> {
     let mut out = vec![];
     let n = t.segments();
     let len = t.len().max(1e-12);
@@ -88,8 +95,12 @@ fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
         {
             let seg = t.cum[i + 1] - t.cum[i];
             let pieces = (seg / step).ceil().clamp(1.0, MAX_STEPS) as usize;
-            for k in 1..pieces {
-                let u = k as f64 / pieces as f64;
+            let mut at: Vec<f64> = (1..pieces).map(|k| k as f64 / pieces as f64).collect();
+            let from = marks.partition_point(|m| *m <= t.cum[i]);
+            let inside = marks[from..].iter().take_while(|m| **m < t.cum[i + 1]);
+            at.extend(inside.map(|m| (m - t.cum[i]) / seg));
+            at.sort_by(f64::total_cmp);
+            for u in at {
                 let s = t.cum[i] + seg * u;
                 // On a chord of a flattened curve the samples follow the smooth frame through the
                 // vertices.
@@ -104,19 +115,25 @@ fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
 /// The swept outline along `t` of the nib `nib(f)` (`f`: the fraction of the track's length) as
 /// closed subpaths. `step`: how often a varying nib is sampled (None: a constant nib).
 pub(crate) fn sweep(t: &Track, nib: &dyn Fn(f64) -> Nib, step: Option<f64>) -> Vec<SubPath> {
-    let s = samples(t, step);
-    let left: Vec<Point> = s.iter().map(|(p, tg, f)| *p + nib(*f).support(normal(*tg))).collect();
-    let right: Vec<Point> = s.iter().map(|(p, tg, f)| *p + nib(*f).support(-normal(*tg))).collect();
+    outline(t, &|f, _, d| nib(f).support(d), step, &[])
+}
+
+/// [`sweep`] of the shape whose edge towards direction `d` is `support(f, tangent, d)` from the
+/// path, sampled at `marks` too ([`samples`]).
+fn outline(t: &Track, support: &dyn Fn(f64, Vec2, Vec2) -> Vec2, step: Option<f64>, marks: &[f64]) -> Vec<SubPath> {
+    let s = samples(t, step, marks);
+    let left: Vec<Point> = s.iter().map(|(p, tg, f)| *p + support(*f, *tg, normal(*tg))).collect();
+    let right: Vec<Point> = s.iter().map(|(p, tg, f)| *p + support(*f, *tg, -normal(*tg))).collect();
     if t.closed {
         let mut r = right;
         r.reverse();
         return vec![SubPath::polyline(&left, true), SubPath::polyline(&r, true)];
     }
     let cap = |(p, tg, f): (Point, Vec2, f64), from: f64, to: f64, out: &mut Vec<Point>| {
-        let (steps, nib) = (16, nib(f));
+        let steps = 16;
         for k in 1..steps {
             let ang = from + (to - from) * k as f64 / steps as f64;
-            out.push(p + nib.support(rot(tg, ang)));
+            out.push(p + support(f, tg, rot(tg, ang)));
         }
     };
     let half = std::f64::consts::FRAC_PI_2;
@@ -158,10 +175,24 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
+/// The nib where the pen recorded `pen` on a stroke that takes its size from a width profile, before
+/// the profile's factors: the size the stroke has without the pen (`base`'s), and the angle and
+/// roundness the pen gives.
+fn unprofiled(c: &Calligraphic, base: [f64; 3], weight: f64, pen: PenAt) -> Nib {
+    let [_, _, size] = base;
+    let [angle, round, _] = pressured(c, base, pen);
+    Nib::new(angle, round / 100.0, size * weight)
+}
+
 /// The tolerance a stroke of `c` flattens its path to, for its narrowest width: the nib's minor axis,
-/// or that of the narrowest nib the pen gives. `base`: its angle, roundness and size ([`randomized`]).
-fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64) -> f64 {
-    if c.uses_pen() {
+/// or that of the narrowest nib the pen and the width profile it takes its size from give. `base`:
+/// its angle, roundness and size ([`randomized`]).
+fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64, profile: Option<&WidthProfile>) -> f64 {
+    if let Some(profile) = profile {
+        let [light, full] = [0.0, 1.0].map(|p| unprofiled(c, base, weight, PenAt::uniform(p)).b * 2.0);
+        let least = profile.points.iter().map(|(_, left, right)| (left + right) / 2.0).fold(1.0, f64::min);
+        tolerance(light.min(full) * least)
+    } else if c.uses_pen() {
         let [light, full] = [0.0, 1.0].map(|p| {
             let [_, round, size] = pressured(c, base, PenAt::uniform(p));
             size * round / 100.0
@@ -174,15 +205,42 @@ fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64) -> f64 {
 }
 
 /// The tolerance [`calligraphic`] flattens its path to.
-pub(crate) fn path_tolerance(c: &Calligraphic, weight: f64, seed: u64) -> f64 {
-    flattened_to(c, randomized(c, &mut Rng::new(seed)), weight)
+pub(crate) fn path_tolerance(c: &Calligraphic, weight: f64, stroke: &StrokeLayer, seed: u64) -> f64 {
+    flattened_to(c, randomized(c, &mut Rng::new(seed)), weight, active_profile(stroke))
+}
+
+/// Does the nib change along `stroke`, with the pen or with the width profile it takes its size from?
+pub(crate) fn nib_varies(c: &Calligraphic, stroke: &StrokeLayer) -> bool {
+    c.uses_pen() || active_profile(stroke).is_some_and(|p| !p.is_even())
+}
+
+/// The outlines along `along` of a stroke that takes its size from `profile`: the nib has the size the
+/// stroke has without the pen (`base`'s), times the profile's factors, and its angle and roundness
+/// follow the pen as they do without a profile.
+fn profiled(c: &Calligraphic, base: [f64; 3], along: &[Track], weight: f64, stroke: &StrokeLayer, profile: &WidthProfile) -> Vec<SubPath> {
+    let varies = nib_varies(c, stroke);
+    let mut subs = vec![];
+    for t in along {
+        let support = |f: f64, tangent: Vec2, d: Vec2| {
+            let nib = unprofiled(c, base, weight, PenAt::of(stroke, f));
+            let (left, right) = profile_sides(stroke, t.closed, profile, f);
+            let across = normal(tangent);
+            nib.support(d) * ((left + right) / 2.0) + across * (nib.support(across).dot(across) * (right - left) / 2.0)
+        };
+        let marks = profile_marks(stroke, (t.len(), t.closed), profile);
+        subs.extend(outline(t, &support, varies.then_some((t.len() / MAX_STEPS).max(0.25)), &marks));
+    }
+    subs
 }
 
 pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
     let mut rng = Rng::new(seed);
     let base = randomized(c, &mut rng);
-    let along = tracks(bp, flattened_to(c, base, weight));
-    let subs: Vec<SubPath> = if c.uses_pen() {
+    let profile = active_profile(stroke);
+    let along = tracks(bp, flattened_to(c, base, weight, profile));
+    let subs: Vec<SubPath> = if let Some(profile) = profile {
+        profiled(c, base, &along, weight, stroke, profile)
+    } else if c.uses_pen() {
         let nib = |f: f64| {
             let [angle, round, size] = pressured(c, base, PenAt::of(stroke, f));
             Nib::new(angle, round / 100.0, size * weight)

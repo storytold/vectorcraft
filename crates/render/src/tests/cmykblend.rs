@@ -173,9 +173,9 @@ const ART: Rect = Rect::new(10.0, 10.0, 50.0, 50.0);
 const PAPER_WHITE: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
 const BLACK_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 };
 
-/// The Sketch filters, Neon Glow, Glowing Edges and Smart Blur's Edge Only mode draw art in a CMYK
-/// document as they draw art of the same screen color in an RGB document, whichever inks hold it:
-/// none, black, the other three, or both.
+/// The Sketch filters, Neon Glow, Colored Pencil, Glowing Edges and Smart Blur's Edge Only mode draw
+/// art in a CMYK document as they draw art of the same screen color in an RGB document, whichever
+/// inks hold it: none, black, the other three, or both.
 #[test]
 fn filters_that_redraw_tones_read_all_the_inks_once() {
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
@@ -183,6 +183,8 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
     let neon = [("artistic.neonGlow", serde_json::json!({"glowBrightness": 50}))];
     let glowing = [("stylize.glowingEdges", serde_json::json!({"edgeWidth": 1, "edgeBrightness": 3, "smoothness": 1}))];
     let edges = [("blur.smart", serde_json::json!({"radius": 3, "blurMode": "edgeOnly"}))];
+    let pencil = [("artistic.coloredPencil", serde_json::json!({"strokePressure": 15}))];
+    let white_in_gray = vec![(ART, Color::cmyk(0.0, 0.0, 0.0, 0.3)), (Rect::new(20.0, 20.0, 40.0, 40.0), PAPER_WHITE)];
     // Bare gray paper, and the lightest strokes.
     let no_strokes = [("sketch.chalkCharcoal", serde_json::json!({"chalkArea": 0, "charcoalArea": 0}))];
     let no_pressure = [("sketch.chalkCharcoal", serde_json::json!({"strokePressure": 0}))];
@@ -194,8 +196,12 @@ fn filters_that_redraw_tones_read_all_the_inks_once() {
         (vec![(ART, Color::cmyk(1.0, 1.0, 0.0, 0.0))], &relief, middle),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &relief, middle),
         (white.clone(), &neon, middle),
-        // Just inside the art's left side, where its edge glows.
+        // Beside the white square, where the pencil lines hide the gray paper.
+        (white_in_gray, &pencil, (16, 30)),
+        // Just inside the art's left side, where it ends at its bounds without a line.
         (white, &glowing, (11, 30)),
+        // On the light square's left side, where a line glows.
+        (light_in_black.clone(), &glowing, (20, 30)),
         // Just inside the light square's left side.
         (light_in_black, &edges, (21, 30)),
         (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &no_strokes, middle),
@@ -832,10 +838,19 @@ fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
 #[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };
-    for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
+    let (light, dark) = (Color::rgb(0.75, 0.75, 0.75), Color::rgb(0.25, 0.25, 0.25));
+    // Also with a Transform effect between the two that moves the finished Bitmap by 5 pt.
+    for (source, alpha, moved) in [(light, 0, false), (dark, 255, false), (light, 0, true), (dark, 255, true)] {
         let mut document = Document::new_with_mode(100.0, 50.0, ColorMode::Rgb);
         let mut art = rect(&mut document, Rect::new(10.0, 10.0, 30.0, 30.0), source);
         art.appearance.effects.push(transparent_bitmap());
+        if moved {
+            art.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                visible: true,
+                params: serde_json::json!({"moveH": 5}),
+            });
+        }
         art.appearance.effects.push(vectorcraft_doc::Effect {
             id: "stylize.dropShadow".into(),
             visible: true,
@@ -843,8 +858,31 @@ fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
         });
         add(&mut document, art);
         let raster = Renderer::new().render(&document, 100, 50, Affine::IDENTITY, &options);
-        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}");
-        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}");
+        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}, moved: {moved}");
+        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}, moved: {moved}");
+    }
+}
+
+/// A midpoint moved between two amounts of black draws as a stop of half the black there does.
+#[test]
+fn a_moved_midpoint_between_blacks_draws_black_ink_alone() {
+    let k = |k| Color::cmyk(0.0, 0.0, 0.0, k);
+    let draw = |kind, dither, stops: Vec<GradientStop>| {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let mut g = Gradient::new(kind, stops);
+        g.dither = dither;
+        let mut n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::WHITE);
+        n.appearance = vectorcraft_doc::Shared::new(Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0));
+        add(&mut d, n);
+        Renderer::new().render_region(&d, d.artboards[0].rect, 1.0, true).pixels
+    };
+    for (kind, dither) in [(GradientKind::Linear, false), (GradientKind::Linear, true), (GradientKind::Diamond, false)] {
+        for (a, b) in [(k(0.0), k(1.0)), (Color::gray(0.0), Color::gray(1.0))] {
+            let ends = |midpoint| [GradientStop { midpoint, ..GradientStop::new(0.0, a) }, GradientStop::new(1.0, b)];
+            let [first, last] = ends(0.5);
+            let want = draw(kind, dither, vec![first, GradientStop::new(0.25, k(0.5)), last]);
+            assert!(draw(kind, dither, ends(0.25).to_vec()) == want, "{kind:?}, dither {dither}, {a:?} to {b:?}");
+        }
     }
 }
 

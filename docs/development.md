@@ -17,8 +17,10 @@
 ## Current workspace requirements (2026-12-22)
 
 The workspace manifest specifies Rust 1.100 and edition 2024.
-[`rust-toolchain.toml`](../rust-toolchain.toml) selects Rust 1.101.0
-with rustfmt, Clippy and the WebAssembly target.
+[`rust-toolchain.toml`](../rust-toolchain.toml) selects the stable
+channel with rustfmt, Clippy and the WebAssembly target. rustup does not update an
+installed stable by itself: run `rustup update stable` after a Rust release, so that
+your build and lints match the CI gate, which installs the newest stable in each run.
 [`Cargo.toml`](../Cargo.toml) declares egui and eframe 0.37 and the
 shared library and UI dependency revisions. The committed
 [`Cargo.lock`](../Cargo.lock) records the resolved dependency set.
@@ -210,7 +212,8 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
+- Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`) and a few characters of
+  Noto Sans CJK SC for the language names (see Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),
@@ -230,11 +233,11 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   language's at once and the others the first time text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
-  By default, standard-size document tab titles use this face, scaled to the x-height of the
+  By default, document tab titles use this face, scaled to the x-height of the
   semibold face. The document font list omits the condensed face. Without `CRAFT_FONTS_DIR`, on the web, or
   with a checkout that lacks the row (a build warning), these titles use the semibold face.
   Preferences › User Interface › Document Tabs › Regular-Width Tab Titles (`regularWidthTabTitles`, off by default)
-  draws standard-size tab titles in the semibold face instead. Builds without the condensed face hide the row.
+  draws document tab titles in the semibold face instead. Builds without the condensed face hide the row.
   `prefs.set` still stores the value without changing tab titles.
 - Tests that need Japanese or Georgian glyphs skip with a message when built without craft-fonts. The FreeBSD
   CI job and every release job (`release.yml`) check craft-fonts out at a pinned commit; release
@@ -293,7 +296,8 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts) or `background` (after):
+it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
+(only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
@@ -364,6 +368,14 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
+- `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
+  sources and the catalogs, without building the interface. It also reads the words and menu paths written in
+  `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have
+  no row for it, for example after the English text of a row is respelled or a language is added. A feature that adds
+  English text only does not fail it: the step reads the lists that `LISTS` in `xtask/src/test_lint/catalog_rows.rs`
+  names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
+  written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
+  palette results that share a name, or a banner message that is not the argument of a `bad` call.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the
@@ -399,10 +411,16 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   rows.
 - Not translated on purpose: names that are user data (layers, swatches, fonts, documents), the tab
   title's colour mode, command ids and parameter names inside messages. Not done yet: locale-aware number
-  and date formats, right-to-left layout. Chinese and Japanese UI text
-  is drawn with craft-fonts' BIZ UDPGothic when the build embeds it (see Fonts above), else with an installed
+  and date formats, right-to-left layout. Japanese UI text is drawn with craft-fonts' BIZ UDPGothic and
+  Chinese UI text with its Noto Sans CJK SC when the build has them (see Fonts above), else with an installed
   system font; the glyph test checks Latin and Cyrillic catalogs always and the CJK ones only with craft-fonts.
-  A Traditional Chinese UI font is still to be added to craft-fonts for the web build.
+  The web build compiles in BIZ UDPGothic Regular and fetches Noto Sans CJK SC (16.4 MB) for either Chinese
+  interface, or when interface text such as a layer name has a Han character that BIZ UDPGothic lacks.
+  Traditional Chinese then shows the mainland forms of its characters. The web does not offer Chinese without that face.
+  The language names in Preferences › User Interface and the Language menu do not fetch it, nor the 2 MB Korean face:
+  `crates/text/build.rs` cuts the characters of 简体中文 and 한국어 that BIZ UDPGothic lacks from Noto Sans CJK SC into a
+  face of a few kilobytes (`crates/text/build/language_names.rs`), and the web build compiles that face in. A language
+  whose name needs another large face takes its characters into `CHARS` there.
 
 ## Cursors
 
@@ -418,7 +436,7 @@ The app decides which cursors exist; whoever draws them works from the list. For
 
 ## Test lint
 
-`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))` on a collection the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), a save test that sets `held_from_thread` and rewrites the file without giving it a later modification time (`stamp-race`: on Windows the rewrite can keep the file's stamp and prevent the comparison from starting), the hits of `clock-step`, `shared-folder`, `shared-color`, `shared-state` and `cache-key` ([Tests that fail on one system only](#tests-that-fail-on-one-system-only)), the hits of `document-date`, `export-date` and `link-time` ([Documents compared whole](#documents-compared-whole)), the hits of `deep-stack` and `path-word` ([Tests that depend on the runner](#tests-that-depend-on-the-runner)), the hits of `font-scan` and `render-origin` ([Counts and pixels that vary](#counts-and-pixels-that-vary)), the hits of `value-skip`, `fitted-bounds` and `session-fonts` ([Values that depend on fonts or the processor](#values-that-depend-on-fonts-or-the-processor)), the hits of `default-swatch` ([Swatches a test adds](#swatches-a-test-adds)), the hits of `set-compare` ([Lists compared as sets](#lists-compared-as-sets)), `silent-font-skip` ([Tests that need a font](#tests-that-need-a-font)) and `dialog-before-panel` ([Dialogs in the panel fixture](#dialogs-in-the-panel-fixture)), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only`, `exact-pixel`, `path-text`, `path-format` and `verbatim-path` ([Paths in tests](#paths-in-tests)). `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it, and a `stamp-race` rewrite on an unchanged line when the change touches the `held_from_thread` assignment, a call that leads to the rewrite, the places that run the closures around such a call (including async polling sites and the closures around those sites), or any line of the function that rewrites the file, such as a deleted `set_modified` call.
+`cargo xtask test-lint` (part of `cargo xtask ci`) checks tests that a wrong result can pass, in the lines and tests changed since a base. It fails on a hit of any of its rules: an `assert_eq!` or `assert_ne!` of an expression with itself, such as `assert_eq!(x, x)` (`self-compare`), `#[ignore]` without a reason (`ignore-without-reason`), `thread::sleep` in test code (`sleep`), an assertion in test code that compares a clock reading such as `start.elapsed()` or `Instant::now()`, or that passes when a `recv_timeout`, `wait_timeout` or `timeout` wait runs out (`wall-clock`), test code that reads Rust source outside the audits listed in `SOURCE_AUDITS` (`reads-source`), a test that a `cfg` on it or on a `mod` above it excludes from every CI target that builds the crate (`never-run`), a test whose only checks are that a value exists or a collection is not empty (`is_ok`, `is_some`, `!is_empty`, `len() > 0`: `only-weak`), `assert!(….all(…))`, or `assert!(xs.is_subset(&ys))` and `assert!(ys.is_superset(&xs))`, on a collection (`xs`) the test does not show to be non-empty (`all-unguarded`), a process test that checks only the exit status (`exit-status-only`), a test with no assertion and no asserting helper (`no-assertion`), a silent early `return` on a value from the code under test (`early-return`), an environment variable that no CI leg sets (`env-gate-unset`), a save test that sets `held_from_thread` and rewrites the file without giving it a later modification time (`stamp-race`: on Windows the rewrite can keep the file's stamp and prevent the comparison from starting), the hits of `clock-step`, `shared-folder`, `shared-color`, `shared-state` and `cache-key` ([Tests that fail on one system only](#tests-that-fail-on-one-system-only)), the hits of `document-date`, `export-date` and `link-time` ([Documents compared whole](#documents-compared-whole)), the hits of `deep-stack` and `path-word` ([Tests that depend on the runner](#tests-that-depend-on-the-runner)), the hits of `font-scan` and `render-origin` ([Counts and pixels that vary](#counts-and-pixels-that-vary)), the hits of `value-skip`, `fitted-bounds` and `session-fonts` ([Values that depend on fonts or the processor](#values-that-depend-on-fonts-or-the-processor)), the hits of `default-swatch` ([Swatches a test adds](#swatches-a-test-adds)), the hits of `set-compare` ([Lists compared as sets](#lists-compared-as-sets)), `silent-font-skip` ([Tests that need a font](#tests-that-need-a-font)) and `dialog-before-panel` ([Dialogs in the panel fixture](#dialogs-in-the-panel-fixture)), and the hits of `census`, `mirror`, `constant-echo`, `fixture-only`, `exact-pixel`, `path-text`, `path-format` and `verbatim-path` ([Paths in tests](#paths-in-tests)). `never-run` reports a test only when it can evaluate the `cfg` on every such target; a predicate it does not evaluate, such as a `feature`, counts as unknown, so `#[cfg(all(feature = "gpu", not(feature = "gpu")))]` is not reported. A `never-run` test that still builds on macOS or Windows, such as a test of a macOS-only module, is listed without failing; run it locally on that platform. The base is `--base <rev>` or `TEST_LINT_BASE`; in CI it is the first parent of the checked-out commit, and elsewhere the merge base with `upstream/main` or `origin/main`. Hits on unchanged lines are counted but do not fail it, except a `never-run` test in an unchanged file whose last CI route the change takes away: a changed `mod` declaration or `cfg` in a file that loads it, or a removed `mod` or `#[path]` declaration that was the last one loading it, and a `stamp-race` rewrite on an unchanged line when the change touches the `held_from_thread` assignment, a call that leads to the rewrite, the places that run the closures around such a call (including async polling sites and the closures around those sites), or any line of the function that rewrites the file, such as a deleted `set_modified` call.
 
 `stamp-race` follows the rewritten file through ordered renames. It tracks both locations when a rename can be skipped or its error can be ignored. A check of an unchanged rename result establishes success only for operations that must follow the check. This includes a caller checking the result a closure returns directly. Standard assertions count when their checked operands require the rename to succeed. A checked rename can establish a move through a complete `if`/`else` or a `match` with a wildcard arm when each branch checks that the file moved. Rewrites in match arms also count when the arm expression has no braces. It preserves separate invocations and their operation order across repeated and nested closure calls within a bounded analysis. If invocation expansion, future-transfer tracking or returned-handle tracking exceeds its limit, it reports incomplete analysis instead of accepting timestamp coverage. A setter on the old destination, including through a handle opened before replacement, does not cover the replacement. A handle opened before a path is vacated does not cover a new file written there; in-place rewrites preserve existing handles. Definite handle reassignments use the new opening only when both the assignment and its invocation chain reach the setter; uncertain reassignments cannot establish coverage. Assignments in unused closures or unpolled async blocks do not change handle provenance. A provably empty or access-time-only `FileTimes` argument and a setter on a `FileTimes` builder do not count. A local timestamp value is provably empty only while its initializer and the aliases leading to it have not been reassigned at a reachable execution site before the use. A setter whose file cannot be identified covers rewrites in the same function on build paths that include the setter. It compares path arguments through the tail expressions of plain blocks, without grouping parentheses or a leading `&` and without trailing calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple local path aliases using the bindings in scope at each use. Separate evaluations of an unknown path call have distinct identities; a local initialized once retains its identity. An empty block tail has an unknown identity and cannot establish timestamp coverage. An unresolved closure parameter has its own identity for each tracked invocation, including calls made through a wrapper. Captures use the identity of the outer binding. A reassigned path has an unknown identity at that use and cannot establish timestamp coverage from its initializer. It leaves out writes, time setters and helper calls in closures given to other code; in a closure the test calls itself, or passes to a recognized execution API, they count. Recognized APIs are qualified standard thread functions or standard thread functions imported into the call site's scope, `spawn` on a scope parameter, `for_each` and `try_for_each` directly after `iter()`, `iter_mut()` or `into_iter()`, and `unwrap_or_else` on an explicit `None` or `Err` constructor, including when the result is assigned or returned. Provably empty array receivers do not run iterator callbacks. Unknown receivers are excluded because a method with the same name may only store the callback. An immediate or bound async closure call counts when its future is awaited or passed to `block_on`, including through simple local future bindings, definite assignments and aliases. Converging future transfers share a search and retain change evidence from each arm. Passing an async closure to a synchronous callback runner does not poll its future. Operations and calls inside async blocks use the same polling rules. Polling sites inside unused closures do not activate those operations or helper calls. Bound callbacks accept a trailing comma and retain both the callee and callback argument as changed-line gates. Statically false guards and short-circuited operands such as the right side of `false && expr` exclude operations, invocations and polls. Short-circuit operators govern their operands within a condition or match guard. The match arm arrow separates the guard from the arm expression. A statically false guard excludes the arm expression while the guard itself can still run. Synchronous closure bodies run after their arguments are evaluated, and rewrites and timestamp setters take effect after their arguments. Enclosing guards, controlling short-circuit operands and conditional attributes on the call or the selected helper count as change evidence for helper invocations. Timestamp coverage excludes mutually exclusive branches of the same invocation, except when a shared loop can execute both across iterations. Assignments to handles, paths, and timestamp values take effect after their right-hand sides finish, including block tails without semicolons. The rule checks handle assignment guards at the original write site. Handle initializers follow the returned value through block tails, unchanged local aliases and standard `File::try_clone` chains. The rule evaluates `cfg(test)` as true and gives equivalent predicates such as `unix` and `target_family = "unix"` the same value. It excludes conflicting values for single-valued target properties and applies known relationships between target operating systems and families, such as Linux requiring `unix`. Feature flags can vary independently. For each comparison claim, it checks conditional code along potential call paths to a rewrite and the thread bindings used there, on build paths that satisfy the file’s inherited module predicates. It resolves thread imports on each build path, including explicit and glob imports from a parent module. Different setters or checked joins can provide coverage on different paths, as long as every build that can run the rewrite gives it a timestamp. Exceeding the configuration limit for a claim reports incomplete analysis. The diagnostic uses evidence from the claim, its potential rewrites and their call paths, and the corresponding conditional code and imports. A parent-thread setter covers a worker rewrite only after a checked join or scope return; checked joins in guaranteed operands of standard assertions also count, including assertions that require `join().is_ok()` or reject `join().is_err()`, while joins in operands that can short-circuit and joins in assertion failure messages do not count. Tail-expression joins retain the execution order of their enclosing closure or block. Operations inside a shared worker retain their local order, including a parent setter after a checked join of a nested rewriting worker. A worker setter covers a parent rewrite only when the rewrite precedes the spawn; joining does not order the setter after parent writes between spawn and join. Between distinct workers, a checked completion of the rewrite before the timestamp worker is spawned establishes coverage; overlapping workers do not. Thread imports that resolve execution APIs and the conditional attributes that cover those imports count as change evidence. When a setter supplies coverage on some builds, the imports that select its runner also count on builds where coverage is missing. A `// test-lint: allow <rule> <reason>` comment exempts its own line and the line below it; `xtask/src/test_lint.rs` lists the rules and their ids. `cargo xtask test-lint --all` lists every hit in the workspace by crate and rule, and does not fail.
 
@@ -514,6 +532,7 @@ The test runner decides the stack of a test's thread, and the machine decides wh
 
 - `value-skip`: a test returns when a value it computed does not fit, and only a comment says why. No log shows the comment, so the test passes without checking anything on a build with other fonts. Build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return. The output of a test that passes shows only with `cargo test -- --nocapture`, so use `expect` when the check has to run. The rule does not report a condition that asks for a file, a font, the environment or the platform, a condition that calls a function rather than a closure of the test, or a test that changes the permissions of a file.
 - `fitted-bounds`: a test compares the `geometric_bounds()` of art that a projection or a curve fit made (`project_leaves`, `map_smooth_within` and the others in `xtask/src/test_lint/fitted_bounds.rs`) exactly with a `Rect::new` of numbers. The edges round in the last bits, so they can differ between processors. Assert that each edge is within `1e-9` of its number. The rule does not report a comparison with the bounds of other art.
+- `exact-rounding`: a test leaves no room for rounding between two results that are calculated in different ways. It reports an assertion on `a.contains_rect(b)`, or an `assert_eq!` of `a.union(b)` with `a`, when both boxes are measured from art (`geometric_bounds()`, `visual_bounds()`, `cull_bounds(…)` and the others in `xtask/src/test_lint/exact_rounding.rs`), and an `assert_eq!` of a value that the test reads with a `lerp` between two others. Write `a.inflate(1e-9, 1e-9).contains_rect(b)`, or assert that the difference is small. The rule does not report boxes on the screen, a box made of numbers, `!a.contains_rect(b)`, a `lerp` at 0 or 1, or a `lerp` compared with numbers. When the two results are exact, write `// test-lint: allow exact-rounding <reason>` above the assertion.
 - `session-fonts`: a test about composite fonts lays out type of two sessions with `vectorcraft_text::layout(FontDb::global(), …)`. The font database holds the composite fonts of one session at a time, so the type of one session can take its glyphs from the fonts of the other. Hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out. The rule does not report a test that lends the fonts of a document anywhere.
 - `font-version`: a test expects two reads of `dock::body_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
 
@@ -527,7 +546,15 @@ The rule does not report a test that expects a count of the tag to equal another
 
 Most commands refuse a parameter that their params text does not list. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`, and the ones whose text refers to one of those with a `…` entry, skip that check: they ignore a key that their code does not read, and can still read or refuse one that the text leaves out, as `swatch.edit` refuses `swatch` beside `paint`. `s.execute("paint.setStroke", &json!({"color": "#000000", "width": 6})).unwrap()` keeps the stroke's weight, so a test that needs a wide stroke runs with a 1 pt one. The lint also fails on a hit of `unlisted-param`, which reports each such key. Use the command that takes the parameter (`stroke.set` with `weight`) or the name the text gives it (`blend`, not `blendMode`). When the command reads the parameter, add it to the params object at the start of the text.
 
-The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, parameters held in a local, or a command whose text leaves its keys open. It reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+The rule reads the text the way the engine does, and the keys written in the `json!` of an `execute` or a `preview` that has to succeed: one followed by `unwrap()`, `expect(…)`, `?` or an `unwrap_or_else` that panics. When a function gives the error to its caller, with a `?`, with a `return` or as its value, also from a branch of an `if` or a `match`, the rule follows the calls to the one in the test. It follows an id and parameters through a function or a closure of the file, such as `run(&mut s, "paint.setStroke", json!({…}))`, and through a function that panics on a refusal and comes from an `include!` or from an import by name out of another crate of the workspace (`use vectorcraft_testkit::fixtures::exec`). The `json!` can be the value of a local that is not `mut`. It does not report a call that the test expects to be refused, a `replay`, a key that another command of the same function takes, or a command whose text leaves its keys open.
+
+For `effect.apply` and `appearance.addEffect`, the rule also checks the keys of `params` against the effect that `effect` (or `id`) names: `s.execute("effect.apply", &json!({"effect": "threeD.extrude", "params": {"position": "front"}}))` is refused, because the effect does not take `position`. The keys that an effect takes are the ones in the `{…}` of its params text and in its defaults, both read from its declaration in `crates/effects/src`. An effect whose id, text or defaults are not written there as literals or constants is not checked, and neither is a plug-in's.
+
+Apart from the functions that it takes from an `include!` or an import, the rule reads one file at a time: it reports a key in a function that gives the error to its caller with a `?` and that only other files call, even when a test there expects the refusal. Functions that call each other count as called by other files when nothing else in the file calls them. To give such a key on purpose, write `// test-lint: allow unlisted-param <reason>` on the line above it.
+
+`cargo xtask command-params`, a step of `cargo xtask ci`, checks the whole workspace, because an edit of a params text can break a test that the change does not touch. It fails on each hit of `unlisted-param`, and on each parameter that the code of a command reads and its text does not list. `Session::execute` refuses such a parameter, or for a command in `UNCHECKED` the text hides it. Only the `{…}` at the start of the text, and one that follows it after `or` or `|`, lists parameters: a key that the prose after it describes is refused too. The step reads a text with the engine's own code (`crates/engine/src/cmd/params/text.rs`).
+
+The step follows the second parameter of the function or closure that runs a command, `p`, into the engine's functions that take it as `p` or `&p`, and reports `p.get("key")`, `p.contains_key("key")` and `p["key"]`, also with the key in a constant or given to a function (`bool_or(p, "key", false)`). It does not report a read that a command which lists the key reaches too, or that other code can reach: a function that the engine also calls with a value of its own, or that it passes as a value. It does not follow a method (`self.apply(p)`), and it leaves out a read that code leaves to saved steps (`if s.replaying() { … }`, or after `if !s.replaying() { return … }`), because saved steps can hold keys that `execute` refuses.
 
 ### Waits and memory bounds
 
@@ -543,6 +570,28 @@ A test can hold a part of the background work with a gate, such as `let gate = s
 
 The rule knows the gates listed in `GATES` of `xtask/src/test_lint/held_wait.rs`, each with the call that waits for its work: `gated()` with `join()`, `HeldLoad::new` with `finish_plugin_loads()`, `Gate::close` with `wait_link_scan()` and `shut_gate()` with `settle()`. Add a new gate there. It does not report a wait in a function that the test calls, a wait in a closure, a wait after the test passes the gate or a clone of it to other code, or a wait after the block that has the gate. It cannot tell when the held work starts, or which session does it: move a wait that comes before the held work above the `let`, and write `// test-lint: allow held-wait <reason>` above a wait of another session.
 
+### Comparisons that a test does not hold
+
+A save in place compares the document's file on a thread. In a UI test, `app.saves.hold_answers = true` keeps an answer that comes while the next save or pick starts, so that the save is still pending when the command returns. The next frame of the app takes the answer, and so does `wait_for_checks`. With `app.saves.hold_answers = false`, the thread can answer before the test reads `io::save::checking(&app, uid)`, so a test that asserts that the comparison is still pending fails on some runs. The lint also fails on a hit of `unheld-answer`, which reports such an assertion. Set `hold_answers = true` before each save or pick whose comparison has to be pending, make the assertion before the app draws a frame or calls `io::save::pump`, and call `wait_for_checks` after it.
+
+The rule reads the block that turns `hold_answers` off, up to the next assignment of it or the next `wait_for_checks` or `wait_for_answers`, and only the reads that come after another call there. It does not report a read that has to be false, as in `assert!(!pending)`, a test that never sets `hold_answers`, or a block that sets it to another value earlier. When the comparison cannot answer early for another reason, write `// test-lint: allow unheld-answer <reason>` on the line above the read.
+
+### Refusals in a loop over commands
+
+A test can run several commands from a list, each with parameters that work, and check in the same loop that all of them refuse a bad value. `assert!(s.execute(cmd, &json!({"patterns": "no"})).is_err())` does not check that when one of the commands also needs a `width`: the command is refused because the width is missing, and the check passes even when the command ignores `patterns`. The lint also fails on a hit of `bare-refusal`, which reports a refusal whose `json!` has a parameter that no row of the list has and lacks one that a row has. Clone the parameters of the row and change only the one that has to be refused:
+
+```rust
+let mut bad = p.clone();
+bad["patterns"] = json!("no");
+assert!(s.execute(cmd, &bad).is_err(), "{cmd}");
+```
+
+The rule reads lists written in the test whose rows give the command's id and its parameters, and refusals that the test or a function of the file checks only with `assert!(….is_err())`. It does not report a test that reads the error with `unwrap_err()`, a call that also takes the parameters of the row, a function that adds the bad parameter to others or changes the parameters it gets before it runs the command, or a `json!` that has only parameters of the rows, which can be there to check a missing one. When every command of the list works without parameters, write `// test-lint: allow bare-refusal <reason>` on the line above the refusal.
+
+### Controls a test finds by name
+
+egui keeps the nodes of an accessibility tree in a hash map and lists them in the order of the map. When a dialog and the panel under it both have a control named `Continue`, `nodes.iter().rfind(|(_, n)| n.label() == Some("Continue"))` finds either of them, and not always the one drawn last. The lint also fails on a hit of `last-by-name`, which reports a `rfind`, `rposition`, `last()`, `next_back()`, `pop()`, or a `rev()` before a `find`, that takes a control by its label from the nodes, from a local with a list of them, or from a function of the file that lists them. Look for the control among the nodes inside the dialog, or keep the controls of the name in a local and assert that there is one: `assert_eq!(found.len(), 1)`. The rule does not report a pick by place or size, such as a `max_by`, a list that the test or the function sorts, a function that goes from one control to its `children()`, or a `find` from the front. Write `// test-lint: allow last-by-name <reason>` on the line above the call when it does not matter which control the test takes.
+
 ### Values, messages and frames a test loses
 
 The lint also fails on a hit of these three rules:
@@ -556,6 +605,40 @@ The lint also fails on a hit of these three rules:
 `points.iter().map(off).fold(0.0, f64::max)` is 0.0 when there are no points, so `assert!(worst < 0.5)` passes when the code under test gives none. The lint also fails on a hit of `empty-maximum`, which reports an `assert!` that puts a number above such a maximum when the start value of the `fold` is already below that number. Assert the entries as well: `assert_eq!(points.len(), 8)` where the number is known, or `assert!(!points.is_empty())`.
 
 The rule follows the maximum through a local and through a function or a closure of the file. It does not report a collection whose entries the test writes out, such as an array or a range. It does not report a test that shows entries either: one where another assertion reads the collection or what it comes from, or that takes an entry with `points[0]` or `points.first().unwrap()`. A second upper bound, an `.all(…)`, `!points.iter().any(…)` and `worst.is_finite()` do not count, because they pass without entries. An assertion inside a function that the test calls is not checked. When the test may have no entries, write `// test-lint: allow empty-maximum <reason>` above the assertion.
+
+### Checks that some path is filled
+
+`assert!(paths(&art).iter().any(|(_, fill, _)| *fill))` passes when the code under test fills the box around the shape, or another path of the page. The lint also fails on a hit of `fill-presence`, which reports an `assert!` of an `.any(…)` that looks only at the fill of each entry: the `fill` or `filled` of a tuple, or whether `x.appearance` has a fill. Check the shape of the filled path as well: compare its bounds or its edges with the expected ones, or check that its fill covers a point inside the shape and leaves out a point outside it.
+
+The rule does not report a list that a `filter`, `skip` or `take` narrows, or a test that also asserts that no entry of another list is filled. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
+
+### Checks that a picture has a color
+
+`assert!(img.pixels().any(|p| p.0 == [255, 0, 0, 255]))` passes when the code under test draws the red in the wrong place. The lint also fails on a hit of `color-presence`, which reports an `assert!` of an `.any(…)` over every pixel of a picture, when the closure compares the whole pixel with a color or limits two or more of its red, green and blue. Look at the pixels where the color belongs instead: `assert_eq!(img.get_pixel(20, 30).0, [255, 0, 0, 255])`.
+
+The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`, or an upper limit on each channel) or for one channel, a check of a cropped picture, or a test that also asserts that no pixel of another picture has the color, as before and after a command. It does not report a test that uses the picture for anything else, for example one that reads a pixel or the size of it, compares it with another picture or passes it to a function, or a check of the paints in a list of paths or swatches. An assertion inside a function that the test calls is not checked. When the place is not known, as with random grain, write `// test-lint: allow color-presence <reason>` above the assertion.
+
+### Edits of a stroke that is not there
+
+`Appearance::basic(fill, stroke, width)` puts the fill in `items[0]` and the stroke in `items[1]`, also when the stroke is `Paint::None`. An effect on that `items[1]` draws nothing, so a test that means a second fill checks nothing. The lint also fails on a hit of `unpainted-stroke`, which reports `n.appearance.items[1].effects_mut()` and `edit(&mut n.appearance.items[1])` when the rule can follow `n` to an `Appearance::basic` with a fill and with `Paint::None` for the stroke. Edit the entry that has the paint, or give the object a stroke.
+
+The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke, replaces the entries or passes `&mut n` on, an `edit` of the same file that names a paint, assigns the entry or passes it on, or an `edit` of another file whose name says that it paints, such as `with_stroke`. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
+
+### Bounds of paths that draw nothing
+
+`doc.walk(|n| if matches!(n.kind, NodeKind::Path { .. }) { boxes.extend(n.geometric_bounds()) })` takes a path without a fill and a stroke like any other. A test that compares the boxes passes when the art loses its paint, and fails when an unpainted path is added that changes nothing on the page. The lint also fails on a hit of `unpainted-bounds`, which reports a `walk` in test code whose closure keeps the bounds of the paths with `push`, `extend` or `union` and reads nothing else of an object than its kind and its bounds. Take only the paths that draw, `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`, or assert in the closure that each path does. The appearance of a compound path paints its members, whose own appearance can be empty, so take the `NodeKind::Compound` there. When the test also has to notice a path without paint, keep whether each path draws next to its bounds.
+
+The rule does not report a closure that reads the appearance, the id or the name of the object, that reads a field of the path or passes the object or its path to a function, that takes other objects than paths too, that takes only clipping paths, that has a `match`, an `else`, a `return` or a `!`, or that only counts paths. When a path without paint is the point of the test, write `// test-lint: allow unpainted-bounds <reason>` above the `walk`.
+
+### Limits and counters of one thread
+
+A `thread_local!` value such as `TEST_MAX_OBJECTS` holds only on the thread of the test. `import_with_report` reads the file inside `with_deep_stack`, on another thread, where the limit still has its usual value and a counter of the test stays 0. The lint also fails on a hit of `thread-limit`, which reports a call between the line that sets such a value and the line that restores it, or between two reads of a counter, when the call goes to another thread: `with_deep_stack`, the `with_stack` of `crates/testkit`, a function of the crate that calls `with_deep_stack` or only returns what such a function returns, or a helper of the test's file that calls one of these. The body of a closure or a nested function counts where it runs. Call the function that does the same work on the thread that asks, such as `crate::import::read`. A limit can also be set inside the closure that the other thread runs, and a counter can be set to 0 and read inside it, with the closure returning the count.
+
+The rule reads the values that a `thread_local!` in test code declares. The line that restores one sets it to the value from before, to `None`, or to a constant that its declaration names (`Cell::new(MAX_OBJECTS)`); any other constant is a limit of the test, and so is a value worked out from the one before (`N.get() - 1`). A `use` that names the function of a call decides which function it is. The rule does not report a function in another folder of the crate than the value, such as a call of `src/import` with a counter of `src/export`, or a function that calls `with_deep_stack` in a loop and does a part of the work on the thread that asks. It does not follow the helpers of other test files, methods, a value that a guard object sets, or a thread that the code under test starts with `std::thread`. When the thread of the call does not matter to the test, write `// test-lint: allow thread-limit <reason>` above the call.
+
+### Guides a tool draws
+
+`tool.snap.guides()` is what the snapping of a tool keeps, and `tool.overlays(&cx)` is what the canvas shows, which can leave a guide out or move it. The lint also fails on a hit of `private-guides`, which reports a test that reads `….snap.guides()`, itself or through a test function of the file, and calls `overlays` neither itself nor through one; a nested function or a closure that nothing uses does not count, and neither does a function of the same name in another module. Compare the labels, the lines and their places in what `overlays(&cx)` returns. The rule does not report the tests of the snapping itself, where no tool holds the `snap`. When the list is the point of the test, write `// test-lint: allow private-guides <reason>` above the call that the lint names.
 
 ### Objects a test looks up by id
 
@@ -578,6 +661,21 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
 
+### Lists that count their rows
+
+Two changes that each add a row to `let changes: [(&str, Change); 33] = [ … ]` both write 34. Git merges them without a conflict, and the merged list has 35 rows and does not compile. The lint also fails on a hit of `counted-rows`, which reports a `let`, `const` or `static` in test code whose array type has a number as its length, when 8 or more rows of the list start on lines of their own. Let the compiler count the rows of a local: `let changes: [(&str, Change); _] = [ … ]`. A constant cannot have `_` there, so make it a slice: `const CHANGES: &[(&str, Change)] = &[ … ]`.
+
+The rule does not report a list of numbers and characters, such as a matrix or the bytes of a file, a length that is a constant, or a list whose length an assertion compares with the same number (`assert_eq!(CASES.len(), 12)`). An assertion about another list of the same name, such as `Other::CASES.len()`, does not count. A file that only a `#[cfg(test)] mod cases;` loads is test code. When the number of rows is fixed for another reason, write `// test-lint: allow counted-rows <reason>` above the declaration. The rule does not read code that ships, where the same merge can happen.
+
+### Searches repeated in a loop
+
+Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
+
+- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `paired-search` reports a loop that cuts a text from its start and searches the rest of it twice on each pass, with `find`, `position` or `split_once`, when it compares the two results. In a text with many `;` and a `{` only at its end, `s.find('{')` reads the whole rest for each `;`. Search once for whichever comes first (`s.find(['{', ';'])`, or `find_any` in `crates/svg/src/import/scan.rs`). A second search that goes only up to the first result (`s[..open].find(';')`) is not reported, but it does not help such a text: `s.find('{')` still reads the whole rest on each pass. The rule does not report a text that each pass gets anew, such as a line of `text.lines()`.
+
+Neither rule reads code that only test builds have, and neither follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
@@ -592,6 +690,19 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   composed options again; explicit options win in both synchronous and background opens.
   `opening::tests::synchronous_and_background_pdf_open_honor_embedded_font_preferences_and_overrides`
   exercises both paths with a generated embedded font and checks rendered font ownership (#9286).
+- The library tests of `vectorcraft-engine` that use only its public API are in four crates:
+  `crates/engine-tests-draw` (paths, shapes, tools, transforms, snapping, blends, repeats and
+  perspective), `-paint` (color, strokes, brushes, symbols, styles, effects and Expand), `-files`
+  (opening, saving, placing, exporting, links, color management, print and type) and `-session`
+  (commands in general, selection, layers, history, preferences, libraries, plug-ins and scripts).
+  Add a new test to the crate of its area. A test that needs a private item of the engine, or a
+  counter that only the engine's test build has, stays in the engine: beside the code it tests, or in
+  `crates/engine/src/tests`. In the four crates, the tests of `crates/engine/src/cmd/wand.rs` are in
+  `src/cmd/wand.rs` or `src/cmd/wand/tests.rs`, and the same goes for the other files of the engine.
+  Helpers that more than one of the four crates uses are in `crates/engine-test-support`; helpers that
+  the engine's own tests use too are in `crates/engine/src/tests/support`. After a change to the
+  engine, run its own tests and those of the four crates;
+  `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
   with the same arguments). A new test file gets a `mod` line in `main.rs`.
@@ -599,9 +710,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
   runs each test in its own process). In `crates/engine/tests`: the Color Settings
   (`color_settings.rs`), the font database and Fonts folder (`removed_font.rs`, `font_folder.rs`,
-  `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
+  `font_install.rs`, `text_import_fuzz.rs`), installed plug-ins (`plugin_export.rs`, `plugin_fuzz.rs`), Trim Inner Stroke
   Lobes on Tight Curves (`trim_inner_lobes.rs`, and the file of that name in `crates/effects/tests`), the working
-  directory (`open_relative_path.rs`) and every command run with junk parameters
+  directory (`open_relative_path.rs`), the allocator (`reader_growth`, which counts bytes) and every
+  command run with junk parameters
   (`command_sweep.rs`); the `system_fonts` tests of `vectorcraft-text` and `vectorcraft-pdf` too. The
   fuzz files under Robustness › Fuzzing keep their own binaries, so a deeper search runs alone, and so
   do `affinity_artboards`, `affinity_text` and `affinity_corpus`, which the Affinity corpus workflow
@@ -634,6 +746,10 @@ in the code:
 | `v.last().unwrap()`, `v.pop().unwrap()` | `if let Some(l) = v.last_mut()`, `let Some((last, rest)) = v.split_last() else { … }` |
 | `panic!`, `unreachable!()` in a match arm | return an error (`EngineError::Other`, `bad(C, "…")`) or a sensible default |
 | `todo!`, `unimplemented!` | don't merge unfinished paths; return an error that says what isn't supported |
+| `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
+| `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
+
+The last two also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
@@ -684,6 +800,24 @@ CI runs a few dozen cases each. Before touching an importer, run a deeper search
 `PROPTEST_CASES=20000 cargo test --release -p vectorcraft-engine --test import_fuzz`. When it finds a
 panic, fix the code and add the input as a regular test.
 
+### Time and memory in proportion to the file
+
+`crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:
+long lists, many small records, one long value, nested groups, long names, one shape used many times.
+
+- The engine's `reader_growth` test reads each file at two sizes and fails when a file with four times
+  the parts asks for more than 8 times the memory, or holds more at once than its case allows.
+- `cargo xtask reader-growth [<words in a case's name>]` compares the memory the same way at larger
+  sizes, and the times too, in release mode with a process for each read. It fails when four times the
+  parts take more than 8 times as long. A case whose largest file is read in less than 100 ms is marked
+  as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
+  every week.
+
+For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
+and run the command with the case's name. When the reader refuses larger files at a limit of its own,
+the row names words of that error with `.refused(…)`; the command fails on any other refusal. A file
+some of whose parts a command skips, by its own result, counts as refused.
+
 ## Bidirectional type
 
 Point, area and path type lay out Hebrew and Arabic with the Unicode bidirectional algorithm
@@ -701,9 +835,10 @@ Alignment buttons are physical (Align Left is left in either direction). New typ
 Hebrew grows to the left of a point type's anchor. Imported text keeps its own alignment, and SVG
 import pins the direction SVG implies (left to right unless `direction: rtl`).
 
-Vertical type keeps its logical order down the column. SVG export outlines text with right-to-left
-lines (with a warning) until it is written with `direction`/`unicode-bidi`; PDF and raster exports
-use the laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
+Vertical type keeps its logical order down the column. SVG export writes bidirectional type
+as live text with `direction`/`unicode-bidi` where the bidi algorithm puts every line in the laid-out
+order, and as outlines (with a warning) otherwise and on a path; PDF and raster exports use the
+laid-out glyphs. No font is bundled for these scripts: the installed fonts' fallback
 covers them (the web build needs a font with that coverage).
 
 ## Verified PngSuite corpus
@@ -750,8 +885,7 @@ the switch; source artwork, source history and the internal clipboard are preser
 to the source tab resumes a move (Alt copies). Escape or release outside the canvas cancels.
 Changing the source revision or unexpectedly changing/closing the destination cancels a stale
 transfer; focus loss, touch cancellation and multitouch cancel too. Moving tabs under a stationary
-pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation and
-dragging into a floating document window that is an OS window of its own remain outside this change.
+pointer does not activate further tabs until the pointer moves. The close icon does not activate a tab during a drag. Overflow-menu hover activation remains outside this change.
 
 Under Window › Arrange › Tile, a Selection move released over another document's pane copies the
 artwork into that document through `edit.dropSelection`, with no tab hover first. The pane becomes
@@ -775,12 +909,30 @@ current document floats copies it into the main window's document. A floating wi
 another view of the source document takes a move, and Alt copies. The release is taken at the start
 of the frame, before any canvas sees it, so a release in the first frame over a window still drops the
 artwork. A release on a window's title bar, rulers or scroll bars, or after Escape, changes neither
-document. A floating window that is an OS window of its own, the default on Windows, macOS and X11,
-does not take the artwork: its pointer positions are in that window's points, not the main window's.
+document.
+
+A floating window that is an OS window of its own, the default on Windows, macOS and X11, takes
+artwork dragged from the main window or from another document's OS window, and artwork dragged out
+of it lands in the main window's document or another OS window's. Only the window the button was
+pressed in receives the pointer, so its position is converted through the desktop place and pixel
+density of both windows. The rules are the ones above: another document gets a copy, another view of
+the same document gets a move or, with Alt, a copy, and the document that takes the artwork gains one
+undo step and becomes the current one, its window with the keyboard. The frontmost window under the
+pointer takes the artwork: a document, panel or tab in a window behind another one there takes
+nothing, and neither does a window that was minimized or closed during the drag. The source then
+keeps its artwork where it was, as it does after Escape or a release between the windows. The app
+takes the window that had the keyboard last for the frontmost one, so with a window manager that does
+not raise a clicked window, a window that looks to be in front can take nothing where it overlaps the
+source's. An OS window takes the artwork once it has drawn a frame with the pointer over it; a
+release before that changes nothing. Dragging between separate windows is VectorCraft's own behavior.
+Wayland tells an app neither where its windows are nor where the pointer is outside them, so
+documents float inside the main window there.
 Evidence: the `doc_windows` tests drive real pointer frames from the main window's canvas into a
 floating window (rotated and zoomed, and in the frame the pointer arrives), from a floating window
 into the main window's pane, into a floating view of the same document, and onto a title bar and
-after Escape, and check that no OS window's pane is noted.
+after Escape. `doc_windows/os_drag_tests.rs` does the same between OS windows, in both directions and
+from one to another, on displays of different density, by a rest on a tab of the main window,
+over a window that covers those tabs, and over a covered, minimized or closed window.
 The cited regressions assert the internal clipboard; they do not exercise the native
 system-clipboard adapter. Tab activation resets the Selection tool through
 `Session::set_active`; gesture regressions verify it is idle after switching, dropping

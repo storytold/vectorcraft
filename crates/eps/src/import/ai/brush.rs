@@ -205,6 +205,16 @@ impl DraftKind {
             DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => {}
         }
     }
+
+    /// The section of each copy of art the brush holds; `None` for a Pattern brush whose tiles aren't
+    /// all known ([`PatternTiles::of`]).
+    pub(super) fn copies(&self) -> Option<Vec<&str>> {
+        match self {
+            DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => Some(vec![]),
+            DraftKind::Pattern { tiles, .. } => PatternTiles::of(tiles).map(|t| t.copies()),
+            DraftKind::Scatter { art, .. } | DraftKind::Art { art, .. } => Some(vec![art.as_str()]),
+        }
+    }
 }
 
 /// Why a brush's object isn't read.
@@ -327,6 +337,8 @@ pub(super) struct BrushArt {
     length: Option<f64>,
     /// [`Self::paints`], once a path in Tints and Shades has asked for them.
     paints: OnceCell<Option<ArtPaints>>,
+    /// The most work that was left when that was too little to collect [`Self::paints`].
+    short: Cell<usize>,
     /// [`Self::copy`], once a writer has asked for it.
     copy: OnceCell<CopyWork>,
     /// A path opened with a brush that has the art ([`Self::take`]).
@@ -341,6 +353,9 @@ pub(super) struct ArtPaints {
     pub(super) paints: Vec<Paint>,
     pub(super) shown: usize,
 }
+
+/// There was too little work left to collect the colors of a brush's art ([`BrushArt::paints`]).
+struct OutOfWork;
 
 /// What comparing the colors of one copy of a brush's art in a drawn look takes, its hidden objects
 /// counted too: what [`Self::compared`] works the number out from.
@@ -427,7 +442,7 @@ pub(super) fn draws_brushed(n: &Node) -> bool {
 impl BrushArt {
     pub(super) fn of(art: &Node) -> Self {
         let length = art.geometric_bounds().map(|b| b.width()).filter(|_| art_bends(art));
-        Self { weight: art_weight(art), length, paints: OnceCell::new(), copy: OnceCell::new(), taken: Cell::new(false) }
+        Self { weight: art_weight(art), length, paints: OnceCell::new(), short: Cell::new(0), copy: OnceCell::new(), taken: Cell::new(false) }
     }
 
     /// What a copy of the art `art` (the one this was worked out from) in a drawn look takes to
@@ -461,20 +476,35 @@ impl BrushArt {
     /// brush doesn't draw as the file does, that draws a clipping group (what its clip leaves of a color
     /// isn't worked out; a hidden one is left out), that draws with more than [`MAX_LOOK_COLORS`]
     /// (hidden ones past it are left out), or with more work than `left`, which collecting them the first time
-    /// takes its work off. The answer is kept, `None` too: work left only goes down, so colors that
-    /// were too much to collect once stay so.
+    /// takes its work off. The answer is kept, `None` too. Colors that were too much to collect stay so
+    /// until more work is left than at any time before: a writer gives some back
+    /// ([`BrushesRead::compare_back`]).
     fn paints(&self, art: &Node, left: &mut usize) -> Option<&ArtPaints> {
         self.length?;
-        self.paints.get_or_init(|| Self::collect_paints(art, left)).as_ref()
+        if let Some(paints) = self.paints.get() {
+            return paints.as_ref();
+        }
+        let had = *left;
+        if had <= self.short.get() {
+            return None;
+        }
+        let Ok(paints) = Self::collect_paints(art, left) else {
+            self.short.set(had);
+            return None;
+        };
+        self.paints.get_or_init(|| paints).as_ref()
     }
 
-    fn collect_paints(art: &Node, left: &mut usize) -> Option<ArtPaints> {
+    /// [`Self::paints`] of `art`, without keeping them. An error when it takes more work than `left`.
+    fn collect_paints(art: &Node, left: &mut usize) -> Result<Option<ArtPaints>, OutOfWork> {
         let (mut paints, mut shown): (Vec<Paint>, usize) = (vec![], 0);
+        let mut short = false;
         // What draws first, then the rest where there is any.
         for rest in [false, true] {
             let mut left_out = false;
             let all = walk_painted(art, &mut |n| {
                 if !spend(left, 1) {
+                    short = true;
                     return ControlFlow::Break(());
                 }
                 // A guide, or at an opacity of 0, it draws in no look, not even a hidden one.
@@ -491,6 +521,7 @@ impl BrushArt {
                 }
                 for p in shown_paints(n, points_alone(n)) {
                     if !spend(left, paints.len().saturating_mul(paint_work(p))) {
+                        short = true;
                         return ControlFlow::Break(());
                     }
                     if !paints.contains(p) {
@@ -504,7 +535,7 @@ impl BrushArt {
                 ControlFlow::Continue(true)
             });
             if all.is_break() {
-                return None;
+                return if short { Err(OutOfWork) } else { Ok(None) };
             }
             if !rest {
                 shown = paints.len();
@@ -513,7 +544,7 @@ impl BrushArt {
                 break;
             }
         }
-        Some(ArtPaints { paints, shown })
+        Ok(Some(ArtPaints { paints, shown }))
     }
 }
 
@@ -855,14 +886,14 @@ fn opens_live(s: &ArtSettings, length: f64) -> bool {
     s[6] == 0.0 && guides_fit(s, length)
 }
 
-/// For writers: does the reader compare the colors of a path with settings `s` and the art section
-/// `name` with its drawn look, within the work `left`, which this takes the path's off? No for art
-/// with more than [`MAX_LOOK_COLORS`]. The work is worked out from the art, before the look is
-/// written: a copy of the art on each of the path's `parts` subpaths, in the color `stroke`, and its
-/// `fills`. A path with too much for what is left takes nothing off it but the collecting of the
+/// For writers: the work of the reader comparing the colors of a path with settings `s` and the art
+/// section `name` with its drawn look, which is taken off the work `left`; `None` when it doesn't
+/// compare them within `left`, or the art has more than [`MAX_LOOK_COLORS`]. The work is worked out
+/// from the art, before the look is written: a copy of the art on each of the path's `parts`
+/// subpaths, in the color `stroke`, and its `fills`. A path with too much for what is left takes nothing off it but the collecting of the
 /// art's colors, once per section ([`BrushArt::paints`]): it is written without its brush, and the
 /// reader compares nothing for it. The art is looked at once per section, however many paths are
-/// asked about. Settings other than Tints and Shades compare nothing.
+/// asked about, and again only when more work is left than when its colors were too much to collect. Settings other than Tints and Shades compare nothing.
 fn shades_compare(
     s: &ArtSettings,
     name: &str,
@@ -870,22 +901,22 @@ fn shades_compare(
     art: &HashMap<String, BrushArt>,
     (parts, stroke, fills): (usize, &Paint, &[&Paint]),
     left: &mut usize,
-) -> bool {
+) -> Option<usize> {
     if !shades(s) {
-        return true;
+        return Some(0);
     }
-    let Some((section, a)) = sections.get(name).zip(art.get(name)) else { return false };
+    let (section, a) = sections.get(name).zip(art.get(name))?;
     let before = *left;
     let Some(ArtPaints { paints, .. }) = a.paints(section, left) else {
         *left = before;
-        return false;
+        return None;
     };
     let colors = paints.len() + fills.len();
     let drawn = paints.iter().fold(0usize, |sum, p| sum.saturating_add(paint_work(p).max(paint_work(stroke))));
     let copy = a.copy(section).compared(colors, stroke.color().is_some());
     let filled = fills.iter().fold(1usize, |sum, p| sum.saturating_add(1).saturating_add(paint_work(p).saturating_mul(colors)));
     let all = copy.saturating_mul(parts.max(1)).saturating_add(filled).saturating_add(drawn);
-    all <= *left && spend(left, all)
+    (all <= *left && spend(left, all)).then_some(all)
 }
 
 /// The brush named `name` of kind `kind` from its parameters `params`.
@@ -1060,7 +1091,7 @@ fn byte_units(bytes: usize) -> usize {
 /// counted, as copies share it (an image's pixels, appearances) or it is small and bounded (a
 /// node's name and note, a symbol's name and overrides, swatch names, a warp's or a repeat's
 /// numbers, a placed document's link). Children and masks' art are nodes of their own.
-fn held(n: &Node) -> usize {
+pub(super) fn held(n: &Node) -> usize {
     let kind = match &n.kind {
         NodeKind::Path { path, .. } => path.anchor_count(),
         NodeKind::Text(t) => {
@@ -1084,6 +1115,11 @@ fn held(n: &Node) -> usize {
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => 0,
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::RulerGuide { .. } => 0,
     };
+    kind.saturating_add(held_extras(n))
+}
+
+/// The part of [`held`] that isn't in `n`'s kind: its object tags and its graph.
+pub(super) fn held_extras(n: &Node) -> usize {
     let extras = n.extras();
     let tags = extras.attrs.as_deref().map_or(0, |a| {
         let pairs = a.data.iter().chain(&a.events).fold(0usize, |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()));
@@ -1093,7 +1129,7 @@ fn held(n: &Node) -> usize {
         .graph
         .as_deref()
         .map_or(0, |g| g.rows.iter().fold(g.series.len().saturating_add(g.categories.len()), |c, r| c.saturating_add(r.len())));
-    kind.saturating_add(tags).saturating_add(graph)
+    tags.saturating_add(graph)
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art, before
@@ -1137,13 +1173,7 @@ fn kept_weighed(drafts: &[BrushDraft], taken: &[Cell<bool>], mut weigh: impl FnM
     });
     let mut kept = vec![false; drafts.len()];
     for (i, d) in order {
-        // The section of each copy of art the brush holds.
-        let copies: Option<Vec<&str>> = match &d.kind {
-            _ if names.contains(d.name.as_str()) => None,
-            DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => Some(vec![]),
-            DraftKind::Pattern { tiles, .. } => PatternTiles::of(tiles).map(|t| t.copies()),
-            DraftKind::Scatter { art: name, .. } | DraftKind::Art { art: name, .. } => Some(vec![name.as_str()]),
-        };
+        let copies = if names.contains(d.name.as_str()) { None } else { d.kind.copies() };
         let total = copies
             .and_then(|copies| copies.into_iter().try_fold(copied, |sum, name| Some(sum.saturating_add(weigh(name)?)).filter(|sum| *sum <= budget)));
         if let (Some(total), Some(kept)) = (total, kept.get_mut(i)) {
@@ -1503,6 +1533,9 @@ pub(crate) struct BrushesRead {
     /// How much more work the reader may do comparing the colors of the paths written after those
     /// checked ([`WRITTEN_LOOK_COMPARISONS`]).
     look_comparisons: usize,
+    /// The work of comparing the colors of the paths checked, without that of collecting their art's
+    /// ([`Self::compare_back`]).
+    compared: usize,
     /// What the reader may still spend checking the paths written after those asked about.
     checks: ChecksLeft,
     /// How much more work may go into drawing paths to see what their checks take ([`as_drawn`]),
@@ -1510,7 +1543,7 @@ pub(crate) struct BrushesRead {
     drawing: usize,
     /// How many more of those paths may be drawn in pixels to see whether their checks can hold
     /// ([`super::envelope::compares`]).
-    compared: usize,
+    pixel_checks: usize,
 }
 
 impl BrushesRead {
@@ -1540,10 +1573,24 @@ impl BrushesRead {
             sections,
             art,
             look_comparisons: WRITTEN_LOOK_COMPARISONS,
+            compared: 0,
             checks: ChecksLeft { work: WRITTEN_DRAWN_WORK, ..ChecksLeft::ALL },
             drawing: 4 * MAX_DRAWN_WORK,
-            compared: 4 * MAX_BRUSH_CHECKS,
+            pixel_checks: 4 * MAX_BRUSH_CHECKS,
         }
+    }
+
+    /// The work of comparing the colors of the paths checked so far.
+    pub(crate) fn compared(&self) -> usize {
+        self.compared
+    }
+
+    /// Of the paths checked, those written take the work `compared` ([`Self::compared`]): the rest is
+    /// left for others. The colors of a brush's art are collected once, so that work stays taken, as
+    /// do the reader's checks ([`ChecksLeft`]) of the paths.
+    pub(crate) fn compare_back(&mut self, compared: usize) {
+        self.look_comparisons += self.compared.saturating_sub(compared);
+        self.compared = self.compared.min(compared);
     }
 
     /// The brush settings of its own that the reader gives each stroke of art style `parsed`
@@ -1554,7 +1601,8 @@ impl BrushesRead {
     /// checks ([`drawn_apart`]), in a style with effects. Nor does it read one in Tints and Shades once
     /// the paths asked about before it have spent the reader's comparisons ([`shades_compare`]), nor
     /// one it checks once they have spent its checks ([`ChecksLeft`]), or with random settings, or too
-    /// thin for a check to see ([`super::envelope::compares`]). Asked once for each path written.
+    /// thin for a check to see ([`super::envelope::compares`]). Asked once for each path written, and
+    /// again for one taken out and written once more ([`Self::compare_back`]).
     pub(crate) fn style_reads(&mut self, parsed: &crate::import::ParsedStyle, parts: usize, object: &Node) -> Option<Vec<Map<String, Value>>> {
         use super::style::StyleItem;
         let st = &parsed.style;
@@ -1592,23 +1640,26 @@ impl BrushesRead {
             self.drawing -= room - rest;
             checks.work -= room - rest;
             let drawn = drawn?;
-            self.compared = self.compared.checked_sub(1)?;
+            self.pixel_checks = self.pixel_checks.checked_sub(1)?;
             if !super::envelope::compares(&drawn, NodeId(1)) {
                 return None;
             }
         }
         let fills: Vec<&Paint> = st.items.iter().filter_map(|i| if let StyleItem::Fill(p) = i { Some(p) } else { None }).collect();
-        let mut left = self.look_comparisons;
+        let (mut left, mut compared) = (self.look_comparisons, 0);
         let shaded = st.items.iter().all(|item| {
             let StyleItem::Stroke { paint, brush: Some((name, PathBrush::Art(s))), .. } = item else { return true };
             let Some(DraftKind::Art { art, .. }) = self.draft(name).map(|d| &d.kind) else { return true };
-            shades_compare(s, art, &self.sections, &self.art, (parts, paint, &fills), &mut left)
+            shades_compare(s, art, &self.sections, &self.art, (parts, paint, &fills), &mut left).inspect(|work| compared += work).is_some()
         });
         // The art's colors, collected once per section, are paid for whether the path is written so.
         self.look_comparisons = left;
         if !shaded {
+            // It is written without its brushes, so the reader compares nothing for it.
+            self.look_comparisons += compared;
             return None;
         }
+        self.compared += compared;
         self.checks = checks;
         Some(read)
     }
