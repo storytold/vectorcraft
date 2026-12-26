@@ -594,30 +594,24 @@ pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
     let mut edited = doc.clone();
     reflow_in_file_fonts(before, doc, ThreadSource::Edit, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
 
-    // A frame can acquire text even when it is the only survivor and leaves its thread.
+    // Write each frame that the flow changed into `edited`, whose other nodes stay shared. The threads
+    // as `edited` lists them also hold a frame that the flow left alone in its thread.
     let threads = std::mem::take(&mut edited.text_threads);
-    let threads_changed = threads != doc.text_threads;
-    let mut changed = threads_changed;
+    let mut changed = threads != doc.text_threads;
     let mut seen = HashSet::new();
-    for &id in threads.iter().flatten() {
-        if threads_changed && !seen.insert(id) {
+    for &id in threads.iter().flatten().filter(|id| seen.insert(**id)) {
+        let (Some(flowed), Some(was)) = (crate::cmd::threads::text_of(doc, id), crate::cmd::threads::text_of(&edited, id)) else { continue };
+        if std::ptr::eq(flowed, was) || flowed == was {
             continue;
         }
-        let (Some(NodeKind::Text(current)), Some(NodeKind::Text(original))) =
-            (doc.node(id).map(|n| &n.kind), edited.node(id).map(|n| &n.kind))
-        else {
-            continue;
-        };
-        if std::ptr::eq(current.as_ref(), original.as_ref()) || current == original {
-            continue;
-        }
-        if let Some(node) = edited.node_mut(id) {
-            node.kind = NodeKind::Text(current.clone());
+        if let Some(NodeKind::Text(t)) = edited.node_mut(id).map(|n| &mut n.kind) {
+            **t = flowed.clone();
             changed = true;
         }
     }
     if changed {
-        // Reflow changes text in place, so the node lookup paths still address the same IDs.
+        // `doc` has the threads as the flow left them, and takes the layers with its frames. Reflow
+        // changes text in place, so the node lookup paths still address the same IDs.
         doc.layers = edited.layers;
     } else {
         edited.text_threads = threads;
