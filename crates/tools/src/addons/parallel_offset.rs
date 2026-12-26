@@ -106,6 +106,8 @@ pub struct ParallelOffsetTool {
     picked_state: Option<((u64, u64), Option<NodeId>)>,
     /// Pending commit captured on step 2 click until `notify(CREATED_NOTIFY)` records its IDs.
     pending_commit: Option<LastOffset>,
+    /// Proposed distance for an in-flight Up/Down adjustment, applied only on `ADJUSTED_NOTIFY`.
+    pending_distance: Option<f64>,
     /// The last created offset curve(s) eligible for live `Up`/`Down` arrow distance adjustments.
     last_offset: Option<LastOffset>,
     /// Revision + isolation after creating/adjusting `last_offset`; an outside edit clears it.
@@ -128,6 +130,7 @@ impl Default for ParallelOffsetTool {
             preview: Vec::new(),
             picked_state: None,
             pending_commit: None,
+            pending_distance: None,
             last_offset: None,
             last_offset_state: None,
         }
@@ -148,6 +151,9 @@ fn pick_curve_at(doc: &Document, isolation: Option<NodeId>, p: Point, tol: f64) 
     let root = crate::ordinary_isolation(doc, isolation);
     let mut best: Option<(f64, CurvePick)> = None;
     let mut inspect_node = |id: NodeId, path: &PathData| {
+        if !doc.is_editable(id) {
+            return;
+        }
         for (idx, sp) in path.subpaths.iter().enumerate() {
             if sp.anchors.len() < 2 {
                 continue;
@@ -252,6 +258,7 @@ impl ParallelOffsetTool {
 
     fn clear_last_offset(&mut self) {
         self.pending_commit = None;
+        self.pending_distance = None;
         self.last_offset = None;
         self.last_offset_state = None;
     }
@@ -263,7 +270,7 @@ impl ParallelOffsetTool {
         self.last_offset_state == Some(state(cx))
             && !last.created_ids.is_empty()
             && cx.selection.objects == last.created_ids
-            && last.created_ids.iter().all(|&id| matches!(cx.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { .. })))
+            && last.created_ids.iter().all(|&id| cx.doc.is_editable(id) && matches!(cx.doc.node(id).map(|n| &n.kind), Some(NodeKind::Path { .. })))
     }
 }
 
@@ -344,6 +351,9 @@ impl Tool for ParallelOffsetTool {
                 }
             }
             ADJUSTED_NOTIFY => {
+                if let Some(d) = self.pending_distance.take() {
+                    self.distance = d;
+                }
                 if let Some(last) = &mut self.last_offset
                     && !cx.selection.objects.is_empty()
                 {
@@ -385,14 +395,14 @@ impl Tool for ParallelOffsetTool {
                     let Ok(source) = serde_json::to_value(&last.source_subpath) else {
                         return vec![];
                     };
-                    self.distance = next_distance;
+                    self.pending_distance = Some(next_distance);
                     return vec![
                         Action::Exec(
                             COMMAND.into(),
                             json!({
                                 "replace": last.created_ids.iter().map(|id| id.0).collect::<Vec<_>>(),
                                 "source": source,
-                                "distance": self.distance,
+                                "distance": next_distance,
                                 "side": last.side,
                                 "count": last.count,
                                 "joins": last.joins.as_str(),
@@ -645,6 +655,10 @@ mod tests {
             other => panic!("expected Exec, got {other:?}"),
         }
         assert!(matches!(&actions[1], Action::Notify(tag) if tag == ADJUSTED_NOTIFY));
+        // Stored distance updates only after the engine confirms the replacement via notify.
+        assert!((tool.options()["distance"].as_f64().expect("distance") - DISTANCE).abs() < 1e-6);
+        tool.notify(&cx1, ADJUSTED_NOTIFY);
+        assert!((tool.options()["distance"].as_f64().expect("distance") - (DISTANCE + STEP)).abs() < 1e-6);
     }
 
     #[test]

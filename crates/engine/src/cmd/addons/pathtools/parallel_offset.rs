@@ -10,7 +10,7 @@ use vectorcraft_tools::addons::parallel_offset as tool;
 use vectorcraft_tools::addons::parallel_offset::geom::{CornerJoin, offset_subpath_copies, within_limit};
 
 use super::super::super::draw2::usize_opt;
-use super::super::super::{CommandSpec, bad, checked_id, cmd, has_doc, locked_within, number_or, switch_or, text_param};
+use super::super::super::{CommandSpec, bad, checked_id, cmd, has_doc, number_or, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
 pub(crate) const COMMAND: &str = tool::COMMAND;
@@ -48,7 +48,7 @@ fn offset_appearance(src: &Appearance, is_open: bool) -> vectorcraft_doc::Shared
 /// Collect editable path node IDs inside `root` (itself if a path, or path children of groups/compounds).
 fn collect_paths(d: &Document, id: NodeId, out: &mut Vec<NodeId>) {
     let Some(node) = d.node(id) else { return };
-    if !node.visible || node.locked || node.is_template() || locked_within(d, id) {
+    if !node.visible || node.locked || node.is_template() || !d.is_editable(id) {
         return;
     }
     match &node.kind {
@@ -86,6 +86,7 @@ fn target_ids(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 
 struct Planned {
     source_id: NodeId,
+    compound_parent: Option<NodeId>,
     parent_id: Option<NodeId>,
     insert_at: usize,
     place_below: bool,
@@ -114,7 +115,11 @@ fn replace_offsets(
     }
     let mut replace_ids = Vec::with_capacity(arr.len());
     for v in arr {
-        replace_ids.push(checked_id(s, v, COMMAND)?);
+        let id = checked_id(s, v, COMMAND)?;
+        if replace_ids.contains(&id) {
+            return Err(bad(COMMAND, "`replace` must not contain duplicate object IDs"));
+        }
+        replace_ids.push(id);
     }
     let source: SubPath = serde_json::from_value(source_val.clone()).map_err(|_| bad(COMMAND, "`source` must be a valid subpath"))?;
     let generated = offset_subpath_copies(&source, signed, count, joins, miter_limit);
@@ -130,7 +135,7 @@ fn replace_offsets(
     }
     for &id in &replace_ids {
         let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
-        if !node.visible || node.locked || locked_within(&st.doc, id) {
+        if !st.doc.is_editable(id) {
             return Err(bad(COMMAND, "the offset path is locked or hidden"));
         }
         if !matches!(node.kind, NodeKind::Path { guide: false, .. }) {
@@ -138,6 +143,7 @@ fn replace_offsets(
         }
     }
 
+    let place_below = source.closed && signed > 0.0;
     let updated = s.edit(LABEL, |d, sel| {
         let mut kept = Vec::with_capacity(generated.len());
         let shared = generated.len().min(replace_ids.len());
@@ -155,7 +161,8 @@ fn replace_offsets(
         for &extra in &replace_ids[shared..] {
             let _ = d.remove(extra);
         }
-        // If more copies appeared (e.g. closed inset expanded back), clone template from last kept.
+        // If more copies appeared (e.g. closed inset expanded back), clone template from last kept
+        // while preserving outward-below vs inward-above stacking order.
         if generated.len() > shared
             && let Some(&last_id) = kept.last()
             && let Some(template) = d.node(last_id).cloned()
@@ -165,7 +172,7 @@ fn replace_offsets(
                 NodeKind::Path { rule, .. } => rule,
                 _ => FillRule::NonZero,
             };
-            let mut pos = idx + 1;
+            let mut pos = if place_below { idx } else { idx + 1 };
             for path in &generated[shared..] {
                 let new_id = d.alloc_id();
                 let mut node = Node::new(new_id, NodeKind::Path { path: path.clone(), rule, live: None, clipping: false, guide: false });
@@ -173,7 +180,9 @@ fn replace_offsets(
                 node.opacity = template.opacity;
                 node.blend = template.blend;
                 d.insert(parent, pos, node)?;
-                pos += 1;
+                if !place_below {
+                    pos += 1;
+                }
                 kept.push(new_id);
             }
         }
@@ -229,7 +238,7 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
     for id in ids {
         let src = d.node(id).ok_or(EngineError::NoNode(id))?;
-        if !src.visible || src.locked || locked_within(d, id) {
+        if !d.is_editable(id) {
             return Err(bad(COMMAND, "the target path is locked or hidden"));
         }
         let (src_path, rule) = match &src.kind {
@@ -263,16 +272,20 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
         // Closed outward offsets sit below the smaller original so fills never hide the original.
         let all_closed = indices.iter().all(|&i| src_path.subpaths[i].closed);
         let place_below = all_closed && signed > 0.0;
-        let (parent_id, insert_at, remove_whole) = match d.position(id) {
+        let remove_whole = indices.len() == src_path.subpaths.len();
+        let (compound_parent, parent_id, insert_at, style_owner) = match d.position(id) {
             Some((Some(par), idx, _)) => {
-                let in_compound = d.node(par).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }));
-                if in_compound {
-                    match d.position(par) {
-                        Some((Some(grand), gidx, _)) => (Some(grand), if place_below { gidx } else { gidx + 1 }, false),
-                        _ => (st.target_parent_for_path()?, usize::MAX, false),
-                    }
+                if let Some(par_node) = d.node(par)
+                    && matches!(par_node.kind, NodeKind::Compound { .. })
+                {
+                    let (target_parent, at) = match d.position(par) {
+                        Some((Some(grand), gidx, _)) => (Some(grand), if place_below { gidx } else { gidx + 1 }),
+                        _ => (st.target_parent_for_path()?, usize::MAX),
+                    };
+                    let owner = if !par_node.appearance.items.is_empty() || src.appearance.items.is_empty() { par_node } else { src };
+                    (Some(par), target_parent, at, owner)
                 } else {
-                    (Some(par), if place_below { idx } else { idx + 1 }, indices.len() == src_path.subpaths.len())
+                    (None, Some(par), if place_below { idx } else { idx + 1 }, src)
                 }
             }
             _ => return Err(EngineError::NoNode(id)),
@@ -280,15 +293,16 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
 
         plans.push(Planned {
             source_id: id,
+            compound_parent,
             parent_id,
             insert_at,
             place_below,
             remove_whole,
             remove_subpath: if remove_whole { None } else { subpath_idx },
             rule,
-            appearance: src.appearance.clone(),
-            opacity: src.opacity,
-            blend: src.blend,
+            appearance: style_owner.appearance.clone(),
+            opacity: style_owner.opacity,
+            blend: style_owner.blend,
             paths: generated,
         });
     }
@@ -300,7 +314,8 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
     let created = s.edit(LABEL, |d, sel| {
         let mut all_created = Vec::new();
         for plan in plans {
-            let mut pos = match d.position(plan.source_id) {
+            let anchor_id = plan.compound_parent.unwrap_or(plan.source_id);
+            let mut pos = match d.position(anchor_id) {
                 Some((Some(par), idx, _)) if Some(par) == plan.parent_id => {
                     if plan.place_below {
                         idx
@@ -326,6 +341,11 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
             if delete_original {
                 if plan.remove_whole {
                     let _ = d.remove(plan.source_id);
+                    if let Some(comp_id) = plan.compound_parent
+                        && d.node(comp_id).is_some_and(|n| n.children().is_some_and(|ch| ch.is_empty()))
+                    {
+                        let _ = d.remove(comp_id);
+                    }
                 } else if let Some(sp_i) = plan.remove_subpath
                     && let Some(node) = d.node_mut(plan.source_id)
                     && let NodeKind::Path { path, live, .. } = &mut node.kind
@@ -434,6 +454,41 @@ mod tests {
         let node = s.doc().unwrap().doc.node(created_id).unwrap();
         let NodeKind::Path { path, .. } = &node.kind else { panic!("expected path") };
         assert!((path.subpaths[0].anchors[0].p.x - 85.0).abs() < 1e-4);
+
+        // Duplicate IDs in `replace` are rejected before editing.
+        assert!(
+            s.execute(
+                COMMAND,
+                &json!({
+                    "replace": [created_id.0, created_id.0],
+                    "source": serde_json::to_value(&source_sp).unwrap(),
+                    "distance": 12,
+                    "side": 1,
+                }),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn compound_path_offset_inherits_compound_appearance_and_honors_delete_original() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let a = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 120, "height": 120})).unwrap()["id"].as_u64().unwrap();
+        let b = s.execute("shape.rectangle", &json!({"x": 70, "y": 70, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let comp = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"id": comp, "color": "#ff0000", "width": 2.0})).unwrap();
+
+        let res = s.execute(COMMAND, &json!({"distance": 5, "side": -1, "deleteOriginal": true})).unwrap();
+        let ids = res["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(NodeId(comp)).is_none(), "emptied compound removed when deleteOriginal is true");
+        for id in ids {
+            let n = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+            assert!(!n.appearance.items.is_empty(), "created offset inherits compound appearance");
+        }
     }
 
     #[test]

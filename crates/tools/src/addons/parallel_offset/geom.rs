@@ -196,7 +196,7 @@ fn is_straight_cubic(c: CubicBez) -> bool {
     let chord = c.p3 - c.p0;
     let len = chord.hypot();
     if len < MIN_SEG_LEN {
-        return true;
+        return c.p1.distance(c.p0) < MIN_SEG_LEN && c.p2.distance(c.p3) < MIN_SEG_LEN;
     }
     let u = chord / len;
     let d1 = (c.p1 - c.p0).cross(u).abs();
@@ -345,10 +345,10 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
                     }
                     push_pt(&mut raw, next_start, true);
                 }
-            } else if prev.straight != piece.straight || prev.t_end.cross(piece.t_start).abs() > 0.15 {
-                if let Some(last) = raw.last_mut() {
-                    last.corner = true;
-                }
+            } else if (prev.straight != piece.straight || prev.t_end.cross(piece.t_start).abs() > 0.15)
+                && let Some(last) = raw.last_mut()
+            {
+                last.corner = true;
             }
         }
         for (j, &p) in piece.pts.iter().enumerate() {
@@ -365,6 +365,13 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
         last.corner = true;
     }
 
+    // Collapse redundant collinear vertices on straight runs before loop trimming so finely
+    // subdivided polylines keep minimal point counts and never exceed `MAX_POLY_PTS` needlessly.
+    let raw = simplify_collinear_pts(raw);
+    if raw.len() < 2 || raw.len() > MAX_POLY_PTS {
+        return None;
+    }
+
     // Flatten the source curve tightly once for accurate distance-to-source loop validation.
     let src_flat_tol = (abs_d * 0.0005).clamp(0.002, 0.02);
     let src_bp = PathData::single(sp.clone()).to_bezpath();
@@ -373,7 +380,7 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
 
     // Stage 3: Trim all invalid self-intersecting cusp loops and inner-corner folds globally.
     let trim_ctx = LoopTrimCtx { src_segs: &src_segs, radius: abs_d, flat_tol, src_flat_tol };
-    let trimmed = if raw.len() <= MAX_POLY_PTS && !src_segs.is_empty() { trim_invalid_loops(&raw, &trim_ctx) } else { raw };
+    let trimmed = if !src_segs.is_empty() { trim_invalid_loops(&raw, &trim_ctx) } else { raw };
     if trimmed.len() < 2 {
         return None;
     }
@@ -385,6 +392,29 @@ fn offset_open_subpath(sp: &SubPath, d: f64, join: CornerJoin, miter_limit: f64)
         sub.closed = false;
     }
     (!path.is_empty()).then_some(path)
+}
+
+/// Drop redundant collinear interior vertices along straight runs while preserving every real turn.
+fn simplify_collinear_pts(pts: Vec<PolyPt>) -> Vec<PolyPt> {
+    if pts.len() < 3 {
+        return pts;
+    }
+    let mut out = Vec::with_capacity(pts.len());
+    out.push(pts[0]);
+    for i in 1..pts.len() - 1 {
+        let prev = out[out.len() - 1].p;
+        let cur = pts[i];
+        let next = pts[i + 1].p;
+        if let (Some(u0), Some(u1)) = (unit(cur.p - prev), unit(next - cur.p))
+            && u0.dot(u1) > 1.0 - 1e-9
+            && u0.cross(u1).abs() < 1e-6
+        {
+            continue;
+        }
+        out.push(cur);
+    }
+    out.push(pts[pts.len() - 1]);
+    out
 }
 
 /// Append outer join vertices (`Miter`, `Round`, `Bevel`) connecting `prev_end` to `next_start`.
@@ -912,6 +942,38 @@ mod tests {
 
         let round = offset_subpath(&sp, -10.0, CornerJoin::Round, 4.0).expect("round outer");
         assert!(round.subpaths[0].anchors.iter().any(|a| a.h_out != a.p || a.h_in != a.p), "round join produces curved arc");
+    }
+
+    #[test]
+    fn zero_chord_loop_cubic_offsets_as_curved_segment() {
+        let sp = SubPath::new(
+            vec![
+                Anchor::with_handles(Point::new(0.0, 0.0), Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+                Anchor::with_handles(Point::new(0.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 0.0)),
+            ],
+            false,
+        );
+        let out = offset_subpath(&sp, 10.0, CornerJoin::Miter, 4.0).expect("offset loop cubic");
+        assert_eq!(out.subpaths.len(), 1);
+        assert!(!out.subpaths[0].closed);
+        assert!(within_limit(&out, 1e6));
+    }
+
+    #[test]
+    fn heavily_subdivided_l_polyline_still_trims_inner_corner() {
+        let mut anchors = Vec::with_capacity(4200);
+        for i in 0..2100 {
+            anchors.push(Anchor::corner(Point::new(100.0 * (i as f64 / 2100.0), 0.0)));
+        }
+        for i in 0..=2100 {
+            anchors.push(Anchor::corner(Point::new(100.0, 100.0 * (i as f64 / 2100.0))));
+        }
+        let sp = SubPath::new(anchors, false);
+        let inner = offset_subpath(&sp, 10.0, CornerJoin::Miter, 4.0).expect("subdivided inner offset");
+        let bp = inner.to_bezpath();
+        assert!(!has_self_intersection(&bp), "inner fold must be trimmed");
+        let mid = inner.subpaths[0].anchors[1].p;
+        assert!((mid.x - 90.0).abs() < 1e-4 && (mid.y - 10.0).abs() < 1e-4, "trimmed inner corner: {mid:?}");
     }
 
     #[test]

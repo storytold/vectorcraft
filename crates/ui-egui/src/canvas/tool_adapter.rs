@@ -1493,6 +1493,8 @@ pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super
         if app.ui.view.curvature_comb {
             extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
+    }
+    if !revolve {
         extra.extend(crate::addons::pathtools::parallel_offset::preview_overlays(app, ui.ctx().cumulative_pass_nr()));
     }
     // A press that began on the canvas keeps `hover_doc` while it is dragged off it, so the pointer must also be over the
