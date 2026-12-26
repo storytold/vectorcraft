@@ -18,7 +18,7 @@ use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
-use super::textwrap_results::pieces_keep;
+use super::textwrap_results::{drop_costly_wraps, pieces_keep};
 use super::{
     CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
     has_selected_member, has_selection, number_or, switch_or,
@@ -1416,9 +1416,13 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
         {
             g.take_text_wrap(source);
         }
+        let before = g.extras().wrap.map(|_| d.clone());
         d.insert(par, idx + 1, g)?;
         if delete {
             d.remove(id)?;
+        }
+        if let Some(before) = before {
+            drop_costly_wraps(&before, d, &[gid]);
         }
         sel.set([gid]);
         Ok((gid, n))

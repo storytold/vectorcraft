@@ -19,7 +19,7 @@ use vectorcraft_render::effects::addons::halftone::{
 
 use super::edit::selected_roots;
 use super::menucmds::whole_or;
-use super::textwrap_results::{pieces_keep, set_wrap_alone, shared_by_all, wrapped_units};
+use super::textwrap_results::{drop_costly_wraps, pieces_keep, set_wrap_alone, shared_by_all, wrapped_units};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, color_value, has_selection, number_or, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -190,11 +190,15 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
         let fits = |w: &TextWrap| !w.invert && w.offset >= 0.0 && pieces_keep(*w, pieces, source_units);
         let wrap = shared_by_all(sources.iter().copied()).filter(fits);
         set_wrap_alone(&mut g, wrap);
+        let before = wrap.map(|_| d.clone());
         if keep {
             let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
             d.insert(par, idx + 1, g)?;
         } else {
             d.wrap(&roots, |_| g)?;
+        }
+        if let Some(before) = before {
+            drop_costly_wraps(&before, d, &[gid]);
         }
         sel.set([gid]);
         Ok(gid)

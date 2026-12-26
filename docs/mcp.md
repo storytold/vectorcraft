@@ -22881,10 +22881,17 @@ type runs around all of its source art with, on the group of dots. It has none w
 none, or with Invert Wrap or a negative offset. When Flatten Transparency makes one group of several objects, the group
 keeps the options that all of the wrap objects in them have, and has none when these differ. Type runs around the regions
 and the image that part of a wrap object lies in, also under opaque art, unless one opaque fill covers all of that
-object. They are in a group of their own that has the options, over the regions of other art. An area without paint, such
-as the inside of an object with only a stroke, is open to type. The limit of 20,000 above holds for these groups too. A
-mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a mosaic or
-flattened group of several pieces with more than 800 anchors and subpaths. These rules are VectorCraft's own.
+object. They are in a group of their own that has the options, over the regions of other art. A part of the object that
+one opaque fill covers stays in that group as a path without paint. An area without paint, such
+as the inside of an object with only a stroke, is open to type, except in an image that is not clipped to the art, as
+with a `balance` of 0 and without `clipComplexRegions`: type runs around the whole rectangle of the image. For Vector
+Halftone and Flatten Transparency, a clipping path of several shapes needs options on all of them, or on one of them when
+it clips to where they overlap. The limit of 20,000 above holds for these groups too. The groups also have no options when
+the area type below them is so much that wrapping it would be past the limit of an edit, 2,000,000 anchors, subpaths and
+members copied. A mosaic with spacing between its tiles does not keep Invert Wrap or a negative offset, and neither does a
+mosaic or flattened group of several pieces with more than 800 anchors and subpaths. All the groups that one type object
+wraps around share the work of joining their pieces, so next to others a smaller group can count by its bounding box, or
+by one of its pieces with Invert Wrap. These rules are VectorCraft's own.
 
 ### Vertical alignment
 

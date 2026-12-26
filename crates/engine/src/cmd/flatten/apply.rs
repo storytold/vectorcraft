@@ -79,6 +79,9 @@ pub(super) struct Flat {
     /// as paths without paint ([`unpainted_paths`]), each with whether it is part of a wrap object
     /// whose options are kept.
     outlines: Vec<(PathData, bool)>,
+    /// The outlines of the parts of wrap objects that opaque art covers while other parts show: with
+    /// options kept, they are paths without paint that type goes on running around.
+    covered: Vec<PathData>,
     /// The text wrap options all the wrap objects among its objects have, which what they become
     /// keeps. `None` when they differ or there are none.
     wrap: Option<TextWrap>,
@@ -551,7 +554,7 @@ fn plan_keeping(
             flatten_group(&plain.iter().collect::<Vec<_>>(), wraps_from, o, cmyk, grid, clip_art)
         });
         vectorcraft_doc::cancel::check()?;
-        let Some((flat_regions, mut area)) = group.flatten() else {
+        let Some((flat_regions, mut area, under_opaque)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
             // it is removed. A symbol instance left as it is has no bounds of its own to tell that by.
             let hides = |i: usize| see_through[i] && !symbols_refused[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
@@ -562,7 +565,7 @@ fn plan_keeping(
             if !hidden.is_empty() {
                 let (outlines, wrap) = (outlines(&hidden), shared_wrap(&hidden));
                 let roots = hidden.iter().map(|&i| roots[i]).collect();
-                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None, outlines, wrap });
+                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None, outlines, covered: vec![], wrap });
             }
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
@@ -648,7 +651,9 @@ fn plan_keeping(
             underlap(&mut flat_regions);
             vectorcraft_doc::cancel::check()?;
         }
-        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines: outlines(&g), wrap });
+        // Text wrap is for the document, not for a file made from it.
+        let covered = if o.in_layers { under_opaque } else { vec![] };
+        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines: outlines(&g), covered, wrap });
     }
     let mut resolved = std::collections::BTreeMap::new();
     for flat in &mut out.flat {
@@ -1472,7 +1477,8 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
 /// composited; `cmyk`: in a CMYK document; `grid`: the pixels it is drawn in; `clip_art`: the image
 /// is clipped to the art with Clip Complex Regions off too); `None` when it paints nothing. What
-/// the wrap objects among `plain[wraps_from..]` become is marked as theirs, nothing with `None`.
+/// the wrap objects among `plain[wraps_from..]` become is marked as theirs, nothing with `None`. Last
+/// come the outlines of the parts of those that opaque art covers ([`Builder::leave_out_hidden`]).
 fn flatten_group(
     plain: &[&Node],
     wraps_from: Option<usize>,
@@ -1480,7 +1486,7 @@ fn flatten_group(
     cmyk: bool,
     grid: effects::PixelGrid,
     clip_art: bool,
-) -> Option<(Regions, Option<Area>)> {
+) -> Option<(Regions, Option<Area>, Vec<PathData>)> {
     let mut b = Builder { cmyk, grid, see_through_images: o.no_transparency.as_ref(), ..Default::default() };
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
         b.counts_wraps = wraps_from.is_some_and(|first| k >= first);
@@ -1491,7 +1497,7 @@ fn flatten_group(
         return None;
     }
     // Art that opaque art covers shows nowhere: its outline would only cut what covers it.
-    b.leave_out_hidden(&elems);
+    let covered = b.leave_out_hidden(&elems);
     // An unclipped full raster needs no regions.
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
@@ -1506,7 +1512,7 @@ fn flatten_group(
     // an area paints nothing.
     let (silhouette, loose) = (regions.is_empty() && (clip_art || o.clips_opaque_images())).then(|| b.silhouette(&elems)).unzip();
     if silhouette.as_ref().is_some_and(PathData::is_empty) {
-        return Some((vec![], None));
+        return Some((vec![], None, covered));
     }
     let all = over || regions.is_empty() || o.rasterize_all(regions.len());
     let mut vector: Vec<(usize, RegionFill)> = vec![];
@@ -1610,7 +1616,7 @@ fn flatten_group(
         }
     });
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
-    Some((vector, area))
+    Some((vector, area, covered))
 }
 
 #[cfg(test)]
@@ -4160,14 +4166,29 @@ pub(super) fn apply(
     Ok((ids, vector, rasterized, expansion.into_linked()))
 }
 
+/// A path without paint.
+fn unpainted(d: &mut Document, path: PathData, open: OpenFill) -> Node {
+    let mut n = shape_node(d, path, None);
+    n.appearance.items = vec![AppearanceItem::Fill(FillLayer { open, ..FillLayer::new(Paint::None) })];
+    n
+}
+
 /// The group of `pieces`, what `sources` become, those of wrap objects over the others. It has the
 /// text wrap options `wrap` of the wrap objects when it holds nothing else; next to other pieces,
-/// theirs are in a group of their own that has them. Pieces that cannot keep the options
-/// ([`pieces_keep`]) have none.
-fn joined(d: &mut Document, pieces: [Pieces; 2], wrap: Option<TextWrap>, sources: &[NodeId]) -> Node {
-    let [mut children, wrapped] = pieces.map(|p| p.into_nodes(d));
-    let source_units = || wrapped_units(sources.iter().filter_map(|r| d.node(*r)));
-    let wrap = wrap.filter(|w| !wrapped.is_empty() && pieces_keep(*w, &wrapped, source_units()));
+/// theirs are in a group of their own that has them, over the paths [`Flat::covered`]. Pieces that
+/// cannot keep the options ([`pieces_keep`]) have none, and those paths are left out.
+fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: Option<TextWrap>, sources: &[NodeId]) -> Node {
+    let [mut children, mut wrapped] = pieces.map(|p| p.into_nodes(d));
+    let source_units = wrap.map_or(0, |_| wrapped_units(sources.iter().filter_map(|r| d.node(*r))));
+    let keeps = |w: &TextWrap, pieces: &[Arc<Node>]| !pieces.is_empty() && pieces_keep(*w, pieces, source_units);
+    if let Some(w) = wrap.filter(|_| !covered.is_empty() && !wrapped.is_empty()) {
+        let mut all: Vec<Arc<Node>> = covered.into_iter().map(|path| Arc::new(unpainted(d, path, OpenFill::Kept))).collect();
+        all.extend(wrapped.iter().cloned());
+        if keeps(&w, &all) {
+            wrapped = all;
+        }
+    }
+    let wrap = wrap.filter(|w| keeps(w, &wrapped));
     if wrap.is_none() {
         children.extend(wrapped);
         return Node::group(d.alloc_id(), children);
@@ -4217,11 +4238,9 @@ pub(super) fn apply_with_repeat_placement(
         // Type runs around the pieces of wrap objects, the second ones.
         let mut pieces = [Pieces::new(f.lines.as_ref()), Pieces::new(f.lines.as_ref())];
         for (path, wraps) in f.outlines {
-            let mut n = shape_node(d, path, None);
             // The mark belongs only in a document made for output.
             let open = if d.hides_open_fills() { OpenFill::Outline } else { OpenFill::Kept };
-            n.appearance.items = vec![AppearanceItem::Fill(FillLayer { open, ..FillLayer::new(Paint::None) })];
-            pieces[usize::from(wraps)].nodes.push(Arc::new(n));
+            pieces[usize::from(wraps)].nodes.push(Arc::new(unpainted(d, path, open)));
         }
         // The image goes under the regions, reaching past its own ([`image_underlap`]): their edges
         // then fall on matching pixels instead of on what is behind the group.
@@ -4242,7 +4261,7 @@ pub(super) fn apply_with_repeat_placement(
             pieces[usize::from(wraps)].push_region(line, n);
             vector += 1;
         }
-        let g = joined(d, pieces, f.wrap, &f.roots);
+        let g = joined(d, pieces, f.covered, f.wrap, &f.roots);
         ids.push(g.id);
         if one_pass {
             // The group replaces the topmost object, and the other objects are removed.

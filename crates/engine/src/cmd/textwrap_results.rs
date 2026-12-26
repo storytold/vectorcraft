@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, wrap_members, wrap_outline_units};
-use vectorcraft_doc::{Node, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
+
+use super::textwrap::WrapRefreshBudget;
 
 /// Whether type looks for wrap objects inside `n`: only groups and layers hold any.
 pub(super) fn holds_objects(n: &Node) -> bool {
@@ -69,7 +71,28 @@ fn wraps_whole(n: &Node) -> bool {
     }
     let children = n.children().map(Vec::as_slice).unwrap_or_default();
     let (clip, art) = children.split_at(usize::from(n.clips()).min(children.len()));
-    clip.iter().any(|c| shows_wrap_object(c)) || art.iter().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
+    clip.iter().any(|c| wraps_clip_region(c)) || art.iter().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
+}
+
+/// Whether type runs around all of the region that clipping path `n` clips to: around `n` itself,
+/// around each of its members that clip, or around one of them when `n` clips to where they overlap,
+/// which lies in each.
+pub(super) fn wraps_clip_region(n: &Node) -> bool {
+    wraps_clip_part(n, n.clips_by_overlap())
+}
+
+/// [`wraps_clip_region`] of a clipping path or part of one. Only the members of a clipping path as a
+/// whole can clip to their `overlap`: groups inside it clip to all of theirs.
+fn wraps_clip_part(n: &Node, overlap: bool) -> bool {
+    if !n.visible || is_wrap_object(n) || !holds_objects(n) {
+        return n.visible && is_wrap_object(n);
+    }
+    let children = n.children().map(Vec::as_slice).unwrap_or_default();
+    if n.clips() {
+        return children.first().is_some_and(|c| wraps_clip_part(c, overlap));
+    }
+    let mut wraps = children.iter().filter(|c| c.visible && c.has_clip_shapes()).map(|c| wraps_clip_part(c, false));
+    if overlap { wraps.any(|w| w) } else { wraps.reduce(|all, w| all && w).unwrap_or(false) }
 }
 
 /// How much the outlines that type takes from the wrap objects in `art` hold, in anchors and
@@ -84,7 +107,8 @@ pub(super) fn wrapped_units<'a>(art: impl IntoIterator<Item = &'a Node>) -> usiz
 
 /// The most anchors and subpaths that the pieces of a group have for type to run around their joined
 /// area. Past it, layout takes the box of the group without a negative offset, or one piece of it
-/// with Invert Wrap.
+/// with Invert Wrap. The groups that type in one frame runs around share the work of joining, so
+/// layout can do the same for a smaller group next to others.
 const MAX_JOINED_UNITS: usize = 800;
 
 /// Whether a group of `pieces` keeps the options `wrap` of sources whose outlines hold
@@ -110,6 +134,29 @@ pub(super) fn set_wrap_alone(n: &mut Node, wrap: Option<TextWrap>) {
     }
 }
 
+/// Takes the options off the objects among `made`, and in them, that `d` has and `before`, the
+/// document before the edit, does not, when wrapping the area type below them would exceed the work
+/// limit of an edit, which would then be refused.
+pub(super) fn drop_costly_wraps(before: &Document, d: &mut Document, made: &[NodeId]) {
+    fn drop_new(before: &Document, n: &mut Node) {
+        if n.extras().wrap.is_some() && before.node(n.id).is_none() {
+            n.extras_mut().wrap = None;
+        }
+        for c in n.children_mut().into_iter().flatten().filter(|c| holds_wrap(c)) {
+            drop_new(before, Arc::make_mut(c));
+        }
+    }
+
+    if !made.iter().filter_map(|id| d.node(*id)).any(holds_wrap) || WrapRefreshBudget::fits(before, d) {
+        return;
+    }
+    for id in made {
+        if let Some(n) = d.node_mut(*id) {
+            drop_new(before, n);
+        }
+    }
+}
+
 fn clear_wraps(n: &mut Node) {
     if n.extras().wrap.is_some() {
         n.extras_mut().wrap = None;
@@ -128,7 +175,7 @@ pub(super) fn carry_wrap(source: &Node, plain: &mut Node) {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use vectorcraft_doc::text::MAX_TAKEN_WRAP;
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, wrap_outline_units};
     use vectorcraft_doc::{Node, NodeKind, TextWrap};
 
     use super::{pieces_keep, shared_by_all, shared_by_wrap_objects, wraps_whole};
@@ -481,5 +528,92 @@ mod tests {
         // Type runs around a clipping path as around what it clips.
         partly.set_clips(true);
         assert!(wraps_whole(&partly));
+        // A clipping path of several shapes needs options on each of them, or on one when it clips to
+        // where they overlap. Hidden ones do not clip.
+        let mut hidden = art(4, None);
+        hidden.visible = false;
+        for (members, overlap, whole) in [
+            (vec![art(1, Some(NEAR)), art(2, None)], false, false),
+            (vec![art(1, Some(NEAR)), art(2, None)], true, true),
+            (vec![art(1, Some(NEAR)), art(2, Some(NEAR)), hidden], false, true),
+        ] {
+            let mut clip = group(None, members);
+            clip.extras_mut().clip_intersect = overlap;
+            let mut clipped = group(None, vec![clip, art(3, None)]);
+            clipped.set_clips(true);
+            assert_eq!(shared_by_all([&clipped]), whole.then_some(NEAR), "{overlap}");
+        }
+        // Inside another group, the members clip together whatever their group is set to.
+        let mut inner = group(None, vec![art(1, Some(NEAR)), art(2, None)]);
+        inner.extras_mut().clip_intersect = true;
+        let mut clipped = group(None, vec![group(None, vec![inner]), art(3, None)]);
+        clipped.set_clips(true);
+        assert_eq!(shared_by_all([&clipped]), None);
+    }
+
+    /// Adds `count` copies of area type `t` under it, as one edit.
+    fn copy_type(s: &mut Session, t: u64, count: usize) {
+        s.edit("Copy Type", |d, _| {
+            let (parent, at, _) = d.position(NodeId(t)).unwrap();
+            let text = d.node(NodeId(t)).cloned().unwrap();
+            for _ in 0..count {
+                let mut copy = text.clone();
+                copy.id = d.alloc_id();
+                d.insert(parent, at, copy)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// With so much area type below that wrapping it around the new art is past the wrap work limit,
+    /// Object Mosaic and Vector Halftone still make their art, without the options.
+    #[test]
+    fn art_that_too_much_type_would_wrap_around_is_made_without_the_options() {
+        let commands = [
+            ("object.createObjectMosaic", json!({"columns": 60, "rows": 40, "deleteRaster": true})),
+            ("object.vectorHalftone", json!({"frequency": 24})),
+        ];
+        for (command, params) in commands {
+            let make = |copies: usize| {
+                let (mut s, t) = page();
+                image(&mut s, Some(NEAR));
+                copy_type(&mut s, t, copies);
+                let id = run(&mut s, command, params.clone())["id"].as_u64().unwrap();
+                node(&s, id)
+            };
+            let one = make(0);
+            assert_eq!(one.extras().wrap, Some(NEAR), "{command}");
+            let many = make(MAX_WRAP_WORK / wrap_outline_units(&one) + 1);
+            assert!(wraps(&many).is_empty(), "{command}");
+            assert_eq!(many.children().map(Vec::len), one.children().map(Vec::len), "{command}");
+        }
+    }
+
+    /// Type goes on running around the part of a flattened wrap object that lies under opaque art
+    /// when another part of the object shows.
+    #[test]
+    fn a_flattened_wrap_object_keeps_its_text_wrap_under_opaque_art() {
+        let (mut s, t) = page();
+        let parts = [[0, 100, 100, 100], [0, 250, 100, 50]].map(|at| rectangle(&mut s, at, "#336699", true, None));
+        run(&mut s, "select.set", json!({"ids": parts}));
+        let wrapped = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+        run(&mut s, "object.textWrap.make", json!({"ids": [wrapped], "offset": NEAR.offset}));
+        let cover = rectangle(&mut s, [0, 90, 150, 120], "#cc3300", false, None);
+        let before = lines(&s, t);
+        assert_eq!(starts(&s, t), [106]);
+        let made = run(&mut s, "object.flattenTransparency", json!({"ids": [wrapped, cover]}));
+        assert_eq!(made["ids"].as_array().map(Vec::len), Some(1));
+        let flat = node(&s, made["ids"][0].as_u64().unwrap());
+        assert_eq!(wraps(&flat), [(NEAR, [0, 100, 100, 300])]);
+        // The opaque art is whole, and the covered part paints nothing.
+        let mut painted = vec![];
+        flat.walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.items.iter().any(|i| !i.paint().is_none()) {
+                painted.extend(n.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
+            }
+        });
+        assert_eq!(painted, [[0, 90, 150, 210], [0, 250, 100, 300]]);
+        assert_eq!(lines(&s, t), before);
     }
 }
