@@ -270,14 +270,15 @@ const MAX_TEXT: usize = 1 << 20;
 /// data than this offers its SVG under its own type and its PNG, not as text.
 const COPY_TEXT_IMAGE_BYTES: usize = 1 << 20;
 
-/// Bytes of the images SVG markup `svg` embeds as base64.
+/// Bytes of the images SVG markup `svg` embeds as base64. Only attributes that hold `data:` URIs count:
+/// a quotation mark in a label is written as `&quot;`, so its text can't look like one.
 fn embedded_image_bytes(svg: &str) -> usize {
     let bytes = |rest: &str| {
-        let data = rest.split('"').next().unwrap_or(rest);
+        let data = rest.split('"').next().and_then(|uri| uri.split_once(";base64,")).map_or("", |(_, data)| data);
         // Each `=` at the end stands for a byte that is not there.
         (data.len() / 4 * 3).saturating_sub(data.len() - data.trim_end_matches('=').len())
     };
-    svg.split(";base64,").skip(1).map(bytes).sum()
+    svg.split("=\"data:").skip(1).map(bytes).sum()
 }
 
 /// Does SVG markup `svg` go out as plain text too?
@@ -1331,6 +1332,17 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The images of SVG markup count at their size as files, without base64 padding. The text of a
+    /// label counts for nothing.
+    #[test]
+    fn embedded_images_count_at_their_size() {
+        let image = |n| format!(r#"<image href="data:image/png;base64,{}"/>"#, vectorcraft_format::base64_encode(&vec![0; n]));
+        let images = [1, 2, 3, 100].map(image).concat();
+        assert_eq!(embedded_image_bytes(&images), 106);
+        let label = vectorcraft_svg::xml_escape(r#"x="data:image/png;base64,AAAAAAAA""#);
+        assert_eq!(embedded_image_bytes(&format!("<text>{label}</text>")), 0);
+    }
 
     /// A reader that panics is its command's internal error, so a paste goes on to other formats.
     #[test]
