@@ -110,6 +110,10 @@ pub(crate) struct PressDrag {
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 
+/// The Smooth tool's options, each with the option in which the Pencil, Paintbrush and Blob Brush
+/// hold it for Alt smoothing. Their `options()` leave these out.
+const ALT_SMOOTHING: [(&str, &str); 2] = [("fidelity", "smoothFidelity"), ("smoothness", "smoothSmoothness")];
+
 /// The error for text input whose story range falls outside the frame it can edit without the preview.
 pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
     "Without the preview, the selected characters are not in one frame this input can edit. Select them again.";
@@ -774,16 +778,22 @@ impl Session {
                 }
             }
         }
-        // Alt switches the Pencil, Paintbrush or Blob Brush to Smooth, using Smooth Tool Options' Fidelity
-        // and Smoothness.
-        if matches!(t.id(), "pencil" | "paintbrush" | "blobBrush")
-            && wanted("smooth")
+        if wanted("smooth")
             && let Some(saved) = prefs.tool_settings.get("smooth")
         {
-            for (key, alt) in [("fidelity", "smoothFidelity"), ("smoothness", "smoothSmoothness")] {
-                if let Some(v) = saved.get(key) {
-                    t.set_option(alt, v);
-                }
+            Self::set_alt_smoothing(t, |key| saved.get(key));
+        }
+    }
+
+    /// Alt switches the Pencil, Paintbrush or Blob Brush to Smooth, using Smooth Tool Options' Fidelity
+    /// and Smoothness: give such a `t` those that `smooth` has. Other tools stay as they are.
+    fn set_alt_smoothing<'a>(t: &mut dyn Tool, smooth: impl Fn(&str) -> Option<&'a Value>) {
+        if !matches!(t.id(), "pencil" | "paintbrush" | "blobBrush") {
+            return;
+        }
+        for (key, alt) in ALT_SMOOTHING {
+            if let Some(v) = smooth(key) {
+                t.set_option(alt, v);
             }
         }
     }
@@ -872,6 +882,13 @@ impl Session {
                 }
                 let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
                 Self::store_tool_settings(&mut self.prefs, t.as_ref(), preserve_dimension_measurement);
+            }
+        }
+        // The Smooth tool's options that Alt smoothing uses, its defaults when none were stored.
+        if ALT_SMOOTHING.iter().any(|(k, _)| stored(&was.prefs, "smooth", k) != stored(&self.prefs, "smooth", k)) {
+            let smooth = self.make_tool("smooth").options();
+            for t in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+                Self::set_alt_smoothing(t.as_mut(), |key| smooth.get(key));
             }
         }
         self.refresh_dimension_style();

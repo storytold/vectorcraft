@@ -655,6 +655,47 @@ fn the_smooth_tools_smoothness_is_kept_and_alt_smoothing_takes_it() {
     assert_eq!(next.tool_options()["smoothness"], json!(10.0));
 }
 
+/// Smooth Tool Options put back are again those that Alt smoothing uses, the defaults when none were stored: with the
+/// Pencil, Paintbrush and Blob Brush active, and with each of them waiting for a Cmd-drag it lent a selection tool to.
+#[test]
+fn smooth_options_put_back_are_those_alt_smoothing_uses() {
+    use crate::cmd::prefscmds::SavedPrefs;
+    let v = ViewInfo::default();
+    let cmd = Mods { cmd: true, ..Default::default() };
+    for id in ["pencil", "paintbrush", "blobBrush"] {
+        for stored in [false, true] {
+            for lent in [false, true] {
+                let mut s = session();
+                s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+                if stored {
+                    s.set_tool_option_cmd(&json!({"tool": "smooth", "values": {"fidelity": 4, "smoothness": 30}})).unwrap();
+                }
+                select(&mut s, id);
+                if id == "pencil" {
+                    s.set_tool_option("altSmooth", &json!(true));
+                }
+                if lent {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 400.0, 400.0).with_mods(cmd), v).unwrap();
+                    assert_ne!(s.tool_id(), id, "a selection tool has the press");
+                }
+                let want = s.make_tool("smooth").options();
+                assert_eq!(want["fidelity"] == 4.0, stored, "the stored options differ from the defaults");
+                let saved = SavedPrefs::of(&s);
+                s.set_tool_option_cmd(&json!({"tool": "smooth", "values": {"fidelity": 7.5, "smoothness": 90}})).unwrap();
+                let was = saved.restore(&mut s).unwrap();
+                s.put_back_tool_settings(&was);
+                if lent {
+                    s.pointer(&PointerEvent::new(PointerKind::Up, 400.0, 400.0).with_mods(cmd), v).unwrap();
+                }
+                assert_eq!(s.tool_id(), id);
+                s.execute("select.all", &json!({})).unwrap();
+                let used = (alt_smooth_fidelity(&mut s), alt_smoothness(&mut s));
+                assert_eq!(used, (want["fidelity"].as_f64(), want["smoothness"].as_f64()), "{id}, stored: {stored}, lent: {lent}");
+            }
+        }
+    }
+}
+
 /// `tool.setOption` with a value of the wrong type, a number out of range, an unknown value or an
 /// option the tool doesn't have is an error naming the tool and the option. Nothing is set, also
 /// when another option given with it is good, and nothing is saved or recorded for undo.
