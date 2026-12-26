@@ -29,6 +29,7 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
+pub(crate) use vectorcraft_engine_art::clip_group;
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 use vectorcraft_render::effects::{self, RasterFx};
 use vectorcraft_render::{AntiAlias, RenderOptions};
@@ -150,18 +151,6 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(settings_json(&s.doc()?.doc))
 }
 
-/// `art` in a clip group clipped by `path` filled by `rule` (a clipping path that paints nothing).
-pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: Node) -> Node {
-    let mut clip = super::pathops::shape_node(d, path, None);
-    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
-    match &mut clip.kind {
-        NodeKind::Path { clipping, rule: r, .. } => (*clipping, *r) = (true, rule),
-        NodeKind::Compound { rule: r, .. } => *r = rule,
-        _ => {}
-    }
-    Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
-}
-
 /// Render `nodes` alone over transparency with the anti-aliasing and the kinds of art that `how`
 /// asks for: (premultiplied pixels, width, height). Templates are left out.
 fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, how: RenderOptions) -> vectorcraft_render::Rendered {
@@ -254,13 +243,16 @@ pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOpti
     RasterExportOptions { background: Some(background), rich_black, ..Default::default() }.render_options(RasterFormat::Png)
 }
 
+pub use super::fonts::checking_type_edges;
+
 /// What `draw` returns when it draws `doc`'s artboard `artboard` (0-based) as a PNG export does,
 /// with that export's notes in its order. `draw` is given `doc` with its linked images and placed
 /// documents read from their files (`place::document::full_documents`), without the opacity-mask or
 /// symbol editing layer ([`Document::without_edit_modes`]) and its template sublayers
 /// ([`Document::without_template_sublayers`]), and with the artboard's background color behind its
 /// art ([`Document::with_artboard_fills`]). The notes are type on the artboard that doesn't fit its
-/// frame, then a stroke outline drawn with its inner lobes
+/// frame or (File Handling › Warn When Type Runs Over an Artboard's Edge, [`checking_type_edges`])
+/// runs over its edge, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
 /// no notes.
@@ -278,7 +270,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
         return (drawn, Vec::new());
     }
     let regions: Vec<Rect> = shown.artboards.get(artboard).map(|a| a.rect).into_iter().collect();
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(shown, &shown.layers, Some(&regions)).into_iter().collect();
+    let mut warnings: Vec<String> = super::fonts::export_type_warnings(shown, &shown.layers, Some(&regions));
     if lobes {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
@@ -300,7 +292,7 @@ pub(crate) fn effects_scale(doc: &Document) -> f64 {
 fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> {
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
-    let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(d, whole))?;
+    let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_extent(d, whole))?;
     let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
     let reach = rows.map(|i| effects::outset(i.effects(), b, whole.id.0)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
@@ -1675,6 +1667,31 @@ mod tests {
     use crate::Session;
 
     include!("../tests/support/cmd/rasterfx/tests.rs");
+
+    /// The image of a shadow on a wide brushed stroke is as large as its art, so it keeps the
+    /// resolution asked for: the room for art at the star's points would take it past 64 Mpx.
+    #[test]
+    fn a_wide_brushed_strokes_shadow_keeps_its_resolution() {
+        use craft_geom::{PathData, Point, SubPath};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        let points: Vec<_> = (0..10)
+            .map(|i| {
+                let (sin, cos) = (f64::from(i) * 36.0).to_radians().sin_cos();
+                Point::new(300.0, 300.0) + craft_geom::Vec2::new(cos, sin) * if i % 2 == 0 { 250.0 } else { 95.5 }
+            })
+            .collect();
+        let mut doc = Document::new(600.0, 600.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 60.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        ap.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+        let star = Node::path(doc.alloc_id(), PathData::single(SubPath::polyline(&points, true)), ap);
+        let art = vectorcraft_brush::expand(&doc, &star).unwrap().visual_bounds().unwrap();
+        let (region, scale) = super::effect_region(&doc, &star, 300.0 / 72.0).unwrap();
+        assert_eq!(scale, 300.0 / 72.0);
+        assert!(region.union(art) == region, "{region:?} holds {art:?}");
+    }
 
     /// Named frames keep their source identity only on the wrapper after raster preparation.
     fn named_raster_type_ids(stage: bool) {

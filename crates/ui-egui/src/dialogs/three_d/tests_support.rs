@@ -1,5 +1,6 @@
 //! The test driver of the 3D dialog: the whole app frame in a framework fixture, so the dialog host and the
 //! canvas run once per frame after the shell pass, as in the app.
+
 use std::{
     cell::{RefCell, RefMut},
     rc::Rc,
@@ -60,7 +61,7 @@ impl ThreeD {
 
     /// Opens the 3D dialog with the `effect.dialog` params `p` and lets it settle.
     pub(crate) fn open(&mut self, p: Value) {
-        if let Err(e) = three_d::open(&mut self.app(), &p) {
+        if let Err(e) = three_d::open(&mut self.app(), &p, None) {
             panic!("the dialog did not open: {e}");
         }
         self.settle();

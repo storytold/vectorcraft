@@ -1,0 +1,32 @@
+[package]
+name = "vectorcraft-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft graphs: the axes, labels, series art and kept looks that Object > Graph draws from a graph's data"
+
+[lints]
+workspace = true
+
+[features]
+# The internals that the engine's tests of graphs read, and a wedge limit that a test can lower.
+test-access = []
+
+[dependencies]
+craft-geom = { workspace = true }
+craft-pathops = { workspace = true }
+serde_json = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-text = { workspace = true }
+
+[dev-dependencies]
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-graph = { path = ".", features = ["test-access"] }
+# The tests lay out labels.
+vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }

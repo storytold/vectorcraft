@@ -238,9 +238,7 @@ mod tests {
     use vectorcraft_engine::Session;
     use vectorcraft_engine::doc::NodeKind;
 
-    fn app() -> VectorcraftApp {
-        crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-    }
+    include!("../tests/support/dialogs/expand/tests.rs");
 
     #[test]
     fn actual_fill_and_stroke_choices_leave_those_paints_unexpanded() {
@@ -471,34 +469,6 @@ mod tests {
         assert!(is_open(&app));
     }
 
-    #[test]
-    fn expand_is_dimmed_for_two_fills_but_not_for_a_plain_rectangle() {
-        let mut app = app();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a basic appearance");
-        app.run("appearance.addFill", json!({})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "two fills");
-        // Nothing selected: dimmed as before.
-        app.run("select.none", json!({})).unwrap();
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"));
-    }
-
-    /// The id of the one selected object.
-    fn selected(app: &VectorcraftApp) -> u64 {
-        let st = app.session.doc().unwrap();
-        assert_eq!(st.selection.objects.len(), 1, "one object is selected");
-        st.selection.objects[0].0
-    }
-
-    /// A closed path with a solid fill and no stroke is selected: none of Expand's options has anything to expand.
-    fn plain_path(app: &mut VectorcraftApp) -> u64 {
-        app.run("path.create", json!({"d": "M 20 20 L 120 20 L 120 80 Z"})).unwrap();
-        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
-        app.run("paint.setStroke", json!({"none": true})).unwrap();
-        selected(app)
-    }
-
     /// Expand… on the plain path that Expand made of a live rectangle is dimmed, and its shortcut, the palette and
     /// `ui.expandDialog` refuse with `object.expand`'s own reason instead of opening a dialog with every option
     /// disabled (#11253).
@@ -528,24 +498,6 @@ mod tests {
         app.run("paint.setStroke", json!({"none": true})).unwrap();
         app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
         assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a gradient fill");
-    }
-
-    /// One selected object with something to expand keeps Expand… available beside a plain path; type and a symbol
-    /// instance have something for Object.
-    #[test]
-    fn expand_is_available_when_one_selected_object_has_something_to_expand() {
-        let mut app = app();
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let path = plain_path(&mut app);
-        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "the plain path alone");
-        app.run("text.create", json!({"x": 20, "y": 150, "text": "Type"})).unwrap();
-        let text = selected(&app);
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "type");
-        app.run("select.set", json!({"ids": [path, text]})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the plain path and type");
-        app.run("select.set", json!({"ids": [path]})).unwrap();
-        app.run("symbol.new", json!({"name": "Plain"})).unwrap();
-        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a symbol instance of the plain path");
     }
 
     /// A gradient mesh keeps Expand… available, its Object option is enabled, and OK turns the mesh into a group of

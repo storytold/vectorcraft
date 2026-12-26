@@ -382,7 +382,7 @@ impl Exporter<'_> {
     /// Counts `c` among the RGB colors of a CMYK document when it is one that the file converts.
     fn count_rgb(&mut self, c: &Color) {
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        if let (true, true, Color::Rgb { r, g, b }) = (cmyk_doc, self.convert, c) {
+        if let (true, true, None, Color::Rgb { r, g, b }) = (cmyk_doc, self.convert, self.image_left_out, c) {
             self.rgb_in_cmyk.colours.insert([r.to_bits(), g.to_bits(), b.to_bits()]);
         }
     }

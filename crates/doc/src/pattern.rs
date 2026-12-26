@@ -1161,6 +1161,12 @@ pub fn pattern_paint(name: &str) -> Paint {
     Paint::Pattern { pattern: name.to_string(), xf: Affine::IDENTITY }
 }
 
+/// Add pattern `def` and its swatch.
+pub fn add_pattern(d: &mut Document, def: PatternDef) {
+    d.swatches.push(vectorcraft_color::Swatch { name: def.name.clone(), paint: pattern_paint(&def.name), global: false, spot: false });
+    d.patterns.push(def);
+}
+
 /// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
 /// Type counts with the fills and strokes of its characters and of its type path.
 pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
@@ -2939,7 +2945,8 @@ impl RepeatSpec {
 
     /// How far the paint of the sources reaches past the copies in the frame `to_frame`.
     fn paint_outset(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine) -> f64 {
-        crate::live::max_outset_turned(self.repeated(), Some(symbols), self.turns_copies() || !keeps_axes(to_frame))
+        let turned = self.turns_copies() || !keeps_axes(to_frame);
+        crate::live::max_outset_reshaped(self.repeated(), Some(symbols), turned, crate::brush_room::Reshaping::by_repeat(self))
     }
 
     /// The farthest paint that reaches `reach` past each source ([`Self::repeated`]) can reach past

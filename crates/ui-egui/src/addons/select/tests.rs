@@ -6,10 +6,7 @@ use vectorcraft_engine::Session;
 use super::{ArtboardsDialog, COMMAND, KIND, choose_shown, merge_chosen, shown};
 use crate::{VectorcraftApp, menus};
 
-/// An app with the window the dialogs open in.
-pub(super) fn new_app() -> VectorcraftApp {
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()))
-}
+include!("../../tests/support/addons/select/tests.rs");
 
 /// The window context of `app`.
 pub(super) fn ctx(app: &VectorcraftApp) -> egui::Context {
@@ -74,17 +71,6 @@ fn canceling_a_keyboard_relation_choice_restores_the_original_selection_rule() {
     assert_eq!(panel.app().session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(inside)]);
 }
 
-/// A 100 × 100 document with a Banner artboard at x 150, an object in each artboard, and nothing selected.
-fn banner() -> (VectorcraftApp, u64) {
-    let mut app = new_app();
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    app.run("artboard.new", json!({"x": 150, "y": 0, "width": 200, "height": 50, "name": "Banner"})).unwrap();
-    let inside = app.run("shape.rectangle", json!({"x": 160, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    (app, inside)
-}
-
 #[test]
 fn the_search_filters_artboards_by_name_ignoring_case_and_accents() {
     let folder = Folder::new("en");
@@ -120,17 +106,6 @@ fn select_by_artboards_opens_on_the_active_artboard_and_selects_on_ok() {
     assert!(confirm(&mut app, id));
     assert!(host(&app, |h| !h.is_open::<ArtboardsDialog>()));
     assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(inside)]);
-}
-
-#[test]
-fn select_by_artboards_draws_its_artboards_and_buttons() {
-    let (app, _) = banner();
-    let mut p = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-    menus::invoke(&mut p.app(), COMMAND, Value::Null);
-    p.frame();
-    for name in ["Banner", "Select All", "OK", "Cancel"] {
-        assert!(p.shows(name), "{name} is drawn");
-    }
 }
 
 #[test]

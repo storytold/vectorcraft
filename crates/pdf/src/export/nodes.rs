@@ -820,8 +820,13 @@ impl Exporter<'_> {
         };
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
-            // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
+            // Only images with the same corners share a pixel grid. A separated PSD needs
+            // the mask around its entire group of process and spot images.
+            (NodeKind::Image(im), Some(m))
+                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
+            {
+                Some(self.image_with_mask(n, im, m))
+            }
             _ => None,
         };
         if let Some(m) = mask
@@ -947,7 +952,9 @@ impl Exporter<'_> {
                     .and_then(|i| i.image)
                     .map(|(image, _)| image)
                     .or_else(|| self.piece_image.as_ref().filter(|p| p.key == im.key).map(|p| p.image.clone()));
-                self.image(s, &im, alpha, n.extras())
+                if alpha.is_some() || !self.psd_plates(s, &im, n.extras()) {
+                    self.image(s, &im, alpha, n.extras());
+                }
             }
         }
     }
@@ -1829,7 +1836,10 @@ impl Exporter<'_> {
             self.stroke_area(s, bp, r, st, bounds, overprint, page, None);
             return;
         }
-        let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
+        // The PDF writer leaves out a path without a width and a height.
+        let b = bp.control_box();
+        let all_dots = b.x0 as f32 == b.x1 as f32 && b.y0 as f32 == b.y1 as f32;
+        let w = stroke::for_writer_placed(bp, r, st, self.tile_placement).with_dots(bp, st, all_dots);
         // Each slice of a gradient along or across the stroke gets a paint of its own piece below.
         let sliced = st.path_gradient().filter(|_| matches!(&w.shape, WrittenShape::Fill(_)));
         let paint = if sliced.is_some() { None } else { self.paint(s, &st.paint, st.paint_bounds(bounds)) };

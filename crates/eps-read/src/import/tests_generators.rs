@@ -1577,6 +1577,260 @@ fn shadings_not_extended_paint_only_between_their_ends() {
     }
 }
 
+/// Sets the color to a shading pattern of `kind` from red to blue, placed by `matrix`.
+fn shading_pattern(kind: u8, entries: &str, matrix: &str) -> String {
+    format!(
+        "<< /PatternType 2 /Shading << /ShadingType {kind} /ColorSpace /DeviceRGB {entries} \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> {matrix} makepattern setpattern"
+    )
+}
+
+/// The clipping paths `r` holds, and its other art that isn't a group.
+fn clips_and_art(r: &Imported) -> (Vec<Rect>, Vec<Node>) {
+    let (clips, art): (Vec<_>, Vec<_>) = all(&r.document)
+        .iter()
+        .filter(|n| !matches!(n.kind, NodeKind::Group { .. }))
+        .map(|n| (**n).clone())
+        .partition(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. }));
+    (clips.iter().map(bounds).collect(), art)
+}
+
+/// A shading pattern that isn't extended paints a fill, a stroke and type only between its ends
+/// too (#14500): the art keeps its shape and its gradient, in a clip at those ends.
+#[test]
+fn shading_patterns_not_extended_paint_only_between_their_ends() {
+    let square = "10 10 80 80 rectfill";
+    let stroked = "4 setlinewidth 10 10 80 80 rectstroke";
+    let stroke_from_30_to_60 = "30 setlinewidth 10 50 moveto 90 50 lineto stroke";
+    let typed = "/Helvetica findfont 60 scalefont setfont 5 30 moveto (HHH) show";
+    let charpath = "/Helvetica findfont 60 scalefont setfont 5 30 moveto (HHH) false charpath fill";
+    for art in [square, stroked, stroke_from_30_to_60, typed, charpath] {
+        let (whole, plain) = clips_and_art(&read(&format!("{} {art}", shading_pattern(2, "/Coords [30 0 60 0] /Extend [true true]", "matrix"))));
+        assert_eq!((whole.len(), plain.len()), (0, 1), "{art}: extended, it paints everything");
+        // Which of its ends cut the art: both by default, or the one it doesn't extend past.
+        for (extend, from, to) in
+            [("", true, true), ("/Extend [false false]", true, true), ("/Extend [true false]", false, true), ("/Extend [false true]", true, false)]
+        {
+            let r = read(&format!("{} {art}", shading_pattern(2, &format!("/Coords [30 0 60 0] {extend}"), "matrix")));
+            let (clips, drawn) = clips_and_art(&r);
+            let ([clip], [n]) = (clips.as_slice(), drawn.as_slice()) else {
+                panic!("{art} {extend}: one object in one clip: {:#?}", objects(&r.document))
+            };
+            assert_eq!((&n.kind, &n.appearance), (&plain[0].kind, &plain[0].appearance), "{art} {extend}: the object is the same");
+            let reach = n.visual_bounds().unwrap();
+            assert!(if from { (clip.x0 - 30.0).abs() < 1e-6 } else { clip.x0 < reach.x0 }, "{art} {extend}: {clip:?}");
+            assert!(if to { (clip.x1 - 60.0).abs() < 1e-6 } else { clip.x1 > reach.x1 }, "{art} {extend}: {clip:?}");
+            assert!(clip.y0 < reach.y0 && clip.y1 > reach.y1, "{art} {extend}: only the ends cut it: {clip:?}");
+        }
+    }
+    // Along the pattern's own axis: here down the page, at an end that a slanted space tilts.
+    let r = read(&format!("{} {square}", shading_pattern(2, "/Coords [0 0 1 0]", "[0 30 50 10 0 40]")));
+    let clip = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })).expect("a clip");
+    let NodeKind::Path { path, .. } = &clip.kind else { panic!("{clip:?}") };
+    let corners: Vec<Point> = path.subpaths.iter().flat_map(|s| s.anchors.iter().map(|a| a.p)).collect();
+    assert_eq!(corners.len(), 4);
+    // In the document (y down) its ends are the lines y = 60 - x / 5 and y = 30 - x / 5.
+    assert!(corners.iter().all(|p| [60.0, 30.0].iter().any(|y| (p.y - (y - p.x / 5.0)).abs() < 1e-6)), "{corners:?}");
+    // A line that a stretched space makes wider one way than the other is an outline, cut the same.
+    let r = read(&format!(
+        "{} 1 4 scale 8 setlinewidth 10 5 moveto 50 20 lineto 90 5 lineto stroke",
+        shading_pattern(2, "/Coords [30 0 60 0]", "matrix")
+    ));
+    let (clips, art) = clips_and_art(&r);
+    let ([clip], [outline]) = (clips.as_slice(), art.as_slice()) else { panic!("{:#?}", objects(&r.document)) };
+    assert!((clip.x0 - 30.0).abs() < 1e-6 && (clip.x1 - 60.0).abs() < 1e-6, "{clip:?}");
+    assert!(matches!(fill(outline), Some(Paint::Gradient(_))), "{outline:?}");
+    // An entry of `Coords` that isn't a number is no part of its ends, as it is none of the gradient.
+    let r = read(&format!("{} {square}", shading_pattern(2, "/Coords [30 0 /a /b /c /d 60 0]", "matrix")));
+    let (clips, _) = clips_and_art(&r);
+    let [clip] = clips.as_slice() else { panic!("{clips:?}") };
+    assert!((clip.x0 - 30.0).abs() < 1e-6 && (clip.x1 - 60.0).abs() < 1e-6, "{clip:?}");
+    // From a point to a circle it paints the circle.
+    let r = read(&format!("{} {square}", shading_pattern(3, "/Coords [50 50 0 50 50 30]", "matrix")));
+    let (clips, _) = clips_and_art(&r);
+    assert_eq!(clips.len(), 1);
+    assert!((clips[0].width() - 60.0).abs() < 0.5 && (clips[0].height() - 60.0).abs() < 0.5, "{clips:?}");
+}
+
+/// Art outside the ends of a shading pattern isn't drawn, art inside them needs no clip of its
+/// own, and a stroke of another color on the art stays whole.
+#[test]
+fn the_ends_of_a_shading_pattern_cut_nothing_else() {
+    let pattern = shading_pattern(2, "/Coords [30 0 60 0]", "matrix");
+    for art in
+        ["70 10 20 80 rectfill", "2 setlinewidth 80 10 moveto 80 90 lineto stroke", "/Helvetica findfont 12 scalefont setfont 80 30 moveto (H) show"]
+    {
+        assert_eq!(objects(&read(&format!("{pattern} {art} 0 setgray 0 0 5 5 rectfill")).document).len(), 1, "{art}");
+    }
+    for art in ["40 10 10 80 rectfill", "30 10 30 80 rectfill"] {
+        let (clips, art) = clips_and_art(&read(&format!("{pattern} {art}")));
+        assert_eq!((clips.len(), art.len()), (0, 1), "it lies between the ends");
+    }
+    // Ends around the whole page still cut art that reaches past it.
+    let (clips, _) = clips_and_art(&read(&format!("{} 90 10 30 80 rectfill", shading_pattern(2, "/Coords [0 0 110 0]", "matrix"))));
+    let [clip] = clips.as_slice() else { panic!("{clips:?}") };
+    assert!((clip.x1 - 110.0).abs() < 1e-6, "{clip:?}");
+    let r = read(&format!("{pattern} 10 10 moveto 90 10 lineto 90 90 lineto closepath gsave fill grestore 0 setgray 6 setlinewidth stroke"));
+    let o = objects(&r.document);
+    let [filled, stroked] = o.as_slice() else { panic!("{o:#?}") };
+    assert!(matches!(filled.kind, NodeKind::Group { clip: true, .. }), "{filled:?}");
+    assert!(stroke(stroked).is_some(), "the stroke is not in the clip: {stroked:?}");
+}
+
+/// A gradient that lies off the page and the art paints none of it.
+#[test]
+fn art_in_a_gradient_off_the_page_is_not_drawn() {
+    for entries in ["/Coords [300 0 400 0]", "/Coords [-400 0 -300 0]"] {
+        let pattern = shading_pattern(2, entries, "matrix");
+        for art in
+            ["10 10 80 80 rectfill", "4 setlinewidth 10 10 80 80 rectstroke", "/Helvetica findfont 12 scalefont setfont 10 30 moveto (Hi) show"]
+        {
+            let r = read(&format!("{pattern} {art} 0 setgray 0 0 5 5 rectfill"));
+            assert_eq!(objects(&r.document).len(), 1, "{entries} {art}: the square alone");
+        }
+    }
+}
+
+/// A program can change a shading it has painted with and set the pattern again: the art painted
+/// next is cut at the new ends.
+#[test]
+fn a_changed_shading_cuts_at_its_new_ends() {
+    let r = read(
+        "/s << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 30 0] /Extend [false false] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> def \
+         /p { << /PatternType 2 /Shading s >> matrix makepattern setpattern } def \
+         p 5 10 90 10 rectfill s /Coords [60 0 80 0] put p 5 30 90 10 rectfill s /Extend get 1 true put p 5 50 90 10 rectfill",
+    );
+    let (clips, art) = clips_and_art(&r);
+    assert_eq!((clips.len(), art.len()), (3, 3), "{:#?}", objects(&r.document));
+    for (clip, (from, to)) in clips.iter().zip([(10.0, Some(30.0)), (60.0, Some(80.0)), (60.0, None)]) {
+        assert!((clip.x0 - from).abs() < 1e-6, "{clip:?} from {from}");
+        assert!(to.map_or(clip.x1 > 95.0, |to| (clip.x1 - to).abs() < 1e-6), "{clip:?} to {to:?}");
+    }
+    // The gradient `grestore` brings back has the ends it was set with.
+    for change in ["s /Coords [60 0 80 0] put", "s /Coords get dup 0 60 put 2 80 put"] {
+        let r = read(&format!(
+            "/s << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 30 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> def \
+             /p {{ << /PatternType 2 /Shading s >> matrix makepattern setpattern }} def \
+             p gsave {change} p 5 10 90 10 rectfill grestore 5 30 90 10 rectfill"
+        ));
+        let (clips, _) = clips_and_art(&r);
+        let [new, old] = clips.as_slice() else { panic!("{change}: {clips:?}") };
+        assert!((new.x0 - 60.0).abs() < 1e-6 && (new.x1 - 80.0).abs() < 1e-6, "{change}: {new:?}");
+        assert!((old.x0 - 10.0).abs() < 1e-6 && (old.x1 - 30.0).abs() < 1e-6, "{change}: {old:?}");
+    }
+}
+
+/// Art painted with a shading pattern in a row shares the clip at its ends: a fill and a stroke of
+/// one path stay one object, and the glyphs of a Type 3 font one group.
+#[test]
+fn art_in_one_shading_pattern_shares_the_clip_at_its_ends() {
+    let pattern = shading_pattern(2, "/Coords [30 0 60 0]", "matrix");
+    let r = read(&format!("{pattern} 10 10 moveto 90 10 lineto 90 90 lineto closepath gsave fill grestore 6 setlinewidth stroke"));
+    let (clips, art) = clips_and_art(&r);
+    assert_eq!((clips.len(), art.len()), (1, 1), "{:#?}", objects(&r.document));
+    assert!(fill(&art[0]).is_some() && stroke(&art[0]).is_some());
+    let font = "/T3 << /FontType 3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 1000 1000] /Encoding 256 array \
+                /BuildGlyph { pop pop 1000 0 0 0 1000 1000 setcachedevice 0 0 900 900 rectfill } >> \
+                dup /Encoding get 0 1 255 { 1 index exch /a put } for pop definefont pop /T3 findfont 20 scalefont setfont";
+    // The first glyph and the last reach past the ends; the one between them doesn't.
+    let r = read(&format!("{font} {pattern} 15 30 moveto (abc) show"));
+    let o = objects(&r.document);
+    let [clipped] = o.as_slice() else { panic!("{o:#?}") };
+    let [_, glyphs] = clipped.children().expect("a clipping group").as_slice() else { panic!("{clipped:#?}") };
+    assert_eq!((glyphs.name.as_deref(), glyphs.children().map(Vec::len)), (Some("abc"), Some(3)));
+    // Each glyph draws a black bar too, which the ends of the gradient don't cut.
+    let barred =
+        font.replace("setcachedevice 0 0 900 900 rectfill", "pop pop pop pop setcharwidth 0 0 900 900 rectfill 0 setgray 0 0 900 100 rectfill");
+    let (_, art) = clips_and_art(&read(&format!("{barred} {pattern} 15 30 moveto (abc) show")));
+    assert_eq!(art.len(), 6);
+    let o = objects(&read(&format!("{barred} {pattern} 15 30 moveto (abc) show")).document);
+    assert_eq!(o.iter().filter(|n| fill(n).is_some_and(|p| matches!(p, Paint::Solid { .. }))).count(), 3, "the bars are in no clip: {o:#?}");
+    // The same when the other color is on type.
+    let lettered = font.replace(
+        "setcachedevice 0 0 900 900 rectfill",
+        "pop pop pop pop setcharwidth 0 0 900 900 rectfill 0 setgray /Helvetica findfont 900 scalefont setfont 0 0 moveto (H) show",
+    );
+    let o = objects(&read(&format!("{lettered} {pattern} 15 30 moveto (abc) show")).document);
+    assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), 3, "the letters are in no clip: {o:#?}");
+    // And when it is another gradient of the same colors, or an image mask.
+    let elsewhere = shading_pattern(2, "/Coords [0 0 200 0] /Extend [true true]", "matrix");
+    let o = objects(&read(&format!("{} {pattern} 15 30 moveto (abc) show", lettered.replace("0 setgray", &elsewhere))).document);
+    assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).count(), 3, "the letters are in no clip: {o:#?}");
+    let masked = barred.replace("0 0 900 100 rectfill", "900 100 scale 8 1 true [8 0 0 1 0 0] <aa> imagemask");
+    let o = objects(&read(&format!("{masked} {pattern} 15 30 moveto (abc) show")).document);
+    assert_eq!(o.iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count(), 3, "the masks are in no clip: {o:#?}");
+}
+
+/// Type keeps the color it was shown in when `kshow`'s procedure sets another: it is cut at the
+/// ends of its own gradient alone.
+#[test]
+fn a_color_set_by_kshow_cuts_no_type_shown_before_it() {
+    let set = "/Helvetica findfont 40 scalefont setfont 10 30 moveto";
+    let (off, across) = (shading_pattern(2, "/Coords [300 0 400 0]", "matrix"), shading_pattern(2, "/Coords [30 0 60 0]", "matrix"));
+    let (clips, art) = clips_and_art(&read(&format!("0 setgray {set} {{ pop pop {off} }} (HH) kshow")));
+    assert_eq!((clips.len(), art.len()), (0, 1), "black type");
+    let (clips, art) = clips_and_art(&read(&format!("{across} {set} {{ pop pop 0 setgray }} (HH) kshow")));
+    assert_eq!((clips.len(), art.len()), (1, 1), "type in a gradient that stops");
+}
+
+/// The background of a shading pattern shows past the ends it doesn't extend at (PLRM 3rd ed.
+/// §4.9.3), as part of the gradient. An extended one leaves none of it to see.
+#[test]
+fn the_background_of_a_shading_pattern_shows_past_its_ends() {
+    let (red, blue, green) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    let color = |g: &GradientPaint, x: f64| {
+        let t = g.geom.expect("placed").param_at(g.gradient.kind, Point::new(x, 50.0));
+        g.gradient.sample(t.clamp(0.0, 1.0) as f32).0.to_rgb()
+    };
+    for (kind, entries, at) in [
+        (2, "/Coords [30 0 60 0]", [(5.0, green), (29.0, green), (61.0, green), (95.0, green)]),
+        (2, "/Coords [30 0 60 0] /Extend [true false]", [(5.0, red), (29.0, red), (61.0, green), (95.0, green)]),
+        (2, "/Coords [30 0 60 0] /Extend [false true]", [(5.0, green), (29.0, green), (61.0, blue), (95.0, blue)]),
+        (2, "/Coords [30 0 60 0] /Extend [true true]", [(5.0, red), (29.0, red), (61.0, blue), (95.0, blue)]),
+        (3, "/Coords [50 50 0 50 50 30]", [(5.0, green), (19.0, green), (81.0, green), (95.0, green)]),
+    ] {
+        let r = read(&format!("{} 0 0 100 100 rectfill", shading_pattern(kind, &format!("{entries} /Background [0 1 0]"), "matrix")));
+        let (clips, art) = clips_and_art(&r);
+        assert_eq!((clips.len(), art.len()), (0, 1), "{entries}: nothing is cut");
+        let Some(Paint::Gradient(g)) = fill(&art[0]) else { panic!("{art:?}") };
+        for (x, want) in at {
+            assert_eq!(color(g, x), want, "{entries} at {x}");
+        }
+        // Between its ends it is as it is without a background.
+        let r = read(&format!("{} 0 0 100 100 rectfill", shading_pattern(kind, &format!("{entries} /Extend [true true]"), "matrix")));
+        let Some(Paint::Gradient(plain)) = all(&r.document).iter().find_map(|n| fill(n).cloned()) else { panic!("no gradient") };
+        for x in [31.0, 45.0, 52.0, 59.0] {
+            let (got, want) = (color(g, x), color(&plain, x));
+            for (a, b) in got.iter().zip(want) {
+                assert!((a - b).abs() < 0.01, "{entries} at {x}: {got:?} for {want:?}");
+            }
+        }
+    }
+}
+
+/// A background that isn't a color of the shading's space is left out, and the file still opens.
+#[test]
+fn a_shading_pattern_with_a_wrong_background_opens_without_it() {
+    for background in ["[1]", "[1 /x 0 0]"] {
+        let r = read(&format!("{} 10 10 80 80 rectfill", shading_pattern(2, &format!("/Coords [30 0 60 0] /Background {background}"), "matrix")));
+        let (clips, art) = clips_and_art(&r);
+        assert_eq!((clips.len(), art.len()), (1, 1), "{background}");
+    }
+    // One whose tint transform takes the program's own operands and fails leaves them, and the next
+    // error is told as its own.
+    let r = read(
+        "10 10 80 80 << /PatternType 2 /Shading << /ShadingType 2 /Coords [30 0 60 0] /Background [1 1] \
+         /ColorSpace [/DeviceN [/A /B] /DeviceRGB { dup 0.9 gt { pop pop pop pop (x) 1 add } { 0 } ifelse }] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0] /C1 [0.5 0.5] /N 1 >> >> >> matrix makepattern setpattern rectfill 1 0 div",
+    );
+    let (clips, art) = clips_and_art(&r);
+    assert_eq!((clips.len(), art.len()), (1, 1));
+    assert!(near(bounds(&art[0]), Rect::new(10.0, 10.0, 90.0, 90.0)), "{:?}", art[0]);
+    assert!(r.warnings.iter().any(|w| w.contains("undefinedresult in `div`")), "{:?}", r.warnings);
+}
+
 /// A sampled function of one input in an axial shading: interpolated linearly, its gradient has a
 /// stop at every sample (exact, not sampled evenly); with `Order 3` it is a cubic through the
 /// samples (PLRM 3rd ed. §3.10.1, Table 3.36), kept in its range.
