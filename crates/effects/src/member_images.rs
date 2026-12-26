@@ -23,8 +23,8 @@ use crate::GeomContext;
 use crate::distort::TransformOptions;
 use crate::geometry::Budget;
 use crate::reshape::{
-    applied_own_effects, has_own_effects_art, has_transform_art, image_alone, leaf_geometry, only_path, places_no_image, places_own_image,
-    reshape_path_alone,
+    applied_own_effects, has_own_effects_art, has_transform_art, image_alone, keep_outlined_stroke, leaf_geometry, only_path, places_no_image,
+    places_own_image, reshape_path_alone,
 };
 
 /// The hidden effect that names the [`Place`] of a path, by its index, while a group's effects run. No
@@ -54,6 +54,8 @@ struct Look {
 #[derive(Default)]
 struct Placement {
     list: Vec<Place>,
+    /// How many placed paths each object has. A path that moves is named again and counts once.
+    counts: HashMap<NodeId, usize>,
     refused: bool,
 }
 
@@ -78,7 +80,7 @@ impl Drop for Places {
 }
 
 fn keeps_places() -> bool {
-    PLACES.with_borrow(Option::is_some)
+    PLACES.with_borrow(|places| places.as_ref().is_some_and(|places| !places.refused))
 }
 
 /// Require the container to be evaluated without places.
@@ -90,10 +92,13 @@ fn refuse_placement() {
     });
 }
 
-/// Keep `place` and give the effect that names it. `None` when no [`drawn_container`] is running.
+/// Keep `place` and give the effect that names it while the container accepts places.
 fn named(place: Place) -> Option<Effect> {
     let index = PLACES.with_borrow_mut(|places| {
         let places = places.as_mut()?;
+        if places.refused {
+            return None;
+        }
         places.list.push(place);
         Some(places.list.len() - 1)
     })?;
@@ -127,7 +132,7 @@ pub(crate) fn without_places<T>(f: impl FnOnce() -> T) -> T {
 /// missing, or any object ends up with more than [`MAX_IMAGES`] placed paths.
 pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let _places = Places::enter(Some(Placement::default()));
-    let attempt = undoing_failed_work(|| {
+    let evaluate = || {
         let art = crate::evaluate_container(doc, n);
         if PLACES.with_borrow(|places| places.as_ref().is_some_and(|places| places.refused)) {
             return Err(());
@@ -142,8 +147,14 @@ pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
             return Err(());
         }
         Ok(Some(art))
-    });
-    attempt.unwrap_or_else(|()| without_places(|| crate::evaluate_container(doc, n)))
+    };
+    // Copies that a refused placement leaves out do not make the art incomplete.
+    let (attempt, incomplete) = crate::trial_effects(|| undoing_failed_work(evaluate));
+    let Ok(art) = attempt else { return without_places(|| crate::evaluate_container(doc, n)) };
+    if incomplete {
+        crate::note_incomplete_effect();
+    }
+    art
 }
 
 /// Count the paths that name a place by their object's ID, stopping when an object exceeds the limit.
@@ -156,6 +167,37 @@ fn exceeds_image_limit(n: &Node, counts: &mut HashMap<NodeId, usize>) -> bool {
         }
     }
     n.children().into_iter().flatten().any(|c| exceeds_image_limit(c, counts))
+}
+
+/// Count the places that a copy adds, without counting another map for a path that only moves.
+pub(crate) fn copy_counts(n: &Node) -> HashMap<NodeId, usize> {
+    let mut counts = HashMap::new();
+    if keeps_places() {
+        exceeds_image_limit(n, &mut counts);
+    }
+    counts
+}
+
+/// Can the current evaluation keep these additional places?
+pub(crate) fn places_fit(counts: impl IntoIterator<Item = (NodeId, usize)>) -> bool {
+    PLACES.with_borrow_mut(|places| {
+        let Some(places) = places else { return true };
+        if !places.refused {
+            places.refused = counts.into_iter().any(|(id, count)| places.counts.get(&id).copied().unwrap_or(0) + count > MAX_IMAGES);
+        }
+        !places.refused
+    })
+}
+
+/// Count the places of art that the evaluation accepts.
+pub(crate) fn count_places(counts: impl IntoIterator<Item = (NodeId, usize)>) {
+    PLACES.with_borrow_mut(|places| {
+        if let Some(places) = places {
+            for (id, count) in counts {
+                *places.counts.entry(id).or_default() += count;
+            }
+        }
+    });
 }
 
 /// Does `n` or anything under it name a place?
@@ -242,8 +284,10 @@ pub(crate) fn follow(n: &mut Node, map: Affine) {
             refuse_placement();
             return;
         };
-        leaf.appearance.effects.retain(|e| e.id != PLACED);
-        leaf.appearance.effects.extend(named(Place { map: map * place.map, ..place }));
+        if let Some(effect) = named(Place { map: map * place.map, ..place }) {
+            leaf.appearance.effects.retain(|e| e.id != PLACED);
+            leaf.appearance.effects.push(effect);
+        }
     });
 }
 
@@ -256,6 +300,13 @@ fn put_in_place(leaf: &mut Node) -> bool {
     leaf.transform(place.map.inverse(), true);
     let items = &mut leaf.appearance.items;
     let made = &place.look.items;
+    // Drop the stroke that supplies settings to the group's Outline Stroke effect.
+    if items.len() == made.len() + 1
+        && made.iter().all(AppearanceItem::is_fill)
+        && matches!(items.last(), Some(AppearanceItem::Stroke(s)) if !s.visible && s.effects.is_empty())
+    {
+        let _ = items.pop();
+    }
     if items.len() == made.len() && items.iter().zip(made).all(|(now, was)| now.is_fill() == was.is_fill()) {
         for (now, was) in items.iter_mut().zip(made) {
             // Gradients follow the geometry effects of the group; the rest is as the image is made with.
@@ -279,7 +330,10 @@ pub(crate) fn placed_images_art(doc: Option<&Document>, n: &Node) -> Option<Node
     if !leaf || !keeps_places() || n.projection().is_some() {
         return None;
     }
-    images_in(doc, n, &mut { MAX_IMAGES })
+    let mut left = MAX_IMAGES;
+    let art = images_in(doc, n, &mut left)?;
+    count_places([(n.id, MAX_IMAGES - left)]);
+    Some(art)
 }
 
 /// See [`placed_images_art`]. Each image is taken from `left`.
@@ -287,6 +341,9 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node>
     let mut group = crate::placed_image_group(n).or_else(|| places_own_image(n).then(|| image_alone(n)))?;
     let mut made = vec![];
     for c in group.children()? {
+        if !keeps_places() {
+            return None;
+        }
         if let Some(at) = crate::rasterize_stage(c) {
             made.extend(images_of(doc, c, &at, left)?);
         } else if crate::placed_image_group(c).is_some() {
@@ -298,6 +355,7 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node>
         }
     }
     *group.children_mut()? = made;
+    keep_outlined_stroke(&n.appearance, &mut group);
     Some(group)
 }
 
@@ -320,6 +378,9 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
         return None;
     }
     *left = left.checked_sub(maps.len())?;
+    if !places_fit([(n.id, MAX_IMAGES - *left)]) {
+        return None;
+    }
 
     let art = applied_own_effects(doc, &stage)?;
     let effects = art.appearance.effects.clone();
@@ -329,6 +390,9 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
     let budget = Budget::EFFECTS.shared_by(maps.len());
     let one = maps.len() == 1;
     let place = |map: Affine| {
+        if !keeps_places() {
+            return None;
+        }
         // The strokes of the image scale with it.
         let transforms = crate::distort::pinned_transforms(map, true)?;
         let mut placed = reshape_path_alone(leaf.clone(), &transforms, budget, doc)?;
@@ -640,6 +704,74 @@ mod tests {
             let turned = made.into_iter().filter(|p| ids(p).contains(&"distort.transform")).count();
             assert_eq!(turned, images, "{copies} group copies");
         }
+    }
+
+    #[test]
+    fn a_groups_closed_fill_keeps_its_members_images_placed_at_the_image_limit() {
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 10, "copies": 7}))];
+        let mut g = group(json!({"moveH": 5, "copies": 7}), list, fill(), vec![]);
+        let mut closed = fill();
+        closed.effects_mut().push(fx(vectorcraft_doc::open_fills::CLOSED_PARTS, json!({})));
+        g.appearance.items.push(closed);
+        g.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+
+        let art = drawn_container(None, &g).unwrap();
+        let placed = carrying(&art, crate::RASTERIZE).into_iter().filter(|p| ids(p).contains(&"distort.transform")).count();
+        assert_eq!(placed, MAX_IMAGES);
+    }
+
+    #[test]
+    fn a_group_copy_out_of_reach_keeps_its_members_images_placed_at_the_image_limit() {
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 7}))];
+        let step = crate::distort::MAX_MOVE;
+        let mut g = group(json!({"moveH": step, "copies": 8}), list, fill(), vec![]);
+        // Seven steps stay within reach, and the eighth takes the member past it.
+        let x = crate::distort::MAX_REACH - 7.5 * step;
+        Arc::make_mut(&mut g.children_mut().unwrap()[0]).transform(Affine::translate((x, 0.0)), false);
+
+        let art = drawn_container(None, &g).unwrap();
+        let placed = carrying(&art, crate::RASTERIZE).into_iter().filter(|p| ids(p).contains(&"distort.transform")).count();
+        assert_eq!(placed, MAX_IMAGES);
+    }
+
+    #[test]
+    fn a_groups_outline_stroke_uses_the_stroke_beside_a_placed_fill() {
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 20}))];
+        let mut g = group(json!({"moveH": 0}), vec![], fill(), list);
+        g.appearance.effects = vec![fx("path.outlineStroke", json!({}))];
+        Arc::make_mut(&mut g.children_mut().unwrap()[0]).appearance.items.push(stroke());
+
+        let art = drawn_container(None, &g).unwrap();
+        let made = carrying(&art, crate::RASTERIZE);
+        let [image] = made.as_slice() else { panic!("{} images", made.len()) };
+        assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
+        assert!(matches!(image.appearance.items.as_slice(), [AppearanceItem::Fill(_)]));
+        let bounds = placement_map(image).transform_rect_bbox(image.geometric_bounds().unwrap());
+        assert!((bounds.x0 - 29.0).abs() < 0.01 && (bounds.x1 - 51.0).abs() < 0.01, "{bounds:?}");
+    }
+
+    #[test]
+    fn a_group_stops_copying_placed_images_at_the_image_limit() {
+        use crate::distort::COPIES_MADE;
+        use std::cell::Cell;
+
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 10, "copies": 7}))];
+        let mut g = group(json!({"moveH": 5, "copies": 7}), list, fill(), vec![]);
+        COPIES_MADE.set(0);
+        let full = drawn_container(None, &g).unwrap();
+        let at_limit = COPIES_MADE.with(Cell::get);
+        assert_eq!(paths(&full).len(), MAX_IMAGES);
+
+        g.appearance.effects[0].params["copies"] = json!(20);
+        COPIES_MADE.set(0);
+        let plain = crate::evaluate_container(None, &g).unwrap();
+        let fallback = COPIES_MADE.with(Cell::get);
+        COPIES_MADE.set(0);
+        let art = drawn_container(None, &g).unwrap();
+        assert_eq!(COPIES_MADE.with(Cell::get), at_limit + 1 + fallback);
+        let path = leaf_geometry(reshaped_member(&art)).unwrap().0;
+        let expected = leaf_geometry(reshaped_member(&plain)).unwrap().0;
+        assert_eq!(path, expected);
     }
 
     /// Each copy that the Transform effect makes is an image, the original on top. Past

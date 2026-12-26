@@ -7382,6 +7382,7 @@ fn copy_art_counting(
     without_guides(&mut drawn);
     let made_nodes = drawn.count_with_masks();
     let one = made_nodes.saturating_sub(around);
+    let places = crate::member_images::copy_counts(&drawn);
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
@@ -7396,15 +7397,17 @@ fn copy_art_counting(
         crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
-        crate::member_images::follow(&mut copy, xf);
         let cost = copy_cost(&copy);
         copied = copied.saturating_add(cost.anchors);
         if !budget.fits(made.plus(cost))
             || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
             || !vectorcraft_doc::live::copies_fit(copied)
+            || !crate::member_images::places_fit(places.iter().map(|(&id, &count)| (id, count)))
         {
             break;
         }
+        crate::member_images::follow(&mut copy, xf);
+        crate::member_images::count_places(places.iter().map(|(&id, &count)| (id, count)));
         placements.push(Arc::new(copy));
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
@@ -7521,6 +7524,7 @@ fn copy_leaf(
     }
     room.set(room.get() + room_for(freed) - 1);
     made = made.plus(effects_cost(&drawn, &shape));
+    let places = crate::member_images::copy_counts(&drawn);
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
     let mut copied = 0usize;
     let mut xf = Affine::IDENTITY;
@@ -7538,7 +7542,6 @@ fn copy_leaf(
         crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
-        crate::member_images::follow(&mut copy, xf);
         keep_listed(&mut copy, kept);
         // Each copy's own geometry effects make a different amount, as the copy and its effects scale.
         let mut cost = Budget::of(&moved).plus(effects_cost(&copy, &moved));
@@ -7548,9 +7551,12 @@ fn copy_leaf(
         if !budget.fits(made.plus(cost))
             || !copy.geometric_bounds().is_some_and(crate::distort::within_reach)
             || !vectorcraft_doc::live::copies_fit(copied)
+            || !crate::member_images::places_fit(places.iter().map(|(&id, &count)| (id, count)))
         {
             break;
         }
+        crate::member_images::follow(&mut copy, xf);
+        crate::member_images::count_places(places.iter().map(|(&id, &count)| (id, count)));
         placements.push(Arc::new(copy));
         made = made.plus(cost);
         room.set(room.get() - room_for(one));
