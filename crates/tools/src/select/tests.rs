@@ -5770,6 +5770,82 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
     }
 }
 
+/// The margin of a Rasterize image that a Transform effect turns is where the image is drawn, for an
+/// object alone and in a group whose Transform effect moves it by 10 pt: the corners of the turned square
+/// of an image on white. An image without a background paints only the art, its wide stroke included,
+/// which is no margin.
+#[test]
+fn selection_edge_raster_margin_follows_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for (background, grouped) in [("white", false), ("white", true), ("transparent", false), ("transparent", true)] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": background});
+        n.appearance.effects = vec![effect("rasterize", raster), effect("distort.transform", json!({"rotate": 45}))];
+        if background == "transparent" {
+            n.appearance.stroke_mut().unwrap().width = 20.0;
+        }
+        if grouped {
+            id = d.alloc_id();
+            n = Node::group(id, vec![std::sync::Arc::new(n)]);
+            n.appearance.effects.push(effect("distort.transform", json!({"moveH": 10})));
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        let center = Point::new(if grouped { 160.0 } else { 150.0 }, 150.0);
+        // The image on white reaches 51 pt from the center on each side, and 72 pt to each corner. The circle
+        // with the wide stroke reaches 60 pt.
+        let cases = match background {
+            "white" => [((65.0, 0.0), true, "a corner of the image"), ((55.0, 30.0), false, "beside a side of the image")],
+            _ => [((58.0, 10.0), false, "the stroke"), ((65.0, 0.0), false, "beside the stroke")],
+        };
+        for (at, over, what) in cases {
+            assert_eq!(over_raster_margin(&c, center + Vec2::from(at)), over, "{background}, grouped {grouped}: {what}");
+        }
+        if !grouped {
+            // In the strip that shears, right of the object's own box.
+            let b = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+            let shears = |y: f64| shear_edge(&c, &b, Point::new(208.0, y), Mods::default()).is_some();
+            assert_eq!(shears(160.0), background == "transparent", "{background}: on the image");
+            assert!(shears(180.0), "{background}: beside the image");
+        }
+    }
+}
+
+/// The Drop Shadow of an object falls from the moved image of one fill and from the other fill where it
+/// is, and the space between them and between their shadows is no margin.
+#[test]
+fn selection_edge_raster_margin_keeps_the_parts_around_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    let mut d = Document::new(400.0, 400.0);
+    let id = d.alloc_id();
+    let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 120.0, 120.0)), Appearance::default_art());
+    let fill = n.appearance.items[0].clone();
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+    let mut image = fill.clone();
+    image.effects_mut().extend([effect("rasterize", raster), effect("distort.transform", json!({"moveH": 60}))]);
+    n.appearance.items = vec![fill, image];
+    n.appearance.effects = vec![effect("stylize.dropShadow", json!({"x": 0, "y": 50, "blur": 0}))];
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let (mut s, paint) = (Selection::default(), paint());
+    s.set([id]);
+    let c = cx(&d, &s, &paint);
+    for (at, over, what) in [
+        ((170.0, 110.0), false, "the image, in the box of the art"),
+        ((170.0, 160.0), true, "the shadow of the image"),
+        ((110.0, 160.0), true, "the shadow of the fill"),
+        ((140.0, 110.0), false, "between them"),
+        ((140.0, 160.0), false, "between the shadows"),
+    ] {
+        assert_eq!(over_raster_margin(&c, Point::from(at)), over, "{what}");
+    }
+}
+
 /// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
 #[test]
 fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {

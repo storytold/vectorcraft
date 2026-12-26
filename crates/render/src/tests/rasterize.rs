@@ -2125,6 +2125,43 @@ fn preview_bounds_shrink_a_stroke_with_its_image() {
     assert!(art(&path).is_some());
 }
 
+/// In a group with a Transform effect of its own, Use Preview Bounds measures a member's stroke as wide as
+/// it is in the image that the member's Transform effect makes smaller, as outside the group. A stroke
+/// beside it that is not rasterized counts at its full width.
+#[test]
+fn preview_bounds_shrink_a_group_members_stroke_with_its_image() {
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = || ("distort.transform", json!({"scaleH": 50, "scaleV": 50}));
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 0, "y": 0, "blur": 0, "color": "#00ff00"}));
+    let mut beside = on_item(stroked(&[raster(), shrink()]), &[]);
+    let l = beside.layers[0].id;
+    let plain = stroked(&[]).layers[0].children().unwrap()[0].appearance.items[0].clone();
+    Arc::make_mut(&mut beside.children_mut(Some(l)).unwrap()[0]).appearance.items.push(plain);
+    // The group moves its member 5 pt to the right. The 2 pt stroke is 1 pt wide in the smaller image.
+    let small = Rect::new(19.5, 13.5, 30.5, 22.5);
+    let cases = [
+        ("the stroke's effects", on_item(stroked(&[raster(), shrink()]), &[]), small),
+        ("the object's Transform", on_item(stroked(&[raster()]), &[shrink()]), small),
+        ("the object's effects", stroked(&[raster(), shrink()]), small),
+        ("a later shadow", stroked(&[raster(), shrink(), shadow()]), small),
+        ("a plain stroke beside it", beside, Rect::new(14.0, 9.0, 36.0, 27.0)),
+    ];
+    for (what, member, want) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        d.alloc_id();
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(first(&member))]);
+        let id = group.id;
+        group.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let b = crate::effects::preview::bounds_of(&d, &[id], true).unwrap();
+        // The stroke at its full width would reach 0.5 pt further.
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 0.2).count();
+        assert_eq!(off, 0, "{what}: {b:?}, not {want:?}");
+    }
+}
+
 /// Copies that a Transform effect after Rasterize scales to nothing leave nothing to draw or
 /// measure; the original, which the effect leaves where it is, is still drawn and measured.
 #[test]

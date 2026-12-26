@@ -9,7 +9,7 @@
 //! the ids of the objects they are drawn from ([`intertwine_group`]). Groups and layers with geometry
 //! or Pathfinder effects of their own, or with a fill or stroke of their own that has geometry
 //! effects or paints members with geometry effects, are given as their evaluated art
-//! ([`evaluate_container`]). Blends, envelopes and repeats whose objects have geometry effects are
+//! ([`drawn_container`]). Blends, envelopes and repeats whose objects have geometry effects are
 //! given as their evaluated art ([`expanded_live_group`]), with each of those objects given as its
 //! own art. A clip group or layer whose clipping path has strokes with geometry effects is given as
 //! that path's geometry before its effects, which the renderer clips by, and those strokes as drawn.
@@ -66,7 +66,7 @@ use vectorcraft_doc::{
 use crate::geometry::Budget;
 use crate::group::has_own_paint;
 use crate::raster::drawn_rasterize;
-use crate::reshape::{geometry_effects, leaf_geometry};
+use crate::reshape::{art_cost, geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_carrying, apply_geometry_with, art_stage_maps,
@@ -388,6 +388,18 @@ pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let (mut art, _) = crate::group::measuring_beside_members(|| Drawn::without_3d(symbols).own_art(n))?;
     crate::group::take_measured_art(&mut art);
     Some(art)
+}
+
+/// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
+/// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
+/// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what
+/// the paths do. An image on white or with other effects in it, or of type or an image, is a rectangle,
+/// and an image of a path alone is that path, or a rectangle too when the path in all its places is past
+/// [`Budget::EFFECTS`]. When the images are those of fills and strokes, or raster effects paint around
+/// them, it is the group that draws them ([`placed_image_group`]) with such a group for each image in it,
+/// and its other members as they are. `None` when no Transform effect places an image of `n`.
+pub fn placed_image_areas(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    Drawn::new(symbols).image_areas(n)
 }
 
 /// Whether `n` is measured by art of its own with Use Preview Bounds, or an object in it is: a
@@ -2624,6 +2636,52 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(RasterStage { node: stage, maps })
     }
 
+    /// See [`placed_image_areas`].
+    fn image_areas(&self, n: &Node) -> Option<Node> {
+        if let Some(group) = self.placed_group(n) {
+            let mut group = Arc::unwrap_or_clone(group);
+            for c in group.children_mut()?.iter_mut() {
+                if let Some(areas) = self.image_areas(c) {
+                    *c = Arc::new(areas);
+                }
+            }
+            return Some(group);
+        }
+        let stage = self.raster_stage(n)?;
+        let area = self.image_area(&stage.node, stage.maps.len());
+        let place = |m: &Affine| {
+            let mut placed = area.clone()?;
+            let widest = vectorcraft_doc::image_quad::max_stretch(*m);
+            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(widest), ..Default::default() });
+            Some(Arc::new(placed))
+        };
+        let mut areas = Node::group(n.id, stage.maps.iter().filter_map(place).collect());
+        let shadow = serde_json::json!({"x": 0, "y": 0, "blur": 0, "opacity": 100});
+        areas.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true }];
+        areas.extras_mut().mask = n.extras().mask.clone();
+        Some(areas)
+    }
+
+    /// The area that the image made of `n` paints before Transform effects put it in `places` places, as in
+    /// [`placed_image_areas`]. `None` when it paints nothing.
+    fn image_area(&self, n: &Node, places: usize) -> Option<Node> {
+        use vectorcraft_doc::color::{Color, Paint};
+
+        let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if leaf && own_raster(n).iter().all(|fx| matches!(fx, RasterFx::Rasterize(z) if !z.white)) {
+            let mut art = self.own_art(n).map(|(art, _)| art).or_else(|| path_art(n))?;
+            if Budget::EFFECTS.shared_by(places).fits(art_cost(&art)) {
+                art.extras_mut().mask = None;
+                return Some(art);
+            }
+        }
+        let measure = |c: &Node| self.visual_bounds(c);
+        let painted = self.apart(|| self.paint(n, Affine::IDENTITY, &mut || measure(n), &measure, true))?;
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let look = Appearance { items: vec![fill], ..Appearance::default() };
+        Some(Node::path(n.id, craft_geom::shapes::rectangle(painted.bounds?), look))
+    }
+
     /// See [`bounds_in`].
     fn bounds_in(&self, n: &Node, a: Affine) -> Option<Rect> {
         if a == Affine::IDENTITY {
@@ -2928,14 +2986,23 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
     }
 
-    /// Group or layer `n` evaluated ([`evaluate_container`]). Where its own geometry effects reshape
-    /// it for clicks, the raised parts of the Intertwine groups in it keep the ids of the members they
-    /// are drawn from ([`with_raised_ids`]).
+    /// Group or layer `n` evaluated as the canvas draws it ([`drawn_container`]): a member whose
+    /// Rasterize image Transform effects place is measured in that place, as it is outside the group
+    /// ([`Self::shrunk_image_art`]). Where its own geometry effects reshape it for clicks, the raised
+    /// parts of the Intertwine groups in it keep the ids of the members they are drawn from
+    /// ([`with_raised_ids`]).
     fn container_art(&self, n: &Node) -> Option<Node> {
         let doc = Some(self.symbols.document());
         let raises = !self.three_d && !has_pathfinder(n) && !geometry_effects(n).is_empty();
         let raised = raises.then(|| with_raised_ids(n, &mut { MAX_LIVE_OBJECTS })).flatten();
-        evaluate_container(doc, raised.as_ref().unwrap_or(n))
+        let n = raised.as_ref().unwrap_or(n);
+        // Clicks test the members of a clip in this art as they are ([`Self::with_drawn_members`]), so
+        // they take the paths where the images are drawn.
+        let placed = || match drawn_container(doc, n) {
+            Some(art) if !self.three_d && clips_effects(&art, false) => Err(()),
+            art => Ok(art),
+        };
+        vectorcraft_doc::live::undoing_failed_work(placed).unwrap_or_else(|()| evaluate_container(doc, n))
     }
 
     /// The shape of path or compound path `n` where Transform effects move the image of a fill's or
@@ -3053,6 +3120,16 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 }
 
+/// Whether `n`, with `clipped` when it is in a clip group or layer, has an object in such a clip with
+/// geometry effects still to apply.
+fn clips_effects(n: &Node, clipped: bool) -> bool {
+    if clipped && has_geometry(&n.appearance.effects) {
+        return true;
+    }
+    let clipped = clipped || n.clips();
+    n.children().is_some_and(|ch| ch.iter().any(|c| clips_effects(c, clipped)))
+}
+
 /// Whether an appearance item is a painted stroke that can be trimmed.
 fn trimmable_stroke(item: &AppearanceItem) -> bool {
     matches!(item, AppearanceItem::Stroke(st) if st.brush.is_none() && st.width.is_finite() && paints(item))
@@ -3075,7 +3152,7 @@ fn has_stroke_override(n: &Node) -> bool {
 
 /// Whether a group's or layer's own stroke can trim a curve in its members. Text supplies glyph
 /// outlines, and live objects can produce curves from straight sources. Check the stroke paths
-/// built by [`evaluate_container`] for actual trimming in [`Drawn::drawn_own_art`], sharing that
+/// built by [`drawn_container`] for actual trimming in [`Drawn::drawn_own_art`], sharing that
 /// evaluation with measurement.
 fn container_stroke_can_trim(n: &Node) -> bool {
     use std::ops::ControlFlow::{Break, Continue};
@@ -4337,7 +4414,7 @@ mod tests {
         let doc = Document::new(400.0, 300.0);
         let symbols = doc.symbol_boxes();
         let (evaluated, untrimmed, evaluated_untrimmed) = stroke::with_trim_inner_lobes(false, || {
-            let evaluated = evaluate_container(Some(&doc), &group).unwrap();
+            let evaluated = drawn_container(Some(&doc), &group).unwrap();
             let evaluated_untrimmed = visual_bounds(&symbols, &evaluated).unwrap();
             (evaluated, visual_bounds(&symbols, &group).unwrap(), evaluated_untrimmed)
         });
@@ -4368,7 +4445,7 @@ mod tests {
         let symbols = doc.symbol_boxes();
         let untrimmed = stroke::with_trim_inner_lobes(false, || visual_bounds(&symbols, &group).unwrap());
         stroke::with_trim_inner_lobes(true, || {
-            let evaluated = evaluate_container(Some(&doc), &group).unwrap();
+            let evaluated = drawn_container(Some(&doc), &group).unwrap();
             let trimmed = visual_bounds(&symbols, &group).unwrap();
             assert_eq!(Some(trimmed), visual_bounds(&symbols, &evaluated));
             assert_eq!(trimmed.union(untrimmed), untrimmed);
@@ -4481,6 +4558,31 @@ mod tests {
             let a = Affine::rotate(0.5);
             assert_eq!(bounds_in(&symbols, &n, a), n.bounds_in(&symbols, a, true));
         });
+    }
+
+    /// The area of an image without a background is its path in each place, or a rectangle when the path in
+    /// all the places is past the budget.
+    #[test]
+    fn the_areas_of_placed_images_stay_within_the_anchor_budget() {
+        use craft_geom::{Point, SubPath};
+        use vectorcraft_doc::color::Color;
+
+        let doc = Document::new(100.0, 100.0);
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let past = Budget::EFFECTS.shared_by(64).anchors + 1;
+        for (anchors, drawn) in [(5, 5), (past, 4)] {
+            let top = (0..anchors - 2).map(|i| Point::new(40.0 * i as f64 / (anchors - 3) as f64, 0.0));
+            let points: Vec<Point> = top.chain([Point::new(40.0, 20.0), Point::new(0.0, 20.0)]).collect();
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, true)), look);
+            let raster = serde_json::json!({"background": "transparent"});
+            let copies = serde_json::json!({"moveH": 1, "copies": 63});
+            n.appearance.effects = vec![effect(crate::RASTERIZE, raster), effect("distort.transform", copies)];
+            let areas = placed_image_areas(&doc.symbol_boxes(), &n).unwrap();
+            let mut made = vec![];
+            areas.walk(&mut |c| made.extend(c.path_data().map(|p| Budget::of(p).anchors)));
+            assert_eq!(made, [drawn; 64], "{anchors} anchors");
+        }
     }
 
     /// The fill that replaces a trimmed stroke keeps the stroke's opacity, blend mode, visibility and overprint.

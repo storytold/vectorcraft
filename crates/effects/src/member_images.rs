@@ -354,14 +354,36 @@ pub(crate) fn placed_images_art(doc: Option<&Document>, n: &Node) -> Option<Node
     if !leaf || !keeps_places() || n.projection().is_some() {
         return None;
     }
-    let mut left = MAX_IMAGES;
+    let mut left = Room { images: MAX_IMAGES, geometry: Budget::EFFECTS };
     let art = try_placement(|| images_in(doc, n, &mut left).ok_or(())).ok()?;
-    count_places([(n.id, MAX_IMAGES - left)]);
+    count_places([(n.id, MAX_IMAGES - left.images)]);
     Some(art)
 }
 
+/// What is left for the images of all the fills and strokes of one path.
+struct Room {
+    images: usize,
+    /// What the paths in all their places may cost together.
+    geometry: Budget,
+}
+
+impl Room {
+    /// What the path of an image in each of `places` places may cost, once `cost` fits it for each. A first
+    /// image in one place may cost more than the budget, as its path does without the image.
+    fn take(&mut self, places: usize, cost: Budget) -> Option<Budget> {
+        let share = self.geometry.shared_by(places);
+        let alone = places == 1 && self.images == MAX_IMAGES;
+        if !alone && !share.fits(cost) {
+            return None;
+        }
+        self.images = self.images.checked_sub(places)?;
+        self.geometry = (0..places).fold(self.geometry, |left, _| left.minus(cost));
+        Some(share)
+    }
+}
+
 /// See [`placed_images_art`]. Each image is taken from `left`.
-fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node> {
+fn images_in(doc: Option<&Document>, n: &Node, left: &mut Room) -> Option<Node> {
     let mut group = crate::placed_image_group(n).or_else(|| places_own_image(n).then(|| image_alone(n)))?;
     let mut made = vec![];
     for c in group.children()? {
@@ -386,8 +408,11 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node>
 /// `n`, whose Transform effects at `at` place an image of it ([`crate::rasterize_stage`]), as a path in
 /// each place, the lowest first. `None` when any placement flattens the path, so the group takes the
 /// object's art with its flattened geometry. Also `None` when the image is not of one path, when it
-/// holds other placed images, and past `left` or [`Budget::EFFECTS`].
-fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -> Option<Vec<Arc<Node>>> {
+/// holds other placed images, and past `left`.
+fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut Room) -> Option<Vec<Arc<Node>>> {
+    if left.images == 0 {
+        return None;
+    }
     let stage = crate::staged(n, at);
     let nested = crate::rasterize_stage(&stage).is_some() || crate::placed_image_group(&stage).is_some();
     let reshaped_items = stage.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
@@ -397,22 +422,18 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
     let (path, _) = leaf_geometry(&stage)?;
     let ctx = GeomContext { doc, ..GeomContext::of(&stage) };
     let geometry = |fx: &[Effect]| crate::apply_geometry_carrying(fx, &path, path.bounds().unwrap_or_default(), &ctx);
-    let maps = crate::stage_maps(n, at, &geometry)?;
+    let maps = crate::raster::stage_maps_within(n, at, &geometry, left.images)?;
     if maps.iter().any(|m| m.determinant().abs() <= 1e-12) {
         return None;
     }
-    *left = left.checked_sub(maps.len())?;
-    if !places_fit([(n.id, MAX_IMAGES - *left)]) {
+    if !places_fit([(n.id, MAX_IMAGES - left.images + maps.len())]) {
         return None;
     }
 
     let mut art = applied_own_effects(doc, &stage)?;
-    let budget = Budget::EFFECTS.shared_by(maps.len());
-    let one = maps.len() == 1;
     // Reshaping raises the budget to fit the input path.
-    if !one && !budget.fits(art_cost(&art)) {
-        return None;
-    }
+    let budget = left.take(maps.len(), art_cost(&art))?;
+    let one = maps.len() == 1;
     let effects = std::mem::take(&mut art.appearance.effects);
     let mut leaf = only_path(art)?;
     // Placement maps the current outline without rebuilding live shapes.
@@ -890,17 +911,105 @@ mod tests {
         }
     }
 
+    /// The images under `n` that a Transform effect places.
+    fn images_placed(n: &Node) -> usize {
+        carrying(n, crate::RASTERIZE).into_iter().filter(|p| ids(p).contains(&"distort.transform")).count()
+    }
+
+    /// [`group`] around a path with two strokes, each with a Rasterize effect and a Transform effect that
+    /// makes `copies` copies.
+    fn two_strokes(copies: usize) -> Node {
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": copies}))];
+        let mut g = group(json!({"moveH": 5}), vec![], stroke(), list);
+        let items = &mut Arc::make_mut(&mut g.children_mut().unwrap()[0]).appearance.items;
+        items.push(items[0].clone());
+        g
+    }
+
+    /// A click takes a member of a clip group where its image is drawn, with the Transform effect that moves
+    /// the member and the clip on the clip group or on a group around it.
     #[test]
-    fn a_member_past_its_shared_geometry_budget_rasterizes_the_reshaped_path() {
+    fn a_click_takes_the_placed_image_of_a_clipped_member() {
+        use craft_geom::Point;
+        use vectorcraft_doc::hit::{hit_test, set_drawn_art};
+
+        set_drawn_art(crate::preview::drawn_art);
+        let effects = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 100}))];
+        for nested in [false, true] {
+            let mut g = group(json!({"moveH": 5}), effects(), fill(), vec![]);
+            g.id = NodeId(102);
+            let mut mask = Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 40.0)), Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let NodeKind::Group { children, clip } = &mut g.kind else { panic!("a group") };
+            Arc::make_mut(&mut children[0]).id = NodeId(101);
+            children.insert(0, Arc::new(mask));
+            *clip = true;
+            if nested {
+                let moves = std::mem::take(&mut g.appearance.effects);
+                g = Node::group(NodeId(104), vec![Arc::new(g)]);
+                g.appearance.effects = moves;
+            }
+            let mut d = Document::new(400.0, 400.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, g).unwrap();
+            d.fix_next_id();
+            let taken = |x: f64| hit_test(&d, Point::new(x, 18.0), Default::default()).map(|h| h.leaf);
+            // The member is drawn over 115..135 pt.
+            assert_eq!(taken(125.0), Some(NodeId(101)), "nested {nested}: on the image");
+            assert_ne!(taken(20.0), Some(NodeId(101)), "nested {nested}: where the path is stored");
+        }
+    }
+
+    /// The images of all the strokes of a member count toward one limit, and the places of a stroke past
+    /// it are not made.
+    #[test]
+    fn the_strokes_of_a_member_share_the_image_limit_before_their_places_are_made() {
+        use crate::raster::COPY_MAPS_MADE;
+
+        // The copies that each stroke asks for, the images placed, and the places made for copies: past the
+        // limit those of the first stroke when it alone is within it.
+        for (copies, images, made) in [(31, 64, 62), (32, 0, 32), (63, 0, 63), (64, 0, 0), (900, 0, 0)] {
+            let g = two_strokes(copies);
+            COPY_MAPS_MADE.set(0);
+            let art = drawn_container(None, &g).unwrap();
+            assert_eq!(COPY_MAPS_MADE.get(), made, "{copies} copies");
+            assert_eq!(images_placed(&art), images, "{copies} copies");
+            if images == 0 {
+                assert_eq!(Some(art), crate::evaluate_container(None, &g), "{copies} copies");
+            }
+        }
+    }
+
+    /// The images of all the strokes of a member count toward one geometry budget.
+    #[test]
+    fn the_strokes_of_a_member_share_one_geometry_budget() {
+        let most = Budget::EFFECTS.shared_by(8).anchors;
+        for (anchors, images) in [(most, 8), (most + 1, 0)] {
+            let mut g = two_strokes(3);
+            *Arc::make_mut(&mut g.children_mut().unwrap()[0]).path_data_mut().unwrap() = outline_of(anchors);
+            let art = drawn_container(None, &g).unwrap();
+            assert_eq!(images_placed(&art), images, "{anchors} anchors");
+        }
+    }
+
+    /// The rectangle of [`group`] with `anchors` anchors, most of them on its left side.
+    fn outline_of(anchors: usize) -> craft_geom::PathData {
         use craft_geom::{PathData, Point, SubPath};
 
-        let anchors = Budget::EFFECTS.shared_by(MAX_IMAGES).anchors + 1;
         let side = (0..(anchors - 2)).map(|i| Point::new(10.0, 10.0 + 16.0 * i as f64 / (anchors - 3) as f64));
         let points: Vec<_> = side.chain([Point::new(30.0, 26.0), Point::new(30.0, 10.0)]).collect();
+        PathData::single(SubPath::polyline(&points, true))
+    }
+
+    #[test]
+    fn a_member_past_its_shared_geometry_budget_rasterizes_the_reshaped_path() {
+        let anchors = Budget::EFFECTS.shared_by(MAX_IMAGES).anchors + 1;
         let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 25, "copies": MAX_IMAGES - 1}))];
         let mut g = group(json!({"moveH": 5}), list, fill(), vec![]);
         let member = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
-        *member.path_data_mut().unwrap() = PathData::single(SubPath::polyline(&points, true));
+        *member.path_data_mut().unwrap() = outline_of(anchors);
 
         let art = drawn_container(None, &g).unwrap();
         let path = reshaped_member(&art);
