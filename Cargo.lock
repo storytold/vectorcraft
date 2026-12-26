@@ -9363,8 +9363,7 @@ dependencies = [
 [[package]]
 name = "usvg"
 version = "0.48.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
+source = "git+https://github.com/storytold/craft-libs?rev=d22350d16a2fac48234757cce03b195eb0e94c5c#d22350d16a2fac48234757cce03b195eb0e94c5c"
 dependencies = [
  "base64 0.23.1",
  "data-url",

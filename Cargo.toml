@@ -255,6 +255,9 @@ krilla = { git = "https://github.com/storytold/craft-libs", rev = "d22350d16a2fa
 linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "d22350d16a2fac48234757cce03b195eb0e94c5c" }
 # skrifa 0.44 (epaint, glifo, usvg) with the automatic hinter's long blue-zone exit (craft-libs vendor/skrifa).
 skrifa = { git = "https://github.com/storytold/craft-libs", rev = "d22350d16a2fac48234757cce03b195eb0e94c5c" }
+# usvg 0.48.1 (craft-svg, resvg, vectorcraft-svg) that lists a drawing's gradients, patterns, clip paths, masks and
+# filters in time that grows with their number (craft-libs vendor/usvg). `cargo xtask pdf-deps` checks that it is used.
+usvg = { git = "https://github.com/storytold/craft-libs", rev = "d22350d16a2fac48234757cce03b195eb0e94c5c" }
 # simplecss 0.2.2 (usvg, vectorcraft-svg) that reads long styles in time that grows with their length and tells when a
 # sheet has more rules and declarations than it keeps (craft-libs vendor/simplecss).
 simplecss = { git = "https://github.com/storytold/craft-libs", rev = "d22350d16a2fac48234757cce03b195eb0e94c5c" }
