@@ -88,6 +88,10 @@ fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
         ("deu-AT", "de-at"),
         ("es-419", "es"),
         ("spa-MX", "es-mx"),
+        ("spa-Latn-MX", "es-mx"),
+        ("spa_MX.UTF-8", "es-mx"),
+        ("es-Latn-MX", "es-mx"),
+        ("es-UY", "es"),
         ("spa", "es"),
         ("sr-RS", "sr"),
         ("sr-Latn-RS", "sr-latn"),
@@ -141,6 +145,8 @@ fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
     assert_eq!(offered(&["pt", "por"]), without_system(&[("pt", Some("pt-br"))]), "no region");
     let both = without_system(&[("pt-PT", Some("pt-pt")), ("pt", Some("pt-br"))]);
     assert_eq!(offered(&["pt", "pt-PT"]), both, "Portugal's pack first");
+    let private = without_system(&[("pt-PT", Some("pt-pt")), ("pt-x-br", Some("pt-br"))]);
+    assert_eq!(offered(&["pt-x-br", "pt-PT"]), private, "a private-use subtag names no region");
     let regions = without_system(&[("pt-BR", Some("pt-br")), ("pt-AO", Some("pt-pt"))]);
     assert_eq!(offered(&["pt", "pt-BR", "pt-AO"]), regions, "each pack once");
     let brazil_first = without_system(&[("por-BR", Some("pt-br")), ("pt-PT", Some("pt-pt"))]);

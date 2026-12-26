@@ -464,9 +464,10 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
 }
 
 /// Whether `tag` is Portuguese that names neither Brazil nor a region that writes as Portugal does.
+/// The subtags after an `x` are for private use and name no region.
 fn is_plain_portuguese(tag: &str) -> bool {
-    craft_proof::ProofLang::from_tag(Some(tag)) == craft_proof::ProofLang::Pt
-        && !tag.split(['-', '_', '.', '@']).any(|subtag| subtag.eq_ignore_ascii_case("br"))
+    let mut named = tag.split(['-', '_', '.', '@']).take_while(|subtag| !subtag.eq_ignore_ascii_case("x"));
+    craft_proof::ProofLang::from_tag(Some(tag)) == craft_proof::ProofLang::Pt && !named.any(|subtag| subtag.eq_ignore_ascii_case("br"))
 }
 
 /// Moves the offers for plain Portuguese behind those for Portuguese of a region. Either pack serves
@@ -508,6 +509,15 @@ fn pack_locales(tag: &str) -> Vec<String> {
             out.insert(1, read_as);
         }
         return out;
+    }
+    // The region counts wherever the tag has it, also after a script or before an encoding.
+    let regional = match lang {
+        ProofLang::EsMx => Some("es-mx"),
+        ProofLang::EsUy => Some("es-uy"),
+        _ => None,
+    };
+    if let Some(regional) = regional.filter(|r| !out.iter().any(|c| c == r)) {
+        out.insert(1, regional.to_string());
     }
     let code = lang.code();
     let (primary, rest) = whole.split_at(whole.find('-').unwrap_or(whole.len()));
