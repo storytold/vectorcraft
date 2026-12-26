@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, cancel};
 use vectorcraft_render::effects::{MappedFacets, MeshGraphics, MeshPaint, opaque_paint};
 use vectorcraft_render::{Rendered, Renderer};
 
@@ -95,17 +95,23 @@ impl<'a> Layout<'a> {
         let pictures = 1 + u64::from(opaque_paint(&self.paint.paint).1.is_some());
         let area_count = flat_count * u64::from(self.paint.area.is_some());
         let pixels = flat_count.saturating_add(side_count).saturating_mul(pictures).saturating_add(area_count);
+        let min_steps = self.triangles.len() as u64;
+        let Some(room) = budget.lay_room(pixels, min_steps) else { return false };
         let lines = budget.lines;
         let outlined = self.paint.traced.iter().chain(&self.paint.area).all(|art| budget.trace(art, flat.scale));
-        let taken = outlined && budget.lay(self.steps((frame, scale)), pixels);
-        if !taken {
+        let steps = if outlined { self.steps((frame, scale), min_steps, room) } else { 0 };
+        if !outlined || steps > room {
+            budget.plain = true;
             budget.lines = lines;
+            return false;
         }
-        taken
+        budget.steps += steps;
+        budget.painted.0 += pixels;
+        true
     }
 
     /// The paint in the pixels of the side's picture, `w` × `h` pixels over `frame` at `scale` pixels a
-    /// point, for which [`Self::take`] made room. `None` when the paint has no picture.
+    /// point, for which [`Self::take`] made room. `None` when the paint has no picture or work is canceled.
     pub fn pixels(&self, doc: &Document, renderer: &mut Renderer, (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> Option<TracedPixels> {
         let flat = self.flat(scale, w.max(h))?;
         let drawn = flat_pixels(doc, renderer, self.paint, (flat.frame, flat.scale), flat.size)?;
@@ -124,11 +130,10 @@ impl<'a> Layout<'a> {
         Some(Flat { frame, scale, size: (fit(art.width()), fit(art.height())) })
     }
 
-    /// The steps of [`Self::lay`]. Counting stops past [`MAX_STEPS`].
-    fn steps(&self, at: (Rect, f64)) -> u64 {
-        let mut steps = self.triangles.len() as u64;
+    /// The steps of [`Self::lay`], starting with one for each triangle. Counting stops past `limit`.
+    fn steps(&self, at: (Rect, f64), mut steps: u64, limit: u64) -> u64 {
         for t in self.triangles.iter() {
-            if steps > MAX_STEPS {
+            if steps > limit {
                 break;
             }
             steps = steps.saturating_add(self.placed(t, at).map_or(0, |t| t.steps()));
@@ -151,7 +156,7 @@ impl<'a> Layout<'a> {
     }
 
     /// The pixels of `drawn`, the flat paint over `flat` at `flat_scale`, laid out over the picture
-    /// that [`Self::pixels`] describes. `None` when no triangle has an area.
+    /// that [`Self::pixels`] describes. `None` when no triangle covers a pixel or work is canceled.
     fn lay(&self, drawn: &TracedPixels, (flat, flat_scale): (Rect, f64), (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> Option<TracedPixels> {
         let (margin, width) = (f64::from(MARGIN), w + 2 * MARGIN);
         let count = width as usize * (h + 2 * MARGIN) as usize;
@@ -162,6 +167,9 @@ impl<'a> Layout<'a> {
         for t in self.triangles.iter().filter_map(|t| self.placed(t, (frame, scale))) {
             let (top, bottom) = t.rows();
             for y in down.within(top, bottom) {
+                if cancel::is_cancelled() {
+                    return None;
+                }
                 let Some((left, right)) = t.span(down.at(y)) else { continue };
                 for x in across.within(left, right) {
                     let art = t.art_at(Point::new(across.at(x), down.at(y)));
@@ -174,6 +182,9 @@ impl<'a> Layout<'a> {
                     }
                 }
             }
+        }
+        if cancel::is_cancelled() {
+            return None;
         }
         let nearest = nearest_covered(&covered, width as usize)?;
         let spread =
@@ -206,6 +217,9 @@ fn flat_pixels(doc: &Document, renderer: &mut Renderer, paint: &MeshPaint, (flat
     };
     let mut drawn = TracedPixels { shown: draw(ground)?, opaque };
     if let Some(mask) = paint.area.as_ref().and_then(|area| renderer.render_node(doc, area, pw, ph, view)) {
+        if cancel::is_cancelled() {
+            return None;
+        }
         extend_edge_colors(&mut drawn, &mask);
     }
     Some(drawn)

@@ -859,18 +859,16 @@ impl TextureBudget {
         true
     }
 
-    /// Take the `pixels` and the `steps` of laying a gradient or pattern out on a side
-    /// ([`Layout::take`]); false, taking none, past either limit. No file holds these pixels, so they
-    /// count toward the share of gradients and patterns and not toward what the graphics may take.
-    fn lay(&mut self, steps: u64, pixels: u64) -> bool {
-        let steps = self.steps.saturating_add(steps);
+    /// Return the steps left for laying a paint out on a side ([`Layout::take`]). If the pixels or
+    /// minimum steps do not fit, or the export uses only colors, record `plain` and return `None`.
+    /// These pixels count only toward the share for gradients and patterns.
+    fn lay_room(&mut self, pixels: u64, min_steps: u64) -> Option<u64> {
         let painted = self.painted.0.saturating_add(pixels);
-        if self.colors_only || steps > MAX_STEPS || painted > MAX_TEXTURE_PIXELS / 2 {
+        if self.colors_only || painted > MAX_TEXTURE_PIXELS / 2 || self.steps.saturating_add(min_steps) > MAX_STEPS {
             self.plain = true;
-            return false;
+            return None;
         }
-        (self.steps, self.painted.0) = (steps, painted);
-        true
+        Some(MAX_STEPS - self.steps)
     }
 
     /// Take `pixels` for a picture, with `graphics` or without; false, taking none, past the limit.

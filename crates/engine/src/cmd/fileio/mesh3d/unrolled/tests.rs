@@ -71,6 +71,32 @@ fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
 }
 
 #[test]
+fn a_colors_only_budget_refuses_a_layout_without_taking_anything() {
+    let on = corners(100.0, 100.0);
+    let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut paint = ramp(false, 1.0, on.clone());
+    let outline = Node::path(NodeId(0), craft_geom::shapes::rectangle(frame), Appearance::basic(paint.paint.clone(), Paint::None, 0.0));
+    paint.area = Some(Arc::new(outline));
+    let mut budget = TextureBudget { colors_only: true, ..TextureBudget::default() };
+    assert!(!layout(&on, &paint, &[[0, 1, 2], [0, 2, 3]]).take(&mut budget, (frame, 1.28), (128, 128)));
+    assert!(budget.plain && !budget.averaged);
+    assert_eq!((budget.pixels, budget.painted, budget.steps, budget.lines), (0, (0, 0), 0, 0));
+}
+
+#[test]
+fn a_canceled_layout_returns_no_pixels() {
+    let on = corners(2.0, 2.0);
+    let paint = ramp(false, 1.0, on.clone());
+    let layout = layout(&on, &paint, &[[0, 1, 2], [0, 2, 3]]);
+    let drawn = TracedPixels { shown: Rendered { width: 1, height: 1, pixels: vec![255, 0, 0, 255] }, opaque: None };
+    let frame = (Rect::new(0.0, 0.0, 2.0, 2.0), 1.0);
+    assert!(layout.lay(&drawn, frame, frame, (2, 2)).is_some());
+    let token = cancel::CancelToken::new();
+    token.cancel();
+    assert!(cancel::scope(&token, None, || layout.lay(&drawn, frame, frame, (2, 2))).is_none());
+}
+
+#[test]
 fn a_half_opaque_ramp_takes_twice_the_pixels_of_an_opaque_ramp() {
     let on = corners(100.0, 100.0);
     let triangles = [[0, 1, 2], [0, 2, 3]];
