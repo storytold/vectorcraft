@@ -2856,6 +2856,8 @@ names in the interface language. Variable data that `variable.loadLibrary` would
 is left out with the warning "the file's variable data wasn't read", and the art opens. `svgz` takes the same options and writes the SVG gzipped (`.svgz` files also open,
 place and paste). `run_command document.save {path: "x.svg", svg: {…}}` saves as SVG (or `.svgz`).
 Colorized grayscale and 1-bit images export in their fill color; linked mode writes a coverage PNG, and Tiny 1.2 writes a colorized PNG.
+When an effect that the file holds as an image (Radial Blur, for example) was drawn without an image that can't be decoded,
+`warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such images.
 
 Symbols export as one `<symbol>` with a `<use>` per instance. An instance the def can't stand for is written as its
 own art: one stained by its fill; one scaled while the symbol has strokes (their weight doesn't scale), or rotated or
