@@ -223,6 +223,23 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// The note for a contour gradient drawn with its first stop.
+pub const CONTOUR_FALLBACK: &str = "a contour gradient could not be rasterized and uses its first color stop";
+
+/// The contour gradients drawn with their first stop, and at a lower resolution, on this thread so far.
+pub(crate) fn contour_counts() -> (usize, usize) {
+    (vectorcraft_render::contour_fallbacks(), vectorcraft_render::contour_reductions())
+}
+
+/// The notes for the contour gradients drawn since [`contour_counts`] stood at `before`:
+/// [`CONTOUR_FALLBACK`], and the one for a gradient drawn at a lower resolution because its outline is
+/// too dense to sample at the drawing's own.
+pub(crate) fn contour_warnings(before: (usize, usize)) -> impl Iterator<Item = &'static str> {
+    let (fallbacks, reduced) = contour_counts();
+    let coarser = effects::contour::ContourRaster::REDUCED_WARNING;
+    (fallbacks != before.0).then_some(CONTOUR_FALLBACK).into_iter().chain((reduced != before.1).then_some(coarser))
+}
+
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
 /// [`effects::group_effects_left_out`] stood at `before`, unless one of the warnings `given` says that
 /// they can be missing.
@@ -240,13 +257,19 @@ pub(crate) fn note_group_effects(before: u64, warnings: &mut Vec<String>) {
 
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
+/// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
+/// their first stop or at a lower resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = contour_counts();
     let uncut_before = uncut_strokes();
     let drawn = draw();
-    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    let warnings = undecoded_warning(failed)
+        .into_iter()
+        .chain(rasterize_band_warning(band_fallbacks))
+        .chain(contour_warnings(contours))
+        .chain(uncut_strokes_warning(uncut_before));
     (drawn, warnings.collect())
 }
 

@@ -1840,3 +1840,26 @@ fn pattern_tiles_replay_contour_fallbacks_when_cached() {
         assert!(first.pixels == second.pixels);
     }
 }
+
+/// Each draw of a kept tile counts the contour gradient that was drawn in it at a lower resolution.
+#[test]
+fn pattern_tiles_replay_reduced_contours_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut doc = doc_with_pattern(TileType::Grid);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let square = shapes::rectangle(Rect::new(1.0, 1.0, 19.0, 19.0));
+    doc.patterns[0].art = vec![Arc::new(Node::path(NodeId(901), square, Appearance::basic(paint, Paint::None, 0.0)))];
+    let mut renderer = Renderer::new();
+    // The tile is 200 pixels a side.
+    let mut draw = || {
+        renderer.render(&doc, 400, 400, Affine::scale(10.0), &Default::default());
+        assert_eq!(renderer.stats.contour_fallbacks, 0, "the gradient is drawn");
+        (renderer.stats.contour_reduced, DRAWN.with(std::cell::Cell::get))
+    };
+    let before = DRAWN.with(std::cell::Cell::get);
+    let (first, drawn) = crate::contour::with_contour_work_limit(1 << 13, &mut draw);
+    assert!(first > 0 && drawn > before, "the tile is rasterized, and its gradient takes too much work");
+    assert_eq!(draw(), (first, drawn), "the kept tile counts its gradient again");
+}

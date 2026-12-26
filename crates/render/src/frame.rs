@@ -200,7 +200,8 @@ pub(crate) struct TypeEdgeEntry {
     /// The pattern tiles in these pixels.
     pub(crate) nesting: crate::pattern::Nesting,
     pub(crate) image: Arc<Pixmap>,
-    pub(crate) contour_fallbacks: usize,
+    /// The contour gradients that each reuse of these pixels counts again.
+    pub(crate) contours: crate::contour::ContourCounts,
     /// How many Rasterize band fallbacks each reuse of these pixels reports.
     pub(crate) rasterize_band_fallbacks: u64,
     /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
@@ -222,6 +223,10 @@ pub struct FrameStats {
     /// Contour gradients drawn with their first stop when rasterization could not proceed.
     /// A raster drawn at reduced resolution does not add to this count.
     pub contour_fallbacks: usize,
+    /// Contour gradients drawn at a lower resolution than the view's because their outline is so dense
+    /// that sampling it takes too much work: thin parts of them may be missing. A frame that draws
+    /// them from a kept raster counts them too. A draft ([`Self::drafted`]) does not add to this count.
+    pub contour_reduced: usize,
     /// How many times the frame's symbol boxes measured symbol art ([`SymbolBoxes::art_measured`]):
     /// the art boxes of symbols and how far the effects in their art paint past it. Pattern tiles
     /// and placed documents measure with symbol boxes of their own, which are not counted.

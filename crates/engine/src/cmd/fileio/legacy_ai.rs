@@ -191,7 +191,7 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
 /// `range`; default all).
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
-    use super::super::rasterfx::rasterize_band_warning;
+    use super::super::rasterfx::{contour_counts, contour_warnings, rasterize_band_warning};
     use vectorcraft_render::addons::halftone::uncut_strokes;
 
     let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
@@ -202,6 +202,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = contour_counts();
     let mut uncut = None;
     let drawn = super::save::DrawnBoxes::of(doc);
     for b in boards {
@@ -265,7 +266,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
         note(&mut enc.warnings, w);
     }
-    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut) {
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(contour_warnings(contours)).chain(uncut) {
         note(&mut enc.warnings, w);
     }
     Ok(enc)

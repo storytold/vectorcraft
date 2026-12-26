@@ -634,6 +634,9 @@ impl Renderer {
         if first.view_sized == 0 && pass.view_sized > 0 {
             self.stats.view_sized = 1;
         }
+        if first.contour_reduced == 0 && pass.contour_reduced > 0 {
+            self.stats.contour_reduced = 1;
+        }
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and

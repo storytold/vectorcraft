@@ -113,6 +113,14 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     let ink = if bytes.starts_with(b"black-plate") { Color::cmyk(0.0, 0.0, 0.0, 1.0) } else { Color::rgb(0.0, 0.0, 1.0) };
     let blue = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
     let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
+    if bytes.starts_with(b"contour") {
+        use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let contour = Some(ContourGradient { distance: 10.0, ..Default::default() });
+        let paint = GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+        page.appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
+    }
     for quality in ["low", "high"] {
         if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
             let params = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
@@ -388,6 +396,32 @@ fn a_draft_draws_low_quality_when_its_bitmap_first_reads_the_file() {
     let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
     assert_eq!(placed_document::scheduled("draft-3d-cold"), 1, "the frame asks for the bitmap");
     assert!(drawn == low, "the draft draws Low");
+}
+
+/// Every frame that shows the bitmap of a placed document counts the contour gradient that was drawn
+/// in it at a lower resolution.
+#[test]
+fn a_placed_documents_bitmap_counts_its_contour_drawn_at_a_lower_resolution() {
+    let _serial = serial();
+    let opts = RenderOptions { progressive_placed: true, ..Default::default() };
+    let reduced = |key: &str| {
+        let d = doc_with(key, b"contour");
+        placed_document::make_here_for(key);
+        let mut frame = || {
+            let mut r = Renderer::new();
+            r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            r.stats.contour_reduced > 0
+        };
+        let first = with_contour_work_limit(1 << 10, &mut frame);
+        assert!(first, "{key}: sampling the gradient takes too much work");
+        assert!(frame(), "{key}: the kept bitmap");
+        assert_eq!(placed_document::scheduled(key), 1, "{key}: the bitmap is made once");
+    };
+    reduced("contour-reduced");
+    placed_document::make_here_for("contour-whole");
+    let mut r = Renderer::new();
+    r.render(&doc_with("contour-whole", b"contour"), 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(r.stats.contour_reduced, 0, "a gradient at the bitmap's resolution");
 }
 
 /// A draft of a placed document known to change in drafts, whose file is no longer kept read,

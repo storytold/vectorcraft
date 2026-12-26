@@ -40,6 +40,7 @@ use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument, SymbolBoxes};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
+use crate::contour::ContourCounts;
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
 use crate::ink::Ink;
 use crate::{Frame, RenderOptions, Renderer};
@@ -84,6 +85,8 @@ struct Inputs {
     trim: Option<u64>,
     /// Scaled from the preview because the file could not be read.
     unread: bool,
+    /// The contour gradients in the pixels that were not drawn at their resolution.
+    contours: ContourCounts,
 }
 
 impl Inputs {
@@ -298,6 +301,12 @@ impl Bitmaps {
             exact
         };
         Some((pm, !inputs.current()))
+    }
+
+    /// The contour gradients in `pm`, a bitmap of file `key`, that were not drawn at its resolution:
+    /// none once it is no longer kept.
+    fn contours_in(&self, key: &str, pm: &Arc<Pixmap>) -> ContourCounts {
+        self.map.iter().find(|((k, ..), b)| k == key && Arc::ptr_eq(&b.pm, pm)).map(|(_, b)| b.inputs.contours).unwrap_or_default()
     }
 
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
@@ -555,13 +564,15 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
+    let before = ContourCounts::on_thread();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
+    let contours = ContourCounts::on_thread().since(before);
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false, contours }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -1159,6 +1170,8 @@ impl Renderer {
                 // keeps hard pixel edges when it is scaled.
                 let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
                 let sampler = peniko::ImageSampler { quality, ..Default::default() };
+                let contours = lock(&BITMAPS).contours_in(&p.key, &pm);
+                self.stats.add_contours(contours);
                 ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
                 ctx.set_transform(m);
                 ctx.set_paint_transform(Affine::scale_non_uniform(sx, sy));

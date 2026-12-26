@@ -3917,7 +3917,11 @@ and exports report the first-stop fallback when used. PDF and EPS warn when that
 loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
 EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written.
-`ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
+`ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop, and
+`contourGradientReduced` when it draws a contour gradient at a lower resolution, which can leave out
+its thin parts. The status bar says so too. Renders and exports give the same two warnings, also for
+the gradients that their raster effects turn into images. `object.rasterize`, Flatten Transparency and
+Expand Appearance give them in `warning`.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
 The visual bounds of scaled type reach at least as far as an outward contour, with the distance
 scaled with the type. Type in perspective draws as outlines in document space, so its visual

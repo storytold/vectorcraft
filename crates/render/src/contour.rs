@@ -94,8 +94,34 @@ thread_local! {
     static SAMPLED_CELLS: Cell<usize> = const { Cell::new(0) };
     /// [`max_cells`] on this thread.
     static CELL_LIMIT: Cell<usize> = const { Cell::new(MAX_CELLS) };
+}
+
+thread_local! {
     /// [`max_work`] on this thread, for still frames and for frames of an interaction.
     static WORK_LIMITS: Cell<(usize, usize)> = const { Cell::new((MAX_WORK, DRAFT_WORK)) };
+}
+
+/// Runs `f` with at most `most` work for a picture on this thread, in still frames and in frames of
+/// an interaction, for tests of what a draw does with an outline that takes too much. Pictures made
+/// before `f` are not drawn in it, nor those that it makes after it.
+#[doc(hidden)]
+pub fn with_contour_work_limit<R>(most: usize, f: impl FnOnce() -> R) -> R {
+    struct Outer((usize, usize));
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            WORK_LIMITS.set(self.0);
+            forget_pictures();
+        }
+    }
+    let _outer = Outer(WORK_LIMITS.replace((most, most)));
+    forget_pictures();
+    f()
+}
+
+/// Drop the pictures kept on this thread, and the limits found for them.
+fn forget_pictures() {
+    PICTURES.with(|pictures| pictures.borrow_mut().clear());
+    LIMITS.with(|limits| limits.borrow_mut().clear());
 }
 
 /// Run `f` with pictures of at most `limit` cells on this thread.
@@ -109,10 +135,7 @@ pub(crate) fn with_cell_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
 
 /// [`DRAFT_WORK`] for a draft and [`MAX_WORK`] otherwise, or the lower limits that a test sets.
 fn max_work(draft: bool) -> usize {
-    #[cfg(test)]
     let (still, moving) = WORK_LIMITS.get();
-    #[cfg(not(test))]
-    let (still, moving) = (MAX_WORK, DRAFT_WORK);
     if draft { moving } else { still }
 }
 
@@ -250,17 +273,88 @@ fn key(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling, cms: 
     key.finish()
 }
 
+/// How many contour gradients art drew otherwise than at the view's resolution. A raster that is kept
+/// holds the counts of the art in it, for each draw of the raster to count again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContourCounts {
+    /// [`FrameStats::contour_fallbacks`].
+    fallbacks: usize,
+    /// [`FrameStats::contour_reduced`].
+    reduced: usize,
+}
+
+impl ContourCounts {
+    /// One gradient drawn with its first stop.
+    pub(crate) const FALLBACK: Self = Self { fallbacks: 1, reduced: 0 };
+    /// One gradient drawn at a lower resolution.
+    const REDUCED: Self = Self { fallbacks: 0, reduced: 1 };
+
+    /// Those counted on this thread so far.
+    pub(crate) fn on_thread() -> Self {
+        COUNTED.get()
+    }
+
+    /// Those of these that `before` does not hold.
+    pub(crate) fn since(self, before: Self) -> Self {
+        Self { fallbacks: self.fallbacks.wrapping_sub(before.fallbacks), reduced: self.reduced.wrapping_sub(before.reduced) }
+    }
+}
+
+thread_local! {
+    /// The contour gradients counted on this thread ([`contour_fallbacks`], [`contour_reductions`]).
+    static COUNTED: Cell<ContourCounts> = const { Cell::new(ContourCounts { fallbacks: 0, reduced: 0 }) };
+}
+
+/// How many contour gradients have been drawn with their first stop on this thread so far: an export
+/// compares the count before and after it draws to say that it did so. A draw that is drawn again,
+/// or taken back, can count more than once.
+pub fn contour_fallbacks() -> usize {
+    COUNTED.get().fallbacks
+}
+
+/// How many contour gradients have been drawn at a lower resolution ([`FrameStats::contour_reduced`])
+/// on this thread so far, as [`contour_fallbacks`] counts.
+pub fn contour_reductions() -> usize {
+    COUNTED.get().reduced
+}
+
+impl FrameStats {
+    /// The contour gradients counted so far.
+    pub(crate) fn contours(&self) -> ContourCounts {
+        ContourCounts { fallbacks: self.contour_fallbacks, reduced: self.contour_reduced }
+    }
+
+    /// Those counted since `before`.
+    pub(crate) fn contours_since(&self, before: ContourCounts) -> ContourCounts {
+        ContourCounts { fallbacks: self.contour_fallbacks - before.fallbacks, reduced: self.contour_reduced - before.reduced }
+    }
+
+    /// Go back to `before`, for a draw that the frame does not count, or counts later.
+    pub(crate) fn restore_contours(&mut self, before: ContourCounts) {
+        (self.contour_fallbacks, self.contour_reduced) = (before.fallbacks, before.reduced);
+    }
+
+    /// Count `more` in this frame and on this thread.
+    pub(crate) fn add_contours(&mut self, more: ContourCounts) {
+        self.contour_fallbacks += more.fallbacks;
+        self.contour_reduced += more.reduced;
+        let ContourCounts { fallbacks, reduced } = COUNTED.get();
+        COUNTED.set(ContourCounts { fallbacks: fallbacks.wrapping_add(more.fallbacks), reduced: reduced.wrapping_add(more.reduced) });
+    }
+}
+
 impl Renderer {
     pub(crate) fn draw_contour(&mut self, ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, rule: FillRule, fill: bool) {
         let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
         if draw(ctx, f, g, path, sampling, &mut self.stats) {
-            self.stats.contour_fallbacks += 1;
+            self.stats.add_contours(ContourCounts::FALLBACK);
         }
     }
 }
 
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
-/// draft, and a picture whose cells depend on the frame's size, are counted in `stats`.
+/// draft, a picture whose cells depend on the frame's size, and one with fewer cells because more
+/// take too much work, are counted in `stats`.
 fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, mut sampling: Sampling, stats: &mut FrameStats) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
@@ -296,7 +390,7 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
             None => Some((grid, asked, false)),
         }
     };
-    let Some((mut grid, mut asked, _)) = within(max_cells(), false) else { return false };
+    let Some((mut grid, mut asked, known)) = within(max_cells(), false) else { return false };
     let mut drafted = false;
     let draft = f.opts.interacting && !shows(g, &own, &grid, sampling);
     if draft {
@@ -325,6 +419,11 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
         WARNING.call_once(|| {
             log::warn!("A contour gradient on a dense outline is drawn at a lower resolution, and thin parts of it may be missing.");
         });
+    }
+    // A draft is drawn again once the drag ends, and that frame counts the gradient if it is still
+    // drawn at a lower resolution.
+    if !draft && (known || limit.is_some()) {
+        stats.add_contours(ContourCounts::REDUCED);
     }
     if drafted {
         stats.drafted += 1;
@@ -676,9 +775,10 @@ mod tests {
     fn a_draft_of_a_later_ink_pass_counts() {
         let mut renderer = Renderer::new();
         (renderer.stats.drafted, renderer.stats.moved, renderer.stats.view_sized) = (1, 1, 2);
+        renderer.stats.contour_reduced = 1;
         renderer.keep_pass_stats(FrameStats::default());
         let stats = renderer.stats;
-        assert_eq!((stats.drafted, stats.moved), (1, 1));
+        assert_eq!((stats.drafted, stats.moved, stats.contour_reduced), (1, 1, 1));
         assert!(stats.view_sized > 0 && stats.view_sized_bounds().is_none(), "the whole frame is drawn again");
         renderer.keep_pass_stats(stats);
         assert_eq!((renderer.stats.drafted, renderer.stats.moved, renderer.stats.view_sized), (1, 1, stats.view_sized), "a pass that adds none");
@@ -699,23 +799,24 @@ mod tests {
             let mut renderer = Renderer::new();
             renderer.render(&doc, 512, 256, view, &options);
             let stats = renderer.stats;
-            (sampled_cells() - before, [stats.view_sized, stats.drafted, stats.moved, stats.contour_fallbacks])
+            (sampled_cells() - before, [stats.view_sized, stats.drafted, stats.moved, stats.contour_fallbacks, stats.contour_reduced])
         };
         let forget = || PICTURES.with(|c| c.borrow_mut().clear());
         forget();
         WORK_LIMITS.with(|l| l.set((1 << 21, 1 << 20)));
         let (first, stats) = frame(false);
         assert!(first > 0 && first < 512 * 256 / 10, "a still frame sampled {first} cells");
-        assert_eq!(stats, [1, 0, 0, 0], "a still frame");
-        assert_eq!(frame(false), (0, [1, 0, 0, 0]), "the picture is kept");
-        assert_eq!(frame(true), (0, [1, 0, 0, 0]), "a drag that leaves the paint as it is");
+        assert_eq!(stats, [1, 0, 0, 0, 1], "a still frame");
+        assert_eq!(frame(false), (0, [1, 0, 0, 0, 1]), "the picture is kept");
+        assert_eq!(frame(true), (0, [1, 0, 0, 0, 1]), "a drag that leaves the paint as it is");
         forget();
-        let (again, _) = frame(false);
+        let (again, stats) = frame(false);
         assert!(again > 0 && again < first, "a frame that knows the limit sampled {again} cells, the first one {first}");
+        assert_eq!(stats, [1, 0, 0, 0, 1], "a frame that knows the limit");
         forget();
         let (drag, stats) = frame(true);
         assert!(drag > 0, "a drag samples a picture of its own");
-        assert_eq!(stats, [0, 1, 1, 0], "a drag");
+        assert_eq!(stats, [0, 1, 1, 0, 0], "a drag");
         WORK_LIMITS.with(|l| l.set((MAX_WORK, DRAFT_WORK)));
     }
 
@@ -855,6 +956,7 @@ mod tests {
             let mut renderer = Renderer::new();
             let mut frame = |side| {
                 renderer.render(&doc, side, side, Affine::scale(1.0), &crate::RenderOptions::default());
+                assert_eq!(renderer.stats.contour_reduced, 0, "sampling it does not take too much work");
                 renderer.stats.view_sized
             };
             let sizes = (frame(400), frame(100));

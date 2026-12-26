@@ -4398,6 +4398,46 @@ fn eps_clear_contour_samples_do_not_draw_the_first_stop_under_a_tight_budget() {
     }
 }
 
+/// A page that limits a contour image to 1024 cells a side still shows a band of the gradient that
+/// falls between those cells, whether its opacity or its ink on a plate makes the band.
+#[test]
+fn eps_contour_keeps_a_band_that_falls_between_the_cells_a_page_allows() {
+    // 4096 by 128 cells at the document's resolution. Their centers are at 0.4922 and 0.5078 of the
+    // ramp, and those of 1024 by 32 cells at 0.4688 and 0.5313.
+    let make = |stops: Vec<GradientStop>, overprint: bool| {
+        let mut doc = doc_with(|d| {
+            let contour = vectorcraft_color::ContourGradient { distance: 2.0, ..Default::default() };
+            let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+            let rect = Rect::from_origin_size((20.0, 20.0), (128.0, 4.0));
+            let mut node = path(d, shapes::rectangle(rect), Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+            node.appearance.fill_mut().unwrap().overprint = overprint;
+            vec![node]
+        });
+        doc.raster_effects_ppi = 72.0 * 32.0;
+        doc
+    };
+    let band = |center: f32, plate: bool| {
+        let clear = |offset| {
+            if plate { GradientStop::new(offset, Color::gray(1.0)) } else { GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) } }
+        };
+        let ink = |offset| GradientStop::new(offset, Color::BLACK);
+        make(vec![clear(0.0), clear(center - 0.006), ink(center - 0.003), ink(center + 0.003), clear(center + 0.006), clear(1.0)], plate)
+    };
+    for (level, plate) in Level::ALL.into_iter().flat_map(|level| [(level, false), (level, true)]) {
+        let page = |doc: &Document| crate::scene::Scene::new(doc, &EpsOptions { level, ..opts(doc) }).with_max_body(16 << 20).on_plate(plate).run();
+        let has = |page: &crate::scene::Page, text: &str| page.body.contains(text) || page.setup.contains(text);
+        let reduced = |page: &crate::scene::Page| page.warnings.iter().any(|w| w == vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING);
+        let thin = page(&band(0.5078, plate));
+        assert!(has(&thin, "/Width 4096 "), "{level:?}, plate={plate}: {:?}", thin.warnings);
+        assert!(!reduced(&thin), "{level:?}, plate={plate}");
+        let unseen = page(&band(0.5, plate));
+        assert!(unseen.body.is_empty(), "{level:?}, plate={plate}: {}", unseen.body);
+        assert!(!reduced(&unseen), "{level:?}, plate={plate}");
+        let whole = page(&make(vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::gray(0.5))], plate));
+        assert!(has(&whole, "/Width 1024 ") && reduced(&whole), "{level:?}, plate={plate}: {:?}", whole.warnings);
+    }
+}
+
 #[test]
 fn eps_clear_contour_stops_skip_an_oversized_fill_outline() {
     let make = |opacity| {
