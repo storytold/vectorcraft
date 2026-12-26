@@ -1226,6 +1226,8 @@ fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Va
     // In a page knockout group, art at 0% opacity still removes the art below it.
     let mut shown: Vec<Node> = nodes.iter().filter(|n| n.opacity > 0.0 || doc.page_knockout).cloned().collect();
     for n in &mut shown {
+        // The image draws a hidden object too, so its effects count.
+        n.visible = true;
         super::flatten::drop_hidden_art(n, doc.page_knockout);
     }
     effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, false))
@@ -1247,7 +1249,13 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (id, image_id) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
-        let node = image.into_node(d);
+        let mut node = image.into_node(d);
+        // The image of one object takes that object's place in text wrap. The image of several has none.
+        if let [root] = roots.as_slice()
+            && let Some(source) = d.node(*root)
+        {
+            node.take_text_wrap(source);
+        }
         let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.

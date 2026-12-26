@@ -166,11 +166,10 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if !art && !has_fx(n) {
         return None;
     }
-    let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
-    let mut stage = n.clone();
-    stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at, n.id.0);
+    let at = effects::rasterize_stage(n)?;
+    let stage = effects::staged(n, &at);
     if art {
-        let maps = effects::art_stage_maps(Some(doc), &stage, &n.appearance.effects, &at)?;
+        let maps = effects::art_stage_maps(Some(doc), &stage, n, &at)?;
         return Some((stage, maps));
     }
     if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
@@ -182,7 +181,7 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
         let (g, carry) = apply_carrying(fx, &bp, &ctx);
         (craft_geom::PathData::from_bezpath(&g), carry)
     };
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
+    let maps = effects::stage_maps(n, &at, &geometry)?;
     Some((stage, maps))
 }
 
@@ -214,6 +213,34 @@ pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
 /// An outline with its fill rule.
 type Outline = (BezPath, FillRule);
 
+/// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
+/// one. The images and the paths of several fills and strokes are taken together
+/// ([`images_together`]).
+fn one_image(group: &Node) -> Option<&Arc<Node>> {
+    match &group.children()?[..] {
+        [image] => Some(image),
+        _ => None,
+    }
+}
+
+/// The outline of what the raster effects of `group` ([`effects::placed_image_group`]) paint around:
+/// [`image_outline`] of the image in it, or [`images_together`].
+pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+    match one_image(group) {
+        Some(image) => image_outline(symbols, image),
+        None => images_together(symbols, group),
+    }
+}
+
+/// The outline of the images and paths of several fills and strokes in `group` as one area:
+/// [`image_outline`] of each image, and the outline of the art of the others, with the geometry effects
+/// of the fill or stroke itself as well as the object's.
+fn images_together(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+    // For a path alone, `art_outline` leaves out the effects on its fills and strokes.
+    let art = |c: &Node| art_outline(symbols, &Node::group(c.id, vec![Arc::new(c.clone())]));
+    effects::members_outline(group, &|c| image_outline(symbols, c).or_else(|| art(c)))
+}
+
 /// The outline [`image_outline`] places and its places, those of the images around it included.
 fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
@@ -224,7 +251,10 @@ fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>
             .map(|outline| (outline, vec![Affine::IDENTITY]))
     };
     if let Some(group) = effects::placed_image_group(n) {
-        return white(&group).or_else(|| image_places(symbols, group.children()?.first()?));
+        return white(&group).or_else(|| match one_image(&group) {
+            Some(image) => image_places(symbols, image),
+            None => Some((images_together(symbols, &group)?, vec![Affine::IDENTITY])),
+        });
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
         let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;
@@ -1386,7 +1416,7 @@ fn art_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
 /// included. `None` when no Transform effect places an image of `n`.
 fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec<Affine>)> {
     if let Some(group) = effects::placed_image_group(n) {
-        let image = group.children()?.first()?;
+        let Some(image) = one_image(&group) else { return Some((art_outline(symbols, &group), vec![Affine::IDENTITY])) };
         return drawn_places(symbols, image).or_else(|| Some((art_outline(symbols, image), vec![Affine::IDENTITY])));
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
@@ -1778,11 +1808,19 @@ fn measured_cull_bounds_in(
             Some(with_own_raster_reach(symbols, n, b))
         }
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+            // Inherited knockout can be on when measuring a subtree on its own.
+            let can_ignore_clear = effects::requires_whole_effects()
+                && !outline_view()
+                && !n.knocks_out(true)
+                && !has_object_fx(n)
+                && !effects::has_pathfinder(n)
+                && n.extras().shaper.is_none();
             // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members = children
-                .iter()
-                .skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
+            let members =
+                children.iter().skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some())).fold(None, |acc, c| {
+                    let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                    craft_geom::union_opt(acc, bounds)
+                });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
@@ -2256,6 +2294,21 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
+    // An effect that can't be applied on a clipping path does not count when neither the path nor what
+    // it clips draws anything.
+    if effects::requires_whole_effects()
+        && n.clips()
+        && !n.knocks_out(false)
+        && !has_object_fx(n)
+        && !crate::node_checks::members_may_draw(n, false, &|_| false)
+    {
+        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
+    }
+    clip_region_bounds(symbols, n, b, drawn)
+}
+
+/// [`with_clip_region`], where every effect that can't be applied counts.
+fn clip_region_bounds(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             let Some(c) = children.first() else { return b };

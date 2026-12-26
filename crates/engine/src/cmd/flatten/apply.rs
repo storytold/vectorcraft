@@ -7,10 +7,10 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by, clips_nothing_shown,
-    clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups, has_effects,
-    holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, paint_around,
-    painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_by,
+    clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite,
+    flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, paint_around, painted, painted_clips, reach, region_unpainted, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -286,29 +286,35 @@ fn noting_incomplete<T>(o: &FlattenOptions, evaluate: impl FnOnce() -> T) -> (T,
 /// the rest needs. Those that bake in full alone can still reach a limit that they share: each of them
 /// that is baked then counts.
 fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[bool]) -> Vec<bool> {
-    let fails = |d: &Document, art: Vec<Node>, faces: &[bool]| {
-        effects::noting_incomplete_effects(|| effects::bake_isolated_document(&isolated_doc(d, art), faces)).1
+    let mut probe = isolated_doc(d, vec![]);
+    let mut fails = |art: Vec<Arc<Node>>, faces: &[bool]| {
+        if let Some(children) = probe.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+            *children = art;
+        }
+        effects::noting_incomplete_effects(|| effects::bake_isolated_document(&probe, faces)).1
     };
     let mut roots: Vec<Arc<Node>> = d.layers.first().and_then(|l| l.children()).cloned().unwrap_or_default();
     let mut incomplete: Vec<bool> = roots
         .iter_mut()
         .zip(ids.iter().zip(faces))
         .map(|(root, (&id, &faces))| {
-            if !fails(d, vec![(**root).clone()], &[faces]) {
+            // This bake visits clipping children but does not place symbols or bake mask art separately.
+            if !effects::needs_bake(root) || !fails(vec![root.clone()], &[faces]) {
                 return false;
             }
             let mut shown = (**root).clone();
             drop_hidden_art(&mut shown, enclosing_transparency(src, id).1 || paint_around(src, id));
-            if fails(d, vec![shown.clone()], &[faces]) {
+            let shown = Arc::new(shown);
+            if fails(vec![shown.clone()], &[faces]) {
                 return true;
             }
-            *root = Arc::new(shown);
+            *root = shown;
             false
         })
         .collect();
     let whole = roots.iter().zip(faces).zip(&incomplete).filter(|(_, incomplete)| !**incomplete);
-    let (whole, whole_faces): (Vec<Node>, Vec<bool>) = whole.map(|((n, &faces), _)| ((**n).clone(), faces)).unzip();
-    if fails(d, whole, &whole_faces) {
+    let (whole, whole_faces): (Vec<_>, Vec<_>) = whole.map(|((n, &faces), _)| (n.clone(), faces)).unzip();
+    if fails(whole, &whole_faces) {
         for (incomplete, n) in incomplete.iter_mut().zip(&roots) {
             *incomplete |= n.visible && effects::needs_bake(n);
         }
@@ -317,6 +323,22 @@ fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[b
         *children = roots;
     }
     incomplete
+}
+
+/// Bake whole roots first to preserve their share of the bake budget, then restore paint order.
+fn bake_whole_roots_first(mut d: Document, faces: &[bool], incomplete: &[bool]) -> Document {
+    let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return d };
+    let mut order: Vec<_> = (0..children.len()).collect();
+    order.sort_by_key(|&i| incomplete[i]);
+    let faces: Vec<_> = order.iter().map(|&i| faces[i]).collect();
+    *children = order.iter().map(|&i| children[i].clone()).collect();
+    let mut d = effects::bake_isolated_document(&d, &faces).unwrap_or(d);
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        let mut restored: Vec<_> = order.into_iter().zip(std::mem::take(children)).collect();
+        restored.sort_unstable_by_key(|&(i, _)| i);
+        children.extend(restored.into_iter().map(|(_, child)| child));
+    }
+    d
 }
 
 /// Whether the clipping path of a clip group or clipping layer around object `id` of `src`, which cuts
@@ -357,15 +379,16 @@ fn plan_keeping(
     // Geometry effects first: what is left on the art are raster effects. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
-    let (mut baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
+    let (baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
     // Stop here when canceled: a bake that stopped early is not an effect that failed.
     vectorcraft_doc::cancel::check()?;
     let mut incomplete = vec![false; roots.len()];
-    if failed {
+    let baked = if failed {
         incomplete = incomplete_roots(&mut tmp, src, roots, &faces);
-        baked = effects::bake_isolated_document(&tmp, &faces);
-    }
-    let baked = baked.unwrap_or(tmp);
+        bake_whole_roots_first(tmp, &faces, &incomplete)
+    } else {
+        baked.unwrap_or(tmp)
+    };
     let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
@@ -409,12 +432,9 @@ fn plan_keeping(
         }
     }
     let mut clips = HashMap::new();
-    for (i, error) in outline_errors.iter_mut().enumerate() {
-        if o.whole_effects
-            && error.is_none()
-            && !shows_nothing(src, roots[i], &plain[i])
-            && (incomplete.get(i) == Some(&true) || clip_incomplete(src, roots[i], &mut clips))
-        {
+    for (i, (error, incomplete)) in outline_errors.iter_mut().zip(&mut incomplete).enumerate() {
+        *incomplete = o.whole_effects && !shows_nothing(src, roots[i], &plain[i]) && (*incomplete || clip_incomplete(src, roots[i], &mut clips));
+        if *incomplete && error.is_none() {
             *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
     }
@@ -591,6 +611,10 @@ fn plan_keeping(
             let (hidden, left): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| hides(i));
             if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
                 return Err(error);
+            }
+            // The effect could have drawn the art, or the clipping path, where it shows.
+            if hidden.iter().any(|&i| incomplete[i]) {
+                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
             }
             if !hidden.is_empty() {
                 let outlines = outlines(&hidden);
@@ -4513,11 +4537,12 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
+            let clips = clips_by(d, id);
             // Type on a perspective plane, and type or a live object that holds it that becomes the region
             // it clips to, lose their effects.
             let bakes = d.node(id).is_some_and(|n| {
                 n.projection().is_some()
-                    || match clips_by(d, id) {
+                    || match clips {
                         Clips::Part { live: Some(_), .. } => true,
                         Clips::Part { live: None, .. } | Clips::Holder(_) => effects::needs_bake(n),
                         Clips::Nothing => false,
@@ -4527,11 +4552,36 @@ fn outline_kept(
             // could not be applied in full.
             let keeps_effects = !bakes && d.node(id).is_some_and(holds_graphics);
             // One that clips for a group or layer at 0% opacity counts when strokes become outlines.
-            let shows = d.is_visible(id) && !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
-            let before = (o.whole_effects && bakes && !shows).then(|| d.clone());
+            let used = !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
+            let shows = used && d.is_visible(id);
+            // A hidden clipping path still clips, but not the hidden objects in one, so its effects count
+            // where the group or layer it clips shows.
+            let clips_shown = |holder: NodeId| {
+                let clips_or_shows = |pair: &[NodeId]| {
+                    let first = d.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first());
+                    first.is_some_and(|clip| clip.id == pair[1]) || d.node(pair[1]).is_some_and(|n| n.visible)
+                };
+                d.is_visible(holder)
+                    && (o.strokes_to_outlines || !region_unpainted(d, holder))
+                    && d.ancestry(id).unwrap_or_default().windows(2).all(clips_or_shows)
+            };
+            let counts = match clips {
+                Clips::Holder(holder) => {
+                    let paints = d.is_visible(id) && !fully_transparent(d, id) && d.node(id).is_some_and(effects::clip_paints);
+                    (used || paints) && clips_shown(holder)
+                }
+                Clips::Part { holder, .. } => used && clips_shown(holder),
+                Clips::Nothing => shows && !region_unpainted(d, id),
+            };
+            let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
+            let graphics_show = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
             let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, &finish));
+            // Output draws such type live.
+            if graphics_show && out.as_ref().is_ok_and(|out| live_clips.graphics_stay(d, id, out.as_ref())) {
+                return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+            }
             if incomplete && !keeps_effects {
-                if shows {
+                if counts {
                     return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
                 }
                 // Type that does not show stays type, with its effects.
@@ -4585,11 +4635,15 @@ fn outline_kept(
                 let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
                 let outlined = match outlined {
                     // The outlines take the place of the shape and its geometry effects.
+                    Ok((Some(_), _)) if incomplete && region_unpainted(d, l.id) => continue,
                     Ok((Some(_), _)) if incomplete => Err(EngineError::Other(EFFECT_INCOMPLETE.into())),
                     outlined => outlined,
                 };
                 match outlined {
-                    Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
+                    Ok((Some(mut new), _)) => {
+                        new.take_text_wrap(l);
+                        put(d, l.id, new, &mut root)?;
+                    }
                     Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),
                     // A shape hidden, clipped out or outside the output keeps strokes that cannot be outlined.
                     Ok((None, _)) | Err(_) => {}
@@ -4669,6 +4723,33 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
+    /// when it is above the other. The objects keep their order.
+    #[test]
+    fn whole_roots_get_the_repeater_budget_before_incomplete_roots() {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |side| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        grid.distorted = true;
+        let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let first = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let second = d.reid(&first);
+        let (first_id, second_id) = (first.id, second.id);
+        let cost = effects::bake_art(&mut d, &second).unwrap().count_with_masks();
+        let tmp = isolated_doc(&d, vec![first, second]);
+
+        let baked = effects::with_repeater_allowance(cost, || bake_whole_roots_first(tmp, &[false, false], &[true, false]));
+        let children = baked.layers[0].children().unwrap();
+        assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [first_id, second_id]);
+        assert!(matches!(children[0].kind, NodeKind::Repeat(_)));
+        assert!(matches!(children[1].kind, NodeKind::Group { .. }));
+    }
 
     /// A brush counts as able to paint see-through art when type in its art has a brush on its frame or
     /// type path, as when the brush is on the type itself.

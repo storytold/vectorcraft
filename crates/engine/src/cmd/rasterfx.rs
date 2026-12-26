@@ -718,7 +718,8 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
 }
 
 /// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
-/// that is its only visible raster effect and is its own (not a fill's or a stroke's): made of `n`
+/// that is its only visible raster effect and is its own, or that of its one fill or stroke when
+/// Transform effects move the image ([`one_item_image`]): made of `n`
 /// without that effect and without its transparency, which stays on the object. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
@@ -803,11 +804,14 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
 /// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
 /// that move or copy the image, without the Rasterize effect and without its transparency; that
 /// effect's options; and the maps those Transform effects place the image by, the lowest first,
-/// without those that flatten it. A Rasterize effect that makes its image of what Transform effects
-/// place of an earlier one's keeps the raster effects listed before it in the art. `None` when `n`
-/// has other raster effects, when the last one is not a Rasterize effect of its own, or when those
-/// Transform effects flatten every placement.
+/// without those that flatten it. The Rasterize effect is `n`'s own, or that of its one fill or stroke
+/// that paints, with an image that Transform effects move ([`one_item_image`]). One that makes its image
+/// of what Transform effects place of an earlier one's keeps the raster effects listed before it in the
+/// art. `None` when `n` has other raster effects, when the last one is not such a Rasterize effect, or
+/// when those Transform effects flatten every placement.
 fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Rasterize, Option<Vec<Affine>>)> {
+    let item = one_item_image(n);
+    let n = item.as_ref().unwrap_or(n);
     let fx = raster_fx(n);
     let [before @ .., RasterFx::Rasterize(r)] = &fx[..] else { return None };
     let r = *r;
@@ -832,13 +836,24 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
     let mut whole = effect_source(n);
     if !before.is_empty() {
         // The limits on placed images count this effect, so they apply before it is taken out.
-        whole.appearance.effects = effects::staged_effects(&whole.appearance.effects, &[], n.id.0);
+        whole = effects::staged(&whole, &[]);
     }
     whole.appearance.effects.remove(at);
     if !before.is_empty() && vectorcraft_render::rasterize_stage(d, &whole).is_none() {
         return None;
     }
     Some((whole, r, maps))
+}
+
+/// The one fill or stroke of path or compound path `n` that paints, as a path of its own, when
+/// Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]) and `n` has
+/// no raster effect around it.
+fn one_item_image(n: &Node) -> Option<Node> {
+    let group = effects::item_image_group(n).filter(|g| g.appearance.effects.is_empty())?;
+    match &group.children()?[..] {
+        [image] => Some(Node::clone(image)),
+        _ => None,
+    }
 }
 
 /// Does `map`, one of those a Rasterize image is placed by ([`vectorcraft_render::rasterize_stage`]),
@@ -903,6 +918,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
             (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
+            inner.extras_mut().wrap = None;
             // Knockout is between the object's own parts (a blend's steps): it stays with them,
             // so the image doesn't knock out the art over it.
             m.knockout = Default::default();
@@ -1316,7 +1332,9 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
     if let Some(group) = effects::placed_image_group(n) {
         // Shadows and outer glows stay effects of the group, around the images in it.
         if below_only(&group) {
-            return staged(out, &group, report);
+            let mut images = staged(out, &group, report)?;
+            separate_ids(out, &mut images);
+            return Some(images);
         }
         // What changes the art of the group, such as a blur, changes all its images together.
         let mut v = n.clone();
@@ -1344,6 +1362,17 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         changed = true;
     }
     changed.then_some(m)
+}
+
+/// Give the members of `group`, the images and paths of several fills and strokes of one object
+/// ([`effects::item_image_group`]), ids of their own. A member whose geometry effects are still to be
+/// applied keeps the object's, which seeds them.
+fn separate_ids(out: &mut Document, group: &mut Node) {
+    let mut seen = std::collections::HashSet::from([group.id]);
+    let Some(members) = group.children_mut().filter(|c| c.len() > 1) else { return };
+    for c in members.iter_mut().filter(|c| !effects::needs_bake(c)) {
+        effects::fresh_ids(out, Arc::make_mut(c), &mut seen);
+    }
 }
 
 /// `n` as an empty group, which draws nothing.
@@ -1394,7 +1423,7 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
 /// effects after those ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
-    effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
+    effects::rasterize_stage(n).is_some()
         || effects::placed_image_group(n).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))

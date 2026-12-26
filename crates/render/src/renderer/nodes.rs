@@ -156,7 +156,7 @@ impl Renderer {
     /// Cached cull bounds of a node (containers union their cached children), symbol instances
     /// measured by their art box from `symbols`.
     pub(crate) fn bounds_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(symbols, a, None)
+        self.bounds_with_patch(symbols, a, None, self.knockout)
     }
 
     /// `a` as it is drawn and measured in Outline view (`outline`): without its own effects, which
@@ -208,10 +208,10 @@ impl Renderer {
     }
 
     pub(crate) fn frame_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f))
+        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f), self.knockout)
     }
 
-    fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>) -> Option<Rect> {
+    fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>, enclosing_knockout: bool) -> Option<Rect> {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
@@ -219,7 +219,7 @@ impl Renderer {
         // In Outline view an object is measured without its effects, as it is drawn there.
         let outline = LayerMode::now().is_some_and(|m| m.outline);
         if let Some(plain) = self.plain_in(outline, a) {
-            return self.bounds_with_patch(symbols, &plain, patch);
+            return self.bounds_with_patch(symbols, &plain, patch, enclosing_knockout);
         }
         // Undo may restore a layer that still has cached parent geometry. Rebuild its
         // child boxes once if this is the sole large layer and it has not been checked yet.
@@ -247,6 +247,8 @@ impl Renderer {
         }
         let b = match &a.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
+                let knockout = a.knocks_out(enclosing_knockout);
+                let uses_shapes = effects::has_pathfinder(a) || a.is_compound_shape() || a.extras().shaper.is_some();
                 let mut boxes = collect_flat.then(|| Vec::with_capacity(children.len()));
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
@@ -263,7 +265,12 @@ impl Renderer {
                             Some(known) => known.bounds,
                             None => {
                                 let _mode = enter_layer(c);
-                                let bounds = self.bounds_with_patch(symbols, c, patch);
+                                let mut measure = || self.bounds_with_patch(symbols, c, patch, knockout);
+                                let bounds = if effects::requires_whole_effects() && !outline && !knockout && !uses_shapes && c.opacity <= 0.0 {
+                                    effects::measuring_effects(measure)
+                                } else {
+                                    measure()
+                                };
                                 if let Some(entry) = wide.as_mut().and_then(|(w, _)| w.get_mut(i))
                                     && !matches!(c.kind, NodeKind::Layer { .. })
                                     && !c.is_ruler_guide()
@@ -337,7 +344,7 @@ impl Renderer {
                 let mut acc: Option<Rect> = None;
                 for c in children.iter().filter(|c| c.visible) {
                     let _mode = enter_layer(c);
-                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch, enclosing_knockout));
                     if patch.is_some_and(Frame::patch_rejected) {
                         return None;
                     }
@@ -395,7 +402,11 @@ impl Renderer {
         for c in items.iter().filter(|c| c.visible) {
             let _mode = enter_layer(c);
             // Members use cached bounds; generated pieces stay outside the geometry cache.
-            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            let b = if members.contains(&Arc::as_ptr(c)) {
+                self.bounds_with_patch(symbols, c, patch, self.knockout)
+            } else {
+                brush_fx::cull_bounds(symbols, c)
+            };
             acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
                 return None;
@@ -735,9 +746,7 @@ impl Renderer {
         {
             return self.draw_arc(ctx, f, &plain);
         }
-        // Art at 0% opacity adds nothing, so what it can't draw in full does not count.
-        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
-        if !f.opts.outline && !self.knockout && strict && self.object_composite(f, a).0 <= 0.0 {
+        if self.adds_nothing_strictly(f, a) {
             return;
         }
         if f.patch_rejected() || self.skipped(f, a) {
@@ -764,6 +773,14 @@ impl Renderer {
             return;
         }
         self.draw_arc_body(ctx, f, a);
+    }
+
+    /// Whether `a` is at 0% opacity, where it adds nothing, in a render that requires complete outlines
+    /// or whole effects: what `a` can't draw in full does not count then. In a knockout group it still
+    /// removes the art below it.
+    fn adds_nothing_strictly(&self, f: &Frame, a: &Node) -> bool {
+        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+        strict && !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0
     }
 
     /// Draw `a` through its opacity mask when it has one. Forced roots draw regardless of their
@@ -806,6 +823,9 @@ impl Renderer {
     pub(crate) fn draw_forced_arc(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
             return self.draw_forced_arc(ctx, f, &plain);
+        }
+        if self.adds_nothing_strictly(f, a) {
+            return;
         }
         if !self.draw_masked_arc(ctx, f, a, true) {
             self.draw_node(ctx, f, a, true);
@@ -1149,6 +1169,16 @@ impl Renderer {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                // In a strict render, an effect that can't be applied on a clipping path does not count
+                // when neither the path nor what it clips draws anything.
+                let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+                if strict && !knockout && !self.is_shape(n) && !fx::has_object_fx(n) {
+                    let mut drawn = [&background, &fill, &stroke].into_iter().flatten().chain(children.iter().skip(1));
+                    let left_out = |c: &Node| crate::node_checks::left_out(f.opts, f.doc, c);
+                    if !drawn.any(|c| crate::node_checks::may_draw(c, false, &left_out)) {
+                        return;
+                    }
+                }
                 let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
                 if let Some(background) = &background {
                     self.draw_clip_part(ctx, f, background, &mut shared);
