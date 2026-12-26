@@ -93,11 +93,9 @@ pub(crate) struct Exporter<'a> {
     warp_size: Option<images::SharedSize>,
     /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern),
     /// the linked file and the type being written, which places the art in it: images are resampled,
-    /// distorted images are cut and strokes are outlined for their size under it.
+    /// distorted images are cut, and strokes and the clips outside them are outlined for their size
+    /// under it.
     tile_placement: craft_geom::Affine,
-    /// How much the text space of the type being drawn enlarges the art, which
-    /// [`Self::tile_placement`] leaves out: clips outside strokes are as fine as both ask for.
-    around_stretch: f64,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
