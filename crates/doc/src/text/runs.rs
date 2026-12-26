@@ -163,7 +163,7 @@ fn fraction(x: f64) -> f64 {
 
 /// `path` run the other way, each point as far from its new start as it was from its old end
 /// (the subpaths in reverse order, a closed one keeping its first anchor first).
-pub(super) fn reverse_from_end(path: &mut PathData) {
+pub(crate) fn reverse_from_end(path: &mut PathData) {
     path.subpaths.reverse();
     for sp in &mut path.subpaths {
         sp.reverse();

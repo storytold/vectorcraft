@@ -21,6 +21,7 @@ pub mod edit;
 pub mod embed;
 mod features;
 mod file_font;
+mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
@@ -59,6 +60,7 @@ pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
     build_merged_file_font, can_write_file_glyph,
 };
+pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DocumentFont, DocumentFontFile, FALLBACK_FAMILY, FaceRequest,
     FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory,

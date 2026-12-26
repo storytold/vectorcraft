@@ -453,7 +453,8 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// After an edit: put the objects of every Objects on Path group that changed back on its path
 /// ([`place`]), inner groups first. Only the parts of the tree that the edit changed are searched.
-/// Returns the groups that placing changed.
+/// Returns the groups that placing changed. Text that follows a path goes back along it after
+/// that ([`super::fitted_text::refresh`]).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
     let mut groups = vec![];
     changed_groups(&before.layers, &doc.layers, &mut groups);
@@ -464,6 +465,7 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
             placed.push(*id);
         }
     }
+    super::fitted_text::refresh(before, doc);
     placed
 }
 

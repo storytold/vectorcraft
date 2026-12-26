@@ -503,6 +503,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Double-click the tool", true),
             (" for options", false),
         ],
+        "fitTextToPath" => &[
+            ("Click", true),
+            (" on a path or at a distance from it to run the selected text along it there  |  ", false),
+            ("Esc", true),
+            (" to go back to the last tool", false),
+        ],
         "symbolSprayer" => &[
             ("Click or drag", true),
             (" to spray symbols  |  ", false),

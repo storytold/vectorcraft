@@ -278,6 +278,11 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
         }
     });
     if !renamed.is_empty()
+        && let Some(children) = node.children_mut()
+    {
+        crate::fitted_text::rename(children, &renamed);
+    }
+    if !renamed.is_empty()
         && let Some(extras) = node.extras_if_any()
     {
         if let Some(bounds) = &mut extras.clip_paint_bounds {

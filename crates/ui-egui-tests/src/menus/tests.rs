@@ -275,6 +275,38 @@ fn dynamic_text_is_a_checked_type_menu_item() {
     assert_eq!(checked(&app, id, &Value::Null), Some(true), "both on");
 }
 
+/// Type › Fit Text to Path is enabled for one text object, and Break Path Text Apart for text that
+/// follows a path or the group that holds both.
+#[test]
+fn fit_text_to_path_and_break_apart_are_type_menu_items() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let ids = ["type.fitTextToPath", "type.breakPathText"];
+    let type_menu = menu_nodes("Type");
+    let rows = command_rows(&type_menu).into_iter();
+    let items: Vec<&str> = rows.filter(|(_, id, params)| ids.contains(id) && params.is_null()).map(|(label, ..)| label).collect();
+    assert_eq!(items, ["Fit Text to Path", "Break Path Text Apart"]);
+    let path = app.run("path.create", json!({"d": "M60 150 L340 150"})).unwrap()["id"].clone();
+    assert_eq!(ids.map(|id| enabled(&app, id)), [false, false], "a path");
+    let text = app.run("text.create", json!({"x": 40, "y": 60, "text": "Along"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    assert_eq!(ids.map(|id| enabled(&app, id)), [true, false], "point type");
+    app.run("select.set", json!({"ids": [path, text]})).unwrap();
+    assert_eq!(ids.map(|id| enabled(&app, id)), [true, false], "a path and point type");
+    let reply = app.run(ids[0], json!({})).unwrap();
+    assert_eq!((&reply["path"], &reply["text"], &reply["distance"]), (&path, &text, &json!(0.0)));
+    let text_id = vectorcraft_doc::NodeId(text.as_u64().unwrap());
+    let doc = &app.session.doc().unwrap().doc;
+    let (placed, _) = vectorcraft_doc::fitted_text::fitted(doc.node(text_id).unwrap()).unwrap();
+    assert_eq!(placed.kind.path_span(), Some((0.0, 1.0)));
+    assert_eq!(ids.map(|id| enabled(&app, id)), [true, true], "the group");
+
+    let another_path = app.run("path.create", json!({"d": "M60 200 L340 200"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [reply["id"], another_path]})).unwrap();
+    assert_eq!(ids.map(|id| enabled(&app, id)), [true, true], "a fitted group and a path");
+    assert_eq!(app.run(ids[0], json!({})).unwrap(), json!({"tool": "fitTextToPath"}));
+}
+
 /// Type › Size ends with a separator and Other…, which runs `type.highlightFontSize`: dimmed
 /// without a document, enabled with one, for the selected type or new type, and never checked.
 #[test]

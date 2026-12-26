@@ -25,6 +25,7 @@ pub mod distort;
 pub mod draw2;
 pub mod drawn;
 pub mod extra;
+pub mod fit_text;
 pub mod guides;
 pub mod intertwine;
 pub mod meshblend;
@@ -518,6 +519,8 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         quickpen::ID => Box::new(quickpen::QuickPenTool::default()),
         // Not in the toolbar: `file.place.queue` loads it.
         "place" => Box::new(place::PlaceTool::default()),
+        // Not in the toolbar: `type.fitTextToPath` loads it.
+        fit_text::ID => Box::new(fit_text::FitTextTool::default()),
         three_point_arc::ID => Box::new(three_point_arc::ThreePointArcTool::default()),
         other => symbolism::create(other)
             .or_else(|| builder::create(other))

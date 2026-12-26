@@ -4,11 +4,18 @@
 //! `imageTrace.make`). The view is a viewing aid only: exports, printing and Expand always use the
 //! tracing result, whatever it is set to. `made` names the objects the trace made ([`TraceMade`]).
 
-use crate::NodeId;
 use crate::node::Node;
+use crate::{NodeId, NodeKind};
 
 /// The name of an Image Trace object: a group of this name whose first member is its source image.
 pub const TRACE_NAME: &str = "Image Trace";
+
+/// Whether `n` is an Image Trace object, by its name and first member.
+pub fn is_trace_group(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: false, .. })
+        && n.name.as_deref() == Some(TRACE_NAME)
+        && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
+}
 
 /// The key of an Image Trace object's `trace` settings that names the objects its trace made.
 pub const TRACE_MADE: &str = "made";

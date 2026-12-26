@@ -40,6 +40,7 @@ mod dynamic_text;
 mod emptytype;
 mod file;
 mod fileinfo;
+mod fitted_text;
 mod flatpresets;
 mod flatpreview;
 mod flatten;

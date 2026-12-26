@@ -434,11 +434,12 @@ impl Node {
     }
 
     /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
-    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
+    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt). None for
+    /// type that follows another object's path ([`crate::TextObject::fitted`]): that path is the one to edit.
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
-            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            NodeKind::Text(t) if self.extras().perspective.is_none() && t.fitted.is_none() => t.type_path().map(std::borrow::Cow::Owned),
             _ => None,
         }
     }

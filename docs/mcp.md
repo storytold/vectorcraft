@@ -25990,6 +25990,57 @@ object's brackets.
 {"name":"run_command","arguments":{"command":"type.pathCenter.top","params":{}}}
 ```
 
+## Fit Text to Path
+
+`type.fitTextToPath {path?, id?|ids?, at?, distance?, start?, contour?}` (Type › Fit Text to Path) runs one text object
+along the path or compound path `path`, at a distance from it. This is VectorCraft's own behavior. The text becomes
+type on a path in a group with `path`, above it. `path` stays an object of its own and keeps its fill and stroke. The
+text keeps its font, its drawn size, its paragraphs and its thread, and several paragraphs run together along the path.
+Its rotation and the frame of area type go. `distance` is in points from the path to the baseline: above 0 the text
+stands off the path on the side its letters rise to, below 0 on the other side. `start` is a fraction from 0 to 1 of
+the baseline path's length in text space. It sets where left-aligned text starts, the middle of centered text or
+the end of right-aligned text. `at` gives a point in document space and supplies any omitted distance, subpath
+or placement along it. Placement uses the nearest point on the baseline path in document space.
+`contour` picks a subpath. On an open path, text that would run past the end moves back to fit; text longer than the
+path starts at its start and overflows. Placing the text along another path moves it there, and text placed along a path
+that already has some joins that group. Guides, clipping paths, locked or hidden objects, objects in perspective and
+parts of live objects are refused. A distance is refused if the path has no room or the offset is too complex.
+The command is one undo step and replies `{id, text, path, distance}` with the group's `id`, and `overflow` when
+text does not fit.
+
+To fit text without a pointer, select exactly one text object directly and one eligible path or compound path,
+then choose Type › Fit Text to Path or call the command with empty parameters. It fits the text at distance 0
+and start 0 and returns the same placement result as a call with `path`. With any other selection containing one
+text object, the menu item loads the preview tool and replies `{tool}`. The path under the pointer shows the text
+and the distance. Click to place the text or press Escape to return to the previous tool.
+
+```json
+{"name":"run_command","arguments":{"command":"type.fitTextToPath","params":{"id":12,"path":7,"distance":6,"start":0.25}}}
+```
+
+The text follows its path: after an edit that reshapes, moves or transforms the path, the text runs along it again at
+the same distance with its brackets at the same fractions of its length. If the path opens and splits the text's
+span, the longer piece of the span stays. If the path closes, text that ran to its end still ends there.
+Text moved on its own goes back to its path.
+If an edit leaves no room at that distance or the offset exceeds the segment or work limit, the text runs on the
+contour itself and keeps its stored distance. It returns to that distance when the offset can be made again.
+Where the distance fits only in separate parts of a path, such as the two ends of a dumbbell, the text
+runs in the longest one. Text that leaves the group, or whose path or subpath is deleted or leaves it, stays where it is
+as ordinary type on a path. The anchors of the text's own path are not editable: `text.reshapePath` and `text.setPathHandle` refuse it.
+
+`type.pathTextDistance {distance, id?|ids?}` changes the distance of the selected text, and with the Selection tool so
+does dragging the text toward or away from its path. `type.pathOptions` and the brackets work as on other type on a
+path; `flip` puts the text on the other side of its path. With the Direct Selection tool, a round handle at the end of
+the text sets the tracking of all of its characters. On an open path the handle can extend along the tangent past
+the endpoint, where dragging it back toward the path reduces tracking.
+
+`type.breakPathText {id?|ids?}` (Type › Break Path Text Apart) makes the text point type on a straight line from where
+its first character was, and takes the group apart when no other text in it follows the path. A group with an opacity,
+effect or appearance of its own stays. It replies `{ids, texts, paths}` and selects the objects. Both commands refuse
+locked or hidden text, and `type.breakPathText` also refuses text that is a part of a live object. Text with Dynamic
+Text on goes along a path at the size it is drawn at, with Dynamic Text off, and a frame that `text.thread.add` adds
+does not follow the path.
+
 ## Dynamic Text
 
 `type.dynamicText {on?: bool, ids?}` (Type › Dynamic Text, and the Contextual Task Bar for type on a path) turns

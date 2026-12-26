@@ -29,6 +29,7 @@ pub mod decode;
 pub mod dependencies;
 pub mod depth;
 pub mod dimension;
+pub mod fitted_text;
 pub mod flare;
 pub mod generated;
 pub mod graph;
