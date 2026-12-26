@@ -22,10 +22,8 @@ fn file(groups: &[(&str, &str)], extra: &str, content: &str, config: &str) -> Ve
     objects.push(if extra.is_empty() { "<< >>".into() } else { fill(extra) });
     let last = format!("{} 0 R", first_extra(1) + groups.len());
     let properties: String = refs.iter().enumerate().map(|(i, r)| format!("/G{i} {r} ")).collect();
-    let page = PdfPage {
-        resources: format!("/Properties << {properties}/M {last} >> /XObject << /F {last} >>"),
-        ..PdfPage::new(100.0, 100.0, content)
-    };
+    let page =
+        PdfPage { resources: format!("/Properties << {properties}/M {last} >> /XObject << /F {last} >>"), ..PdfPage::new(100.0, 100.0, content) };
     let catalog = format!("/OCProperties << /OCGs [{}] /D << {} >> >> ", refs.join(" "), fill(config));
     let objects: Vec<&str> = objects.iter().map(String::as_str).collect();
     pdf_with_catalog(&[page], &objects, &catalog, None)
