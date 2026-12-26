@@ -68,9 +68,10 @@ impl SymbolOverride {
             NodeKind::Text(t) => {
                 let grows = |new: &Option<Paint>, old: &Paint| new.as_ref().is_some_and(|p| p.contour_outset() > old.contour_outset());
                 let strokes = self.stroke.as_ref().is_some_and(|p| !p.is_none());
-                t.runs.iter().map(|r| &r.style).any(|s| {
-                    strokes && (s.stroke.is_none() || s.stroke_width == 0.0) || grows(&self.stroke, &s.stroke) || grows(&self.fill, &s.fill)
-                })
+                t.runs
+                    .iter()
+                    .map(|r| &r.style)
+                    .any(|s| strokes && (s.stroke.is_none() || s.stroke_width == 0.0) || grows(&self.stroke, &s.stroke) || grows(&self.fill, &s.fill))
             }
             _ => {
                 let painted = self.painted(n);

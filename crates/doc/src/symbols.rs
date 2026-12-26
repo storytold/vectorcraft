@@ -6471,8 +6471,7 @@ mod tests {
         symbol(&mut d, "Shape", vec![group]);
         for xf in [Affine::IDENTITY, Affine::scale(2.0)] {
             let mut n = instance(&mut d, "Shape", xf);
-            n.extras_mut().symbol_overrides =
-                vec![crate::SymbolOverride { path: vec![0, 0], stroke: Some(black.clone()), ..Default::default() }];
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { path: vec![0, 0], stroke: Some(black.clone()), ..Default::default() }];
             let drawn = crate::symbol_overrides::dynamic_art(&d.symbols[0].art, &n);
             let drawn = d.place_symbol_art("Shape", &drawn, xf).unwrap();
             let (geometry, expected) = (drawn.geometric_bounds().unwrap(), drawn.visual_bounds().unwrap());
