@@ -381,16 +381,7 @@ pub(crate) fn swatch_shape(defaults: &PaintDefaults, fill: bool, paint: Paint) -
 impl NewArt {
     /// A plain look: `appearance`, full opacity, no link.
     pub(crate) fn plain(appearance: Appearance) -> Self {
-        Self {
-            appearance,
-            opacity: 1.0,
-            blend: BlendMode::Normal,
-            style: None,
-            styled: false,
-            unit_box: false,
-            fill_shape: None,
-            stroke_shape: None,
-        }
+        Self { appearance, opacity: 1.0, blend: BlendMode::Normal, style: None, styled: false, unit_box: false, fill_shape: None, stroke_shape: None }
     }
 
     /// A plain look with only a fill: `paint`, which is the fill (`fill`) or stroke of `defaults`
@@ -615,9 +606,7 @@ impl Session {
             Some(SwatchPlace::Gradient { .. }) => {
                 let swatch = self.paint.shown(from);
                 let fits = |bounds| lies_as(&paint, &new_art_paint_on(&swatch, bounds));
-                if matches!(n.kind, NodeKind::Text(_))
-                    && n.appearance.item_of_kind(item, fill).is_none()
-                    && (!fill || n.extras().colorize.is_none())
+                if matches!(n.kind, NodeKind::Text(_)) && n.appearance.item_of_kind(item, fill).is_none() && (!fill || n.extras().colorize.is_none())
                 {
                     // The characters' paints lie in text space.
                     let fits_box = |stroke: bool, item| n.proxy_paint(stroke, item).is_some_and(|(_, _, bounds)| fits(Some(bounds)));
@@ -736,9 +725,7 @@ impl Session {
             stacked.items.extend(ap.items);
             stacked.effects.extend(ap.effects);
             let kept_place = |fill| {
-                self.paint
-                    .swatch_place(fill)
-                    .filter(|_| stacked.paint_at(None, fill).is_some_and(|paint| lies_as(paint, &self.paint.shown(fill))))
+                self.paint.swatch_place(fill).filter(|_| stacked.paint_at(None, fill).is_some_and(|paint| lies_as(paint, &self.paint.shown(fill))))
             };
             let places = SwatchPlaces { fill: kept_place(true), stroke: kept_place(false) };
             let (opacity, blend, _) = self.new_art_transparency();

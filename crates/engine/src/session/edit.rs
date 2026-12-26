@@ -3037,19 +3037,8 @@ fn take_changed_paints(
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
 ) {
-    let vectorcraft_tools::PaintDefaults {
-        fill,
-        stroke,
-        places,
-        stroke_width,
-        appearance,
-        opacity,
-        blend,
-        style,
-        style_doc,
-        inherited,
-        patterns,
-    } = now;
+    let vectorcraft_tools::PaintDefaults { fill, stroke, places, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
+        now;
     target.patterns.take(patterns, &left.patterns, left.fill != *fill, left.stroke != *stroke, left.appearance != *appearance);
     target.places.take(places, &left.places, left.fill != *fill, left.stroke != *stroke);
     if left.fill != *fill {

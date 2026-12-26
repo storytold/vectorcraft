@@ -517,9 +517,14 @@ fn a_script_gives_a_path_the_shape_of_the_current_stroke_swatch() {
 }
 
 /// Applies a brush with `command` to a rectangle without a painted stroke and to one without a stroke
-/// item, with the swatch "Glow" as the current stroke, and checks the stroke that each one gets.
+/// item, with the swatch "Glow" as the current stroke, and checks the stroke that each one gets. A
+/// rectangle with a painted stroke keeps its color.
 fn assert_brush_gives_the_stroke_swatch(command: &str, params: Value) {
     let mut s = glow();
+    run(&mut s, "paint.setStroke", json!({"color": "#ee2222"}));
+    let painted = rect(&mut s, 700.0, 100.0, 100.0);
+    let color = paint_of(&s, painted, false);
+    run(&mut s, "select.none", json!({}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
     let ids = [rect(&mut s, 100.0, 100.0, 100.0), rect(&mut s, 400.0, 100.0, 100.0)];
     s.edit("Remove stroke", |d, _| {
@@ -530,8 +535,10 @@ fn assert_brush_gives_the_stroke_swatch(command: &str, params: Value) {
     run(&mut s, "select.none", json!({}));
     run(&mut s, "paint.setStroke", json!({"swatch": "Glow"}));
     let mut p = params;
-    p["ids"] = json!([ids[0].0, ids[1].0]);
+    p["ids"] = json!([ids[0].0, ids[1].0, painted.0]);
     run(&mut s, command, p);
+    let stroke = s.doc().unwrap().doc.node(painted).unwrap().appearance.stroke().unwrap().clone();
+    assert!(stroke.brush.is_some() && stroke.paint == color, "{command}: {stroke:?}");
     for (id, x) in [(ids[0], 150.0), (ids[1], 450.0)] {
         let stroke = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
         assert!(stroke.brush.is_some() && stroke.width > 0.0, "{command}: {stroke:?}");
