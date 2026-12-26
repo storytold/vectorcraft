@@ -22,8 +22,9 @@
 //!   document's coordinate limit.
 //! - A new height of area type's frame along the frame's own axes turns Auto Size off, as resizing
 //!   the frame does. The height it has already leaves Auto Size on.
-//! - Opening a closed path removes an end bracket at or before the start, which leaves an open path
-//!   no room for text.
+//! - Opening a closed path removes an end bracket before the start or within 1e-9 of the path's
+//!   length after it, which leaves an open path no room for text, and moves a start at the path's
+//!   end to its start.
 //! - The points of a type path are selected together: `PathPoint.selected` selects or deselects the
 //!   whole type path, so the last value assigned to any point is the value of all, and
 //!   `selectedPathPoints` gives all its points or none. Selecting it is what a click on one of its

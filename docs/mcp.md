@@ -6509,8 +6509,8 @@ through `$`:
   height of an area type frame along the frame's own axes turns Auto Size off. For a frame turned by 90 degrees, a new
   `width` makes that change and a new `height` does not. Setting the height the path already has leaves Auto Size on. A
   type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
-  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket at or
-  before the start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
+  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket before
+  the start or within 1e-9 of the path's length after it, and moves a start at the path's end to its start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
   hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `clipping`, `guides`, `note`,
   `polarity` and `resolution` throw an error that says they are not available yet.
 
