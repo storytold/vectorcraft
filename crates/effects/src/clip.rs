@@ -221,6 +221,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
     let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
+    empty.take_text_wrap(first);
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(rest);
     let pieces = m.children_mut()?;
@@ -307,7 +308,10 @@ fn members_cut(n: &Node) -> Option<Node> {
     if let Some(framed) = m.with_placed_frames(Some(&glyph_runs)) {
         m = framed;
     }
+    // With underlined type a shape can be past the budget that is within it by its glyphs.
+    let refused = crate::group::RefusedScope::with_own_hook();
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
+    drop(refused);
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
     if shapes.len() == members.len() && shapes.iter().zip(members.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
@@ -404,16 +408,15 @@ fn live_holds(n: &Node, test: fn(&Node) -> bool) -> bool {
     vectorcraft_doc::live::is_live(n) && holds(n, test)
 }
 
-/// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
-/// [holds an operation or a distortion](holds_operation), with the live objects in that art evaluated
-/// too and the effects of each on its group, but for its visible Pathfinder effects, which do nothing
-/// on a live object ([`vectorcraft_doc::Effect::goes_on_art`]). A placed document in that art is the
-/// path of its frame, with its effects ([`Node::placed_frame`]). The operations and effects in the art
-/// are left for [`clip_effects_applied`], which flattening reaches with the same art. All the objects
+/// Live object `n`, a clipping path or part of one that [holds an operation or a
+/// distortion](holds_operation), as the group of the art it clips by, with the live objects in that art
+/// evaluated too and the effects of each on its group, but for its visible Pathfinder effects, which do
+/// nothing on a live object ([`vectorcraft_doc::Effect::goes_on_art`]). A placed document in that art is
+/// the path of its frame, with its effects ([`Node::placed_frame`]). The operations and effects in the
+/// art are left for [`clip_effects_applied`], which flattening reaches with the same art. All the objects
 /// made count against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing.
-/// `None` for any other object.
-fn operated_live_art(n: &Node) -> Option<Node> {
-    holds_operation(n).then(|| evaluated_clip_art(n, None))
+fn operated_live_art(n: &Node) -> Node {
+    evaluated_clip_art(n, None)
 }
 
 /// Live object `n` as [`operated_live_art`] gives one that holds an operation, whatever it holds. Live
@@ -809,9 +812,15 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
 /// visited in an inline graphic makes that graphic incomplete
-/// ([`crate::reshape::note_inline_art_left`]).
+/// ([`crate::reshape::note_inline_art_left`]). A live object that [holds an operation](holds_operation)
+/// is evaluated once `take` allows one more visit, and stays as it is, with its effects, otherwise.
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
-    if let Some(art) = operated_live_art(n) {
+    if holds_operation(n) {
+        if !take() {
+            crate::reshape::note_inline_art_left(|| true);
+            return None;
+        }
+        let art = operated_live_art(n);
         return Some(clip_effects_applied(&art, items, take).unwrap_or(art));
     }
     // A Pathfinder operation takes the members with their own effects, before the effects around them.
