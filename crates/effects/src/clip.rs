@@ -1100,7 +1100,8 @@ fn has_visible_effects(n: &Node) -> bool {
 }
 
 /// Whether the image covers the knockout outline. A triangle that no effect reshapes can reach half a
-/// point past the image, or as far as a warp cell does ([`vectorcraft_doc::live::is_warp_cell`]).
+/// point past the image ([`inset_triangle`]), or as far as a warp cell does
+/// ([`vectorcraft_doc::live::is_warp_cell`]).
 fn image_reaches_outline(piece: &Node) -> bool {
     /// How far a piece reaches past its cell, in points.
     const OVERLAP: f64 = 0.5;
@@ -1148,8 +1149,11 @@ fn path_points(path: &BezPath) -> Vec<craft_geom::Point> {
     points
 }
 
-/// Triangle `t` with each side moved inward by `by`, or by less so that it keeps half of its size.
+/// Triangle `t` with each side moved inward by `by`, or by less so that it keeps half of its size and
+/// no corner moves more than eight times `by`.
 fn inset_triangle(t: [craft_geom::Point; 3], by: f64) -> [craft_geom::Point; 3] {
+    /// How far a corner can move, as a multiple of how far a side moves.
+    const MAX_CORNER_REACH: f64 = 8.0;
     let sides = [t[1].distance(t[2]), t[2].distance(t[0]), t[0].distance(t[1])];
     let perimeter: f64 = sides.iter().sum();
     if perimeter <= 0.0 {
@@ -1158,6 +1162,12 @@ fn inset_triangle(t: [craft_geom::Point; 3], by: f64) -> [craft_geom::Point; 3] 
     let incenter = t.iter().zip(sides).fold(craft_geom::Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter)).to_point();
     let radius = signed_area(&t).abs() / perimeter;
     let scale = (1.0 - by / radius).max(0.5);
+    let scale = if by > 0.0 {
+        let farthest = t.iter().map(|p| p.distance(incenter)).fold(0.0, f64::max);
+        scale.max(1.0 - MAX_CORNER_REACH * by / farthest)
+    } else {
+        scale
+    };
     t.map(|p| incenter + (p - incenter) * scale)
 }
 
@@ -1530,6 +1540,40 @@ mod warp_tests {
         let perimeter: f64 = sides.iter().sum();
         let center = triangle.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
         im.xf = Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center);
+        assert!(!image_reaches_outline(&piece));
+    }
+
+    /// A thin piece grown by the overlap of a mesh counts as covered, and one whose image was shrunk away
+    /// from its ends does not.
+    #[test]
+    fn warp_outline_coverage_detects_uncovered_ends_of_a_thin_piece() {
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(1), NodeKind::Image(Box::new(im.clone())));
+        let mesh = live::mesh_warp_image(&n, &im, &|p| p, 1, false, false);
+        let mut piece = (**mesh.children().unwrap().first().unwrap()).clone();
+        let cell = [(0.0, 0.0), (100.0, 0.0), (100.0, 1.0)].map(Point::from);
+        let radius = 100.0 / (101.0 + cell[0].distance(cell[2]));
+        let center = Point::new(100.0 - radius, radius);
+        // The half-point overlap can move the farthest corner by four points.
+        let growth = 1.0 + 4.0 / cell[0].distance(center);
+        let triangle = cell.map(|p| center + (p - center) * growth);
+        let clip = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[0]);
+        let NodeKind::Path { path, .. } = &mut clip.kind else { panic!("a clipping path") };
+        *path = PathData::single(SubPath::polyline(&triangle, true));
+        assert!(image_reaches_outline(&piece));
+
+        let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("an image") };
+        let center = center.to_vec2();
+        im.xf = Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center) * im.xf;
         assert!(!image_reaches_outline(&piece));
     }
 
