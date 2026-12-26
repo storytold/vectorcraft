@@ -16515,7 +16515,7 @@ fn a_save_keeps_the_checks_of_warped_paths_from_type() {
     use vectorcraft_doc::{Appearance, Effect, NodeId};
     let (doc, looks) = warped_type_doc(2);
     let type_opens = |save: &mut WarpedTypeSave| save.opens_live(&doc, doc.node(looks[0].slot).unwrap(), &looks[0].look, false);
-    let boxes = || (0..5).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
+    let boxes = || (0..10).map(|i| Rect::new(0.0, 0.0, 200.0 + 10.0 * f64::from(i), 100.0));
     let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
     appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0, "version": WARP_NET}), visible: true });
     let square = kurbo::Shape::to_path(&Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
@@ -16526,20 +16526,20 @@ fn a_save_keeps_the_checks_of_warped_paths_from_type() {
     assert!(!type_opens(&mut save), "every check is a path's");
     let mut save = WarpedTypeSave::new(boxes(), &[], &[None; MAX_CHECKED - 1]);
     assert!(type_opens(&mut save), "one check is left");
-    // 1,020 of the 1,024 comparisons are an envelope's or image's: a path on five pages has too few.
+    // 2,040 of the 2,048 comparisons are an envelope's or image's: a path on ten pages has too few.
     let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 52], &[None]);
     assert!(!save.path_opens_live(&doc, &path, &look, true));
     save.path_written();
     assert!(save.path_opens_live(&doc, &path, &look, false), "a hidden path is compared with no page");
-    // Room for one path on five pages: compared again until one is written.
+    // Room for one path on ten pages: compared again until one is written.
     let mut save = WarpedTypeSave::new(boxes(), &[None; MAX_CHECKED - 53], &[None]);
     assert!(save.path_opens_live(&doc, &path, &look, true));
     assert!(save.path_opens_live(&doc, &path, &look, true));
     save.path_written();
     assert!(!save.path_opens_live(&doc, &path, &look, true));
-    // The comparisons of envelopes on four pages away from the path's five count too: 1,020 of them
-    // leave too few, 1,016 leave enough.
-    let away = || (0..4).map(|i| Rect::new(1000.0, 0.0, 1200.0 + 10.0 * f64::from(i), 100.0));
+    // The comparisons of envelopes on eight pages away from the path's ten count too: 2,040 of them
+    // leave too few, 2,032 leave enough.
+    let away = || (0..8).map(|i| Rect::new(1000.0, 0.0, 1200.0 + 10.0 * f64::from(i), 100.0));
     for (envelopes, live) in [(MAX_CHECKED - 1, false), (MAX_CHECKED - 2, true)] {
         let there = vec![Some(Rect::new(1010.0, 10.0, 1090.0, 90.0)); envelopes];
         let mut save = WarpedTypeSave::new(boxes().chain(away()), &there, &[Some(Rect::new(0.0, 0.0, 100.0, 90.0))]);

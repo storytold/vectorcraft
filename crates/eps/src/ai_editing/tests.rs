@@ -18845,8 +18845,8 @@ fn a_path_with_a_warp_on_each_row_takes_one_check() {
 }
 
 /// Paths written as their drawn look wherever they draw (for a gradient that their Warp moves, for a
-/// freeform gradient, or in art cut to a clipping object that isn't a path), however many there are,
-/// take no check from type with a Warp.
+/// freeform gradient, in art cut to a clipping object that isn't a path, or as clipping paths), however
+/// many there are, take no check from type with a Warp.
 #[test]
 fn warped_paths_never_written_live_leave_the_checks_to_type() {
     let bent_stroke = || with_effect(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)), arc());
@@ -18855,6 +18855,7 @@ fn warped_paths_never_written_live_leave_the_checks_to_type() {
         ("a gradient that the Warp moves", false, vec![with_effect(graded_fill(sunset()), arc())]),
         ("a freeform gradient under a stroke with a Warp", false, vec![freeform(), bent_stroke()]),
         ("cut to a group", true, vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())]),
+        ("clipping paths", false, vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())]),
     ];
     for (what, cut, items) in cases {
         let mut doc = Document::new(200.0, 100.0);
@@ -18870,6 +18871,12 @@ fn warped_paths_never_written_live_leave_the_checks_to_type() {
             put(&mut doc, group);
         } else {
             for n in members {
+                let n = if what == "clipping paths" {
+                    let art = square(&mut doc, Rect::new(50.0, 40.0, 90.0, 60.0), Color::BLACK);
+                    group(&mut doc, vec![n, art], true)
+                } else {
+                    n
+                };
                 put(&mut doc, n);
             }
         }
@@ -18892,8 +18899,8 @@ fn warped_paths_never_written_live_leave_the_checks_to_type() {
 /// artboard.
 #[test]
 fn warped_paths_in_masks_leave_what_they_dont_use_to_type() {
-    // 64 paths compared with each of 16 artboards would take all 1,024 comparisons.
-    let cases = [("a pattern", crate::import::ENVELOPE_CHECKS, 1), ("a symbol", 64, 16), ("a layer", 64, 16)];
+    // 64 paths compared with each of 32 artboards would take all 2,048 comparisons.
+    let cases = [("a pattern", crate::import::ENVELOPE_CHECKS, 1), ("a symbol", 64, 32), ("a layer", 64, 32)];
     for (what, paths, boards) in cases {
         let mut doc = Document::new(200.0, 100.0);
         for i in 1..boards {
@@ -18905,7 +18912,7 @@ fn warped_paths_in_masks_leave_what_they_dont_use_to_type() {
         for _ in 0..paths {
             let fill = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc());
             // As wide as the artboards for the mask on a layer, so each path is on every one.
-            let wide = if what == "a layer" { 4_000.0 } else { 60.0 };
+            let wide = if what == "a layer" { 8_000.0 } else { 60.0 };
             members.push(painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, wide, 40.0)), vec![fill]));
         }
         let mask = group(&mut doc, members, false);

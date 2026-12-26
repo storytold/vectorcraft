@@ -2007,22 +2007,19 @@ impl Writer<'_> {
     }
 
     /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
-    /// ([`Self::with_style`]): those of a graph written as a graph and those in art cut to a clipping
-    /// object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
+    /// ([`Self::with_style`]): those of a graph written as a graph, clipping objects and those in art cut
+    /// to a clipping object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
     /// id. Art of opacity masks is not looked at. `designs`: what the graphs may still draw of the
     /// file's graph designs ([`Self::writes_graph`]).
     fn drawn_without_style(&self, n: &Node, within: bool, designs: &mut crate::ai_graph::Designs<'_>, out: &mut HashSet<NodeId>) {
         if within {
             out.insert(n.id);
         }
-        let cut = match &n.kind {
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                children.first().is_none_or(|c| super::clip_path(c).is_none())
-            }
-            _ => false,
-        };
+        let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+        let members = || n.children().into_iter().flatten();
+        let cut = clips && members().next().is_none_or(|c| super::clip_path(c).is_none());
         let within = within || cut || self.writes_graph(n, designs);
-        n.children().into_iter().flatten().for_each(|c| self.drawn_without_style(c, within, designs, out));
+        members().enumerate().for_each(|(i, c)| self.drawn_without_style(c, within || (clips && i == 0), designs, out));
     }
 
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
