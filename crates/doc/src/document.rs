@@ -425,6 +425,12 @@ impl Document {
         self.next_id = self.next_id.max(id);
     }
 
+    /// Makes the next id at most `id`, what [`Self::peek_next_id`] gave before art was made that is
+    /// now dropped, so the ids of that art are given out again. Art that is kept must not have them.
+    pub fn take_back_ids(&mut self, id: u64) {
+        self.next_id = self.next_id.min(id);
+    }
+
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
     /// the objects outside the layer tree (opacity-mask art, symbols, graph designs and patterns)
     /// whose id is missing or already taken a new one, so each stored object has an id of its own.

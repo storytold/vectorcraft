@@ -449,6 +449,72 @@ fn copies_without_room_leave_a_3d_shape_its_own_gradient() {
     assert_eq!(without_copies(starts), vec![Some(100.0)]);
 }
 
+/// The copies of a shape in a gradient under a 3D effect are counted before they are made: without room
+/// for any, only the outline of the first one is made, to tell whether it can be drawn.
+#[test]
+fn copies_of_a_3d_shape_without_room_are_not_made() {
+    use crate::distort::COPIES_MADE;
+    use vectorcraft_doc::live::with_copy_room;
+    let n = with(with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 150.0, "copies": 20})), EXTRUDE, json!({}));
+    let made = |room: usize| {
+        COPIES_MADE.set(0);
+        let (meshes, copies) = with_copy_room(room, || three_d_meshes(&n).unwrap().len());
+        (meshes, copies.cut, COPIES_MADE.get())
+    };
+    let (meshes, cut, count) = made(80);
+    assert!(meshes == 21 && !cut && count >= 20, "{meshes} meshes, {count} copies");
+    // GUARDS: all the copies were made before their anchors were counted.
+    assert_eq!(made(0), (1, true, 1));
+}
+
+/// Shapes whose copies don't fit together, and of which a later copy is too far off to draw, each keep
+/// the copies that can be drawn, as they do without a limit.
+#[test]
+fn copies_too_far_off_stay_in_one_outline_with_little_room() {
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room};
+    let step = [crate::new_effect("distort.transform", &json!({"scaleH": 1000.0, "copies": 4})).unwrap()];
+    let copied = || {
+        let square = |x: f64| {
+            let path = shapes::rectangle(Rect::new(x, 0.0, x + 5.0e5, 10.0));
+            Profile::new(path, FillRule::NonZero, vec![AppearanceItem::Fill(FillLayer::new(red_to_blue()))])
+        };
+        let mut shapes = vec![square(0.0), square(5.0e5)];
+        carried::reshape(&step, &mut shapes, &GeomContext::default(), carried::Room { most: carried::MAX_APART, drawn: carried::Drawn::Every });
+        shapes.iter().map(|s| s.path.anchor_count()).collect::<Vec<_>>()
+    };
+    let whole = copied();
+    assert!(whole.len() == 2 && whole.iter().all(|anchors| *anchors > 4), "{whole:?}");
+    let most = whole.iter().map(|anchors| anchors - 4).max().unwrap();
+    assert_eq!(with_copy_room(most, copied), (whole, CopiesMade { copied: true, cut: false }));
+}
+
+#[test]
+fn a_rotated_diamond_within_reach_keeps_its_gradient_without_copy_room() {
+    use crate::distort::{MAX_REACH, transform_affine, within_reach};
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room};
+
+    let x = MAX_REACH - 150.0;
+    let radius = 120.0;
+    let points = [Point::new(x - radius, 0.0), Point::new(x, -radius), Point::new(x + radius, 0.0), Point::new(x, radius)];
+    let path = PathData::new(vec![craft_geom::SubPath::polyline(&points, true)]);
+    let step = crate::new_effect("distort.transform", &json!({"rotate": 45.0, "reference": 4, "copies": 1})).unwrap();
+    let b = path.bounds().unwrap();
+    let map = transform_affine(b, &crate::merged_params(&step.id, &step.params), 0);
+    // The turned outline reaches radius / sqrt(2) to the right of center. The turned box reaches radius * sqrt(2).
+    assert!(within_reach(b));
+    assert!(within_reach(path.transformed(map).bounds().unwrap()));
+    assert!(!within_reach(map.transform_rect_bbox(b)));
+
+    let mut shapes = vec![Profile::new(path.clone(), FillRule::NonZero, vec![AppearanceItem::Fill(FillLayer::new(red_to_blue()))])];
+    let (_, copies) = with_copy_room(0, || {
+        carried::reshape(&[step], &mut shapes, &GeomContext::default(), carried::Room { most: carried::MAX_APART, drawn: carried::Drawn::Every })
+    });
+    assert_eq!(copies, CopiesMade { copied: false, cut: true });
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].path, path);
+    assert!(!shapes[0].adrift.gradients);
+}
+
 /// A paint whose place an effect leaves unknown is one color, and the mesh tells that it is: a
 /// freeform gradient that an effect moves, the copies of a Transform effect past the limit or under
 /// Extrude & Bevel (Classic), and copies on the fill that carries the 3D effect.

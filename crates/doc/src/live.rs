@@ -48,8 +48,8 @@ mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, geometric_with_drawn_envelopes};
 mod copies;
 pub use copies::{
-    CopiesMade, copies_fit, copies_left_out, drawn_anchors, dropping_unused_copies, own_anchors, replaces_instance, with_copy_room, without_copies,
-    without_copy_room,
+    CopiesMade, EffectCopies, copies_left_out, drawn_anchors, dropping_unused_copies, own_anchors, replaces_instance, with_copy_room,
+    with_copy_room_of, without_copies, without_copy_room,
 };
 pub(crate) use copies::{copy_room_limited, take_copy};
 mod expand;
