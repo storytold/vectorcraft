@@ -323,8 +323,7 @@ fn a_package_holding_earlier_artwork_finds_its_links_where_they_were() {
     let earlier = s.prepare_package(&json!({})).unwrap();
     std::fs::create_dir_all(dir.0.join("other")).unwrap();
     save(&mut s, &dir.file("other/flyer.vectorcraft"));
-    let now = s.prepare_package(&json!({})).unwrap();
-    let (r, _) = write_prepared(now.holding(earlier));
+    let (r, _) = write_prepared(earlier.refresh(&mut s, &json!({})).unwrap());
     assert_eq!((r["links"].as_u64(), r["missingLinks"].clone()), (Some(2), json!([])), "{r}");
     let zip = unzip(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
     assert_eq!(zip["flyer Folder/Links/blue.png"], beside);
@@ -342,9 +341,8 @@ fn a_package_holding_earlier_artwork_keeps_the_file_it_was_read_from() {
     s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
     let earlier = s.prepare_package(&package).unwrap();
     s.doc_mut().unwrap().import_losses.clear();
-    let now = s.prepare_package(&package).unwrap();
     let mut written = vec![];
-    let result = now.holding(earlier).write(&mut |path, _| {
+    let result = earlier.refresh(&mut s, &package).unwrap().write(&mut |path, _| {
         written.push(path.to_string());
         Ok(())
     });

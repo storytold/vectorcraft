@@ -538,6 +538,32 @@ fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
     assert!(!uids(&app).contains(&doc), "the question has its answer");
 }
 
+/// The second of two replace questions opens in the frame after the first one's OK, and both run what they allow.
+#[test]
+fn each_of_two_replace_questions_keeps_its_answer() {
+    use crate::dialogs::confirm::ask_replace_files_then;
+    use crate::tests::picks::{draw_dialogs, open_dialogs};
+    let (mut app, _) = app(Gate::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    let ran = Arc::new(std::sync::Mutex::new(vec![]));
+    for name in ["first", "second"] {
+        let ran = ran.clone();
+        let then = move |_: &mut VectorcraftApp| {
+            ran.lock().unwrap().push(name);
+            Ok(Value::Null)
+        };
+        ask_replace_files_then(&mut app, doc, &[format!("/docs/{name}.svg")], &[], Box::new(then));
+    }
+    let ctx = app.ui_ctx.clone().unwrap();
+    for _ in 0..2 {
+        let id = open_dialogs(&app).last().map(|d| d.id).expect("a question is open");
+        assert!(app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+        draw_dialogs(&mut app, &ctx);
+    }
+    assert_eq!(*ran.lock().unwrap(), ["first", "second"]);
+}
+
 /// Quit does not go through before the message about an export that failed under its prompt has shown.
 #[test]
 fn a_message_behind_the_prompt_shows_before_the_app_quits() {
@@ -1038,6 +1064,30 @@ fn work_queued_again_keeps_its_turn() {
     gate.open();
     background::wait_all(&mut app);
     assert_eq!(*order.borrow(), ["first", "second"]);
+}
+
+/// The write of a document's save goes before the document's saves that waited for it. A copy asked for earlier, which
+/// holds an older version, and the work of another document keep their turn.
+#[test]
+fn the_write_of_a_save_goes_before_the_saves_that_waited_for_it() {
+    let gate = Gate::default();
+    let mut app = app(gate.clone()).0;
+    start_save(&mut app, A);
+    let (waits, kind) = (background::Waits::Document, background::Kind::Save);
+    let save = |app: &mut VectorcraftApp, label: &str| {
+        background::queue_once(app, waits, kind, label.into(), label.into(), |_| Ok(Value::Null)).unwrap();
+    };
+    save(&mut app, "Next save");
+    save(&mut app, "Last save");
+    background::queue(&mut app, waits, kind, "Copy".into(), |_| Ok(Value::Null)).unwrap();
+    app.background.queued_copy();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    save(&mut app, "Other document");
+    app.session.set_active(0);
+    background::queue(&mut app, waits, kind, "Write".into(), |_| Ok(Value::Null)).unwrap();
+    app.background.queued_flow();
+    assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Copy", "Other document", "Write", "Next save", "Last save"]);
+    gate.open();
 }
 
 /// Quit chosen while a close waits for its save offers Quit Without Waiting.
