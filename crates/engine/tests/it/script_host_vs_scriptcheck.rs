@@ -509,7 +509,7 @@ const INSIDE: &[(&str, &str)] = &[
         "",
         "CaseChangeType CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
          ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextAntialias TextFont TextFonts \
-         TextFrame TextFrames TextOrientation TextRange TextType Words",
+         TextFrame TextFrames TextOrientation TextPath TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -521,7 +521,17 @@ const INSIDE: &[(&str, &str)] = &[
          flowLinksHorizontally flowLinksHorizontally= \
          insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= spacing spacing= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
+         rowGutter= spacing spacing= startTValue startTValue= story textPath textRange textRanges textSelection words",
+    ),
+    ("TextPath.", "prototype"),
+    (
+        "TextPath.prototype.",
+        "area blendingMode blendingMode= clipping clipping= closed closed= constructor editable evenodd evenodd= fillColor \
+         fillColor= fillOverprint fillOverprint= filled filled= guides guides= height height= left left= note note= opacity \
+         opacity= parent pathPoints polarity polarity= position position= resolution resolution= selectedPathPoints \
+         selectedPathPoints= setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
+         strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
+         strokeWidth strokeWidth= stroked stroked= toString top top= typename width width=",
     ),
     ("TextRange.", "prototype"),
     (

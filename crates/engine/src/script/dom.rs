@@ -263,6 +263,8 @@ pub(super) struct State {
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
+    /// The paths of the type whose `TextPath`s the run read last ([`paths::text_path`]).
+    text_outlines: RefCell<Vec<paths::text_path::Outline>>,
     /// How many times the points the run read of each path went stale, by document uid and path id
     /// ([`paths`]).
     point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
@@ -572,7 +574,8 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point, text path, text range or `GroupItems` collection
+/// `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -594,6 +597,7 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             "PathPoint" => {
                 paths::this_point(&h, &a)?;
             }
+            "TextPath" => paths::text_path::check(&h, &a)?,
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
             }

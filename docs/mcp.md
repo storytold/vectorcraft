@@ -2168,6 +2168,13 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
+`paint.setFill`, `paint.setStroke`, `stroke.set` and `object.setOverprint` accept `typePaths: true` with `ids` or `id`:
+they then paint the type paths of the named area type and type on a path instead of the characters, whatever is
+selected. Without `item`, `object.setOverprint` edits every row of the kind, and the others edit the topmost one.
+`appearance.setItem` accepts `typePaths` too, and its `index` is then a row of the first named type path. An
+id that has no type path is refused, and so is type that is hidden or locked, in a hidden or locked layer or group, or
+on a locked artboard. `target` makes no difference here: null counts as omitted, and a value other than `object` or
+`contents` is refused.
 In Outline view (`view.outline`), an area type frame or a type on a path's path draws as a black hairline whether or
 not it has paint of its own; type in perspective draws neither.
 The Gradient tool skips art regenerated from a graph design. Editable series paths can still show their gradients.
@@ -6418,8 +6425,11 @@ through `$`:
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
   its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
   from an action, and refuses new geometry whose bounds reach past the document's coordinate limit (4000000 points
-  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. With Global Edit on, the change is passed on to the other
-  members from what is still selected after the lost points are deselected.
+  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. It takes area
+  type and type on a path outside perspective too, and replaces their type path: each subpath then needs at least two
+  anchors, a new height along the frame's own axes turns Auto Size off, and subpaths equal to the ones the type has
+  record no undo step. With Global Edit on, the change is passed on to the other members from what is still selected
+  after the lost points are deselected.
   `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
@@ -6660,9 +6670,10 @@ through `$`:
     the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the
     number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
     end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
-    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. Type that starts
-    before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the path's
-    start.
+    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. On a closed path, an end less
+    than a billionth of the path's length past the start is at the start, and the type goes all the way round. Type that
+    starts before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the
+    path's start.
   - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
     with `object.move`. Type in perspective gives the place it is drawn at.
   - `opticalAlignment` is Optical Margin Alignment (`type.opticalMarginAlignment`), set on every frame of the frame's
@@ -6676,7 +6687,32 @@ through `$`:
 
   The area members throw for a frame that is not area type, the path members for one that is not type on a path, and
   `anchor` for one that is not point type, read or set. A bad value throws and changes nothing. These ranges, the meaning
-  of a T value and the errors are VectorCraft's own rules. A `TextRange`
+  of a T value and the errors are VectorCraft's own rules.
+
+  `TextFrame.textPath` is read-only: the `TextPath` (https://ai-scripting.docsforadobe.dev/jsobjref/TextPath/) of area
+  type or type on a path. It has:
+  - `pathPoints`, `closed`, `area` and `setEntirePath()`, which work as a `PathItem`'s do and are written with
+    `path.setAnchors`;
+  - `position`, `left`, `top`, `width` and `height`, the box of the path without its stroke. Setting one moves or scales
+    the path alone, and the characters keep their size;
+  - the fill, stroke and overprint members of a `PathItem`, which are the type path's own paint; the characters keep
+    theirs;
+  - `parent` (the frame's), `editable` and `typename`.
+
+  These are VectorCraft's own rules: `textPath` of point type and of type in perspective throws. A width or height is more
+  than 0 and at most 3,999,856 points, on an infinite canvas too. A size or position in range still throws when the path
+  would reach past the document's coordinate limit (4,000,000 points from the origin on either axis, 1,000,000,000 on an
+  infinite canvas). A size the path does not have, such as the height of a level line, cannot be set. A change to the
+  height of an area type frame along the frame's own axes turns Auto Size off. For a frame turned by 90 degrees, a new
+  `width` makes that change and a new `height` does not. Setting the height the path already has leaves Auto Size on. A
+  type path keeps at least two points in each subpath: `setEntirePath()` with fewer throws, and so does writing the
+  points of a path left with fewer, which keeps the points it had. Opening a closed path removes an end bracket at or
+  before the start, and type that starts at the closed path's end starts at the open path's start. A `TextPath` stops working (`Stale page item`) when its frame is deleted or becomes point type. A
+  hidden or locked frame can be read, and a change to its path throws `Cannot edit`. `blendingMode`, `clipping`,
+  `evenodd`, `guides`, `note`, `opacity`, `polarity`, `resolution` and `selectedPathPoints` throw an error
+  that says they are not available yet, and so does `selected` of a point of a type path.
+
+  A `TextRange`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
   `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
@@ -6754,7 +6790,7 @@ through `$`:
   itself throws. Such a move, a copy or move of an empty range and a case change that changes no character add no step
   for `app.undo()`, which then takes back the edit before them. Every other call is one step, also when the text
   then reads the same, as when the first character of `aa` moves to the end, and one that throws changes nothing. Members
-  the help pages list that are not here, such as `TextFrame.textPath` and `TextRange.kerning`, throw an error that says
+  the help pages list that are not here, such as `TextRange.kerning`, throw an error that says
   they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - Selected text: `TextRange.select(addToDocument?)` selects the range's text and `TextRange.deSelect()` takes the
@@ -23476,7 +23512,10 @@ Pressing Escape while dragging out a new type frame cancels the drag and keeps t
 As in the reference app, dragging a bounding-box handle of area type resizes its type area instead of scaling the
 type: the Selection tool sends `object.transform {matrix, typeAreas: true}`, which reshapes the frame of each area
 type object it transforms (other objects, type inside groups and point type transform as usual) and reflows the
-text at its size, through its thread too. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
+text at its size, through its thread too. The document's coordinate limit applies to the frame as it is on the page,
+also when the type is scaled. A frame of type scaled down so far that its points lie more than 1,000,000,000 points
+out in the type's own space is refused too, because no text is laid out there. A transform that would take a frame past
+either limit is an error and changes nothing. `text.reshapeArea {id, anchors: [[subpath, anchor]…], dx, dy}` moves
 frame anchors with their handles (Direct Selection dragging a corner, an edge's two ends or the frame anchors its
 marquee selected, and the arrow keys nudging those); `{items: [{id, anchors}…], dx, dy}` moves the anchors of several
 frames in one step, `guides: [dx, dy]` moves the selected ruler guides too (Direct Selection moving picked frame anchors), and

@@ -788,11 +788,16 @@ impl TextObject {
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
     pub fn set_type_path(&mut self, path: &PathData) -> bool {
-        matches!(self.kind, TextKind::OnPath { .. })
-            && self.reshape_local(|frame, to_text| {
-                *frame = path.transformed(to_text);
-                true
-            })
+        matches!(self.kind, TextKind::OnPath { .. }) && self.set_type_path_outline(path)
+    }
+    /// Replace the type path ([`Self::type_path_outline`]) of area type or type on a path with
+    /// `path`, given in document space. False, changing nothing, for point type, a degenerate `xf`
+    /// or a path that would not be finite.
+    pub fn set_type_path_outline(&mut self, path: &PathData) -> bool {
+        self.reshape_local(|frame, to_text| {
+            *frame = path.transformed(to_text);
+            true
+        })
     }
     /// Edit a copy of the area frame with `f` (given the document → text space map) and keep it
     /// when `f` succeeds and the result is finite.

@@ -1686,27 +1686,25 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Reshape area type's frame with `f` ([`TextObject::transform_area`],
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
-/// `f` fails or the frame would reach past the active canvas's coordinate limit
-/// ([`crate::coord_limit`]). In the latter case, the text flows over its height.
+/// `f` fails or the frame would be out of reach ([`type_path_in_reach`]). In the latter case, the
+/// text flows over its height.
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
     let before = t.kind.clone();
-    let within = |t: &TextObject| match &t.kind {
-        vectorcraft_doc::TextKind::Area { frame } => {
-            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        }
-        _ => false,
-    };
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
     let was = height(t);
-    if !(f(t) && within(t)) {
+    if !(f(t) && type_path_in_reach(t)) {
         t.kind = before;
         return false;
     }
     if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
+        // A map along the type's own axes, or else, for turned type, one along the page's.
         && let Some(a) = area_frame_affine(old, new)
+            .map(|a| t.xf * a * t.xf.inverse())
+            .or_else(|| area_frame_affine(&old.transformed(t.xf), &new.transformed(t.xf)))
+            .filter(|a| a.determinant().abs() > 1e-12)
     {
         let changed = std::mem::replace(&mut t.kind, before.clone());
-        t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
+        t.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
         t.kind = changed;
     }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
@@ -1719,14 +1717,45 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     true
 }
 
-/// Recover an axis-aligned affine only when it maps every frame anchor and handle.
+/// Replace type on a path's path with `path`, given in document space. A path that is the old one
+/// moved or scaled along the page's axes takes the gradients of the type path's paint with it. A
+/// path that opens keeps a start at the closed path's end, which is its start, at the start. It loses
+/// an end bracket at or before its start, where only a closed path has room for text. False, changing
+/// nothing, when the path cannot be replaced or would be out of reach ([`type_path_in_reach`]).
+pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -> bool {
+    let Some(old) = t.type_path_outline() else { return false };
+    let mut changed = t.clone();
+    if let Some(a) = area_frame_affine(&old, path).filter(|a| a.determinant().abs() > 1e-12) {
+        changed.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
+    }
+    if !changed.set_type_path(path) || !type_path_in_reach(&changed) {
+        return false;
+    }
+    if let vectorcraft_doc::TextKind::OnPath { path, start, end } = &mut changed.kind
+        && old.is_closed()
+        && !path.is_closed()
+    {
+        if !start.is_finite() || *start <= 0.0 || *start >= 1.0 {
+            *start = 0.0;
+        }
+        // As near after the start, the text had the whole closed path (`TextKind::path_span`).
+        if end.is_some_and(|e| e - *start < 1e-9) {
+            *end = None;
+        }
+    }
+    refresh_bounds(&mut changed);
+    *t = changed;
+    true
+}
+
+/// Recover an axis-aligned affine only when it maps every anchor and handle of a type path. A side
+/// with no length takes the other side's scale, so a gradient fitted to a line stays fitted.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    if a.width() <= 1e-9 || a.height() <= 1e-9 {
-        return None;
-    }
+    let scale = |old: f64, new: f64| (old > 1e-9).then_some(new / old);
+    let (sx, sy) = (scale(a.width(), b.width()), scale(a.height(), b.height()));
     let xf = Affine::translate(b.origin().to_vec2())
-        * Affine::scale_non_uniform(b.width() / a.width(), b.height() / a.height())
+        * Affine::scale_non_uniform(sx.or(sy).unwrap_or(1.0), sy.or(sx).unwrap_or(1.0))
         * Affine::translate(-a.origin().to_vec2());
     let mapped = old.transformed(xf);
     let left: Vec<_> = mapped.anchors().collect();
@@ -1756,20 +1785,21 @@ fn area_size(t: &TextObject) -> Option<(f64, f64, craft_geom::Rect)> {
 }
 
 /// Size area type's frame to `w` × `h` points (None: keep that side) from its top-left corner,
-/// and lay its text out again. False when the frame doesn't change.
-fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> bool {
-    let Some((cw, ch, b)) = area_size(t) else { return false };
+/// and lay its text out again. False when the frame doesn't change. A frame that would be out of
+/// reach ([`type_path_in_reach`]) is an error of command `cmd`.
+fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>, cmd: &str) -> Result<bool> {
+    let Some((cw, ch, b)) = area_size(t).filter(|_| t.can_reshape_path()) else { return Ok(false) };
     let factor = |to: Option<f64>, cur: f64| match to {
         Some(to) if cur > 1e-9 && (to - cur).abs() > 1e-9 => to / cur,
         _ => 1.0,
     };
     let (sx, sy) = (factor(w, cw), factor(h, ch));
     if sx == 1.0 && sy == 1.0 {
-        return false;
+        return Ok(false);
     }
     let o = Affine::translate(b.origin().to_vec2());
     let a = t.xf * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * t.xf.inverse();
-    reshape_area_with(t, |t| t.transform_area(a))
+    if reshape_area_with(t, |t| t.transform_area(a)) { Ok(true) } else { Err(bad(cmd, "the frame would reach past the canvas")) }
 }
 
 /// A fit `p` asks for: the Area Type Options fit, and whether Dynamic Text's Block
@@ -1944,34 +1974,38 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         let frames = frames.join(", ");
         return Err(bad(C, format!("area type in a thread cannot use Dynamic Text: {frames}")));
     }
-    let apply = |t: &mut TextObject, (opts, block): &(vectorcraft_doc::AreaOptions, bool)| {
+    let apply = |t: &mut TextObject, (opts, block): &(vectorcraft_doc::AreaOptions, bool)| -> Result<()> {
         t.area = opts.clone();
         // Block off keeps the sizes it wrote into the characters.
         t.dynamic_text = *block;
         // Auto Size sets the height (Illustrator's dialog turns the Height field off).
         let h = if opts.fit == AreaFit::AutoHeight { None } else { h };
         // A resized frame has laid its text out again; otherwise the new options do here.
-        if !size_area(t, w, h) {
+        if !size_area(t, w, h, C)? {
             refresh_bounds(t);
         }
+        Ok(())
     };
     // Options that change nothing (the vertical alignment already set, `fitMinPercent` on frames
     // without Shrink Text) add no undo step and keep redo, frame sizes and Auto Size included.
-    let unchanged = planned.iter().all(|(id, opts)| match d.node(*id).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => {
+    let mut unchanged = true;
+    for (id, opts) in &planned {
+        if let Some(NodeKind::Text(t)) = d.node(*id).map(|n| &n.kind) {
             let mut after = t.clone();
-            apply(&mut after, opts);
-            after == *t
+            apply(&mut after, opts)?;
+            if after != *t {
+                unchanged = false;
+                break;
+            }
         }
-        _ => true,
-    });
+    }
     if unchanged {
         return options(s);
     }
     s.edit("Area Type Options", |d, _| {
         for (id, opts) in &planned {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                apply(t, opts);
+                apply(t, opts)?;
             }
         }
         Ok(())
@@ -2069,10 +2103,7 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
-        let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        };
-        if !(t.move_path_anchors(&refs, d) && within(t)) {
+        if !(t.move_path_anchors(&refs, d) && type_path_in_reach(t)) {
             t.kind = before;
             return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
         }
@@ -2110,15 +2141,12 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     // A handle moved to where it is is no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        };
         let placed = if proportional {
             t.scale_path_handles((si, ai), out, pos)
         } else {
             t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)
         };
-        if placed && within(t) {
+        if placed && type_path_in_reach(t) {
             refresh_bounds(t);
             if crate::sanity::objects_in_range(doc, &[id]) {
                 return Ok(((), false));
@@ -2136,6 +2164,7 @@ pub(super) use vectorcraft_engine_art::type_layout::{BLOCK_SIZES, auto_height_fr
 pub(crate) use vectorcraft_engine_art::type_layout::{COLUMN_LAYOUTS, FULL_SEARCH, MEASURED};
 pub(crate) use vectorcraft_engine_art::type_layout::{
     given_leading_to_line_gap, needed_room, refresh_bounds, refresh_bounds_for_first_frame, refresh_with_given_leading, refresh_with_leading,
+    type_path_in_reach,
 };
 #[cfg(test)]
 mod block_tests;

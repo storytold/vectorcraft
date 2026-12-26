@@ -547,7 +547,7 @@ fn span_and_number(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<
 }
 
 /// The text frame `this` names.
-fn this_frame(h: &Host, a: &[Data]) -> std::result::Result<Item, HostError> {
+pub(super) fn this_frame(h: &Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     if handle_of(arg(a, 0), "TextFrame").is_none() {
         return Err(HostError::Type("this is not a TextFrame".into()));
     }
@@ -1962,6 +1962,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("words", get(l, words), collection("Words")),
         ("paragraphs", get(l, paragraphs), collection("Paragraphs")),
         ("orientation", read_only(l, frame_orientation, "TextFrame", "orientation"), typed("TextOrientation")),
+        super::paths::text_path::frame_member(l),
         ("createOutline", method(l, frame_outline), returns("GroupItem", &[])),
         ("convertAreaObjectToPointObject", method(l, frame_to_point), returns("TextFrame", &[])),
         ("convertPointObjectToAreaObject", method(l, frame_to_area), returns("TextFrame", &[])),
@@ -1971,7 +1972,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     frame.extend(layout::frame_members(l));
     frame.push(selection::member(l));
     frame.extend(lists::members(l));
-    frame.push(super::later(l, "TextFrame", "textPath"));
     let mut range = named(vec![
         ("typename", get(l, range_typename), typed("string")),
         ("parent", get(l, range_parent), typed("*")),

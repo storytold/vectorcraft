@@ -106,7 +106,8 @@ pub fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
         return None;
     }
     let b = frame.bounds()?;
-    let area = frame.to_bezpath().area().abs();
+    // Measured at the origin: the products of coordinates far from it carry too much rounding.
+    let area = frame.transformed(Affine::translate(-b.origin().to_vec2())).to_bezpath().area().abs();
     let finite = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
     (finite && b.height() > 1e-6 && b.width() > 1e-6 && (area - b.area()).abs() <= b.area() * 1e-6).then_some(b)
 }
@@ -130,7 +131,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
-    let tall = (vectorcraft_doc::canvas::coord_limit() - b.y0).min(1.0e5);
+    let tall = room_below(t.xf, b).min(1.0e5);
     if tall <= 1.0 {
         return false;
     }
@@ -186,15 +187,37 @@ fn auto_height(t: &mut TextObject) -> bool {
     }
     // Scale the frame about its top edge, keeping its anchors (and their order) as they are.
     let a = Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, h / b.height()) * Affine::translate((0.0, -b.y0));
+    let before = t.kind.clone();
     let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
-    let mut next = frame.clone();
-    next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= vectorcraft_doc::canvas::coord_limit()))
-    {
+    frame.transform(a);
+    if !type_path_in_reach(t) {
+        t.kind = before;
         return false;
     }
-    *frame = next;
     true
+}
+
+/// How far down from its top, along its own axis, a frame with bounds `b` in the space of type
+/// placed by `xf` can reach before a corner passes the active canvas's coordinate limit on the page
+/// or the bottom passes the range text layout takes ([`type_path_in_reach`]).
+fn room_below(xf: Affine, b: craft_geom::Rect) -> f64 {
+    let limit = vectorcraft_doc::canvas::coord_limit();
+    let [_, _, c, d, _, _] = xf.as_coeffs();
+    let along = |at: f64, step: f64| if step == 0.0 { f64::INFINITY } else { (limit - at * step.signum()) / step.abs() };
+    let corners = [b.x0, b.x1].map(|x| xf * craft_geom::Point::new(x, b.y0));
+    corners.into_iter().map(|p| along(p.x, c).min(along(p.y, d))).fold(vectorcraft_doc::MAX_COORD_INFINITE - b.y0, f64::min)
+}
+
+/// Whether the frame of area type `t`, or the path of type on a path, is within the active canvas's
+/// coordinate limit ([`vectorcraft_doc::canvas::coord_limit`]) on the page, and its points, in the
+/// type's own space, within the range text layout takes: a frame or path past it would show no text.
+pub fn type_path_in_reach(t: &TextObject) -> bool {
+    use vectorcraft_doc::TextKind;
+    let (TextKind::Area { frame: path } | TextKind::OnPath { path, .. }) = &t.kind else { return false };
+    let limit = vectorcraft_doc::canvas::coord_limit();
+    let near = |p: craft_geom::Point| p.x.abs().max(p.y.abs()) <= vectorcraft_doc::MAX_COORD_INFINITE;
+    path.anchors().all(|(_, _, a)| near(a.p) && near(a.h_in) && near(a.h_out))
+        && path.transformed(t.xf).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit))
 }
 
 /// The bisection [`auto_height`] runs for text in columns, from `lo` (taken not to fit) and `hi`

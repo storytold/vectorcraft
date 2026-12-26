@@ -14,13 +14,44 @@ use super::{EngineError, Result, Session};
 /// type paths, when only type paths are selected and `p` names no non-null `ids` or `id`. Empty otherwise,
 /// and then the command paints what it paints without them. Null targets occur in saved steps;
 /// new commands refuse them. An `item` stands for a fill or stroke of the type path's own ([`item`]).
+/// With `typePaths: true` the type paths are those of the type `p` names ([`named_targets`]).
 pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    if names_type_paths(p)? {
+        return named_targets(s, p);
+    }
     let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
     let Some(st) = s.active() else { return Ok(vec![]) };
     if named || !st.selection.is_type_paths() {
         return Ok(vec![]);
     }
     Ok(st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| outline_of(n).is_some())).collect())
+}
+
+/// The param that aims a fill or stroke command at the type paths of the type in `ids` or `id`.
+const TYPE_PATHS: &str = "typePaths";
+
+/// Whether `p` aims its command at the type paths of the type it names, whatever is selected.
+pub(crate) fn names_type_paths(p: &Value) -> Result<bool> {
+    super::switch_or(p, TYPE_PATHS, false, TYPE_PATHS)
+}
+
+/// The type objects in `p`'s `ids` or `id`, each area type or type on a path outside perspective that
+/// can be edited: one that is hidden or locked, or on a locked artboard, is refused. `target` makes no
+/// difference to them, but a value it does not take is refused.
+pub(crate) fn named_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    super::appearance::targets_contents(p)?;
+    let mut ids = super::given_objects(s, p, TYPE_PATHS)?.filter(|ids| !ids.is_empty()).ok_or_else(|| super::bad(TYPE_PATHS, "needs ids or id"))?;
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    let d = &s.doc()?.doc;
+    if let Some(id) = ids.iter().find(|id| !d.node(**id).is_some_and(super::select::has_selectable_type_path)) {
+        return Err(super::bad(TYPE_PATHS, format!("object {} is not area type or type on a path outside perspective", id.0)));
+    }
+    let editable = d.editable();
+    if let Some(id) = ids.iter().find(|id| !editable(**id)) {
+        return Err(super::bad(TYPE_PATHS, format!("object {} is hidden or locked, or on a locked artboard", id.0)));
+    }
+    Ok(ids)
 }
 
 /// Resolve a recorded frame edit against a normal selection, using only the saved target marker.
@@ -62,9 +93,9 @@ pub(crate) fn replayable_frames(s: &Session) -> Option<&[NodeId]> {
 
 /// Keep the frame target and the resolved row in the saved step independently of UI selection. With
 /// `aligned` and no `item`, the row was resolved by its literal index in every frame, and the step
-/// says so.
+/// says so. A step that names its type paths by id keeps those ids and is saved as it is.
 pub(crate) fn note_frame_edit(s: &mut Session, p: &Value, row: Option<usize>, stroke: Option<bool>) {
-    if replayable_frames(s).is_none() {
+    if replayable_frames(s).is_none() || names_type_paths(p).unwrap_or(false) {
         return;
     }
     s.note_journal("recordedTypePath", Value::Bool(true));
@@ -107,6 +138,8 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
     let index = match p.get("item") {
         // The journal keeps no null, so a recorded frame edit without a row edited the topmost one.
         None if s.replaying() && p.get("recordedTypePath") == Some(&Value::Bool(true)) => return Ok(None),
+        // The active row is a row of the selection, which type paths named by id need not be in.
+        None if names_type_paths(p)? => return Ok(None),
         None => {
             let active = s.appearance_item().filter(|index| {
                 s.active().is_some_and(|st| {
