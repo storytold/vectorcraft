@@ -265,7 +265,7 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     let listed: HashSet<NodeId> = others.iter().copied().collect();
     let own: Vec<NodeId> =
         d.node(into).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).filter(|c| !listed.contains(c)).collect()).unwrap_or_default();
-    // `rows`: the listed rows that are not layers, each with the container it comes from.
+    // `rows`: the listed rows that are not layers.
     let (mut moved, mut emptied, mut rows) = (vec![], vec![], vec![]);
     for id in others {
         let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
@@ -274,9 +274,10 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
             emptied.push(*id);
         } else {
             moved.push(*id);
-            rows.push((*id, d.parent_of(*id)));
+            rows.push(*id);
         }
     }
+    let placed = super::intertwine::Placed::leaving(d, &rows, Some(into));
     let left = super::intertwine::groups_of(d, others);
     // The emptied layers' clipping masks go with them. The target's goes when an object or sublayer
     // comes in from outside it: the mask would clip it, or it would clip in place of the clipping path.
@@ -296,7 +297,7 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
     all.sort_by_key(|c| c.is_ruler_guide());
     *ch = all;
-    super::intertwine::settle_members(d, &rows, &left)
+    super::intertwine::settle_members(d, &placed, &left)
 }
 
 /// The layer the rows `ids` merge into, the other rows, none inside another, and what the merge does

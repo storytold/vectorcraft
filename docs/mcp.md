@@ -5804,7 +5804,8 @@ through `$`:
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
-  a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives them to its paths.
+  a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
+  them to its paths.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -23555,8 +23556,9 @@ Repeater, the envelope's own shape and a blend's spine do not take part. A blend
 objects keeps its own options. Release Compound Shape, and Release All Containers on a compound path, give the options
 to the members in the same way.
 
-The result of a Pathfinder command or Expand Compound Shape, and the instance that replaces the art of a new, duplicated
-or redefined symbol, have the options that all the shown objects they are made of have, or else none. An object that
+The result of a Pathfinder command other than Trap or of Expand Compound Shape, and the instance that replaces the art of
+a new, duplicated or redefined symbol, have the options that all the shown objects they are made of have, or else none.
+The group of traps that Trap adds has none, and the objects it traps keep theirs. An object that
 leaves a live object for one of them counts with the options it takes along. The symbol's art keeps its options. Break
 Link to Symbol and Expand give the shown objects of the art that share options the instance's, and leave them theirs
 when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
