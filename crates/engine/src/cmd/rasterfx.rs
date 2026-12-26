@@ -6,10 +6,11 @@
 //! model, background, anti-aliasing, room around the art). Shadows and outer glows only add the
 //! effect: the image (of the shadows and glows alone) goes under the untouched vector object.
 //! Effects that change the object itself (inner glow, feather, Gaussian blur) replace it
-//! with the image. An object whose only raster effect is a Rasterize of its own is replaced with
+//! with the image. An object whose only raster effect of its own is a Rasterize is replaced with the
 //! process-color image Object › Rasterize makes with that effect's options, or a group of images
-//! keeping its spot inks when Preserve Spot Colors applies ([`spots`]). Expand Appearance makes
-//! its images with the same helpers.
+//! keeping its spot inks when Preserve Spot Colors applies ([`spots`]). That image holds what the
+//! raster effects of its fills and strokes paint. Expand Appearance makes its images with the same
+//! helpers.
 //!
 //! SVG has filters for shadows, glows, blurs and feathers but none for the Photoshop-style
 //! effects (Radial Blur, Unsharp Mask…) or Rasterize. Darkness shadows also need rendered images
@@ -534,7 +535,7 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
 
 /// The raster effects of `n` (its own, its fills' and strokes') as an embedded image of `d`
 /// rendered at the document's raster effects resolution, or at a Rasterize effect's finer one (an
-/// object whose only raster effect is its own Rasterize gets [`rasterize_effect_image`]'s image),
+/// object whose only raster effect of its own is a Rasterize gets [`rasterize_effect_image`]'s image),
 /// without `n`'s transparency (that stays on the object). With `below` (they all paint below it:
 /// shadows and outer glows) the image holds just them; with `members` too, a group's or layer's
 /// image leaves out its members' raster effects (they get images of their own), though its shadows
@@ -681,7 +682,7 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 
 /// The pixels of each image [`raster_image`] makes of the raster effects of `n` in `d` with `below`
 /// and `members`, as [`effect_image`] sizes it, or at the resolution and with the room around the
-/// art of the object's own Rasterize effect when that is its only one ([`rasterize_effect_image`]);
+/// art of the object's own Rasterize effect when that makes the image ([`rasterize_effect_image`]);
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
     if !below && let Some((mut art, r, _)) = rasterize_effect_art(d, n) {
@@ -718,9 +719,10 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
 }
 
 /// The images Effect › Rasterize makes of `n`, keeping its spot inks when eligible, when
-/// that is its only visible raster effect and is its own, or that of its one fill or stroke when
+/// that is the only visible raster effect of its own, or that of its one fill or stroke when
 /// Transform effects move the image ([`one_item_image`]): made of `n`
-/// without that effect and without its transparency, which stays on the object. When Transform
+/// without that effect and without its transparency, which stays on the object, with what the raster
+/// effects of its fills and strokes paint. When Transform
 /// effects after the Rasterize effect move or copy its image ([`vectorcraft_render::rasterize_stage`]),
 /// the image is made of the art before them once and placed by each of their maps, as the canvas
 /// draws it: with copies, a group of the placements with the lowest first. A Rasterize effect right
@@ -807,18 +809,16 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
 /// without those that flatten it. The Rasterize effect is `n`'s own, or that of its one fill or stroke
 /// that paints, with an image that Transform effects move ([`one_item_image`]). One that makes its image
 /// of what Transform effects place of an earlier one's keeps the raster effects listed before it in the
-/// art. `None` when `n` has other raster effects, when the last one is not such a Rasterize effect, or
-/// when those Transform effects flatten every placement.
+/// art. Those of the fills and strokes of `n` paint before its own, so the art keeps them too. `None`
+/// when `n` has other raster effects of its own, when the last of its own is not such a Rasterize
+/// effect, or when those Transform effects flatten every placement.
 fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Rasterize, Option<Vec<Affine>>)> {
     let item = one_item_image(n);
     let n = item.as_ref().unwrap_or(n);
-    let fx = raster_fx(n);
-    let [before @ .., RasterFx::Rasterize(r)] = &fx[..] else { return None };
+    let own = raster_fx_below(n, 0);
+    let [before @ .., RasterFx::Rasterize(r)] = &own[..] else { return None };
     let r = *r;
-    // Those of the fills and strokes are listed after its own.
-    if !before.is_empty() && raster_fx_below(n, 0).len() != fx.len() {
-        return None;
-    }
+    let rows = raster_fx(n).len() > own.len();
     let (stage, maps) = match vectorcraft_render::rasterize_stage(d, n) {
         Some((stage, maps)) => {
             let maps: Vec<Affine> = maps.into_iter().filter(|m| places(*m)).collect();
@@ -841,6 +841,14 @@ fn rasterize_effect_art(d: &Document, n: &Node) -> Option<(Node, effects::Raster
     whole.appearance.effects.remove(at);
     if !before.is_empty() && vectorcraft_render::rasterize_stage(d, &whole).is_none() {
         return None;
+    }
+    if rows && matches!(whole.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        // This effect draws the images that Transform effects place of a path's fill or stroke
+        // ([`effects::item_image_group`]) once more, and they count that way in the limits on placed
+        // images. The images in the art of a symbol instance count without it.
+        let mut extras = whole.extras_mut();
+        let marks = extras.image_marks.get_or_insert_default();
+        marks.draws = marks.draws.max(1).saturating_mul(2);
     }
     Some((whole, r, maps))
 }
@@ -1242,7 +1250,13 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(walk(out, &g, report).unwrap_or(g));
     }
     let below = below_only(n);
-    if !below && let Some(g) = split_items(out, n) {
+    // The object's own Rasterize effect, last of its raster effects, makes one image of all its fills and
+    // strokes, each as it paints on the object: apart, one takes its opacity after its raster effects.
+    let whole = matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)));
+    if !below
+        && !whole
+        && let Some(g) = split_items(out, n)
+    {
         return Some(walk(out, &g, report).unwrap_or(g));
     }
     let undecoded = vectorcraft_render::decode_failures();
@@ -1721,6 +1735,32 @@ mod tests {
     #[test]
     fn named_raster_type_staged_has_unique_ids() {
         named_raster_type_ids(true);
+    }
+
+    /// The images that Transform effects place of the fills of an object fit in the limits as often in the
+    /// art of its Rasterize image as on the object: two of three with 1,001 places each.
+    #[test]
+    fn the_art_of_a_rasterize_image_keeps_the_limits_on_the_images_of_its_fills() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId};
+        use vectorcraft_render::effects;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut n = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let fill = AppearanceItem::Fill(FillLayer {
+            effects: vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 1, "copies": 1000}))],
+            ..FillLayer::new(Paint::solid(Color::BLACK))
+        });
+        n.appearance.items = vec![fill; 3];
+        n.appearance.effects = vec![effect("rasterize", json!({"addAround": 6}))];
+        let placed = |n: &Node| {
+            let group = effects::item_image_group(n).unwrap();
+            group.children().unwrap().iter().filter(|c| effects::rasterize_stage(c).is_some()).count()
+        };
+        let (art, r, maps) = super::rasterize_effect_art(&Document::new(100.0, 100.0), &n).unwrap();
+        assert!(art.appearance.effects.is_empty() && r.add_around == 6.0 && maps.is_none());
+        assert_eq!((placed(&n), placed(&art)), (2, 2));
     }
 
     #[test]

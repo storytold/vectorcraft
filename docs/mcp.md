@@ -19466,8 +19466,8 @@ Object › Rasterize with a transparent `bitmap` makes a dark pixel opaque black
 its rendered alpha is at least 50%. Object › Rasterize bakes the selected art's opacity into the image, so a
 fully covered black pixel at 40% opacity becomes transparent.
 Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
-only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
-32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
+only visible raster effect still in the object's own list, and makes an image of at most 64 million pixels and at most
+32,768 pixels per side. That image holds what the raster effects of the object's fills and strokes paint. For a group or layer, a Transform that makes copies can move earlier raster effects, and
 those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
@@ -19475,7 +19475,7 @@ object's own opacity to the finished image. A fully covered pixel from a black r
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
 and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
-on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
+in the object's own list with it, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
 uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
@@ -19502,7 +19502,7 @@ each fill and stroke of an object that has a live-effect plug-in, has Outline St
 has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
 image, a symbol instance, a group or a layer makes its image of the moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
-object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
+only visible raster effect in the object's own list and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
 place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
 with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
