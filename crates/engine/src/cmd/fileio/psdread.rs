@@ -13,11 +13,14 @@
 //! printed over white in channel order ([`inks`]). The file is untrusted: every read is checked and
 //! the image's size is capped before anything is allocated.
 
+use std::borrow::Cow;
 use std::io::Read;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
-use vectorcraft_color::cms::{IccProfile, Intent, Lab, lab::lab_to_srgb};
-use vectorcraft_doc::cmyk::{TooLarge, copied, reserved, zeroed};
+use vectorcraft_color::cms::{CmsError, IccProfile, Intent, Lab, ProfileKind, lab::lab_to_srgb};
+use vectorcraft_doc::cmyk::{MAX_ICC, TooLarge, copied, icc_color_space, reserved, valid_icc, zeroed};
+
+use super::imagepolicy::{NOT_CMYK, NOT_RGB};
 
 /// Photoshop's colour modes (the header's numbers), as far as the merged image is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,9 +191,10 @@ pub(super) fn is_gray(bytes: &[u8]) -> bool {
 }
 
 /// Whether a Photoshop document stores its merged image as 8- or 16-bit RGB samples or in a palette
-/// of RGB colors, with no ICC profile that can be used for them ([`rgb_profile`]).
+/// of RGB colors, with no ICC profile that can be used for them ([`samples_profile`]).
 pub(super) fn untagged_rgb(bytes: &[u8]) -> bool {
-    header(&mut Reader::new(bytes)).is_ok_and(|h| matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32 && rgb_profile(&h).is_none())
+    let untagged = |h: &Header<'_>| !matches!(samples_profile(h), Ok(Some(_)));
+    header(&mut Reader::new(bytes)).is_ok_and(|h| matches!(h.mode, Mode::Rgb | Mode::Indexed) && h.depth != 32 && untagged(&h))
 }
 
 /// The resolution a Photoshop document declares (pixels per inch, across and down), from its
@@ -621,7 +625,7 @@ pub(super) fn byte(v: f32) -> u8 {
 }
 
 /// The RGB color of a pixel whose color channels `v` gives (0..1, as stored), in `h`'s mode: the
-/// file's own numbers in an RGB or Indexed document ([`rgb_profile`]), sRGB otherwise.
+/// file's own numbers in a gray, RGB or Indexed document ([`samples_profile`]), sRGB otherwise.
 pub(super) fn to_rgb(h: &Header<'_>, v: impl Fn(usize) -> f32, cmyk: &impl Fn([f32; 4]) -> [f32; 3]) -> [f32; 3] {
     match h.mode {
         // A Multichannel document's channels are drawn together by [`print`].
@@ -753,54 +757,200 @@ fn print(inks: &[Ink], v: impl Fn(usize) -> f32) -> [f32; 3] {
     })
 }
 
-/// The ICC profile (image resource 1039) of a document, when it is a profile of CMYK colors of at
-/// most 16 MiB.
-pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
-    resources(h.resources, false)
-        .find(|(id, _, _)| *id == 1039)
-        .map(|(_, _, data)| data)
-        .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
+/// Why the profile of a gray document can't be used.
+const NOT_GRAY: &str = "it is damaged or isn't a profile of gray colors";
+
+/// Why a profile of more than [`MAX_ICC`] bytes can't be used.
+const LARGE_PROFILE: &str = "it is larger than 16 MiB";
+
+/// The warning for inks read as RGB in a file whose CMYK profile can be read but isn't
+/// [`IccProfile::usable`].
+pub(super) const UNUSABLE_INK_PROFILE: &str =
+    "the CMYK profile the file embeds can't convert to and from sRGB, so the inks read as RGB were converted through the color settings";
+
+/// The warning for inks read as RGB when the embedded CMYK profile is readable but malformed.
+pub(super) const DAMAGED_INK_PROFILE: &str =
+    "the CMYK profile the file embeds is damaged, so the inks read as RGB were converted through the color settings";
+
+/// The ICC profile (image resource 1039) a document embeds, whatever it holds: `None` without one,
+/// and no bytes for one whose block is cut short.
+fn embedded_icc<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
+    match resources(h.resources, false).find(|(id, _, _)| *id == 1039) {
+        Some((_, _, data)) => Some(data).filter(|data| !data.is_empty()),
+        None => resource(h.resources, 1039).is_err().then_some(&[]),
+    }
 }
 
-/// The ICC profile (image resource 1039) the RGB numbers of a document are in, as stored and as
-/// read: an RGB or Indexed document's, when it is a well-formed profile of RGB colors
-/// ([`vectorcraft_doc::cmyk::valid_icc`]) of less than 10 MiB ([`IccProfile::from_bytes`]) that
-/// converts to sRGB. `None` for a 32-bit document, whose linear samples get sRGB's curve
-/// ([`sample`]).
-pub(super) fn rgb_profile<'a>(h: &Header<'a>) -> Option<(&'a [u8], IccProfile)> {
-    if !matches!(h.mode, Mode::Rgb | Mode::Indexed) || h.depth == 32 {
-        return None;
+/// `icc` read as a profile of colors in `space`: a well-formed one ([`valid_icc`]) of less than
+/// 10 MiB ([`IccProfile::from_bytes`]). The error says why it can't be used, `not` for one that is
+/// damaged or of another color space.
+fn read_profile(icc: &[u8], space: [u8; 4], not: &str) -> Result<IccProfile, String> {
+    if icc.len() > MAX_ICC {
+        return Err(LARGE_PROFILE.into());
     }
-    let (_, _, icc) = resources(h.resources, false).find(|(id, _, _)| *id == 1039)?;
-    if !vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB ") {
-        return None;
+    if !valid_icc(icc, space) {
+        return Err(not.into());
     }
-    let profile = IccProfile::from_bytes(None, icc).ok()?;
-    profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric)?;
-    Some((icc, profile))
+    IccProfile::from_bytes(None, icc).map_err(|e| e.to_string())
+}
+
+/// A CMYK profile that is well-formed or readable, with any warning about using it to convert inks.
+pub(super) struct InkProfile<'a> {
+    pub(super) bytes: &'a [u8],
+    conversion_note: Option<String>,
+    unreadable: bool,
+}
+
+/// The embedded CMYK profile, if any. A well-formed profile stays with the inks when the color
+/// engine refuses it for its size or its kind. One with damaged contents, such as a tag table that
+/// lists a tag twice, is dropped ([`IccProfile::check_contents`]).
+pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Result<Option<InkProfile<'a>>, String> {
+    if h.mode != Mode::Cmyk {
+        return Ok(None);
+    }
+    let Some(bytes) = embedded_icc(h) else { return Ok(None) };
+    if bytes.len() > MAX_ICC {
+        return Err(LARGE_PROFILE.into());
+    }
+    if icc_color_space(bytes) != Some(*b"CMYK") {
+        return Err(NOT_CMYK.into());
+    }
+    let well_formed = valid_icc(bytes, *b"CMYK");
+    let (conversion_note, unreadable) = match IccProfile::from_bytes(None, bytes) {
+        Ok(_) if !well_formed => (Some(DAMAGED_INK_PROFILE.into()), false),
+        Ok(profile) if !profile.usable() => (Some(UNUSABLE_INK_PROFILE.into()), false),
+        Ok(_) => (None, false),
+        Err(e) if well_formed => {
+            if e != CmsError::LargeTables {
+                IccProfile::check_contents(bytes).map_err(|damage| damage.to_string())?;
+            }
+            (Some(left_out_note("CMYK", &e.to_string())), true)
+        }
+        Err(_) => return Err(NOT_CMYK.into()),
+    };
+    Ok(Some(InkProfile { bytes, conversion_note, unreadable }))
+}
+
+/// The warning for a CMYK document whose profile is dropped or unreadable, or whose profile can't
+/// convert the inks that became RGB (`converted`).
+pub(super) fn ink_profile_note(profile: Result<Option<InkProfile<'_>>, String>, converted: bool) -> Option<String> {
+    match profile {
+        Err(why) => Some(left_out_note("CMYK", &why)),
+        Ok(Some(profile)) if converted || profile.unreadable => profile.conversion_note,
+        Ok(_) => None,
+    }
+}
+
+/// How [`left_out_note`] starts for a CMYK document.
+pub(super) const CMYK_PROFILE_NOTE_PREFIX: &str = "the profile the file embeds can't be used for its CMYK colors (";
+
+/// The warning for a document whose images carry no profile because the one it embeds can't be used
+/// for its `colors`, and `why`.
+fn left_out_note(colors: &str, why: &str) -> String {
+    let prefix = if colors == "CMYK" {
+        Cow::Borrowed(CMYK_PROFILE_NOTE_PREFIX)
+    } else {
+        Cow::Owned(format!("the profile the file embeds can't be used for its {colors} colors ("))
+    };
+    format!("{prefix}{why}), so they show as those of a file without one")
+}
+
+/// A profile as a file, and as read.
+pub(super) type Tagged<'a> = (Cow<'a, [u8]>, IccProfile);
+
+/// The profile bytes and parsed ICC profile for the decoded samples, or `None` when they use sRGB:
+/// a document without a profile, one of other colors than gray and RGB, and a 32-bit one that is
+/// gray or whose profile has sRGB's primaries. The error is the warning for a profile that can't be
+/// used ([`usable_profile`]), whose document's samples use sRGB too.
+pub(super) fn samples_profile<'a>(h: &Header<'a>) -> Result<Option<Tagged<'a>>, String> {
+    let (space, colors, not) = match h.mode {
+        Mode::Gray if h.depth != 32 => (*b"GRAY", "gray", NOT_GRAY),
+        Mode::Rgb | Mode::Indexed => (*b"RGB ", "RGB", NOT_RGB),
+        _ => return Ok(None),
+    };
+    let Some(icc) = embedded_icc(h) else { return Ok(None) };
+    usable_profile(icc, space, not, h.depth == 32).map_err(|why| left_out_note(colors, &why))
+}
+
+/// `icc` as the profile of samples in `space`: one that can be read ([`read_profile`]) and converts
+/// to sRGB with the relative colorimetric intent. `linear` RGB samples of 32 bits get sRGB's curve
+/// ([`sample`]), and their profile is rebuilt from the embedded primaries and that curve
+/// ([`IccProfile::with_srgb_curve`]); `None` when the primaries are sRGB's too. The error says why
+/// the profile can't be used.
+fn usable_profile<'a>(icc: &'a [u8], space: [u8; 4], not: &str, linear: bool) -> Result<Option<Tagged<'a>>, String> {
+    let profile = read_profile(icc, space, not)?;
+    let (icc, profile) = if linear {
+        if profile.has_srgb_primaries() {
+            return Ok(None);
+        }
+        let icc = profile.with_srgb_curve().ok_or("it has no usable primaries for 32-bit colors")?;
+        let profile = IccProfile::from_bytes(None, &icc).map_err(|e| e.to_string())?;
+        (Cow::Owned(icc), profile)
+    } else {
+        (Cow::Borrowed(icc), profile)
+    };
+    profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).ok_or("its colors can't be converted to sRGB")?;
+    Ok(Some((icc, profile)))
+}
+
+/// Gray pixels `img` (red, green and blue alike) as gray and alpha, which a gray ICC profile can be
+/// stored beside, in the memory they are in. An error when their size is damaged.
+pub(super) fn gray_image(img: image::RgbaImage) -> Result<image::DynamicImage, String> {
+    let (w, h) = img.dimensions();
+    let mut samples = img.into_raw();
+    let pixels = samples.len() / 4;
+    for i in 0..pixels {
+        samples.copy_within(i * 4..i * 4 + 1, i * 2);
+        samples.copy_within(i * 4 + 3..i * 4 + 4, i * 2 + 1);
+    }
+    samples.truncate(pixels * 2);
+    let gray = image::GrayAlphaImage::from_raw(w, h, samples).ok_or(DAMAGED)?;
+    Ok(gray.into())
 }
 
 /// The conversion of ink amounts (0..1) to sRGB for a document's colors that don't keep their inks:
 /// through a CMYK document's own profile when it has a usable one, else through the active color
-/// settings ([`vectorcraft_doc::source_icc::cmyk_source`]). The profile is read when the first
-/// color converts.
+/// settings ([`vectorcraft_doc::source_icc::cmyk_source`]). The embedded profile is used if it passes
+/// [`valid_icc`] and has a usable transform. It is read when the first color converts.
 pub(super) fn ink_converter(h: &Header<'_>) -> impl Fn([f32; 4]) -> [f32; 3] {
-    let icc = (h.mode == Mode::Cmyk).then(|| cmyk_profile(h)).flatten();
+    let icc = (h.mode == Mode::Cmyk).then(|| embedded_icc(h)).flatten();
     let cms = std::cell::LazyCell::new(move || vectorcraft_doc::source_icc::cmyk_source(icc));
     move |inks| cms.cmyk_to_srgb(inks, false)
 }
 
-/// [`decode`] with CMYK converted by [`ink_converter`], and the profile an RGB document's pixels
-/// are in ([`rgb_profile`]).
-pub(super) fn decode_tagged(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<Vec<u8>>), String> {
+/// The merged image of a document whose inks aren't kept ([`decode_tagged`]).
+pub(super) struct TaggedImage {
+    pub(super) img: image::DynamicImage,
+    /// The profile its pixels are in ([`samples_profile`]).
+    pub(super) icc: Option<Vec<u8>>,
+    /// The warning for an embedded profile that can't be used.
+    pub(super) note: Option<String>,
+}
+
+/// [`decode`] with CMYK converted by [`ink_converter`], and the profile the document's pixels are
+/// in. Pixels in a gray profile come back as gray and alpha, others as RGBA.
+pub(super) fn decode_tagged(bytes: &[u8], max_alloc: u64) -> Result<TaggedImage, String> {
     let h = header(&mut Reader::new(bytes))?;
     let img = decode(bytes, max_alloc, ink_converter(&h))?;
-    Ok((img, rgb_profile(&h).map(|(icc, _)| icc.to_vec())))
+    match samples_profile(&h) {
+        Ok(Some((icc, profile))) => {
+            let img = if profile.kind == ProfileKind::Gray { gray_image(img)? } else { img.into() };
+            Ok(TaggedImage { img, icc: Some(icc.into_owned()), note: None })
+        }
+        Ok(None) => Ok(TaggedImage { img: img.into(), icc: None, note: ink_profile_note(cmyk_profile(&h), true) }),
+        Err(note) => Ok(TaggedImage { img: img.into(), icc: None, note: Some(note) }),
+    }
+}
+
+/// An opaque CMYK composite and the warning for an embedded profile that can't be used.
+pub(super) struct InkImage {
+    pub(super) image: craft_image_codecs::Image,
+    pub(super) note: Option<String>,
 }
 
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
 /// composites with transparency, and images beyond the native CMYK pixel or allocation limit return `None`.
-pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_image_codecs::Image>, String> {
+pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<InkImage>, String> {
     use craft_image_codecs::{ChannelLayout, Image, SampleType};
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
@@ -813,7 +963,8 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     }
     let sample_bytes = usize::from(h.depth / 8);
     let samples = pixels * 4 * sample_bytes as u64;
-    let icc = cmyk_profile(&h);
+    let profile = cmyk_profile(&h);
+    let icc = profile.as_ref().ok().and_then(|profile| profile.as_ref()).map(|profile| profile.bytes);
     if samples.saturating_mul(2).saturating_add(icc.map_or(0, |p| p.len() as u64)) > max_alloc {
         return Ok(None);
     }
@@ -834,7 +985,7 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     let sample = if h.depth == 16 { SampleType::U16 } else { SampleType::U8 };
     let mut image = Image::from_raw(h.width, h.height, ChannelLayout::Cmyk, sample, out).map_err(|e| e.to_string())?;
     image.icc = icc.map(<[u8]>::to_vec);
-    Ok(Some(image))
+    Ok(Some(InkImage { image, note: ink_profile_note(profile, false) }))
 }
 
 /// A Photoshop document's merged image as straight RGBA; a Multichannel document's as its [`inks`]
@@ -863,15 +1014,17 @@ pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3])
     for (y, line) in out.rows_mut().enumerate() {
         let planes: Vec<&[u8]> = (0..channels).map(|c| data.get((c * rows + y) * row..(c * rows + y + 1) * row).unwrap_or_default()).collect();
         for (x, px) in line.enumerate() {
-            let v = |c: usize| planes.get(c).map_or(0.0, |p| sample(p, x, h.depth, linear && c < colors));
+            let v = |c: usize| planes.get(c).map_or(0.0, |p| sample(p, x, h.depth, false));
             let rgb = match &inks {
                 Some(inks) => print(inks, v),
                 None => to_rgb(&h, v, &cmyk),
             };
             let a = if alpha { v(colors) } else { 1.0 };
-            // The merged image is stored on white: take the white back out.
+            // The merged image is stored on white: take the white back out, of 32-bit samples while
+            // they are linear.
             let straight = |c: f32| if a <= 0.0 { 0.0 } else { (c - (1.0 - a)) / a };
             let rgb = if alpha { rgb.map(straight) } else { rgb };
+            let rgb = if linear { rgb.map(|c| srgb_encode(c.clamp(0.0, 1.0))) } else { rgb };
             px.0 = [byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), byte(a)];
         }
     }

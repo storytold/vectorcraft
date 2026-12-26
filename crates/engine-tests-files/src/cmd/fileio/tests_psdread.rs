@@ -315,6 +315,18 @@ fn transparency_comes_back_straight_and_extra_channels_without_it_stay_out() {
     assert!(r == 255 && g <= 1 && a == 128, "{:?}", pixels(&deep));
 }
 
+/// The merged image of a 32-bit file with transparency is stored on white in linear light: half
+/// transparent, a linear 0.5 is stored as 0.75, and comes back as 188, sRGB's number for 0.5.
+#[test]
+fn thirty_two_bit_transparency_comes_back_straight() {
+    let [three_quarters, half] = [0.75f32, 0.5].map(f32::to_be_bytes);
+    let gray = psd(1, 2, (1, 1), 32, 1, &[], &[], &layer_count(-1, false), &raw(&[&three_quarters, &half]));
+    assert_eq!(pixels(&gray), [[188, 188, 188, 128]]);
+    let planes: [&[u8]; 4] = [&three_quarters, &three_quarters, &half, &half];
+    let rgb = psd(1, 4, (1, 1), 32, 3, &[], &[], &layer_count(-1, false), &raw(&planes));
+    assert_eq!(pixels(&rgb), [[188, 188, 0, 128]]);
+}
+
 #[test]
 fn packbits_zip_and_psb_files_read() {
     // PackBits in a PSB: 4-byte row counts, transparency from a negative layer count.

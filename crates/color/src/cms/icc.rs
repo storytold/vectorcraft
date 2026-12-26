@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_cms::pipeline::Stage;
 use craft_cms::profile::Lut;
-use craft_cms::{Builtin, ColorSpace, Curve, Intent as CmsIntent, Profile, ProfileClass, Transform, TransformOptions, synth};
+use craft_cms::{Builtin, ColorSpace, Curve, Intent as CmsIntent, Pcs, Profile, ProfileClass, Transform, TransformOptions, synth};
 use sha2::{Digest, Sha256};
 
 use super::{CmsError, Intent, ProfileKind, lab, profiles_generation};
@@ -232,6 +232,30 @@ fn check_header(bytes: &[u8]) -> Result<(), CmsError> {
     Ok(())
 }
 
+/// Refuse a profile whose tag table lists a tag twice or whose localized names are too long.
+fn check_tags(bytes: &[u8]) -> Result<(), CmsError> {
+    if !localized_text_fits(bytes) {
+        return Err(CmsError::BadProfile(format!("its localized names take more than {} KB", MAX_LOCALIZED_TEXT >> 10)));
+    }
+    if let Some(tag) = repeated_tag(bytes) {
+        return Err(CmsError::BadProfile(format!("its tag table lists the `{}` tag more than once", String::from_utf8_lossy(&tag.to_be_bytes()))));
+    }
+    Ok(())
+}
+
+/// The profile in `bytes`, whose header [`check_header`] took, refused when it is damaged.
+fn parse_contents(bytes: &[u8]) -> Result<Profile, CmsError> {
+    check_tags(bytes)?;
+    let p = Profile::parse(bytes).map_err(|e| CmsError::BadProfile(e.to_string()))?;
+    if !p.a2b.iter().chain(&p.b2a).flatten().all(stages_fit) {
+        return Err(CmsError::BadProfile("a lookup table's parts don't fit together".into()));
+    }
+    if p.trc.iter().flatten().chain(&p.gray_trc).any(|curve| !rises(curve)) {
+        return Err(CmsError::BadProfile("a tone curve's gamma isn't positive".into()));
+    }
+    Ok(p)
+}
+
 /// The data of tag `sig` in ICC `bytes`, within the size the file declares, as the parser reads it.
 fn tag_data<'a>(bytes: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
     let declared = be32(bytes, 0).filter(|size| *size >= 132);
@@ -342,32 +366,29 @@ impl IccProfile {
         })
     }
 
+    /// Refuse a profile that is damaged, or whose localized names are too long. A sound one that
+    /// [`IccProfile::from_bytes`] refuses for its size, its lookup tables' size
+    /// ([`CmsError::LargeTables`]) or its kind passes: another reader may read it. Past
+    /// the size limit, or of another kind ([`check_header`]), only the tag table and the names are
+    /// checked.
+    pub fn check_contents(bytes: &[u8]) -> Result<(), CmsError> {
+        if let Some(present) = present_file(bytes) {
+            return Self::check_contents(&present);
+        }
+        if check_header(bytes).is_ok() { parse_contents(bytes).map(|_| ()) } else { check_tags(bytes) }
+    }
+
     pub fn from_bytes(name: Option<String>, bytes: &[u8]) -> Result<Self, CmsError> {
         if let Some(present) = present_file(bytes) {
             let name = name.or_else(|| description(&Profile::parse(bytes).ok()?).map(str::to_string));
             return Ok(Self { source: Some(Arc::new(bytes.to_vec())), identity: digest(&present).into(), ..Self::from_bytes(name, &present)? });
         }
         check_header(bytes)?;
-        if !localized_text_fits(bytes) {
-            return Err(CmsError::BadProfile(format!("its localized names take more than {} KB", MAX_LOCALIZED_TEXT >> 10)));
-        }
-        if let Some(tag) = repeated_tag(bytes) {
-            return Err(CmsError::BadProfile(format!(
-                "its tag table lists the `{}` tag more than once",
-                String::from_utf8_lossy(&tag.to_be_bytes())
-            )));
-        }
-        let mut p = Profile::parse(bytes).map_err(|e| CmsError::BadProfile(e.to_string()))?;
+        let mut p = parse_contents(bytes)?;
         let stages = p.a2b.iter().chain(&p.b2a).flatten().flat_map(|lut| &lut.stages);
         let values: usize = stages.map(|s| if let Stage::Clut(table) = s { table.data().len() } else { 0 }).sum();
         if values > MAX_TABLE_VALUES {
-            return Err(CmsError::BadProfile("its lookup tables are too large".into()));
-        }
-        if !p.a2b.iter().chain(&p.b2a).flatten().all(stages_fit) {
-            return Err(CmsError::BadProfile("a lookup table's parts don't fit together".into()));
-        }
-        if p.trc.iter().flatten().chain(&p.gray_trc).any(|curve| !rises(curve)) {
-            return Err(CmsError::BadProfile("a tone curve's gamma isn't positive".into()));
+            return Err(CmsError::LargeTables);
         }
         // The file, which the changes below leave as it is.
         let source = p.to_bytes();
@@ -810,6 +831,38 @@ impl IccProfile {
             None => return None,
         };
         black_luminance(values, linear, into)
+    }
+
+    /// A matrix ICC profile with this RGB profile's primaries and media white and the standard sRGB
+    /// tone curve. It uses an XYZ connection space and is input class unless the source is display class.
+    /// Returns `None` for non-RGB profiles, profiles with missing or noninvertible colorants, or
+    /// profiles with sRGB's primaries ([`Self::has_srgb_primaries`]).
+    pub fn with_srgb_curve(&self) -> Option<Vec<u8>> {
+        let matrix = self.profile.matrix.filter(|_| self.kind == ProfileKind::Rgb)?;
+        craft_cms::math::invert(&matrix)?;
+        if self.has_srgb_primaries() {
+            return None;
+        }
+        let mut profile = Builtin::Srgb.profile().clone();
+        profile.matrix = Some(matrix);
+        profile.chad = self.profile.chad;
+        profile.white_point = self.profile.white_point;
+        profile.class = if self.profile.class == ProfileClass::Display { ProfileClass::Display } else { ProfileClass::Input };
+        profile.pcs = Pcs::Xyz;
+        Some(encode(&labelled(profile, &format!("{} (sRGB curve)", self.name))))
+    }
+
+    /// Whether this is an RGB profile with colorants whose media white matches sRGB's and whose full
+    /// primary mixes differ from sRGB's by less than half an 8-bit step.
+    pub fn has_srgb_primaries(&self) -> bool {
+        let srgb = Builtin::Srgb.profile();
+        let (Some(matrix), Some(own)) = (self.profile.matrix.filter(|_| self.kind == ProfileKind::Rgb), srgb.matrix) else { return false };
+        // A channel near 0 moves the most, and it does so in the full mixes of the primaries.
+        let mix = |m: &[[f64; 3]; 3], bits: usize| {
+            lab::xyz_to_srgb_unclipped(m.map(|row| (0..3).filter(|i| (bits >> i) & 1 == 1).map(|i| row[i]).sum::<f64>() as f32))
+        };
+        self.profile.white_point.into_iter().zip(srgb.white_point).all(|(a, b)| (a - b).abs() < 1e-4)
+            && (1..8).all(|bits| mix(&matrix, bits).iter().zip(mix(&own, bits)).all(|(a, b)| (a - b).abs() < 0.5 / 255.0))
     }
 
     /// Whether transforms can be built for this profile (checked at registration).

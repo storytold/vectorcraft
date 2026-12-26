@@ -252,10 +252,15 @@ fn file(w: u32, h: u32, layers: &[L], depth: u16, rle: bool, psb: bool) -> Vec<u
     file_in(w, h, layers, depth, (rle, psb), 3, &[])
 }
 
-/// A document in color mode `mode` (3 RGB, 4 CMYK) as [`file`] describes, with image resources
-/// `resources`.
+/// A document in color mode `mode` (1 Grayscale, 3 RGB, 4 CMYK, 8 Duotone) as [`file`] describes,
+/// with image resources `resources`. The red of a layer is its gray in a gray document, which has no
+/// use for the green and blue channels its records also list.
 fn file_in(w: u32, h: u32, layers: &[L], depth: u16, (rle, psb): (bool, bool), mode: u16, resources: &[u8]) -> Vec<u8> {
-    let colors = if mode == 4 { 4 } else { 3 };
+    let colors = match mode {
+        1 | 8 => 1,
+        4 => 4,
+        _ => 3,
+    };
     let info = layer_info(layers, depth, rle, psb);
     let length = |n: usize, out: &mut Vec<u8>| {
         if psb {

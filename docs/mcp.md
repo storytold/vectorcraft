@@ -4085,18 +4085,22 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
-  profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a warning.
-  It keeps the profile too, unless reading the file left it out, as it does for an RGB TIFF, for an image that its
-  EXIF orientation turns and for a PSD or PSB file.
+  profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a
+  warning, except for the one a PSD or PSB file gives when it is read. It keeps the profile too, unless reading the
+  file left it out, as it does for an RGB TIFF, for an image that its EXIF orientation turns and for a PSD or PSB file.
   `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
   16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
   image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
   change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
-  PSD or PSB file is left out without a warning. `links.embed` has none for a linked image whose unusable profile was
-  left out when the document took in its pixels, as it is for an RGB TIFF and for an image that its EXIF orientation
-  turns. They also say when inks converted without the black point compensation asked for, because a profile's black
+  PSD or PSB file is left out when the file is read, with one warning under every policy, for the file opened or placed
+  with its layers or as its merged image; images that keep their inks also keep a well-formed
+  CMYK profile that can't be used because of its size, the size of its lookup tables, its version or its connection
+  space, unless it lists a tag twice or its localized names take more than 1 MiB.
+  `links.embed` gives that warning when it reads the file of an image that shows its
+  saved preview. It has none for a linked image whose unusable profile was left out when the document took in its
+  pixels, as it is for a PSD or PSB file, an RGB TIFF and an image that its EXIF orientation turns. They also say when inks converted without the black point compensation asked for, because a profile's black
   point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup
   tables. The status bar shows the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the
   warnings of the first step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
@@ -20460,7 +20464,9 @@ object whose clipping path holds nothing that clips, such as symbol instances al
 every object in the layers each time the list is read. A `dcsTransparency` that is not true or false is an error.
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
-file is missing stays linked: relink it first); `links.unembed {id, path}` writes an embedded image to a file
+file is missing stays linked: relink it first). When it reads the file of an image that shows its saved preview, the
+`warnings` say what the image leaves out of that file, as those of `file.place` do.
+`links.unembed {id, path}` writes an embedded image to a file
 (another extension converts it) and links to it, and without `path` returns `{name, dataBase64}`. An image from a PSD
 or PSB file written as stored (PNG, or TIFF for a CMYK file), with `path` or `folder`, keeps the clip group of the
 clipping path that file names, and the file written keeps the path: Open, Place, Relink and Update Links read the file
@@ -22231,15 +22237,23 @@ its first channel in gray.
 The merged image, and the image of each layer that comes in as RGB, of an RGB PSD or PSB file carries the RGB ICC
 profile the file embeds (image resource 1039 in the
 [published PSD file format specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/)), as does the
-merged image of an Indexed file. The color numbers stay in the profile's space, those of a 16-bit file rounded to 8
-bits per channel, and the image shows, exports and samples its colors through the profile, as a tagged PNG does. These
-are VectorCraft's own rules:
+merged image of an Indexed file. The images of a Grayscale or Duotone file of 8 or 16 bits carry the gray profile it
+embeds, for example one of a dot gain or a gamma. The color numbers stay in the profile's space, those of a 16-bit file
+rounded to 8 bits per channel, and the image shows, exports and samples its colors through the profile, as a tagged PNG
+does. These are VectorCraft's own rules:
 
-- A profile that is damaged, not of RGB colors, of 10 MiB or more or that can't convert to sRGB is left out, and the
-  file opens as one without a profile. So is the profile of a 32-bit file, whose colors are stored as sRGB.
+- A profile that is damaged, not of the file's kind of colors (gray or RGB) or of 10 MiB or more is left out, and the
+  file opens as one without a profile. So is one that can't convert to sRGB; for a 32-bit RGB file, this is asked of the
+  profile made for its images, not of the one it embeds. The reply's `warnings` say once that the profile can't be used,
+  and why, also for a profile of lookup tables alone in a 32-bit RGB file, below.
+- The linear colors of a 32-bit file are stored through sRGB's tone curve. The images of an RGB one carry a profile made
+  from that curve and the primaries and media white of the RGB profile it embeds. They carry none, and are read as sRGB,
+  when both the primaries and the media white are sRGB's, or when the profile has its colors in lookup tables alone or
+  has colorants that can't be inverted. The images of a 32-bit Grayscale or Duotone file carry none.
 - A solid color fill layer's CMYK, Lab or Grayscale color is converted into the file's profile. When the profile only
-  converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. Layer masks
-  carry no profile.
+  converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. In a gray file, a
+  Grayscale color is in the file's own numbers, a gray one in another model is converted into the profile, and any other
+  color keeps its sRGB numbers without a profile. Layer masks carry no profile.
 - Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
   image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
