@@ -109,6 +109,24 @@ fn a_dialog_setting_opens_its_dialog() {
     assert!(open.iter().any(|dialog| dialog.key.as_deref() == Some("object.move")), "{}", app.ui.status);
 }
 
+/// The Repeater panel's Resize Changes Copy Count is found by its label and by the name of the preference that new
+/// Repeaters start with. Both results open the panel and not Preferences.
+#[test]
+fn the_repeaters_resize_option_opens_its_panel_by_either_name() {
+    for name in ["Resize Changes Copy Count", "Resize Repeater Grids by Changing the Copy Count"] {
+        let mut app = listing();
+        let built = built_for(&app);
+        let id = format!("panel:repeater#{name}");
+        assert!(ranked(&built, name).contains(&id), "{name}");
+        let in_preferences = built.entries.iter().map(id_of).find(|id| id.starts_with("preferences:") && id.ends_with(name));
+        assert_eq!(in_preferences, None);
+        assert!(!crate::panel_docking::showing(&app.ui, "repeater"));
+        pick(&mut app, &built, &id);
+        assert!(crate::panel_docking::showing(&app.ui, "repeater"), "{name}: {}", app.ui.status);
+        assert!(!crate::prefs_dialog::is_open(&app));
+    }
+}
+
 /// The name of a setting in a tool's options finds the tool while settings have no results of their own.
 #[test]
 fn a_tools_option_finds_the_tool_with_settings_unlisted() {
