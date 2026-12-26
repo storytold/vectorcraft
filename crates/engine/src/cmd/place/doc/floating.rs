@@ -345,9 +345,8 @@ mod tests {
         let rect = [0, 0, 100, 100];
         // A picture inside `depth` groups, the outermost of them with the anchor.
         let of = |depth: usize| {
-            let nested = (1..depth).fold(member(&shape(1027, 2, &[PIB], &[]), rect), |inside, _| {
-                group(&member(&shape(1026, 3, &[], &[]), rect), rect, &[inside])
-            });
+            let nested = (1..depth)
+                .fold(member(&shape(1027, 2, &[PIB], &[]), rect), |inside, _| group(&member(&shape(1026, 3, &[], &[]), rect), rect, &[inside]));
             drawing(&[png_blip(&png(4, 4, [9, 9, 9]))], &[group(&shape(1025, 1, &[], &[]), rect, &[nested])])
         };
         let mut inline = Inline::default();
