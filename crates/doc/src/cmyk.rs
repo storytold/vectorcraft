@@ -1642,12 +1642,17 @@ fn legacy_tiff_samples(bytes: &[u8]) -> Option<Result<CmykSource, TooLarge>> {
     Some(samples.map(|samples| CmykSource { width: w, height: h, samples, icc: None }))
 }
 
+/// The first line of a TIFF's ImageDescription whose other lines hold the clipping path of the file
+/// it was made from, as JSON, and the keyword of the PNG text chunk that holds one.
+pub const CLIP_KEYWORD: &str = "VectorCraft clip";
+
 /// CMYK TIFF `bytes` that no orientation turns ([`turned_cmyk`] stores the others) as Open and
 /// Place store them: as they are, or, when the image decoder doesn't read their inks, together in a
-/// CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits the file has, carrying the file's CMYK
-/// ICC profile. The decoder doesn't read one plane per ink, or an image after a reduced copy or a
-/// mask: it opens the first image. `None` for other images, for CMYK TIFFs with an extra sample
-/// named as alpha and for ones whose inks [`ImageBlob::cmyk`] doesn't read.
+/// CMYK TIFF with the resolution `ppi`, at the 8 or 16 bits the file has, carrying the CMYK ICC
+/// profile and the clipping path ([`CLIP_KEYWORD`]) of the image it is shown as. The decoder doesn't
+/// read one plane per ink, or an image after a reduced copy or a mask: it opens the first image.
+/// `None` for other images, for CMYK TIFFs with an extra sample named as alpha and for ones whose
+/// inks [`ImageBlob::cmyk`] doesn't read.
 /// An error when there isn't enough memory for the inks or the stored bytes.
 pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<Vec<u8>>, TooLarge> {
     let Some(source) = tiff_source(bytes).transpose()? else { return Ok(None) };
@@ -1657,7 +1662,9 @@ pub fn stored_cmyk_tiff(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<Option<
         drop(source);
         return copied(bytes).map(Some);
     }
-    write_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref()).transpose()
+    let clip = |text: &String| text.strip_prefix(CLIP_KEYWORD).is_some_and(|path| path.starts_with('\n'));
+    let description = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().filter(clip);
+    write_described_cmyk_tiff(source.width, source.height, source.samples, ppi, source.icc.as_deref(), description.as_deref()).transpose()
 }
 
 /// The bytes of a turned CMYK TIFF with its width and height ([`turned_cmyk`]).

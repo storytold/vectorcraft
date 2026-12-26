@@ -2767,7 +2767,7 @@ pub(super) fn stored(
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
 /// ([`png_with_clip`]).
-pub(super) const CLIP_KEYWORD: &str = "VectorCraft clip";
+pub(super) const CLIP_KEYWORD: &str = vectorcraft_doc::cmyk::CLIP_KEYWORD;
 
 /// Longest clipping path a PNG keeps (bytes of its JSON).
 pub(super) const MAX_PNG_CLIP: usize = 16 << 20;

@@ -321,6 +321,29 @@ fn a_bigtiff_places_at_the_resolution_and_orientation_of_the_image_it_shows() {
     assert_eq!(rgb, [0, 0, 255, 0, 255, 0, 255, 0, 0], "a quarter turn counterclockwise");
 }
 
+/// A CMYK TIFF written again as the full image after a reduced copy keeps that image's clipping
+/// path, not the copy's.
+#[test]
+fn a_cmyk_tiff_after_a_reduced_copy_keeps_its_clipping_path() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    use tiff::tags::Tag;
+    let clip = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, x, 1.0));
+    let marker = |x: f64| format!("VectorCraft clip\n{}", serde_json::to_string(&clip(x)).unwrap());
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut enc = TiffEncoder::new(&mut out).unwrap();
+    let mut copy = enc.new_image::<CMYK8>(1, 1).unwrap();
+    copy.encoder().write_tag(Tag::NewSubfileType, 1u32).unwrap();
+    copy.encoder().write_tag(Tag::ImageDescription, marker(1.0).as_str()).unwrap();
+    copy.write_data(&[0, 200, 0, 0]).unwrap();
+    let mut full = enc.new_image::<CMYK8>(3, 1).unwrap();
+    full.encoder().write_tag(Tag::ImageDescription, marker(2.0).as_str()).unwrap();
+    full.write_data(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]).unwrap();
+    let img = raster_image(&out.into_inner()).unwrap();
+    assert_eq!((img.width, img.height), (3, 1));
+    assert!(img.blob.is_cmyk(), "its inks are kept");
+    assert_eq!(img.clip, Some((clip(2.0), craft_geom::FillRule::EvenOdd)));
+}
+
 /// A planar TIFF whose header claims more strips than the decoder can count (here 2^31 + 1 rows
 /// a strip each, times 5 planes) is refused as too large to draw, without a panic.
 #[test]
