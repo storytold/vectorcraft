@@ -1326,8 +1326,7 @@ pub(crate) fn open_library(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 
 /// `graphicStyle.loadLibrary` params, then open the library in its panel.
 pub(crate) fn load_library(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
-    let r = app.run("graphicStyle.loadLibrary", params)?;
-    open_library(app, &json!({ "library": r["library"] }))
+    library_panel::load_and_open::<GraphicStyleLibraries>(app, params)
 }
 
 /// Other Library…: load the library (or document) at `path`, else one picked in an open dialog.

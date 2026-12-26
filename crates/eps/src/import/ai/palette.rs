@@ -6,6 +6,9 @@
 //!   (`g`, `k`, `Xa`: a process colour; `x`, `Xx`: a spot colour; `Xk`: a global process colour), a
 //!   gradient (`Bb` … `flag (gradient) … Bg` … `BB`) or a pattern (`(pattern) … p`). `Xs` and `Xz`
 //!   paint with Registration, which every document has.
+//! - In data VectorCraft wrote, a pattern's matrix is where the swatch places the pattern: it moves,
+//!   turns and scales the tile, in the pattern's space (y up, the tile's lower left corner its
+//!   origin). In other data a pattern swatch is unplaced, whatever its matrix.
 //! - A swatch without a name (version 7 files write none) is named by its spot colour, gradient or
 //!   pattern, or by its values as [`color_name`] gives them. `Pn` (the None swatch) and a `Pc` with
 //!   no paint before it add nothing: the document has `[None]` already.
@@ -22,6 +25,7 @@
 //! https://www.nationalarchives.gov.uk/PRONOM/fmt/423; §11 documents the palette operators, and its
 //! example writes the swatches without names.
 
+use craft_geom::Affine;
 use vectorcraft_color::Color;
 use vectorcraft_doc::swatches::color_name;
 
@@ -41,8 +45,9 @@ pub(super) enum Cell {
     Color { color: Color, global: bool, spot: bool },
     /// The gradient defined under this name (`%AI5_BeginGradient`).
     Gradient(String),
-    /// The pattern defined under this name (`%AI3_BeginPattern`).
-    Pattern(String),
+    /// The pattern defined under this name (`%AI3_BeginPattern`), and the matrix of its `p`
+    /// ([`pattern_matrix`]).
+    Pattern(String, Affine),
 }
 
 /// A swatch of the palette: its name and paint.
@@ -75,7 +80,7 @@ impl Palette {
     /// The names the palette gives its color groups and swatches, except the name a swatch takes
     /// from its gradient or pattern.
     pub fn own_names(&self) -> impl Iterator<Item = &str> {
-        let named = |e: &Entry| !matches!(&e.cell, Cell::Gradient(n) | Cell::Pattern(n) if *n == e.name);
+        let named = |e: &Entry| !matches!(&e.cell, Cell::Gradient(n) | Cell::Pattern(n, _) if *n == e.name);
         let swatches = self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter(move |e| named(e));
         self.groups.iter().map(|(name, _)| name.as_str()).chain(swatches.map(|e| e.name.as_str()))
     }
@@ -85,8 +90,12 @@ impl Palette {
 /// `names`.
 pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
     let mut lex = Lexer::new(data);
+    // Only the names of the swatches kept count as shortened.
+    let shortened = names.take_shortened();
     let mut out = Palette::default();
     let mut vals: Vec<V> = Vec::new();
+    // The array brackets among them.
+    let mut marks: Vec<Mark> = Vec::new();
     // The paint of the swatch being read, with the name it gets when `Pc` gives none.
     let mut cell: Option<Entry> = None;
     // How many swatches have been read.
@@ -124,22 +133,36 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                 continue;
             }
             Tok::Word(w) => std::str::from_utf8(w).unwrap_or("?"),
-            _ => continue,
+            // A name or image data, which no paint has.
+            _ => {
+                mark(&mut marks, "", &vals);
+                continue;
+            }
         };
         match w {
-            // Array brackets: their numbers are a pattern's matrix, which the swatch doesn't need.
-            "[" | "]" => continue,
+            // Array brackets: a pattern's matrix is between them.
+            "[" => {
+                mark(&mut marks, "[", &vals);
+                continue;
+            }
+            "]" => {
+                mark(&mut marks, "]", &vals);
+                continue;
+            }
             "Bb" => {
                 in_gradient = true;
                 cell = None;
             }
             "Bg" if in_gradient => {
-                if let Some(name) = last_text(&vals, names) {
+                if let Some(name) = last_string(&vals).and_then(|v| names.paint(v)) {
                     cell = Some(Entry { cell: Cell::Gradient(name.clone()), name });
                 }
             }
             "BB" => in_gradient = false,
-            "p" => cell = first_text(&vals, names).map(|name| Entry { cell: Cell::Pattern(name.clone()), name }),
+            "p" => {
+                let matrix = pattern_matrix(&vals, &marks);
+                cell = first_string(&vals).and_then(|v| names.paint(v)).map(|name| Entry { cell: Cell::Pattern(name.clone(), matrix), name });
+            }
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
             "g" | "k" | "x" | "Xa" | "Xx" | "Xk" => {
                 cell = paint::color_op_in(w, &vals, names).and_then(|(p, named)| match named {
@@ -150,7 +173,7 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             "Pg" => {
                 cell = None;
                 // Capped as swatches are: a file of many `Pg` would make as many empty groups.
-                if let Some(name) = first_text(&vals, names)
+                if let Some(name) = first_string(&vals).and_then(|v| names.text(v))
                     && out.groups.len() < MAX_SWATCHES
                 {
                     out.groups.push((name, Vec::new()));
@@ -158,8 +181,10 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             }
             "Pc" => {
                 // The name before `Pc`, or the one the paint gives; `[Registration]` and the other
-                // built-in swatches every document has are left out.
-                let name = last_text(&vals, names);
+                // built-in swatches every document has are left out. The name is shortened as the
+                // paints linked to it have it.
+                let color = matches!(&cell, Some(Entry { cell: Cell::Color { .. }, .. }));
+                let name = last_string(&vals).and_then(|v| if color { names.swatch(v) } else { names.paint(v) });
                 if let Some(mut e) = cell.take()
                     && !name.as_ref().is_some_and(|n| n.starts_with('['))
                     && count < MAX_SWATCHES
@@ -180,7 +205,9 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             _ => cell = None,
         }
         vals.clear();
+        marks.clear();
     }
+    names.keep_shortened(shortened, out.own_names());
     out
 }
 
@@ -190,12 +217,36 @@ fn push(vals: &mut Vec<V>, v: V) {
     }
 }
 
-fn first_text(vals: &[V], names: &mut Names) -> Option<String> {
-    vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))
+/// A bracket among the values between two operators (`[`, `]`, or `""` for something that is neither a
+/// bracket nor a value), and how many values are before it.
+type Mark = (&'static str, usize);
+
+/// Note bracket `what` after `vals`. A pattern's matrix has two, so those after the third are not
+/// kept.
+fn mark(marks: &mut Vec<Mark>, what: &'static str, vals: &[V]) {
+    if marks.len() < 3 {
+        marks.push((what, vals.len()));
+    }
 }
 
-fn last_text(vals: &[V], names: &mut Names) -> Option<String> {
-    vals.iter().rev().find(|v| matches!(v, V::Str(_))).and_then(|v| names.text(v))
+/// The matrix of `(name) px py sx sy angle rf r k ka [a b c d tx ty] p` (AI7 spec, §5.4.1), whose
+/// brackets are `marks`: the six numbers between them. The identity when the operands are any others,
+/// or a number isn't finite.
+fn pattern_matrix(vals: &[V], marks: &[Mark]) -> Affine {
+    let [V::Str(_), numbers @ ..] = vals else { return Affine::IDENTITY };
+    if marks != [("[", 10), ("]", 16)] || vals.len() != 16 {
+        return Affine::IDENTITY;
+    }
+    let n: Option<Vec<f64>> = numbers.iter().map(V::num).collect();
+    n.as_deref().and_then(|n| n.get(9..)).and_then(paint::affine).unwrap_or(Affine::IDENTITY)
+}
+
+fn first_string(vals: &[V]) -> Option<&V> {
+    vals.iter().find(|v| matches!(v, V::Str(_)))
+}
+
+fn last_string(vals: &[V]) -> Option<&V> {
+    vals.iter().rev().find(|v| matches!(v, V::Str(_)))
 }
 
 #[cfg(test)]
@@ -208,6 +259,64 @@ mod tests {
 
     fn palette(data: &[u8]) -> Palette {
         super::palette(data, &mut Names::default())
+    }
+
+    /// A color swatch's long name is shortened as the spot color's own is, so that the two match.
+    #[test]
+    fn a_long_swatch_name_matches_its_color() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let mut names = Names::default();
+        let p = super::palette(format!("0 0 Pb\n0 1 1 0 ({long}) 0 x\n({long})\nPc\n0 1 1 0 ({long}) 0 x\nPc\nPB\n").as_bytes(), &mut names);
+        let swatch = color(&short, Color::cmyk(0.0, 1.0, 1.0, 0.0), true, true);
+        assert_eq!(p.swatches, [swatch.clone(), swatch]);
+        assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+    }
+
+    /// A gradient's or pattern's long name is shortened in its paint and before `Pc` alike, so the
+    /// swatch is still named by its paint; a swatch's own long name leaves the note.
+    #[test]
+    fn a_long_gradient_or_pattern_name_matches_its_swatch() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED, short_swatch_name};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let short = short_swatch_name(&long).unwrap();
+        let (shade, dots) = (
+            format!("Bb\n2 ({long}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n({long})\nPc\n"),
+            format!("({long}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\n"),
+        );
+        let mut names = Names::default();
+        let p = super::palette(format!("0 0 Pb\n{shade}{dots}PB\n").as_bytes(), &mut names);
+        let entry = |cell: Cell| Entry { name: short.clone(), cell };
+        assert_eq!(p.swatches, [entry(Cell::Gradient(short.clone())), entry(Cell::Pattern(short.clone(), Affine::IDENTITY))]);
+        assert_eq!(p.own_names().count(), 0);
+        let own = format!("0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n({long})\nPc\nPB\n");
+        let p = super::palette(own.as_bytes(), &mut names);
+        assert_eq!(p.swatches, [Entry { name: short.clone(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) }]);
+        assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+    }
+
+    /// The long names of swatches the palette leaves out give no note that names were shortened: the
+    /// built-in ones, those past the limit, and a paint's own when `Pc` names its swatch or none
+    /// follows it. A name shortened before the palette keeps its note.
+    #[test]
+    fn long_names_of_swatches_left_out_leave_no_note() {
+        use super::super::obj::{MAX_SWATCH_NAME, SWATCH_NAMES_SHORTENED};
+        let long = "x".repeat(MAX_SWATCH_NAME + 1);
+        let full = "0 0 0 1 k\nPc\n".repeat(MAX_SWATCHES);
+        for (body, kept) in [
+            (format!("0 0 0 1 k\n([{long})\nPc\n"), 0),
+            (format!("0 1 1 0 ({long}) 0 x\n(Red)\nPc\n"), 1),
+            (format!("0 1 1 0 ({long}) 0 x\n0 0 0 1 k\nPc\n"), 1),
+            (format!("{full}0 0 0 1 k\n({long})\nPc\n"), MAX_SWATCHES),
+        ] {
+            let mut names = Names::default();
+            let p = super::palette(format!("0 0 Pb\n{body}PB\n").as_bytes(), &mut names);
+            assert_eq!((p.swatches.len(), names.notes()), (kept, vec![]));
+            names.swatch_bytes(long.as_bytes());
+            super::palette(b"0 0 Pb\n0 0 0 1 k\n(Black)\nPc\nPB\n", &mut names);
+            assert_eq!(names.notes(), [SWATCH_NAMES_SHORTENED]);
+        }
     }
 
     /// Swatch, group and spot colour names that aren't UTF-8 are read in the encoding picked.
@@ -241,9 +350,45 @@ mod tests {
                 color("Brand", Color::rgb(1.0, 0.5, 0.0), true, false),
                 color("Lab ink", Color::lab(50.0, 40.0, -20.0), true, true),
                 Entry { name: "Sky".into(), cell: Cell::Gradient("Sky".into()) },
-                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into()) },
+                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) },
             ]
         );
+    }
+
+    /// A pattern's matrix is the six numbers in brackets after its other nine operands; with fewer,
+    /// with more or with none, it is the identity.
+    #[test]
+    fn a_patterns_matrix_is_read_whole_or_not_at_all() {
+        let matrices: Vec<Cell> = palette(
+            b"0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 -3 4 5.5] p\n(A)\nPc\n(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 3 4] p\n(B)\nPc\n\
+              (Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 3 4 5 6] p\n(C)\nPc\n(Dots) 0 0 1 1 0 0 0 0 0 p\n(D)\nPc\n(Dots) p\n(E)\nPc\nPB\n",
+        )
+        .swatches
+        .into_iter()
+        .map(|e| e.cell)
+        .collect();
+        let read = Cell::Pattern("Dots".into(), Affine::new([2.0, 0.0, 0.0, -3.0, 4.0, 5.5]));
+        let none = Cell::Pattern("Dots".into(), Affine::IDENTITY);
+        assert_eq!(matrices, [read, none.clone(), none.clone(), none.clone(), none]);
+    }
+
+    /// Operands that only hold six numbers after nine once their brackets, strings and names are
+    /// passed over have no matrix: it is the identity.
+    #[test]
+    fn a_patterns_matrix_is_read_between_its_brackets_only() {
+        for operands in [
+            "(Dots) 0 0 1 1 0 0 0 0 [2 0 0 3 4 5 6]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 2 [0 0 3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 (x) 0 3 4 5]",
+            "(Dots) 0 0 1 1 (x) 0 0 0 0 0 [2 0 0 3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 /x 0 3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0] [3 4 5]",
+            "(Dots) 0 0 1 1 0 0 0 0 0 [2 0 0 3 4 5",
+            "(Dots) 0 0 1 1 0 0 0 0 0 2 0 0 3 4 5",
+        ] {
+            let cells: Vec<Cell> = palette(format!("0 0 Pb\n{operands} p\n(A)\nPc\nPB\n").as_bytes()).swatches.into_iter().map(|e| e.cell).collect();
+            assert_eq!(cells, [Cell::Pattern("Dots".into(), Affine::IDENTITY)], "{operands}");
+        }
     }
 
     #[test]
@@ -315,7 +460,7 @@ mod tests {
                 color("C=25 M=0 Y=0 K=0", Color::cmyk(0.25, 0.0, 0.0, 0.0), false, false),
                 color("Spot A", Color::cmyk(0.0, 1.0, 1.0, 0.0), true, true),
                 color("Gray K=25", Color::gray(0.25), false, false),
-                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into()) },
+                Entry { name: "Dots".into(), cell: Cell::Pattern("Dots".into(), Affine::IDENTITY) },
             ]
         );
         // RGB and global process colours too.

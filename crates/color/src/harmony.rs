@@ -16,10 +16,10 @@ fn srgba(c: Color) -> Srgba {
     Srgba::rgb(r, g, b)
 }
 
-/// The display color `c` in the model of `orig` ([`Color::from_display_rgb_in`]): how
-/// [`move_on_wheel`] writes a moved colour.
+/// The display color `c` in the model of `orig` ([`Color::changed_to`]): how [`move_on_wheel`] writes a moved
+/// colour.
 pub fn in_model_of(orig: Color, c: Srgba) -> Color {
-    Color::from_display_rgb_in([c.r, c.g, c.b], orig.model())
+    orig.changed_to([c.r, c.g, c.b])
 }
 
 /// The rule's name as the interface shows it.
@@ -183,6 +183,8 @@ mod tests {
         }
         let Color::Cmyk { c, m, y, .. } = apply(Harmony::Complementary, base)[1] else { panic!("a CMYK complement") };
         assert!(c > m && c > y, "the complement of red is a cyan: {c} {m} {y}");
+        let shown = Color::from_display_rgb(base.to_rgb());
+        assert_eq!(apply(Harmony::Complementary, base)[1], apply(Harmony::Complementary, shown)[1].separated(), "the inks of the color settings");
         let g = Guide::new(Color::gray(0.4), Harmony::Triad, &GuideOptions::default());
         let cells: Vec<&Color> = g.grid.iter().flatten().collect();
         assert!(!cells.is_empty() && cells.iter().all(|c| matches!(c, Color::Gray { .. })), "{cells:?}");

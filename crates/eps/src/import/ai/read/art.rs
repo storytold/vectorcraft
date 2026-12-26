@@ -6,7 +6,7 @@ use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_NODES, MAX_PIXELS,
     MAX_PLACED_ELSEWHERE, MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage,
-    PlacedTail,
+    PlacedTail, UNSET_BLACK,
 };
 use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
@@ -116,6 +116,11 @@ std::thread_local! {
     static EPS_CHECKS: std::cell::RefCell<EpsChecks> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// How many included EPS files are being read inside one another on this thread.
+pub(super) fn included_depth() -> usize {
+    READING_EPS.with(std::cell::Cell::get)
+}
+
 /// An included EPS file being read by [`readable_eps`] ([`READING_EPS`]): the count goes down when
 /// this goes.
 struct ReadingEps;
@@ -176,16 +181,22 @@ impl<'a> Reader<'a> {
     }
 
     /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
-    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), or one in another
-    /// object's dictionary (an envelope's type), unless that is in the art of text that was never
-    /// updated, which takes the text's place.
+    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), unless the opacity
+    /// mask it is in is on them, where every object is ([`Self::style_marker`] leaves out the paint of
+    /// a frame that a look there draws). Nor one in another object's dictionary (an envelope's type),
+    /// unless that is in the art of text that was never updated, which takes the text's place, or in
+    /// an opacity mask's art.
     fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
         let [around @ .., text, art] = self.frames.as_mut_slice() else { return None };
         let is = |f: &Frame, ty: &str| matches!(&f.kind, Kind::Obj(o) if o.ty == ty);
+        // The art of the innermost opacity mask is art wherever its object is: only the dictionaries in it count.
+        let mask = around.iter().rposition(|f| matches!(f.kind, Kind::Mask));
+        let around = around.get(mask.unwrap_or(0)..).unwrap_or_default();
+        let hidden = text.hidden && !around.first().is_some_and(|f| mask.is_some() && f.hidden);
         // A dictionary's art is one frame in it.
         let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
         let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
-        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
+        let own = is(text, "AI11Text") && is(art, "Art") && !hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
         own.then_some((text, art))
     }
 
@@ -394,6 +405,7 @@ impl<'a> Reader<'a> {
         // that there is no room for is left out, and the rest of the file still reads.
         let nodes = art.iter().fold(self.nodes, |sum, n| sum.saturating_add(n.count_with_masks()));
         if nodes >= MAX_NODES {
+            self.refused_nodes = self.refused_nodes.min(nodes.saturating_add(1).saturating_sub(self.design_objects));
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} (the file has more than {MAX_NODES} objects with it)"));
             return Ok(());
         }
@@ -1003,19 +1015,19 @@ impl<'a> Reader<'a> {
         self.add_raster(ImageBlob::new("image/png", png), alpha, m, (w, h), Some(paint))
     }
 
-    /// The color that colorizes an image mask: the fill color, or black when the fill isn't a
-    /// solid color.
+    /// The color that colorizes an image mask: the fill color, or the document's black
+    /// ([`UNSET_BLACK`]) when the fill isn't a solid color.
     fn mask_paint(&mut self) -> Paint {
         self.gs.used_by_art();
         match &self.gs.fill {
             p @ Paint::Solid { .. } => p.clone(),
-            _ => Paint::solid(vectorcraft_color::Color::BLACK),
+            _ => Paint::solid(UNSET_BLACK),
         }
     }
 
     /// `N` after an image mask's `%AI5_EndRaster`: Illustrator didn't colorize it (it writes `F`
     /// when it does), and the page paints it black, whatever fill an earlier object left in
-    /// effect. It stays an image mask, colorized black.
+    /// effect. It stays an image mask, colorized in the document's black ([`UNSET_BLACK`]).
     pub(super) fn uncolorized_mask(&mut self) {
         self.mask_tail = false;
         if !self.image_tail {
@@ -1025,7 +1037,7 @@ impl<'a> Reader<'a> {
             && matches!(n.kind, NodeKind::Image(_))
             && n.extras().colorize.is_some()
         {
-            n.extras_mut().colorize = Some(Box::new(Paint::solid(vectorcraft_color::Color::BLACK)));
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(UNSET_BLACK)));
             n.extras_mut().colorize_overprint = false;
         }
     }
