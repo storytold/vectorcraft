@@ -1064,9 +1064,6 @@ impl Files {
             (cost, reuse)
         };
         let Ok(reuse) = reuse else { return leave_out(&self.endless, true) };
-        if opens && let Ok(mut warnings) = self.changes.lock() {
-            warnings.push(links::OPENED.into());
-        }
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
         let height = match super::height_as_read(&opened, opens || matches!(keyed, Cow::Owned(_)), height, left) {
             Ok(height) => height,
@@ -1087,6 +1084,10 @@ impl Files {
                 self.refuse(e);
                 return None;
             }
+        }
+        // An image left out above has no links to tell of.
+        if opens && let Ok(mut warnings) = self.changes.lock() {
+            warnings.push(links::OPENED.into());
         }
         let inside = reuse.into_images(usage);
         self.depth.store(used + height, Ordering::Relaxed);
@@ -1588,8 +1589,9 @@ mod tests {
         assert_eq!(bytes("#b"), bytes(""));
     }
 
-    /// Asserts that a file and an SVG image of `body` are read, but are too deep with the style `rules`.
-    fn assert_rules_nest_too_deep(rules: &str, body: &str) {
+    /// Asserts that a file and an SVG image of `body` are read, the image with the warnings `notes`, but
+    /// are too deep with the style `rules`.
+    fn assert_rules_nest_too_deep(rules: &str, body: &str, notes: &[&str]) {
         for (rules, fits) in [("", true), (rules, false)] {
             let svg = format!(
                 "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><style>{rules}</style>{body}<rect width='4' height='4'/></svg>"
@@ -1599,7 +1601,10 @@ mod tests {
             let files = Files::default();
             let resolver = files.resolver(1);
             let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
-            assert_eq!((matches!(kind, Some(ImageKind::SVG(_))), files.left_out().len()), (fits, usize::from(!fits)));
+            assert_eq!(matches!(kind, Some(ImageKind::SVG(_))), fits);
+            let (left_out, kept): (Vec<_>, Vec<_>) = files.left_out().into_iter().partition(|w| w.starts_with("SVG images were left out"));
+            assert_eq!(left_out.len(), usize::from(!fits), "{left_out:?}");
+            assert_eq!(kept, if fits { notes } else { &[] }, "{fits}");
         }
     }
 
@@ -1613,7 +1618,7 @@ mod tests {
             "<pattern id='x' href='#y'/><pattern id='y' href='#z'>{patterns}</pattern><pattern id='z' href='#y'/>\
              <rect width='4' height='4' fill='url(#x)'/>"
         );
-        assert_rules_nest_too_deep(&rules, &body);
+        assert_rules_nest_too_deep(&rules, &body, &[links::OPENED]);
     }
 
     /// The same without a circle of links: the rules match the key written in place of a data URL, and
@@ -1624,7 +1629,7 @@ mod tests {
         let masks: String = (0..=MAX_ELEMENT_DEPTH)
             .map(|i| format!("<mask id='m{i}'><image id='i{i}' href='data:image/png,' width='1' height='1'/></mask>"))
             .collect();
-        assert_rules_nest_too_deep(&rules, &masks);
+        assert_rules_nest_too_deep(&rules, &masks, &[]);
     }
 
     /// An SVG file of 2 × 2 showing `hrefs`.

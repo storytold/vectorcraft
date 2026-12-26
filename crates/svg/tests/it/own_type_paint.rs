@@ -602,8 +602,11 @@ fn an_own_stroke_that_text_cannot_show_with_its_fill_stays_on_outlines() {
         // As listed, and with every item over the characters.
         for below in [below, 0] {
             let (svg, _) = write(t.clone(), items.clone(), below, Profile::Svg11);
-            assert!(!svg.contains("paint-order") && svg.contains("<path"), "{name}, {below} below: {svg}");
+            assert!(svg.contains("<path"), "{name}, {below} below: {svg}");
+            // Only the outlines over the characters with a fill above their stroke paint the stroke first.
+            assert_eq!(svg.contains("paint-order"), (name, below) == ("with a fill above", 0), "{name}, {below} below: {svg}");
             let tag = text_tag(&svg);
+            assert!(!tag.contains("paint-order"), "{name}, {below} below: {svg}");
             assert!(!tag.contains(" fill=\"none\"") && !tag.contains(" stroke=\"#0000ff\""), "{name}, {below} below: {svg}");
         }
     }
