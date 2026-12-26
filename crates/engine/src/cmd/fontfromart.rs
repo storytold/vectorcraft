@@ -16,11 +16,10 @@ use super::object::{choice, transform_node};
 use super::{CommandSpec, bad, checked_ids_param, cmd, edit, given, has_doc, newdoc, number_or, switch_or, text_param};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 use crate::font_export::{
-    Features, GLYPH_ADVANCE_RANGE, KEY, MAX_ADDED_GLYPH_ARTBOARDS, MAX_MAPPED_GLYPHS, default_baseline, default_margin, glyph_artboard_room,
-    glyph_artboards, glyph_artwork_bounds, glyph_source, new_glyph_artboard, outline_audit, require_saved_artboard_name_mapping, rounded_advance,
-    supported_glyph,
+    GLYPH_ADVANCE_RANGE, KEY, MAX_ADDED_GLYPH_ARTBOARDS, MAX_MAPPED_GLYPHS, default_baseline, default_margin, glyph_artboard_room, glyph_artboards,
+    glyph_artwork_bounds, glyph_source, new_glyph_artboard, require_saved_artboard_name_mapping, rounded_advance, supported_glyph,
 };
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 pub const ADD: &str = "document.addSelectionAsCharacters";
 const ORDER: &str = "document.selectionCharacterOrder";
@@ -132,13 +131,16 @@ fn add_command(session: &mut Session, p: &Value) -> Result<Value> {
         Ok(made)
     })?;
     let mut result = json!({"characters": made, "scale": scale * 100., "issues": []});
-    let doc = &session.doc()?.doc;
-    match outline_audit(doc, "", settings.baseline, settings.auto_space, settings.margin, &Features::default()) {
+    // With the saved font features, so that issues such as weight masters that don't match show.
+    let audit = json!({"sequence": "", "baseline": settings.baseline, "autoSpace": settings.auto_space, "margin": settings.margin});
+    match crate::font_audit::command(session, &audit) {
         Ok(audit) => {
-            result["issues"] = audit.issues.iter().filter(|issue| characters.contains(&issue.character)).map(|issue| json!(issue)).collect();
+            let new = |issue: &&Value| issue["character"].as_str().and_then(|ch| ch.parse::<char>().ok()).is_some_and(|ch| characters.contains(&ch));
+            result["issues"] = audit["issues"].as_array().into_iter().flatten().filter(new).cloned().collect();
         }
         // The characters are in the drawing by now, so a check that can't run is a warning and no error.
-        Err(error) => result["warning"] = json!(error),
+        Err(EngineError::BadParams { msg, .. }) => result["warning"] = json!(msg),
+        Err(error) => result["warning"] = json!(error.to_string()),
     }
     Ok(result)
 }
@@ -343,7 +345,8 @@ fn characters_of(session: &Session, ids: Vec<NodeId>, cmd: &str) -> Result<Vec<A
 }
 
 /// Whether art in `parent` can move to another place and still show: `parent` is a layer or a group that does not clip
-/// or mask what is in it, and does not draw it anew as a graph, an Image Trace object and a Shaper group do.
+/// or mask what is in it, does not draw it anew as a graph, an Image Trace object and a Shaper group do, and does not
+/// keep a place for it as an Objects on Path group does.
 fn holds_loose_art(parent: &Node) -> bool {
     let extras = parent.extras();
     matches!(parent.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
@@ -354,6 +357,7 @@ fn holds_loose_art(parent: &Node) -> bool {
         && extras.graph.is_none()
         && extras.trace.is_none()
         && extras.shaper.is_none()
+        && extras.objects_on_path.is_none()
 }
 
 /// The box of what `node` draws, without its strokes. As in font export, hidden objects and guides in a group do not

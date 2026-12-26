@@ -427,6 +427,43 @@ fn a_part_of_a_graph_is_refused() {
     refused(&mut s, &json!({"characters": "I", "ids": [part]}), "a live object. Release that first.");
 }
 
+/// An Objects on Path group keeps a place for each of its objects, so one of them is not taken out.
+#[test]
+fn an_object_on_a_path_is_refused() {
+    let mut s = session(600., 400.);
+    let path = rectangle(&mut s, 0., 0., 200., 100.);
+    let object = rectangle(&mut s, 300., 0., 20., 20.);
+    let group = s.execute("object.objectsOnPath.attach", &json!({"path": path, "ids": [object]})).unwrap();
+    for id in [path, object] {
+        refused(&mut s, &json!({"characters": "A", "ids": [id]}), "a live object. Release that first.");
+    }
+    assert!(s.execute(ADD, &json!({"characters": "A", "ids": [group["id"]]})).is_ok(), "the whole group is loose art");
+}
+
+/// The new characters are checked with the saved font features, and features that can't be read leave a warning.
+#[test]
+fn the_new_characters_are_checked_with_the_saved_font_features() {
+    for (features, issue, warning) in [
+        (json!({"weightMasters": "A=B"}), Some("contour counts"), None),
+        (json!({"weightMasters": ""}), None, None),
+        (json!({"weightMasters": 1}), None, Some("weightMasters must be text.")),
+    ] {
+        let mut s = session(600., 400.);
+        s.edit("Font settings", |d, _| {
+            d.unknown.insert(KEY.into(), json!({"features": features}));
+            Ok(())
+        })
+        .unwrap();
+        let square = rectangle(&mut s, 0., 0., 100., 100.);
+        let round = s.execute("shape.ellipse", &json!({"x": 200, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        let reply = s.execute(ADD, &json!({"characters": "AB", "ids": [square, round]})).unwrap();
+        let found: Vec<_> = reply["issues"].as_array().unwrap().iter().map(|found| found["message"].as_str().unwrap()).collect();
+        assert_eq!(found.is_empty(), issue.is_none(), "{features}: {reply}");
+        assert!(issue.is_none_or(|issue| found.iter().any(|found| found.contains(issue))), "{features}: {reply}");
+        assert_eq!(reply["warning"].as_str(), warning, "{features}: {reply}");
+    }
+}
+
 /// The opacity mask of a group stays where it is, so art moved out of its reach would not show.
 #[test]
 fn art_in_masked_art_is_refused_while_the_mask_is_on() {
