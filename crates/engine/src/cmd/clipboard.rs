@@ -641,11 +641,14 @@ impl Clipboard {
     /// The bounds the objects have once pasted into `d`, before the paste moves them. `imported` is
     /// what [`Self::import_into`] did to `d`: the copies take the resources of `d`, whose fonts,
     /// symbols and graph designs can give them another size than they have on the clipboard. Type is
-    /// measured in the composite fonts lent to the thread. `shown` gives [`Self::shown_bounds`], and
-    /// [`Self::bounds`] when nothing shows.
+    /// measured in the composite fonts lent to the thread. A frame whose thread is not copied whole
+    /// is measured as a story of its own, which its copy is. `shown` gives [`Self::shown_bounds`],
+    /// and [`Self::bounds`] when nothing shows.
     pub(crate) fn pasted_bounds(&self, d: &Document, imported: &mut resources::Imported, shown: bool) -> Option<Rect> {
+        let threaded = self.text_threads.iter().flatten().copied().collect();
         let mut nodes = self.nodes.clone();
         for n in &mut nodes {
+            super::threads::start_unthreaded_stories(n, &threaded);
             n.set_clipping_path(false);
             imported.apply(n, d);
         }

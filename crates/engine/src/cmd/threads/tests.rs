@@ -1110,6 +1110,34 @@ fn a_paragraph_continued_into_the_next_frame_starts_it_without_its_first_line_in
     assert_eq!(first_line(&s, b), (false, 24.0, 0));
 }
 
+/// A frame pasted without the rest of its thread starts its paragraph with the first-line indent,
+/// and Paste centers it so: an envelope is measured by the letters in it, which the indent moves.
+#[test]
+fn a_continued_frame_in_an_envelope_is_centered_with_the_indent_its_copy_has() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"width": 100, "height": 22});
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Alphabet Alphabet", "size": 12, "area": area})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    assert_eq!(text(&s, b).trim(), "Alphabet", "setup: the second frame holds the second word");
+    assert_eq!(first_line(&s, b), (true, 0.0, 0), "setup: its paragraph continues");
+    let bounds = |s: &Session, id: u64| s.doc().unwrap().doc.bounds_of(&[NodeId(id)], true).unwrap();
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    let made = s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [made]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copy = s.execute("edit.paste", &json!({"dx": 0, "dy": 0})).unwrap()["ids"][0].as_u64().unwrap();
+    let moved = bounds(&s, copy).center() - bounds(&s, made).center();
+    assert!(moved.x > 20.0, "CONTROL: the indent moves the letters of the copy: {moved:?}");
+    let copy = s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap()["ids"][0].as_u64().unwrap();
+    let center = bounds(&s, copy).center();
+    assert!((center - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{center:?}");
+}
+
 /// When Create Outlines takes frames out of a thread, a frame that now starts its thread or is
 /// in no thread starts its paragraph with the first-line indent; a frame after one that ends
 /// inside the paragraph still continues it. The frames that stay hold each character they held

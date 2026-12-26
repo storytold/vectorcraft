@@ -12,6 +12,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TextKind, Tex
 use super::edit::selected_roots;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, cmd, finite_numbers, has_doc, has_multi, has_selection, ok, switch_or};
+use crate::session::has_text_where;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -436,13 +437,41 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     stale.retain(|id| !threaded.contains(id));
     for id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.list_count = 0;
-            t.list_level_counts.clear();
-            t.first_para_continues = false;
-            t.first_para_lead = None;
-            t.cached_bounds = None;
-            t.cached_baselines.clear();
+            start_story(t);
         }
+    }
+}
+
+/// Make `t` the start of a story, as type in no thread is, and leave it unmeasured.
+fn start_story(t: &mut TextObject) {
+    t.list_count = 0;
+    t.list_level_counts.clear();
+    t.first_para_continues = false;
+    t.first_para_lead = None;
+    t.cached_bounds = None;
+    t.cached_baselines.clear();
+}
+
+/// Each type object in `n`, a copy that is in no document (opacity-mask art included), that still
+/// has the state of a frame of a thread and is not in `threaded` starts its own story and is left
+/// unmeasured, as a pasted copy of it does.
+pub(crate) fn start_unthreaded_stories(n: &mut Node, threaded: &std::collections::HashSet<NodeId>) {
+    let mut stale = |t: &TextObject| t.first_para_continues || t.list_count != 0 || !t.list_level_counts.is_empty();
+    if !has_text_where(n, &mut stale) {
+        return;
+    }
+    let id = n.id;
+    if let NodeKind::Text(t) = &mut n.kind
+        && stale(t)
+        && !threaded.contains(&id)
+    {
+        start_story(t);
+    }
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        start_unthreaded_stories(std::sync::Arc::make_mut(&mut m.art), threaded);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        start_unthreaded_stories(std::sync::Arc::make_mut(c), threaded);
     }
 }
 

@@ -341,7 +341,8 @@ fn type_is_centered_with_its_inline_graphics_at_the_documents_size() {
     let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
     let r = s.execute("library.use", &json!({"kind": "graphic", "item": item, "center": [300, 200]})).unwrap();
-    centered(&s, r);
+    let b = centered(&s, r);
+    assert!(b.width() > copied.width() + 1.0, "the graphic is as wide in the instance: {b:?} from {copied:?}");
 }
 
 /// Type with an inline graphic in an opacity mask and in a pattern tile follows its symbol.
