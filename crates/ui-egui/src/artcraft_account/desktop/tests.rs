@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
@@ -162,6 +162,8 @@ impl Clock for TestClock {
 #[derive(Default)]
 struct Kept {
     saved: Mutex<Option<SavedSignIn>>,
+    /// How many times somebody signed in.
+    sign_ins: AtomicU32,
     unusable: AtomicBool,
     /// The list of accounts can't be read.
     unlisted: AtomicBool,
@@ -194,6 +196,7 @@ impl Kept {
 
     fn sign_in_as(&self, id: &str, name: &str) {
         *self.saved.lock().unwrap() = Some(saved(id, name, SESSION));
+        self.sign_ins.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -211,6 +214,7 @@ impl SignInStore for Kept {
         self.refuse(&self.no_saving)?;
         self.refuse(&self.loses).inspect_err(|_| *self.saved.lock().unwrap() = None)?;
         *self.saved.lock().unwrap() = Some(saved.clone());
+        self.sign_ins.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -231,10 +235,11 @@ impl SharedSignIn for Kept {
         self.refuse(&self.unusable)
     }
 
-    fn listed(&self) -> Result<Option<(String, String)>, Error> {
+    fn listed(&self) -> Result<Option<ListedAccount>, Error> {
         self.refuse(&self.unlisted)?;
         let mut saved = self.saved.lock().unwrap();
-        let listed = saved.as_ref().map(|saved| (saved.account.id.clone(), saved.account.username.clone()));
+        let sign_in = self.sign_ins.load(Ordering::SeqCst);
+        let listed = saved.as_ref().map(|saved| ListedAccount { id: saved.account.id.clone(), name: saved.account.username.clone(), sign_in });
         if let Some(next) = self.after_list.lock().unwrap().take() {
             *saved = Some(next);
         }
@@ -939,6 +944,48 @@ fn an_account_left_in_the_list_does_not_count_after_a_sign_out() {
     assert!(signed_in(&rig));
 }
 
+/// The service ended the session. The list still has its account, until another app signs the same person in.
+#[test]
+fn a_new_sign_in_of_the_same_account_counts() {
+    let signed_in = |rig: &Rig| match access(&rig.app) {
+        Access::SignedOut => false,
+        Access::Ask(ask) => ask(),
+    };
+    let mut rig = Rig::new();
+    rig.kept.sign_in_as("user_1", "mira");
+    rig.service.then(CREDITS, Some((401, json!({"success": false, "error_code": 401}).to_string())));
+    rig.open_page();
+    assert!(rig.says("You were signed out of ArtCraft."));
+    assert!(!signed_in(&rig));
+    rig.kept.sign_in_as("user_1", "mira");
+    assert!(signed_in(&rig));
+    // The page reads it when its window comes back to the front.
+    rig.frame(READ_AGAIN_SECS, false, vec![]);
+    rig.frame(0.1, true, vec![]);
+    rig.jobs_end();
+    assert!(rig.says("512 credits"));
+}
+
+/// The list can't be read when the sign-out ends, and it still has the account as it was.
+#[test]
+fn a_list_that_cannot_be_read_after_a_sign_out_does_not_make_its_account_new() {
+    let signed_in = |rig: &Rig| match access(&rig.app) {
+        Access::SignedOut => false,
+        Access::Ask(ask) => ask(),
+    };
+    let mut rig = Rig::signed_in();
+    rig.kept.lost.store(true, Ordering::SeqCst);
+    rig.kept.unlisted.store(true, Ordering::SeqCst);
+    rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::SignedOut }).unwrap();
+    rig.settle();
+    assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
+    rig.kept.unlisted.store(false, Ordering::SeqCst);
+    assert!(rig.kept.holds_session(), "the list has it");
+    assert!(!signed_in(&rig));
+    rig.kept.sign_in_as("user_1", "mira");
+    assert!(signed_in(&rig));
+}
+
 /// Another app can sign somebody in between the end of a sign-out and its news.
 #[test]
 fn a_sign_in_just_after_a_sign_out_counts() {
@@ -949,6 +996,20 @@ fn a_sign_in_just_after_a_sign_out_counts() {
     assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
     let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
     assert!(ask());
+
+    // The window gets the focus back before the news is taken, and has read the list by then.
+    for (id, name) in [("user_2", "ana"), ("user_1", "mira")] {
+        let mut rig = Rig::signed_in();
+        rig.click("Sign Out...");
+        rig.app.artcraft_account.sign_out.as_mut().unwrap().job = Some(u64::MAX);
+        rig.kept.sign_in_as(id, name);
+        rig.frame(0.1, true, vec![Event::WindowFocused(true)]);
+        rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::SignedOut }).unwrap();
+        rig.settle();
+        assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
+        let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
+        assert!(ask(), "{id}");
+    }
 }
 
 #[test]
@@ -1303,8 +1364,18 @@ fn the_shared_list_names_the_account_without_the_password_storage() {
     shared.set(&SavedSignIn::new(Person::new("user_1", "mira"), Secret::new(SESSION))).unwrap();
     // Another app on this computer, whose password storage is locked.
     let locked = SharedStore::new(store(Memory::refusing("locked")), store(Memory::refusing("locked")));
-    assert_eq!(locked.listed().unwrap(), Some(("user_1".to_owned(), "mira".to_owned())));
+    let first = locked.listed().unwrap().unwrap();
+    assert_eq!((first.id.as_str(), first.name.as_str()), ("user_1", "mira"));
     assert!(locked.get().is_err());
+    assert_eq!(locked.listed().unwrap(), Some(first.clone()), "reading it again is no new sign-in");
+    // The same person signs in again.
+    shared.set(&SavedSignIn::new(Person::new("user_1", "mira"), Secret::new("needle-session.newer"))).unwrap();
+    let second = locked.listed().unwrap().unwrap();
+    assert_eq!(second.id, "user_1");
+    assert_ne!(second.sign_in, first.sign_in);
     shared.delete().unwrap();
     assert_eq!(locked.listed().unwrap(), None);
+    shared.set(&SavedSignIn::new(Person::new("user_1", "mira"), Secret::new(SESSION))).unwrap();
+    let third = locked.listed().unwrap().unwrap();
+    assert!(third.sign_in != first.sign_in && third.sign_in != second.sign_in);
 }
