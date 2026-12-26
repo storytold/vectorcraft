@@ -832,7 +832,7 @@ fn a_groups_effects_after_its_members_3d_effects_expand_as_the_canvas_draws_them
     let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 60, "position": "isometricTop"}}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30}}));
     let solid = vectorcraft_render::effects::solid_art(&node(&s, NodeId(square))).and_then(|art| art.geometric_bounds()).unwrap();
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
@@ -859,7 +859,7 @@ fn an_instances_expanded_art_keeps_the_rendered_3d_images_in_its_symbols_groups(
     run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    let params = json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params = json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": params}));
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
