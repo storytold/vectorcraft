@@ -67,6 +67,10 @@ pub(super) struct FontUse {
     chars: BTreeSet<char>,
 }
 
+/// What tells a [`FontUse`] from the others: its font's id, weight, italic, width and family, without
+/// the family's case ([`css::folded_family`]).
+pub(super) type FontPlace = (u32, u16, bool, Option<u64>, String);
+
 impl Writer<'_> {
     /// How the face of character style `st` is named, looked up once for each font. The warning
     /// for a face that viewers can take another for is given unless the file embeds the fonts, whose
@@ -874,6 +878,16 @@ impl Writer<'_> {
         format!(" dy=\"{dy}\"")
     }
 
+    /// The place in [`Self::fonts`] of `face` as `names` describes it, added when it isn't there yet.
+    fn font_place(&mut self, face: &Arc<FontFace>, names: &css::FaceNames) -> usize {
+        let (family, weight, italic, stretch) = names.description();
+        let place: FontPlace = (face.id(), weight, italic, stretch, css::folded_family(family).collect());
+        *self.font_places.entry(place).or_insert_with(|| {
+            self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: face.clone(), chars: BTreeSet::new() });
+            self.fonts.len() - 1
+        })
+    }
+
     /// Record the characters of laid-out type `t` under the faces that supply them, for
     /// [`Self::font_faces`] (when fonts are embedded).
     fn note_fonts(&mut self, t: &TextObject, lay: &vectorcraft_text::TextLayout) {
@@ -888,6 +902,8 @@ impl Writer<'_> {
         let mut face: Option<Arc<FontFace>> = None;
         // The names of the run the glyphs are in: a run's glyphs mostly follow each other.
         let mut run_names: Option<(usize, Arc<css::FaceNames>)> = None;
+        // The run and font of the last glyph, and their place in `self.fonts`.
+        let mut last: Option<(usize, u32, usize)> = None;
         for (i, g) in lay.glyphs.iter().enumerate() {
             let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { continue };
             // A colour font's subset would hold no bitmaps or COLR layers: its emoji are left to the
@@ -908,14 +924,14 @@ impl Writer<'_> {
                     names
                 }
             };
-            let (family, weight, italic, stretch) = names.description();
-            let at = self.fonts.iter().position(|u| {
-                u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && css::same_family(&u.family, family)
-            });
-            let at = at.unwrap_or_else(|| {
-                self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: f.clone(), chars: BTreeSet::new() });
-                self.fonts.len() - 1
-            });
+            let at = match last {
+                Some((run, id, at)) if (run, id) == (g.run, f.id()) => at,
+                _ => {
+                    let at = self.font_place(f, &names);
+                    last = Some((g.run, f.id(), at));
+                    at
+                }
+            };
             let Some(chars) = self.fonts.get_mut(at).map(|u| &mut u.chars) else { continue };
             // As written: a list marker's characters, a hyphen where a line breaks, capitals for All
             // Caps, the style's Digits, the character a repeat mark is drawn as.
@@ -942,6 +958,7 @@ impl Writer<'_> {
     /// that browsers draw those in one of the faces.
     pub(super) fn font_faces(&mut self) -> Vec<String> {
         let uses = std::mem::take(&mut self.fonts);
+        self.font_places.clear();
         let mut rules = Vec::new();
         fn described_alike(a: &FontUse, b: &FontUse) -> bool {
             (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && css::same_family(&a.family, &b.family)
