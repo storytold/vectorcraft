@@ -5,7 +5,7 @@
 //! it is left out or `undefined` ([`DEFAULT_TITLE`]), and `errorIcon` and `noAsDflt` as the
 //! boolean `Boolean(value)` gives. `alert` returns `undefined`, `confirm` `true` for Yes and
 //! `false` for No, and `prompt` the text in its field for OK and `null` for Cancel.
-//! `app.showColorPicker(color)` ([`show_color_picker`]) opens the Color Picker on a color and
+//! `app.showColorPicker(color)` (`show_color_picker` in `vectorcraft-engine`) opens the Color Picker on a color and
 //! returns the color picked for OK, or a new object of the color it was given for Cancel.
 //!
 //! In the app the run waits at the call for the person's answer, and spends no fuel while it

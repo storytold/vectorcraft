@@ -1224,7 +1224,7 @@ fn lock_store(_: &Path) -> std::io::Result<crate::LockedFile> {
 }
 
 /// The grants the grants file beside the data folder `data_dir` keeps: each script, the SHA-256 of
-/// its text, the path and whether it may be written (`script.grants`); as [`list_store`] reads them.
+/// its text, the path and whether it may be written (`script.grants`).
 pub fn stored_grants(data_dir: &Path) -> std::io::Result<Vec<serde_json::Value>> {
     list_store(&data_dir.with_file_name(GRANTS_FILE))
 }

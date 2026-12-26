@@ -112,13 +112,15 @@ pub fn product(a: f64, b: f64) -> [Wide; 2] {
 /// inverse's rounding test fit.
 #[derive(Clone, Copy)]
 pub struct Parts {
-    pub v: [Wide; 16],
-    pub n: usize,
+    v: [Wide; 16],
+    n: usize,
 }
 
 impl Parts {
+    /// No value.
     pub const EMPTY: Self = Self { v: [Wide { m: 0.0, e: 0 }; 16], n: 0 };
 
+    /// The values, smallest first.
     pub fn as_slice(&self) -> &[Wide] {
         &self.v[..self.n]
     }
@@ -264,6 +266,7 @@ impl Wide {
         Self { m: w.m, e: w.e.saturating_add(e) }
     }
 
+    /// `self / o`.
     fn div(self, o: Self) -> Self {
         Self::new(self.m / o.m, self.e.saturating_sub(o.e))
     }

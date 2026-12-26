@@ -105,7 +105,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
     !ALLOWED.contains(&id) && (saved_preset || PREFIXES.iter().any(|p| id.starts_with(p)) || IDS.contains(&id))
 }
 
-/// The error for a script's command that [`refused_call`] refuses.
+/// The error for the command `id` when a script may not run it.
 pub fn refused_text(id: &str) -> String {
     format!("a script cannot run `{id}`")
 }
@@ -115,14 +115,18 @@ pub fn refused_text(id: &str) -> String {
 pub struct Request {
     /// The run's name; unless `name_given`, a `#script` line in the script replaces it.
     pub name: String,
+    /// The caller named the run, so the script's own name does not replace `name`.
     pub name_given: bool,
     /// The file the script was read from, which its included files are read beside.
     pub file: Option<String>,
     /// The real path of `file` as the read of `source` found it, which the included files are then
     /// read beside instead of looking `file` up again.
     pub checked_real: Option<std::path::PathBuf>,
+    /// The script's text.
     pub source: String,
+    /// What `vc.args` gives the script.
     pub args: Map<String, Value>,
+    /// The fuel the run may spend, at most [`MAX_FUEL`].
     pub fuel: u64,
     /// The locale the run starts with (`$.locale`).
     pub locale: String,

@@ -3,7 +3,7 @@
 /// A lock file this process locked, unlocked when it is dropped. A child process that any thread
 /// starts holds a copy of the file's handle until it runs its program, and the lock is only freed
 /// by closing every copy or by unlocking.
-pub struct LockedFile(pub std::fs::File);
+pub struct LockedFile(std::fs::File);
 
 impl LockedFile {
     /// `file`, which the caller has locked.

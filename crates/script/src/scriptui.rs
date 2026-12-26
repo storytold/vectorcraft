@@ -1353,7 +1353,7 @@ fn palette_event(host: &Host, _: &[Data]) -> Result<Data, HostError> {
     Ok(event_data(queued))
 }
 
-/// The waiting event `queued` as a script takes it ([`palette_event`]).
+/// The waiting event `queued` as a script takes it.
 pub fn event_data(queued: Queued) -> Data {
     let Data::Object(mut fields) = queued.event.data() else { return Data::Null };
     fields.push(("palette".into(), Data::Number(queued.palette as f64)));

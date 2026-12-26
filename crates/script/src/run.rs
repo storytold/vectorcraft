@@ -19,21 +19,33 @@ use super::{actions, console, dialogs, dollar, files, include, palettes};
 pub struct Host {
     /// Adds a line, cut or not, to the console of the run's session.
     pub session_console: Box<dyn Fn(console::ConsoleLine, bool)>,
+    /// Set to end the slice.
     pub pause: Rc<Cell<bool>>,
     /// The run is sliced by frames, so the person at the computer can be asked to continue.
     pub framed: bool,
+    /// The host calls of the run, at most [`MAX_HOST_CALLS`].
     pub calls: Cell<u64>,
+    /// The host calls since the slice started.
     pub calls_this_slice: Cell<u32>,
+    /// The objects the run's commands added to the documents.
     pub objects: Cell<u64>,
+    /// The bytes the run's commands added to the documents.
     pub bytes_kept: Cell<u64>,
+    /// The bytes that crossed between the script and its host functions.
     pub bridge: Cell<u64>,
+    /// The objects the run may add before the person is asked or the run ends.
     pub allowance_objects: Cell<u64>,
+    /// The same for the bytes.
     pub allowance_bytes: Cell<u64>,
+    /// How often the person let the run go on past its allowance.
     pub continues: Cell<u32>,
     /// Past the growth allowance, waiting for the person's answer.
     pub waiting: Cell<bool>,
+    /// The entries of `vc.log`.
     pub log: RefCell<Vec<Value>>,
+    /// Their size in bytes.
     pub log_bytes: Cell<usize>,
+    /// The files the run wrote.
     pub written: RefCell<Written>,
     /// A command ran a Copy or Cut (the session's count of copies), also inside a batch or an
     /// action, and the run kept it.
@@ -468,7 +480,7 @@ impl Host {
         HostError::Abort(limit.to_string())
     }
 
-    /// `error`, marked as an error at `file`, `line` and `column`, the place [`located`] gives when
+    /// `error`, marked as an error at `file`, `line` and `column`, the place [`super::located`] gives when
     /// the run ends with it uncaught.
     pub fn placed(&self, error: HostError, file: Arc<str>, line: u32, column: u32) -> HostError {
         let mut places = self.eval_failures.borrow_mut();
