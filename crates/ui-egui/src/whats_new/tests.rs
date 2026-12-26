@@ -55,9 +55,9 @@ fn every_entry_opens_what_it_names() {
             Shows::Command("ui.threeDMaterials") => assert!(panel_docking::visible(&app, panels::three_d::ID), "{entry}: the panel shows"),
             Shows::Command(_) | Shows::ToolOptions(_) => assert!(dialog, "{entry}: its dialog is open"),
             Shows::Tool(id) => assert_eq!(app.session.tool_id(), id, "{entry}: the tool is chosen"),
-            Shows::ToolInPanel { tool, panel } => {
-                assert_eq!(app.session.tool_id(), tool, "{entry}: the tool is chosen");
-                assert!(panel_docking::visible(&app, panel), "{entry}: the panel with its options shows");
+            Shows::ArtboardTool { .. } => {
+                assert_eq!(app.session.tool_id(), "artboard", "{entry}: the tool is chosen");
+                assert!(panel_docking::visible(&app, "properties"), "{entry}: the panel with its options shows");
             }
             Shows::MenuRow(id) => {
                 assert!(panel_docking::visible(&app, panels::discover::ID), "{entry}: the Help panel shows");
@@ -103,13 +103,16 @@ fn show_me_opens_the_panel_with_the_artboard_tools_options() {
     let shows = features().find(|feature| feature.name == "Artboard and Panel Options").expect("the list has the entry").shows;
     let mut app = app();
     app.ui.control_bar = false;
-    if panel_docking::visible(&app, "properties") {
-        app.run("window.panel", json!({"panel": "properties"})).expect("the panel closes");
-    }
+    app.run("window.panel.close", json!({"panel": "properties"})).expect("the panel closes");
     assert!(!panel_docking::visible(&app, "properties"));
     assert!(show_me(&mut app, shows).is_ok());
     assert_eq!(app.session.tool_id(), "artboard");
     assert!(panel_docking::visible(&app, "properties"));
+    assert!(app.prefs.is_none());
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    assert!(show_me(&mut app, shows).is_ok());
+    assert!(app.prefs.is_some(), "with no document open, Preferences has the setting");
 }
 
 /// A panel that is open but minimized to its title bar shows none of the feature.
@@ -230,6 +233,22 @@ fn the_first_pass_has_no_key_for_the_entries() {
     app.ui_ctx = Some(egui::Context::default());
     assert!(!listed(&mut app).is_empty());
     assert_eq!(state_key(&app), None);
+}
+
+/// A context that keeps its settings in memory, as in the browser, has no record of the entries seen. A new one after
+/// the graphics were lost has none unread if the last one had none.
+#[test]
+fn entries_seen_before_the_graphics_were_lost_stay_seen() {
+    let mut app = app();
+    for (first_start, unread) in [(true, false), (false, false)] {
+        app.ui.first_start |= first_start;
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| show(&mut app, ui)).textures_delta.clear();
+        }
+        assert_eq!(state_key(&app).map(|(count, _)| count > 0), Some(unread), "first start: {first_start}");
+    }
 }
 
 #[test]

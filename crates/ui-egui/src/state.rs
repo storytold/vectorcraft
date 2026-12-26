@@ -583,8 +583,8 @@ pub struct UiState {
     /// Used until the shared window store has recorded the main window.
     #[serde(rename = "window", skip_serializing)]
     pub legacy_window: Option<LegacyWindow>,
-    /// No interface state was saved before this start, so nothing in the app is news to the user
-    /// ([`crate::whats_new::show`]). Never written, and false in a state read from a file.
+    /// No interface state was saved before this start, or the user had seen every entry before the window got a new
+    /// graphics context, so nothing in the app is news to the user ([`crate::whats_new::show`]). Never written, and false in a state read from a file.
     #[serde(default, skip)]
     pub(crate) first_start: bool,
     pub brightness: Brightness,

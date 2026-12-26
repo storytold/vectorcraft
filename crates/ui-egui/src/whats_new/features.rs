@@ -22,8 +22,9 @@ pub(super) enum Shows {
     PanelWithSetting { panel: &'static str, setting: &'static str, row: &'static str },
     /// Chooses this tool and marks its button.
     Tool(&'static str),
-    /// Chooses this tool and brings into view the panel that shows the tool's options.
-    ToolInPanel { tool: &'static str, panel: &'static str },
+    /// Chooses the Artboard tool and shows its options in the Properties panel. Without an artboard the panel has none, so
+    /// Preferences opens at this setting.
+    ArtboardTool { setting: &'static str },
     /// Opens the options of this tool.
     ToolOptions(&'static str),
     /// Opens the Help panel at this menu command, which needs a selection or acts at once: Help tells where its menu row
@@ -72,6 +73,8 @@ macro_rules! pictures {
 
 /// The entry the list has only while the window offers AI Enlarge.
 pub(super) const AI_ENLARGE: &str = "0.28.aiEnlarge";
+/// The entry the list has only in a build that reads AVIF.
+pub(super) const AVIF: &str = "0.28.avif";
 
 /// The entries of this version, in the order the list shows them.
 pub(super) const SECTIONS: &[Section] = &[
@@ -273,7 +276,7 @@ const FILES: &[Feature] = &[
     // The web build does not read AVIF.
     #[cfg(not(target_arch = "wasm32"))]
     Feature {
-        id: "0.28.avif",
+        id: AVIF,
         name: tl_later!("AVIF Images"),
         line: tl_later!("Open AVIF pictures, or place them in a document, linked or embedded."),
         pictures: pictures!("avif"),
@@ -324,6 +327,6 @@ const WORKSPACE: &[Feature] = &[
             "Include Locked and Hidden is in the Artboard tool's options, and panel menus show or hide extra buttons. Both were only in Preferences."
         ),
         pictures: pictures!("artboard-options"),
-        shows: Shows::ToolInPanel { tool: "artboard", panel: "properties" },
+        shows: Shows::ArtboardTool { setting: "moveLockedWithArtboard" },
     },
 ];

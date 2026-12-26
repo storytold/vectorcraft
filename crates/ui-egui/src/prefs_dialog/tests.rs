@@ -395,6 +395,20 @@ fn opening_at_a_setting_keeps_the_edits_of_an_open_window() {
     assert!(!a.session.prefs.align_push_together, "and not applied");
 }
 
+/// Preferences opened at a setting far down its page scrolls to the setting's row.
+#[test]
+fn opening_at_a_setting_scrolls_to_its_row() {
+    let label = spec("rotationLevelGuides").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    assert!(open_at(&mut panel.app(), "rotationLevelGuides").is_ok());
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.

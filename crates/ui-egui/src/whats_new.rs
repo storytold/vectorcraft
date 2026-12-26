@@ -114,9 +114,12 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
             panels::learn::locate::show_status_reason(app, &located);
             Ok(located)
         }
-        Shows::ToolInPanel { tool, panel } => {
-            show_me(app, Shows::Panel(panel))?;
-            show_me(app, Shows::Tool(tool))
+        Shows::ArtboardTool { setting } => {
+            if app.session.active().is_none_or(|state| state.doc.artboards.is_empty()) {
+                return show_me(app, Shows::Setting(setting));
+            }
+            show_me(app, Shows::Panel("properties"))?;
+            show_me(app, Shows::Tool("artboard"))
         }
         Shows::ToolOptions(id) => app.run("tool.options", json!({"tool": id})),
         Shows::MenuRow(id) => panels::discover::show_command(app, id),
@@ -139,7 +142,12 @@ fn list(MadeFor { lang, ai_enlarge }: MadeFor) -> WhatsNew {
         let [light, dark] = feature.pictures.map(|png| WhatsNewPicture::decoded(move || pixels(png)));
         WhatsNewEntry::new(feature.id, name, line, light.dark(dark)).section(crate::i18n::tr(lang, section.title))
     };
-    let shown = |feature: &&'static Feature| ai_enlarge || feature.id != features::AI_ENLARGE;
+    let avif = vectorcraft_engine::cmd::fileio::readable_format("avif").is_some();
+    let shown = |feature: &&'static Feature| match feature.id {
+        features::AI_ENLARGE => ai_enlarge,
+        features::AVIF => avif,
+        _ => true,
+    };
     let entries = SECTIONS.iter().flat_map(|section| section.features.iter().filter(shown).map(move |feature| entry(section, feature)));
     let notes = format!("{}/releases", vectorcraft_engine::cmd::help::github_url());
     WhatsNew::new(entries).and_then(|list| list.release_notes(notes)).unwrap_or_else(|e| {
